@@ -62,15 +62,28 @@ const EXT4_SUPER_MAGIC: i64 = 0xEF53;
 /// 32 (`ioctl`'s `unsigned int cmd`).
 const HIGH_BITS: u64 = 0xdead_beef_0000_0000;
 
-/// Where the files are made, unless `HERMIT_TEST_GENERATION_DIRECTORY` names
-/// another directory (an ext4 or XFS mount, say). Linux keeps generations on
-/// ext4, XFS and btrfs, but none on tmpfs: on fbsource's remote-execution
-/// workers `/tmp` is btrfs on both ISAs.
+/// Fallback parent for the generation fixtures when neither
+/// `HERMIT_TEST_GENERATION_DIRECTORY` nor Cargo's compile-time
+/// `CARGO_TARGET_TMPDIR` names one. Buck has no `CARGO_TARGET_TMPDIR`, so it
+/// keeps this `/tmp` default; on fbsource's remote-execution workers `/tmp` is
+/// btrfs on both ISAs. Linux keeps generations on ext4, XFS and btrfs, but
+/// none on tmpfs.
 const GENERATION_DIRECTORY: &str = "/tmp";
 
 fn generation_parent() -> String {
-    std::env::var("HERMIT_TEST_GENERATION_DIRECTORY")
-        .unwrap_or_else(|_| GENERATION_DIRECTORY.to_owned())
+    if let Ok(dir) = std::env::var("HERMIT_TEST_GENERATION_DIRECTORY") {
+        return dir;
+    }
+    if let Some(dir) = option_env!("CARGO_TARGET_TMPDIR") {
+        // Cargo names this directory at compile time. Create it if a fresh or
+        // remapped target has not made it yet, so the run reaches the
+        // generation probe below instead of failing while making a temp dir
+        // under a missing parent. Keep that compile-time choice explicit:
+        // never fall back to `/tmp` from here.
+        let _ = std::fs::create_dir_all(dir);
+        return dir.to_owned();
+    }
+    GENERATION_DIRECTORY.to_owned()
 }
 
 /// A directory on a FUSE file system, such as an EdenFS checkout, for a row
