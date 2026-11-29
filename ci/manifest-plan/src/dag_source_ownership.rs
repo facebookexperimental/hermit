@@ -257,6 +257,18 @@ pub const POST_SPLIT_CORE_NODES: &[ExtensionNode] = &[
         deps: &["pre.reverie_pin", "quick-super-gate.manifest"],
         populations: &[],
     },
+    // The nightly full Musl build: the whole libc build the per-diff subset
+    // test (detcore test_build_musl_detcore) no longer runs.
+    ExtensionNode {
+        tag: "super.musl_full_build_detcore",
+        labels: &["super"],
+        deps: &[
+            "pre.reverie_pin",
+            "quick-super-gate.manifest",
+            "super.build_release_hermit",
+        ],
+        populations: &[],
+    },
 ];
 
 /// Tags admitted by `extension`, after validating it against `source`.
