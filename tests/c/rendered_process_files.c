@@ -71,8 +71,9 @@
  *   after the sender closed its own.
  *
  * usage: rendered_process_files [--hermit] [--no-process-directories]
- *        [--chroot]
+ *        [--chroot] [--native-zombie-task-owner]
  *        rendered_process_files --inherited <fd> <ino>
+ *        rendered_process_files --probe-zombie-owner
  *   --hermit: under Hermit, which renders the file: its bytes are the root
  *   of the cgroup v2 hierarchy, "0::/\n", its identity Detcore's procfs
  *   device and a per-process inode (its top bit set), and it prints what it
@@ -92,6 +93,9 @@
  *   --relaxed-transfer: under --no-sequentialize-threads, read through a
  *   rendered descriptor received over SCM_RIGHTS and print the answer
  *   (Detcore refuses the call by name there).
+ *   --native-zombie-task-owner: native runs only; the wrapper measured
+ *   this host's zombie owner as its task's owner (see the zombie check).
+ *   --probe-zombie-owner: print that measured host fact and exit.
  *   --inherited is the program after it execs itself.
  * The program must be started by its absolute path, which it execs again.
  */
@@ -101,7 +105,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <linux/securebits.h>
 #include <pthread.h>
+#include <sys/prctl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -128,6 +134,7 @@
 
 static int failures;
 static int hermit;
+static int native_zombie_task_owner;
 static int process_directories = 1;
 static int after_chroot;
 static int relaxed;
@@ -309,6 +316,16 @@ static void* thread_main(void* argument) {
   return NULL;
 }
 
+/* The caller's permitted capabilities, as capget reports them:
+ * the set a real-root access() check can draw on. */
+static unsigned long long permitted_capabilities(void) {
+  struct __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, 0};
+  struct __user_cap_data_struct data[2];
+  memset(data, 0, sizeof(data));
+  CHECK(syscall(SYS_capget, &header, data) == 0, "capget: %s", strerror(errno));
+  return (unsigned long long)data[0].permitted | ((unsigned long long)data[1].permitted << 32);
+}
+
 /* The caller's effective capabilities, as capget reports them. */
 static unsigned long long effective_capabilities(void) {
   struct __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, 0};
@@ -316,6 +333,15 @@ static unsigned long long effective_capabilities(void) {
   memset(data, 0, sizeof(data));
   CHECK(syscall(SYS_capget, &header, data) == 0, "capget: %s", strerror(errno));
   return (unsigned long long)data[0].effective | ((unsigned long long)data[1].effective << 32);
+}
+
+/* Whether SECURE_NO_SETUID_FIXUP is set, as prctl reports it:
+ * with it set, access() keeps the caller's effective capability
+ * set instead of the setuid fixup fs/open.c applies. */
+static int no_setuid_fixup(void) {
+  long bits = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+  CHECK(bits >= 0, "prctl(PR_GET_SECUREBITS): %s", strerror(errno));
+  return (bits & SECBIT_NO_SETUID_FIXUP) != 0;
 }
 
 /* Whether the caller is in the initial user namespace: its uid map is the
@@ -847,10 +873,17 @@ static void check_spellings(void) {
   CHECK(read_fd(consumed, buffer, sizeof(buffer)) == reference_length,
         "read the child's file whole");
   CHECK(write(done[1], "d", 1) == 1, "release the child");
-  /* The child, exited and not yet reaped, is a zombie and keeps its file,
-   * which Linux gives to global root once the task has no memory map: its
-   * owner is /proc/version's, and it is writable only with
-   * CAP_DAC_OVERRIDE where global root is mapped. */
+  /* The child, exited and not yet reaped, is a zombie and keeps its file.
+   * Under Hermit its owner is global root (Detcore's rendering, always).
+   * Natively the owner follows the host kernel: kernels before the
+   * task_exec_state series (upstream merge 4425cd76b5e7, key commit
+   * 6b1c66c9cca9 "exec_state: relocate dumpable information") give a
+   * zombie's files to global root once the task has no memory map,
+   * while kernels with it keep the exec-time owner, so a dumpable
+   * zombie's files stay its task's. The native wrapper measures that
+   * host fact with --probe-zombie-owner and passes
+   * --native-zombie-task-owner for the second form; the Hermit form is
+   * never keyed on it. */
   siginfo_t info;
   CHECK(waitid(P_PID, (id_t)child, &info, WEXITED | WNOWAIT) == 0, "waitid: %s", strerror(errno));
   int zombie = openat(AT_FDCWD, path, O_RDONLY);
@@ -869,21 +902,48 @@ static void check_spellings(void) {
   struct stat zombie_metadata;
   stat_of("/proc/version", &global_root, "global root");
   stat_of(path, &zombie_metadata, "a zombie's file");
-  CHECK(zombie_metadata.st_uid == global_root.st_uid &&
-            zombie_metadata.st_gid == global_root.st_gid,
-        "a zombie's file is owned by %u:%u, not global root's %u:%u", zombie_metadata.st_uid,
-        zombie_metadata.st_gid, global_root.st_uid, global_root.st_gid);
-  int zombie_writes = (global_root.st_uid == 0 &&
-                       ((effective_capabilities() >> CAP_DAC_OVERRIDE) & 1))
-                          ? 0
-                          : EACCES;
+  uid_t expected_uid = native_zombie_task_owner ? geteuid() : global_root.st_uid;
+  gid_t expected_gid = native_zombie_task_owner ? getegid() : global_root.st_gid;
+  CHECK(zombie_metadata.st_uid == expected_uid && zombie_metadata.st_gid == expected_gid,
+        "a zombie's file is owned by %u:%u, not %s's %u:%u", zombie_metadata.st_uid,
+        zombie_metadata.st_gid,
+        native_zombie_task_owner ? "its task's owner" : "global root", expected_uid,
+        expected_gid);
+  /* Ownership alone grants no write access to a 0444 file. A write
+   * open checks the reader's filesystem credentials, where an
+   * effective CAP_DAC_OVERRIDE lets it succeed; access(W_OK) checks
+   * as the real user. With the setuid fixup enabled an ambient or
+   * effective-only capability does not count there; with
+   * SECURE_NO_SETUID_FIXUP set the effective set is kept as is.
+   * The two expectations are keyed separately, each on the measured
+   * credential its own syscall checks. */
+  int dac_override = (int)((effective_capabilities() >> CAP_DAC_OVERRIDE) & 1);
+  int zombie_writes = native_zombie_task_owner
+                          ? (dac_override ? 0 : EACCES)
+                          : (global_root.st_uid == 0 && dac_override) ? 0 : EACCES;
+  /* The access check installs the real credentials and then,
+   * only with the setuid fixup enabled, substitutes capabilities:
+   * real root draws on its permitted set (so real root without
+   * CAP_DAC_OVERRIDE there still gets EACCES) and a non-root real
+   * user loses its effective set. With SECURE_NO_SETUID_FIXUP set
+   * no substitution happens, so the measured effective set is the
+   * authority for either real uid (fs/open.c do_faccessat). */
+  int zombie_access = zombie_writes;
+  if (native_zombie_task_owner) {
+    int permitted_dac =
+        (int)((permitted_capabilities() >> CAP_DAC_OVERRIDE) & 1);
+    int access_dac = no_setuid_fixup()
+                           ? dac_override
+                           : ((getuid() == 0 && permitted_dac) ? 1 : 0);
+    zombie_access = access_dac ? 0 : EACCES;
+  }
   int zombie_writer = open(path, O_WRONLY);
   CHECK(zombie_writes == 0 ? zombie_writer >= 0 : (zombie_writer == -1 && errno == EACCES),
         "open O_WRONLY of a zombie's file: %d (%s)", zombie_writer, strerror(errno));
   if (zombie_writer >= 0) {
     close(zombie_writer);
   }
-  ANSWERS(access(path, W_OK), zombie_writes, "access(W_OK) of a zombie's file");
+  ANSWERS(access(path, W_OK), zombie_access, "access(W_OK) of a zombie's file");
   int status;
   CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
         "the child failed its checks (status %#x)", status);
@@ -1347,6 +1407,47 @@ static void check_after_chroot(void) {
       "inode");
 }
 
+/* The native wrapper's host-fact probe: fork a zombie outside any guest
+ * and report who owns its cgroup file, in exactly one line. */
+static int probe_zombie_owner(void) {
+  pid_t child = fork();
+  if (child == 0) {
+    _exit(0);
+  }
+  if (child < 0) {
+    fprintf(stderr, "probe: fork: %s\n", strerror(errno));
+    return 2;
+  }
+  siginfo_t info;
+  if (waitid(P_PID, (id_t)child, &info, WEXITED | WNOWAIT) != 0) {
+    fprintf(stderr, "probe: waitid: %s\n", strerror(errno));
+    return 2;
+  }
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%d/cgroup", child);
+  struct stat zombie;
+  struct stat global_root;
+  int zombie_stat = stat(path, &zombie);
+  int zombie_errno = errno;
+  int root_stat = stat("/proc/version", &global_root);
+  int status;
+  waitpid(child, &status, 0);
+  if (zombie_stat != 0 || root_stat != 0) {
+    fprintf(stderr, "probe: stat: %s\n", strerror(zombie_stat != 0 ? zombie_errno : errno));
+    return 2;
+  }
+  if (zombie.st_uid == global_root.st_uid && zombie.st_gid == global_root.st_gid) {
+    printf("zombie-owner: global-root\n");
+    return 0;
+  }
+  if (zombie.st_uid == geteuid() && zombie.st_gid == getegid()) {
+    printf("zombie-owner: task-owner\n");
+    return 0;
+  }
+  printf("zombie-owner: other %u:%u\n", zombie.st_uid, zombie.st_gid);
+  return 1;
+}
+
 int main(int argc, char** argv) {
   program = argv[0];
   pid = getpid();
@@ -1370,9 +1471,14 @@ int main(int argc, char** argv) {
     }
     return failures == 0 ? 0 : 1;
   }
+  if (argc == 2 && strcmp(argv[1], "--probe-zombie-owner") == 0) {
+    return probe_zombie_owner();
+  }
   for (; arg < argc; arg++) {
     if (strcmp(argv[arg], "--hermit") == 0) {
       hermit = 1;
+    } else if (strcmp(argv[arg], "--native-zombie-task-owner") == 0) {
+      native_zombie_task_owner = 1;
     } else if (strcmp(argv[arg], "--no-process-directories") == 0) {
       process_directories = 0;
     } else if (strcmp(argv[arg], "--chroot") == 0) {
@@ -1384,10 +1490,14 @@ int main(int argc, char** argv) {
     } else {
       fprintf(stderr,
               "usage: %s [--hermit] [--no-process-directories] [--chroot] [--relaxed] "
-              "[--relaxed-transfer]\n",
+              "[--relaxed-transfer] [--native-zombie-task-owner]\n",
               argv[0]);
       return 2;
     }
+  }
+  if (native_zombie_task_owner && hermit) {
+    fprintf(stderr, "--native-zombie-task-owner is for native runs only\n");
+    return 2;
   }
   int fd = open("/proc/self/cgroup", O_RDONLY);
   CHECK(fd >= 0, "open /proc/self/cgroup: %s", strerror(errno));

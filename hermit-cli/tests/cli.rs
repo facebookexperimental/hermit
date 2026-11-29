@@ -13322,9 +13322,37 @@ fn a_received_rendered_descriptor_is_refused_under_relaxed_threads() {
 /// under Hermit hold natively, where the file's bytes are the host's: the
 /// guest run outside Hermit. The host kernel decides this obligation, not
 /// Detcore, so it is its own test and the backends' checks do not wait on it.
+/// One relation is a measured host fact, never a kernel version string: who
+/// owns a zombie's files. Kernels with the task_exec_state series (upstream
+/// merge 4425cd76b5e7, key commit 6b1c66c9cca9) keep the exec-time owner
+/// past exit, so a dumpable zombie's files stay its task's; older kernels
+/// give them to global root. The probe forks a zombie outside any guest
+/// and records which this host does; the guest then asserts that form
+/// exactly. The Hermit runs never take the native argument: under Hermit
+/// the owner is always global root.
 #[test]
 fn rendered_process_files_hold_linuxs_relations_natively() {
-    let native = Command::new(rendered_process_files_guest())
+    let guest = rendered_process_files_guest();
+    let probe = Command::new(guest)
+        .arg("--probe-zombie-owner")
+        .output()
+        .expect("probe the host's zombie owner natively");
+    assert!(
+        probe.status.success(),
+        "zombie-owner probe failed: {probe:?}"
+    );
+    let fact = stdout(&probe);
+    let fact = fact.trim();
+    eprintln!("zombie owner host fact: {fact}");
+    let mut native = Command::new(guest);
+    match fact {
+        "zombie-owner: global-root" => {}
+        "zombie-owner: task-owner" => {
+            native.arg("--native-zombie-task-owner");
+        }
+        other => panic!("unrecognised zombie-owner host fact: {other:?}"),
+    }
+    let native = native
         .output()
         .expect("run rendered-process-files natively");
     assert!(native.status.success(), "native: {native:?}");
