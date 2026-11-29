@@ -1062,6 +1062,7 @@ mod event_tests {
     use reverie::GlobalRPC;
     use reverie::GlobalTool;
     use reverie::Pid;
+    use reverie::syscalls::SyscallArgs;
     use tokio::sync::oneshot;
     use tracing::Event;
     use tracing::Id;
@@ -1811,6 +1812,36 @@ mod event_tests {
             pairing_probe: None,
         };
         (tool, guest)
+    }
+
+    /// `unshare` answers as Linux's `ksys_unshare` does before it touches any
+    /// namespace: it validates the flags first (`check_unshare_flags`,
+    /// kernel/fork.c:3116 in v7.1.3), so a bit no unshare flag uses is
+    /// `EINVAL` whatever else the mask asks, and a mask of nothing succeeds.
+    /// Only valid flags that ask to unshare something meet the container's
+    /// refusal, `EPERM`. No answer reaches the host: this fixture panics on an
+    /// injected `unshare`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn unshare_validates_its_flags_before_the_namespace_refusal() {
+        for (flags, expected) in [
+            (0, Ok(0)),
+            (0x1, Err(Errno::EINVAL)),         // bit 0, no unshare flag
+            (0x8000_0000, Err(Errno::EINVAL)), // CLONE_IO
+            (1 << 32, Err(Errno::EINVAL)),     // above every clone flag unshare takes
+            (0x1000_0001, Err(Errno::EINVAL)), // CLONE_NEWUSER and bit 0
+            (0x0002_0000, Err(Errno::EPERM)),  // CLONE_NEWNS
+            (0x1000_0000, Err(Errno::EPERM)),  // CLONE_NEWUSER
+            (0x0010_0000, Err(Errno::EPERM)),  // UNSHARE_EMPTY_MNTNS
+        ] {
+            let (_tool, mut guest) = event_guest(FdType::Regular, None);
+            let tool = <Detcore as Tool>::new(guest.pid(), &guest.config);
+            let call = Syscall::from_raw(Sysno::unshare, SyscallArgs::new(flags, 0, 0, 0, 0, 0));
+            let result = tool
+                .handle_syscall_event(&mut guest, call)
+                .await
+                .map_err(|error| error.into_errno().expect("an errno"));
+            assert_eq!(result, expected, "unshare({flags:#x})");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

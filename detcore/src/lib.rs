@@ -762,6 +762,7 @@ use crate::resources::Permission;
 use crate::resources::ResourceID;
 use crate::scheduler::itimer_coalesce::GuestSigalrmTarget;
 use crate::syscall_classification::SyscallClassification;
+use crate::syscall_classification::UnshareAnswer;
 use crate::syscall_classification::classify_syscall;
 use crate::syscall_classification::is_credential_identity_noop_syscall;
 use crate::syscall_classification::is_futex2_enosys_syscall;
@@ -781,6 +782,7 @@ use crate::syscall_classification::is_remap_file_pages_enosys_syscall;
 use crate::syscall_classification::is_unimplemented_enosys_syscall;
 use crate::syscall_classification::is_unsupported_async_ipc_syscall;
 use crate::syscall_classification::is_zero_copy_pipe_syscall;
+use crate::syscall_classification::unshare_answer;
 use crate::syscalls::helpers::with_guest_rip;
 use crate::syscalls::helpers::with_guest_time;
 #[cfg(target_arch = "x86_64")]
@@ -7998,6 +8000,23 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // Linux their compat entry points are the same stubs).
                 SyscallClassification::Determinized if is_memory_policy_syscall(call.number()) => {
                     Err(Error::Errno(Errno::ENOSYS))
+                }
+                // `unshare` validates its flags before its refusal, as Linux's
+                // `ksys_unshare` validates them before any permission check
+                // (`check_unshare_flags`, kernel/fork.c:3116 in v7.1.3): a bit
+                // no unshare flag uses is EINVAL, and a mask of nothing
+                // succeeds, changing nothing (`unshare_answer`). Never
+                // forwarded; one answer on every backend.
+                SyscallClassification::Determinized if call.number() == Sysno::unshare => {
+                    let (_, args) = call.into_parts();
+                    match unshare_answer(args.arg0 as u64) {
+                        UnshareAnswer::NoOp => Ok(0),
+                        UnshareAnswer::Invalid => Err(Error::Errno(Errno::EINVAL)),
+                        UnshareAnswer::Refused => {
+                            syscall_histogram::mark_refused::<T, _>(guest);
+                            Err(Error::Errno(Errno::EPERM))
+                        }
+                    }
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
                 // TODO-HUMAN-REVIEW(#724): Deterministic EPERM for privileged mount
