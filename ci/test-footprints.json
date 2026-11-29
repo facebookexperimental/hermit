@@ -1109,7 +1109,8 @@
       "quick-super-setup.nextest",
       "super.build_pinned_leveldb_super_fixture",
       "super.build_release_hermit",
-      "super.build_workspace"
+      "super.build_workspace",
+      "super.musl_full_build_detcore"
     ]
   },
   "version": 2
