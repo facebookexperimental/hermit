@@ -28,6 +28,8 @@
 //! with `sha256sum`. Both files are canonical JSON ([`canonical_json`]).
 
 pub(crate) mod listing;
+pub(crate) mod objects;
+pub(crate) mod record;
 
 use detcore::Digest;
 use hermit::Error;

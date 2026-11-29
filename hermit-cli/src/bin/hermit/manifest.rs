@@ -101,6 +101,13 @@ pub(crate) const SCHEMA_V2: &str = "hermit-recording-manifest/v2";
 /// revision now.
 pub(crate) const SCHEMA_V3: &str = "hermit-recording-manifest/v3";
 
+/// The schema revision of an audited run's step record, `step.json`
+/// (`crate::app::audit::record`): the same run manifest with the execution
+/// facts (`id`, `created`) moved out to `execution.json` and a `result`
+/// added. This reader does not load one as a manifest; `hermit reproduce`
+/// checks it.
+pub(crate) const SCHEMA_V4: &str = "hermit-recording-manifest/v4";
+
 /// The manifest file's name inside its recording directory.
 pub(crate) const MANIFEST_NAME: &str = hermit::MANIFEST_NAME;
 
@@ -442,7 +449,7 @@ pub(crate) struct Image {
     pub(crate) image_id: Option<String>,
 }
 
-fn is_sha256_hex(value: &str) -> bool {
+pub(crate) fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -464,7 +471,7 @@ impl Image {
             && self.image_id == other.image_id
     }
 
-    fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         anyhow::ensure!(
             is_sha256_hex(&self.identity),
             "manifest image identity {:?} is not a lowercase SHA-256 hex digest",
@@ -728,7 +735,7 @@ pub(crate) fn checked_network_trace(
 }
 
 /// `time` as RFC 3339 in UTC with microseconds, `YYYY-MM-DDTHH:MM:SS.ffffffZ`.
-fn rfc3339_utc(time: std::time::SystemTime) -> String {
+pub(crate) fn rfc3339_utc(time: std::time::SystemTime) -> String {
     let since = time
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
@@ -785,6 +792,17 @@ pub(crate) fn write(path: &Path, manifest: &Manifest) -> Result<(), Error> {
 
 /// Parses a manifest document, refusing another `schema` and unknown keys.
 pub(crate) fn parse(text: &str) -> Result<Manifest, Error> {
+    // An audited run's step record is a v4 document, which carries no `id`
+    // or `created` and so would fail below with a field error that names
+    // neither the document nor the command that reads it.
+    if let Ok(serde_json::Value::Object(document)) = serde_json::from_str(text)
+        && document.get("schema").and_then(serde_json::Value::as_str) == Some(SCHEMA_V4)
+    {
+        anyhow::bail!(
+            "this is an audited run's step record ({SCHEMA_V4}), not a run manifest; check \
+             and rerun it with `hermit reproduce DIR`, where DIR holds the step.json"
+        );
+    }
     let manifest: Manifest =
         serde_json::from_str(text).context("the file is not a hermit manifest")?;
     anyhow::ensure!(
