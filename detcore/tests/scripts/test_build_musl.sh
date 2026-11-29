@@ -13,7 +13,7 @@ MUSL_TARBALL="$1"
 shift
 RUNNER="$*"
 # Optional: a make fragment naming a bounded subset of the build
-# (musl_subset.mk). Unset, the whole of libc builds, as the nightly tier runs it.
+# (musl_subset.make). Unset, the whole of libc builds, as the nightly tier runs it.
 MUSL_SUBSET_MAKEFILE="${MUSL_SUBSET_MAKEFILE:-}"
 
 MUSL_VER=1.2.1

@@ -318,7 +318,7 @@ export_file(
 )
 
 # The subset make fragment and its mremap probe source travel together:
-# musl_subset.mk resolves the probe beside itself
+# musl_subset.make resolves the probe beside itself
 # (MREMAP_PROBE_SRC := $(dir $(lastword $(MAKEFILE_LIST)))mremap_probe.c),
 # so the two files form one filegroup whose directory MUSL_SUBSET_MAKEFILE
 # points into.
@@ -326,11 +326,11 @@ buck_filegroup(
     name = "musl_subset",
     srcs = {
         "mremap_probe.c": "tests/scripts/mremap_probe.c",
-        "musl_subset.mk": "tests/scripts/musl_subset.mk",
+        "musl_subset.make": "tests/scripts/musl_subset.make",
     },
 )
 
-# Builds a bounded subset of Musl under Hermit (tests/scripts/musl_subset.mk):
+# Builds a bounded subset of Musl under Hermit (tests/scripts/musl_subset.make):
 # every kind of build step, process and syscall the whole libc build runs, with
 # 81 of its 2,661 compiles plus the mremap probe's compile. The whole build
 # took 5,573 s in an uncapped local dev-mode run, nine times the 600 s test
@@ -383,7 +383,7 @@ hermit_host_test(
         "--tmp=/tmp",
     ],
     env = {
-        "MUSL_SUBSET_MAKEFILE": "$(location :musl_subset)/musl_subset.mk",
+        "MUSL_SUBSET_MAKEFILE": "$(location :musl_subset)/musl_subset.make",
     },
     # Keep passing-run details (the script's /bin/time CPU lines) so the
     # enforced CPU budget can be set from CI-host-class runs.
