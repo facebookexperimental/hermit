@@ -1737,6 +1737,20 @@ run is refused by name (exit 122), and never falls back to v2:
 An explicit `--cpu-profile x86-64-v3` is refused in these cases; `auto`
 presents x86-64-v2 instead, unless the program declares x86-64-v3.
 
+One check failure is a measured property of specific Intel host classes, not
+a transient error: on Skylake-SP and Cooper Lake servers (Xeon Gold 6138 and
+Platinum 8321HC measured) and on Sapphire Rapids servers without AMX (Xeon
+Gold 6450C measured), the SSE bit (bit 1) of the XSAVE header a guest reads
+depends on whether the host saved and restored the guest's FPU state since
+the guest last initialized it, even though the register values themselves do
+not change. A guest that executes XSAVE, takes a signal, or reads its own
+xstate can therefore observe host scheduling, which no deterministic run may
+expose, and the ptrace backend cannot intercept those reads. The refusal
+names it: `XINUSE is not stable across a host FPU reload`. On these hosts
+x86-64-v3 is unavailable until a backend that intercepts the XSAVE family
+can present a canonical state image; x86-64-v2 runs, including the `auto`
+fallback, are unaffected.
+
 The guest's CPUID leaf 0xD describes the host's real XSAVE layout, because a
 guest's XSAVE runs on the host. A recording therefore binds those host facts,
 and `hermit replay` refuses a host where any of them differs.
