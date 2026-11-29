@@ -499,6 +499,7 @@ fn context(source: &Path, outcomes: &[StepOutcome], run_id: &str) -> LedgerCtx {
     );
     LedgerCtx {
         run_id: Some(run_id.to_string()),
+        repo: Ok("hermit"),
         admission_floor_evidence: None,
         admission_provenance_error: None,
         log_identity: None,

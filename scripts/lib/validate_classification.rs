@@ -1682,6 +1682,7 @@ mod ledger_tests {
         ] {
             let ctx = super::super::LedgerCtx {
                 run_id: std::env::var("E2E_RUN_ID").ok(),
+                repo: Ok("hermit"),
                 admission_floor_evidence: None,
                 admission_provenance_error: None,
                 log_identity: None,

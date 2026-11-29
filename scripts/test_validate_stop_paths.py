@@ -287,13 +287,25 @@ OUTER_VALIDATE_ENV = (
 )
 
 
+# The origin every stop-test child plants (validate.rs STOP_TEST_ORIGIN_ENV),
+# so its row's repository never depends on this checkout's own origin: this
+# file runs in forks, local-path clones and checkouts with no origin.
+STOP_TEST_ORIGIN_ENV = "VALIDATE_STOP_TEST_ORIGIN"
+MIRROR_ORIGIN = "https://github.com/rrnewton/hermit.git"
+EXPORT_ORIGIN = "git@github.com:facebookexperimental/hermit.git"
+
+
 def test_env_without_outer_validate() -> dict[str, str]:
     env = os.environ.copy()
     # These children exercise validate's stop and cleanup paths, not the outer
     # launcher's split-root or admission contract. Each case supplies the exact
-    # parent/ledger/authority inputs it owns.
+    # parent/ledger/authority inputs it owns. GITHUB_REPOSITORY is a caller's
+    # claim (GitHub Actions sets it on every run), so a case that wants one
+    # sets its own.
     for name in OUTER_VALIDATE_ENV:
         env.pop(name, None)
+    env.pop("GITHUB_REPOSITORY", None)
+    env[STOP_TEST_ORIGIN_ENV] = MIRROR_ORIGIN
     return env
 
 
@@ -651,10 +663,15 @@ def run_final_validate_status_contract() -> None:
             assert refused is should_refuse, (name, refused, should_refuse, output)
 
 
-def assert_schema5_contract(row: dict, *, admitted: bool = False) -> None:
-    """A current writer never escapes strict evidence by downgrading schema."""
+def assert_schema5_contract(
+    row: dict, *, admitted: bool = False, repo: str = "hermit"
+) -> None:
+    """A current writer never escapes strict evidence by downgrading schema.
+
+    REPO is the label the row's planted origin names (MIRROR_ORIGIN by
+    default, which the ledger spells "hermit")."""
     assert row["schema_version"] == 5, row
-    assert row["repo"] == "hermit", row
+    assert row["repo"] == repo, row
     assert row["producer"] == "hermit-validate-rs", row
     assert row["run_id"] is None, row
     assert "run_number" not in row, row
@@ -736,7 +753,7 @@ def run_signal(
             return
 
         assert rc == NO_RESULT_EXIT_CODE, (sig.name, rc, rendered)
-        assert len(rows) == 1, (sig.name, rows)
+        assert len(rows) == 1, (sig.name, rows, rendered)
         row = rows[0]
         assert_schema5_contract(row, admitted=lock_proven)
         assert row["result"] == ("fail" if prior_failure else "no_result"), row
@@ -772,9 +789,11 @@ def run_incomplete_exit() -> None:
             stderr=subprocess.STDOUT,
             check=False,
         )
-        assert process.returncode == 1, process.stdout.decode(errors="replace")
+        output = process.stdout.decode(errors="replace")
+        assert process.returncode == 1, output
+        assert ledger.exists(), ("no ledger row was written", output)
         rows = [json.loads(line) for line in ledger.read_text().splitlines()]
-        assert len(rows) == 1, rows
+        assert len(rows) == 1, (rows, output)
         row = rows[0]
         assert_schema5_contract(row)
         # An ordinary early exit is not an operator stop. It remains a raw
@@ -784,6 +803,68 @@ def run_incomplete_exit() -> None:
         assert row["validation_complete"] is False, row
         assert row["product_result_node_count"] == 2, row
         assert row["interruption_signal"] is None, row
+
+
+REFUSED_ROW = "validate: ERROR: refusing a ledger row that cannot name its repository: "
+
+
+def run_repository_identity_cases() -> None:
+    """The row names the repository its origin names, or no row is written.
+
+    Each case plants the seam's origin (and, for one, a GITHUB_REPOSITORY
+    claim), so the cases hold in any checkout. A refused row is named in the
+    child's output and leaves no ledger line.
+    """
+    cases = (
+        ("mirror", MIRROR_ORIGIN, None, "hermit", None),
+        ("export", EXPORT_ORIGIN, None, "facebookexperimental/hermit", None),
+        ("agreeing claim", EXPORT_ORIGIN, "facebookexperimental/hermit",
+         "facebookexperimental/hermit", None),
+        ("contradicting claim", MIRROR_ORIGIN, "facebookexperimental/hermit", None,
+         'GITHUB_REPOSITORY="facebookexperimental/hermit" contradicts the checkout\'s '
+         'origin remote "https://github.com/rrnewton/hermit.git", which is rrnewton/hermit'),
+        ("fork", "https://x-access-token:s3cret@github.com/someone/hermit.git", None, None,
+         'the checkout\'s origin remote is "https://***@github.com/someone/hermit.git", '
+         "which is neither"),
+        ("schemeless fork token", "x-access-token:s3cret@github.com/someone/hermit.git",
+         None, None,
+         'the checkout\'s origin remote is "***@github.com/someone/hermit.git", '
+         "which is neither"),
+        ("local path", "/home/user/hermit", None, None,
+         'the checkout\'s origin remote is "/home/user/hermit", which is neither'),
+    )
+    for name, origin, claim, repo, refusal in cases:
+        with tempfile.TemporaryDirectory(prefix="validate-stop-repository-") as tmp:
+            tmpdir = Path(tmp)
+            ledger = tmpdir / "ledger.jsonl"
+            env = stop_test_env(tmpdir, ledger)
+            env.update(VALIDATE_STOP_TEST_EXIT_EARLY="1")
+            env[STOP_TEST_ORIGIN_ENV] = origin
+            if claim is not None:
+                env["GITHUB_REPOSITORY"] = claim
+            process = subprocess.run(
+                [str(VALIDATE), "full"],
+                cwd=ROOT,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            output = process.stdout.decode(errors="replace")
+            assert process.returncode == 1, (name, output)
+            rows = (
+                [json.loads(line) for line in ledger.read_text().splitlines()]
+                if ledger.exists()
+                else []
+            )
+            assert "s3cret" not in output, (name, output)
+            if refusal is None:
+                assert len(rows) == 1, (name, rows, output)
+                assert_schema5_contract(rows[0], repo=repo)
+                assert REFUSED_ROW not in output, (name, output)
+            else:
+                assert rows == [], (name, rows, output)
+                assert REFUSED_ROW + refusal in output, (name, output)
 
 
 def run_off_record_incomplete_exit() -> None:
@@ -809,7 +890,19 @@ def run_off_record_incomplete_exit() -> None:
 
 
 def run_canonical_adapter_contract(*, refuse: bool) -> None:
-    """Production-shaped writes use the parent adapter, never a raw shadow."""
+    """Production-shaped writes use the parent adapter, never a raw shadow.
+
+    The accept arm writes a row of each repository label, the mirror's and the
+    export's, and reads each back through the parent's canonical reader."""
+    if refuse:
+        canonical_adapter_case(refuse=True, origin=MIRROR_ORIGIN, repo="hermit")
+        return
+    for origin, repo in ((MIRROR_ORIGIN, "hermit"),
+                         (EXPORT_ORIGIN, "facebookexperimental/hermit")):
+        canonical_adapter_case(refuse=False, origin=origin, repo=repo)
+
+
+def canonical_adapter_case(*, refuse: bool, origin: str, repo: str) -> None:
     with tempfile.TemporaryDirectory(prefix="validate-canonical-adapter-") as tmp:
         tmpdir = Path(tmp)
         canonical_root = tmpdir / "canonical-root"
@@ -850,6 +943,7 @@ def run_canonical_adapter_contract(*, refuse: bool) -> None:
             VALIDATE_STOP_TEST_EXIT_EARLY="1",
             TMPDIR=str(tmpdir),
         )
+        env[STOP_TEST_ORIGIN_ENV] = origin
         env.pop("HERMIT_VALIDATE_LEDGER", None)
         process = subprocess.run(
             [str(VALIDATE), "full"],
@@ -871,7 +965,7 @@ def run_canonical_adapter_contract(*, refuse: bool) -> None:
         )
         retained_bytes = retained[0].read_bytes()
         retained_row = json.loads(retained_bytes)
-        assert_schema5_contract(retained_row)
+        assert_schema5_contract(retained_row, repo=repo)
         assert retained[0].parent.name == retained_row["record_id"], retained_row
         assert retained_row["checks"] == 2, retained_row
         assert retained_row["validation_complete"] is False, retained_row
@@ -938,7 +1032,7 @@ def run_canonical_adapter_contract(*, refuse: bool) -> None:
             assert len(events) == 1, events
             assert events[0]["schema"] == "validate-ledger/v1", events[0]
             row = events[0]["legacy_row"]
-            assert_schema5_contract(row)
+            assert_schema5_contract(row, repo=repo)
             # The adapter may enrich the row. Its producer identity and outcome
             # must still agree with the exact bytes retained before invocation.
             for field in (
@@ -954,6 +1048,24 @@ def run_canonical_adapter_contract(*, refuse: bool) -> None:
                 "repo",
             ):
                 assert retained_row[field] == row[field], (field, retained_row, row)
+            # The parent's canonical reader (the adapter validate-status reads
+            # through) finds the row under its label, from the same root.
+            reader = subprocess.run(
+                [sys.executable, str(parent / "ci-hub" / "ledger" / "validate_rows.py"),
+                 "rows", "--preserve-admission"],
+                cwd=canonical_root,
+                env={**env, "PYTHONDONTWRITEBYTECODE": "1"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert reader.returncode == 0, (reader.stdout, reader.stderr)
+            read_back = [
+                json.loads(line) for line in reader.stdout.splitlines() if line.strip()
+            ]
+            matching = [r for r in read_back if r.get("record_id") == row["record_id"]]
+            assert len(matching) == 1, (read_back, reader.stderr)
+            assert matching[0]["repo"] == repo, matching[0]
 
 
 def run_canonical_history_root_refusals() -> None:
@@ -1120,6 +1232,7 @@ def main(argv: list[str] | None = None) -> None:
     if signal_unevaluated is not None:
         unevaluated.append(signal_unevaluated)
     run_off_record_incomplete_exit()
+    run_repository_identity_cases()
     # ⚠️ SKIP ONLY WHAT CANNOT BE EVALUATED, AND KEEP GOING.
     # An earlier version let NoParentAdapter propagate out of main(), which
     # abandoned the four steps below it -- refuse=True, the cleanup race and the
@@ -1206,6 +1319,8 @@ def main(argv: list[str] | None = None) -> None:
             else "signal stop paths NOT EVALUATED (validate declined to start); "
         )
         + adapter_summary
+        + "the row's repository is its planted origin's, and a contradicting claim "
+        "or an origin naming neither repository writes no row; "
         + "cleanup is signal-atomic"
     )
 
@@ -1235,9 +1350,10 @@ def run_accept_arm_only() -> None:
     assert not leaked, f"stop-path test residue: {leaked}"
     print(
         "PASS: canonical adapter accept arm: the dev-hermit parent adapter under "
-        f"{find_parent_adapter()} accepted one production-shaped schema-5 write into "
-        "its stop-test spool and left the retired raw shadow and the published "
-        "ledger untouched"
+        f"{find_parent_adapter()} accepted a production-shaped schema-5 write of each "
+        "repository label (hermit, facebookexperimental/hermit) into its stop-test "
+        "spool, its canonical reader read each back under that label, and the "
+        "retired raw shadow and the published ledger stayed untouched"
     )
 
 

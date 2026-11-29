@@ -1258,10 +1258,6 @@ mod e2e_payload_identity_tests {
             .unwrap_or_else(|error| panic!("cannot read {relative}: {error}"))
     }
 
-    /// The GitHub export ShipIt publishes, whose commits do not carry the files
-    /// it strips; see `stripped_from_export`.
-    const EXPORT_REPOSITORY: &str = "facebookexperimental/hermit";
-
     /// Whether the checkout at `root` does not carry `relative`, as
     /// `ci/checkout-carries.sh` in the tool root, `tool_root`, decides: the one
     /// shared rule, which skips only a path the export has never carried, absent
@@ -3636,6 +3632,473 @@ fn assert_submodule_fixture_source(
     }
 
     Ok(())
+}
+
+/// The GitHub export ShipIt publishes, whose commits do not carry the files
+/// it strips; see `stripped_from_export`. The parent's ledger names its rows
+/// by this repository itself.
+const EXPORT_REPOSITORY: &str = "facebookexperimental/hermit";
+
+/// Hermit's GitHub mirror. The parent's ledger names its rows by the legacy
+/// spelling "hermit".
+const MIRROR_REPOSITORY: &str = "rrnewton/hermit";
+
+/// The origin a stop-path test plants for the stop-test seam's row
+/// ([`stop_test_ledger_repository`]).
+const STOP_TEST_ORIGIN_ENV: &str = "VALIDATE_STOP_TEST_ORIGIN";
+
+/// The `owner/repo` a github.com remote URL names. It accepts the spellings
+/// git uses for one repository: the https, http, ssh:// and scp-like
+/// (`git@host:path`) transports, user info, a port, a `.git` suffix and
+/// trailing slashes; the host compares without case. Owner and repository
+/// compare exactly, so a case variant of either, `www.github.com`, another
+/// host, a local path, or a path that is not `owner/repo` is `None`: refused,
+/// never guessed.
+fn github_repository_of_url(url: &str) -> Option<String> {
+    let text = url.trim().trim_end_matches('/');
+    let (host, path) = match text.split_once("://") {
+        Some((scheme, rest)) => {
+            if !["https", "http", "ssh"]
+                .iter()
+                .any(|known| scheme.eq_ignore_ascii_case(known))
+            {
+                return None;
+            }
+            rest.split_once('/')?
+        }
+        None => {
+            let (host, path) = text.split_once(':')?;
+            if host.contains('/') {
+                return None;
+            }
+            (host, path)
+        }
+    };
+    let host = host.rsplit('@').next()?.split(':').next()?;
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, repo) = path.split_once('/')?;
+    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+/// URL with its credentials redacted, so a token in a remote URL never
+/// reaches a message. Fails closed: user information (everything before the
+/// last `@`), and any query or fragment, are dropped or replaced by `***`,
+/// in scheme and schemeless spellings alike; a URL with none of those is
+/// returned trimmed and otherwise unchanged. An `@` in a path is
+/// over-redacted, never under-redacted.
+fn redact_userinfo(url: &str) -> String {
+    fn cut_query(text: &str) -> String {
+        match text.find(['?', '#']) {
+            Some(at) => format!("{}?***", &text[..at]),
+            None => text.to_string(),
+        }
+    }
+    let text = url.trim();
+    if let Some((scheme, rest)) = text.split_once("://") {
+        return match rest.rsplit_once('@') {
+            Some((_, host_and_path)) => {
+                format!("{scheme}://***@{}", cut_query(host_and_path))
+            }
+            None => cut_query(text),
+        };
+    }
+    match text.split_once(':') {
+        Some((user_host, _)) if !user_host.contains('/') => match text.rsplit_once('@') {
+            Some((_, host_and_path)) => format!("***@{}", cut_query(host_and_path)),
+            None => cut_query(text),
+        },
+        _ => cut_query(text),
+    }
+}
+
+/// The repository a ledger row names: "facebookexperimental/hermit" for the
+/// export, "hermit" for the rrnewton/hermit mirror.
+///
+/// The checkout's `origin` remote decides, because it is what the checkout is
+/// a clone of, whoever made it: a hand-made clone of the export has no
+/// GITHUB_REPOSITORY, and the parent's launcher already refuses an export
+/// source whose origin is not the export. GITHUB_REPOSITORY is a caller's
+/// claim (the launcher sets it for export runs, GitHub Actions for every
+/// run), so when it is set and not empty it must name the same repository.
+/// Any other origin, or none, is refused by name, because the parent's
+/// readers count a row as evidence for exactly the repository it names. The
+/// front door refuses such a run under the dev-hermit parent before any work;
+/// the ledger writer refuses its row everywhere else, so a standalone run
+/// whose origin is a fork or a local path also keeps no local row.
+fn ledger_repository(
+    origin: Option<&str>,
+    github_repository: Option<&str>,
+) -> Result<&'static str, String> {
+    let (label, identity) = match origin.and_then(github_repository_of_url).as_deref() {
+        Some(EXPORT_REPOSITORY) => (EXPORT_REPOSITORY, EXPORT_REPOSITORY),
+        Some(MIRROR_REPOSITORY) => ("hermit", MIRROR_REPOSITORY),
+        _ => {
+            return Err(format!(
+                "the checkout's origin remote is {}, which is neither \
+                 https://github.com/{MIRROR_REPOSITORY} nor \
+                 https://github.com/{EXPORT_REPOSITORY}, so a ledger row cannot \
+                 name the repository this run validates",
+                origin.map_or_else(
+                    || "absent".to_string(),
+                    |url| format!("{:?}", redact_userinfo(url))
+                )
+            ));
+        }
+    };
+    match github_repository.filter(|claimed| !claimed.is_empty()) {
+        Some(claimed) if claimed != identity => Err(format!(
+            "GITHUB_REPOSITORY={claimed:?} contradicts the checkout's origin remote \
+             {:?}, which is {identity}",
+            redact_userinfo(origin.unwrap_or_default())
+        )),
+        _ => Ok(label),
+    }
+}
+
+/// This process's GITHUB_REPOSITORY, the caller's claim.
+fn github_repository_claim() -> Option<String> {
+    std::env::var("GITHUB_REPOSITORY").ok()
+}
+
+/// The repository this run's row names, read once when the run starts:
+/// [`ledger_repository`] for the checkout at ROOT and this process's
+/// GITHUB_REPOSITORY. The run carries the result to its row
+/// (`LedgerCtx::repo`), so the row names exactly what the front door checked,
+/// and git failing later cannot drop the run's row.
+fn validated_ledger_repository(root: &Path) -> Result<&'static str, String> {
+    ledger_repository_at(caller_git(), root, github_repository_claim().as_deref())
+}
+
+/// The stop-test seam's identity, read once when the seam starts. Its origin
+/// is the one the stop-path test plants in VALIDATE_STOP_TEST_ORIGIN, so the
+/// seam tests the stop paths, not the checkout's own origin
+/// (scripts/test_validate_stop_paths.py runs in forks, local-path clones and
+/// checkouts without an origin); without it, the checkout's, as a run reads
+/// it.
+fn stop_test_ledger_repository(root: &Path) -> Result<&'static str, String> {
+    stop_test_ledger_repository_from(
+        std::env::var(STOP_TEST_ORIGIN_ENV).ok().as_deref(),
+        github_repository_claim().as_deref(),
+        root,
+    )
+}
+
+fn stop_test_ledger_repository_from(
+    planted_origin: Option<&str>,
+    github_repository: Option<&str>,
+    root: &Path,
+) -> Result<&'static str, String> {
+    match planted_origin {
+        Some(origin) => ledger_repository(Some(origin), github_repository),
+        None => ledger_repository_at(caller_git(), root, github_repository),
+    }
+}
+
+/// [`ledger_repository`] for the checkout at ROOT, whose origin GIT reads
+/// (`git remote get-url origin`), and the claimed GITHUB_REPOSITORY. When git
+/// cannot answer, the refusal carries git's own message: no such remote, not a
+/// repository, dubious ownership and a malformed config are different faults.
+fn ledger_repository_at(
+    mut git: Command,
+    root: &Path,
+    github_repository: Option<&str>,
+) -> Result<&'static str, String> {
+    let output = git
+        .arg("-C")
+        .arg(root)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .map_err(|error| {
+            format!(
+                "cannot read the checkout's origin remote: cannot run `git remote get-url \
+                 origin` in {}: {error}",
+                root.display()
+            )
+        })?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!(
+            "cannot read the checkout's origin remote: `git remote get-url origin` in {} \
+             exited {}: {}",
+            root.display(),
+            output.status,
+            if message.is_empty() {
+                "(no message)"
+            } else {
+                message.as_str()
+            }
+        ));
+    }
+    let origin = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    ledger_repository(
+        (!origin.is_empty()).then_some(origin.as_str()),
+        github_repository,
+    )
+}
+
+/// The front door's refusal of a run whose ledger row cannot name its
+/// repository (IDENTITY is an error), else None.
+fn repository_front_door_refusal(
+    identity: &Result<&'static str, String>,
+    profile: &str,
+) -> Option<RunSummary> {
+    let refusal = identity.as_ref().err()?;
+    eprintln!("validate: REFUSED: {refusal}");
+    Some(RunSummary::refused(
+        2,
+        profile,
+        "the ledger row's repository identity",
+        vec![refusal.clone()],
+    ))
+}
+
+#[cfg(test)]
+mod ledger_repository_tests {
+    use super::*;
+
+    #[test]
+    fn the_spellings_of_a_github_remote_name_its_owner_and_repository() {
+        for url in [
+            "https://github.com/facebookexperimental/hermit",
+            "http://github.com/facebookexperimental/hermit",
+            "https://github.com/facebookexperimental/hermit.git",
+            "https://github.com/facebookexperimental/hermit/",
+            "https://user@GitHub.com/facebookexperimental/hermit.git",
+            "ssh://git@github.com/facebookexperimental/hermit.git",
+            "ssh://git@github.com:22/facebookexperimental/hermit",
+            "git@github.com:facebookexperimental/hermit.git",
+            " git@github.com:facebookexperimental/hermit \n",
+        ] {
+            assert_eq!(
+                Some("facebookexperimental/hermit".to_string()),
+                github_repository_of_url(url),
+                "{url:?}"
+            );
+        }
+        for url in [
+            "",
+            "/home/user/hermit",
+            "../hermit",
+            "file:///home/user/hermit",
+            "github.com/facebookexperimental/hermit",
+            "https://www.github.com/facebookexperimental/hermit",
+            "https://gitlab.com/facebookexperimental/hermit",
+            "https://github.com.evil/facebookexperimental/hermit",
+            "https://github.com/facebookexperimental",
+            "https://github.com/facebookexperimental/hermit/extra",
+            "https://github.com//hermit",
+            "foo://github.com/facebookexperimental/hermit",
+            "git://github.com/facebookexperimental/hermit",
+            "https://github.com/facebookexperimental/hermit/.git",
+        ] {
+            assert_eq!(None, github_repository_of_url(url), "{url:?}");
+        }
+        // A case variant names a repository; ledger_repository refuses it.
+        assert_eq!(
+            Some("FacebookExperimental/hermit".to_string()),
+            github_repository_of_url("https://github.com/FacebookExperimental/hermit")
+        );
+    }
+
+    #[test]
+    fn the_origin_names_the_row_and_a_claim_must_agree_with_it() {
+        let export = Some("https://github.com/facebookexperimental/hermit.git");
+        let mirror = Some("git@github.com:rrnewton/hermit.git");
+        // By hand, with no claim: the origin alone names the row.
+        assert_eq!(Ok(EXPORT_REPOSITORY), ledger_repository(export, None));
+        assert_eq!(Ok("hermit"), ledger_repository(mirror, None));
+        assert_eq!(Ok("hermit"), ledger_repository(mirror, Some("")));
+        // A claim that agrees, as the launcher and GitHub Actions make it.
+        assert_eq!(
+            Ok(EXPORT_REPOSITORY),
+            ledger_repository(export, Some(EXPORT_REPOSITORY))
+        );
+        assert_eq!(
+            Ok("hermit"),
+            ledger_repository(mirror, Some(MIRROR_REPOSITORY))
+        );
+        // A claim that contradicts the origin, either way, is refused.
+        for (origin, claim) in [
+            (export, MIRROR_REPOSITORY),
+            (mirror, EXPORT_REPOSITORY),
+            (mirror, "hermit"),
+            (export, "FacebookExperimental/hermit"),
+        ] {
+            let error = ledger_repository(origin, Some(claim)).unwrap_err();
+            assert!(
+                error.starts_with(&format!("GITHUB_REPOSITORY={claim:?} contradicts")),
+                "{error}"
+            );
+        }
+        // An origin that is neither repository, or none, names no row,
+        // whatever is claimed.
+        for origin in [
+            None,
+            Some("/home/user/hermit"),
+            Some("https://github.com/someone/hermit"),
+            Some("https://github.com/FacebookExperimental/hermit"),
+        ] {
+            for claim in [None, Some(EXPORT_REPOSITORY), Some(MIRROR_REPOSITORY)] {
+                let error = ledger_repository(origin, claim).unwrap_err();
+                assert!(
+                    error.contains("is neither https://github.com/rrnewton/hermit"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_never_echoes_user_information() {
+        for (url, redacted) in [
+            (
+                "https://x-access-token:s3cret@gitlab.com/x/y",
+                "https://***@gitlab.com/x/y",
+            ),
+            ("ssh://git@host:22/p", "ssh://***@host:22/p"),
+            ("git@github.com:a/b", "***@github.com:a/b"),
+            ("https://github.com/a/b", "https://github.com/a/b"),
+            ("/srv/user@host/hermit", "/srv/user@host/hermit"),
+            ("https://u:pa/ss@github.com/x", "https://***@github.com/x"),
+            ("https://u:p?w#d@host/x", "https://***@host/x"),
+            ("https://host/path@x/y", "https://***@x/y"),
+            (
+                "x-access-token:ghp_SECRET@github.com/rrnewton/hermit",
+                "***@github.com/rrnewton/hermit",
+            ),
+            (
+                "https://github.com/x/y?token=s3cret",
+                "https://github.com/x/y?***",
+            ),
+            (
+                "https://github.com/x/y#s3cret",
+                "https://github.com/x/y?***",
+            ),
+            ("git@github.com:a/b?token=s3cret", "***@github.com:a/b?***"),
+        ] {
+            assert_eq!(redacted, redact_userinfo(url), "{url}");
+        }
+        let neither =
+            ledger_repository(Some("https://user:s3cret@gitlab.com/x/hermit"), None).unwrap_err();
+        let malformed =
+            ledger_repository(Some("https://user:s3/cret@github.com/x/hermit"), None).unwrap_err();
+        assert!(!malformed.contains("s3/cret"), "{malformed}");
+        let contradiction = ledger_repository(
+            Some("https://x-access-token:s3cret@github.com/rrnewton/hermit.git"),
+            Some(EXPORT_REPOSITORY),
+        )
+        .unwrap_err();
+        let schemeless = ledger_repository(
+            Some("x-access-token:s3cret@github.com/someone/hermit"),
+            None,
+        )
+        .unwrap_err();
+        for error in [neither, contradiction, schemeless] {
+            assert!(!error.contains("s3cret"), "{error}");
+            assert!(error.contains("***@"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_origin_is_read_from_the_checkout_and_git_faults_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        // The same answer wherever TMPDIR is, even inside a checkout (git must
+        // not find an enclosing repository), and in git's own words (C locale).
+        let scratch = || {
+            let mut git = scratch_git();
+            git.env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
+                .env("LC_ALL", "C")
+                .env("LANG", "C");
+            git
+        };
+        let read = |claim| ledger_repository_at(scratch(), dir.path(), claim);
+        let error = read(None).unwrap_err();
+        assert!(
+            error.starts_with("cannot read the checkout's origin remote"),
+            "{error}"
+        );
+        assert!(error.contains("not a git repository"), "{error}");
+        let git = |args: &[&str]| {
+            let status = scratch()
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "--quiet"]);
+        let error = read(None).unwrap_err();
+        assert!(error.contains("No such remote 'origin'"), "{error}");
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/facebookexperimental/hermit",
+        ]);
+        assert_eq!(Ok(EXPORT_REPOSITORY), read(None));
+        git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/rrnewton/hermit.git",
+        ]);
+        assert_eq!(Ok("hermit"), read(None));
+        assert!(read(Some(EXPORT_REPOSITORY)).is_err());
+    }
+
+    #[test]
+    fn the_stop_seam_labels_its_row_from_the_planted_origin_alone() {
+        // No checkout here: a planted origin is the only origin read.
+        let nowhere = Path::new("/nonexistent/validate-stop-seam-root");
+        assert_eq!(
+            Ok(EXPORT_REPOSITORY),
+            stop_test_ledger_repository_from(
+                Some("https://github.com/facebookexperimental/hermit"),
+                None,
+                nowhere
+            )
+        );
+        assert!(
+            stop_test_ledger_repository_from(
+                Some("https://github.com/rrnewton/hermit"),
+                Some("someone/else"),
+                nowhere
+            )
+            .unwrap_err()
+            .contains("contradicts")
+        );
+        // Without one, the seam reads its checkout, as a run does.
+        assert!(
+            stop_test_ledger_repository_from(None, None, nowhere)
+                .unwrap_err()
+                .starts_with("cannot read the checkout's origin remote")
+        );
+    }
+
+    #[test]
+    fn the_front_door_refuses_only_a_run_whose_row_cannot_name_its_repository() {
+        assert!(repository_front_door_refusal(&Ok("hermit"), "full").is_none());
+        let summary =
+            repository_front_door_refusal(&Err("planted identity fault".into()), "full").unwrap();
+        // A refusal is COULD_NOT_RUN (exit 75), as every front-door refusal is.
+        assert_eq!(summary.exit_code, 75);
+        assert!(matches!(summary.verdict, Verdict::Refused));
+        assert_eq!(
+            summary.detail,
+            vec![
+                "refused by: the ledger row's repository identity".to_string(),
+                "planted identity fault".to_string(),
+            ]
+        );
+    }
 }
 
 // Keep the development overlay and its staged population identical by using
@@ -26729,6 +27192,9 @@ fn timed_out_nodes(outcomes: &[StepOutcome]) -> Vec<String> {
 
 struct LedgerCtx {
     run_id: Option<String>,
+    /// The row's `repo`: [`validated_ledger_repository`], or why it cannot be
+    /// named, in which case no row is written.
+    repo: Result<&'static str, String>,
     admission_floor_evidence: Option<hermit_manifest_plan::ledger::AdmissionEvidence>,
     admission_provenance_error: Option<String>,
     log_identity: Option<hermit_manifest_plan::ledger::WorkspaceLocatorV2>,
@@ -30907,6 +31373,15 @@ fn write_ledger_with_snapshot(
         cell_results,
         cumulative_evidence,
     } = publication;
+    let repo = match &ctx.repo {
+        Ok(repo) => *repo,
+        Err(error) => {
+            eprintln!(
+                "validate: ERROR: refusing a ledger row that cannot name its repository: {error}"
+            );
+            return None;
+        }
+    };
     let (coverage_schema, coverage) = ledger_schema_and_coverage(coverage);
     let ledger_schema = ledger_schema_version(coverage_schema, cell_results);
     // `gate_records` counts typed scheduler outcomes, including an explicit
@@ -31026,7 +31501,7 @@ fn write_ledger_with_snapshot(
     let run_id = ctx.run_id.as_deref();
     let mut record = serde_json::json!({
         "schema_version": ledger_schema,
-        "repo": "hermit",
+        "repo": repo,
         "producer": LEDGER_PRODUCER,
         "admission": ctx.admission,
         // Immutable-row identity. `corrects` is null here; a correcting row
@@ -33963,6 +34438,8 @@ fn run(
         );
     }
     let mut admitted_context = None;
+    // Read once, here, and carried to the run's row (LedgerCtx::repo).
+    let row_repository = validated_ledger_repository(&root);
     let ci_hub_dir_present = tool_root
         .as_ref()
         .is_some_and(|candidate| candidate.join("ci-hub").is_dir());
@@ -33977,6 +34454,12 @@ fn run(
         let tool_root = tool_root
             .as_deref()
             .expect("front-door predicate requires an executable tool root");
+        // A run past this door may write a canonical ledger row, which must
+        // name the repository it validates; refuse before any work if it
+        // cannot. (A nested payload passes the same door and writes no row.)
+        if let Some(refusal) = repository_front_door_refusal(&row_repository, &profile_name) {
+            return refusal;
+        }
         let commit = git_sha();
         let host = short_hostname();
         let ci_hub_launcher_available = tool_root.join("ci-hub/ci-hub").is_file();
@@ -35551,6 +36034,7 @@ fn run(
     }
     let ctx = LedgerCtx {
         run_id: Some(run_id),
+        repo: row_repository.clone(),
         admission_floor_evidence,
         admission_provenance_error,
         log_identity,
@@ -36426,6 +36910,7 @@ fn stop_test_seam(
 ) -> RunSummary {
     let started_at = utc_now();
     let started = std::time::Instant::now();
+    let seam_repository = stop_test_ledger_repository(root);
     let prior_failure = env_flag("VALIDATE_STOP_TEST_PRIOR_FAILURE", "1");
     let synth = |name: &str, ok: bool| StepOutcome {
         tag: name.to_string(),
@@ -36487,6 +36972,7 @@ fn stop_test_seam(
     let lock_admitted = validate_lock_fixture_admission(tool_root, &commit, &host).is_ok();
     let ctx = LedgerCtx {
         run_id: std::env::var("E2E_RUN_ID").ok(),
+        repo: seam_repository,
         admission_floor_evidence: None,
         admission_provenance_error: None,
         log_identity: None,
@@ -41197,6 +41683,47 @@ mod scorecard_cutover_tests {
         );
     }
 
+    #[test]
+    fn the_writer_refuses_a_row_that_cannot_name_its_repository() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = context(
+            temp.path(),
+            "full",
+            "repository-refusal-fixture",
+            HEAD.into(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        );
+        let ledger = temp.path().join("rows.jsonl");
+        let write = |ctx: &LedgerCtx| {
+            write_ledger(
+                &ledger,
+                ctx,
+                &[],
+                &[],
+                &[],
+                &[],
+                &BTreeSet::new(),
+                0.0,
+                75,
+                "",
+                false,
+                serde_json::json!({}),
+                None,
+                None,
+            )
+        };
+        ctx.repo = Err("planted identity fault".into());
+        assert!(write(&ctx).is_none());
+        assert!(!ledger.exists(), "a refused row must leave no ledger file");
+        // CONTROL: the same context naming its repository writes that label.
+        ctx.repo = Ok(EXPORT_REPOSITORY);
+        let row = write(&ctx).unwrap();
+        assert_eq!(row["repo"], EXPORT_REPOSITORY);
+        let retained: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger).unwrap()).unwrap();
+        assert_eq!(retained["repo"], EXPORT_REPOSITORY);
+    }
+
     fn frozen_writer_row(selection_mode: &str) -> serde_json::Value {
         let temp = tempfile::tempdir().unwrap();
         let mut ctx = context(
@@ -41857,6 +42384,7 @@ with (root/'calls.jsonl').open('a') as out:
     ) -> LedgerCtx {
         LedgerCtx {
             run_id: Some(run_id.into()),
+            repo: Ok("hermit"),
             admission_floor_evidence: None,
             admission_provenance_error: None,
             log_identity: None,
