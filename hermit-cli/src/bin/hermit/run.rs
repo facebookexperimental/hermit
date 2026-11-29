@@ -17555,7 +17555,10 @@ impl RunOpts {
     /// reference: tags and IDs can name the same content through different
     /// spellings.
     fn materialize_image_rootfs(&self, image_ref: &str) -> Result<PathBuf, Error> {
-        let materialized = crate::app::image::materialize_rootfs(image_ref)?;
+        let materialized = crate::app::image::materialize_rootfs(
+            image_ref,
+            crate::app::image::RootfsVariant::Plain,
+        )?;
         crate::app::image::ensure_materialized_identity_matches(
             image_ref,
             self.manifest_image.as_ref(),
