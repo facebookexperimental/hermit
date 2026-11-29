@@ -79,8 +79,25 @@
 //                      offset 2 to offset 1 through a second, write-only
 //                      descriptor: the copy overwrites its own input. Linux leaves "1ZQWKK",
 //                      so the copy wrote "ZQWK".
-//   overlap-fwd FILE   The same from offset 0 to offset 2. Linux leaves
-//                      "121212", so the copy wrote "1212".
+//   overlap-fwd FILE   The same from offset 0 to offset 2. What Linux writes
+//                      depends on the CPU: the kernel copies the file's page
+//                      onto itself with memcpy, a byte-forward `rep movsb` on
+//                      a CPU with FSRM ("121212", so the copy wrote "1212"),
+//                      and a copy that loads before it stores without FSRM
+//                      ("1212ZQ", so the copy wrote "12ZQ", the bytes as they
+//                      were before the copy).
+//   overlap-block FILE Create FILE holding 512 bytes whose byte i is
+//                      (i * 131 + 7) mod 256, then copy 96 bytes from offset
+//                      0x70 to offset 0x90 the same way. Both kernel copies
+//                      are byte-forward here: without FSRM, memcpy picks its
+//                      forward loop by a SIGNED compare of the low address
+//                      bytes (0x70 against 0x90 reads as 112 against -112),
+//                      and its 32-byte blocks equal the copy's distance. So
+//                      the copy wrote bytes 0x70-0x8f three times, which
+//                      differ from the bytes before the copy from byte 32 on.
+//   overlap-setup MODE FILE
+//                      Create FILE holding the overlap mode MODE's starting
+//                      bytes and copy nothing, so a caller can read them.
 // The overlap modes print no file contents, so the copied bytes reach the
 // recording only through the sendfile event, and FILE's contents are built at
 // run time, so they are not in this program's image either.
@@ -102,8 +119,12 @@ static ssize_t copy(int out, int in, off_t* offset, size_t count, const char** p
   if (copied >= 0 || (errno != ENOSYS && errno != EINVAL)) {
     return copied;
   }
-  char buf[16];
+  char buf[128];
   *path = "read";
+  if (count > sizeof(buf)) {
+    errno = E2BIG;
+    return -1;
+  }
   copied = offset ? pread(in, buf, count, *offset) : read(in, buf, count);
   if (copied > 0 && write(out, buf, (size_t)copied) != copied) {
     return -1;
@@ -153,26 +174,67 @@ static void print_out(int out) {
   printf(" out \"%s\"\n", held);
 }
 
-// Creates FILE holding "12ZQWK" and copies 4 bytes from offset `from` to
-// offset `to` of it through two descriptors.
-static int overlap(const char* mode, const char* name, off_t from, off_t to) {
-  static const int text[] = {'1', '2', 'Z', 'Q', 'W', 'K'};
-  char bytes[6];
-  for (int i = 0; i < 6; i++) {
-    bytes[i] = (char)text[i];
+enum overlap_text { TEXT_12ZQWK, TEXT_PATTERN };
+
+// An overlap mode: FILE's starting bytes and length, and the copy within it.
+struct overlap_geometry {
+  const char* mode;
+  enum overlap_text text;
+  size_t size;
+  off_t from;
+  off_t to;
+  size_t count;
+};
+
+#define OVERLAP_MAX_SIZE 512
+
+static const struct overlap_geometry overlap_geometries[] = {
+    {"overlap-back", TEXT_12ZQWK, 6, 2, 1, 4},
+    {"overlap-fwd", TEXT_12ZQWK, 6, 0, 2, 4},
+    {"overlap-block", TEXT_PATTERN, OVERLAP_MAX_SIZE, 0x70, 0x90, 96},
+};
+
+static const struct overlap_geometry* overlap_geometry_of(const char* mode) {
+  for (size_t i = 0; i < sizeof(overlap_geometries) / sizeof(overlap_geometries[0]); i++) {
+    if (!strcmp(mode, overlap_geometries[i].mode)) {
+      return &overlap_geometries[i];
+    }
   }
+  return NULL;
+}
+
+// The mode's starting bytes, built at run time: "12ZQWK", or bytes whose byte
+// i is (i * 131 + 7) mod 256, which repeat only after 256 bytes.
+static void overlap_bytes(const struct overlap_geometry* geometry, unsigned char* bytes) {
+  static const int text[] = {'1', '2', 'Z', 'Q', 'W', 'K'};
+  for (size_t i = 0; i < geometry->size; i++) {
+    bytes[i] = geometry->text == TEXT_12ZQWK ? (unsigned char)text[i] : (unsigned char)(i * 131 + 7);
+  }
+}
+
+// Creates FILE holding the mode's starting bytes and, unless `setup_only`,
+// copies the mode's count of bytes from its offset `from` to its offset `to`
+// of the file through two descriptors.
+static int overlap(const struct overlap_geometry* geometry, const char* name, int setup_only) {
+  unsigned char bytes[OVERLAP_MAX_SIZE];
+  overlap_bytes(geometry, bytes);
   int in = open_out(name);
   int out = open(name, O_WRONLY);
-  if (in < 0 || out < 0 || write(in, bytes, 6) != 6 || lseek(in, from, SEEK_SET) != from ||
-      lseek(out, to, SEEK_SET) != to) {
+  if (in < 0 || out < 0 || write(in, bytes, geometry->size) != (ssize_t)geometry->size ||
+      lseek(in, geometry->from, SEEK_SET) != geometry->from ||
+      lseek(out, geometry->to, SEEK_SET) != geometry->to) {
     perror("setup");
     return 1;
   }
+  if (setup_only) {
+    printf("overlap-setup %s wrote %zu\n", geometry->mode, geometry->size);
+    return 0;
+  }
   const char* path;
-  ssize_t copied = copy(out, in, NULL, 4, &path);
+  ssize_t copied = copy(out, in, NULL, geometry->count, &path);
   printf(
       "%s via %s copied %zd in at %ld out at %ld\n",
-      mode,
+      geometry->mode,
       path,
       copied,
       (long)lseek(in, 0, SEEK_CUR),
@@ -552,15 +614,16 @@ int main(int argc, char** argv) {
     printf("copyfile copied %zd \"%s\"\n", total, held);
     return 0;
   }
-  if (!strcmp(mode, "overlap-back") && argc == 3) {
-    return overlap(mode, argv[2], 2, 1);
+  const struct overlap_geometry* geometry = overlap_geometry_of(mode);
+  if (geometry && argc == 3) {
+    return overlap(geometry, argv[2], 0);
   }
-  if (!strcmp(mode, "overlap-fwd") && argc == 3) {
-    return overlap(mode, argv[2], 0, 2);
+  if (!strcmp(mode, "overlap-setup") && argc == 4 && (geometry = overlap_geometry_of(argv[2]))) {
+    return overlap(geometry, argv[3], 1);
   }
   fprintf(
       stderr,
-      "usage: %s position|made|offset FILE OUT | copyfile SRC DST | ro-distinct IN OUT | stdout|ro-offset|ro-shared|ro-dup|ro-two-opens|none-offset|tight-offset|tight-shared|xfsz|tight-xfsz|append-xfsz|eof-tight FILE | pipe OUT | overlap-back|overlap-fwd FILE\n",
+      "usage: %s position|made|offset FILE OUT | copyfile SRC DST | ro-distinct IN OUT | stdout|ro-offset|ro-shared|ro-dup|ro-two-opens|none-offset|tight-offset|tight-shared|xfsz|tight-xfsz|append-xfsz|eof-tight FILE | pipe OUT | overlap-back|overlap-fwd|overlap-block FILE | overlap-setup MODE FILE\n",
       argv[0]);
   return 64;
 }
