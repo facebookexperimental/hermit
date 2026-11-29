@@ -120,16 +120,17 @@ pub(crate) const POLICY_ENV: &str = "HERMIT_MANIFEST";
 pub(crate) const MAX_TIMESLICE_KEY: &str = "max-timeslice";
 
 /// Options that name where a run writes its output, by long name, before the
-/// subcommand (`GLOBAL_OUTPUTS`) and after it (`RUN_OUTPUTS`). A manifest
+/// subcommand ([`global_outputs`]) and after it (`RUN_OUTPUTS`). A manifest
 /// leaves them out: they are not inputs of the run, and a rerun that reused
 /// them would overwrite the original run's log, cores and reports.
-const GLOBAL_OUTPUTS: &[&str] = &["log-file"];
 const RUN_OUTPUTS: &[&str] = &[
     // Not outputs themselves, but they only shape the access trace or write
     // into it, and a rerun without the trace refuses them.
     "access-trace-from",
     "access-trace-max-bytes",
     "access-trace-max-records",
+    // Where an audited run writes its record; a rerun names its own.
+    "audit",
     "watch",
     "watch-from",
     "backend-engagement-json",
@@ -150,14 +151,60 @@ const RUN_OUTPUTS: &[&str] = &[
     "pinned-cpu-notice",
 ];
 
+/// The global options that name, or shape, a file hermit writes on the host,
+/// by long name: the members of the clap group
+/// [`HOST_OUTPUTS`](super::global_opts::HOST_OUTPUTS), read from the options'
+/// own definitions, so an option is classified where it is declared.
+pub(crate) fn global_outputs() -> &'static [String] {
+    static OUTPUTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    OUTPUTS.get_or_init(|| {
+        use clap::CommandFactory;
+        let mut command = super::global_opts::GlobalOpts::command();
+        // Building resolves each option's `group = ...` into the group.
+        command.build();
+        let group = command
+            .get_groups()
+            .find(|group| group.get_id() == super::global_opts::HOST_OUTPUTS)
+            .expect("GlobalOpts declares the host-outputs group");
+        group
+            .get_args()
+            .map(|id| {
+                command
+                    .get_arguments()
+                    .find(|arg| arg.get_id() == id)
+                    .and_then(|arg| arg.get_long())
+                    .expect("every host output is a long option")
+                    .to_owned()
+            })
+            .collect()
+    })
+}
+
+/// The output options a manifest's or a record's `global` and `run`
+/// sections hold, as `--LONG`: what [`drop_outputs`] would remove. Hermit
+/// never writes one into a record, and a rerun given one would write there.
+pub(crate) fn recorded_outputs(
+    global: &BTreeMap<String, serde_json::Value>,
+    run: &BTreeMap<String, serde_json::Value>,
+) -> Vec<String> {
+    let (mut kept_global, mut kept_run) = (global.clone(), run.clone());
+    drop_outputs(&mut kept_global, &mut kept_run);
+    global
+        .keys()
+        .filter(|long| !kept_global.contains_key(*long))
+        .chain(run.keys().filter(|long| !kept_run.contains_key(*long)))
+        .map(|long| format!("--{long}"))
+        .collect()
+}
+
 /// Removes the output destinations from a manifest's `global` and `run`
 /// sections.
 pub(crate) fn drop_outputs(
     global: &mut BTreeMap<String, serde_json::Value>,
     run: &mut BTreeMap<String, serde_json::Value>,
 ) {
-    for long in GLOBAL_OUTPUTS {
-        global.remove(*long);
+    for long in global_outputs() {
+        global.remove(long);
     }
     for long in RUN_OUTPUTS {
         run.remove(*long);
@@ -1201,14 +1248,16 @@ mod tests {
                 .filter_map(|arg| arg.get_long().map(str::to_owned))
                 .collect()
         };
-        for long in GLOBAL_OUTPUTS {
-            assert!(longs(&hermit).contains(&long.to_string()), "--{long}");
+        for long in global_outputs() {
+            assert!(longs(&hermit).contains(long), "--{long}");
         }
         for long in RUN_OUTPUTS {
             assert!(longs(run).contains(&long.to_string()), "--{long}");
         }
         let mut global = BTreeMap::from([
             ("log-file".to_owned(), "/x.log".into()),
+            ("log-ring".to_owned(), "64K".into()),
+            ("log-ring-file".to_owned(), "/x.ring".into()),
             ("log".to_owned(), "info".into()),
         ]);
         let mut run_inputs = BTreeMap::from([

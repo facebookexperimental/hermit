@@ -27,9 +27,11 @@
 //! SHA-256 is the listing digest the record names, so both can be checked
 //! with `sha256sum`. Both files are canonical JSON ([`canonical_json`]).
 
+pub(crate) mod capture;
 pub(crate) mod listing;
 pub(crate) mod objects;
 pub(crate) mod record;
+pub(crate) mod reproduce;
 
 use detcore::Digest;
 use hermit::Error;

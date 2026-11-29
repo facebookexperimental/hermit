@@ -110,14 +110,9 @@ pub(crate) struct Listing {
 
 impl Listing {
     /// The bytes `listing.json` holds: canonical JSON, no trailing newline,
-    /// so that its SHA-256 is [`Self::digest`].
+    /// so that their SHA-256 is the listing digest a step record names.
     pub(crate) fn canonical_bytes(&self) -> Result<Vec<u8>, Error> {
         super::canonical_bytes(self)
-    }
-
-    /// The listing digest a step record names.
-    pub(crate) fn digest(&self) -> Result<Digest, Error> {
-        Ok(Digest::new(&self.canonical_bytes()?))
     }
 
     /// Parses `listing.json`, refusing another schema, unknown keys, and
@@ -844,13 +839,13 @@ mod tests {
     }
 
     #[test]
-    fn the_listing_digest_is_the_digest_of_its_canonical_bytes_and_parses_back() {
+    fn the_canonical_bytes_are_sorted_compact_json_that_parses_back() {
         let tmp = tempfile::TempDir::new().unwrap();
         std::fs::create_dir(tmp.path().join("tmp")).unwrap();
         std::fs::write(tmp.path().join("tmp/f"), b"f").unwrap();
         let listing = walk_all(tmp.path(), &["/tmp"]).listing;
         let bytes = listing.canonical_bytes().unwrap();
-        assert_eq!(listing.digest().unwrap(), Digest::new(&bytes));
+        assert!(bytes.starts_with(br#"{"entries":[{"gid":"#), "{bytes:?}");
         assert!(!bytes.ends_with(b"\n"));
         assert_eq!(Listing::parse(&bytes).unwrap(), listing);
         let other = Listing {
