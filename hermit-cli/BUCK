@@ -8,6 +8,7 @@ load("@fbcode//hermetic_infra/hermit/fb-only:release.bzl", "HERMIT_REVERIE_PIN",
 # DELETED WITHOUT NOTICE - DO NOT DEPEND ON IT.
 load("@fbcode//hermetic_infra/hermit/fb-only/gated_tests:defs.bzl", "gated_test", "hermit_host_lit_test", "hermit_host_test", "run_gated_only")
 load("@fbcode//hermetic_infra/hermit/hermit-cli:integration_tests.bzl", "hermit_integration_tests")
+# x86-64-v2 baseline; collapse to one real file through the reverie cell once cross-cell loads work.
 load("@fbcode_macros//build_defs:clippy_configuration.bzl", "clippy_configuration")
 load("@fbcode_macros//build_defs:cpp_binary.bzl", "cpp_binary")
 load("@fbcode_macros//build_defs:export_files.bzl", "buck_export_file")
@@ -18,6 +19,10 @@ load("@fbsource//tools/build_defs:rust_unittest.bzl", "rust_unittest")
 load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
 load(":release_alias.bzl", "hermit_release_aliases", "hermit_release_targets")
 
+HERMIT_X86_64_V2_RUSTC_FLAGS = select({
+    "DEFAULT": [],
+    "ovr_config//cpu:x86_64": ["-Ctarget-cpu=x86-64-v2"],
+})
 oncall("hermit")
 
 # Upstream's hermit-cli/clippy.toml, for Buck's Clippy (see PACKAGE beside this file).
@@ -251,6 +256,7 @@ rust_library(
     # per-image link contracts that only a final binary link can resolve, so
     # this library must not become a shared object.
     preferred_linkage = "static",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     # :libhermit-unittest below, which needs the prefixed source layout.
@@ -285,7 +291,8 @@ rust_unittest(
     # The test fixtures are project-relative, as Cargo's CARGO_MANIFEST_DIR.
     rustc_flags = [
         "--env-set=CARGO_MANIFEST_DIR=$(location :hermit-test-fixtures)",
-    ],
+    ]
+    + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = LIBHERMIT_TEST_DEPS,
@@ -312,7 +319,7 @@ rust_binary(
         "reverie": "//hermetic_infra/reverie:reverie",
         "reverie_inguest": "//hermetic_infra/reverie:reverie-inguest-exec-stop",
     },
-    rustc_flags = ["--test"],
+    rustc_flags = ["--test"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     # The binary is already a libtest harness.
@@ -333,6 +340,7 @@ rust_binary(
     crate_root = "src/bin/hermit/main.rs",
     link_group_map = [],
     link_style = "static_pic",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     # main.rs only starts libhermit's application (hermit::app), whose unit
@@ -453,6 +461,7 @@ rust_binary(
     # the dynamic loader (libunwind.so.8) before it can run.
     link_group_map = [],
     link_style = "static_pic",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [
         "fbsource//third-party/rust:libc",
         "fbsource//third-party/rust:nix",
@@ -514,6 +523,7 @@ rust_binary(
     srcs = ["src/bin/verification-report.rs"],
     autocargo = {"ignore_rule": True},
     crate_root = "src/bin/verification-report.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [
@@ -657,7 +667,7 @@ rust_binary(
             "hermit-cli/tests/fixtures/isa/isa_needed.c",
         ]
     },
-    rustc_flags = ["--test"],
+    rustc_flags = ["--test"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     # The binary is already a libtest harness.
@@ -689,6 +699,7 @@ rust_binary(
             "hermit-cli/tests/common/host_fact_v3.rs",
         ]
     },
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     # host_fact_v3.rs's unit tests run in the harnesses that include

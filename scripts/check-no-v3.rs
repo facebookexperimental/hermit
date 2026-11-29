@@ -72,24 +72,24 @@
 //! Scope (owner rulings 6488/6489, 2026-11-15): this check is
 //! NIGHTLY ONLY, never land-blocking. The zero-hit gate binds the
 //! generic (OSS Cargo) build — what a user on an old machine
-//! runs. **The fbsource/fbpkg build is exempt from the zero-hit
-//! requirement by name**: fbcode deliberately targets v3-class
-//! CPUs, Meta's fleet has no v2 hosts, and changing fbcode's arch
-//! flags for one binary is the wrong trade. The Buck-built binary
-//! is scanned nightly instead against a counted baseline
-//! (`--baseline-count`, its current recorded count in
-//! `fb-only/contract_checks/check_no_v3.sh`): growth past the
-//! baseline fails the nightly, so new v3 creep is visible even
-//! while the existing whole-program v3 codegen is dispositioned.
-//! A count is a growth alarm only: it CANNOT detect swaps —
-//! one v3 instruction added and one removed, at equal count,
-//! passes it. The precise parts of this gate are the
-//! exact-symbol allowlist (in the zero-hit scan a new dispatched
-//! symbol must be named to pass; in the Buck baseline scan an
-//! unnamed symbol merely adds to the count) and, for the guest
-//! CPUID table, the probe's named LEAK lines; the count exists
-//! to catch bulk growth between allowlist reviews, nothing more.
-//! The day that scan reaches zero, the exemption is dropped.
+//! runs. The Buck-built binary is scanned in `--fail-owned`
+//! mode: Hermit-owned Rust crates are compiled at x86-64-v2 and
+//! must contribute zero hits, while non-owned code (the sysroot,
+//! third-party Rust, and C/C++ objects the cxx toolchain builds)
+//! must be named exactly in a separate residual file. A residual
+//! entry is not a bare name: it is `<count> <exact symbol>`, the
+//! per-symbol ceiling in `--hit-symbols` form. A named symbol
+//! whose hit count grows past its ceiling fails by name. An
+//! owned hit cannot be hidden by putting its name in that
+//! residual file; ownership is checked before the residual list.
+//! `--baseline-count` remains for legacy counted scans. A count
+//! is a growth alarm only: it CANNOT detect swaps — one v3
+//! instruction added and one removed, at equal count, passes
+//! it. The precise parts of this gate are therefore the
+//! exact-symbol dispatch allowlist, the per-symbol residual
+//! ceilings, and the owned-prefix classification, not a
+//! whole-binary number. Neither names nor ceilings carry a
+//! build hash, so an unrelated rebuild does not churn them.
 //! The exact-symbol allowlist shared by both scans is
 //! `scripts/check-no-v3-allowlist.txt`; in words it covers
 //! aho-corasick's Teddy AVX2 searchers, memchr's and chacha20's
@@ -112,16 +112,25 @@
 //! super-profile (nightly super validate) node that runs this
 //! script over the Cargo-built hermit is a follow-up, recorded
 //! here so the claim is not mistaken for coverage that exists.
+//! In fail-owned mode, a hit is owned when its demangled symbol
+//! starts with an `--owned-prefix`, after stripping a leading
+//! `<`, or names an owned type in its generic arguments; the
+//! latter catches core/alloc/std instantiations compiled into
+//! Hermit-owned callers. This is intentionally conservative.
 //!
 //! Usage: `scripts/check-no-v3.rs [--allow-symbol SYMBOL]...
-//! [--allow-symbol-file PATH] [--baseline-count N] [--hit-symbols]
-//! BINARY...`
+//! [--allow-symbol-file PATH] [--residual-symbol-file PATH]
+//! [--owned-prefix PREFIX]... [--fail-owned] [--baseline-count N]
+//! [--hit-symbols] BINARY...`
 //!
 //! Exit status:
-//! - 0: no binary has a non-allowlisted above-v2 instruction, or
-//!   its count is within `--baseline-count` when one is given;
+//! - 0: no binary has an unnamed above-v2 instruction (in a
+//!   legacy counted scan: its count is within
+//!   `--baseline-count`; that flag cannot be combined with
+//!   `--fail-owned`);
 //! - 1: a binary exceeds that (its first hits are printed, with symbols);
-//! - 2: objdump could not disassemble a binary, which says nothing either way.
+//! - 2: bad arguments or objdump could not disassemble a binary, which
+//!   says nothing either way.
 
 #[path = "lib/rust_script_prelude.rs"]
 mod rust_script_prelude;
@@ -135,7 +144,9 @@ const SHOWN: usize = 5;
 fn usage() -> ExitCode {
     eprintln!(
         "usage: scripts/check-no-v3.rs [--allow-symbol SYMBOL]... \
-         [--allow-symbol-file PATH] [--baseline-count N] [--hit-symbols] BINARY..."
+         [--allow-symbol-file PATH] [--residual-symbol-file PATH] \
+         [--owned-prefix PREFIX]... [--fail-owned] [--baseline-count N] \
+         [--hit-symbols] BINARY..."
     );
     ExitCode::from(2)
 }
@@ -143,8 +154,11 @@ fn usage() -> ExitCode {
 fn main() -> ExitCode {
     rust_script_prelude::init();
     let mut allow: Vec<String> = Vec::new();
+    let mut residual: Vec<(String, usize)> = Vec::new();
+    let mut owned_prefixes: Vec<String> = Vec::new();
     let mut binaries: Vec<String> = Vec::new();
     let mut baseline: Option<usize> = None;
+    let mut fail_owned = false;
     let mut hit_symbols = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -166,6 +180,34 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
+        } else if arg == "--residual-symbol-file" {
+            let Some(path) = value_arg(&mut args, &arg) else {
+                return ExitCode::from(2);
+            };
+            match read_residual_file(&path) {
+                Ok(entries) => residual.extend(entries),
+                Err(message) => {
+                    eprintln!("check-no-v3: {message}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if let Some(path) = arg.strip_prefix("--residual-symbol-file=") {
+            match read_residual_file(path) {
+                Ok(entries) => residual.extend(entries),
+                Err(message) => {
+                    eprintln!("check-no-v3: {message}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if arg == "--owned-prefix" {
+            match value_arg(&mut args, &arg) {
+                Some(prefix) => owned_prefixes.push(prefix),
+                None => return ExitCode::from(2),
+            }
+        } else if let Some(prefix) = arg.strip_prefix("--owned-prefix=") {
+            owned_prefixes.push(prefix.to_string());
+        } else if arg == "--fail-owned" {
+            fail_owned = true;
         } else if arg == "--baseline-count" {
             let Some(value) = value_arg(&mut args, &arg) else {
                 return ExitCode::from(2);
@@ -193,7 +235,32 @@ fn main() -> ExitCode {
     if binaries.is_empty() {
         return usage();
     }
+    if fail_owned && owned_prefixes.is_empty() {
+        eprintln!("check-no-v3: --fail-owned needs at least one --owned-prefix");
+        return ExitCode::from(2);
+    }
+    if !residual.is_empty() && !fail_owned {
+        eprintln!("check-no-v3: --residual-symbol-file needs --fail-owned");
+        return ExitCode::from(2);
+    }
+    if !owned_prefixes.is_empty() && !fail_owned {
+        eprintln!("check-no-v3: --owned-prefix needs --fail-owned");
+        return ExitCode::from(2);
+    }
+    if let Err(message) = check_fail_owned_baseline(fail_owned, baseline) {
+        eprintln!("check-no-v3: {message}");
+        return ExitCode::from(2);
+    }
     let allow: std::collections::BTreeSet<&str> = allow.iter().map(String::as_str).collect();
+    let mut residual_map: std::collections::BTreeMap<&str, usize> = Default::default();
+    for (symbol, ceiling) in &residual {
+        if residual_map.insert(symbol.as_str(), *ceiling).is_some() {
+            eprintln!("check-no-v3: duplicate residual entry for `{symbol}`");
+            return ExitCode::from(2);
+        }
+    }
+    let residual = residual_map;
+    let owned_prefixes: Vec<&str> = owned_prefixes.iter().map(String::as_str).collect();
     let mut status = 0;
     for binary in &binaries {
         match scan(binary) {
@@ -208,6 +275,53 @@ fn main() -> ExitCode {
                 if hit_symbols {
                     for (count, symbol) in hit_symbol_counts(&report) {
                         println!("{count} {symbol}");
+                    }
+                    continue;
+                }
+                if fail_owned {
+                    let classes = classify_hits(&report, &allow, &residual, &owned_prefixes);
+                    let non_owned = classes.residual.len()
+                        + classes.over_residual.len()
+                        + classes.unnamed.len();
+                    if fail_owned_pass(
+                        classes.owned.len(),
+                        classes.unnamed.len(),
+                        classes.over_residual.len(),
+                    ) {
+                        println!(
+                            "check-no-v3: {binary}: Hermit-owned code clean; \
+                             {non_owned} non-owned instructions above x86-64-v2 \
+                             ({} allowlisted, {} residual, {} tzcnt alias encodings)",
+                            classes.allowed.len(),
+                            classes.residual.len(),
+                            report.alias
+                        );
+                    } else {
+                        println!(
+                            "check-no-v3: {binary}: FAILED -- {} Hermit-owned instructions \
+                             above x86-64-v2, {} unnamed non-owned instructions, \
+                             {} over-residual-ceiling instructions \
+                             ({} allowlisted, {} residual, {} tzcnt alias encodings), first:",
+                            classes.owned.len(),
+                            classes.unnamed.len(),
+                            classes.over_residual.len(),
+                            classes.allowed.len(),
+                            classes.residual.len(),
+                            report.alias
+                        );
+                        for (symbol, actual, ceiling) in &classes.residual_overages {
+                            println!("  over residual ceiling: {symbol}: {actual} > {ceiling}");
+                        }
+                        for line in classes
+                            .owned
+                            .iter()
+                            .chain(classes.unnamed.iter())
+                            .chain(classes.over_residual.iter())
+                            .take(SHOWN)
+                        {
+                            println!("  {}", line.text);
+                        }
+                        status = status.max(1);
                     }
                     continue;
                 }
@@ -272,17 +386,93 @@ fn within_baseline(count: usize, baseline: Option<usize>) -> bool {
     count <= baseline.unwrap_or(0)
 }
 
+/// The legacy aggregate baseline cannot be combined with
+/// fail-owned mode: it would let unnamed hits pass in aggregate,
+/// contradicting the owned-zero plus per-symbol-ceiling rule.
+fn check_fail_owned_baseline(
+    fail_owned: bool,
+    baseline: Option<usize>,
+) -> Result<(), &'static str> {
+    if fail_owned && baseline.is_some() {
+        Err("--baseline-count cannot be combined with --fail-owned")
+    } else {
+        Ok(())
+    }
+}
+
+/// The fail-owned verdict, stating the whole invariant in one
+/// place: no owned hits, no unnamed hits, and no hits past a
+/// per-symbol residual ceiling. (The aggregate baseline is
+/// refused with --fail-owned before any scan; it is not part of
+/// this predicate.)
+fn fail_owned_pass(owned: usize, unnamed: usize, over_residual: usize) -> bool {
+    owned == 0 && unnamed == 0 && over_residual == 0
+}
+
 /// The exact symbols of an allowlist file: one per line, blank
 /// lines and `#` comments skipped, surrounding space trimmed.
 fn read_allowlist_file(path: &str) -> Result<Vec<String>, String> {
+    read_symbol_file(path, "allowlist file")
+}
+
+fn read_symbol_file(path: &str, kind: &str) -> Result<Vec<String>, String> {
     let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read allowlist file {path}: {error}"))?;
+        .map_err(|error| format!("cannot read {kind} {path}: {error}"))?;
     Ok(text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(str::to_string)
         .collect())
+}
+
+/// The residual ceilings of a residual file: one
+/// `<count> <exact symbol>` entry per line (the `--hit-symbols`
+/// form), blank lines and `#` comments skipped. A bare symbol,
+/// a missing count, or a duplicate symbol is refused: an entry
+/// without a ceiling would let that symbol grow unseen.
+fn read_residual_file(path: &str) -> Result<Vec<(String, usize)>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read residual symbol file {path}: {error}"))?;
+    parse_residual_text(&text).map_err(|message| format!("residual symbol file {path}: {message}"))
+}
+
+fn parse_residual_text(text: &str) -> Result<Vec<(String, usize)>, String> {
+    let mut entries: Vec<(String, usize)> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = Default::default();
+    for (index, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((count, symbol)) = line.split_once(char::is_whitespace) else {
+            return Err(format!(
+                "line {}: expected \"<count> <symbol>\", got `{line}`",
+                index + 1
+            ));
+        };
+        let symbol = symbol.trim();
+        let Some(ceiling) = parse_baseline(count) else {
+            return Err(format!(
+                "line {}: expected \"<count> <symbol>\", got `{line}`",
+                index + 1
+            ));
+        };
+        if symbol.is_empty() {
+            return Err(format!(
+                "line {}: expected \"<count> <symbol>\", got `{line}`",
+                index + 1
+            ));
+        }
+        if !seen.insert(symbol.to_string()) {
+            return Err(format!(
+                "line {}: duplicate residual entry for `{symbol}`",
+                index + 1
+            ));
+        }
+        entries.push((symbol.to_string(), ceiling));
+    }
+    Ok(entries)
 }
 
 /// Above-v2 hits per symbol, most first, for allowlist upkeep.
@@ -331,6 +521,87 @@ fn partition_hits<'r>(
         .hits
         .iter()
         .partition(|hit| !allow.contains(hit.symbol.as_str()))
+}
+
+struct HitClasses<'r> {
+    allowed: Vec<&'r Hit>,
+    owned: Vec<&'r Hit>,
+    residual: Vec<&'r Hit>,
+    over_residual: Vec<&'r Hit>,
+    residual_overages: Vec<(String, usize, usize)>,
+    unnamed: Vec<&'r Hit>,
+}
+
+/// Classify a hit first by dispatched allowlist, then ownership,
+/// then the exact residual ceilings. Ownership precedes residual
+/// so a residual entry can never hide Hermit-owned code. A named
+/// symbol's hits past its ceiling are over-residual and fail.
+fn classify_hits<'r>(
+    report: &'r Report,
+    allow: &std::collections::BTreeSet<&str>,
+    residual: &std::collections::BTreeMap<&str, usize>,
+    owned_prefixes: &[&str],
+) -> HitClasses<'r> {
+    let (not_allowed, allowed) = partition_hits(report, allow);
+    let (owned, non_owned): (Vec<&Hit>, Vec<&Hit>) = not_allowed
+        .into_iter()
+        .partition(|hit| is_owned_symbol(&hit.symbol, owned_prefixes));
+    let mut residual_counts: std::collections::BTreeMap<&str, usize> = Default::default();
+    for hit in &non_owned {
+        if residual.contains_key(hit.symbol.as_str()) {
+            *residual_counts.entry(hit.symbol.as_str()).or_default() += 1;
+        }
+    }
+    let residual_overages: Vec<(String, usize, usize)> = residual_counts
+        .iter()
+        .filter_map(|(symbol, actual)| {
+            let ceiling = residual[symbol];
+            (*actual > ceiling).then(|| (symbol.to_string(), *actual, ceiling))
+        })
+        .collect();
+    let mut residual_hits: Vec<&Hit> = Vec::new();
+    let mut over_residual: Vec<&Hit> = Vec::new();
+    let mut unnamed: Vec<&Hit> = Vec::new();
+    let mut seen: std::collections::BTreeMap<&str, usize> = Default::default();
+    for hit in non_owned {
+        let Some(ceiling) = residual.get(hit.symbol.as_str()) else {
+            unnamed.push(hit);
+            continue;
+        };
+        let count = seen.entry(hit.symbol.as_str()).or_default();
+        *count += 1;
+        if *count <= *ceiling {
+            residual_hits.push(hit);
+        } else {
+            over_residual.push(hit);
+        }
+    }
+    HitClasses {
+        allowed,
+        owned,
+        residual: residual_hits,
+        over_residual,
+        residual_overages,
+        unnamed,
+    }
+}
+
+/// Whether a demangled symbol names an owned crate at a path
+/// boundary: directly, under an impl `<...>` head, or in a
+/// generic argument (classifying a monomorphization compiled
+/// into an owned caller as owned).
+fn is_owned_symbol(symbol: &str, owned_prefixes: &[&str]) -> bool {
+    let stripped = symbol.trim_start_matches('<');
+    owned_prefixes.iter().any(|prefix| {
+        stripped.starts_with(*prefix)
+            || symbol.match_indices(*prefix).any(|(at, _)| {
+                at == 0
+                    || symbol
+                        .as_bytes()
+                        .get(at - 1)
+                        .is_some_and(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
+            })
+    })
 }
 
 fn scan(binary: &str) -> Result<Report, String> {
@@ -1132,6 +1403,205 @@ mod tests {
         assert!(!within_baseline(1_001, Some(1_000)));
         assert_eq!(parse_baseline("1_000"), Some(1_000));
         assert_eq!(parse_baseline("many"), None);
+    }
+
+    #[test]
+    fn fail_owned_pass_requires_owned_unnamed_and_over_ceiling_zero() {
+        assert!(
+            fail_owned_pass(0, 0, 0),
+            "named residual within ceilings may pass"
+        );
+        assert!(!fail_owned_pass(1, 0, 0), "one owned hit fails");
+        assert!(!fail_owned_pass(0, 1, 0), "one unnamed hit fails");
+        assert!(
+            !fail_owned_pass(0, 0, 1),
+            "one hit past its residual ceiling fails"
+        );
+    }
+
+    #[test]
+    fn baseline_count_cannot_be_combined_with_fail_owned() {
+        assert_eq!(
+            check_fail_owned_baseline(true, Some(776_080)),
+            Err("--baseline-count cannot be combined with --fail-owned"),
+            "the aggregate baseline would let unnamed hits pass in fail-owned mode"
+        );
+        assert_eq!(check_fail_owned_baseline(true, None), Ok(()));
+        assert_eq!(check_fail_owned_baseline(false, Some(776_080)), Ok(()));
+        assert_eq!(check_fail_owned_baseline(false, None), Ok(()));
+    }
+
+    #[test]
+    fn owned_prefixes_classify_direct_impl_and_generic_symbols() {
+        let prefixes = ["detcore::", "hermit::", "reverie_ptrace::"];
+        for symbol in [
+            "detcore::tool_local::Detcore::handle_event",
+            "<detcore::tool_local::Detcore as reverie::Tool>::handle_event",
+            "core::slice::sort::<detcore::procfs::locks::HeldLock>",
+            "alloc::vec::Vec::<hermit::config::Entry>::push",
+            "<reverie_ptrace::task::TracedTask>::resume",
+            "<&detcore::tool_local::Detcore>::handle_event",
+            "foo::bar::<&detcore::tool_local::Detcore>",
+        ] {
+            assert!(is_owned_symbol(symbol, &prefixes), "owned: {symbol}");
+        }
+        for symbol in [
+            "",
+            "core::num::imp::flt2dec::strategy::dragon::format_exact",
+            "folly::symbolizer::Symbolizer::symbolize",
+            "memchr::arch::x86_64::avx2::memchr::One::find_raw_avx2",
+            "nondetcore::not_an_owned_crate::run",
+        ] {
+            assert!(!is_owned_symbol(symbol, &prefixes), "not owned: {symbol}");
+        }
+    }
+
+    #[test]
+    fn residual_names_cannot_hide_owned_symbols() {
+        let report = report_from_disassembly(
+            "\
+0000000000401000 <detcore::tool_local::run>:
+  401000:\tc5 f8 77             \tvzeroupper
+0000000000401003 <folly::symbolizer::run>:
+  401003:\tc5 f8 77             \tvzeroupper
+0000000000401006 <serde_json::run>:
+  401006:\tc5 f8 77             \tvzeroupper
+0000000000401009 <core::core_arch::x86::avx2::_mm256_slli_epi64::<42>>:
+  401009:\tc5 fd 73 f0 2a       \tvpsllq $0x2a,%ymm0,%ymm0
+000000000040100c <detcore::tool_local::dispatched>:
+  40100c:\tc5 f8 77             \tvzeroupper
+",
+        );
+        let allow = std::collections::BTreeSet::from([
+            "core::core_arch::x86::avx2::_mm256_slli_epi64::<42>",
+            // An owned symbol may pass only as a proven dispatch entry:
+            // allowlist partition precedes ownership.
+            "detcore::tool_local::dispatched",
+        ]);
+        // The detcore symbol is deliberately also in residual: ownership wins.
+        let residual = std::collections::BTreeMap::from([
+            ("detcore::tool_local::run", 1),
+            ("folly::symbolizer::run", 1),
+        ]);
+        let classes = classify_hits(&report, &allow, &residual, &["detcore::"]);
+        assert_eq!(
+            classes
+                .owned
+                .iter()
+                .map(|hit| hit.symbol.as_str())
+                .collect::<Vec<_>>(),
+            ["detcore::tool_local::run"]
+        );
+        assert_eq!(
+            classes
+                .residual
+                .iter()
+                .map(|hit| hit.symbol.as_str())
+                .collect::<Vec<_>>(),
+            ["folly::symbolizer::run"]
+        );
+        assert_eq!(
+            classes
+                .unnamed
+                .iter()
+                .map(|hit| hit.symbol.as_str())
+                .collect::<Vec<_>>(),
+            ["serde_json::run"]
+        );
+        assert_eq!(
+            classes
+                .allowed
+                .iter()
+                .map(|hit| hit.symbol.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "core::core_arch::x86::avx2::_mm256_slli_epi64::<42>",
+                "detcore::tool_local::dispatched",
+            ],
+            "an allowlisted owned symbol classifies allowed, not owned"
+        );
+        assert!(
+            classes.over_residual.is_empty(),
+            "no symbol is over its ceiling"
+        );
+        assert!(classes.residual_overages.is_empty());
+    }
+
+    #[test]
+    fn residual_ceilings_bound_each_symbol() {
+        let report = report_from_disassembly(
+            "\
+0000000000401000 <folly::symbolizer::run>:
+  401000:\tc5 f8 77             \tvzeroupper
+  401003:\tc5 f8 77             \tvzeroupper
+  401006:\tc5 f8 77             \tvzeroupper
+0000000000401009 <serde_json::run>:
+  401009:\tc5 f8 77             \tvzeroupper
+",
+        );
+        let allow = std::collections::BTreeSet::new();
+        let residual = std::collections::BTreeMap::from([("folly::symbolizer::run", 2)]);
+        let classes = classify_hits(&report, &allow, &residual, &["detcore::"]);
+        assert_eq!(
+            classes.residual.len(),
+            2,
+            "hits at the ceiling pass by name"
+        );
+        assert_eq!(
+            classes.over_residual.len(),
+            1,
+            "the hit past the ceiling is classified separately"
+        );
+        assert_eq!(
+            classes.residual_overages,
+            [("folly::symbolizer::run".to_string(), 3, 2)],
+            "the grown symbol is named with its actual count and ceiling"
+        );
+        assert!(
+            !fail_owned_pass(
+                classes.owned.len(),
+                classes.unnamed.len(),
+                classes.over_residual.len(),
+            ),
+            "growth past a residual ceiling fails even with no owned hits"
+        );
+
+        let residual = std::collections::BTreeMap::from([("folly::symbolizer::run", 3)]);
+        let classes = classify_hits(&report, &allow, &residual, &["detcore::"]);
+        assert_eq!(
+            classes.residual.len(),
+            3,
+            "the same hits pass at a 3 ceiling"
+        );
+        assert!(classes.over_residual.is_empty());
+        assert!(classes.residual_overages.is_empty());
+    }
+
+    #[test]
+    fn residual_entries_need_a_count_ceiling() {
+        assert_eq!(
+            parse_residual_text("# group\n2 folly::symbolizer::run\n1 serde_json::run\n"),
+            Ok(vec![
+                ("folly::symbolizer::run".to_string(), 2),
+                ("serde_json::run".to_string(), 1),
+            ]),
+            "counted entries parse in hit-symbols form, spaces in symbols preserved"
+        );
+        let bare = parse_residual_text("folly::symbolizer::run\n");
+        assert!(
+            bare.is_err(),
+            "a bare residual name without a ceiling is refused: {bare:?}"
+        );
+        let non_numeric = parse_residual_text("many folly::run\n");
+        assert!(
+            non_numeric.is_err(),
+            "a non-numeric residual count is refused: {non_numeric:?}"
+        );
+        let duplicate = parse_residual_text("1 folly::run\n2 folly::run\n");
+        assert!(
+            duplicate.is_err(),
+            "a duplicate residual symbol is refused: {duplicate:?}"
+        );
     }
 
     #[test]

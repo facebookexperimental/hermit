@@ -1,7 +1,12 @@
 load("@fbcode//hermetic_infra/hermit/fb-only/gated_tests:defs.bzl", "gated_test", "run_gated_only")
+# x86-64-v2 baseline; collapse to one real file through the reverie cell once cross-cell loads work.
 load("@fbcode_macros//build_defs:export_files.bzl", "buck_export_file")
 load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
 
+HERMIT_X86_64_V2_RUSTC_FLAGS = select({
+    "DEFAULT": [],
+    "ovr_config//cpu:x86_64": ["-Ctarget-cpu=x86-64-v2"],
+})
 oncall("hermit")
 
 # Hermit's KVM run and the root of its Detcore instantiation, compiled apart
@@ -10,6 +15,7 @@ rust_library(
     name = "hermit-run-kvm",
     srcs = glob(["src/**/*.rs"]),
     autocargo = {"cargo_toml_dir": "."},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     # Run by :hermit-run-kvm-unittest-gated (fb-only/gated_tests), which

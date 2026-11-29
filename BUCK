@@ -4,12 +4,17 @@ load("@fbcode//hermetic_infra/hermit/fb-only/contract_checks:backend_abstraction
 load("@fbcode//hermetic_infra/hermit/hermit-cli:integration_tests_data.bzl", "EXTERNAL_SRCS")
 load("@fbcode//hermetic_infra/hermit_import:excluded_paths.bzl", "excluded_paths_test")
 load("@fbcode//hermetic_infra/reverie/constraints:liteinst-runtime-flags.bzl", "LITEINST_RUNTIME_FLAGS_CONSTRAINT", "LITEINST_RUNTIME_SELECT_RUSTC_FLAGS")
+# x86-64-v2 baseline; collapse to one real file through the reverie cell once cross-cell loads work.
 load("@fbcode_macros//build_defs:export_files.bzl", "buck_export_file", "export_file")
 load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup", "buck_genrule")
 load("@fbsource//tools/build_defs:rust_binary.bzl", "rust_binary")
 load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
 load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
 
+HERMIT_X86_64_V2_RUSTC_FLAGS = select({
+    "DEFAULT": [],
+    "ovr_config//cpu:x86_64": ["-Ctarget-cpu=x86-64-v2"],
+})
 oncall("hermit")
 
 # Request :hermit-inguest-engine[cdylib] explicitly. The default is a check
@@ -61,7 +66,7 @@ rust_library(
     preferred_linkage = "any",
     # This engine supports GNU Linux x86-64 only. Keep the Cargo build.rs
     # static unwinder / no build-root RUNPATH policy in the native output.
-    rustc_flags = ["-lstatic:-bundle=gcc_eh"],
+    rustc_flags = ["-lstatic:-bundle=gcc_eh"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # It links detcore, which is x86-64 only (detcore/BUCK).
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     unittests = False,
@@ -132,10 +137,12 @@ rust_library(
     # `-bundle=gcc`: static libgcc, from which the `-u` linker flags above
     # extract __udivti3/__floatuntidf (in Cargo these come from
     # compiler_builtins); without it they bind libgcc_s.so.1 by version.
-    rustc_flags = ["-lstatic:-bundle=gcc_eh", "-lstatic:-bundle=gcc"] + select({
+    rustc_flags = ["-lstatic:-bundle=gcc_eh", "-lstatic:-bundle=gcc"]
+    + select({
         "DEFAULT": [],
         LITEINST_RUNTIME_FLAGS_CONSTRAINT: LITEINST_RUNTIME_SELECT_RUSTC_FLAGS,
-    }),
+    })
+    + HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -215,7 +222,7 @@ rust_library(
     # `-bundle=gcc`: static libgcc, from which the `-u` linker flags above
     # extract __udivti3/__floatuntidf (in Cargo these come from
     # compiler_builtins); without it they bind libgcc_s.so.1 by version.
-    rustc_flags = ["-lstatic:-bundle=gcc_eh", "-lstatic:-bundle=gcc"],
+    rustc_flags = ["-lstatic:-bundle=gcc_eh", "-lstatic:-bundle=gcc"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
     target_compatible_with = [
         "ovr_config//cpu:x86_64",
         "ovr_config//os:linux",
@@ -282,7 +289,7 @@ rust_binary(
         "//hermetic_infra/hermit/hermit-cli:reverie_gitlink.rs": "hermit-cli/reverie_gitlink.rs",
         "//hermetic_infra/hermit/hermit-cli:reverie_pin.rs": "hermit-cli/reverie_pin.rs",
     },
-    rustc_flags = ["--env-set=CARGO_MANIFEST_DIR=hermetic_infra/hermit/hermit-install"],
+    rustc_flags = ["--env-set=CARGO_MANIFEST_DIR=hermetic_infra/hermit/hermit-install"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # It qualifies the x86-64 runtime; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [

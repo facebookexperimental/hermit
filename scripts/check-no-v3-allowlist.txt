@@ -120,3 +120,7 @@ memchr::arch::x86_64::memchr::memrchr3_raw::find_avx2
 memchr::arch::x86_64::memchr::memrchr_raw::find_avx2
 memchr::memmem::searcher::prefilter_kind_avx2
 memchr::memmem::searcher::searcher_kind_avx2
+# reverie-kvm peer FPU self-check: caller requires avx+xsave via
+# is_x86_feature_detected! (reverie/reverie-kvm/src/guest_probe.rs:1680-1685);
+# callee is #[target_feature(enable = "avx,xsave")] (:1696-1697).
+reverie_kvm::guest_probe::peer_fpu_self_check_avx

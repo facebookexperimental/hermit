@@ -1,5 +1,6 @@
 load("@fbcode//hermetic_infra/hermit/fb-only/gated_tests:defs.bzl", "gated_test", "hermit_host_test", "run_gated_only")
 load("@fbcode//hermetic_infra/reverie/constraints:liteinst-runtime-flags.bzl", "LITEINST_RUNTIME_FLAGS_CONSTRAINT", "LITEINST_RUNTIME_SELECT_RUSTC_FLAGS")
+# x86-64-v2 baseline; collapse to one real file through the reverie cell once cross-cell loads work.
 load("@fbcode_macros//build_defs:clippy_configuration.bzl", "clippy_configuration")
 load("@fbcode_macros//build_defs:export_files.bzl", "buck_export_file", "export_file")
 load("@fbcode_macros//build_defs:fbcode_configured_alias.bzl", "fbcode_configured_alias")
@@ -11,6 +12,10 @@ load("@fbsource//tools/build_defs:rust_unittest.bzl", "rust_unittest")
 load("@fbsource//tools/build_defs:selects.bzl", "selects")
 load("@fbsource//tools/build_defs:testpilot_defs.bzl", "tpx_labels")
 
+HERMIT_X86_64_V2_RUSTC_FLAGS = select({
+    "DEFAULT": [],
+    "ovr_config//cpu:x86_64": ["-Ctarget-cpu=x86-64-v2"],
+})
 oncall("hermit")
 
 # Upstream's detcore/clippy.toml, for Buck's Clippy (see PACKAGE beside this file).
@@ -60,7 +65,8 @@ rust_library(
     rustc_flags = select({
         "DEFAULT": [],
         LITEINST_RUNTIME_FLAGS_CONSTRAINT: LITEINST_RUNTIME_SELECT_RUSTC_FLAGS,
-    }),
+    })
+    + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # detcore virtualizes the x86 cpuid instruction (raw_cpuid crate and the
     # cpuid interception module are x86-64-only), so the hermit stack is
     # inherently x86; arm CI must skip it instead of failing rustc.
@@ -80,7 +86,7 @@ rust_library(
     test_run_env = {"MALLOC_CONF": "background_thread:false"},
     # Unit tests keep invariant assertions on in every mode, opt included,
     # as Cargo's `validate` profile does.
-    test_rustc_flags = sanitized_feature + ["-Cdebug-assertions=on"],
+    test_rustc_flags = sanitized_feature + ["-Cdebug-assertions=on"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
     test_srcs = glob([
         "src/**/*.rs",
         # include_str! test data.
@@ -138,6 +144,7 @@ rust_library(
     srcs = ["src/digest.rs"],
     autocargo = {"ignore_rule": True},
     crate_root = "src/digest.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [
         "fbsource//third-party/rust:hex",
         "fbsource//third-party/rust:serde",
@@ -159,6 +166,7 @@ rust_library(
         "cargo_toml_dir": "tests/testutils/",
     },
     named_deps = {"reverie": "//hermetic_infra/reverie:reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [
@@ -204,7 +212,7 @@ rust_unittest(
     link_style = "static_pic",  # T196869422: [global_allocator] requires static linkage to function
     named_deps = {"reverie": "//hermetic_infra/reverie:reverie"},
     run_env = test_run_env,
-    rustc_flags = sanitized_feature,
+    rustc_flags = sanitized_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [
@@ -240,7 +248,7 @@ rust_unittest(
     link_style = "static_pic",  # T196869422: [global_allocator] requires static linkage to function
     named_deps = {"reverie": "//hermetic_infra/reverie:reverie"},
     run_env = test_run_env,
-    rustc_flags = sanitized_feature,
+    rustc_flags = sanitized_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [
@@ -290,7 +298,7 @@ rust_unittest(
     link_style = "static_pic",  # [global_allocator] requires static linkage to function
     named_deps = {"reverie": "//hermetic_infra/reverie:reverie"},
     run_env = test_run_env,
-    rustc_flags = sanitized_feature,
+    rustc_flags = sanitized_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [
@@ -394,6 +402,7 @@ hermit_host_test(
 rust_binary(
     name = "syscaller",
     srcs = ["scripts/syscaller.rs"],
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [
