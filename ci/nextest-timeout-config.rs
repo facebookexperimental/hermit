@@ -339,7 +339,34 @@ const POSIX_TIMER_SIGNAL_ROWS_CPU_SECONDS: u64 = 26;
 const TRACE_REPLAY_SPLIT_WRAPPER_NAME: &str = "hermit-trace-replay-split-cpu";
 const TRACE_REPLAY_SPLIT_CPU_SECONDS: u64 = 28;
 const CHAOS_REPLAY_SHELL_WRAPPER_NAME: &str = "hermit-chaos-replay-shell-cpu";
-const CHAOS_REPLAY_SHELL_CPU_SECONDS: u64 = 24;
+// Re-based 2026-11-29 under the look-back rule: the cap is
+// ceil(1.5 * the WORST observed per-case wrapper CPU for this case
+// on this node and metric), over every like-for-like source:
+// (1) pinned root at 05d22b48 through test.regular_crates' own
+// counted command, x8 uncensored, load1 129-140: 10 of 10 completed,
+// wrapper CPU 20.702207, 15.477732, 15.633574, 21.704790, 18.909414,
+// 16.974709, 16.573178, 18.731305, 22.111925, 18.757344 (max 22.111925;
+// run summary sha256 7e411022, log 3446df1e);
+// (2) the same node's A/B measurement of 2026-11-24 (ab-results-d.json
+// sha256 2cb425b5): 20 completed wrapper charges spanning load1
+// 86.4-193.06, arm maxima 30.598 at load1 171.27 and 30.072 at
+// load1 189.82 -- the observed worst is 30.598;
+// (3) the 05d22b48 full-validation re-run (validate-super-rerun-hand-
+// 05d22b48, safe-ci-dag-runner/.dagrun-test-counts-2801736-20-2801736:90:
+// 1795871739349851825:test.regular_crates.json.cpu.json; load not
+// recorded in the report): this case killed at the old cap on 3 of 3
+// attempts (24.671891, 24.408799, 26.021561), censored lower bounds
+// that alone floor the cap at 40. (The chaos-replay divergence is a
+// separate bug: https://github.com/facebookexperimental/hermit/issues/560
+// "Chaos replay can diverge in post-syscall register observations under
+// host load"; it fails loudly at any budget.)
+// Cap is ceil(1.5 * 30.598) = 46, inside the 60 CPU-s owner ceiling;
+// wall stays 8x the cap (368). This supersedes the 2026-11-07 cohort
+// line above (n=13, max 15.7 -> 24). If any run kills this case at 46,
+// that is a measurement for the next re-cut, never a silent raise.
+// Falsifier: completed per-case charges repeatedly above the observed
+// worst 30.598 mean real cost growth to chase, not another re-base.
+const CHAOS_REPLAY_SHELL_CPU_SECONDS: u64 = 46;
 const RR_VDSO_TIME_WRAPPER_NAME: &str = "hermit-rr-vdso-time-cpu";
 const RR_VDSO_TIME_CPU_SECONDS: u64 = 24;
 const RR_VDSO_GETTIMEOFDAY_WRAPPER_NAME: &str = "hermit-rr-vdso-gettimeofday-cpu";
