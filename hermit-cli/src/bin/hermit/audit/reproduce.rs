@@ -457,9 +457,9 @@ fn rerun(checked: &Checked, into: &Path) -> Result<Rerun, Error> {
         .output()
         .map_err(|error| anyhow::anyhow!("cannot start the rerun: {error}"))?;
     let step_path = into.join(record::STEP_FILE);
-    let bytes = match std::fs::read(&step_path) {
-        Ok(bytes) => bytes,
-        Err(_) => {
+    let bytes = match read_rerun_step(&step_path)? {
+        Some(bytes) => bytes,
+        None => {
             // No record: the rerun failed, was refused or timed out, and said
             // why on its stderr.
             {
@@ -485,6 +485,21 @@ fn rerun(checked: &Checked, into: &Path) -> Result<Rerun, Error> {
         listing,
         objects,
     })))
+}
+
+/// The rerun's `step.json`, or `None` when the rerun wrote none. As in
+/// `check_host`, only a missing file means there is none: any other error
+/// reading it is a failure naming the file, never "no record" with the
+/// rerun's status passed on.
+fn read_rerun_step(step_path: &Path) -> Result<Option<Vec<u8>>, Error> {
+    match std::fs::read(step_path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(anyhow::anyhow!(
+            "cannot read the rerun's record {}: {error}",
+            step_path.display()
+        )),
+    }
 }
 
 /// The first difference between the record and its rerun, or `None` when
@@ -975,5 +990,22 @@ mod tests {
         assert!(message.contains("--log-ring,"), "{message}");
         assert!(message.contains("--log-ring-file"), "{message}");
         assert!(message.contains("--summary-json"), "{message}");
+    }
+
+    /// Only a missing `step.json` means the rerun wrote no record. One that
+    /// exists and cannot be read is a failure naming it, so the rerun's own
+    /// status is never passed on in its place.
+    #[test]
+    fn a_rerun_record_that_cannot_be_read_is_a_failure_not_no_record() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let step = dir.path().join(record::STEP_FILE);
+        assert_eq!(read_rerun_step(&step).unwrap(), None);
+        // A directory where the file should be: reading it fails (EISDIR).
+        std::fs::create_dir(&step).unwrap();
+        let message = format!("{:#}", read_rerun_step(&step).unwrap_err());
+        assert!(message.contains(&step.display().to_string()), "{message}");
+        std::fs::remove_dir(&step).unwrap();
+        std::fs::write(&step, b"{}").unwrap();
+        assert_eq!(read_rerun_step(&step).unwrap(), Some(b"{}".to_vec()));
     }
 }
