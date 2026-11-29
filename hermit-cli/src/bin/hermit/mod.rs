@@ -17,6 +17,10 @@
 )]
 
 mod analyze;
+// Nothing calls the audit module until `hermit run --audit` is wired in;
+// that change removes this allowance.
+#[allow(dead_code)]
+mod audit;
 pub mod backend_hook;
 mod bisect;
 mod clean;
