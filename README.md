@@ -64,6 +64,51 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 rustc --version
 ```
 
+### Running the validation suite
+
+Building and running Hermit needs the packages above. The validation suite
+(see [CONTRIBUTING.md](CONTRIBUTING.md)) runs its build and test steps inside
+pinned container images, so it also needs:
+
+- `catatonit` as the containers' init process, with the Podman from the
+  install commands above run as your own user.
+- [Nix](https://nixos.org/download/), to build those images from the committed
+  lock. A single-user install is enough. The build fetches from the network and
+  runs in Nix's sandbox, which needs user namespaces.
+- The images themselves, built once into your own Podman image store after
+  cloning, as [Building the validation image](#building-the-validation-image)
+  shows.
+
+Start with the quick level, `./scripts/validate.rs quick`: it needs only the
+validation image. The full suite, which `make validate` runs and which a bare
+`./scripts/validate.rs` falls back to on a fresh clone, also needs the composed
+test images that `ci/hermetic/build-composed-images.sh` builds. Their digests
+are pinned in the code, so a build that does not reproduce them exactly cannot
+be used.
+
+Validation never fetches or builds an image itself. Without Podman or an image,
+it stops before running anything and says which one is missing.
+
+On Debian or Ubuntu:
+
+```bash
+sudo apt-get install -y podman catatonit uidmap xz-utils
+```
+
+On Fedora or CentOS:
+
+```bash
+sudo dnf install -y podman catatonit xz
+```
+
+Install Nix for your user, then load it into the current shell:
+
+```bash
+sh <(curl --proto '=https' --tlsv1.2 -sSfL https://nixos.org/nix/install) --no-daemon
+. "$HOME/.nix-profile/etc/profile.d/nix.sh"
+nix --version
+```
+
 ## Install From Source
 
 Clone the repository and install the CLI into Cargo's binary directory,
@@ -125,6 +170,45 @@ making a standalone installation or archive. `make build` removes a
 unstamped build, which leaves that symlink dangling until you rebuild; build
 with `make release-core` or `HERMIT_STAMP_GIT_SHA=1` if you use `make build`
 alongside it.
+
+### Building the validation image
+
+The quick level of the validation suite needs Podman, Nix and this image; see
+[Running the validation suite](#running-the-validation-suite). From the
+repository root, build the image from the committed lock, load it into Podman,
+and check that validation finds it:
+
+```bash
+ci/hermetic/build-image.sh
+ci/hermetic/run-in-pinned-root.sh --check-image
+```
+
+The two recorded builds of the current image each used about 1,775 CPU-seconds,
+reached their 8 GiB memory limit, and produced a 1.7 GB archive that loads as a
+5.8 GB image ([ci/hermetic/image.provenance.json](ci/hermetic/image.provenance.json)).
+
+`build-image.sh` writes the digest of the image it built to
+`ci/hermetic/image.digest`. The committed image has been rebuilt to the same
+digest on one host only ([ci/hermetic/README.md](ci/hermetic/README.md)), so a
+build on your machine can give a different digest. That file then shows as
+changed, and validation refuses a checkout with unstaged changes, through
+`make validate` and `./scripts/validate.rs` alike. To validate with the image
+you built, stage the file without committing it (this does nothing when the
+digest did not change):
+
+```bash
+git add ci/hermetic/image.digest
+```
+
+The dirty-tree check reads only unstaged and untracked files, so it then lets
+the run start, with your image instead of the committed one. That run reports
+itself as not commit-anchored, and its record is marked dirty: it checks your
+tree, and it is no record for the commit. Do not commit the file: the closing
+line of `build-image.sh` about committing it is for a deliberate change of the
+pinned image. When the run ends, unstage it with
+`git restore --staged ci/hermetic/image.digest`, so that a later `git commit`
+cannot carry it. Keep the change in the file itself: it names the image you
+built, and the next run needs it, staged again the same way.
 
 ## Quick Start
 

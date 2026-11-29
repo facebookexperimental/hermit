@@ -16,6 +16,10 @@ use crate::validate_admission::BoundExecutionPlan;
 
 const WRAPPER: &str = "./ci/hermetic/run-in-pinned-root.sh";
 
+/// The README.md heading that says how to install Podman and build the pinned
+/// image. The wrapper's own lines name the same heading.
+const README_SECTION: &str = "Running the validation suite";
+
 #[derive(Debug)]
 struct Probe {
     env: BTreeMap<String, String>,
@@ -150,14 +154,41 @@ fn admit_with(
         if !status.success() {
             return Err(refusal(
                 profile,
-                format!(
-                    "Read-only exact-image probe returned {status} for selected consumers [{}]; its raw stdout/stderr are retained above. The wrapper distinguishes absence from unavailable inspection; no image preparation or fallback was attempted.",
-                    probe.consumers.join(", ")
-                ),
+                probe_refusal_reason(status, &probe.consumers.join(", ")),
             ));
         }
     }
     Ok(())
+}
+
+/// The refusal's reason for a failed probe, saying only what the status tells
+/// this side, as the wrapper's `--check-image` documents it. 1 is Podman's own
+/// answer that the image is absent from the store it read. 127 means some
+/// command the probe runs was not found; only the wrapper knows which, and its
+/// line above names it (podman itself, when podman is not on PATH). Any other
+/// status says nothing certain about a missing prerequisite, so it keeps the
+/// probe's own account.
+fn probe_refusal_reason(status: ExitStatus, consumers: &str) -> String {
+    let (what, next) = match status.code() {
+        Some(1) => (
+            "The pinned image is not in this user's Podman store: Podman says it is absent",
+            format!("Build it as README.md's \"{README_SECTION}\" section shows."),
+        ),
+        Some(127) => (
+            "A command the image probe runs was not found; the lines above name it",
+            format!(
+                "Validation needs Podman and the pinned image; README.md's \"{README_SECTION}\" section says how to get both."
+            ),
+        ),
+        _ => {
+            return format!(
+                "Read-only exact-image probe returned {status} for selected consumers [{consumers}]; its raw stdout/stderr are retained above. The wrapper distinguishes absence from unavailable inspection; no image preparation or fallback was attempted."
+            );
+        }
+    };
+    format!(
+        "{what} ({status}). Validation runs [{consumers}] inside the pinned image with Podman. {next} Nothing was prepared, and nothing falls back to the host."
+    )
 }
 
 pub(crate) fn admit(
@@ -468,8 +499,60 @@ exit 91
             "{text}"
         );
         assert!(text.contains("apt-get install -y podman"), "{text}");
+        assert!(text.contains(&format!("\"{README_SECTION}\"")), "{text}");
+        assert!(!text.contains("failed to run command"), "{text}");
         assert!(!text.contains("not present locally"), "{text}");
         assert!(f.calls().is_empty());
+    }
+
+    #[test]
+    fn missing_prerequisites_refuse_in_plain_words_naming_the_readme_section() {
+        let (cfg, _, _) = crate::load_committed_validation_dag(root()).unwrap();
+        let plan = BoundExecutionPlan::bind(&cfg, None, None).unwrap();
+        let reason = |code: i32| {
+            let summary = admit_with(&plan, "quick", |_| Ok(ExitStatus::from_raw(code << 8)))
+                .expect_err("nonzero probe must refuse");
+            assert_eq!(summary.detail[0], "refused by: selected pinned-root image");
+            summary.detail[1].clone()
+        };
+        // Each names only what its status tells this side: 127 cannot say
+        // which command was missing, so it defers to the wrapper's own line.
+        for (code, what) in [
+            (
+                127,
+                "A command the image probe runs was not found; the lines above name it",
+            ),
+            (
+                1,
+                "The pinned image is not in this user's Podman store: Podman says it is absent",
+            ),
+        ] {
+            let text = reason(code);
+            assert!(text.starts_with(what), "{text}");
+            assert!(text.contains(&format!("exit status: {code}")), "{text}");
+            assert!(
+                text.contains(&format!("README.md's \"{README_SECTION}\" section")),
+                "{text}"
+            );
+            assert!(!text.contains("Podman is not installed"), "{text}");
+        }
+        // A status that names no prerequisite keeps the probe's own account.
+        let other = reason(125);
+        assert!(other.starts_with("Read-only exact-image probe returned exit status: 125"));
+        assert!(!other.contains(README_SECTION));
+        // The section both this module and the wrapper point to exists, under
+        // the README's Requirements.
+        let readme = std::fs::read_to_string(root().join("README.md")).unwrap();
+        let requirements = readme
+            .find("\n## Requirements\n")
+            .expect("README Requirements");
+        let section = readme
+            .find(&format!("\n### {README_SECTION}\n"))
+            .expect("README validation requirements section");
+        assert!(section > requirements);
+        assert!(!readme[requirements + 1..section].contains("\n## "));
+        let wrapper = std::fs::read_to_string(root().join(WRAPPER)).unwrap();
+        assert!(wrapper.contains(&format!("\nREADME_SECTION=\"{README_SECTION}\"\n")));
     }
 
     #[test]
