@@ -352,7 +352,7 @@ const CHAOS_REPLAY_SHELL_WRAPPER_NAME: &str = "hermit-chaos-replay-shell-cpu";
 // 86.4-193.06, arm maxima 30.598 at load1 171.27 and 30.072 at
 // load1 189.82 -- the observed worst is 30.598;
 // (3) the 05d22b48 full-validation re-run (validate-super-rerun-hand-
-// 05d22b48, safe-ci-dag-runner/.dagrun-test-counts-2801736-20-2801736:90:
+// 05d22b48 artifacts, file .dagrun-test-counts-2801736-20-2801736:90:
 // 1795871739349851825:test.regular_crates.json.cpu.json; load not
 // recorded in the report): this case killed at the old cap on 3 of 3
 // attempts (24.671891, 24.408799, 26.021561), censored lower bounds
