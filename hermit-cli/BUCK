@@ -287,7 +287,17 @@ rust_unittest(
         "reverie_inguest": "//hermetic_infra/reverie:reverie-inguest-exec-stop",
     },
     resources = [":hermit-test-fixtures"],
-    run_env = LIBHERMIT_TEST_RUN_ENV,
+    # Trunk continuous also runs this ungated target directly, where the
+    # real_random cases would otherwise compile their guest with the host
+    # `cc`: a host toolchain whose objects declare x86-64-v3 builds a guest
+    # the cases' x86-64-v2 profile refuses at setup. Pass the same
+    # Buck-built guest the gated wrapper passes; the Cargo build, which
+    # never loads this file, keeps the host `cc` and caps it at
+    # x86-64-v2 in ptrace_random_failure_tests.rs.
+    run_env = LIBHERMIT_TEST_RUN_ENV
+    | {
+        "HERMIT_RANDOM_FAILURE_GUEST": "$(location :random-copy-fatal-guest)",
+    },
     # The test fixtures are project-relative, as Cargo's CARGO_MANIFEST_DIR.
     rustc_flags = [
         "--env-set=CARGO_MANIFEST_DIR=$(location :hermit-test-fixtures)",
@@ -414,9 +424,10 @@ cpp_binary(
 
 gated_test(
     name = "libhermit-unittest-gated",
-    # The guests some unit tests launch in place of host programs, set only
-    # here and not in LIBHERMIT_TEST_RUN_ENV: this target is the only route
-    # CI uses to run these unit tests, and the open-source build, whose
+    # The guests some unit tests launch in place of host programs, set here
+    # and not in LIBHERMIT_TEST_RUN_ENV (HERMIT_RANDOM_FAILURE_GUEST is also
+    # set on :libhermit-unittest itself, which trunk runs ungated): the
+    # gated route is the only one diff CI uses, and the open-source build, whose
     # gated_test defines nothing, keeps its :libhermit-unittest on the host
     # programs and the host `cc`, as Cargo does, and never loads tests/BUCK
     # for it.
