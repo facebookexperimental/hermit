@@ -2774,7 +2774,21 @@ fn record_replay_matrix() {
 
 #[test]
 fn record_reopened_inherited_and_cloned_file_state() {
-    run_record_replay("c_record_replay_file_state");
+    let _guard = hermit_record_lock();
+    // Per-execution unique guest work directory: `hermit record` does not
+    // privatise /tmp, so concurrent copies of this guest on one host raced
+    // on its fixed /tmp directory (one copy's unlink could remove another
+    // copy's data file between close and reopen). The harness owns the
+    // unique path and passes it as the guest's argv[1]; the recorded
+    // arguments make replay use the same path.
+    let work = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create file-state work directory");
+    let dir = work.path().join("state");
+    record_replay_command(
+        "reopened-inherited-cloned-file-state",
+        &workload("c_record_replay_file_state").path,
+        &[dir.as_os_str()],
+    );
 }
 
 /// Regression test for the record/replay regular-file `lseek(SEEK_CUR)` bug.
