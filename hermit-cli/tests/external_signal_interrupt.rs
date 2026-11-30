@@ -84,7 +84,16 @@
 //! argv[0]), its rest when none of its processes is alive, and a compare
 //! phase, `COMPARE_CPU_BOUND`, runs from then until Hermit exits. Hermit's run
 //! lines are checked for order and count; a missing or misplaced one, or a run
-//! whose guest process was never seen, fails the cell by name.
+//! whose guest process was never seen, fails the cell by name. A guest can live
+//! less than one reading, so a reading is not the only sight of it: Hermit
+//! writes each run's INFO log to a file (`--keep-logs`), and a run whose log
+//! holds a syscall that a guest thread completed was seen (`VerifyLogs`). After
+//! a match Hermit deletes run 2's log and keeps run 1's, so the verdict on a
+//! run 2 that no reading saw waits for Hermit's verdict on the comparison
+//! (`HeldRunTwo`), while its line reaches the clock on time: a match, which
+//! compares every INFO record, with run 1's kept log showing a guest syscall,
+//! is the sight of it. Only a run that no reading saw and that neither its log
+//! nor that match shows fails as never seen.
 //!
 //! External cells send `SIGUSR1` from this host process, which is outside
 //! Hermit's deterministic schedule; the `usr2` cells add `SIGUSR2`, and the
@@ -134,6 +143,8 @@ use std::cell::Cell;
 use std::fs;
 use std::io::BufRead;
 use std::io::BufReader;
+use std::io::Seek;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -1175,6 +1186,16 @@ enum TreePhase {
 /// If Hermit reruns the pair, the compare phase ends at the rerun's guest
 /// process and so also holds the rerun's own startup. Hermit's run lines are
 /// checked against the runs seen (`observe_line`).
+///
+/// A guest can start and exit between two readings. Hermit's INFO log of each
+/// run is a file, which does not vanish between readings, so a run whose log
+/// shows a syscall of its guest was seen (`VerifyLogs`, `observe_logged_run`):
+/// the cell reads that log when Hermit's run line ends a run that no reading
+/// saw, before it gives the clock the line. Run 2's log is deleted after a
+/// match, so run 2's sight is pending when its `:: Comparing...` line comes
+/// (`observe_pending_run_two`): the line and the readings after it are taken
+/// on time, and only the verdict on run 2 waits for Hermit's verdict on the
+/// comparison (`resolve_pending_run_two`, `HeldRunTwo`).
 struct TreeClock {
     test_deadline: Instant,
     phase: TreePhase,
@@ -1191,7 +1212,8 @@ struct TreeClock {
     /// reading that saw a run's guest processes alive, or the spawn tick
     /// before any.
     guest_floor: u64,
-    /// The runs whose guest process was seen.
+    /// The runs whose guest process was seen, by a reading or in Hermit's log
+    /// of the run, or, for a run 2, whose sight is pending (`pending_run_two`).
     runs_found: usize,
     /// Hermit's run lines so far, in arrival order.
     lines: Vec<HermitRunLine>,
@@ -1199,6 +1221,9 @@ struct TreeClock {
     /// ended without its guest process being seen.
     fault: Option<String>,
     spans: Vec<Span>,
+    /// A sight of run 2 that waits for Hermit's verdict on the comparison
+    /// (`observe_pending_run_two`): the index of the span it closed.
+    pending_run_two: Option<usize>,
 }
 
 impl TreeClock {
@@ -1217,6 +1242,7 @@ impl TreeClock {
             lines: Vec::new(),
             fault: None,
             spans: Vec::new(),
+            pending_run_two: None,
         }
     }
 
@@ -1293,6 +1319,103 @@ impl TreeClock {
         self.known.extend(guests.iter().copied());
     }
 
+    /// The run that Hermit's run line `line` ends, the guest runs that must have
+    /// been seen once it has ended, and the pairs of runs Hermit has begun;
+    /// `None` for `:: Run1...`, which ends no run.
+    fn run_ended_by(&self, line: HermitRunLine) -> Option<(u8, usize, usize)> {
+        let pairs = self
+            .lines
+            .iter()
+            .filter(|&&seen| seen == HermitRunLine::Run1)
+            .count();
+        match line {
+            HermitRunLine::Run1 => None,
+            HermitRunLine::Run2 => Some((1, 2 * pairs - 1, pairs)),
+            HermitRunLine::Comparing => Some((2, 2 * pairs, pairs)),
+        }
+    }
+
+    /// The run, and the number of its pair, that Hermit's run line `line`
+    /// would end with no sight of its guest process: the run that
+    /// `observe_line` fails by name unless Hermit's log of it shows its guest
+    /// first (`observe_logged_run`), or, for run 2, unless its sight is made
+    /// pending first (`observe_pending_run_two`). `None` for a line out of
+    /// order, which fails by its own name, and once the cell already fails.
+    fn unseen_run_ended_by(&self, line: HermitRunLine) -> Option<(u8, usize)> {
+        if self.fault.is_some() || line != next_run_line(self.lines.last().copied()) {
+            return None;
+        }
+        let (run, needed, pairs) = self.run_ended_by(line)?;
+        (self.runs_found < needed).then_some((run, pairs))
+    }
+
+    /// Hermit's INFO log of run 1, which the next run line (`:: Run2...`)
+    /// ends, shows a syscall of its guest, though no reading saw a guest
+    /// process: the guest started and exited between two readings, and the
+    /// run counts as seen.
+    /// No phase gains CPU by it. The run's CPU, all of it between readings,
+    /// stayed in the phase open since the previous run ended (the cell's
+    /// first startup, or the compare phase before a rerun), under that
+    /// phase's bound; that phase now closes at `at` with `cpu` used, and the
+    /// next opens there, as at the reading that sees a seen run's guest exit.
+    /// In any other phase this changes nothing: a rest is a seen run's, and
+    /// run 2's sight goes through `observe_pending_run_two`.
+    fn observe_logged_run(&mut self, at: Instant, cpu: Duration) {
+        match (self.phase, self.run) {
+            (TreePhase::Startup, 1) => {
+                self.close(LOGGED_RUN.to_string(), at, cpu, TreePhase::Startup);
+                self.run = 2;
+            }
+            (TreePhase::Compare, _) => {
+                self.close(format!("rerun {LOGGED_RUN}"), at, cpu, TreePhase::Startup);
+                self.attempt += 1;
+                self.run = 2;
+            }
+            _ => return,
+        }
+        self.runs_found += 1;
+    }
+
+    /// No reading saw run 2's guest when Hermit's `:: Comparing...` line came,
+    /// and Hermit deletes run 2's log after a match, so run 2's sight is
+    /// pending until Hermit's verdict on the comparison
+    /// (`resolve_pending_run_two`). Until then the run counts as seen: the
+    /// open startup closes at `at` with `cpu` used, the compare phase opens
+    /// there, and the line then reaches `observe_line` on time. A reading in
+    /// the meantime is therefore taken as after a seen run 2: a rerun's guest
+    /// ends the compare phase, and cannot stand for run 2. Only the verdict on
+    /// run 2 waits. Whether run 2's sight is now pending: only in run 2's
+    /// startup.
+    fn observe_pending_run_two(&mut self, at: Instant, cpu: Duration) -> bool {
+        if self.phase != TreePhase::Startup || self.run != 2 || self.pending_run_two.is_some() {
+            return false;
+        }
+        let pending = "no reading saw its guest; Hermit's verdict on the comparison decides";
+        self.close(pending.to_string(), at, cpu, TreePhase::Compare);
+        self.runs_found += 1;
+        self.pending_run_two = Some(self.spans.len() - 1);
+        true
+    }
+
+    /// Hermit's verdict on the comparison has decided run 2's pending sight
+    /// (`HeldRunTwo::release`). If its guest was `seen`, the sight stands. If
+    /// not, the sight is withdrawn and the cell fails by name, with
+    /// `observe_line`'s text for run 2.
+    fn resolve_pending_run_two(&mut self, seen: bool) {
+        let Some(span) = self.pending_run_two.take() else {
+            return;
+        };
+        if seen {
+            self.spans[span].end = LOGGED_RUN.to_string();
+            return;
+        }
+        self.spans[span].end = "no guest seen, by a reading or a log".to_string();
+        self.runs_found -= 1;
+        if self.fault.is_none() {
+            self.fault = Some(never_seen_fault(2, HermitRunLine::Comparing));
+        }
+    }
+
     /// One of Hermit's run lines. It must come in Hermit's order, and a line
     /// that ends a run must find that run's guest process already seen;
     /// otherwise the cell fails by name.
@@ -1310,22 +1433,11 @@ impl TreeClock {
             ));
             return;
         }
-        let pairs = self
-            .lines
-            .iter()
-            .filter(|&&seen| seen == HermitRunLine::Run1)
-            .count();
-        let (run, needed) = match line {
-            HermitRunLine::Run1 => return,
-            HermitRunLine::Run2 => (1, 2 * pairs - 1),
-            HermitRunLine::Comparing => (2, 2 * pairs),
+        let Some((run, needed, _)) = self.run_ended_by(line) else {
+            return;
         };
         if self.runs_found < needed {
-            self.fault = Some(format!(
-                "run {run} ended (Hermit's `{}` line) but no guest process with the \
-                 guest's argv[0] was seen in it",
-                line.text()
-            ));
+            self.fault = Some(never_seen_fault(run, line));
         }
     }
 
@@ -1377,6 +1489,11 @@ impl TreeClock {
         if let Some(fault) = &self.fault {
             return Some(fault.clone());
         }
+        // A run 2 whose sight no verdict of Hermit's decided was never seen: a
+        // pending sight is never a pass (`resolve_pending_run_two`).
+        if self.pending_run_two.is_some() {
+            return Some(never_seen_fault(2, HermitRunLine::Comparing));
+        }
         let due = next_run_line(self.lines.last().copied());
         if due != HermitRunLine::Run1 || self.lines.is_empty() {
             return Some(format!("Hermit exited without its `{}` line", due.text()));
@@ -1412,6 +1529,25 @@ fn next_run_line(last: Option<HermitRunLine>) -> HermitRunLine {
         Some(HermitRunLine::Run1) => HermitRunLine::Run2,
         Some(HermitRunLine::Run2) => HermitRunLine::Comparing,
     }
+}
+
+/// How a run that no reading saw ended, for the phase line, when Hermit's log
+/// of it shows a syscall of its guest (for run 2, possibly by a match with run
+/// 1's kept log, which shows one): its guest started and exited between two
+/// readings.
+const LOGGED_RUN: &str = "guest ran between readings, by Hermit's run log";
+
+/// Why the cell fails when the run `run` that Hermit's run line `line` ended
+/// was never seen: no reading saw its guest process, and neither its log nor,
+/// for run 2, a match shows its guest (`TreeClock::observe_line`,
+/// `TreeClock::resolve_pending_run_two`). The text is `observe_line`'s landed
+/// one.
+fn never_seen_fault(run: u8, line: HermitRunLine) -> String {
+    format!(
+        "run {run} ended (Hermit's `{}` line) but no guest process with the \
+         guest's argv[0] was seen in it",
+        line.text()
+    )
 }
 
 /// The phase clock of one cell, as its `CellMode` says.
@@ -1473,6 +1609,46 @@ impl PhaseClock {
             && let Some(run_line) = hermit_run_line(line)
         {
             self.tree.observe_line(run_line);
+        }
+    }
+
+    /// For a verified cell, the run and the number of its pair that Hermit's
+    /// stderr line `line` ends with no sight yet of the run's guest process:
+    /// the run whose log the cell must read before it gives the clock `line`
+    /// (`VerifyLogs::guest_ran`).
+    fn unseen_run_ended_by(&self, line: &str) -> Option<(u8, usize)> {
+        if self.mode != CellMode::Verified {
+            return None;
+        }
+        self.tree.unseen_run_ended_by(hermit_run_line(line)?)
+    }
+
+    /// Hermit's INFO log of run 1, which `line` (`:: Run2...`) ends with no
+    /// sight yet of its guest (`unseen_run_ended_by`), shows a syscall of its
+    /// guest; `cpu` is the cell's CPU at `at`. Run 2 goes through
+    /// `observe_pending_run_two`.
+    fn observe_run_logged(&mut self, line: &str, at: Instant, cpu: Duration) {
+        if matches!(self.unseen_run_ended_by(line), Some((1, _))) {
+            self.tree.observe_logged_run(at, cpu);
+        }
+    }
+
+    /// Hermit's stderr line `line` (`:: Comparing...`) ends a run 2 that no
+    /// reading saw (`unseen_run_ended_by`), at `at` with `cpu` used: make its
+    /// sight pending (`TreeClock::observe_pending_run_two`) before the line
+    /// reaches the clock, so that the line reaches it on time. Whether the
+    /// sight is now pending; `resolve_pending_run_two` then settles it.
+    fn observe_pending_run_two(&mut self, line: &str, at: Instant, cpu: Duration) -> bool {
+        matches!(self.unseen_run_ended_by(line), Some((2, _)))
+            && self.tree.observe_pending_run_two(at, cpu)
+    }
+
+    /// Hermit's verdict on the comparison has decided a verified cell's
+    /// pending sight of run 2: its guest was `seen`, or the cell fails by name
+    /// (`TreeClock::resolve_pending_run_two`).
+    fn resolve_pending_run_two(&mut self, seen: bool) {
+        if self.mode == CellMode::Verified {
+            self.tree.resolve_pending_run_two(seen);
         }
     }
 
@@ -1652,6 +1828,205 @@ fn strip_sgr(text: &str) -> String {
         }
     }
     plain
+}
+
+/// Hermit's INFO logs of a verified cell's runs, kept in a directory of the
+/// cell's trial by `--keep-logs --verify-log-dir`. For each pair of runs Hermit
+/// creates one `run1_log_*` and one `run2_log_*` file there before it prints
+/// that pair's `:: Run1...` line (`temp_log_files_in` in
+/// hermit-cli/src/bin/hermit/verify.rs, called from the verified run in
+/// run.rs), and writes each run's INFO records to its file while the run goes
+/// on. A run's file stays when its guest process is gone, so, unlike a reading
+/// of the process tree, it cannot miss a guest that lived less than one
+/// reading. Hermit keeps run 1's log on every path, and both logs after any
+/// outcome but a match; after a match it deletes run 2's log
+/// (`compare_two_runs` in verify.rs), which is why the verdict on a run 2
+/// waits for Hermit's verdict (`HeldRunTwo`).
+struct VerifyLogs {
+    dir: PathBuf,
+    /// Every log file found so far, held open so that a file removed later is
+    /// still read: its device and inode, its name, and the open file.
+    held: Vec<((u64, u64), String, fs::File)>,
+}
+
+impl VerifyLogs {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            held: Vec::new(),
+        }
+    }
+
+    /// Whether run `run` (1 or 2) of Hermit's `pair`-th pair of runs had a
+    /// guest: whether at least `pair` of the run-`run` logs show a syscall
+    /// that a guest thread completed (`log_shows_a_guest_syscall`). Hermit
+    /// begins a pair only after both runs of the pair before it ran (it reruns
+    /// a pair only after comparing two finished runs), so the earlier pairs'
+    /// logs count `pair - 1`, and a later pair's log, which a late read of
+    /// Hermit's line may already find, exists only if this pair's run ran.
+    fn guest_ran(&mut self, run: u8, pair: usize) -> Result<bool, String> {
+        self.hold_new_logs()?;
+        let prefix = format!("run{run}_log_");
+        let mut shown = 0;
+        for (_, name, file) in &self.held {
+            if !name.starts_with(&prefix) {
+                continue;
+            }
+            match log_shows_a_guest_syscall(file) {
+                Ok(true) => shown += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    return Err(format!(
+                        "cannot read Hermit's verification log {name} in {}: {error}",
+                        self.dir.display()
+                    ));
+                }
+            }
+        }
+        Ok(shown >= pair)
+    }
+
+    /// Open and hold every run log in the directory that is not held yet.
+    fn hold_new_logs(&mut self) -> Result<(), String> {
+        let unlisted = |error: std::io::Error| {
+            format!(
+                "cannot list Hermit's verification logs in {}: {error}",
+                self.dir.display()
+            )
+        };
+        let mut found = Vec::new();
+        for entry in fs::read_dir(&self.dir).map_err(unlisted)? {
+            let entry = entry.map_err(unlisted)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("run1_log_") || name.starts_with("run2_log_")) {
+                continue;
+            }
+            let file = match fs::File::open(entry.path()) {
+                Ok(file) => file,
+                // A file removed since the listing has nothing left to hold.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(format!(
+                        "cannot open Hermit's verification log {name} in {}: {error}",
+                        self.dir.display()
+                    ));
+                }
+            };
+            let metadata = file.metadata().map_err(|error| {
+                format!("cannot stat Hermit's verification log {name}: {error}")
+            })?;
+            found.push(((metadata.dev(), metadata.ino()), name, file));
+        }
+        for (id, name, file) in found {
+            if !self.held.iter().any(|(held, _, _)| *held == id) {
+                self.held.push((id, name, file));
+            }
+        }
+        Ok(())
+    }
+
+    /// Move the logs out of the trial `trial`, which is deleted when the cell
+    /// returns, to the directory beside it, and say where they went. Explicit
+    /// `--keep-logs` turns off Hermit's own store for the logs of a failed
+    /// comparison (`failed_log_retention` in run.rs), so the cell keeps them.
+    fn keep_beside(&self, trial: &Path) -> String {
+        let kept = PathBuf::from(format!("{}-verify-logs", trial.display()));
+        match fs::rename(&self.dir, &kept) {
+            Ok(()) => format!("Hermit's verification logs are kept in {}", kept.display()),
+            Err(error) => format!(
+                "Hermit's verification logs could not be kept: moving {} to {} failed: {error}",
+                self.dir.display(),
+                kept.display()
+            ),
+        }
+    }
+}
+
+/// Hermit's line after a matched comparison, when it deleted run 2's log and
+/// kept run 1's (`compare_two_runs` in hermit-cli/src/bin/hermit/verify.rs,
+/// with the labels `run 1` and `run 2` that `run --verify` gives the runs).
+const DELETED_RUN_TWO_LOG_LINE: &str =
+    ":: Deleted run 2's log: it matched run 1's, which is kept as the golden log";
+
+/// Whether Hermit's stderr line `line` is `DELETED_RUN_TWO_LOG_LINE`.
+fn is_deleted_run_two_log_line(line: &str) -> bool {
+    strip_sgr(line).trim_end() == DELETED_RUN_TWO_LOG_LINE
+}
+
+/// A verified cell's run 2 that no reading saw, whose sight is pending
+/// (`PhaseClock::observe_pending_run_two`) because Hermit deletes its log if
+/// the comparison matches: the number of its pair of runs. Its
+/// `:: Comparing captured verification logs...` line has reached the phase
+/// clock on time; only the verdict on the run waits for Hermit's verdict on
+/// the comparison.
+struct HeldRunTwo {
+    pair: usize,
+}
+
+impl HeldRunTwo {
+    /// Whether Hermit's stderr line `line` decides a held run 2: the line
+    /// after a match that deleted run 2's log, or a run line, after which
+    /// Hermit has moved on.
+    fn decided_by(line: &str) -> bool {
+        is_deleted_run_two_log_line(line) || hermit_run_line(line).is_some()
+    }
+
+    /// Decide the held run 2 by Hermit's stderr line `next` (`decided_by`), or
+    /// by the end of Hermit's stderr (`None`), and settle its pending sight in
+    /// `phases` (`PhaseClock::resolve_pending_run_two`). After a match that
+    /// deleted run 2's log, run 2 was seen if the pair's run 1 log, which
+    /// Hermit keeps, shows a guest syscall: the match compared every INFO
+    /// record of the two logs exactly, the guest syscall records included
+    /// (`BitwiseInfoV1`), so run 2's log held the same record. After any other
+    /// outcome Hermit keeps run 2's log, and run 2 was seen only if that log
+    /// shows a guest syscall. A run 2 seen neither way fails by name with
+    /// `observe_line`'s text; a log that cannot be read is also the error
+    /// returned. A reading taken while the run was held cannot stand for it:
+    /// its line had already closed its startup and opened the compare phase.
+    fn release(
+        self,
+        next: Option<&str>,
+        phases: &mut PhaseClock,
+        logs: &mut VerifyLogs,
+    ) -> Result<(), String> {
+        let run = if next.is_some_and(is_deleted_run_two_log_line) {
+            1
+        } else {
+            2
+        };
+        let seen = logs.guest_ran(run, self.pair);
+        phases.resolve_pending_run_two(matches!(seen, Ok(true)));
+        seen.map(|_| ())
+    }
+}
+
+/// Whether the Hermit INFO log open as `file` holds, from its start, a Detcore
+/// record of a syscall that a guest thread completed (`is_guest_syscall_record`).
+fn log_shows_a_guest_syscall(file: &fs::File) -> std::io::Result<bool> {
+    let mut reader = file;
+    reader.seek(std::io::SeekFrom::Start(0))?;
+    for line in BufReader::new(reader).split(b'\n') {
+        if is_guest_syscall_record(&String::from_utf8_lossy(&line?)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether one line of a Hermit INFO log is a Detcore record of a syscall that
+/// a guest thread completed: a `DETLOG` record whose structured suffix
+/// (` DETLOG_RECORD=` and its JSON: `RECORD_SEPARATOR` and `DetLogRecord` in
+/// detcore/src/detlog.rs) has the event kind `syscall_result`, which Detcore
+/// gives only to syscalls that guest threads complete (`DetLogEvent`). Its
+/// other records, such as scheduler turns, prove nothing about a guest.
+fn is_guest_syscall_record(line: &str) -> bool {
+    let line = strip_sgr(line);
+    let Some((message, record)) = line.rsplit_once(" DETLOG_RECORD=") else {
+        return false;
+    };
+    message.contains("DETLOG ")
+        && serde_json::from_str::<serde_json::Value>(record.trim_end())
+            .is_ok_and(|record| record["event"]["kind"] == "syscall_result")
 }
 
 /// CPU seconds, for the phase-clock tests' timelines.
@@ -1996,32 +2371,412 @@ fn an_out_of_order_or_missing_run_line_fails_by_name() {
     assert_eq!(silent.end_failure(1, true).as_deref(), Some(expected));
 }
 
-/// A verified run whose guest process is never seen by argv[0] fails by name
-/// as soon as Hermit's next run line says that the run is over.
+/// A verified run whose guest truly never started, so that no reading saw its
+/// process and Hermit's log of the run shows no syscall of a guest, fails by
+/// name as soon as Hermit's next run line says that the run is over (arm a).
+/// A run whose guest did run, but started and exited between two readings,
+/// was seen in Hermit's log of the run and passes (arm b): the shape of the
+/// cells that failed in continuous CI on 2026-11-30, whose run 2 guest lived
+/// less than one reading. The same shape with no sight in a log fails by name
+/// on run 2 (the control for arm b).
 #[test]
 fn a_verified_run_whose_guest_is_never_found_fails_by_name() {
     let t0 = Instant::now();
+    // (a) Run 1's guest never started: no reading saw it, and its log shows no
+    // guest syscall, so the cell reports no sight of it before the line.
     let mut unseen = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
     unseen.observe_hermit_line(":: Run1...");
     read_tree(&mut unseen, t0, 0.25, &[]);
+    assert_eq!(unseen.unseen_run_ended_by(":: Run2..."), Some((1, 1)));
     unseen.observe_hermit_line(":: Run2...");
     let expected = "cell 1: run 1 ended (Hermit's `:: Run2...` line) but no guest process \
                     with the guest's argv[0] was seen in it";
-    assert_eq!(unseen.fault(1).as_deref(), Some(expected));
-    let mut second = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
-    second.observe_hermit_line(":: Run1...");
-    read_tree(&mut second, t0, 0.25, &[(101, 20)]);
-    read_tree(&mut second, t0, 1.00, &[]);
-    second.observe_hermit_line(":: Run2...");
-    read_tree(&mut second, t0, 2.00, &[]);
-    second.observe_hermit_line(":: Comparing captured verification logs...");
-    let fault = second.fault(1);
+    assert_eq!(unseen.fault(1).as_deref(), Some(expected), "arm (a)");
+    // (b) Run 2's guest ran between the readings at 1.00 s and 2.00 s. The
+    // cell makes its sight pending at Hermit's next run line, before the line
+    // itself, which then reaches the clock on time; Hermit's verdict on the
+    // comparison shows its guest (`HeldRunTwo::release`).
+    let mut short = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    short.observe_hermit_line(":: Run1...");
+    read_tree(&mut short, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut short, t0, 1.00, &[]);
+    short.observe_hermit_line(":: Run2...");
+    read_tree(&mut short, t0, 2.00, &[]);
+    let comparing = ":: Comparing captured verification logs...";
+    assert_eq!(short.unseen_run_ended_by(comparing), Some((2, 1)));
+    assert!(short.observe_pending_run_two(comparing, t0 + cpu_secs(2.00), cpu_secs(2.00)));
+    short.observe_hermit_line(comparing);
+    short.resolve_pending_run_two(true);
+    assert_eq!(short.fault(1), None, "arm (b)");
+    assert_eq!(short.end_failure(1, true), None, "arm (b)");
+    let summary = short.summary(cpu_secs(2.10));
     assert!(
-        fault
-            .as_deref()
-            .is_some_and(|text| text.starts_with("cell 1: run 2 ended")),
-        "{fault:?}"
+        summary.contains("run 2 startup 1.00s (guest ran between readings, by Hermit's run log)"),
+        "arm (b): {summary}"
     );
+    // Control for (b): the same readings and lines with no sight in a log fail
+    // by name on run 2, as a run 2 whose guest never started must.
+    let mut never = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    never.observe_hermit_line(":: Run1...");
+    read_tree(&mut never, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut never, t0, 1.00, &[]);
+    never.observe_hermit_line(":: Run2...");
+    read_tree(&mut never, t0, 2.00, &[]);
+    never.observe_hermit_line(comparing);
+    let expected = "cell 1: run 2 ended (Hermit's `:: Comparing captured verification logs...` \
+                    line) but no guest process with the guest's argv[0] was seen in it";
+    assert_eq!(
+        never.fault(1).as_deref(),
+        Some(expected),
+        "control for arm (b)"
+    );
+}
+
+/// A verified run 1 that no reading saw, but whose guest Hermit's run log
+/// shows, counts as seen when Hermit's `:: Run2...` line ends it: in the first
+/// pair, from run 1's startup, and in a rerun pair, from the compare phase
+/// (`observe_logged_run`). The cell passes, and the next reading's guest opens
+/// run 2's phases. The first timeline is the shape of a cell that failed in
+/// continuous CI on 2026-11-30, whose run 1 guest lived less than one reading.
+/// The same timelines with no sight in a log fail by name on run 1 (the
+/// controls).
+#[test]
+fn a_verified_run_one_seen_only_in_its_log_counts_as_seen() {
+    let t0 = Instant::now();
+    let comparing = ":: Comparing captured verification logs...";
+    let expected = "cell 1: run 1 ended (Hermit's `:: Run2...` line) but no guest process \
+                    with the guest's argv[0] was seen in it";
+    // (1) The first pair: no reading saw run 1's guest; its log shows one.
+    let mut first = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    first.observe_hermit_line(":: Run1...");
+    read_tree(&mut first, t0, 0.50, &[]);
+    assert_eq!(first.unseen_run_ended_by(":: Run2..."), Some((1, 1)));
+    first.observe_run_logged(":: Run2...", t0 + cpu_secs(0.50), cpu_secs(0.50));
+    first.observe_hermit_line(":: Run2...");
+    assert_eq!(first.fault(1), None, "(1) run 1 seen by its log");
+    read_tree(&mut first, t0, 0.75, &[(202, 60)]);
+    read_tree(&mut first, t0, 1.50, &[]);
+    first.observe_hermit_line(comparing);
+    assert_eq!(first.fault(1), None, "(1)");
+    assert_eq!(first.end_failure(1, true), None, "(1)");
+    let summary = first.summary(cpu_secs(1.60));
+    for part in [
+        "run 1 startup 0.50s (guest ran between readings, by Hermit's run log)",
+        "run 2 startup 0.25s (guest pid 202)",
+        "run 2 rest 0.75s (guest exit)",
+    ] {
+        assert!(summary.contains(part), "(1): {part:?} not in {summary:?}");
+    }
+    // (2) Control for (1): the same readings and lines with no sight in a log.
+    let mut first_never = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    first_never.observe_hermit_line(":: Run1...");
+    read_tree(&mut first_never, t0, 0.50, &[]);
+    first_never.observe_hermit_line(":: Run2...");
+    assert_eq!(first_never.fault(1).as_deref(), Some(expected), "(2)");
+    // (3) A rerun pair: after a seen pair, no reading saw the rerun's run 1
+    // guest; its log shows one.
+    let rerun_clock = || {
+        let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+        clock.observe_hermit_line(":: Run1...");
+        read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+        read_tree(&mut clock, t0, 1.00, &[]);
+        clock.observe_hermit_line(":: Run2...");
+        read_tree(&mut clock, t0, 1.25, &[(202, 110)]);
+        read_tree(&mut clock, t0, 2.00, &[]);
+        clock.observe_hermit_line(comparing);
+        clock.observe_hermit_line(":: Run1...");
+        read_tree(&mut clock, t0, 2.50, &[]);
+        clock
+    };
+    let mut rerun = rerun_clock();
+    assert_eq!(rerun.unseen_run_ended_by(":: Run2..."), Some((1, 2)));
+    rerun.observe_run_logged(":: Run2...", t0 + cpu_secs(2.50), cpu_secs(2.50));
+    rerun.observe_hermit_line(":: Run2...");
+    assert_eq!(rerun.fault(1), None, "(3) rerun's run 1 seen by its log");
+    read_tree(&mut rerun, t0, 2.75, &[(404, 260)]);
+    let summary = rerun.summary(cpu_secs(2.75));
+    for part in [
+        "compare 0.50s (rerun guest ran between readings, by Hermit's run log)",
+        "attempt 2 run 2 startup 0.25s (guest pid 404)",
+    ] {
+        assert!(summary.contains(part), "(3): {part:?} not in {summary:?}");
+    }
+    // (4) Control for (3): the same rerun with no sight in a log.
+    let mut rerun_never = rerun_clock();
+    rerun_never.observe_hermit_line(":: Run2...");
+    assert_eq!(rerun_never.fault(1).as_deref(), Some(expected), "(4)");
+}
+
+/// A Detcore record of a syscall that a guest thread completed, as a Hermit
+/// INFO log holds it: the message of a `finish syscall` record (the form
+/// tests/common/kvm_waitid_copyout.rs reads from real logs) and its structured
+/// suffix (`RECORD_SEPARATOR` and `DetLogRecord` in detcore/src/detlog.rs).
+const GUEST_SYSCALL_RECORD: &str = "DETLOG [syscall][detcore, dtid 3] finish syscall #1: \
+     brk(0x0) = 0x5555555a3000 DETLOG_RECORD={\"schema\":1,\"event\":{\"kind\":\
+     \"syscall_result\",\"finished_syscall_number\":1}}";
+
+/// A real `finish syscall` record, copied byte for byte from line 17 of the
+/// kept `run1_log_*` of a passing ptrace `--verify` cell, the manifest's
+/// `c-programs/add-key-enosys`, in one validation run of Hermit 39a8580d
+/// (2026-11-30). It is a form fixture: it shows that a record as Hermit's file
+/// log writes it, with its timestamp and target prefix, reads as a guest's
+/// completed syscall. It does not come from an `external_signal_interrupt`
+/// cell: before this change the harness kept no run logs of its cells.
+const CAPTURED_GUEST_SYSCALL_RECORD: &str = r#"2026-11-30T11:01:23.065113Z  INFO detcore: DETLOG [syscall][detcore, dtid 3] finish syscall #2: brk(NULL) = Ok(93824992251904) DETLOG_RECORD={"schema":1,"event":{"kind":"syscall_result","finished_syscall_number":2}}"#;
+
+/// A Detcore record that is not a guest's completed syscall.
+const SCHEDULER_RECORD: &str =
+    "DETLOG [scheduler] committed turn DETLOG_RECORD={\"schema\":1,\"event\":{\"kind\":\"other\"}}";
+
+/// Only a record of a syscall that a guest thread completed shows a run's
+/// guest, whatever the log line's prefix and colour; Detcore's other records,
+/// a syscall only entered, text that merely contains the suffix, and a suffix
+/// that does not parse do not. Hermit builds its file logs without colour
+/// (`with_ansi(false)` in hermit-cli/src/bin/hermit/tracing.rs), so the colour
+/// case guards a change there: a reset after the record's JSON would otherwise
+/// make the JSON unreadable.
+#[test]
+fn a_run_log_shows_its_guest_only_by_a_completed_guest_syscall() {
+    assert!(is_guest_syscall_record(GUEST_SYSCALL_RECORD));
+    assert!(
+        is_guest_syscall_record(CAPTURED_GUEST_SYSCALL_RECORD),
+        "{CAPTURED_GUEST_SYSCALL_RECORD:?}"
+    );
+    let coloured =
+        format!("\u{1b}[32m INFO\u{1b}[0m detcore::syscalls: {GUEST_SYSCALL_RECORD}\u{1b}[0m");
+    assert!(is_guest_syscall_record(&coloured), "{coloured:?}");
+    let entered = GUEST_SYSCALL_RECORD.replace(
+        "\"syscall_result\",\"finished_syscall_number\":1",
+        "\"syscall\"",
+    );
+    for line in [
+        SCHEDULER_RECORD,
+        entered.as_str(),
+        "the guest wrote DETLOG_RECORD={\"schema\":1,\"event\":{\"kind\":\"syscall_result\"}}",
+        "DETLOG [syscall][detcore, dtid 3] finish syscall #1 DETLOG_RECORD={\"schema\":",
+        "",
+    ] {
+        assert!(!is_guest_syscall_record(line), "{line:?}");
+    }
+}
+
+/// Run `r` of Hermit's `k`-th pair of runs had a guest when at least `k` of the
+/// run-`r` logs show a completed guest syscall: a rerun pair's log counts only
+/// once it shows its own guest, a file that is not a run log never counts, and
+/// a log already found is still read after it is removed.
+#[test]
+fn verify_logs_count_a_guest_syscall_in_each_pairs_run_log() {
+    let dir = tempfile::tempdir().expect("failed to create a log directory");
+    let write = |name: &str, text: String| {
+        fs::write(dir.path().join(name), text).expect("failed to write a run log");
+    };
+    write(
+        "run1_log_aaaaa",
+        format!("{SCHEDULER_RECORD}\n{GUEST_SYSCALL_RECORD}\n"),
+    );
+    write("run2_log_bbbbb", format!("{SCHEDULER_RECORD}\n"));
+    write("verify.json", format!("{GUEST_SYSCALL_RECORD}\n"));
+    let mut logs = VerifyLogs::new(dir.path().to_path_buf());
+    assert_eq!(logs.guest_ran(1, 1), Ok(true));
+    assert_eq!(logs.guest_ran(2, 1), Ok(false));
+    write("run1_log_ccccc", format!("{SCHEDULER_RECORD}\n"));
+    assert_eq!(logs.guest_ran(1, 2), Ok(false));
+    write(
+        "run1_log_ccccc",
+        format!("{SCHEDULER_RECORD}\n{GUEST_SYSCALL_RECORD}\n"),
+    );
+    assert_eq!(logs.guest_ran(1, 2), Ok(true));
+    fs::remove_file(dir.path().join("run1_log_aaaaa")).expect("failed to remove a run log");
+    assert_eq!(logs.guest_ran(1, 2), Ok(true));
+}
+
+/// A run log that vanished after the listing is skipped, but a run log that
+/// cannot be opened for any other reason fails by name instead of reading as
+/// a run without a guest.
+#[test]
+fn verify_logs_fail_by_name_on_a_log_they_cannot_open() {
+    let dir = tempfile::tempdir().expect("failed to create a log directory");
+    std::os::unix::fs::symlink("nowhere", dir.path().join("run2_log_gone"))
+        .expect("failed to make a dangling link");
+    let mut logs = VerifyLogs::new(dir.path().to_path_buf());
+    assert_eq!(logs.guest_ran(2, 1), Ok(false));
+    std::os::unix::fs::symlink("run1_log_loop", dir.path().join("run1_log_loop"))
+        .expect("failed to make a looping link");
+    let opened = logs.guest_ran(1, 1);
+    let named = "cannot open Hermit's verification log run1_log_loop";
+    assert!(
+        opened.as_ref().is_err_and(|why| why.starts_with(named)),
+        "{opened:?}"
+    );
+}
+
+/// A run 2 that no reading saw, whose sight is pending while its
+/// `:: Comparing...` line reaches the clock on time (`HeldRunTwo`), is seen
+/// after a match that deleted its log only if the pair's run 1 log shows a
+/// guest syscall, and after any other outcome only if its own log does;
+/// otherwise its release fails it by name, with `observe_line`'s text.
+#[test]
+fn a_held_comparing_line_sees_run_two_only_by_its_match_or_its_log() {
+    let t0 = Instant::now();
+    let comparing = ":: Comparing captured verification logs...";
+    let expected = "cell 1: run 2 ended (Hermit's `:: Comparing captured verification logs...` \
+                    line) but no guest process with the guest's argv[0] was seen in it";
+    // Run 1 seen, run 2 never in a reading: its sight is pending, and its
+    // comparing line reaches the clock on time without failing it yet.
+    let held_clock = || {
+        let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+        clock.observe_hermit_line(":: Run1...");
+        read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+        read_tree(&mut clock, t0, 1.00, &[]);
+        clock.observe_hermit_line(":: Run2...");
+        read_tree(&mut clock, t0, 2.00, &[]);
+        assert_eq!(clock.unseen_run_ended_by(comparing), Some((2, 1)));
+        assert!(clock.observe_pending_run_two(comparing, t0 + cpu_secs(2.00), cpu_secs(2.00)));
+        clock.observe_hermit_line(comparing);
+        assert_eq!(clock.fault(1), None, "a pending run 2 has not failed yet");
+        (clock, HeldRunTwo { pair: 1 })
+    };
+    let logs_with = |run1: &str, run2: Option<&str>| {
+        let dir = tempfile::tempdir().expect("failed to create a log directory");
+        fs::write(dir.path().join("run1_log_aaaaa"), run1).expect("failed to write a run log");
+        if let Some(run2) = run2 {
+            fs::write(dir.path().join("run2_log_bbbbb"), run2).expect("failed to write a run log");
+        }
+        let logs = VerifyLogs::new(dir.path().to_path_buf());
+        (dir, logs)
+    };
+    let guest = format!("{SCHEDULER_RECORD}\n{GUEST_SYSCALL_RECORD}\n");
+    let no_guest = format!("{SCHEDULER_RECORD}\n");
+    // A match deleted run 2's log, and run 1's kept log shows a guest syscall.
+    let (mut clock, held) = held_clock();
+    let (_dir, mut logs) = logs_with(&guest, None);
+    let released = held.release(Some(DELETED_RUN_TWO_LOG_LINE), &mut clock, &mut logs);
+    assert_eq!(released, Ok(()));
+    assert_eq!(clock.fault(1), None, "a match, run 1 showing a guest");
+    assert_eq!(
+        clock.end_failure(1, true),
+        None,
+        "a match, run 1 showing a guest"
+    );
+    // A match, but run 1's kept log shows no guest syscall.
+    let (mut clock, held) = held_clock();
+    let (_dir, mut logs) = logs_with(&no_guest, None);
+    let released = held.release(Some(DELETED_RUN_TWO_LOG_LINE), &mut clock, &mut logs);
+    assert_eq!(released, Ok(()));
+    assert_eq!(
+        clock.fault(1).as_deref(),
+        Some(expected),
+        "a match, run 1 showing none"
+    );
+    // No match, so Hermit kept run 2's log, and it shows a guest syscall.
+    let (mut clock, held) = held_clock();
+    let (_dir, mut logs) = logs_with(&guest, Some(&guest));
+    assert_eq!(held.release(None, &mut clock, &mut logs), Ok(()));
+    assert_eq!(clock.fault(1), None, "no match, run 2 showing a guest");
+    // No match and run 2's log shows none, or no delete line and no run 2 log.
+    for run2 in [Some(no_guest.as_str()), None] {
+        let (mut clock, held) = held_clock();
+        let (_dir, mut logs) = logs_with(&guest, run2);
+        assert_eq!(
+            held.release(Some(":: Run1..."), &mut clock, &mut logs),
+            Ok(())
+        );
+        assert_eq!(clock.fault(1).as_deref(), Some(expected), "{run2:?}");
+    }
+}
+
+/// When Hermit reruns the pair after a divergence, a reading taken while run
+/// 2's sight is pending can see the rerun's run 1 guest before Hermit's
+/// `:: Run1...` line reaches this harness. That reading ends the compare phase
+/// as the rerun's (`rerun guest pid N`): it cannot stand for the run 2 whose
+/// log, kept after the divergence, shows no guest, and that run 2 fails by
+/// name when the rerun's line releases it.
+#[test]
+fn a_rerun_guest_seen_while_run_two_is_held_does_not_stand_for_run_two() {
+    let t0 = Instant::now();
+    let comparing = ":: Comparing captured verification logs...";
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    clock.observe_hermit_line(":: Run1...");
+    read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut clock, t0, 1.00, &[]);
+    clock.observe_hermit_line(":: Run2...");
+    read_tree(&mut clock, t0, 2.00, &[]);
+    assert!(clock.observe_pending_run_two(comparing, t0 + cpu_secs(2.00), cpu_secs(2.00)));
+    clock.observe_hermit_line(comparing);
+    let held = HeldRunTwo { pair: 1 };
+    // The rerun's run 1 guest, forked after the comparison.
+    read_tree(&mut clock, t0, 2.50, &[(303, 230)]);
+    let summary = clock.summary(cpu_secs(2.50));
+    assert!(
+        summary.contains("compare 0.50s (rerun guest pid 303)"),
+        "{summary}"
+    );
+    // Run 1's kept log shows a guest; run 2's, kept after the divergence,
+    // shows none.
+    let dir = tempfile::tempdir().expect("failed to create a log directory");
+    let guest = format!("{SCHEDULER_RECORD}\n{GUEST_SYSCALL_RECORD}\n");
+    fs::write(dir.path().join("run1_log_aaaaa"), guest).expect("failed to write a run log");
+    fs::write(
+        dir.path().join("run2_log_bbbbb"),
+        format!("{SCHEDULER_RECORD}\n"),
+    )
+    .expect("failed to write a run log");
+    let mut logs = VerifyLogs::new(dir.path().to_path_buf());
+    assert_eq!(
+        held.release(Some(":: Run1..."), &mut clock, &mut logs),
+        Ok(())
+    );
+    let expected = "cell 1: run 2 ended (Hermit's `:: Comparing captured verification logs...` \
+                    line) but no guest process with the guest's argv[0] was seen in it";
+    assert_eq!(clock.fault(1).as_deref(), Some(expected));
+    let summary = clock.summary(cpu_secs(2.50));
+    assert!(
+        summary.contains("run 2 startup 1.00s (no guest seen, by a reading or a log)"),
+        "{summary}"
+    );
+}
+
+/// A run 2 whose sight is still pending when Hermit has finished, because no
+/// verdict of Hermit's on the comparison ever decided it, fails by name with
+/// the never-seen text, though the runs counted balance the pairs: a pending
+/// sight is never a pass.
+#[test]
+fn a_run_two_still_pending_when_hermit_finishes_fails_by_name() {
+    let t0 = Instant::now();
+    let comparing = ":: Comparing captured verification logs...";
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    clock.observe_hermit_line(":: Run1...");
+    read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut clock, t0, 1.00, &[]);
+    clock.observe_hermit_line(":: Run2...");
+    read_tree(&mut clock, t0, 2.00, &[]);
+    assert!(clock.observe_pending_run_two(comparing, t0 + cpu_secs(2.00), cpu_secs(2.00)));
+    clock.observe_hermit_line(comparing);
+    assert_eq!(clock.fault(1), None, "a pending run 2 has not failed yet");
+    let expected = "cell 1: run 2 ended (Hermit's `:: Comparing captured verification logs...` \
+                    line) but no guest process with the guest's argv[0] was seen in it";
+    assert_eq!(clock.end_failure(1, true).as_deref(), Some(expected));
+}
+
+/// Hermit's line after a matched comparison is pinned to its source: the
+/// literal that `compare_two_runs` prints (hermit-cli/src/bin/hermit/verify.rs),
+/// with the labels that `run --verify` gives the runs, `run 1` and `run 2`
+/// (run.rs). It is recognised with or without a colour reset, and the line
+/// that would say run 1's log was deleted is not it. If Hermit rewords the
+/// line, no match is recognised, and run 2 is decided by its own log, which
+/// Hermit deleted: fail-closed, never a pass without a sight of its guest.
+#[test]
+fn the_deleted_run_two_log_line_is_hermits_exact_line() {
+    let (label1, label2) = ("run 1", "run 2");
+    let hermits = format!(
+        ":: Deleted {label2}'s log: it matched {label1}'s, which is kept as the golden log"
+    );
+    assert_eq!(DELETED_RUN_TWO_LOG_LINE, hermits);
+    assert!(is_deleted_run_two_log_line(DELETED_RUN_TWO_LOG_LINE));
+    let reset = format!("{DELETED_RUN_TWO_LOG_LINE}\u{1b}[0m");
+    assert!(is_deleted_run_two_log_line(&reset), "{reset:?}");
+    let run_one = ":: Deleted run 1's log: it matched run 2's, which is kept as the golden log";
+    assert!(!is_deleted_run_two_log_line(run_one), "{run_one:?}");
 }
 
 /// Guest runs that do not match Hermit's pairs of runs, such as a third
@@ -2566,10 +3321,21 @@ fn run_cell_attempt(
     if let FutexMode::Polling = mode {
         command.arg("--debug-futex-mode=polling");
     }
+    // Hermit writes each verified run's INFO log in the trial and keeps run
+    // 1's, and run 2's unless the two matched; the cell reads them for a guest
+    // that no reading of the tree saw (`VerifyLogs`, `HeldRunTwo`).
+    let verify_log_dir = verify_report.is_some().then(|| {
+        let dir = trial.path().join("verify-logs");
+        fs::create_dir(&dir).expect("failed to create the verification log directory");
+        dir
+    });
     if let Some(report) = &verify_report {
         command
             .args(["--verify", "--verify-strict", "--verify-json"])
             .arg(report);
+    }
+    if let Some(dir) = &verify_log_dir {
+        command.arg("--keep-logs").arg("--verify-log-dir").arg(dir);
     }
     command
         .arg("--")
@@ -2614,6 +3380,8 @@ fn run_cell_attempt(
     };
     let discovery = ChildDiscovery::for_kernel(child.id());
     let guest_argv0 = (cell_mode != CellMode::Streaming).then_some(program.as_path());
+    let mut verify_logs = verify_log_dir.map(VerifyLogs::new);
+    let mut held_run_two: Option<HeldRunTwo> = None;
     let mut phases = PhaseClock::new(started, spawn_tick, test_deadline, cell_mode);
     let budget = CellBudget::new(started, test_deadline, test_cpu_before);
     let mut lines = Vec::new();
@@ -2715,6 +3483,42 @@ fn run_cell_attempt(
                         }
                     }
                 }
+                // Hermit's verdict on a comparison decides the run 2 whose
+                // sight is pending (`HeldRunTwo`).
+                if HeldRunTwo::decided_by(&line)
+                    && let Some(held) = held_run_two.take()
+                    && let Some(logs) = verify_logs.as_mut()
+                    && let Err(why) = held.release(Some(&line), &mut phases, logs)
+                    && failure.is_none()
+                {
+                    failure = Some(format!("cell {cell}: {why}"));
+                }
+                // A run that this line ends and that no reading saw may have had
+                // a guest that lived less than one reading. Run 1's log, kept
+                // and complete before Hermit prints `:: Run2...`, is read now.
+                // Run 2's log may be deleted on a match, so its sight is made
+                // pending, and only the verdict on it waits for Hermit's
+                // verdict on the comparison; the line itself reaches the clock
+                // now, on time, like every other line.
+                if let Some((run, pair)) = phases.unseen_run_ended_by(&line)
+                    && let Some(logs) = verify_logs.as_mut()
+                {
+                    if run == 2 {
+                        if phases.observe_pending_run_two(&line, Instant::now(), cell_cpu) {
+                            held_run_two = Some(HeldRunTwo { pair });
+                        }
+                    } else {
+                        match logs.guest_ran(run, pair) {
+                            Ok(true) => phases.observe_run_logged(&line, Instant::now(), cell_cpu),
+                            Ok(false) => {}
+                            Err(why) => {
+                                if failure.is_none() {
+                                    failure = Some(format!("cell {cell}: {why}"));
+                                }
+                            }
+                        }
+                    }
+                }
                 phases.observe_hermit_line(&line);
                 if lines.len() < MAX_DIAGNOSTIC_LINES {
                     lines.push(line);
@@ -2740,11 +3544,30 @@ fn run_cell_attempt(
     let waited_status = child.wait().expect("failed to wait for hermit");
     status.get_or_insert(waited_status);
     reader.join().expect("stderr reader panicked");
+    // Hermit's stderr has ended with no verdict line, so a held run 2 is
+    // decided by the logs Hermit left (`HeldRunTwo::release`).
+    if let Some(held) = held_run_two.take()
+        && let Some(logs) = verify_logs.as_mut()
+        && let Err(why) = held.release(None, &mut phases, logs)
+        && failure.is_none()
+    {
+        failure = Some(format!("cell {cell}: {why}"));
+    }
+    if failure.is_none() {
+        failure = phases.fault(cell);
+    }
     // Read once Hermit has been reaped, so that every process it waited for is
     // counted, its final teardown included.
     let cell_total = test_cpu_used().saturating_sub(test_cpu_before);
     if failure.is_none() {
         failure = phases.end_failure(cell, status.is_some_and(|status| status.success()));
+    }
+    // A diverged pair's logs are the evidence of what differed (Hermit exits
+    // nonzero on a divergence), and a failed cell's are the evidence of why.
+    if let Some(logs) = &verify_logs
+        && (failure.is_some() || !status.is_some_and(|status| status.success()))
+    {
+        eprintln!("[esi] cell {cell}: {}", logs.keep_beside(trial.path()));
     }
     eprintln!(
         "[esi] cell {cell} ended: {:.2}s CPU by rusage after Hermit exited ({:.1}s wall); \
