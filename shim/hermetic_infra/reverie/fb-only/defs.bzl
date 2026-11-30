@@ -43,11 +43,25 @@ def gated_test(
     counted_retries = 0,
     gates = None,
     only_cases = [],
+    guest_clock_probe = False,
     pmu_probe = False,
     run_ignored_cases = [],
     require_gates = False,
 ):
-    _unused = (name, test, env, labels, native_abi_probe, counted_retries, gates, only_cases, pmu_probe, run_ignored_cases, require_gates)  # @unused
+    _unused = (
+        name,
+        test,
+        env,
+        labels,
+        native_abi_probe,
+        counted_retries,
+        gates,
+        only_cases,
+        guest_clock_probe,
+        pmu_probe,
+        run_ignored_cases,
+        require_gates,
+    )  # @unused
 
 def excluded_paths_test(name = "excluded-paths-test"):
     _unused = (name,)  # @unused
