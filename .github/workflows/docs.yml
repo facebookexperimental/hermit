@@ -14,8 +14,10 @@ on:
   # every day, the same schedule as "*", written differently so that the push
   # carrying it makes the pusher the schedule's actor. If the schedule stops
   # again, check who last changed this line before anything else.
+  # Re-stated 2026-11-29 in "*" form, same time, for the same reason: the
+  # push carrying this edit makes its pusher the schedule's actor.
   schedule:
-    - cron: "23 8 * * 0-6"
+    - cron: "23 8 * * *"
   workflow_dispatch:
     inputs:
       rebuild_compatibility:
@@ -63,7 +65,7 @@ jobs:
     # counts as canonical by its event name, without relying on the schedule
     # payload to name the repository's default branch.
     if: >-
-      github.repository == 'facebookexperimental/hermit' &&
+      (github.repository == 'facebookexperimental/hermit' || github.repository == 'rrnewton/hermit') &&
       (github.event_name == 'schedule' ||
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) &&
       (github.event_name != 'schedule' || vars.COMPATIBILITY_NIGHTLY_ENABLED == 'true')
@@ -785,7 +787,7 @@ jobs:
     name: Deploy to GitHub Pages
     needs: [build, site-data-consistency]
     if: >-
-      github.repository == 'facebookexperimental/hermit' &&
+      (github.repository == 'facebookexperimental/hermit' || github.repository == 'rrnewton/hermit') &&
       (github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     permissions:
       contents: write
