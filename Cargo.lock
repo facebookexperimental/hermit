@@ -1836,7 +1836,6 @@ dependencies = [
  "reverie-kvm-core",
  "reverie-linuxemu",
  "serde",
- "thiserror",
  "tracing",
 ]
 
