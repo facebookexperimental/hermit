@@ -712,6 +712,19 @@ jobs:
             "target/doc/compatibility/$identity" "$pins" "$index"
         done 3< "$retained"
 
+        # Fail closed before anything is deployed. A new latest build with no
+        # green cells, or with fewer than half the served build's green cells,
+        # refuses here; so does a never-published build whose newest
+        # measurement is missing or older than the served page's. Pages then
+        # keeps the served build.
+        served_summary="$scratch/served-site-summary.json.gz"
+        gh api -H 'Accept: application/vnd.github.raw+json' \
+          "repos/${{ github.repository }}/contents/compatibility/latest/data/site-summary.json.gz?ref=$pages_sha" \
+          > "$served_summary"
+        latest_identity=$(jq -er '.latest_identity' "$pins")
+        python3 .github/scripts/publish-compatibility-site.py check-publishable \
+          "$pins" "$previous" "target/doc/compatibility/$latest_identity" "$served_summary"
+
         python3 .github/scripts/publish-compatibility-site.py \
           finalize "$pins" target/doc/compatibility "$releases" \
           .github/compatibility-site-builder.json

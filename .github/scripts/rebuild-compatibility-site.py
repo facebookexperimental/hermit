@@ -439,7 +439,28 @@ def published_registry(scratch):
     selected = run(
         [sys.executable, HELPER, "select-registry", CHECKED_IN, ROOT, previous]
     )
-    return json.loads(selected), previous
+    # The gh-pages commit is returned too, so the publication gate reads the
+    # served summary from the same snapshot as the served registry.
+    return json.loads(selected), previous, pages
+
+
+def served_site_summary(scratch, pages):
+    """The site summary compatibility/latest/ serves at gh-pages commit `pages`."""
+    summary = scratch / "served-site-summary.json.gz"
+    # About 19 MB on 2026-12-01; run()'s 120 s default is sized for small reads.
+    summary.write_bytes(
+        run(
+            [
+                "gh",
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw+json",
+                f"repos/{DEPLOY_REPOSITORY}/contents/compatibility/latest/data/site-summary.json.gz?ref={pages}",
+            ],
+            timeout=300,
+        )
+    )
+    return summary
 
 
 def updated_registry(previous, pin):
@@ -654,7 +675,7 @@ def rebuild(
         "github_compatibility_archive",
         parent / "ci-hub/compatibility-website/nightly_publication.py",
     )
-    prior, previous_file = published_registry(scratch)
+    prior, previous_file, pages = published_registry(scratch)
     website = builder.build(
         scratch / "builds",
         series_ref=ledger_commit,
@@ -702,6 +723,21 @@ def rebuild(
                 previous_file,
             ]
         )
+        # The publication gate refuses before a release exists, so a broken
+        # build is neither released nor deployed (docs.yml runs the same gate
+        # again before it deploys any registry, fresh or handed off).
+        gate = run(
+            [
+                sys.executable,
+                HELPER,
+                "check-publishable",
+                registry,
+                previous_file,
+                website.path,
+                served_site_summary(scratch, pages),
+            ]
+        )
+        print(gate.decode().strip(), file=sys.stderr, flush=True)
         require_sources(parent, config)
         website.recheck()
         registry_asset = publish_release(

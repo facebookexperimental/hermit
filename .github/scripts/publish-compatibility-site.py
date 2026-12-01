@@ -6,6 +6,7 @@ security-sensitive publisher previously embedded in docs.yml. A Rust port
 would be a separate behavior change and is deliberately not part of this fix.
 """
 
+import gzip
 import hashlib
 import html
 import json
@@ -15,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from zoneinfo import ZoneInfo
@@ -73,6 +75,22 @@ RETENTION_RULE = (
 )
 BUILDS_DIRECTORY = "builds"
 REGISTRY_FILE = "releases.json"
+# The publication gate (require_publishable below). Owner, 2026-12-01: a broken
+# copy must never be published; staying on the older page is better. On
+# 2026-11-21 two builds with 0 green and 0 red cells (e7e59e00, c938603380d1)
+# replaced b1d671880e71 (2,509 green, 679 red) as compatibility/latest/.
+#
+# A new latest build must keep at least MIN_GREEN_KEPT of the served latest
+# build's green cells. Basis, compatibility/releases.json as served on
+# 2026-12-01 with GitHub release publication times: of the 103 publications
+# whose predecessor had green cells, e7e59e00 kept none of them; each of the
+# other 102 kept at least 73.3% (334311c6840f, 2026-11-07: 3,327 to 2,438 on an
+# unchanged 11,761-cell manifest; de05ed0286d4, 2026-10-14: 3,576 to 2,799 when
+# the manifest shrank from 15,523 to 11,362 cells), and the remaining 100 kept
+# at least 92.9%. One half refuses the failure class with margin below the
+# largest drop a real change has made.
+MIN_GREEN_KEPT = (1, 2)
+SITE_SUMMARY_PATH = PurePosixPath("data/site-summary.json.gz")
 
 
 def is_hex_digest(value: object) -> bool:
@@ -264,6 +282,136 @@ def select_registry(
     return selected
 
 
+def green_cell_count(pin: dict, role: str) -> int:
+    value = pin["counts"].get("green_cell_count")
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        refuse(f"{role} build {pin['identity']} records no green_cell_count")
+    return value
+
+
+def parse_measurement_time(value: object, source: str) -> datetime:
+    """An RFC 3339 time with a zone, as the reducer records latest_result_time."""
+    if not isinstance(value, str):
+        refuse(f"{source} is not an RFC 3339 timestamp")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        refuse(f"{source} is not an RFC 3339 timestamp: {error}")
+    if parsed.tzinfo is None:
+        refuse(f"{source} has no time zone")
+    return parsed
+
+
+def site_summary_measurements(path: Path, role: str) -> tuple[int, datetime | None]:
+    """Return a site summary's cells whose latest result is a pass, and the
+    newest latest_result_time among measured cells (a non-null latest_result),
+    the cells the page's "Latest selected measurement" reads; None when no
+    measured cell records one."""
+    try:
+        with gzip.open(path, "rb") as stream:
+            summary = json.loads(stream.read())
+    except (
+        OSError,
+        EOFError,
+        zlib.error,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+    ) as error:
+        refuse(f"cannot read the {role} site summary {path}: {error}")
+    cells = summary.get("cells") if isinstance(summary, dict) else None
+    if not isinstance(cells, list):
+        refuse(f"the {role} site summary {path} has no cell list")
+    passes = 0
+    newest = None
+    for index, cell in enumerate(cells):
+        if not isinstance(cell, dict):
+            refuse(f"the {role} site summary cell {index} is not an object")
+        result = cell.get("latest_result")
+        if result == "pass":
+            passes += 1
+        recorded = cell.get("latest_result_time")
+        if result is not None and recorded is not None:
+            when = parse_measurement_time(
+                recorded, f"the {role} site summary cell {index} latest_result_time"
+            )
+            newest = when if newest is None or when > newest else newest
+    return passes, newest
+
+
+def require_publishable(
+    proposed: dict, published: dict, candidate_tree: Path, served_summary: Path
+) -> str:
+    """Refuse a change of the served latest build that would publish a broken
+    page; the served page then stays as it is.
+
+    The gate applies whenever the latest identity changes, through a fresh
+    rebuild or an explicit registry handoff alike:
+    - the new latest build must have green cells, and the site summary it
+      serves must count exactly the green cells its pin records;
+    - it must keep at least MIN_GREEN_KEPT of the served latest build's green
+      cells;
+    - a build that was never published before must record a measurement time,
+      and its newest one must not be older than the newest the served page
+      shows. Restoring an already-published build (a rollback) is judged by
+      the first two rules: its measurement times are a fixed historical fact.
+    """
+    new_identity = proposed["latest_identity"]
+    old_identity = published["latest_identity"]
+    if new_identity == old_identity:
+        return f"latest stays {new_identity}; the served build is not replaced"
+    new_pin = next(
+        pin for pin in proposed["releases"] if pin["identity"] == new_identity
+    )
+    old_pin = next(
+        pin for pin in published["releases"] if pin["identity"] == old_identity
+    )
+    new_green = green_cell_count(new_pin, "candidate latest")
+    old_green = green_cell_count(old_pin, "served latest")
+    passes, newest = site_summary_measurements(
+        candidate_tree / SITE_SUMMARY_PATH, "candidate"
+    )
+    if passes != new_green:
+        refuse(
+            f"candidate latest build {new_identity} serves {passes} passing cells "
+            f"but its pin records {new_green} green cells"
+        )
+    keep = f"; keeping the served latest build {old_identity}"
+    if new_green == 0:
+        refuse(f"candidate latest build {new_identity} has 0 green cells{keep}")
+    numerator, denominator = MIN_GREEN_KEPT
+    if new_green * denominator < old_green * numerator:
+        refuse(
+            f"candidate latest build {new_identity} has {new_green} green cells, "
+            f"fewer than {numerator}/{denominator} of the served build's "
+            f"{old_green}{keep}"
+        )
+    if any(pin["identity"] == new_identity for pin in published["releases"]):
+        return (
+            f"restoring published build {new_identity}: {new_green} green cells "
+            f"against the served {old_green}"
+        )
+    if newest is None:
+        refuse(
+            f"candidate latest build {new_identity} records no measurement time "
+            f"(its page would read 'Latest selected measurement: Not recorded'){keep}"
+        )
+    _, served_newest = site_summary_measurements(served_summary, "served")
+    if served_newest is None:
+        compared = "the served page records no measurement time"
+    elif newest < served_newest:
+        refuse(
+            f"candidate latest build {new_identity}'s newest measurement "
+            f"{newest.isoformat()} is older than the served page's "
+            f"{served_newest.isoformat()}{keep}"
+        )
+    else:
+        compared = f"the served page's newest is {served_newest.isoformat()}"
+    return (
+        f"new build {new_identity}: {new_green} green cells against the served "
+        f"{old_green}; newest measurement {newest.isoformat()}; {compared}"
+    )
+
+
 def load_historical_registries(path: Path, repository_root: Path) -> list[dict]:
     root = repository_root.resolve()
     try:
@@ -414,10 +562,11 @@ elif MODE not in (
     "validate-update",
     "select-registry",
     "check-retention",
+    "check-publishable",
 ):
     refuse(
         "expected validate, validate-update, select-registry, describe, extract, "
-        "check-retention, retain, or finalize mode"
+        "check-retention, check-publishable, retain, or finalize mode"
     )
 
 
@@ -882,6 +1031,24 @@ if MODE == "select-registry":
         [baseline, previous, *load_historical_registries(checked_in, repository)],
     )
     print(json.dumps(selected, sort_keys=True, separators=(",", ":")))
+    raise SystemExit(0)
+
+
+if MODE == "check-publishable":
+    # Run before anything public changes: before a fresh rebuild creates its
+    # release, and before docs.yml assembles the pages it deploys.
+    if len(sys.argv) != 6:
+        refuse(
+            "check-publishable requires proposed registry, published registry, "
+            "candidate latest tree, and served latest site summary"
+        )
+    proposed, published = load_registry(Path(sys.argv[2])), load_registry(
+        Path(sys.argv[3])
+    )
+    print(
+        "publication gate passed: "
+        + require_publishable(proposed, published, Path(sys.argv[4]), Path(sys.argv[5]))
+    )
     raise SystemExit(0)
 
 
