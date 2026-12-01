@@ -28,6 +28,8 @@ use super::SigWrapper;
 use crate::pid::DetTid;
 use crate::time::LogicalTime;
 
+pub mod position;
+
 /// Stable owner identity. These are logical generations, never host PIDs or
 /// addresses. Exec advances the address-space generation; thread creation must
 /// allocate a new thread identity even if a deterministic TID is reused.
