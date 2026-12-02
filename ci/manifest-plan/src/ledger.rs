@@ -759,9 +759,7 @@ impl CellEvidenceBinding {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "series-{:x}",
-            Sha256::digest(format!("{{{body}}}").as_bytes())
-        )
+            "series-{}", hex::encode(Sha256::digest(format!("{{{body}}}").as_bytes())))
     }
 
     /// Whether a published row's fold interval represents this bound attempt.
@@ -1977,7 +1975,7 @@ impl TestResultsEvidenceV9 {
 
         let population_bytes = serde_json::to_vec(&self.selected)
             .map_err(|error| format!("cannot encode schema 9 selected population: {error}"))?;
-        let population_sha256 = format!("{:x}", Sha256::digest(population_bytes));
+        let population_sha256 = hex::encode(Sha256::digest(population_bytes));
         if !is_lower_hex(&self.population_sha256, 64) || self.population_sha256 != population_sha256
         {
             return Err("schema 9 test_results population_sha256 mismatch".into());
@@ -2138,7 +2136,7 @@ impl TestResultsEvidenceV9 {
                 .ok_or("schema 9 artifact row count overflowed u64")?;
         }
 
-        let digest = format!("{:x}", Sha256::digest(artifact_bytes));
+        let digest = hex::encode(Sha256::digest(artifact_bytes));
         if digest != self.artifact.sha256 {
             return Err("schema 9 test-results artifact sha256 mismatch".into());
         }

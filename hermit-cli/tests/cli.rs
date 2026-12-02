@@ -45952,12 +45952,12 @@ fn no_container_site_is_unreachable_by_the_fault_injector() {
     // These digests bind the exact in-memory bytes parsed above, not a later read.
     eprintln!(
         "FAULT_SITE_LIBRARY_SOURCE {}",
-        serde_json::json!({"path": "src/lib.rs", "bytes": library_source.len(), "sha256": format!("{:x}", sha2::Sha256::digest(library_source.as_bytes()))})
+        serde_json::json!({"path": "src/lib.rs", "bytes": library_source.len(), "sha256": hex::encode(sha2::Sha256::digest(library_source.as_bytes()))})
     );
     for (name, source) in &sources {
         eprintln!(
             "FAULT_SITE_SOURCE {}",
-            serde_json::json!({"path": name, "bytes": source.len(), "sha256": format!("{:x}", sha2::Sha256::digest(source.as_bytes()))})
+            serde_json::json!({"path": name, "bytes": source.len(), "sha256": hex::encode(sha2::Sha256::digest(source.as_bytes()))})
         );
     }
     let lifecycle_mutant = LIFECYCLE.replace(

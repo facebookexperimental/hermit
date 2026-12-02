@@ -221,7 +221,7 @@ impl FileIdentity {
             "{}:{}:{}:{}.{}:{}.{}",
             self.dev, self.ino, self.size, self.mtime.0, self.mtime.1, self.ctime.0, self.ctime.1
         );
-        format!("{:x}", Sha256::digest(key.as_bytes()))
+        hex::encode(Sha256::digest(key.as_bytes()))
     }
 }
 
@@ -229,9 +229,9 @@ impl FileIdentity {
 /// It streams the file rather than reading it whole: a debug Hermit is about
 /// 450 MB.
 pub fn file_digest(path: &Path) -> Option<String> {
-    let mut digest = Sha256::new();
+    let mut digest = digest_io::IoWrapper(Sha256::new());
     std::io::copy(&mut fs::File::open(path).ok()?, &mut digest).ok()?;
-    Some(format!("{:x}", digest.finalize()))
+    Some(hex::encode(digest.0.finalize()))
 }
 
 /// [`file_digest`] of `path`, hashed once per process for as long as the

@@ -12702,7 +12702,7 @@ fn observation_hash_bytes(
             digest.update(bytes);
         }
     }
-    format!("{:x}", digest.finalize())
+    hex::encode(digest.finalize())
 }
 
 pub fn test_digest(root: &Path, test: &TestRecipe) -> Result<String, String> {
@@ -12719,7 +12719,7 @@ pub fn test_digest(root: &Path, test: &TestRecipe) -> Result<String, String> {
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn xml(value: &str) -> String {

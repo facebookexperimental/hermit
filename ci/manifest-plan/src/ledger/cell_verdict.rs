@@ -15,7 +15,7 @@ use crate::canonical_verdict::Verdict as VerificationVerdict;
 use crate::canonical_verdict::VerificationReport;
 
 fn hex_digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value

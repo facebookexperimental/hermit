@@ -3101,7 +3101,7 @@ fn budget_map_self_test(
     let bytes = serde_json::to_vec(&budgets).map_err(|e| e.to_string())?;
     let path = root.join("budgets.json");
     fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let digest = hex::encode(Sha256::digest(&bytes));
     let run = |mode: &str, digest: &str| {
         let original = control_command(executable, test_binary, &root, mode, 1);
         let mut command = Command::new(executable);

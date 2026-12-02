@@ -516,7 +516,7 @@ impl ResolvedBudgets {
 
     pub fn read_bound(path: &Path, expected_sha256: &str) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|error| error.to_string())?;
-        if format!("{:x}", Sha256::digest(&bytes)) != expected_sha256 {
+        if hex::encode(Sha256::digest(&bytes)) != expected_sha256 {
             return Err("resolved Nextest budget digest mismatch".into());
         }
         let resolved: Self = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
@@ -669,7 +669,7 @@ impl AttemptIdentity {
             hasher.update(value.as_bytes());
         }
         hasher.update(self.attempt.to_be_bytes());
-        format!("{:x}", hasher.finalize())
+        hex::encode(hasher.finalize())
     }
 }
 

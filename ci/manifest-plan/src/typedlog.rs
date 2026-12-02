@@ -92,7 +92,7 @@ pub fn failure_signature(
     map.insert("right", right.cloned().unwrap_or(Value::Null));
     let blob = serde_json::to_vec(&map).expect("map serialises");
     use sha2::Digest as _;
-    Some(format!("{:x}", sha2::Sha256::digest(&blob)))
+    Some(hex::encode(sha2::Sha256::digest(&blob)))
 }
 
 impl Record {

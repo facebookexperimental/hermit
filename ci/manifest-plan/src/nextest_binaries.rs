@@ -359,7 +359,7 @@ pub fn split_arguments(args: &[String]) -> Result<Arguments, String> {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 pub fn selection_key(args: &[String]) -> String {
@@ -462,7 +462,7 @@ fn file_identity(path: &Path, executable: bool) -> Result<FileIdentity, String> 
         path: path.to_owned(),
         size: before.len(),
         mode: before.mode(),
-        sha256: format!("{:x}", hasher.finalize()),
+        sha256: hex::encode(hasher.finalize()),
     })
 }
 
@@ -528,7 +528,7 @@ fn source_snapshot(root: &Path) -> Result<(String, SourcePart), String> {
             head = lines.next().unwrap_or_default().to_string();
             tree = lines.next().unwrap_or_default().to_string();
         } else {
-            diff_sha256 = format!("{:x}", Sha256::digest(&bytes));
+            diff_sha256 = hex::encode(Sha256::digest(&bytes));
         }
     }
     let untracked_bytes = git_bytes(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
@@ -552,7 +552,7 @@ fn source_snapshot(root: &Path) -> Result<(String, SourcePart), String> {
         diff_sha256,
         untracked,
     };
-    Ok((format!("{:x}", hash.finalize()), part))
+    Ok((hex::encode(hash.finalize()), part))
 }
 
 fn source_identity(root: &Path) -> Result<String, String> {
@@ -1333,7 +1333,7 @@ fn budget_context_with(
     )?;
     // Only the derived calibration table is excluded. Its own digest is bound
     // separately in the resolved map. Dirty source never activates a table.
-    let source_sha256 = format!("{:x}", source_hash.finalize());
+    let source_sha256 = hex::encode(source_hash.finalize());
     let mut environment = record.build_environment.clone();
     if environment.get("CARGO_TARGET_DIR").map(Path::new) == Some(record.target.as_path()) {
         environment.insert("CARGO_TARGET_DIR".into(), "${VERIFIED_TARGET}".into());
@@ -1377,7 +1377,7 @@ fn budget_context_with(
     let context = crate::nextest_cpu::BudgetContext {
         source_sha256,
         source_clean: dirty.is_empty(),
-        build_sha256: format!("{:x}", Sha256::digest(&build)),
+        build_sha256: hex::encode(Sha256::digest(&build)),
         machine: format!("{}:{machine}", std::env::consts::ARCH),
         available_cpus: std::thread::available_parallelism()
             .map_err(|e| e.to_string())?
@@ -3842,7 +3842,7 @@ pub fn run(
         if bytes.len() > 16 * 1024 * 1024 {
             return Err("resolved run budget map exceeds its size bound".into());
         }
-        if format!("{:x}", Sha256::digest(&bytes)) != digest {
+        if hex::encode(Sha256::digest(&bytes)) != digest {
             return Err("resolved Nextest budget map changed before execution".into());
         }
         let map: crate::nextest_cpu::ResolvedBudgets =

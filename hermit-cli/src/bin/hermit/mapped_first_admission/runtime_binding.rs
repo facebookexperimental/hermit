@@ -185,7 +185,7 @@ impl RetainedFile {
     fn pair_meta(&self) -> RetainedPackageFileMeta {
         RetainedPackageFileMeta {
             state: self.state,
-            sha256: format!("{:x}", Sha256::digest(&self.bytes)),
+            sha256: hex::encode(Sha256::digest(&self.bytes)),
         }
     }
     fn adopt_pair(file: File, expected: RetainedPackageFileMeta, limit: u64) -> io::Result<Self> {

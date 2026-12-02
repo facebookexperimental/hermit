@@ -527,7 +527,7 @@ pub fn admission_hex(value: &str, length: usize) -> bool {
 }
 
 pub fn admission_sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// Exact driver timestamp grammar, including Gregorian calendar validity.
