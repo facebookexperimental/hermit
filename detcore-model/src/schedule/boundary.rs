@@ -28,6 +28,7 @@ use super::SigWrapper;
 use crate::pid::DetTid;
 use crate::time::LogicalTime;
 
+pub mod anchor_table;
 pub mod position;
 
 /// Stable owner identity. These are logical generations, never host PIDs or

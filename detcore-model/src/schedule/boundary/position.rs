@@ -299,6 +299,16 @@ pub enum PositionRefusal {
     },
     /// The target needs a capability that this run or recording lacks.
     CapabilityMissing { capability: Capability },
+    /// A record index past the end of the stream, which holds `stream_len`
+    /// records.
+    BeyondTheStream { index: u64, stream_len: u64 },
+    /// No stopped state of the recording satisfies the target: the recording
+    /// ends before one would. The target is boxed, because an exact target
+    /// holds a whole position and would make every refusal that large.
+    NoStopAtOrAfter { target: Box<Target> },
+    /// An anchor table that no recording could produce. `index` is the anchor
+    /// where the fault shows.
+    MalformedAnchorTable { index: u64, reason: &'static str },
 }
 
 impl fmt::Display for PositionRefusal {
@@ -342,6 +352,18 @@ impl fmt::Display for PositionRefusal {
             PositionRefusal::CapabilityMissing { capability } => {
                 write!(f, "CAPABILITY MISSING: {capability:?}")
             }
+            PositionRefusal::BeyondTheStream { index, stream_len } => write!(
+                f,
+                "BEYOND THE STREAM: record {index} is past the stream's {stream_len} records"
+            ),
+            PositionRefusal::NoStopAtOrAfter { target } => write!(
+                f,
+                "NO STOP AT OR AFTER {target:?}: the recording ends before any stopped state \
+                 satisfies it"
+            ),
+            PositionRefusal::MalformedAnchorTable { index, reason } => {
+                write!(f, "MALFORMED ANCHOR TABLE at record {index}: {reason}")
+            }
         }
     }
 }
@@ -352,6 +374,7 @@ impl std::error::Error for PositionRefusal {}
 mod tests {
     use super::*;
     use crate::pid::DetTid;
+    use crate::schedule::InstructionPointer;
     use crate::schedule::SchedEvent;
 
     fn record(tid: i32, count: u32) -> Record {
@@ -476,5 +499,35 @@ mod tests {
         let mut marked_start = serde_json::to_value(Position::start()).unwrap();
         marked_start["granted"] = serde_json::json!(5);
         assert!(serde_json::from_value::<Position>(marked_start).is_err());
+    }
+
+    #[test]
+    fn deserializing_refuses_a_start_that_carries_a_witness() {
+        let mut start = serde_json::to_value(Position::start()).unwrap();
+        assert!(serde_json::from_value::<Position>(start.clone()).is_ok());
+        start["witness"] = serde_json::to_value(record(3, 10)).unwrap();
+        assert!(serde_json::from_value::<Position>(start).is_err());
+    }
+
+    #[test]
+    fn a_witness_check_lets_only_evidence_absent_from_the_stored_record_be_optional() {
+        let bare = record(3, 10);
+        let with_rip = Record::Event(
+            SchedEvent::branches(DetTid::from_raw(3), 10)
+                .with_end_rip(InstructionPointer::new(0x1000).unwrap()),
+        );
+        // Stored without the RIP: an observation that has one still matches.
+        assert_eq!(
+            Position::at_anchor(4, bare.clone(), Some(3)).check_observed(&with_rip),
+            Ok(())
+        );
+        // Stored with the RIP: an observation that lacks it does not.
+        assert!(matches!(
+            Position::at_anchor(4, with_rip, Some(3)).check_observed(&bare),
+            Err(PositionRefusal::WitnessMismatch {
+                anchor: Anchor::Record(4),
+                source: Some(_),
+            })
+        ));
     }
 }
