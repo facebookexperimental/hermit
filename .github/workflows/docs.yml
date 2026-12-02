@@ -716,9 +716,11 @@ jobs:
         # green cells, or with fewer than half the served build's green cells,
         # refuses here; so does a never-published build whose newest
         # measurement is missing or older than the served page's. Pages then
-        # keeps the served build.
+        # keeps the served build. The summary is gzip bytes, so it is read
+        # with the plain raw media type: gh's sanitizer for `+json`
+        # responses fails on them (run 46726179598).
         served_summary="$scratch/served-site-summary.json.gz"
-        gh api -H 'Accept: application/vnd.github.raw+json' \
+        gh api -H 'Accept: application/vnd.github.raw' \
           "repos/${{ github.repository }}/contents/compatibility/latest/data/site-summary.json.gz?ref=$pages_sha" \
           > "$served_summary"
         latest_identity=$(jq -er '.latest_identity' "$pins")

@@ -496,15 +496,19 @@ class HostedAdapterTests(unittest.TestCase):
         def module(name, path):
             return builder if path.name == "build_and_serve.py" else SimpleNamespace()
 
+        def run(args, **kw):
+            calls.append(args)
+            # The served summary read returns bytes; every other call returns
+            # nothing, as before.
+            return b"served summary bytes" if args[:2] == ["gh", "api"] else None
+
         with (
             patch.object(
                 ADAPTER,
                 "require_sources",
                 return_value=self.root / "hermit_test_ledger",
             ),
-            patch.object(
-                ADAPTER, "run", side_effect=lambda args, **kw: calls.append(args)
-            ),
+            patch.object(ADAPTER, "run", side_effect=run),
             patch.object(
                 ADAPTER,
                 "git",
@@ -550,10 +554,86 @@ class HostedAdapterTests(unittest.TestCase):
                  f"{captured}:scorecard/parity.json"],
                 # The fetched commit is kept for the next run's cached fetch.
                 ["git", "-C", ledger, "update-ref", "refs/cache/published", captured],
+                # The gate's served summary is read from the registry's
+                # gh-pages commit before the build starts.
+                [
+                    "gh",
+                    "api",
+                    "-H",
+                    "Accept: application/vnd.github.raw",
+                    f"repos/{ADAPTER.DEPLOY_REPOSITORY}/contents/compatibility/latest/data/site-summary.json.gz?ref={'c' * 40}",
+                ],
             ],
         )
         publish.assert_not_called()
         self.assertFalse((self.root / "receipt.json").exists())
+
+    def test_the_served_summary_is_read_as_raw_bytes(self):
+        # Run 46726179598: with `Accept: application/vnd.github.raw+json`
+        # gh passed the gzip bytes through its JSON sanitizer and exited 1
+        # ("transform: short source buffer"). The plain raw media type
+        # returns the file's bytes unchanged.
+        pages = "c" * 40
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        body = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x00\x1b\x7f\xff"
+        with patch.object(ADAPTER, "run", return_value=body) as request:
+            summary = ADAPTER.served_site_summary(scratch, pages)
+        request.assert_called_once_with(
+            [
+                "gh",
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw",
+                f"repos/{ADAPTER.DEPLOY_REPOSITORY}/contents/compatibility/latest/data/site-summary.json.gz?ref={pages}",
+            ],
+            timeout=300,
+        )
+        self.assertEqual(summary, scratch / "served-site-summary.json.gz")
+        self.assertEqual(summary.read_bytes(), body)
+
+    def test_an_unreadable_served_summary_refuses_before_the_build(self):
+        captured, history = "a" * 40, "b" * 40
+        builder = SimpleNamespace(build=lambda *a, **kw: self.fail("build started"))
+
+        def run(args, **kw):
+            if args[:2] == ["gh", "api"]:
+                raise subprocess.CalledProcessError(1, args)
+            return None
+
+        def module(name, path):
+            return builder if path.name == "build_and_serve.py" else SimpleNamespace()
+
+        receipt = self.root / "receipt.json"
+        with (
+            patch.object(
+                ADAPTER, "require_sources", return_value=self.root / "hermit_test_ledger"
+            ),
+            patch.object(ADAPTER, "fetch_ledger"),
+            patch.object(ADAPTER, "run", side_effect=run),
+            patch.object(
+                ADAPTER,
+                "git",
+                side_effect=lambda root, *args: history if root == self.root else captured,
+            ),
+            patch.object(ADAPTER, "load_module", side_effect=module),
+            patch.object(
+                ADAPTER,
+                "published_registry",
+                return_value=(self.baseline, self.root / "previous", "c" * 40),
+            ),
+            patch.object(ADAPTER, "publish_release") as publish,
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            ADAPTER.rebuild(
+                self.root,
+                self.root / "scratch",
+                receipt,
+                ledger_commit=captured,
+                validation_history_commit=history,
+            )
+        publish.assert_not_called()
+        self.assertFalse(receipt.exists())
 
     def test_a_refused_publication_gate_releases_nothing(self):
         # The publication gate runs after validate-update and before

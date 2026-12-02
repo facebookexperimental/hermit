@@ -447,14 +447,19 @@ def published_registry(scratch):
 def served_site_summary(scratch, pages):
     """The site summary compatibility/latest/ serves at gh-pages commit `pages`."""
     summary = scratch / "served-site-summary.json.gz"
-    # About 19 MB on 2026-12-01; run()'s 120 s default is sized for small reads.
+    # 12,339,525 bytes at gh-pages 19ae378f on 2026-12-01; run()'s 120 s
+    # default is sized for small reads.  The media type is the plain raw
+    # one: gh passes every response whose Content-Type ends in json through
+    # its control-character sanitizer (go-gh pkg/api/http_client.go,
+    # sanitizerRoundTripper), which fails on gzip bytes ("transform: short
+    # source buffer", run 46726179598).
     summary.write_bytes(
         run(
             [
                 "gh",
                 "api",
                 "-H",
-                "Accept: application/vnd.github.raw+json",
+                "Accept: application/vnd.github.raw",
                 f"repos/{DEPLOY_REPOSITORY}/contents/compatibility/latest/data/site-summary.json.gz?ref={pages}",
             ],
             timeout=300,
@@ -676,6 +681,10 @@ def rebuild(
         parent / "ci-hub/compatibility-website/nightly_publication.py",
     )
     prior, previous_file, pages = published_registry(scratch)
+    # Both served inputs of the publication gate come from the same gh-pages
+    # commit, and both are read before the build: a read that fails refuses
+    # in seconds, not after hours of building (run 46726179598).
+    served_summary = served_site_summary(scratch, pages)
     website = builder.build(
         scratch / "builds",
         series_ref=ledger_commit,
@@ -734,7 +743,7 @@ def rebuild(
                 registry,
                 previous_file,
                 website.path,
-                served_site_summary(scratch, pages),
+                served_summary,
             ]
         )
         print(gate.decode().strip(), file=sys.stderr, flush=True)
