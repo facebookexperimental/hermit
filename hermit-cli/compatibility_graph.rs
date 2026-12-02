@@ -19,6 +19,17 @@ pub const INPUT_SCHEMA: &str = "hermit-compatibility-build-input/v2";
 const MAX_INPUT_BYTES: usize = 16 * 1024;
 const MAX_GRAPH_BYTES: usize = 64 * 1024 * 1024;
 
+/// Lowercase hex, two digits per byte: a digest's text. The Cargo build script
+/// and ci/build-compatible-cli.rs both #[path]-include these modules, each with
+/// its own sha2 version, so this needs no crate either includer lacks.
+pub fn lower_hex(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    bytes.as_ref().iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputFile {
@@ -35,7 +46,7 @@ impl InputFile {
         file.take((limit + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|error| format!("cannot read {}: {error}", self.path.display()))?;
-        if bytes.len() > limit || format!("{:x}", Sha256::digest(&bytes)) != self.sha256 {
+        if bytes.len() > limit || lower_hex(Sha256::digest(&bytes)) != self.sha256 {
             return Err(format!(
                 "compatibility producer input changed or exceeds its bound: {}",
                 self.path.display()

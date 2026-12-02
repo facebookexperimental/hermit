@@ -4136,7 +4136,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("tests_misc");
         std::fs::write(&file, b"buck bytes").unwrap();
-        let sha = format!("{:x}", Sha256::digest(b"buck bytes"));
+        let sha = hex::encode(Sha256::digest(b"buck bytes"));
         let manifest = serde_json::json!({
             "files": [{
                 "name": "tests_misc",
@@ -6062,7 +6062,11 @@ mod tests {
                 None => "<missing>".to_string(),
                 Some(bytes) => match std::str::from_utf8(bytes) {
                     Ok(text) => format!("{text:?}"),
-                    Err(_) => format!("{} bytes sha256 {:x}", bytes.len(), Sha256::digest(bytes)),
+                    Err(_) => format!(
+                        "{} bytes sha256 {}",
+                        bytes.len(),
+                        hex::encode(Sha256::digest(bytes))
+                    ),
                 },
             };
             let changed: Vec<_> = before

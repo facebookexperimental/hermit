@@ -663,7 +663,7 @@ mod tests {
         let descriptor_path = directory.path().join("descriptor");
         let bytes = [0; 4096];
         let mut descriptor = data();
-        descriptor["image"]["sha256"] = json!(format!("{:x}", Sha256::digest(bytes)));
+        descriptor["image"]["sha256"] = json!(hex::encode(Sha256::digest(bytes)));
         std::fs::write(&image_path, bytes).unwrap();
         std::fs::write(&descriptor_path, serde_json::to_vec(&descriptor).unwrap()).unwrap();
         let image = RetainedFile::open(&image_path, MAX_IMAGE).unwrap();

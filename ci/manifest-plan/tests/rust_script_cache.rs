@@ -422,7 +422,7 @@ fn dep_info_freshness_uses_checksums_when_present() {
     assert!(!is_current(&dep, &extended, &dir));
     fs::remove_file(&extra).unwrap();
     assert!(!is_current(&dep, &extended, &dir));
-    let sha = format!("{:x}", sha2::Sha256::digest(b"same"));
+    let sha = hex::encode(sha2::Sha256::digest(b"same"));
     let sha_text = text
         .replace(hash.as_str(), &sha)
         .replace("blake3=", "sha256=");

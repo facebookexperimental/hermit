@@ -353,7 +353,7 @@ mod tests {
         // A file written just now is never remembered.
         assert_eq!(
             binary_digest_in(&memo, &file, None),
-            Some(format!("{:x}", Sha256::digest(b"one")))
+            Some(hex::encode(Sha256::digest(b"one")))
         );
         assert!(memo.lock().unwrap().is_empty());
         // A remembered digest is returned while the identity matches...
@@ -369,7 +369,7 @@ mod tests {
         fs::write(&file, b"second").unwrap();
         assert_eq!(
             binary_digest_in(&memo, &file, None),
-            Some(format!("{:x}", Sha256::digest(b"second")))
+            Some(hex::encode(Sha256::digest(b"second")))
         );
         // A replacement (a new inode) is hashed too.
         memo.lock().unwrap().insert(
@@ -381,7 +381,7 @@ mod tests {
         fs::rename(&other, &file).unwrap();
         assert_eq!(
             binary_digest_in(&memo, &file, None),
-            Some(format!("{:x}", Sha256::digest(b"three")))
+            Some(hex::encode(Sha256::digest(b"three")))
         );
         assert_eq!(binary_digest_in(&memo, &dir.join("missing"), None), None);
         fs::remove_dir_all(&dir).unwrap();
@@ -404,7 +404,7 @@ mod tests {
         // The file is not settled, so the entry is ignored and the file hashed.
         assert_eq!(
             binary_digest_in(&Memo::default(), &file, Some(&cache)),
-            Some(format!("{:x}", Sha256::digest(b"one")))
+            Some(hex::encode(Sha256::digest(b"one")))
         );
         // A write changes the identity, and so the entry's name.
         fs::write(&file, b"second").unwrap();
@@ -429,7 +429,7 @@ mod tests {
         fs::write(&planner, b"planner").unwrap();
         let record_path = bundle.join("BUNDLE_RECORD.json");
         let mut record = BundleRecord::parse(record_json("accepted").as_bytes()).unwrap();
-        record.planner_sha256 = format!("{:x}", Sha256::digest(b"planner"));
+        record.planner_sha256 = hex::encode(Sha256::digest(b"planner"));
         fs::write(&record_path, b"{}").unwrap();
         let src = bundle.join("src");
         let sha = "a".repeat(40);

@@ -516,7 +516,7 @@ impl ResolvedBudgets {
 
     pub fn read_bound(path: &Path, expected_sha256: &str) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|error| error.to_string())?;
-        if hex::encode(Sha256::digest(&bytes)) != expected_sha256 {
+        if lower_hex(Sha256::digest(&bytes)) != expected_sha256 {
             return Err("resolved Nextest budget digest mismatch".into());
         }
         let resolved: Self = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
@@ -669,7 +669,7 @@ impl AttemptIdentity {
             hasher.update(value.as_bytes());
         }
         hasher.update(self.attempt.to_be_bytes());
-        hex::encode(hasher.finalize())
+        lower_hex(hasher.finalize())
     }
 }
 
@@ -886,6 +886,16 @@ impl CpuReport {
             attempts,
         }
     }
+}
+
+/// Lowercase hex, two digits per byte: a digest's text. Rust scripts also
+/// #[path]-include this module, so it uses no crate they would have to declare.
+fn lower_hex(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    bytes.as_ref().iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
 }
 
 fn serialized_line<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {

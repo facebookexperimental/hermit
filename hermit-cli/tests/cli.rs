@@ -19784,11 +19784,11 @@ fn loader_public_verify_replays_stdin_bytes_and_eof_at_bitwise_parity() {
 
             let path = fs::canonicalize(path).expect("canonical qualification input");
             assert!(path.is_file(), "qualification input is not a regular file");
-            let mut digest = sha2::Sha256::new();
-            std::io::copy(&mut fs::File::open(&path).unwrap(), &mut digest).unwrap();
+            // sha2 0.11 hashers are not io::Write; hash the bytes directly.
+            let bytes = fs::read(&path).expect("read qualification input");
             serde_json::json!({
                 "path": path,
-                "sha256": format!("{:x}", digest.finalize()),
+                "sha256": hex::encode(sha2::Sha256::digest(&bytes)),
             })
         };
         let command = hermit_command(&args);
