@@ -103,10 +103,13 @@ pub(crate) const SCHEMA_V3: &str = "hermit-recording-manifest/v3";
 
 /// The schema revision of an audited run's step record, `step.json`
 /// (`crate::app::audit::record`): the same run manifest with the execution
-/// facts (`id`, `created`) moved out to `execution.json` and a `result`
-/// added. This reader does not load one as a manifest; `hermit reproduce`
-/// checks it.
-pub(crate) const SCHEMA_V4: &str = "hermit-recording-manifest/v4";
+/// facts (`id`, `created`) moved out to `execution.json`, a `result` added,
+/// and the Hermit named by digest and by the source revision its build
+/// embedded. This reader does not load one as a manifest; `hermit reproduce`
+/// checks it. v4, the step record before `hermit.source`, is no longer read:
+/// the format is a prototype, and changes without compatibility shims until
+/// its first release.
+pub(crate) const SCHEMA_V5: &str = "hermit-recording-manifest/v5";
 
 /// The manifest file's name inside its recording directory.
 pub(crate) const MANIFEST_NAME: &str = hermit::MANIFEST_NAME;
@@ -839,14 +842,14 @@ pub(crate) fn write(path: &Path, manifest: &Manifest) -> Result<(), Error> {
 
 /// Parses a manifest document, refusing another `schema` and unknown keys.
 pub(crate) fn parse(text: &str) -> Result<Manifest, Error> {
-    // An audited run's step record is a v4 document, which carries no `id`
+    // An audited run's step record is a v5 document, which carries no `id`
     // or `created` and so would fail below with a field error that names
     // neither the document nor the command that reads it.
     if let Ok(serde_json::Value::Object(document)) = serde_json::from_str(text)
-        && document.get("schema").and_then(serde_json::Value::as_str) == Some(SCHEMA_V4)
+        && document.get("schema").and_then(serde_json::Value::as_str) == Some(SCHEMA_V5)
     {
         anyhow::bail!(
-            "this is an audited run's step record ({SCHEMA_V4}), not a run manifest; check \
+            "this is an audited run's step record ({SCHEMA_V5}), not a run manifest; check \
              and rerun it with `hermit reproduce DIR`, where DIR holds the step.json"
         );
     }
