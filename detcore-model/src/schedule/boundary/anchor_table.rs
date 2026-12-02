@@ -63,48 +63,15 @@ impl AnchorTable {
         grant_marks: bool,
         committed_times: bool,
     ) -> Result<Self, PositionRefusal> {
-        let mut previous: Option<&AnchorEntry> = None;
-        for entry in &entries {
-            if entry.index >= stream_len {
-                return Err(malformed(
-                    entry.index,
-                    "an anchor lies past the end of the stream",
-                ));
-            }
-            if !grant_marks && entry.granted.is_some() {
-                return Err(malformed(
-                    entry.index,
-                    "a grant mark in a recording that carries none",
-                ));
-            }
-            if committed_times != entry.committed_time.is_some() {
-                return Err(malformed(
-                    entry.index,
-                    "committed time present on some anchors and absent on others",
-                ));
-            }
-            if let Some(previous) = previous {
-                if entry.index <= previous.index {
-                    return Err(malformed(entry.index, "anchor indices do not increase"));
-                }
-                match (previous.granted, entry.granted) {
-                    (Some(_), None) => {
-                        return Err(malformed(
-                            entry.index,
-                            "a grant mark disappears after the first commit",
-                        ));
-                    }
-                    (Some(earlier), Some(later)) if later < earlier => {
-                        return Err(malformed(entry.index, "grant marks decrease"));
-                    }
-                    _ => {}
-                }
-                if entry.committed_time < previous.committed_time {
-                    return Err(malformed(entry.index, "committed time decreases"));
-                }
-            }
-            previous = Some(entry);
-        }
+        check_marks(
+            entries
+                .iter()
+                .map(|entry| (entry.index, entry.granted, entry.committed_time)),
+            stream_len,
+            grant_marks,
+            committed_times,
+        )
+        .map_err(|(index, reason)| malformed(index, reason))?;
         Ok(AnchorTable {
             entries,
             stream_len,
@@ -275,6 +242,61 @@ fn missing(capability: Capability) -> PositionRefusal {
 
 fn malformed(index: u64, reason: &'static str) -> PositionRefusal {
     PositionRefusal::MalformedAnchorTable { index, reason }
+}
+
+/// One anchor's marks, as the checks read them: its stored index, its grant
+/// mark and its committed time.
+pub(super) type Marks = (u64, Option<u64>, Option<LogicalTime>);
+
+/// The checks every anchor table passes, whoever builds it: [`AnchorTable::new`],
+/// or a stream's own table (`Schedule::with_anchors`). The marks come in stream
+/// order. A fault is reported as the stored index where it shows, with its
+/// reason:
+/// - anchor indices strictly increase and lie inside the stream;
+/// - grant marks, when the recording carries them, never decrease and never
+///   disappear after the first commit; otherwise no anchor has one;
+/// - committed times, when the recording carries them, are on every anchor and
+///   never decrease; otherwise no anchor has one.
+pub(super) fn check_marks(
+    marks: impl IntoIterator<Item = Marks>,
+    stream_len: u64,
+    grant_marks: bool,
+    committed_times: bool,
+) -> Result<(), (u64, &'static str)> {
+    let mut previous: Option<Marks> = None;
+    for (index, granted, committed_time) in marks {
+        if index >= stream_len {
+            return Err((index, "an anchor lies past the end of the stream"));
+        }
+        if !grant_marks && granted.is_some() {
+            return Err((index, "a grant mark in a recording that carries none"));
+        }
+        if committed_times != committed_time.is_some() {
+            return Err((
+                index,
+                "committed time present on some anchors and absent on others",
+            ));
+        }
+        if let Some((previous_index, previous_granted, previous_time)) = previous {
+            if index <= previous_index {
+                return Err((index, "anchor indices do not increase"));
+            }
+            match (previous_granted, granted) {
+                (Some(_), None) => {
+                    return Err((index, "a grant mark disappears after the first commit"));
+                }
+                (Some(earlier), Some(later)) if later < earlier => {
+                    return Err((index, "grant marks decrease"));
+                }
+                _ => {}
+            }
+            if committed_time < previous_time {
+                return Err((index, "committed time decreases"));
+            }
+        }
+        previous = Some((index, granted, committed_time));
+    }
+    Ok(())
 }
 
 fn other_stream(position: &Position) -> PositionRefusal {
@@ -466,54 +488,107 @@ mod tests {
 
     #[test]
     fn a_table_that_no_recording_could_produce_is_refused() {
-        let refused = |entries: Vec<AnchorEntry>, marks: bool, times: bool| {
-            matches!(
-                AnchorTable::new(entries, 10, marks, times),
-                Err(PositionRefusal::MalformedAnchorTable { .. })
-            )
+        // Each refusal names the anchor where the fault shows and its reason,
+        // exactly, so that no check can stand in for another.
+        let refusal = |entries: Vec<AnchorEntry>, marks: bool, times: bool| {
+            AnchorTable::new(entries, 10, marks, times).err()
         };
-        assert!(refused(
-            vec![entry(3, None, None), entry(3, None, None)],
-            true,
-            false
-        ));
-        assert!(refused(
-            vec![entry(5, None, None), entry(3, None, None)],
-            true,
-            false
-        ));
-        assert!(refused(vec![entry(10, None, None)], true, false));
-        assert!(refused(
-            vec![entry(1, Some(4), None), entry(2, Some(3), None)],
-            true,
-            false
-        ));
-        assert!(refused(
-            vec![entry(1, Some(4), None), entry(2, None, None)],
-            true,
-            false
-        ));
-        assert!(refused(vec![entry(1, Some(1), None)], false, false));
-        assert!(refused(
-            vec![entry(1, None, Some(5)), entry(2, None, None)],
-            false,
-            true
-        ));
-        assert!(refused(
-            vec![entry(1, None, Some(5)), entry(2, None, Some(4))],
-            false,
-            true
-        ));
-        assert!(refused(vec![entry(1, None, Some(5))], false, false));
-        // A table a recording could produce is accepted.
-        assert!(
-            AnchorTable::new(
-                vec![entry(0, None, Some(0)), entry(4, Some(1), Some(7))],
-                10,
+        let fault = |index, reason| Some(PositionRefusal::MalformedAnchorTable { index, reason });
+        assert_eq!(
+            refusal(
+                vec![entry(3, None, None), entry(3, None, None)],
                 true,
+                false
+            ),
+            fault(3, "anchor indices do not increase")
+        );
+        assert_eq!(
+            refusal(
+                vec![entry(5, None, None), entry(3, None, None)],
                 true,
+                false
+            ),
+            fault(3, "anchor indices do not increase")
+        );
+        assert_eq!(
+            refusal(vec![entry(10, None, None)], true, false),
+            fault(10, "an anchor lies past the end of the stream")
+        );
+        assert_eq!(
+            refusal(
+                vec![entry(1, Some(4), None), entry(2, Some(3), None)],
+                true,
+                false
+            ),
+            fault(2, "grant marks decrease")
+        );
+        assert_eq!(
+            refusal(
+                vec![entry(1, Some(4), None), entry(2, None, None)],
+                true,
+                false
+            ),
+            fault(2, "a grant mark disappears after the first commit")
+        );
+        assert_eq!(
+            refusal(vec![entry(1, Some(1), None)], false, false),
+            fault(1, "a grant mark in a recording that carries none")
+        );
+        assert_eq!(
+            refusal(
+                vec![entry(1, None, Some(5)), entry(2, None, None)],
+                false,
+                true
+            ),
+            fault(
+                2,
+                "committed time present on some anchors and absent on others"
             )
-            .is_ok()
+        );
+        assert_eq!(
+            refusal(
+                vec![entry(1, None, Some(5)), entry(2, None, Some(4))],
+                false,
+                true
+            ),
+            fault(2, "committed time decreases")
+        );
+        assert_eq!(
+            refusal(vec![entry(1, None, Some(5))], false, false),
+            fault(
+                1,
+                "committed time present on some anchors and absent on others"
+            )
+        );
+        // A table a recording could produce is accepted.
+        assert_eq!(
+            refusal(
+                vec![entry(0, None, Some(0)), entry(4, Some(1), Some(7))],
+                true,
+                true
+            ),
+            None
+        );
+    }
+
+    /// A witness refusal states its actual reason: at a record anchor, that the
+    /// position's witness is not the stored record; only at the start, that
+    /// there is no record to match.
+    #[test]
+    fn a_witness_refusal_states_its_actual_reason() {
+        let table = marked(vec![entry(3, Some(2), None)], 8);
+        let foreign = table
+            .resolve(&Target::Exact(Position::at_anchor(3, record(4), Some(2))))
+            .unwrap_err();
+        assert_eq!(
+            foreign.to_string(),
+            "WITNESS MISMATCH at Record(3): the position's witness is not the record this \
+             recording stores there"
+        );
+        let at_start = Position::start().check_observed(&record(0)).unwrap_err();
+        assert_eq!(
+            at_start.to_string(),
+            "WITNESS MISMATCH at Start: the start has no record to match"
         );
     }
 

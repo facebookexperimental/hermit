@@ -790,7 +790,27 @@ impl Recording {
             .metadata()
             .validate_format()
             .map_err(|refusal| anyhow::Error::new(super::RecordFormatRefusal(refusal)))?;
+        recording
+            .refuse_unchecked_stop_anchors()
+            .map_err(format_refusal)?;
         Ok(recording)
+    }
+
+    /// A stream that carries a stop-anchor table (version 2) parses, but this
+    /// build records and checks no stop anchors, so a replay would leave them
+    /// unchecked. Every admission that reads through [`Self::read_from`]
+    /// refuses it by name, as the policy refusal (`RecordFormatRefusal`).
+    /// Settings readers, which take a recording the replay itself refuses,
+    /// read it. A malformed table is malformed input, refused while parsing.
+    fn refuse_unchecked_stop_anchors(&self) -> Result<(), String> {
+        match self {
+            Self::Boundaries(recording) if recording.schedule().anchors().is_some() => Err(
+                "slice-boundary recording carries a stop-anchor table (stream version 2), which \
+                 this build does not check; a replay would leave its anchors unchecked"
+                    .to_owned(),
+            ),
+            _ => Ok(()),
+        }
     }
 
     /// [`Self::read_from`] without the format check, for readers that take a
@@ -1942,6 +1962,80 @@ pub(super) mod tests {
         std::fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
         assert!(HistoryReader::read(&path).is_err());
         assert_ne!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// A stream that carries a stop-anchor table (version 2) parses. Every
+    /// replay admission reads through `Recording::read` (so `read_from` and
+    /// `decode`), and that refuses it as the policy refusal
+    /// (`RecordFormatRefusal`), by name, plain and identity-wrapped: this build
+    /// records and checks no stop anchors. Settings, which a replay reads
+    /// before that admission, still read, and such a recording can be built.
+    /// The same recordings without the table are admitted.
+    #[test]
+    fn a_stream_with_a_stop_anchor_table_is_refused_by_policy_on_every_read_route() {
+        use detcore_model::schedule::boundary::AnchorMark;
+        let Recording::Boundaries(valid) = sample(true) else {
+            unreachable!()
+        };
+        let records = valid.schedule().records().to_vec();
+        let anchored = Schedule::with_anchors(
+            records.clone(),
+            vec![AnchorMark {
+                index: 0,
+                granted: Some(1),
+                committed_time: Some(LogicalTime::from_nanos(123)),
+            }],
+        )
+        .unwrap();
+        let wrapped = Recording::Boundaries(
+            BoundaryRecording::new(
+                PreemptionRecord::from_sched_events_with_identity(
+                    vec![],
+                    Some(crate::clock_identity::test_sources::known()),
+                ),
+                Schedule::new(records).unwrap(),
+            )
+            .unwrap(),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        for (name, recording, schedule) in [
+            ("plain", sample(true), "/slice_boundary_recording/schedule"),
+            (
+                "wrapped",
+                wrapped,
+                "/rcb_history/recording/slice_boundary_recording/schedule",
+            ),
+        ] {
+            let v1 = directory.path().join(format!("{name}-v1.json"));
+            recording.write(&v1).unwrap();
+            assert!(Recording::read(&v1).is_ok(), "{name}: version 1");
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&v1).unwrap()).unwrap();
+            *value.pointer_mut(schedule).unwrap() = serde_json::to_value(&anchored).unwrap();
+            let bytes = serde_json::to_vec(&value).unwrap();
+            let v2 = directory.path().join(format!("{name}-v2.json"));
+            std::fs::write(&v2, &bytes).unwrap();
+            for refusal in [
+                Recording::read(&v2).unwrap_err(),
+                Recording::decode(&bytes).unwrap_err(),
+            ] {
+                assert!(
+                    refusal
+                        .chain()
+                        .any(|cause| cause.is::<crate::preemptions::RecordFormatRefusal>()),
+                    "{name}: {refusal:#}"
+                );
+                assert!(
+                    format!("{refusal:#}").contains("stop-anchor table"),
+                    "{name}: {refusal:#}"
+                );
+            }
+            assert!(
+                read_settings::<serde_json::Value>(&v2).is_ok(),
+                "{name}: settings"
+            );
+        }
+        assert!(BoundaryRecording::new(valid.preemptions.clone(), anchored).is_ok());
     }
 
     /// A boundary replay takes no background starts, so a boundary recording

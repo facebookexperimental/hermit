@@ -291,8 +291,11 @@ pub enum PositionRefusal {
     /// A witness or grant mark that does not fit the anchor: a record anchor
     /// needs its record, and the start has neither a record nor a grant mark.
     MalformedPosition { anchor: Anchor },
-    /// The observed record does not match the stored witness. `source` is the
-    /// stream's own mismatch; it is `None` at the start, which has no record.
+    /// The observed or named record does not match the stored witness.
+    /// `source` is the stream's own mismatch, when a live observation was
+    /// checked. It is `None` at the start, which has no record, and for a
+    /// position whose witness is not the record this recording stores at its
+    /// anchor, such as another recording's position.
     WitnessMismatch {
         anchor: Anchor,
         source: Option<Box<boundary::Error>>,
@@ -343,11 +346,20 @@ impl fmt::Display for PositionRefusal {
                 source: Some(source),
             } => write!(f, "WITNESS MISMATCH at {anchor:?}: {source}"),
             PositionRefusal::WitnessMismatch {
+                anchor: Anchor::Start,
+                source: None,
+            } => write!(
+                f,
+                "WITNESS MISMATCH at {:?}: the start has no record to match",
+                Anchor::Start
+            ),
+            PositionRefusal::WitnessMismatch {
                 anchor,
                 source: None,
             } => write!(
                 f,
-                "WITNESS MISMATCH at {anchor:?}: the start has no record to match"
+                "WITNESS MISMATCH at {anchor:?}: the position's witness is not the record this \
+                 recording stores there"
             ),
             PositionRefusal::CapabilityMissing { capability } => {
                 write!(f, "CAPABILITY MISSING: {capability:?}")
