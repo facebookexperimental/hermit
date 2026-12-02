@@ -477,7 +477,10 @@ impl RunOpts {
 
     fn run_audited_into(&mut self, global: &GlobalOpts, dir: &Path) -> Result<ExitStatus, Error> {
         let started = std::time::SystemTime::now();
-        let binary_sha256 = record::hermit_binary_sha256()?;
+        // Read before the guest runs: a malformed embedded revision stops the
+        // run here, with nothing written.
+        let step_hermit = StepHermit::running()?;
+        let binary_sha256 = step_hermit.binary_sha256.clone();
         let inputs = self.audit_inputs()?;
         let image = self.audit_image(&inputs)?;
         let guest_env = self
@@ -574,12 +577,9 @@ impl RunOpts {
         let output_digest = whole_output_digest(&exit, &stdout, &stderr, &listing.sha256)?;
         let program = self.program_path();
         let step = StepRecord {
-            schema: crate::app::manifest::SCHEMA_V4.to_owned(),
+            schema: crate::app::manifest::SCHEMA_V5.to_owned(),
             kind: record::KIND_AUDITED.to_owned(),
-            hermit: StepHermit {
-                version: crate::app::version::Version::get().to_owned(),
-                binary_sha256: binary_sha256.clone(),
-            },
+            hermit: step_hermit,
             command: crate::app::manifest::Command {
                 program: Some(program.to_str().map(str::to_owned).ok_or_else(|| {
                     refused(format!(

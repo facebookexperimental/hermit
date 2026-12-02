@@ -9,10 +9,11 @@
 //! The step record (`step.json`) and the execution record
 //! (`execution.json`) of an audited run.
 //!
-//! The step record is the run manifest at [`SCHEMA_V4`], kind `audited`:
+//! The step record is the run manifest at [`SCHEMA_V5`], kind `audited`:
 //! the guest command, the run's options under their long names (outputs
 //! left out, as in every manifest), the image's resolved identity, the
-//! guest's final environment, the Hermit binary's digest, and the `result`.
+//! guest's final environment, the Hermit binary's digest and the source
+//! revision its build embedded, and the `result`.
 //! It holds nothing about one particular execution, so two people who run
 //! the same step write the same `step.json`; the start time, the host and the
 //! binary's path go to `execution.json` instead.
@@ -35,13 +36,14 @@ use std::path::Path;
 
 use detcore::Digest;
 use hermit::Error;
+use hermit::build_info::SourceRevision;
 use serde::Deserialize;
 use serde::Serialize;
 
 use super::listing::Kept;
 use super::listing::LISTING_SCHEMA;
 use crate::app::manifest;
-use crate::app::manifest::SCHEMA_V4;
+use crate::app::manifest::SCHEMA_V5;
 use crate::app::manifest::is_sha256_hex;
 
 /// The record files, relative to the record directory.
@@ -66,6 +68,27 @@ pub(crate) struct StepHermit {
     pub(crate) version: String,
     /// The SHA-256 of the executable that ran.
     pub(crate) binary_sha256: String,
+    /// The source revision the executable's build embedded
+    /// ([`hermit::build_info::source_revision`]): the Git commit and dirty
+    /// flag of a stamped Cargo build, the fbsource revision of a stamped
+    /// fbcode build, each `null` where the build embedded none.
+    pub(crate) source: SourceRevision,
+}
+
+impl StepHermit {
+    /// The running hermit: its version text, its executable's digest, and
+    /// the source revision its build embedded. A malformed embedded revision
+    /// is refused here, before anything runs, rather than recorded.
+    pub(crate) fn running() -> Result<Self, Error> {
+        let source = hermit::build_info::source_revision().map_err(|error| {
+            anyhow::anyhow!("--audit cannot record this hermit's source revision: {error}")
+        })?;
+        Ok(StepHermit {
+            version: crate::app::version::Version::get().to_owned(),
+            binary_sha256: hermit_binary_sha256()?,
+            source,
+        })
+    }
 }
 
 /// Bytes the record names by digest and size.
@@ -117,7 +140,7 @@ pub(crate) struct StepResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StepRecord {
-    /// Always [`SCHEMA_V4`].
+    /// Always [`SCHEMA_V5`].
     pub(crate) schema: String,
     /// Always [`KIND_AUDITED`].
     pub(crate) kind: String,
@@ -195,7 +218,7 @@ impl StepRecord {
     }
 
     /// Parses `step.json`, refusing anything this version did not write: a
-    /// schema other than [`SCHEMA_V4`], a kind other than `audited`, unknown
+    /// schema other than [`SCHEMA_V5`], a kind other than `audited`, unknown
     /// keys, a host-drawn input, malformed digests, or a `result` whose
     /// whole-output digest does not match its parts.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, Error> {
@@ -207,8 +230,8 @@ impl StepRecord {
 
     fn validate(&self) -> Result<(), Error> {
         anyhow::ensure!(
-            self.schema == SCHEMA_V4,
-            "the step record's schema is {:?}; this hermit reads {SCHEMA_V4:?}",
+            self.schema == SCHEMA_V5,
+            "the step record's schema is {:?}; this hermit reads {SCHEMA_V5:?}",
             self.schema
         );
         anyhow::ensure!(
@@ -235,6 +258,10 @@ impl StepRecord {
             Ok(())
         };
         hex("hermit.binary_sha256", &self.hermit.binary_sha256)?;
+        self.hermit
+            .source
+            .validate()
+            .map_err(|error| anyhow::anyhow!("the step record's hermit.source: {error}"))?;
         hex("result.stdout.sha256", &self.result.stdout.sha256)?;
         hex("result.stderr.sha256", &self.result.stderr.sha256)?;
         hex("result.listing.sha256", &self.result.listing.sha256)?;
@@ -353,6 +380,8 @@ pub(crate) mod tests {
 
     use super::*;
 
+    const SAMPLE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
     pub(crate) fn sample() -> StepRecord {
         let stdout = Blob::of(b"out\n");
         let stderr = Blob::of(b"");
@@ -367,11 +396,16 @@ pub(crate) mod tests {
         };
         let output = whole_output_digest(&exit, &stdout, &stderr, &listing.sha256).unwrap();
         StepRecord {
-            schema: SCHEMA_V4.to_owned(),
+            schema: SCHEMA_V5.to_owned(),
             kind: KIND_AUDITED.to_owned(),
             hermit: StepHermit {
                 version: "0.5.7 (test)".to_owned(),
                 binary_sha256: Digest::new(b"hermit").to_string(),
+                source: SourceRevision {
+                    commit: Some(SAMPLE_COMMIT.to_owned()),
+                    dirty: Some(false),
+                    fbsource_revision: None,
+                },
             },
             command: manifest::Command {
                 program: Some("/bin/guest".to_owned()),
@@ -422,7 +456,7 @@ pub(crate) mod tests {
         assert!(text.starts_with(r#"{"command":"#), "{text}");
         assert!(!text.contains(": ") && !text.contains(", "), "{text}");
         assert!(!text.ends_with('\n'));
-        assert!(text.contains(r#""schema":"hermit-recording-manifest/v4""#));
+        assert!(text.contains(r#""schema":"hermit-recording-manifest/v5""#));
         assert!(text.contains(r#""kind":"audited""#));
     }
 
@@ -455,9 +489,81 @@ pub(crate) mod tests {
         image.image.identity = Digest::new(b"other").to_string();
         image.image.manifest_digest = Some(format!("sha256:{}", image.image.identity));
         assert_ne!(image.invocation_digest().unwrap(), base);
+        let mut source = record.clone();
+        source.hermit.source.dirty = Some(true);
+        assert_ne!(source.invocation_digest().unwrap(), base);
         let mut hermit = record;
         hermit.hermit.binary_sha256 = Digest::new(b"other hermit").to_string();
         assert_ne!(hermit.invocation_digest().unwrap(), base);
+    }
+
+    #[test]
+    fn the_hermits_source_revision_is_recorded_and_checked() {
+        let parse = |record: &StepRecord| StepRecord::parse(&record.canonical_bytes().unwrap());
+        let record = sample();
+        let text = String::from_utf8(record.canonical_bytes().unwrap()).unwrap();
+        assert!(
+            text.contains(&format!(
+                r#""source":{{"commit":"{SAMPLE_COMMIT}","dirty":false,"fbsource_revision":null}}"#
+            )),
+            "{text}"
+        );
+        let mut fbsource = sample();
+        fbsource.hermit.source = SourceRevision {
+            commit: None,
+            dirty: None,
+            fbsource_revision: Some(SAMPLE_COMMIT.to_owned()),
+        };
+        assert_eq!(parse(&fbsource).unwrap(), fbsource);
+        let mut nothing = sample();
+        nothing.hermit.source = SourceRevision {
+            commit: None,
+            dirty: None,
+            fbsource_revision: None,
+        };
+        assert_eq!(parse(&nothing).unwrap(), nothing);
+
+        let mut short = sample();
+        short.hermit.source.commit = Some(SAMPLE_COMMIT[..12].to_owned());
+        let error = parse(&short).unwrap_err();
+        assert!(error.to_string().contains("hermit.source"), "{error:#}");
+        let mut no_dirty_flag = sample();
+        no_dirty_flag.hermit.source.dirty = None;
+        let error = parse(&no_dirty_flag).unwrap_err();
+        assert!(error.to_string().contains("dirty flag"), "{error:#}");
+        let mut unknown = serde_json::to_value(sample()).unwrap();
+        unknown["hermit"]["source"]
+            .as_object_mut()
+            .unwrap()
+            .insert("built_at".to_owned(), "2026-11-30".into());
+        assert!(StepRecord::parse(unknown.to_string().as_bytes()).is_err());
+    }
+
+    /// The format is a prototype with no compatibility shims: a step record
+    /// without `hermit.source`, or at the previous schema (v4), is refused.
+    #[test]
+    fn a_record_without_the_source_revision_or_at_v4_is_refused() {
+        let mut without = serde_json::to_value(sample()).unwrap();
+        without["hermit"].as_object_mut().unwrap().remove("source");
+        let error =
+            StepRecord::parse(&super::super::canonical_json(&without).into_bytes()).unwrap_err();
+        assert!(error.to_string().contains("source"), "{error:#}");
+        let mut v4 = sample();
+        v4.schema = "hermit-recording-manifest/v4".to_owned();
+        let error = StepRecord::parse(&v4.canonical_bytes().unwrap()).unwrap_err();
+        assert!(error.to_string().contains(SCHEMA_V5), "{error:#}");
+    }
+
+    /// The running hermit records the source revision its own build
+    /// embedded, and nothing it derived at run time.
+    #[test]
+    fn the_running_hermit_records_its_builds_source_revision() {
+        let running = StepHermit::running().unwrap();
+        assert_eq!(
+            running.source,
+            hermit::build_info::source_revision().unwrap()
+        );
+        assert_eq!(running.binary_sha256, hermit_binary_sha256().unwrap());
     }
 
     #[test]

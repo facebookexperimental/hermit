@@ -12,8 +12,9 @@
 //! digest, so that anyone holding the record can rerun it and check the
 //! result. `DIR` receives:
 //!
-//! - `step.json`, the step record (`hermit-recording-manifest/v4`, kind
-//!   `audited`): the inputs, the Hermit binary's digest and the result;
+//! - `step.json`, the step record (`hermit-recording-manifest/v5`, kind
+//!   `audited`): the inputs, the Hermit binary's digest and the source
+//!   revision its build embedded, and the result;
 //! - `listing.json`, the output listing (`hermit-output-listing/v1`): one
 //!   entry per path the guest could write (`/tmp`, `/outbox` and each tmpfs
 //!   `--mount`), captured after the guest exits and before teardown;
