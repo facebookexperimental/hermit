@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 """Contract tests for the hosted adapter; no GitHub write or website build."""
 
 import contextlib
@@ -109,6 +115,24 @@ class HostedAdapterTests(unittest.TestCase):
             ValueError
         ):
             ADAPTER.configuration(path)
+        # The pin declares the applicable population every new build must
+        # serve; a pin without it, or with a count that is not a positive
+        # integer, is refused before a rebuild, with the publisher's reason.
+        uncounted = dict(self.config)
+        del uncounted["applicable_cell_count"]
+        path.write_text(json.dumps(uncounted))
+        with self.subTest(key="applicable_cell_count", value="missing"), self.assertRaises(
+            ValueError
+        ):
+            ADAPTER.configuration(path)
+        for value in (0, -1, True, "4282"):
+            wrong = dict(self.config)
+            wrong["applicable_cell_count"] = value
+            path.write_text(json.dumps(wrong))
+            with self.subTest(applicable_cell_count=value), self.assertRaisesRegex(
+                ValueError, "applicable_cell_count is missing or not a positive integer"
+            ):
+                ADAPTER.configuration(path)
         for key, value in (
             ("budget_bytes", 0),
             ("budget_bytes", "1000000000"),
@@ -675,56 +699,79 @@ class HostedAdapterTests(unittest.TestCase):
         def module(name, path):
             return builder if path.name == "build_and_serve.py" else archive
 
-        receipt = self.root / "receipt.json"
-        with (
-            patch.object(
-                ADAPTER, "require_sources", return_value=self.root / "hermit_test_ledger"
-            ),
-            patch.object(ADAPTER, "fetch_ledger"),
-            patch.object(ADAPTER, "run", side_effect=run),
-            patch.object(
-                ADAPTER,
-                "git",
-                side_effect=lambda root, *args: history if root == self.root else captured,
-            ),
-            patch.object(ADAPTER, "load_module", side_effect=module),
-            patch.object(
-                ADAPTER,
-                "published_registry",
-                return_value=(self.baseline, self.root / "previous", pages),
-            ),
-            patch.object(ADAPTER, "publish_release") as publish,
-            self.assertRaises(subprocess.CalledProcessError),
+        # The gate reads the applicable_cell_count of the builder config the
+        # rebuild itself uses: the checked-in pin by default, or the pin the
+        # workflow saved from the DISPATCHED commit, never the checkout's own.
+        dispatched = self.root / "dispatched-builder.json"
+        dispatched.write_text(json.dumps(self.config))
+        for case, config_path, declared in (
+            ("checked-in", None, ADAPTER.CONFIG),
+            ("dispatched", dispatched, dispatched),
         ):
-            ADAPTER.rebuild(
-                self.root,
-                self.root / "scratch",
-                receipt,
-                ledger_commit=captured,
-                validation_history_commit=history,
-            )
-        publish.assert_not_called()
-        self.assertFalse(receipt.exists())
-        modes = [next((a for a in call if a in ("validate-update", "check-publishable")), None)
-                 for call in calls]
-        self.assertLess(modes.index("validate-update"), modes.index("check-publishable"))
-        gate = calls[modes.index("check-publishable")]
-        scratch = (self.root / "scratch").resolve()
-        registry = gate[3]
-        self.assertEqual(Path(registry).parent, scratch)
-        self.assertTrue(Path(registry).name.startswith("registry-"))
-        self.assertEqual(
-            gate[4:],
-            [self.root / "previous", website.path, scratch / "served-site-summary.json.gz"],
-        )
-        # The served summary is read from the gh-pages commit the registry came from.
-        summary_reads = [call for call in calls if call[:2] == ["gh", "api"]]
-        self.assertEqual(len(summary_reads), 1)
-        self.assertTrue(
-            summary_reads[0][-1].endswith(
-                f"/contents/compatibility/latest/data/site-summary.json.gz?ref={pages}"
-            )
-        )
+            with self.subTest(config=case):
+                calls.clear()
+                receipt = self.root / f"receipt-{case}.json"
+                with (
+                    patch.object(
+                        ADAPTER,
+                        "require_sources",
+                        return_value=self.root / "hermit_test_ledger",
+                    ),
+                    patch.object(ADAPTER, "fetch_ledger"),
+                    patch.object(ADAPTER, "run", side_effect=run),
+                    patch.object(
+                        ADAPTER,
+                        "git",
+                        side_effect=lambda root, *args: history
+                        if root == self.root
+                        else captured,
+                    ),
+                    patch.object(ADAPTER, "load_module", side_effect=module),
+                    patch.object(
+                        ADAPTER,
+                        "published_registry",
+                        return_value=(self.baseline, self.root / "previous", pages),
+                    ),
+                    patch.object(ADAPTER, "publish_release") as publish,
+                    self.assertRaises(subprocess.CalledProcessError),
+                ):
+                    ADAPTER.rebuild(
+                        self.root,
+                        self.root / f"scratch-{case}",
+                        receipt,
+                        ledger_commit=captured,
+                        validation_history_commit=history,
+                        config_path=config_path,
+                    )
+                publish.assert_not_called()
+                self.assertFalse(receipt.exists())
+                modes = [
+                    next((a for a in call if a in ("validate-update", "check-publishable")), None)
+                    for call in calls
+                ]
+                self.assertLess(modes.index("validate-update"), modes.index("check-publishable"))
+                gate = calls[modes.index("check-publishable")]
+                scratch = (self.root / f"scratch-{case}").resolve()
+                registry = gate[3]
+                self.assertEqual(Path(registry).parent, scratch)
+                self.assertTrue(Path(registry).name.startswith("registry-"))
+                self.assertEqual(
+                    gate[4:],
+                    [
+                        self.root / "previous",
+                        website.path,
+                        scratch / "served-site-summary.json.gz",
+                        declared,
+                    ],
+                )
+                # The served summary is read from the gh-pages commit the registry came from.
+                summary_reads = [call for call in calls if call[:2] == ["gh", "api"]]
+                self.assertEqual(len(summary_reads), 1)
+                self.assertTrue(
+                    summary_reads[0][-1].endswith(
+                        f"/contents/compatibility/latest/data/site-summary.json.gz?ref={pages}"
+                    )
+                )
 
     def test_ledger_fetch_is_shallow_and_deepens_only_to_the_parity_summary(self):
         # https://github.com/rrnewton/hermit/actions/runs/38167459473: the

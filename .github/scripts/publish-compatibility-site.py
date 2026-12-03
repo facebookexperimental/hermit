@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 """Validate and assemble release-pinned compatibility-site publications.
 
 This standard-library Python is a semantic-preserving extraction of the
@@ -302,11 +308,8 @@ def parse_measurement_time(value: object, source: str) -> datetime:
     return parsed
 
 
-def site_summary_measurements(path: Path, role: str) -> tuple[int, datetime | None]:
-    """Return a site summary's cells whose latest result is a pass, and the
-    newest latest_result_time among measured cells (a non-null latest_result),
-    the cells the page's "Latest selected measurement" reads; None when no
-    measured cell records one."""
+def load_site_summary_cells(path: Path, role: str) -> list:
+    """Read a site summary's cell list, refusing an unreadable summary by name."""
     try:
         with gzip.open(path, "rb") as stream:
             summary = json.loads(stream.read())
@@ -321,9 +324,37 @@ def site_summary_measurements(path: Path, role: str) -> tuple[int, datetime | No
     cells = summary.get("cells") if isinstance(summary, dict) else None
     if not isinstance(cells, list):
         refuse(f"the {role} site summary {path} has no cell list")
+    return cells
+
+
+def site_summary_applicable_count(path: Path, role: str) -> int:
+    """Return a site summary's applicable cells: those whose never_run_by_policy
+    is false. They are the population the page's headline counts, every
+    applicable cell whatever its state, and hermit's cells.json at the build's
+    hermit_commit decides them (status green or red)."""
+    applicable = 0
+    for index, cell in enumerate(load_site_summary_cells(path, role)):
+        if not isinstance(cell, dict):
+            refuse(f"the {role} site summary cell {index} is not an object")
+        policy = cell.get("never_run_by_policy")
+        if not isinstance(policy, bool):
+            refuse(
+                f"the {role} site summary cell {index} has no boolean "
+                "never_run_by_policy"
+            )
+        if not policy:
+            applicable += 1
+    return applicable
+
+
+def site_summary_measurements(path: Path, role: str) -> tuple[int, datetime | None]:
+    """Return a site summary's cells whose latest result is a pass, and the
+    newest latest_result_time among measured cells (a non-null latest_result),
+    the cells the page's "Latest selected measurement" reads; None when no
+    measured cell records one."""
     passes = 0
     newest = None
-    for index, cell in enumerate(cells):
+    for index, cell in enumerate(load_site_summary_cells(path, role)):
         if not isinstance(cell, dict):
             refuse(f"the {role} site summary cell {index} is not an object")
         result = cell.get("latest_result")
@@ -339,7 +370,11 @@ def site_summary_measurements(path: Path, role: str) -> tuple[int, datetime | No
 
 
 def require_publishable(
-    proposed: dict, published: dict, candidate_tree: Path, served_summary: Path
+    proposed: dict,
+    published: dict,
+    candidate_tree: Path,
+    served_summary: Path,
+    applicable_cell_count: int,
 ) -> str:
     """Refuse a change of the served latest build that would publish a broken
     page; the served page then stays as it is.
@@ -350,10 +385,15 @@ def require_publishable(
       serves must count exactly the green cells its pin records;
     - it must keep at least MIN_GREEN_KEPT of the served latest build's green
       cells;
+    - a build that was never published before must serve exactly the
+      applicable population the reviewed builder config declares
+      (applicable_cell_count): its site summary's cells whose
+      never_run_by_policy is false, the page's headline denominator;
     - a build that was never published before must record a measurement time,
       and its newest one must not be older than the newest the served page
       shows. Restoring an already-published build (a rollback) is judged by
-      the first two rules: its measurement times are a fixed historical fact.
+      the first two rules: its measurement times and its applicable
+      population are fixed historical facts.
     """
     new_identity = proposed["latest_identity"]
     old_identity = published["latest_identity"]
@@ -406,9 +446,19 @@ def require_publishable(
         )
     else:
         compared = f"the served page's newest is {served_newest.isoformat()}"
+    applicable = site_summary_applicable_count(
+        candidate_tree / SITE_SUMMARY_PATH, "candidate"
+    )
+    if applicable != applicable_cell_count:
+        refuse(
+            f"candidate latest build {new_identity} serves {applicable} applicable "
+            f"cells (never_run_by_policy false), but the builder config declares "
+            f"applicable_cell_count {applicable_cell_count}{keep}"
+        )
     return (
         f"new build {new_identity}: {new_green} green cells against the served "
-        f"{old_green}; newest measurement {newest.isoformat()}; {compared}"
+        f"{old_green}; newest measurement {newest.isoformat()}; {compared}; "
+        f"{applicable} applicable cells, the builder config's applicable_cell_count"
     )
 
 
@@ -739,13 +789,31 @@ def parse_utc_timestamp(value: object, source: str) -> datetime:
     return parsed.replace(tzinfo=timezone.utc)
 
 
-def load_retention(path: Path) -> dict:
+def load_builder_config(path: Path) -> object:
+    """Read the builder config strictly: duplicate keys refuse by name."""
     try:
-        config = json.loads(
+        return json.loads(
             path.read_bytes(), object_pairs_hook=reject_duplicate_config_key
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         refuse(f"cannot read builder config {path}: {error}")
+
+
+def load_applicable_cell_count(path: Path) -> int:
+    """The applicable population the reviewed builder config declares: the
+    cells of hermit's cells.json at its hermit_commit whose status is green or
+    red. Every pin bump sets and reviews it with hermit_commit."""
+    config = load_builder_config(path)
+    value = config.get("applicable_cell_count") if isinstance(config, dict) else None
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        refuse(
+            "builder config applicable_cell_count is missing or not a positive integer"
+        )
+    return value
+
+
+def load_retention(path: Path) -> dict:
+    config = load_builder_config(path)
     retention = config.get("retention") if isinstance(config, dict) else None
     if not isinstance(retention, dict) or set(retention) != RETENTION_FIELDS:
         refuse("builder config retention fields are not exact")
@@ -1037,17 +1105,24 @@ if MODE == "select-registry":
 if MODE == "check-publishable":
     # Run before anything public changes: before a fresh rebuild creates its
     # release, and before docs.yml assembles the pages it deploys.
-    if len(sys.argv) != 6:
+    if len(sys.argv) != 7:
         refuse(
             "check-publishable requires proposed registry, published registry, "
-            "candidate latest tree, and served latest site summary"
+            "candidate latest tree, served latest site summary, and builder config"
         )
     proposed, published = load_registry(Path(sys.argv[2])), load_registry(
         Path(sys.argv[3])
     )
+    applicable_cell_count = load_applicable_cell_count(Path(sys.argv[6]))
     print(
         "publication gate passed: "
-        + require_publishable(proposed, published, Path(sys.argv[4]), Path(sys.argv[5]))
+        + require_publishable(
+            proposed,
+            published,
+            Path(sys.argv[4]),
+            Path(sys.argv[5]),
+            applicable_cell_count,
+        )
     )
     raise SystemExit(0)
 
@@ -1088,11 +1163,14 @@ if MODE == "validate":
 
 if MODE == "check-retention":
     # The rebuild adapter asks here before an expensive rebuild, so one
-    # function decides what retention settings are acceptable.
+    # function decides what retention settings, and what applicable_cell_count,
+    # are acceptable.
     if len(sys.argv) != 3:
         refuse("check-retention mode requires one builder-config path")
     load_retention(Path(sys.argv[2]))
+    count = load_applicable_cell_count(Path(sys.argv[2]))
     print("builder config retention is the rule this publisher applies")
+    print(f"builder config applicable_cell_count is {count}")
     raise SystemExit(0)
 
 
