@@ -16,17 +16,20 @@
 //!
 //! - `--image=oci-dir:/path` — an OCI layout directory (`oci-layout`,
 //!   `index.json`, `blobs/sha256/...`). The unique `linux/amd64` manifest is
-//!   selected; the manifest digest, the config digest, every layer blob
-//!   digest, and every layer `diff_id` are verified before anything runs.
-//!   Identity (and therefore the rootfs cache key) is the manifest digest.
+//!   selected, and the manifest and config digests are verified on every run.
+//!   Identity (and therefore the rootfs cache key) is the manifest digest,
+//!   which pins every layer: a run that finds a ready tree for it reuses that
+//!   tree, which was built only from verified layers, and reads no layer. A
+//!   run that builds the tree first verifies every layer blob digest, size
+//!   and `diff_id`, in one read per blob, before anything is applied.
 //! - `--image=docker-archive:/path.tar` — a `podman save`/`docker save`
 //!   archive (`manifest.json`, one config, ordered layer tars). Identity is
 //!   the SHA-256 of the config bytes, with every layer verified against the
 //!   config's `rootfs.diff_ids`. A docker-archive carries no manifest
 //!   *blob* and so has no manifest-blob digest to verify; verification is
 //!   the config hash plus the `diff_id`s. (For `oci-dir:` the manifest blob
-//!   digest, config digest, layer blob digests, and `diff_id`s are all
-//!   verified.)
+//!   and config digests are verified on every run, and the layer blob
+//!   digests and `diff_id`s whenever a tree is built.)
 //!
 //! Platform: when the image config (or an index descriptor) declares an
 //! os/architecture it must be `linux`/`amd64`; an image that declares no
@@ -394,7 +397,8 @@ struct OciLayer {
 
 /// The metadata half of an OCI-dir load: manifest selection, config parse,
 /// and the layer list. Manifest and config digests are verified here; layer
-/// blob digests and diff_ids are verified by the full load.
+/// blob digests and diff_ids are verified by [`verify_oci_layers`], which
+/// only a materialization that misses the rootfs cache needs.
 struct OciMetadata {
     manifest_digest: String,
     config: ImageRunConfig,
@@ -632,52 +636,239 @@ fn load_oci_metadata(dir: &Path) -> Result<OciMetadata, Error> {
     })
 }
 
-/// Fully load and verify an OCI layout directory.
-fn load_oci_dir(dir: &Path) -> Result<LoadedImage, Error> {
-    let meta = load_oci_metadata(dir)?;
+/// The bytes OCI layer verification hashed: each layer's stored (possibly
+/// compressed) blob bytes and, for a compressed layer, its decompressed tar
+/// bytes. An uncompressed layer's stored bytes are its tar, so one digest
+/// serves as both its blob digest and its diff_id, and `decompressed` gains
+/// nothing for it. A materialization that finds its tree in the rootfs cache
+/// hashes no layer bytes at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayerHashCount {
+    pub(crate) stored: u64,
+    pub(crate) decompressed: u64,
+}
+
+/// A reader that hashes, and counts, every byte read through it.
+struct HashingReader<R> {
+    inner: R,
+    digest: detcore::DigestBuilder,
+    bytes: u64,
+}
+
+impl<R: Read> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        HashingReader {
+            inner,
+            digest: detcore::DigestBuilder::default(),
+            bytes: 0,
+        }
+    }
+
+    /// The SHA-256 hex of every byte read so far, and their count.
+    fn finish(self) -> (String, u64) {
+        (self.digest.finish().to_string(), self.bytes)
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.digest.update(&buf[..n]);
+        self.bytes += n as u64;
+        Ok(n)
+    }
+}
+
+/// Read `reader` to its end, discarding the bytes.
+fn drain(reader: &mut impl Read) -> std::io::Result<u64> {
+    std::io::copy(reader, &mut std::io::sink())
+}
+
+/// A local image whose identity and run config are verified, opened by
+/// [`open_local_image`]. An OCI layout's layers are not verified until
+/// [`PendingLocalImage::verify`], which only a materialization that misses
+/// the rootfs cache needs: the manifest digest, which the identity is, pins
+/// every layer.
+pub(crate) struct PendingLocalImage(Pending);
+
+enum Pending {
+    /// An OCI layout: its index, manifest and config are read and verified.
+    OciDir { dir: PathBuf, meta: OciMetadata },
+    /// A docker archive, loaded and verified whole: its identity is its
+    /// config's digest, and finding the config means scanning the archive,
+    /// which loading does while it verifies the layers.
+    Loaded(LoadedImage),
+}
+
+fn oci_dir_identity(manifest_digest: &str) -> String {
+    format!("oci-dir@sha256:{manifest_digest}")
+}
+
+impl PendingLocalImage {
+    /// The cache-key identity: `oci-dir@sha256:<manifest>` or
+    /// `docker-archive@sha256:<config>`.
+    pub(crate) fn identity(&self) -> String {
+        match &self.0 {
+            Pending::OciDir { meta, .. } => oci_dir_identity(&meta.manifest_digest),
+            Pending::Loaded(loaded) => loaded.identity.clone(),
+        }
+    }
+
+    /// Verify what opening did not: each OCI layer's blob digest, size and
+    /// diff_id, in one read of the blob. The bytes hashed are added to
+    /// `hashed`.
+    pub(crate) fn verify(self, hashed: &mut LayerHashCount) -> Result<LoadedImage, Error> {
+        match self.0 {
+            Pending::OciDir { dir, meta } => {
+                verify_oci_layers(&dir, meta, MAX_LAYER_EXPANDED_BYTES, hashed)
+            }
+            Pending::Loaded(loaded) => Ok(loaded),
+        }
+    }
+}
+
+/// Open a local image: an OCI layout's index, manifest and config are read
+/// and verified, and its layers are left for [`PendingLocalImage::verify`];
+/// a docker archive is loaded and verified whole.
+pub(crate) fn open_local_image(
+    kind: LocalImageKind,
+    path: &Path,
+) -> Result<PendingLocalImage, Error> {
+    Ok(PendingLocalImage(match kind {
+        LocalImageKind::OciDir => Pending::OciDir {
+            dir: path.to_path_buf(),
+            meta: load_oci_metadata(path)?,
+        },
+        LocalImageKind::DockerArchive => Pending::Loaded(load_docker_archive(path)?),
+    }))
+}
+
+/// Verify every layer of the OCI layout at `dir`, whose verified metadata
+/// `meta` holds.
+fn verify_oci_layers(
+    dir: &Path,
+    meta: OciMetadata,
+    expanded_limit: u64,
+    hashed: &mut LayerHashCount,
+) -> Result<LoadedImage, Error> {
     let mut layers = Vec::new();
     for (i, layer) in meta.layers.iter().enumerate() {
-        let what = format!("layer {i}");
-        // Verify the blob digest (stored form) before trusting its diff_id.
-        let stored = digest_of_file(&layer.blob, dir, &what)?;
-        if stored != layer.blob_digest {
-            return Err(Error::msg(format!(
-                "OCI {what} digest mismatch: the manifest names \
-                 sha256:{} but the blob hashes to sha256:{stored}. The layout \
-                 is corrupt or was tampered with; re-export the image.",
-                layer.blob_digest
-            )));
-        }
-        if let Some(declared) = layer.size
-            && let Ok(meta) = std::fs::metadata(&layer.blob)
-            && meta.len() != declared
-        {
-            return Err(Error::msg(format!(
-                "OCI {what} size mismatch: the manifest declares {declared} \
-                 bytes but the blob is {} bytes. The layout is inconsistent; \
-                 re-export the image.",
-                meta.len()
-            )));
-        }
         let layer_file = LayerFile {
             path: layer.blob.clone(),
             compression: layer.compression,
             origin: format!("OCI blob sha256:{}", layer.blob_digest),
         };
-        verify_diff_id(&layer_file, &meta.diff_ids[i], &what)?;
+        verify_oci_layer(
+            dir,
+            layer,
+            &layer_file.origin,
+            &meta.diff_ids[i],
+            &format!("layer {i}"),
+            expanded_limit,
+            hashed,
+        )?;
         layers.push(layer_file);
     }
     Ok(LoadedImage {
-        identity: format!("oci-dir@sha256:{}", meta.manifest_digest),
+        identity: oci_dir_identity(&meta.manifest_digest),
         config: meta.config,
         layers,
         _spool: None,
     })
 }
 
-/// SHA-256 hex of a file, with a missing OCI blob named as such.
-fn digest_of_file(path: &Path, dir: &Path, what: &str) -> Result<String, Error> {
-    let file = std::fs::File::open(path).map_err(|e| {
+/// Verify one OCI layer blob in a single read that writes nothing: the
+/// stored bytes are hashed for the blob digest as they stream into the
+/// decompressor, whose output is hashed for the diff_id. The blob digest is
+/// judged first, then the declared size, then the decompression and the
+/// diff_id, so a blob with the wrong bytes is named as such even when it
+/// does not decompress.
+fn verify_oci_layer(
+    dir: &Path,
+    layer: &OciLayer,
+    origin: &str,
+    expected_diff_id: &str,
+    what: &str,
+    expanded_limit: u64,
+    hashed: &mut LayerHashCount,
+) -> Result<(), Error> {
+    let file = open_oci_blob(&layer.blob, dir, what)?;
+    let mut stored = HashingReader::new(file);
+    let exceeded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The decompressed tar's digest (None when the stored bytes are the
+    // tar), or the read error that stopped it.
+    let decoded: std::io::Result<Option<String>> = match layer.compression {
+        Compression::Plain => drain(&mut ExpansionLimited {
+            inner: &mut stored,
+            remaining: expanded_limit,
+            limit: expanded_limit,
+            exceeded: exceeded.clone(),
+        })
+        .map(|_| None),
+        Compression::Gzip => {
+            let mut tar = HashingReader::new(ExpansionLimited {
+                inner: flate2::read::GzDecoder::new(&mut stored),
+                remaining: expanded_limit,
+                limit: expanded_limit,
+                exceeded: exceeded.clone(),
+            });
+            let drained = drain(&mut tar);
+            let (digest, bytes) = tar.finish();
+            hashed.decompressed += bytes;
+            drained.map(|_| Some(digest))
+        }
+    };
+    // Bytes after the gzip member, or left by a read that failed, still
+    // belong to the blob and its digest.
+    let rest = drain(&mut stored);
+    let (blob_digest, blob_bytes) = stored.finish();
+    hashed.stored += blob_bytes;
+    rest.with_context(|| format!("Failed to hash {}", layer.blob.display()))?;
+    if blob_digest != layer.blob_digest {
+        return Err(Error::msg(format!(
+            "OCI {what} digest mismatch: the manifest names \
+             sha256:{} but the blob hashes to sha256:{blob_digest}. The layout \
+             is corrupt or was tampered with; re-export the image.",
+            layer.blob_digest
+        )));
+    }
+    if let Some(declared) = layer.size
+        && blob_bytes != declared
+    {
+        return Err(Error::msg(format!(
+            "OCI {what} size mismatch: the manifest declares {declared} \
+             bytes but the blob is {blob_bytes} bytes. The layout is \
+             inconsistent; re-export the image."
+        )));
+    }
+    let tar_digest = match decoded {
+        Ok(Some(digest)) => digest,
+        Ok(None) => blob_digest,
+        Err(error) => {
+            return Err(layer_read_error(
+                error,
+                exceeded.load(std::sync::atomic::Ordering::SeqCst),
+                layer.compression,
+                what,
+                origin,
+                expanded_limit,
+            ));
+        }
+    };
+    if tar_digest != expected_diff_id {
+        return Err(diff_id_mismatch(
+            what,
+            origin,
+            expected_diff_id,
+            &tar_digest,
+        ));
+    }
+    Ok(())
+}
+
+/// Open an OCI blob, naming a missing one as such.
+fn open_oci_blob(path: &Path, dir: &Path, what: &str) -> Result<std::fs::File, Error> {
+    std::fs::File::open(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             let digest = path
                 .file_name()
@@ -693,10 +884,7 @@ fn digest_of_file(path: &Path, dir: &Path, what: &str) -> Result<String, Error> 
         } else {
             Error::from(e).context(format!("Failed to read {}", path.display()))
         }
-    })?;
-    Ok(detcore::Digest::digest_reader(file)
-        .with_context(|| format!("Failed to hash {}", path.display()))?
-        .to_string())
+    })
 }
 
 /// Open a layer's uncompressed tar stream.
@@ -762,34 +950,57 @@ fn verify_diff_id_with_limit(
         exceeded: exceeded.clone(),
     };
     let actual = detcore::Digest::digest_reader(reader).map_err(|e| {
-        if exceeded.load(std::sync::atomic::Ordering::SeqCst) {
-            return Error::msg(format!(
-                "expanded size of {what} ({}) exceeds the {expanded_limit}-byte \
-                 quota for one layer; refusing the image. Re-export it with \
-                 smaller layers.",
-                layer.origin
-            ));
-        }
-        if layer.compression == Compression::Gzip {
-            Error::from(e).context(format!(
-                "corrupt gzip in {what} ({}): the layer cannot be decompressed. \
-                 Re-export the image.",
-                layer.origin
-            ))
-        } else {
-            Error::from(e).context(format!("Failed to read {what} ({})", layer.origin))
-        }
+        layer_read_error(
+            e,
+            exceeded.load(std::sync::atomic::Ordering::SeqCst),
+            layer.compression,
+            what,
+            &layer.origin,
+            expanded_limit,
+        )
     })?;
-    if actual.to_string() != expected_hex {
-        return Err(Error::msg(format!(
-            "diff_id mismatch for {what} ({}): the config names \
-             sha256:{expected_hex} but the uncompressed layer hashes to \
-             sha256:{actual}. The image is corrupt or was tampered with; \
-             re-export the image.",
-            layer.origin
-        )));
+    let actual = actual.to_string();
+    if actual != expected_hex {
+        return Err(diff_id_mismatch(what, &layer.origin, expected_hex, &actual));
     }
     Ok(())
+}
+
+/// Why reading a layer's tar stream failed: the expansion quota (when
+/// `exceeded`), a gzip stream that does not decompress, or the read itself.
+fn layer_read_error(
+    error: std::io::Error,
+    exceeded: bool,
+    compression: Compression,
+    what: &str,
+    origin: &str,
+    expanded_limit: u64,
+) -> Error {
+    if exceeded {
+        return Error::msg(format!(
+            "expanded size of {what} ({origin}) exceeds the {expanded_limit}-byte \
+             quota for one layer; refusing the image. Re-export it with \
+             smaller layers."
+        ));
+    }
+    if compression == Compression::Gzip {
+        Error::from(error).context(format!(
+            "corrupt gzip in {what} ({origin}): the layer cannot be decompressed. \
+             Re-export the image."
+        ))
+    } else {
+        Error::from(error).context(format!("Failed to read {what} ({origin})"))
+    }
+}
+
+/// A layer whose tar does not hash to the config's `diff_id`.
+fn diff_id_mismatch(what: &str, origin: &str, expected_hex: &str, actual_hex: &str) -> Error {
+    Error::msg(format!(
+        "diff_id mismatch for {what} ({origin}): the config names \
+         sha256:{expected_hex} but the uncompressed layer hashes to \
+         sha256:{actual_hex}. The image is corrupt or was tampered with; \
+         re-export the image."
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,14 +1327,6 @@ fn load_docker_archive(path: &Path) -> Result<LoadedImage, Error> {
     })
 }
 
-/// Load and fully verify a local image of either kind.
-pub(crate) fn load_local_image(kind: LocalImageKind, path: &Path) -> Result<LoadedImage, Error> {
-    match kind {
-        LocalImageKind::OciDir => load_oci_dir(path),
-        LocalImageKind::DockerArchive => load_docker_archive(path),
-    }
-}
-
 /// The namespaced cache identity of a local image, without layer
 /// verification (manifest/config digests are still verified for oci-dir).
 /// Used to find the cache directory before materialization.
@@ -1145,8 +1348,9 @@ pub(crate) fn local_identity(kind: LocalImageKind, path: &Path) -> Result<String
 }
 
 /// The declared run config of a local image, without layer verification.
-/// Materialization (which always precedes guest execution) performs the
-/// full verification; this only answers Entrypoint/Cmd questions early.
+/// Materialization (which always precedes guest execution) verifies every
+/// layer before it builds a tree, and reuses only a tree built that way;
+/// this only answers Entrypoint/Cmd questions early.
 pub(crate) fn peek_local_config(
     kind: LocalImageKind,
     path: &Path,
@@ -1891,6 +2095,145 @@ fn tune_layer_read_error_ctx(e: std::io::Error, origin: &str, rel: &Path) -> Err
         "failed to read {rel:?} from {origin}: the layer is truncated or \
          corrupt (or its gzip stream is corrupt). Re-export the image."
     ))
+}
+
+/// A tar of regular files (mode 0644, mtime 0), for test layouts.
+#[cfg(test)]
+pub(crate) fn test_tar(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (path, data) in files {
+        let mut header = tar::Header::new_ustar();
+        header.set_path(path).unwrap();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+        builder.append(&header, *data).unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+
+/// One layer of a test OCI layout: its uncompressed tar, stored gzipped or
+/// as is.
+#[cfg(test)]
+pub(crate) struct TestOciLayer {
+    pub(crate) tar: Vec<u8>,
+    pub(crate) gzip: bool,
+}
+
+/// A deliberate inconsistency in a test OCI layout. The layout is otherwise
+/// whole: its index, manifest and config verify, so only layer verification
+/// can find the fault.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum TestOciFault {
+    None,
+    /// The config names a wrong diff_id for this layer.
+    DiffId(usize),
+    /// The manifest declares one byte too many for this layer's blob.
+    Size(usize),
+}
+
+/// What [`write_test_oci_layout`] wrote.
+#[cfg(test)]
+pub(crate) struct TestOciLayout {
+    /// Each layer's stored blob, in layer order.
+    pub(crate) blobs: Vec<PathBuf>,
+    /// The stored bytes of every layer blob.
+    pub(crate) stored_bytes: u64,
+    /// The uncompressed tar bytes of every gzipped layer.
+    pub(crate) gzip_tar_bytes: u64,
+}
+
+/// Write a linux/amd64 OCI layout of `layers` at `dir`, with `fault` in it.
+#[cfg(test)]
+pub(crate) fn write_test_oci_layout(
+    dir: &Path,
+    layers: &[TestOciLayer],
+    fault: TestOciFault,
+) -> TestOciLayout {
+    use std::io::Write;
+    let blobs_dir = dir.join("blobs").join("sha256");
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+    std::fs::write(dir.join("oci-layout"), br#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
+    let write_blob = |bytes: &[u8]| -> (String, PathBuf) {
+        let hex = sha256_hex(bytes);
+        let path = blobs_dir.join(&hex);
+        std::fs::write(&path, bytes).unwrap();
+        (hex, path)
+    };
+    let mut layout = TestOciLayout {
+        blobs: Vec::new(),
+        stored_bytes: 0,
+        gzip_tar_bytes: 0,
+    };
+    let mut descriptors = Vec::new();
+    let mut diff_ids = Vec::new();
+    for (i, layer) in layers.iter().enumerate() {
+        let stored = if layer.gzip {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(&layer.tar).unwrap();
+            layout.gzip_tar_bytes += layer.tar.len() as u64;
+            encoder.finish().unwrap()
+        } else {
+            layer.tar.clone()
+        };
+        let (hex, path) = write_blob(&stored);
+        layout.stored_bytes += stored.len() as u64;
+        layout.blobs.push(path);
+        let size = match fault {
+            TestOciFault::Size(at) if at == i => stored.len() as u64 + 1,
+            _ => stored.len() as u64,
+        };
+        let media_type = if layer.gzip {
+            "application/vnd.oci.image.layer.v1.tar+gzip"
+        } else {
+            "application/vnd.oci.image.layer.v1.tar"
+        };
+        descriptors.push(serde_json::json!({
+            "mediaType": media_type,
+            "digest": format!("sha256:{hex}"),
+            "size": size,
+        }));
+        let diff_id = match fault {
+            TestOciFault::DiffId(at) if at == i => sha256_hex(b"not this layer's tar"),
+            _ => sha256_hex(&layer.tar),
+        };
+        diff_ids.push(format!("sha256:{diff_id}"));
+    }
+    let config = serde_json::to_vec(&serde_json::json!({
+        "architecture": "amd64",
+        "os": "linux",
+        "config": {},
+        "rootfs": {"type": "layers", "diff_ids": diff_ids},
+    }))
+    .unwrap();
+    let (config_hex, _) = write_blob(&config);
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": format!("sha256:{config_hex}"),
+            "size": config.len(),
+        },
+        "layers": descriptors,
+    }))
+    .unwrap();
+    let (manifest_hex, _) = write_blob(&manifest);
+    let index = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "manifests": [{
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": format!("sha256:{manifest_hex}"),
+            "size": manifest.len(),
+        }],
+    }))
+    .unwrap();
+    std::fs::write(dir.join("index.json"), index).unwrap();
+    layout
 }
 
 #[cfg(test)]
@@ -2693,6 +3036,106 @@ mod tests {
         assert!(
             msg.contains(&LIMIT.to_string()),
             "refusal must name the limit: {msg}"
+        );
+    }
+
+    /// The OCI layer check's one read keeps the expansion quota: a gzip
+    /// layer whose tar passes the limit is refused naming the quota, and its
+    /// blob digest is still judged first (here it is right). Exercised with
+    /// a small limit; production uses [`MAX_LAYER_EXPANDED_BYTES`].
+    #[test]
+    fn oci_layer_expansion_over_quota_is_refused_by_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tar = test_tar(&[("zeros", &vec![0u8; 2 * 1024 * 1024])]);
+        write_test_oci_layout(
+            tmp.path(),
+            &[TestOciLayer { tar, gzip: true }],
+            TestOciFault::None,
+        );
+        let meta = load_oci_metadata(tmp.path()).unwrap();
+        let mut hashed = LayerHashCount::default();
+        let err = match verify_oci_layers(tmp.path(), meta, 1_048_576, &mut hashed) {
+            Ok(_) => panic!("a layer over the quota must be refused"),
+            Err(err) => format!("{err:#}"),
+        };
+        assert!(err.contains("quota"), "{err}");
+        assert!(err.contains("1048576"), "{err}");
+    }
+
+    /// An OCI layer whose stored bytes end with something after the gzip
+    /// member still has every stored byte in its blob digest: the check
+    /// reads the blob to its end, not just to the end of the gzip stream. The
+    /// trailing region is larger than the decoder's read-ahead buffer, so the
+    /// explicit drain after decoding, not the read-ahead, must hash it.
+    #[test]
+    fn oci_layer_blob_digest_covers_bytes_after_the_gzip_member() {
+        use std::io::Write;
+        // More than the decoder's internal read-ahead buffer.
+        const TRAILING: usize = 100_000;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let layout = write_test_oci_layout(
+            tmp.path(),
+            &[TestOciLayer {
+                tar: test_tar(&[("a", b"a")]),
+                gzip: true,
+            }],
+            TestOciFault::None,
+        );
+        // Append a trailing region: the blob no longer has the manifest's digest.
+        let mut blob = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&layout.blobs[0])
+            .unwrap();
+        blob.write_all(&[b'x'; TRAILING]).unwrap();
+        drop(blob);
+        let meta = load_oci_metadata(tmp.path()).unwrap();
+        let mut hashed = LayerHashCount::default();
+        let err = match verify_oci_layers(tmp.path(), meta, MAX_LAYER_EXPANDED_BYTES, &mut hashed) {
+            Ok(_) => panic!("a blob with a trailing byte must not verify"),
+            Err(err) => format!("{err:#}"),
+        };
+        assert!(err.contains("digest mismatch"), "{err}");
+        assert_eq!(hashed.stored, layout.stored_bytes + TRAILING as u64);
+    }
+
+    /// The plain-layer expansion quota's boundary on the OCI verifier itself
+    /// (the docker-archive path's verifier has its own boundary test): a plain
+    /// layer of exactly the limit, with a correct blob digest, declared size and
+    /// diff_id, verifies; one byte more is refused naming the quota and the
+    /// limit. Exercised with a small limit; production uses
+    /// [`MAX_LAYER_EXPANDED_BYTES`].
+    #[test]
+    fn oci_plain_layer_at_quota_verifies_and_one_byte_over_is_refused() {
+        const LIMIT: u64 = 1_048_576;
+        let verify = |bytes: Vec<u8>| {
+            let tmp = tempfile::TempDir::new().unwrap();
+            write_test_oci_layout(
+                tmp.path(),
+                &[TestOciLayer {
+                    tar: bytes,
+                    gzip: false,
+                }],
+                TestOciFault::None,
+            );
+            let meta = load_oci_metadata(tmp.path()).unwrap();
+            let mut hashed = LayerHashCount::default();
+            verify_oci_layers(tmp.path(), meta, LIMIT, &mut hashed).map(|_| hashed)
+        };
+
+        let hashed = verify(vec![0u8; LIMIT as usize])
+            .expect("a plain layer of exactly the quota must verify");
+        assert_eq!(hashed.stored, LIMIT);
+
+        // Every digest and the declared size are right, so only the quota can
+        // refuse this one.
+        let err = match verify(vec![0u8; LIMIT as usize + 1]) {
+            Ok(_) => panic!("a plain layer one byte over the quota must be refused"),
+            Err(err) => format!("{err:#}"),
+        };
+        assert!(err.contains("quota"), "refusal must name the quota: {err}");
+        assert!(
+            err.contains(&LIMIT.to_string()),
+            "refusal must name the limit: {err}"
         );
     }
 
