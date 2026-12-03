@@ -84,6 +84,10 @@ LIBHERMIT_DEPS = [
 # (reverie:reverie-liteinst-exec-stop), beside their exec-stop dependency.
 LIBHERMIT_TEST_DEPS = [
     "//hermetic_infra/reverie:reverie-liteinst-exec-stop" if dep == "//hermetic_infra/reverie:reverie-liteinst" else dep for dep in LIBHERMIT_DEPS
+] + [
+    # Cargo dev-dependency parity: cpu_profile_admission's calibration
+    # version-pin test hashes the probe sources with sha2.
+    "fbsource//third-party/rust:sha2",
 ]
 
 # libhermit's production dependencies: the shared list with

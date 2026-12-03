@@ -54,6 +54,9 @@ pub(crate) struct HostKey {
     /// device, inode, size and modification time): a qualification's own
     /// code is part of what it certifies, so a verdict measured by another
     /// build is never reused, even one copied in place with its mtime kept.
+    /// The one exception is the xstate probe's calibration cache, whose
+    /// binding is a host property guarded instead by its own key and code
+    /// version (`xstate_probe::CalibrationKey`).
     pub(crate) hermit_binary: String,
 }
 
@@ -198,11 +201,12 @@ fn cpu_signature() -> String {
     String::new()
 }
 
-/// One qualification's file.
+/// One qualification's file, keyed by `K` ([`HostKey`] for whole
+/// qualifications, the probe's own calibration key for its sub-result).
 #[derive(Debug, Serialize, Deserialize)]
-struct Entry<T> {
+struct Entry<K, T> {
     schema: u32,
-    host: HostKey,
+    host: K,
     /// The qualification's own inputs, as it describes them.
     inputs: String,
     verdict: T,
@@ -218,6 +222,19 @@ pub(crate) fn default_path(name: &str) -> Option<PathBuf> {
     dirs::cache_dir().map(|dir| {
         dir.join("hermit")
             .join(format!("{name}-{}.json", binary_suffix()))
+    })
+}
+
+/// Where the xstate probe's calibration sub-result is cached, or `None`
+/// without a home directory. Unlike [`default_path`] the name carries no
+/// binary suffix: the binding is a host property shared by every build,
+/// and the probe code-digest prefix in the name keeps two probe versions
+/// on one host from overwriting each other (issue 452's thrash in the
+/// other direction). The entry's key inside still binds.
+pub(crate) fn calibration_cache_path(digest_prefix: &str) -> Option<PathBuf> {
+    dirs::cache_dir().map(|dir| {
+        dir.join("hermit")
+            .join(format!("cpu-profile-calibration-{digest_prefix}.json"))
     })
 }
 
@@ -282,25 +299,78 @@ fn runtime_dir_usable(dir: &Path, euid: u32) -> bool {
         .is_ok()
 }
 
+/// Why [`load_entry`] found no usable verdict. Every case is a miss, never
+/// a failure; callers that must name the reason match on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LoadMiss {
+    /// No file at the path.
+    Absent,
+    /// Present but not readable as a regular, owner-matched, bounded file.
+    Unreadable,
+    /// Read, but not a well-formed entry.
+    Corrupt,
+    /// An entry of another cache schema.
+    Schema,
+}
+
+impl std::fmt::Display for LoadMiss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadMiss::Absent => write!(f, "no cache file"),
+            LoadMiss::Unreadable => {
+                write!(f, "cache file unreadable, non-regular, oversized or foreign-owned")
+            }
+            LoadMiss::Corrupt => write!(f, "cache file does not parse as an entry"),
+            LoadMiss::Schema => write!(f, "cache file of another schema"),
+        }
+    }
+}
+
+/// The entry cached at `path` - its key, inputs and verdict - or why there
+/// is no usable one. The caller compares the key; a mismatch is its own
+/// named miss, never folded into these.
+pub(crate) fn load_entry<K: DeserializeOwned, T: DeserializeOwned>(
+    path: &Path,
+) -> Result<(K, String, T), LoadMiss> {
+    let bytes = read_bounded_typed(path)?;
+    let entry: Entry<K, T> = serde_json::from_slice(&bytes).map_err(|_| LoadMiss::Corrupt)?;
+    if entry.schema != SCHEMA {
+        return Err(LoadMiss::Schema);
+    }
+    Ok((entry.host, entry.inputs, entry.verdict))
+}
+
 /// The verdict cached at `path` for `host` and `inputs`, if there is one.
 pub(crate) fn load<T: DeserializeOwned>(path: &Path, host: &HostKey, inputs: &str) -> Option<T> {
     let bytes = read_bounded(path)?;
-    let entry: Entry<T> = serde_json::from_slice(&bytes).ok()?;
+    let entry: Entry<HostKey, T> = serde_json::from_slice(&bytes).ok()?;
     (entry.schema == SCHEMA && entry.host == *host && entry.inputs == inputs)
         .then_some(entry.verdict)
+}
+
+/// Caches `verdict` at `path` for key `key` and `inputs`, by an atomic
+/// rename of a file in the same directory, and says whether it did. A
+/// failure leaves the cache as it was.
+pub(crate) fn store_for<K: Serialize + Clone, T: Serialize>(
+    path: &Path,
+    key: &K,
+    inputs: &str,
+    verdict: &T,
+) -> bool {
+    let entry = Entry {
+        schema: SCHEMA,
+        host: key.clone(),
+        inputs: inputs.to_owned(),
+        verdict,
+    };
+    write_atomically(path, &entry).is_ok()
 }
 
 /// Caches `verdict` at `path` for `host` and `inputs`, by an atomic rename of
 /// a file in the same directory, and says whether it did. A failure leaves
 /// the cache as it was.
 pub(crate) fn store<T: Serialize>(path: &Path, host: &HostKey, inputs: &str, verdict: &T) -> bool {
-    let entry = Entry {
-        schema: SCHEMA,
-        host: host.clone(),
-        inputs: inputs.to_owned(),
-        verdict,
-    };
-    write_atomically(path, &entry).is_ok()
+    store_for(path, host, inputs, verdict)
 }
 
 /// Whether a verdict could be stored at `path`: its directory exists, or can
@@ -343,6 +413,33 @@ pub(crate) fn locked<R>(path: &Path, f: impl FnOnce() -> R) -> R {
 /// symbolic link.
 fn read_bounded(path: &Path) -> Option<Vec<u8>> {
     read_bounded_as(path, nix::unistd::geteuid().as_raw())
+}
+
+/// [`read_bounded`] naming why there is nothing usable: an absent file is
+/// [`LoadMiss::Absent`], every other refusal [`LoadMiss::Unreadable`].
+fn read_bounded_typed(path: &Path) -> Result<Vec<u8>, LoadMiss> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = nix::unistd::geteuid().as_raw();
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(LoadMiss::Absent);
+        }
+        Err(_) => return Err(LoadMiss::Unreadable),
+    };
+    let metadata = file.metadata().map_err(|_| LoadMiss::Unreadable)?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES || metadata.uid() != owner {
+        return Err(LoadMiss::Unreadable);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|_| LoadMiss::Unreadable)?;
+    Ok(bytes)
 }
 
 /// [`read_bounded`] for a file that user `owner` must own.

@@ -23,7 +23,9 @@
 //!   equality at a read proves it counted for its whole enabled history);
 //! - a failed read is an error, never a value that could compare equal;
 //! - at startup its count over a spin must bind to the kernel's own count of
-//!   this CPU's interrupts in `/proc/interrupts`.
+//!   this CPU's interrupts in `/proc/interrupts` - or a binding measured
+//!   earlier on this host under the same key is reused (the calibration
+//!   cache in the parent module, guarded by its probe code version).
 
 use std::fs::File;
 use std::io::Read;
