@@ -116,7 +116,7 @@ rust_library(
         "fbsource//third-party/rust:ruzstd",
         "fbsource//third-party/rust:serde",
         "fbsource//third-party/rust:serde_json",
-        "fbsource//third-party/rust:sha2-010",
+        "fbsource//third-party/rust:sha2",
         "fbsource//third-party/rust:tempfile",
         "fbsource//third-party/rust:tokio",
         "fbsource//third-party/rust:tracing",
@@ -148,7 +148,7 @@ rust_library(
     deps = [
         "fbsource//third-party/rust:hex",
         "fbsource//third-party/rust:serde",
-        "fbsource//third-party/rust:sha2-010",
+        "fbsource//third-party/rust:sha2",
     ],
 )
 

@@ -92,7 +92,8 @@ LIBHERMIT_TEST_DEPS = [
 # plus that feature's direct loader and digest dependencies. The inguest
 # crate itself comes through named_deps, as in the test harnesses.
 LIBHERMIT_PROD_DEPS = [dep for dep in LIBHERMIT_DEPS if dep != "//hermetic_infra/reverie:reverie-liteinst"] + [
-    "fbsource//third-party/rust:sha2-010",
+    "fbsource//third-party/rust:hex",
+    "fbsource//third-party/rust:sha2",
     "//hermetic_infra/reverie:reverie-liteinst-exec-stop-private",  # @manual name:reverie_liteinst
     "//hermetic_infra/reverie:reverie-loader",
 ]
@@ -194,7 +195,7 @@ rust_library(
                     ("reverie-inguest", "//hermetic_infra/reverie:reverie-inguest"),
                     ("reverie-loader", "//hermetic_infra/reverie:reverie-loader"),
                     ("ruzstd", "fbsource//third-party/rust:ruzstd"),
-                    ("sha2", "fbsource//third-party/rust:sha2-010"),
+                    ("sha2", "fbsource//third-party/rust:sha2"),
                     ("syn", "fbsource//third-party/rust:syn2"),
                 ],
             },

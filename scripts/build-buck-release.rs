@@ -7,7 +7,7 @@
 //! flate2 = "=1.1.10"
 //! serde = { version = "1", features = ["derive"] }
 //! serde_json = "1"
-//! tar = "=0.4.46"
+//! tar = { version = "=0.4.46", default-features = false }
 //! ```
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.

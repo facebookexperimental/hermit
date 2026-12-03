@@ -87,7 +87,8 @@ safeptrace = { workspace = true }
 serde = { version = "1.0.219", features = ["derive", "rc"] }
 serde_json = { version = "1.0.140", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 serde_yaml = "0.9.34"
-sha2 = { version = "0.10.9", optional = true }
+hex = "0.4"
+sha2 = { version = "0.11", optional = true }
 shell-words = "1.1.1"
 tar = { version = "0.4.46", default-features = false }
 tempfile = "3.27.0"
@@ -112,7 +113,7 @@ libc = "0.2.186"
 sha1_smol = "1.0.1"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
-sha2 = "0.10.9"
+sha2 = "0.11"
 toml = "0.8.23"
 
 [dev-dependencies]
@@ -126,7 +127,7 @@ reverie-inguest = { workspace = true, features = ["exec-stop"] }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 quote = "1.0.47"
 ruzstd = "0.9.0"
-sha2 = "0.10.9"
+sha2 = "0.11"
 # Parse actual container call arguments, including conditional local labels.
 syn = { version = "2.0.119", features = ["full", "visit"] }
 # Exercise the actual build-script manifest parser in explicit_build_identity.

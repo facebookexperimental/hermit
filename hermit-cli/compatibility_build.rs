@@ -14,6 +14,7 @@ use std::process::Command;
 use sha2::Digest;
 use sha2::Sha256;
 
+use super::compatibility_graph::lower_hex;
 use super::compatibility_source::full_oid;
 use super::compatibility_source::git;
 
@@ -194,10 +195,9 @@ fn resolved_build(
     if size > 128 * 1024 * 1024 {
         return Err("compiler capture producer exceeds its identity bound".to_owned());
     }
-    let wrapper_sha256 = format!(
-        "{:x}",
-        Sha256::digest(std::fs::read(wrapper).map_err(|error| error.to_string())?)
-    );
+    let wrapper_sha256 = lower_hex(Sha256::digest(
+        std::fs::read(wrapper).map_err(|error| error.to_string())?,
+    ));
     if wrapper_sha256 != first_rustc.wrapper_sha256 || wrapper_sha256 != second_rustc.wrapper_sha256
     {
         return Err("actual final compiler wrapper differs from both measured builds".to_owned());
@@ -387,7 +387,7 @@ fn measured(crate_dir: &Path) -> Result<serde_json::Value, String> {
     if compiler_bytes.len() > 128 * 1024 * 1024 {
         return Err("compiler frontend exceeds its identity bound".to_owned());
     }
-    let compiler_sha256 = format!("{:x}", Sha256::digest(&compiler_bytes));
+    let compiler_sha256 = lower_hex(Sha256::digest(&compiler_bytes));
     let output = Command::new(rustc)
         .arg("-vV")
         .output()

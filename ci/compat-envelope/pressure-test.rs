@@ -9,7 +9,6 @@
 //!
 //! ```cargo
 //! [dependencies]
-//! chrono = "0.4"
 //! csv = "1"
 //! dagrun = { version = "0.15.0", git = "https://github.com/rrnewton/agent-utils.git", rev = "ac2403a530f1d51b69d22115baecbc567407b1e1" }
 //! hermit-manifest-plan = { path = "../manifest-plan" }

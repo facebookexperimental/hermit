@@ -6869,7 +6869,7 @@ sys.exit({'skid':122,'unmarked':122,'rejected':122,'crashed':122,'matched':0,'di
                     let sevens = serde_json::to_string(&sevens).unwrap();
                     redeclared.attempts[0].verification_report_sha256 = Some({
                         use sha2::Digest;
-                        format!("{:x}", sha2::Sha256::digest(sevens.as_bytes()))
+                        hex::encode(sha2::Sha256::digest(sevens.as_bytes()))
                     });
                     redeclared.attempts[0].verification_report = Some(sevens);
                     // The executor writes `--verify-allow=failure` after
@@ -7165,7 +7165,7 @@ sys.exit({'skid':122,'unmarked':122,'rejected':122,'crashed':122,'matched':0,'di
                 }
                 let sha256 = |text: &str| {
                     use sha2::Digest;
-                    format!("{:x}", sha2::Sha256::digest(text.as_bytes()))
+                    hex::encode(sha2::Sha256::digest(text.as_bytes()))
                 };
                 let diverged_raw = serde_json::to_string(&diverged).unwrap();
                 let mut vacuous = skid.clone();
@@ -13014,7 +13014,7 @@ sys.exit(1 if failed else 0)
             parsed.infrastructure_error.as_ref().unwrap(),
         );
         let row = |reason: &str, report: &str| -> CellResult {
-            let digest = format!("{:x}", sha2::Sha256::digest(report.as_bytes()));
+            let digest = hex::encode(sha2::Sha256::digest(report.as_bytes()));
             let attempt = serde_json::json!({"index": "1", "outcome": "ERROR",
                 "error_kind": "infrastructure", "status": 1, "signal": null,
                 "timed_out": false, "duration_ms": 1, "argv": [], "guest_argv": [],
@@ -13221,7 +13221,7 @@ sys.exit(1 if failed else 0)
             let report = serde_json::to_string(&report).unwrap();
             let digest = {
                 use sha2::Digest;
-                format!("{:x}", sha2::Sha256::digest(report.as_bytes()))
+                hex::encode(sha2::Sha256::digest(report.as_bytes()))
             };
             let stderr = format!(
                 "First run errored during --verify, not continuing to a second.\n\
@@ -13336,9 +13336,9 @@ sys.exit(1 if failed else 0)
         let row = |left: i32, right: i32, guest_stderr: &str| -> CellResult {
             let output = |exit_code: i32| {
                 serde_json::json!({"exit_code": exit_code, "signal": null,
-                    "stdout_sha256": format!("{:x}", sha2::Sha256::digest(b"")),
+                    "stdout_sha256": hex::encode(sha2::Sha256::digest(b"")),
                     "stdout_bytes": 0,
-                    "stderr_sha256": format!("{:x}", sha2::Sha256::digest(guest_stderr.as_bytes())),
+                    "stderr_sha256": hex::encode(sha2::Sha256::digest(guest_stderr.as_bytes())),
                     "stderr_bytes": guest_stderr.len()})
             };
             let mut report = serde_json::to_value(
@@ -13355,7 +13355,7 @@ sys.exit(1 if failed else 0)
                 serde_json::json!({"left": output(left), "right": output(right)});
             report["guest_exit_code"] = left.into();
             let report = serde_json::to_string(&report).unwrap();
-            let digest = format!("{:x}", sha2::Sha256::digest(report.as_bytes()));
+            let digest = hex::encode(sha2::Sha256::digest(report.as_bytes()));
             let stderr = format!(
                 ":: Comparing captured verification logs...\n\
                  :: Backend: KVM (reverie-kvm KvmGuest<Detcore>)\n{guest_stderr}"
@@ -13461,9 +13461,9 @@ sys.exit(1 if failed else 0)
         // One seed's attempt as the runner writes it: both runs at exit 127.
         let seed_attempt = |seed: usize, guest_stderr: &str| {
             let output = serde_json::json!({"exit_code": 127, "signal": null,
-                "stdout_sha256": format!("{:x}", sha2::Sha256::digest(b"")),
+                "stdout_sha256": hex::encode(sha2::Sha256::digest(b"")),
                 "stdout_bytes": 0,
-                "stderr_sha256": format!("{:x}", sha2::Sha256::digest(guest_stderr.as_bytes())),
+                "stderr_sha256": hex::encode(sha2::Sha256::digest(guest_stderr.as_bytes())),
                 "stderr_bytes": guest_stderr.len()});
             let mut report = serde_json::to_value(
                 hermit_manifest_plan::canonical_verdict::VerificationReport::no_result(),
@@ -13478,7 +13478,7 @@ sys.exit(1 if failed else 0)
             report["compared_outputs"] = serde_json::json!({"left": output, "right": output});
             report["guest_exit_code"] = 127.into();
             let report = serde_json::to_string(&report).unwrap();
-            let digest = format!("{:x}", sha2::Sha256::digest(report.as_bytes()));
+            let digest = hex::encode(sha2::Sha256::digest(report.as_bytes()));
             serde_json::json!({"index": format!("seed-{seed}"), "outcome": "FAIL",
                 "error_kind": null, "status": 127, "signal": null,
                 "timed_out": false, "duration_ms": 1, "argv": [], "guest_argv": [],
@@ -13575,7 +13575,7 @@ sys.exit(1 if failed else 0)
                 },
             );
             let report = serde_json::to_string(&report).unwrap();
-            let digest = format!("{:x}", sha2::Sha256::digest(report.as_bytes()));
+            let digest = hex::encode(sha2::Sha256::digest(report.as_bytes()));
             let stderr =
                 format!("{refusal}\nHERMIT_POLICY_REFUSAL class=policy-refusal\nError: {detail}\n");
             let reason = format!("Run1 failed (policy_refusal): {detail}");

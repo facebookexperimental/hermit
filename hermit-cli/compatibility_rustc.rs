@@ -22,6 +22,7 @@ use super::compatibility_graph::Graph;
 use super::compatibility_graph::InputFile;
 use super::compatibility_graph::Package;
 use super::compatibility_graph::Unit;
+use super::compatibility_graph::lower_hex;
 
 pub const CAPTURE_ENV: &str = "HERMIT_COMPATIBILITY_RUSTC_CAPTURE";
 pub const GATE_ENV: &str = "HERMIT_COMPATIBILITY_RUSTC_GATE";
@@ -238,7 +239,7 @@ pub struct Bundle {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    lower_hex(Sha256::digest(bytes))
 }
 
 fn full_digest(value: &str) -> bool {

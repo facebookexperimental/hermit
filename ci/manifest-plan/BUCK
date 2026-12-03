@@ -24,11 +24,13 @@ oncall("hermit")
 # ci/portable-shards.json, tests/fixtures/), which these targets do not declare.
 _DEPS = [
     "fbsource//third-party/rust:chrono",
+    "fbsource//third-party/rust:digest-io",
+    "fbsource//third-party/rust:hex",
     "fbsource//third-party/rust:libc",
     "fbsource//third-party/rust:serde",
     "fbsource//third-party/rust:serde_json",
     "fbsource//third-party/rust:serde_yaml",
-    "fbsource//third-party/rust:sha2-010",
+    "fbsource//third-party/rust:sha2",
     "fbsource//third-party/rust:shell-words",
     "//hermetic_infra/hermit/detcore-model:detcore-model",
     "//hermetic_infra/hermit/fb-only/dagrun:dagrun",
@@ -124,15 +126,17 @@ _PILOT_BINS = {
     "generate-validation-dag": [],
     "manifest-metadata": ["fbsource//third-party/rust:serde_json"],
     "nextest-cpu-wrapper": [
+        "fbsource//third-party/rust:hex",
         "fbsource//third-party/rust:libc",
         "fbsource//third-party/rust:serde_json",
-        "fbsource//third-party/rust:sha2-010",
+        "fbsource//third-party/rust:sha2",
         "//hermetic_infra/hermit/detcore-model:detcore-model",
     ],
     "strict-green-authority": [
+        "fbsource//third-party/rust:hex",
         "fbsource//third-party/rust:serde",
         "fbsource//third-party/rust:serde_json",
-        "fbsource//third-party/rust:sha2-010",
+        "fbsource//third-party/rust:sha2",
     ],
     "with-bound-command": [],
 }
