@@ -17,6 +17,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
 
+use hermit_test::test_skip;
+
 const LEVELDB_BUILD_DIR: &str = "HERMIT_LEVELDB_BUILD_DIR";
 
 // These cases exercise database creation, reads/writes, snapshots, recovery,
@@ -41,14 +43,7 @@ const FOCUSED_FILTER: &str = concat!(
 );
 
 fn configured_build_dir() -> Option<PathBuf> {
-    let Some(path) = env::var_os(LEVELDB_BUILD_DIR) else {
-        eprintln!(
-            "skipping LevelDB integration test: {LEVELDB_BUILD_DIR} is not set; \
-             run hermit-cli/tests/prepare_leveldb.sh first"
-        );
-        return None;
-    };
-    Some(PathBuf::from(path))
+    env::var_os(LEVELDB_BUILD_DIR).map(PathBuf::from)
 }
 
 fn required_build_dir() -> PathBuf {
@@ -109,6 +104,13 @@ fn assert_deterministic(binary: &Path, args: &[&str], label: &str) {
 #[test]
 fn focused_leveldb_tests_are_deterministic_under_strict() {
     let Some(build_dir) = configured_build_dir() else {
+        test_skip::record_test_skip(
+            "focused_leveldb_tests_are_deterministic_under_strict",
+            &format!(
+                "{LEVELDB_BUILD_DIR} is not set; \
+                 run hermit-cli/tests/prepare_leveldb.sh first"
+            ),
+        );
         return;
     };
 
