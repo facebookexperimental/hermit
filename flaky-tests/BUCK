@@ -59,16 +59,17 @@ rust_binary(
 # The hello_race guest is deliberately racy natively (it exits 1 on the
 # antagonistic schedule); this target instead runs it under Hermit
 # chaos-verify and passes only on Hermit's determinism verdict, mirroring
-# hermit_modes::hello_race_chaos_verify. Remove local_only after a
-# passing HEAD run in fbcode//mode/dev-nosan; then check the target's
-# first continuous coverage-mode run.
+# hermit_modes::hello_race_chaos_verify. Runs in fbsource CI as a
+# hermit_host_test (dh-j0h0d8): TPX schedules it and run_probed admits
+# it on x86-64-v3+cpuid-faulting hosts. The wired dev-nosan pass for
+# this change is in its Test Plan; its first continuous dev-nosan and
+# coverage-mode runs are checked by name after landing.
 hermit_host_test(
     name = "run_hello_race",
     args = [
         "$(location //hermetic_infra/hermit/hermit-cli:hermit)",
         "$(location :hello_race)",
     ],
-    labels = [tpx_labels.local_only],
     test = "run_hello_race_hermit.sh",
 )
 
