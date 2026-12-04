@@ -73,7 +73,7 @@ fn consumer_source_declaration() -> crate::artifact::ConsumerSourceDeclaration<'
             name: "detcore-liteinst",
             target: "detcore_liteinst",
             manifest_relative: "detcore-liteinst/Cargo.toml",
-            version: "0.5.7",
+            version: "0.5.8",
         }),
         runtime_packages: &[
             crate::artifact::DeclaredRuntimePackage {

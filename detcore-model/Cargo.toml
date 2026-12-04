@@ -1,7 +1,7 @@
 [package]
 name = "detcore-model"
 description = "Core data model and types for Detcore, the Hermit deterministic execution engine."
-version = "0.5.7"
+version = "0.5.8"
 edition = "2024"
 readme = "README.md"
 homepage = "https://hermetic-infra.org"

@@ -1,11 +1,27 @@
 # Hermit
 
-Notable changes for users. Versions 0.5.0, 0.5.2, 0.5.5, 0.5.6 and 0.5.7
-describe crate releases; 0.5.1 and 0.5.3 describe selected development
+Notable changes for users. Versions 0.5.0, 0.5.2, 0.5.5, 0.5.6, 0.5.7 and
+0.5.8 describe releases; 0.5.1 and 0.5.3 describe selected development
 snapshots, and 0.5.4 is a package-version alignment. The 0.5.2 release
 branches from 0.5.0.
 
 ## Unreleased
+
+## 0.5.8
+
+Released 2026-12-04. It summarizes the changes since 0.5.7, about 400
+commits.
+
+- Availability: Meta's internal builds pick up 0.5.8 when this change
+  lands. A GitHub release tag follows the Reverie repin below. No crates.io
+  release is planned yet.
+- Until the repin: this release still pins Reverie `dad45e56`, whose static
+  Detcore leaf is 0.5.7. Until a follow-up change repins Hermit to Reverie
+  0.5.8, the private-static packaging tool refuses Hermit's 0.5.8 leaf
+  ("static leaf package identity mismatch"). The workspace build is
+  unaffected. Meta's internal build compiles the current Reverie, so it
+  already has the Reverie changes that landed after `dad45e56`; a build
+  from GitHub gets them when the pin moves.
 
 - The Buck and release builds now compile the opt-in in-guest exec-stop
   launcher (`--in-guest-exec-stop` on the in-guest-trap backend), matching
@@ -57,8 +73,8 @@ branches from 0.5.0.
     A `--verify` match states x86-64-v3's residual on stderr only for an
     x86-64-v3 named or declared; for one auto chose by the host, the log has
     it and the manifest records it (`cpu_profile_residual`).
-  - A manifest or recording that names no profile reruns and replays as
-    x86-64-v2.
+  - A manifest made before the x86-64-v2 change that names no profile
+    reruns on the table it was made with, `x86-64-v2-legacy` (below).
   - The e2e runner records which profile each cell attempt's Hermit runs
     presented, copied from their manifests: `cpu-profile.json` per attempt,
     `cpu-profiles.jsonl` and `ci-environment.json` (with the CI image) per
@@ -67,8 +83,9 @@ branches from 0.5.0.
     a replay cell's `record start --verify-run` writes none, so replay rows
     are unresolved by that name. A guest sees no new variable that differs
     between the attempts of its cell.
-  - `hermit record start` and the library's launch functions are unchanged:
-    x86-64-v2 unless the program declares x86-64-v3.
+  - `hermit record start` does not choose by host: it presents x86-64-v2
+    unless the program, its interpreter or its C library declares x86-64-v3
+    (below). The library's launch functions are unchanged.
   - Hosts whose XCR0 enables MPX (0x1f, 0x21f, 0xff, 0x2ff; Skylake-SP,
     Cascade Lake and Cooper Lake, 0xff without PKU) now qualify for
     x86-64-v3 when the startup probe passes there, where they were refused
@@ -87,10 +104,352 @@ branches from 0.5.0.
   child execs or exits; after the exec the child takes its turn with the
   others, so output whose order depends on it can change, for example a
   `posix_spawn` child and its parent each writing a line.
-  - Recordings: the record format moves from `0x1a1` to `0x1aa` and must
-    match exactly, so recordings made at `0x1a0` or `0x1a1`, under the old
-    priority, are refused (`Version mismatch`). Manifests from before the
-    psABI split still rerun on the legacy table.
+  - Recordings made before this change are refused; see Recordings below.
+- CPU profile `x86-64-v2` is now exactly the psABI x86-64-v2 level. Its old
+  table, captured on a Broadwell host, also advertised AVX, BMI1, HLE, AVX2,
+  BMI2, RTM and ADX, so a guest that trusted CPUID saw x86-64-v3 features
+  under that name. The old table remains as `--cpu-profile
+  x86-64-v2-legacy`. A manifest or saved run config made before this change
+  that names x86-64-v2, or no profile, reruns on the old table; the rerun
+  names `x86-64-v2-legacy`, and its manifest records
+  `cpu_profile_migration`. A `--cpu-profile` on the command line always
+  wins.
+- CPU profile `auto` also reads the x86-64 level that the glibc C library
+  beside the program's interpreter declares (`libc.so.6`, which no exec
+  loads). Where only the C library declares x86-64-v3, as CentOS Stream
+  10's does, `hermit run` and `hermit record start` treat it as the
+  program's declaration: x86-64-v3 where the run and host can carry it, and
+  a refusal by name (exit 122) where they cannot, instead of x86-64-v2 and
+  glibc's own abort. Before, `hermit record start` could not record such a
+  program under the default profile. Where the guest sees the host's CPU
+  (`--no-virtualize-cpuid`, `--namespace-only`, a backend that does not trap
+  CPUID), the declaration does not decide.
+- x86-64-v3 host qualification:
+  - Several Hermit processes started at once on a qualifying host, sharing
+    a runtime directory, now share one qualification, where each could
+    refuse and fall back to x86-64-v2. A refusal is shared for one minute,
+    and a refusal that cannot change between runs is cached per host, as a
+    pass is, so a refusing host no longer repeats the probe, which takes
+    seconds, in every process.
+  - The refusal "XINUSE is not stable across a host FPU reload" names the
+    host's CPU and microcode revision.
+  - `hermit host-capabilities --cpu-profile <profile> --json` prints one JSON
+    verdict (`schema`, `profile`, `qualified`, `refusal`, and for a
+    qualified x86-64-v3 host the probe's report). The exit status is
+    unchanged: 0 when qualified, 122 when refused.
+  - A replay-only `hermit record start --verify-run DIR --verify-replay-of
+    FIRST` of an x86-64-v3 recording qualifies the host before the replay's
+    container starts. Qualifying inside the container shifted the replay's
+    thread ids, and the replay diverged.
+- Unknown syscalls: a guest syscall number newer than Hermit's syscall
+  table gets a deterministic `ENOSYS`, even where the host kernel implements
+  it, and `--strict` refuses the run, naming the number (exit 122). Before,
+  the ptrace backend let the host kernel run it, and the KVM backend failed
+  the run. On kernels that handle 335 (`uretprobe`) and 336 (`uprobe`)
+  before seccomp, the ptrace backend cannot intercept those two numbers, and
+  the guest gets the kernel's answer.
+- `--strict` refuses two options it used to accept, before the guest starts
+  and with exit 122 (`HERMIT_POLICY_REFUSAL class=policy-refusal`):
+  `--no-virtualize-time`, whose clock calls return host time, and
+  `--debug-futex-mode=external`, which admits a sibling's `FUTEX_WAKE` at a
+  host-timed instant. Every launch, the library's included, refuses
+  `--untrap-passthrough-syscalls` off the ptrace backend and beside
+  `--happens-before`. `hermit run` reports that option's four typed
+  refusals (off the ptrace backend, beside `--happens-before`, without RCB
+  time, beside a preemption record) with exit 122 and the policy-refusal
+  line, where they exited 125 (`class=cli-error`). Its conflicts with
+  `--strict`, `--namespace-only` and `--verify-run` still exit 125.
+- Unmonitored startup: without the exec-stop loader route, the in-guest
+  backends (`liteinst`, `in-guest-trap`) start the guest through
+  `LD_PRELOAD`, so its loader and constructors run before Detcore is armed.
+  Such a run now prints a `WARNING` saying so, and `--summary-json` and
+  verification reports state `startup_unmonitored`. The new `hermit run
+  --require-first-instruction` refuses (exit 122, `startup-unmonitored:
+  ...`) every route not known to intercept the guest from its first
+  instruction. ptrace, KVM and the exec-stop loader route on
+  `in-guest-trap` are known to.
+- `--verify`: when the two runs diverge because a host file was proven
+  replaced during them, `hermit run --verify` reruns the pair once and
+  reports the second pair's verdict, listing the first pair under
+  `discarded_attempts` in its report. A second such change, and every other
+  outcome, stands.
+- Frozen `/etc` files: Hermit freezes `/etc/group` and `/etc/ld.so.cache`
+  so that a guest reads one copy all run, but it bound each copy over the
+  host's file. When the host's package manager renamed a new file over it,
+  as `ldconfig` does many times an hour on managed hosts, the bind came
+  loose and the guest silently read the host's new file. `hermit run`,
+  `record` and `replay` now mount a private staged copy of `/etc`, which no
+  host rename reaches. If a staged entry, such as the nscd directory, is
+  replaced while the container is set up, setup retries with a fresh
+  snapshot, up to five attempts, and prints a line for each retry.
+- Image mode (`--image`) is supported, no longer a prototype. The user guide
+  documents it and its gaps: no writable layer; only `Env`, `WorkingDir`,
+  `Cmd` and `Entrypoint` are taken from the image config; no `/dev/shm` or
+  sysfs.
+  - `--bind` is a Docker `-v` bind at any guest target, in host and image
+    mode: `SRC`, `SRC:DST`, and `SRC:DST:ro` or `:rw`. Before, a bind outside
+    the guest's `/tmp` and private `/dev/shm` printed a warning and mounted
+    nothing. An invalid bind is now an error.
+  - `--mount` bind and tmpfs mounts work with `--image`, which refused them.
+    A target is inside the read-only root. An unsupported type, a symbolic
+    link on the way to the target, or a path Hermit manages is refused by
+    name before the guest starts.
+  - A run's manifest records the image that ran: its source, content
+    identity, OCI manifest digest and image ID. A rerun refuses an image
+    whose identity no longer matches.
+  - An image layer whose tar entries have absolute names now loads, mapped
+    under the image's root, where it was refused. A layer may expand to
+    8 GiB, up from 4 GiB; the limit for the whole image stays 8 GiB.
+- File times: creating, removing or renaming a name (`creat`, `open` with
+  `O_CREAT`, `mkdir`, `mknod`, `symlink`, `link`, `unlink`, `rmdir`,
+  `rename` and their `*at` forms) sets each changed directory's modification
+  time to the virtual now, and gives the new object that time too, as Linux
+  does. Before, a directory's mtime never moved and a new object read the
+  epoch, which `make`, `rsync` and `find -newer` notice.
+- `stat` block counts no longer come from the host's filesystem: a regular
+  file has `ceil(size/4096)*8` blocks, a symbolic link follows ext4's rule
+  (0 below 60 bytes, else 8), FIFOs, sockets and devices have 0, and
+  `st_blksize` is 4096. On ext4 the host's count could differ between the
+  two runs of one `--verify`. Sparse files now count as dense: `du` shows
+  the rounded size, and GNU tar `--sparse` writes dense members.
+- `FS_IOC_GETVERSION`: on the ptrace backend, with file metadata
+  virtualized and guest threads sequentialized, a guest reads the inode
+  generation of Hermit's virtual inode, so two runs read the same value and
+  a recreated file gets a new one. It passed through to the host, so a
+  program that reads it (rr's `ioctl_fs` test, for one) diverged under
+  `--verify`. The call reaches the host only on ext, btrfs, XFS and tmpfs
+  file systems; on any other, on other backends and with unsequentialized
+  threads, it is refused. `FS_IOC_SETVERSION` fails with `ENOTTY` without
+  reaching the host.
+- `/proc`:
+  - Detcore parses `/proc/<pid>/stat`, `statm`, `status`, `io`, `sched` and
+    `fdinfo` and rewrites their fields, where it used to edit their text. A
+    file it cannot parse stops the run by name (exit 122); with
+    `--allow-unsupported-syscalls` the read fails with `EIO` instead. A
+    `status` line newer than Hermit knows is dropped and counted in the run
+    summary.
+  - Run as root, Hermit no longer lets the guest own the host's `/proc`: an
+    `O_NOATIME` open, `F_SETFL O_NOATIME` and `F_SET_RW_HINT` there answer
+    `EPERM`, as on every other host.
+  - `/proc/<pid>/fdinfo/<fd>` for a descriptor that holds a lock (a record
+    lock, an OFD lock, a `flock` or a lease) shows the lock lines as Linux
+    prints them, with the host's values replaced, where every strict ptrace
+    run stopped by name. This covers the reader's own descriptors, under
+    sequentialized threads (the default). Where Detcore cannot vouch for a
+    line, the read still stops by name.
+- sysfs: where Detcore answers CPUID from a virtual table (a default
+  `hermit run`), `/sys/devices/system/cpu/cpuN` has no `cache` directory, as
+  Linux has none for a CPU whose CPUID leaf 4 lists no cache. Before, the
+  host's directory showed through, so builds that tune code from it differed
+  between hosts. It stays the host's under `--cpu-profile host-no-rdrand`,
+  `--no-virtualize-cpuid`, a backend that does not trap CPUID, and record
+  and replay.
+- Signals: `rt_sigpending` leaves out a signal copy that Linux discarded
+  when it was sent, which the host still queued for the traced guest, and no
+  longer writes past a short buffer. An invalid `rt_sigtimedwait` timeout
+  returns `EINVAL`, as on Linux, where it crashed Hermit.
+- Sockets: a blocking send or receive on a socket with `SO_SNDTIMEO` or
+  `SO_RCVTIMEO` fails with `EAGAIN` when the timeout passes, where it could
+  wait forever, and `recvmmsg` with a timeout Linux cannot use fails with
+  `EINVAL`. A port-0 `bind` no longer fails with `EADDRINUSE` on a
+  just-released ephemeral port that the host still holds in `TIME_WAIT`.
+  `NETLINK_AUDIT` status replies have the host's auditd pid and counters
+  zeroed, and audit write requests are refused by name.
+- `pidfd_getfd`: on the ptrace and KVM backends, a call whose pidfd names
+  another live process now returns a duplicate of that process's
+  descriptor, captured from its live descriptor table, as Linux does.
+  Hermit 0.5.7 returned `EOPNOTSUPP` there. Backends without that channel
+  are under "Incompatible changes" below.
+- autofs: since Linux 6.19, a lookup of a missing name under an autofs mount
+  answered `EPERM` in Hermit's container. It answers `ENOENT`, as on Linux.
+  A real key that only the host has mounted loops to `ELOOP`, which Hermit
+  explains once on stderr.
+- KVM:
+  - `waitid(P_PIDFD)` for a child is answered from Detcore's own model.
+  - A signal to another guest process, or a process-directed signal to the
+    sender's own multithreaded process, is delivered in the sender's turn
+    wherever Detcore can order the delivery Linux makes, and refused by name
+    with no effect elsewhere. Before, every such signal was refused.
+  - `execve` finds its file as Linux does: no `PATH` search, a relative name
+    from the working directory itself, and Linux's errors for a file without
+    execute permission, a directory, a FIFO or a device. The program
+    interpreter, and paths below `/proc/self/fd/<n>`, resolve in the guest's
+    view.
+  - A forked child whose `rt_sigreturn` frame the backend refuses dies by
+    `SIGSEGV` and its parent can reap it, where the whole run stopped with
+    an internal error. In a multithreaded child it is refused by name
+    (exit 122).
+  - Hermit no longer waits for the kernel to destroy each guest process's VM
+    (15 to 90 ms each, measured on one host): a helper process closes it.
+  - An `madvise` that discards pages or changes their flags, and every
+    `mlock`, `mlock2` and `mlockall`, no longer asks the backend for the
+    whole memory map, which on KVM walks every guest page. That read raised
+    a Rust hello-world's KVM verification from a median of 4.99 to 29.16
+    CPU-seconds. Where some mapping cannot be described (a mapped file whose
+    name cannot be read, for example), such a call still marks the range it
+    touched, so `/proc/PID/smaps` renders once every mapping can be
+    described again, where it was refused.
+- aarch64 (ptrace): a restart code that Detcore answers (`ERESTARTSYS` and
+  the like) no longer reaches the guest as errno 512-516. The kernel turns
+  it into a restart or `EINTR`, as on x86-64. Where the kernel cannot, the
+  run is refused by name (exit 122), or the guest gets `EINTR` under
+  `--allow-unsupported-syscalls`. A signal that interrupts a call with a
+  temporary signal mask (`ppoll`, `pselect6`, `rt_sigsuspend`) reaches
+  Detcore at its own stop. The LSE atomics rewriter refuses a file whose
+  executable section ends past the top of the address space, and protects
+  rewritten code from reads through executable bytes that no section covers.
+- Fixes:
+  - A guest whose thread or process name is not valid UTF-8 no longer ends
+    the run with an internal error when it blocks, and under
+    `--namespace-only` its `kill(0, sig)` is no longer refused with `EPERM`.
+  - A signal that interrupts Detcore's sizing of a new pipe no longer
+    refuses the run ("cannot pin scheduler-managed pipe"); the call is
+    retried.
+  - `hermit analyze` no longer fails its replay self-check
+    (`class=replay-not-reproducible`) on a capped record whose slices never
+    ran past `--max-timeslice`.
+  - `--pid-base` no longer refuses a free range because tasks in another PID
+    namespace use those numbers.
+  - With `--no-namespace`, Hermit's check of the host's legacy `clone` no
+    longer fails with `EFAULT`. It gave the kernel an unwritable pidfd
+    address, so a run that required chosen guest process IDs (`--pid-base`,
+    `--strict`, or a replay of a record made with them) was refused, and
+    other runs took host IDs with a warning.
+  - `hermit run --image=IMAGE` with no program now runs the image's
+    Entrypoint and Cmd, where it panicked while the default
+    `--cpu-profile auto` chose a CPU profile. With neither a program nor an
+    image, `hermit run` refuses by name ("no guest program given; pass a
+    program after `--`"), where it panicked the same way. When the image
+    sets an Entrypoint and a program is given, the automatic profile now
+    reads the Entrypoint's binary, the one the guest runs first, so such a
+    run's CPU profile, and its guest-visible CPUID, can differ from earlier
+    releases.
+  - `/proc/net/netlink` and `/proc/net/unix`: when the host kernel printed
+    either table in a layout Hermit did not recognise (Linux 7.4-rc3 prints
+    both differently), the guest read the host's table unchanged, socket
+    addresses and inodes included. On Linux 7.1.3 the same happened for a
+    unix socket with a reference count from 10 to 15, because upper-case
+    hexadecimal was not accepted. Hermit now accepts the layouts both
+    kernels print and serves socket addresses as zeros and inodes as 0,
+    under the 7.1.3 header, so the guest sees the same table on either
+    kernel. Any other row refuses the table by name, which stops the run;
+    with `--allow-unsupported-syscalls`, reads of that table fail with
+    `EIO`. The error catalogue names the two formats.
+  - `poll`, `ppoll`, `dup2`, `dup3` and `fcntl` with `F_DUPFD` or
+    `F_DUPFD_CLOEXEC` now check the guest's own `RLIMIT_NOFILE`, the limit
+    its `getrlimit` reports, where the host's limit decided. On a host with
+    a higher limit, a `poll` on more entries than the guest's limit got the
+    host's answer where Linux gives `EINVAL`, and a `dup2` or `dup3` target,
+    or an `F_DUPFD` minimum, at the guest's limit could succeed. They now
+    fail as on Linux: `EINVAL` for the count and for `F_DUPFD`, `EBADF` for
+    the `dup2` or `dup3` target.
+  - `/proc/net/tcp`, `tcp6`, `udp` and `udp6`: a row Hermit did not
+    recognise sent the whole table to the guest unchanged, host socket
+    inodes and kernel socket pointers included. On Linux 7.1.3 one
+    `TIME_WAIT` or `SYN_RECV` row was enough, and Linux 7.4-rc3's literal 0
+    socket pointer did the same. Hermit now recognises each table by its
+    exact header and accepts only the rows both kernels print, serving
+    inodes as 0 and pointers as zeros as before. Any other row refuses the
+    table by name, as for `/proc/net/netlink` above. The error catalogue
+    names the four tables and the `inet` format. Read through
+    `/proc/self/net` or another per-process spelling, these tables still
+    reach the guest unchanged.
+  - `--watch`: a task that reused the thread ID of a thread that had
+    exited inherited that thread's watch state: its arm boundary, the hit
+    budget it had spent and its armed coverage interval. Each thread's
+    watch state now ends with the thread, and a task that reuses the ID
+    starts afresh. A thread other than the leader that calls `execve` keeps
+    its state when it takes the leader's ID, so its hit budget is not reset.
+  - `unshare`: every call failed with `EPERM`, including `unshare(0)`,
+    which succeeds on Linux and changes nothing, and a mask with a bit
+    `unshare` does not accept, which Linux refuses with `EINVAL`. Hermit now
+    checks the flags first, as Linux does; flags that ask for a new
+    namespace still meet the container's named refusal.
+  - aarch64 load/store-exclusive census: an executable section whose type
+    is not `SHT_PROGBITS` lost its mapping-symbol split, so bytes marked as
+    data (`$d`) were scanned as code and a loop-shaped constant table could
+    count as an exclusive pair. The split is now kept whenever valid mapping
+    symbols mark a section; outside `SHT_PROGBITS` the pairs found are
+    labelled unverified.
+- `hermit-verify chaos-stress --jobs N` runs up to N iterations at once
+  (default 1, the sequential search). Each iteration draws its own seed, and
+  output lines are tagged by iteration.
+- Audited runs: `hermit run --audit=DIR --image=IMAGE -- PROGRAM` runs the
+  program once as a strict image run on the ptrace backend and writes a
+  record of its whole output to DIR: the run's manifest, a listing of
+  every path the guest could write, and the written files themselves.
+  `hermit reproduce DIR` checks that record, reruns it, and prints
+  REPRODUCED or names the first difference. Without `--epoch`, the clock
+  starts at 2026-01-01T00:00:00Z.
+- Building from source: the Cargo manifests depend on the Reverie crates by
+  path into the `reverie` submodule, whose commit is the one Reverie pin, so
+  a build needs that submodule checked out. The open-source compiler pin
+  moves from nightly-2026-07-12 to stable 1.97.1. A fresh open-source
+  checkout can evaluate the shared BUCK files with public Buck2: the shim
+  layer they load through is complete, and bootstrap carries a pinned
+  Reindeer patch.
+- The other 340 commits changed tests, CI, validation tooling,
+  documentation, formatting, build plumbing, pins or internal code with no
+  effect a user sees, or fixed or undid changes made earlier in this cycle.
+
+Incompatible changes:
+
+- In-guest runtime: Hermit and its in-guest runtime
+  (`libdetcore_liteinst.so`) check one protocol revision, which moves from
+  57 to 64, so a 0.5.7 runtime and a 0.5.8 Hermit refuse each other by
+  name.
+- Recordings: the recording version moves from 0x1a0 (0.5.7) to 0x1aa,
+  and a replay requires an exact match. Hermit 0.5.8 refuses a recording
+  made by 0.5.7 or by an earlier development build (`Version mismatch`),
+  and Hermit 0.5.7 refuses a 0.5.8 recording by name. A manifest or saved
+  run config made by 0.5.7 still reruns on the table it was made with
+  (`x86-64-v2-legacy`).
+- Manifests and saved run configs: Hermit writes
+  `hermit-recording-manifest/v3` and `hermit-run-config/v2`, which Hermit
+  0.5.7 refuses by name. Hermit 0.5.8 still reads the earlier schemas.
+- Default CPU: with no `--cpu-profile`, `hermit run` now presents
+  x86-64-v3 where the run and host qualify, and x86-64-v2 elsewhere, so the
+  CPU a guest sees by default can differ between hosts. Hermit 0.5.7
+  presented x86-64-v2 unless the program or its interpreter declared
+  x86-64-v3. Name `--cpu-profile x86-64-v2` for the same CPU on every host;
+  that name is now the psABI x86-64-v2 table (next item).
+- CPU: `--cpu-profile x86-64-v2`, and `auto` where it presents x86-64-v2,
+  no longer advertise AVX, BMI1, HLE, AVX2, BMI2, RTM or ADX. Name
+  `x86-64-v2-legacy` for the old table.
+- Image mode: when the image sets an Entrypoint and a program is given,
+  `--cpu-profile auto` now reads the Entrypoint's binary, so the CPU
+  profile, and the guest-visible CPUID, can differ from 0.5.7.
+- Syscalls: on the ptrace backend, a number newer than Hermit's syscall
+  table returns `ENOSYS`, where the host kernel ran it.
+- Exit statuses: `--strict` beside `--no-virtualize-time` or
+  `--debug-futex-mode=external` exits 122 before the guest starts, where the
+  run went ahead. `hermit run --untrap-passthrough-syscalls` refused off the
+  ptrace backend, beside `--happens-before`, without RCB time or beside a
+  preemption record exits 122, where it exited 125.
+- Library launches: `--untrap-passthrough-syscalls` off the ptrace backend
+  or beside `--happens-before` is now refused; Hermit 0.5.7's library
+  accepted both.
+- Reports: `--summary-json` and verification reports gain fields
+  (`determinism_loss`, `startup_unmonitored`, `discarded_attempts`), so a
+  consumer that hashes their bytes sees a change for an unchanged run.
+- `FS_IOC_GETVERSION` is refused off the ptrace backend, with
+  unsequentialized threads, and on file systems other than ext, btrfs, XFS
+  and tmpfs, where it reached the host. `FS_IOC_SETVERSION` fails with
+  `ENOTTY`.
+- `pidfd_getfd` on LiteInst and in-guest-trap, and on the DBT and SaBRe
+  backends that hermit-dynamorio and hermit-3rdparty-patching register: a
+  call whose pidfd names another live process now ends the run with a named
+  refusal, where Hermit 0.5.7 returned `EOPNOTSUPP` to the guest. With
+  `--allow-unsupported-syscalls`, the guest still gets `EOPNOTSUPP`.
+
+Known limitations:
+
+- pidfds on LiteInst and in-guest-trap, and on the DBT and SaBRe backends:
+  0.5.8 checks that a pidfd still names the process it was opened for, but
+  on these backends the check does not detect a process number that was
+  reaped and then reused. This is no worse than 0.5.7, and a fix follows
+  after this release.
+
 ## 0.5.7
 
 Release for the 2026-11-11 fbsource import. It pins Reverie 0.5.7
