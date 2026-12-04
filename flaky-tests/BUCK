@@ -5,28 +5,43 @@
 # LICENSE file in the root directory of this source tree.
 
 load("@fbcode//hermetic_infra/hermit/fb-only/gated_tests:defs.bzl", "hermit_host_test")
+load("@fbcode_macros//build_defs:cpp_binary.bzl", "cpp_binary")
 load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
 load("@fbcode_macros//build_defs:export_files.bzl", "buck_export_file")
 load("@fbcode_macros//build_defs:native_rules.bzl", "buck_sh_test")
 load("@fbsource//tools/build_defs:rust_binary.bzl", "rust_binary")
 load("@fbsource//tools/build_defs:testpilot_defs.bzl", "tpx_labels")
-load("@fbsource//tools/build_defs/testinfra:network_access_utils.bzl", "network_access_utils")
 
 oncall("hermit")
 
-cpp_unittest(
-    name = "bind_same",
+# Converted from the native cpp_unittest of the same name (dh-j0h0d8):
+# bind_same still binds the same fixed port and asserts success, now
+# deterministically inside the guest's own Hermit network namespace
+# (--network=local) instead of racing parallel host jobs for the port.
+# The fixture source is unchanged; the native form is replaced.
+cpp_binary(
+    name = "bind_same_guest",
     srcs = [
         "bind/bind_same.cpp",
     ],
-    args = ["--gtest_catch_exceptions=1"],
-    labels = [tpx_labels.local_only],
-    # Bind-only (socket + bind + close, no traffic): reaches no network
-    # beyond its own namespace's port space (dh-j0h0d8 lint fold-in).
-    network_access = network_access_utils.none(),
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
-    deps = ["fbsource//third-party/googletest:gtest"],
+    deps = [
+        "fbsource//third-party/googletest:gtest",
+        # Provides main() at link time only (no header use), so keep it
+        # @manual to survive autodeps2.
+        "fbsource//third-party/googletest:gtest_main",  # @manual
+    ],
+)
+
+hermit_host_test(
+    name = "bind_same",
+    args = [
+        "$(location //hermetic_infra/hermit/hermit-cli:hermit)",
+        "$(location :bind_same_guest)",
+        "$(location //hermetic_infra/hermit/tests:e2e_defaults_yaml)",
+    ],
+    test = "run_bind_same_hermit.sh",
 )
 
 cpp_unittest(
