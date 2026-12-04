@@ -317,9 +317,10 @@ impl std::fmt::Display for LoadMiss {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             LoadMiss::Absent => write!(f, "no cache file"),
-            LoadMiss::Unreadable => {
-                write!(f, "cache file unreadable, non-regular, oversized or foreign-owned")
-            }
+            LoadMiss::Unreadable => write!(
+                f,
+                "cache file unreadable, non-regular, oversized or foreign-owned"
+            ),
             LoadMiss::Corrupt => write!(f, "cache file does not parse as an entry"),
             LoadMiss::Schema => write!(f, "cache file of another schema"),
         }

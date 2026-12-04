@@ -4115,11 +4115,11 @@ pub(crate) mod tests {
         );
     }
     const PINNED_XSTATE_MOD_SHA256: &str =
-        "ee36d627929662ff8d5756bf6d93e1f3085e73f01410d106662e3ee888a0d277";
+        "c93e1b349edbe6238cce3fefe6886b0f0db34da2a6bcd02397effc553c064d06";
     const PINNED_IRQ_COUNTER_SHA256: &str =
         "2d738cdc7afbcfabcd721afc32089953cb6922a7c5bc222e8d544423bade6158";
     const PINNED_ASM_SHA256: &str =
         "1a628a1b00f6763e336201baae51f0867e161902db3cbba519dad1616db247e0";
     const PINNED_HOST_QUALIFICATION_SHA256: &str =
-        "44b2d73ccdc413fc62794a365f576aef2a951c5d2162b400e81f71b5e14407b0";
+        "f07cc6d2c8901611d8aebbaae38dea348c1dfc047e5c2d356e83dfee8efef646";
 }

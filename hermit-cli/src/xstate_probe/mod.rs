@@ -752,7 +752,7 @@ pub enum CalibrationSource {
 
 /// Runs the qualification on a new thread pinned to an idle, low-numbered CPU.
 /// Returns the report, or the reason v3 cannot be offered on this host.
-/// The calibration may come from the per-host cache ([`CalibrationKey`]).
+/// The calibration may come from the per-host cache (`CalibrationKey`).
 pub fn qualify(options: ProbeOptions) -> Result<ProbeReport, ProbeRefusal> {
     qualify_with_source(options, CalibrationSource::Cached)
 }
@@ -1165,10 +1165,7 @@ struct Probe {
 }
 
 impl Probe {
-    fn run(
-        options: ProbeOptions,
-        source: CalibrationSource,
-    ) -> Result<ProbeReport, ProbeRefusal> {
+    fn run(options: ProbeOptions, source: CalibrationSource) -> Result<ProbeReport, ProbeRefusal> {
         let probe_started = std::time::Instant::now();
         let cpu = probe_cpu()?;
         pin_to(cpu)?;
@@ -2040,14 +2037,14 @@ impl std::fmt::Display for CalibrationMiss {
             }
             CalibrationMiss::Inputs => write!(f, "cached inputs differ"),
             CalibrationMiss::Hybrid => write!(f, "hybrid CPU: no calibration cache use"),
-            CalibrationMiss::Hypervisor => write!(f, "under a hypervisor: no calibration cache use"),
+            CalibrationMiss::Hypervisor => {
+                write!(f, "under a hypervisor: no calibration cache use")
+            }
             CalibrationMiss::NoCacheDir => write!(f, "no cache directory on this host"),
             CalibrationMiss::NoEvent => {
                 write!(f, "no documented interrupts-taken event for this CPU")
             }
-            CalibrationMiss::VerdictRefused(why) => {
-                write!(f, "cached sums do not bind: {why}")
-            }
+            CalibrationMiss::VerdictRefused(why) => write!(f, "cached sums do not bind: {why}"),
         }
     }
 }
@@ -2085,8 +2082,8 @@ fn reused_calibration_text(key: &CalibrationKey, cached: CachedCalibration) -> S
 /// from the host here; tests inject them through
 /// [`consult_calibration_cache_at`].
 fn consult_calibration_cache(hypervisor: bool) -> Result<String, CalibrationMiss> {
-    let config = irq_counter::interrupts_taken_event(CpuModel::host())
-        .ok_or(CalibrationMiss::NoEvent)?;
+    let config =
+        irq_counter::interrupts_taken_event(CpuModel::host()).ok_or(CalibrationMiss::NoEvent)?;
     let key = CalibrationKey::current(config);
     let path = crate::host_qualification::calibration_cache_path(
         calibration_digest::calibration_code_digest_prefix(),
@@ -2215,7 +2212,9 @@ fn calibrate_or_reuse(
             Err(miss) => {
                 let (text, sums) = measure()?;
                 store(&sums);
-                Ok(format!("measured; calibration cache refused: {miss}; {text}"))
+                Ok(format!(
+                    "measured; calibration cache refused: {miss}; {text}"
+                ))
             }
         },
     }
@@ -3708,7 +3707,10 @@ mod tests {
     fn reused_calibration_label_carries_outside_boot_and_version() {
         let key = calibration_key();
         let text = reused_calibration_text(&key, cached_calibration());
-        assert!(text.starts_with("reused calibration: counter 200"), "{text}");
+        assert!(
+            text.starts_with("reused calibration: counter 200"),
+            "{text}"
+        );
         assert!(text.contains("outside 0.0%"), "{text}");
         assert!(text.contains("measured on CPU 3 boot boot-a"), "{text}");
         let version_prefix: String = calibration_digest::CALIBRATION_CODE_DIGEST
