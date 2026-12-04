@@ -195,9 +195,11 @@ buck_export_file(
 # the network (the guest loopback only, --network=local) is not
 # labelled as though it did. The host-side flaky_server_test.sh
 # stays until the wired proof lands and its retirement is approved.
-# Keep local_only until a passing HEAD run in
-# fbcode//mode/dev-nosan; then check the first continuous
-# coverage-mode run.
+# Runs in fbsource CI as a hermit_host_test (dh-j0h0d8): TPX schedules
+# it and run_probed admits it on x86-64-v3+cpuid-faulting hosts. The
+# wired dev-nosan pass for this change is in its Test Plan; its first
+# continuous dev-nosan and coverage-mode runs are checked by name
+# after landing.
 hermit_host_test(
     name = "flaky_server_test",
     args = [
@@ -207,7 +209,6 @@ hermit_host_test(
         "8",
         "18080",
     ],
-    labels = [tpx_labels.local_only],
     test = "run_flaky_server_hermit.sh",
 )
 
