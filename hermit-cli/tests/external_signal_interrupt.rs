@@ -2807,7 +2807,12 @@ fn guest_runs_that_do_not_match_hermits_pairs_fail_by_name() {
 #[test]
 fn cell_tree_finds_a_guest_by_argv0_on_either_discovery_path() {
     let root = std::process::id();
-    let argv0 = PathBuf::from(format!("/nonexistent/esi-argv0-probe-{root}"));
+    // The path ends in `sleep`: a multicall `sleep` (coreutils, BusyBox)
+    // dispatches on the basename of argv[0] and would exit at once as an
+    // unknown program under any other name, leaving each reading of the
+    // tree to race the probe's exit. The full path stays unique to this
+    // probe, which is what the readings match.
+    let argv0 = PathBuf::from(format!("/nonexistent/esi-argv0-probe-{root}/sleep"));
     let before = boot_ticks();
     let mut child = Command::new("sleep")
         .arg0(&argv0)
@@ -2815,6 +2820,7 @@ fn cell_tree_finds_a_guest_by_argv0_on_either_discovery_path() {
         .stdin(Stdio::null())
         .spawn()
         .expect("failed to spawn sleep");
+    let pid = child.id();
     let found = |discovery| {
         let sample = cell_tree_by(root, Some(argv0.as_path()), discovery);
         let guests = sample.map(|sample| sample.guests).unwrap_or_default();
@@ -2833,9 +2839,16 @@ fn cell_tree_finds_a_guest_by_argv0_on_either_discovery_path() {
     let unnamed = cell_tree_by(root, None, ChildDiscovery::ParentScan)
         .expect("the parent scan failed")
         .guests;
+    let probe_alive = child
+        .try_wait()
+        .expect("failed to poll the argv0 probe")
+        .is_none();
     let _ = child.kill();
     let _ = child.wait();
-    let pid = child.id();
+    assert!(
+        probe_alive,
+        "the argv0 probe (pid {pid}) exited before every reading of the tree"
+    );
     assert!(by_scan, "the parent scan missed pid {pid}");
     // Only a kernel with CONFIG_PROC_CHILDREN can serve the children files.
     assert_ne!(by_files, Some(false), "children files missed pid {pid}");
