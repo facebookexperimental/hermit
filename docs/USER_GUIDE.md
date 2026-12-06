@@ -82,7 +82,7 @@ facilities. Nested containers commonly block namespaces, `ptrace`, seccomp, or
 Clone the repository with its submodules:
 
 ```bash
-git clone --recurse-submodules https://github.com/rrnewton/hermit
+git clone --recurse-submodules https://github.com/facebookexperimental/hermit
 cd hermit
 ```
 
@@ -2618,4 +2618,4 @@ Before treating a result as reproducible:
 - `hermit analyze --help`
 - [`README.md`](../README.md)
 - [`docs/Developers/Architecture.md`](Developers/Architecture.md)
-- [Issue tracker](https://github.com/rrnewton/hermit/issues)
+- [Issue tracker](https://github.com/facebookexperimental/hermit/issues)
