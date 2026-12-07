@@ -822,6 +822,11 @@ impl OpenFileModel {
     pub(crate) fn path_for_test(&self) -> Option<PathBuf> {
         self.0.path.clone()
     }
+
+    #[cfg(test)]
+    pub(crate) fn pipe_identity_for_test(&self) -> Option<(u64, u64)> {
+        self.0.pipe_identity
+    }
 }
 
 /// The canonical model of one shared open file description, taken by one
@@ -1027,6 +1032,12 @@ struct OpenFileDescription {
     ///
     /// This should always be `Some` for regular files, as we eagerly populate it.
     stat: Option<DetStat>,
+    /// The host device and inode of the pipe this description names, kept
+    /// where metadata virtualization is off and so `stat` is not
+    /// (`Detcore::add_fd_with_stat`): a reopen check identifies a
+    /// scheduler-managed pipe end by it without asking the guest.
+    #[serde(default)]
+    pipe_identity: Option<(u64, u64)>,
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(PR-1096): Review canonical random-device cursor sharing.
     /// Cursor into Hermit's backend-independent random-device byte stream.
@@ -1410,6 +1421,9 @@ impl std::fmt::Debug for OpenFileDescription {
             debug.field("blocking_mode_unknown", &true);
         }
         debug.field("stat", &self.stat);
+        if let Some(identity) = &self.pipe_identity {
+            debug.field("pipe_identity", identity);
+        }
         debug.field("random_device_offset", &self.random_device_offset);
         debug.field("random_device_stream", &self.random_device_stream);
         debug.field("resource", &self.resource);
@@ -1801,6 +1815,7 @@ impl DetFd {
                 fifo_awaiting_guest_peer: false,
                 named_fifo: false,
                 stat: None,
+                pipe_identity: None,
                 random_device_offset: 0,
                 random_device_stream: RandomDeviceStream::default(),
                 resource: None,
@@ -2996,6 +3011,17 @@ impl DetFd {
     /// Cached stat data attached to the backing object.
     pub fn stat(&self) -> Option<DetStat> {
         self.with_description(|d| d.stat)
+    }
+
+    /// The host device and inode of the pipe this description names, kept
+    /// where metadata virtualization is off (`DetFd::set_pipe_identity`).
+    pub(crate) fn pipe_identity(&self) -> Option<(u64, u64)> {
+        self.with_description(|d| d.pipe_identity)
+    }
+
+    /// Keep the host device and inode of the pipe this description names.
+    pub(crate) fn set_pipe_identity(&self, identity: (u64, u64)) {
+        self.with_description(|d| d.pipe_identity = Some(identity));
     }
 
     /// Whether Detcore has made the open file description physically nonblocking.

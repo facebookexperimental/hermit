@@ -1525,6 +1525,48 @@ impl FileMetadata {
             .collect()
     }
 
+    /// Descriptors in this table that Detcore manages as internal pipes: typed
+    /// `Pipe`, physically nonblocking and logically blocking, which is how
+    /// `handle_pipe2` leaves a guest-created pipe (and how exec restores it).
+    /// On ptrace, a pipe inherited from the host is not in this set: stdio is
+    /// typed `Regular`, and another inherited FIFO is physically nonblocking
+    /// only when it is logically nonblocking too. On a backend whose tool
+    /// shares the guest's descriptor table, a readable pipe inherited on fds
+    /// 0-2 is an inherited external read (`discover_inherited_pipes`), so it is
+    /// not here either, and a guest `F_SETFL` leaves its kernel status flags
+    /// as the guest set them (`keeps_physically_nonblocking`). A named FIFO a
+    /// guest polls as a pipe (`DetFd::is_named_fifo`) is left out too: its
+    /// opens and reads keep their own handling
+    /// (`open_fifo_once_a_guest_holds_its_peer`,
+    /// `fifo_polls_if_a_guest_holds_its_peer`).
+    ///
+    /// Each comes with the host device and inode of its pipe, from the host
+    /// `fstat` Detcore recorded for it (`DetFd::stat`) or, where metadata
+    /// virtualization is off, the identity it kept at registration
+    /// (`DetFd::pipe_identity`); `None` only where it kept neither. A copy of
+    /// the table made for a fork or an exec keeps both (`Self::fork_for`,
+    /// `Self::for_exec`).
+    /// Sorted by descriptor, so callers probe them in a deterministic order.
+    pub(crate) fn scheduler_managed_pipes(&self) -> Vec<(RawFd, Option<(u64, u64)>)> {
+        let mut pipes: Vec<(RawFd, Option<(u64, u64)>)> = self
+            .file_handles
+            .iter()
+            .filter(|(_, detfd)| {
+                detfd.ty() == FdType::Pipe
+                    && !detfd.is_named_fifo()
+                    && detfd.inherited_external_read().is_none()
+                    && detfd.physically_nonblocking()
+                    && !detfd.is_nonblocking()
+            })
+            .map(|(&fd, detfd)| {
+                let identity = detfd.stat().map(|stat| (stat.dev, stat.inode));
+                (fd, identity.or_else(|| detfd.pipe_identity()))
+            })
+            .collect();
+        pipes.sort_unstable_by_key(|&(fd, _)| fd);
+        pipes
+    }
+
     pub(crate) fn apply_exec_blocking_overrides(
         &mut self,
         owner: DetTid,
@@ -4883,6 +4925,99 @@ mod file_metadata_tests {
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
+    }
+
+    /// A table's scheduler-managed pipes come with the host device and inode
+    /// recorded for each end, the pipe identity kept where no stat was recorded
+    /// (metadata virtualization off), or none where neither was. Only a `Pipe`
+    /// end that is physically nonblocking and logically blocking, is not an
+    /// inherited external read and is not a named FIFO counts. A copy of the
+    /// table made for a fork or an exec keeps every end with its identity, so a
+    /// reopen in the new image is still recognized.
+    #[test]
+    fn scheduler_managed_pipes_keep_their_identity_across_fork_and_exec() {
+        let owner = DetTid::from_raw(9);
+        // SAFETY: libc::stat is plain old data; zero is a valid value.
+        let mut raw: libc::stat = unsafe { std::mem::zeroed() };
+        raw.st_mode = libc::S_IFIFO | 0o600;
+        raw.st_dev = 7;
+        raw.st_ino = 4242;
+        let pipe = Some((7, 4242));
+        let mut table = FileMetadata::new(owner);
+        let add_managed =
+            |table: &mut FileMetadata, fd: RawFd, flags: OFlag, stat: Option<DetStat>| {
+                table
+                    .add_fd(owner, fd, flags, FdType::Pipe, stat)
+                    .expect("pipe end should be registered");
+                table
+                    .with_detfd(fd, |detfd| detfd.set_physically_nonblocking())
+                    .expect("pipe end should remain registered");
+            };
+        // Both ends of one pipe, as `handle_pipe2` leaves them.
+        add_managed(&mut table, 10, OFlag::empty(), Some(DetStat::from(&raw)));
+        add_managed(&mut table, 11, OFlag::empty(), Some(DetStat::from(&raw)));
+        // An end whose stat was not recorded (metadata virtualization off).
+        add_managed(&mut table, 12, OFlag::empty(), None);
+        // An end the guest made logically nonblocking.
+        add_managed(&mut table, 13, OFlag::O_NONBLOCK, Some(DetStat::from(&raw)));
+        // A pipe inherited from outside the run.
+        add_managed(&mut table, 14, OFlag::empty(), Some(DetStat::from(&raw)));
+        table
+            .with_detfd(14, |detfd| {
+                detfd.set_inherited_external_read(crate::fd::InheritedExternalRead {
+                    origin: detfd.open_file_id(),
+                    dev: raw.st_dev,
+                    inode: raw.st_ino,
+                    rdev: raw.st_rdev,
+                    file_type: libc::S_IFIFO,
+                    access_mode: libc::O_RDONLY,
+                    resource: detfd.resource(),
+                })
+            })
+            .expect("inherited end should remain registered");
+        // A named FIFO a guest polls as a pipe.
+        table
+            .add_fd(
+                owner,
+                15,
+                OFlag::empty(),
+                FdType::Regular,
+                Some(DetStat::from(&raw)),
+            )
+            .expect("FIFO should be registered");
+        table
+            .with_detfd(15, |detfd| {
+                detfd.mark_fifo_awaiting_guest_peer();
+                detfd.fifo_joins_internal_polling();
+            })
+            .expect("FIFO should remain registered");
+        // A regular file.
+        table
+            .add_fd(
+                owner,
+                16,
+                OFlag::empty(),
+                FdType::Regular,
+                Some(DetStat::from(&raw)),
+            )
+            .expect("file should be registered");
+
+        // An end with no stat whose pipe identity was kept (metadata
+        // virtualization off, `DetFd::set_pipe_identity`).
+        add_managed(&mut table, 17, OFlag::empty(), None);
+        table
+            .with_detfd(17, |detfd| detfd.set_pipe_identity((8, 5151)))
+            .expect("pipe end should remain registered");
+
+        let expected = vec![(10, pipe), (11, pipe), (12, None), (17, Some((8, 5151)))];
+        assert_eq!(table.scheduler_managed_pipes(), expected);
+        assert_eq!(
+            table
+                .fork_for(DetTid::from_raw(10))
+                .scheduler_managed_pipes(),
+            expected
+        );
+        assert_eq!(table.for_exec(owner).scheduler_managed_pipes(), expected);
     }
 
     #[test]
@@ -9206,32 +9341,9 @@ impl<T> ThreadState<T> {
         self.metadata().inherited_reads_for_exec()
     }
 
-    /// Descriptors in this table that Detcore manages as internal pipes: typed
-    /// `Pipe`, physically nonblocking and logically blocking, which is how
-    /// `handle_pipe2` leaves a guest-created pipe (and how exec restores it).
-    /// On ptrace, a pipe inherited from the host is not in this set: stdio is
-    /// typed `Regular`, and another inherited FIFO is physically nonblocking
-    /// only when it is logically nonblocking too. On a backend whose tool
-    /// shares the guest's descriptor table, a readable pipe inherited on fds
-    /// 0-2 is an inherited external read (`discover_inherited_pipes`), so it is
-    /// not here either, and a guest `F_SETFL` leaves its kernel status flags
-    /// as the guest set them (`keeps_physically_nonblocking`).
-    /// Sorted, so callers probe them in a deterministic order.
-    pub(crate) fn scheduler_managed_pipe_fds(&self) -> Vec<RawFd> {
-        let mut fds: Vec<RawFd> = self
-            .metadata()
-            .file_handles
-            .iter()
-            .filter(|(_, detfd)| {
-                detfd.ty() == FdType::Pipe
-                    && detfd.inherited_external_read().is_none()
-                    && detfd.physically_nonblocking()
-                    && !detfd.is_nonblocking()
-            })
-            .map(|(&fd, _)| fd)
-            .collect();
-        fds.sort_unstable();
-        fds
+    /// [`FileMetadata::scheduler_managed_pipes`] of this thread's table.
+    pub(crate) fn scheduler_managed_pipes(&self) -> Vec<(RawFd, Option<(u64, u64)>)> {
+        self.metadata().scheduler_managed_pipes()
     }
 
     /// Whether a descriptor of this table other than `fd` names, through a
@@ -9531,6 +9643,16 @@ impl<T> ThreadState<T> {
         let mut fds: Vec<RawFd> = self.metadata().file_handles.keys().copied().collect();
         fds.sort_unstable();
         fds
+    }
+
+    /// The open file description Detcore's table holds at `fd`, read from the
+    /// table's own entries (those `Self::open_fds` lists). Unlike
+    /// `Self::with_detfd`, it never discovers a descriptor where the tool
+    /// shares the guest's descriptor table, so it can ask whether a number is
+    /// tracked without tracking it.
+    pub(crate) fn tracked_open_file_id(&self, fd: RawFd) -> Option<OpenFileId> {
+        let metadata = self.metadata();
+        metadata.file_handles.get(&fd).map(DetFd::open_file_id)
     }
 
     /// dup raw fds.

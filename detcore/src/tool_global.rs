@@ -8798,8 +8798,11 @@ pub enum SignalScope {
 /// model an exec carries in digest: `ProcfsFile`'s fdinfo fields, which
 /// `PrepareExec` and `MarkPastFirstExecve` encode by position, and the shared
 /// open-file model; a runtime built at 63 did not digest them, so the two
-/// refuse each other. 64 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 64;
+/// refuse each other. 65 adds `pipe_identity` to the shared open-file
+/// model's open file description: with metadata virtualization off, a
+/// scheduler-managed pipe end keeps its host identity for the reopen check.
+/// 65 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 65;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a

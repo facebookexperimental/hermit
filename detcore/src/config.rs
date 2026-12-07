@@ -476,6 +476,13 @@ mod tests {
         // 63 digested none of them, so the two refuse each other.
         // after(63); digest measured at this head.
         (64, "3b3fb004a092d7b3", "878bf500cb907b38"),
+        // Adds `pipe_identity` to the open file description the shared
+        // open-file model encodes (`OPEN_FILE_MODEL_WIRE`): with metadata
+        // virtualization off, a scheduler-managed pipe end keeps its host
+        // identity there for the reopen check. Bincode encodes it by position
+        // in a `SharedOpenFile` model, so a build at 64 and this one refuse
+        // each other. after(64); digest computed at this head.
+        (65, "00de14fceff36d40", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

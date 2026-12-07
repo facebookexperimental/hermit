@@ -23,6 +23,9 @@ mod pidfd_forwarding;
 #[path = "common/timerfd_virtual_time.rs"]
 mod timerfd_virtual_time;
 
+#[path = "common/reopened_pipe.rs"]
+mod reopened_pipe;
+
 #[path = "common/first_instruction_cpuid.rs"]
 mod first_instruction_cpuid;
 
@@ -51344,6 +51347,97 @@ fn run_ptrace_timerfd_virtual_zero_timeout() {
 #[test]
 fn run_kvm_timerfd_virtual_zero_timeout() {
     timerfd_virtual_time::verify("kvm", "zero-timeout", timerfd_virtual_time::ZERO_TIMEOUT);
+}
+
+/// The reopened-pipe scenarios of `reopened_pipe_progress.rs`, on KVM
+/// (`common/reopened_pipe.rs`). Before Detcore identified a reopened pipe by
+/// the kernel's `fstat`, it could not recognize one on KVM, and each of these
+/// hung until its timeout; `/dev/stdin` is reopened as `/dev/fd/0` here,
+/// because KVM fails to open `/dev/stdin` (ELOOP).
+#[test]
+fn run_kvm_reopened_pipe_dev_fd_0_reads_a_late_writer() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::run_bash("kvm", &[], reopened_pipe::DEV_FD_0, "hi\n");
+}
+
+/// L2 on KVM.
+#[test]
+fn run_kvm_reopened_pipe_dev_fd_0_passes_strict_verify() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::passes_strict_verify("kvm", reopened_pipe::DEV_FD_0, "hi\n");
+}
+
+#[test]
+fn run_kvm_reopened_pipe_proc_self_fd_reads_a_late_writer() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::run_bash("kvm", &[], reopened_pipe::PROC_SELF_FD, "hi\n");
+}
+
+#[test]
+fn run_kvm_reopened_pipe_process_substitution_reads_a_late_writer() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::run_bash("kvm", &[], reopened_pipe::PROCESS_SUBSTITUTION, "n=3\n");
+}
+
+#[test]
+fn run_kvm_reopened_pipe_process_substitution_completes_under_strict() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::run_bash(
+        "kvm",
+        &["--strict"],
+        reopened_pipe::PROCESS_SUBSTITUTION,
+        "n=3\n",
+    );
+}
+
+/// L2 on KVM.
+#[test]
+fn run_kvm_reopened_pipe_process_substitution_passes_strict_verify() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::passes_strict_verify("kvm", reopened_pipe::PROCESS_SUBSTITUTION, "n=3\n");
+}
+
+#[test]
+fn run_kvm_reopened_pipe_inherited_descriptor_reads_a_late_writer() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::run_bash("kvm", &[], reopened_pipe::INHERITED_DESCRIPTOR, "hi\n");
+}
+
+/// With metadata virtualization off, Detcore keeps no `fstat` of the pipe's
+/// ends and identifies the reopen by asking the guest for them.
+#[test]
+fn run_kvm_reopened_pipe_dev_fd_0_reads_a_late_writer_without_metadata_virtualization() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::run_bash(
+        "kvm",
+        reopened_pipe::NO_METADATA_VIRTUALIZATION,
+        reopened_pipe::DEV_FD_0,
+        "hi\n",
+    );
+}
+
+#[test]
+fn run_kvm_reopened_pipe_inherited_descriptor_reads_a_late_writer_without_metadata_virtualization()
+{
+    let _lock = hermit_run_guard();
+    reopened_pipe::run_bash(
+        "kvm",
+        reopened_pipe::NO_METADATA_VIRTUALIZATION,
+        reopened_pipe::INHERITED_DESCRIPTOR,
+        "hi\n",
+    );
+}
+
+#[test]
+fn run_kvm_reopened_pipe_cargo_builds_with_its_jobserver() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::cargo_builds_with_its_jobserver("kvm");
+}
+
+#[test]
+fn run_kvm_reopened_pipe_host_pipe_keeps_the_deterministic_full_read() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::reopened_host_pipe_keeps_the_deterministic_full_read("kvm", "/dev/fd/0");
 }
 
 #[test]
