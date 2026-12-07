@@ -57093,7 +57093,7 @@ fn absent_cpus_and_nodes_are_not_found_and_rseq_is_refused() {
     for (target, name) in [
         ("/sys/devices/system/cpu/cpu0", "cpu1"),
         ("/sys/bus/cpu/drivers/processor", "cpu1"),
-        ("/sys/devices/system/memory/memory0", "node1"),
+        ("/sys/devices/system/cpu/cpu0", "node1"),
         ("/sys/devices/system/cpu/cpu0", "node0"),
     ] {
         let expected = format!("bound listing {name}: 1\nbound openat: ok\n");
