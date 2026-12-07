@@ -36,6 +36,7 @@
 //! MPX itself takes paths the probe does not sample.
 
 pub mod asm;
+pub mod calibration_digest;
 pub mod irq_counter;
 
 use std::sync::Arc;
@@ -741,9 +742,31 @@ fn reused_refusal(reason: String, age_secs: u64) -> ProbeRefusal {
     )
 }
 
+/// Whether a qualification may take its calibration from the per-host
+/// calibration cache (admission) or must measure it (host-capabilities).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalibrationSource {
+    Cached,
+    Fresh,
+}
+
 /// Runs the qualification on a new thread pinned to an idle, low-numbered CPU.
 /// Returns the report, or the reason v3 cannot be offered on this host.
+/// The calibration may come from the per-host cache (`CalibrationKey`).
 pub fn qualify(options: ProbeOptions) -> Result<ProbeReport, ProbeRefusal> {
+    qualify_with_source(options, CalibrationSource::Cached)
+}
+
+/// [`qualify`] measuring its calibration fresh: no calibration-cache load
+/// or store. The shared-verdict coordination is unchanged.
+pub fn qualify_fresh(options: ProbeOptions) -> Result<ProbeReport, ProbeRefusal> {
+    qualify_with_source(options, CalibrationSource::Fresh)
+}
+
+fn qualify_with_source(
+    options: ProbeOptions,
+    source: CalibrationSource,
+) -> Result<ProbeReport, ProbeRefusal> {
     // The refuse-only test seam, before any shared or cached
     // verdict can stand in for measuring: with it unset nothing
     // here runs.
@@ -770,10 +793,10 @@ pub fn qualify(options: ProbeOptions) -> Result<ProbeReport, ProbeRefusal> {
         &lock_path,
         &verdict_path,
         SHARED_VERDICT_WAIT,
-        |options| {
+        move |options| {
             std::thread::Builder::new()
                 .name("xinuse-probe".into())
-                .spawn(move || Probe::run(options))
+                .spawn(move || Probe::run(options, source))
                 .map_err(|e| format!("cannot start the probe thread: {e}"))?
                 .join()
                 .map_err(|_| "the probe thread panicked".to_owned())?
@@ -1135,10 +1158,14 @@ struct Probe {
     /// When this probe started, for [`PROBE_WALL_DEADLINE`].
     started: std::time::Instant,
     deadline: std::time::Duration,
+    /// Where this run's calibration may come from ([`CalibrationSource`]).
+    source: CalibrationSource,
+    /// Whether this host presents as running under a hypervisor.
+    hypervisor: bool,
 }
 
 impl Probe {
-    fn run(options: ProbeOptions) -> Result<ProbeReport, ProbeRefusal> {
+    fn run(options: ProbeOptions, source: CalibrationSource) -> Result<ProbeReport, ProbeRefusal> {
         let probe_started = std::time::Instant::now();
         let cpu = probe_cpu()?;
         pin_to(cpu)?;
@@ -1162,9 +1189,15 @@ impl Probe {
                 expected_case_count(layout.xcr0)
             ));
         }
-        let (counter, calibration) =
-            open_calibrated_counter(cpu, 0, probe_started, PROBE_WALL_DEADLINE)?;
         let hypervisor = std::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
+        let (counter, calibration) = open_calibrated_counter(
+            cpu,
+            0,
+            probe_started,
+            PROBE_WALL_DEADLINE,
+            source,
+            hypervisor,
+        )?;
         let forced_exit = options.forced_exit.unwrap_or(hypervisor);
 
         let mut save = [Area::boxed(), Area::boxed(), Area::boxed()];
@@ -1276,11 +1309,20 @@ impl Probe {
             reload_bound,
             started: probe_started,
             deadline: PROBE_WALL_DEADLINE,
+            source,
+            hypervisor,
         };
-        tracing::info!(
-            "xinuse probe: calibrated on CPU {cpu} ({}); reload bound {reload_bound} cycles",
-            probe.report.calibration
-        );
+        if probe.report.calibration.starts_with("reused calibration") {
+            tracing::info!(
+                "xinuse probe: calibration reused on CPU {cpu} ({}); reload bound {reload_bound} cycles",
+                probe.report.calibration
+            );
+        } else {
+            tracing::info!(
+                "xinuse probe: calibrated on CPU {cpu} ({}); reload bound {reload_bound} cycles",
+                probe.report.calibration
+            );
+        }
         let matrix_started = std::time::Instant::now();
         let result = probe.with_peer(|probe| probe.matrix(&cases, options.repetitions));
         tracing::info!(
@@ -1564,6 +1606,8 @@ impl Probe {
             self.report.counter_reopens,
             self.started,
             self.deadline,
+            self.source,
+            self.hypervisor,
         )?;
         self.counter = counter;
         self.report.calibration = calibration;
@@ -1680,13 +1724,20 @@ fn open_calibrated_counter(
     reopens: u32,
     started: std::time::Instant,
     bound: std::time::Duration,
+    source: CalibrationSource,
+    hypervisor: bool,
 ) -> Result<(IrqCounter, String), ProbeRefusal> {
     let mut reopens = reopens;
     loop {
         check_probe_deadline(started, bound)?;
         let counter = IrqCounter::open(CpuModel::host()).map_err(|e| e.to_string())?;
-        match calibrate(&counter, cpu, started, bound) {
-            Ok(calibration) => return Ok((counter, calibration)),
+        match calibrate_or_reuse(
+            source,
+            || consult_calibration_cache(hypervisor),
+            || calibrate(&counter, cpu, started, bound),
+            |sums| store_calibration(cpu, hypervisor, sums),
+        ) {
+            Ok(text) => return Ok((counter, text)),
             Err(CalibrationFailure::CounterLost(why)) if reopens < MAX_COUNTER_REOPENS => {
                 reopens += 1;
                 tracing::debug!("xinuse probe: reopening the interrupt counter: {why}");
@@ -1701,6 +1752,7 @@ fn open_calibrated_counter(
     }
 }
 
+#[derive(Debug)]
 enum CalibrationFailure {
     /// The counter lost PMU coverage; a new one may do better.
     CounterLost(irq_counter::CounterRefusal),
@@ -1727,7 +1779,7 @@ fn calibrate(
     cpu: usize,
     started: std::time::Instant,
     bound: std::time::Duration,
-) -> Result<String, CalibrationFailure> {
+) -> Result<(String, CalibrationSum), CalibrationFailure> {
     let refused = |e: irq_counter::CounterRefusal| CalibrationFailure::Refused(e.to_string());
     let lost = CalibrationFailure::CounterLost;
     let mut spin = CALIBRATION_SPIN;
@@ -1783,13 +1835,16 @@ fn calibrate(
         irq_counter::calibration_verdict(sum.counter, sum.kernel, outside).map_err(|why| {
             CalibrationFailure::Refused(irq_counter::CounterRefusal::Calibration(why).to_string())
         })?;
-        return Ok(format!(
-            "counter {}, local timer {}, CPU total {} over {clean} clean spins \
-             ({:.1}% of the interval outside the counter)",
-            sum.counter,
-            sum.kernel.local_timer,
-            sum.kernel.total,
-            outside * 100.0
+        return Ok((
+            format!(
+                "counter {}, local timer {}, CPU total {} over {clean} clean spins \
+                 ({:.1}% of the interval outside the counter)",
+                sum.counter,
+                sum.kernel.local_timer,
+                sum.kernel.total,
+                outside * 100.0
+            ),
+            sum,
         ));
     }
     Err(CalibrationFailure::Refused(format!(
@@ -1832,6 +1887,336 @@ impl CalibrationSum {
         } else {
             self.outside_interrupts / self.kernel.total as f64
         }
+    }
+}
+
+/// The calibration cache's code version is the probe-source digest in
+/// [`calibration_digest`]: one value is both the pin and the version, so
+/// no source change can pass its test without changing every key.
+/// The host facts a cached calibration holds for. The binding it certifies
+/// (the PMU interrupts-taken event counts this thread's interrupts) is a
+/// property of the event, the core, the microcode, the kernel and bare
+/// metal, so the key names exactly those - never the Hermit binary, whose
+/// build changes only how slowly the probe reads, which calibration's own
+/// spin rejection already judges. Process conditions (cpuset, cpu.max,
+/// load) decide only whether a calibration completes, never whether the
+/// binding is true, so they are not fields.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CalibrationKey {
+    pub(crate) kernel_release: String,
+    pub(crate) boot_id: String,
+    pub(crate) cpu: String,
+    pub(crate) microcode: String,
+    /// The exact `/sys/devices/system/cpu/online` string: captures SMT
+    /// control and hotplug, which a count or the affinity mask cannot.
+    pub(crate) online_cpus: String,
+    /// The interrupts-taken PMU event config for this CPU model.
+    pub(crate) event_config: u64,
+    /// [`calibration_digest::CALIBRATION_CODE_DIGEST`] of the measuring build.
+    pub(crate) code_version: String,
+}
+
+impl CalibrationKey {
+    fn current(event_config: u64) -> Self {
+        let host = crate::host_qualification::HostKey::current();
+        Self {
+            kernel_release: host.kernel_release,
+            boot_id: host.boot_id,
+            cpu: host.cpu,
+            microcode: host.microcode,
+            online_cpus: read_trimmed_file("/sys/devices/system/cpu/online"),
+            event_config,
+            code_version: calibration_digest::CALIBRATION_CODE_DIGEST.to_owned(),
+        }
+    }
+
+    /// The first field in which `self` and `other` differ, in declared
+    /// order, or `None` when equal. Exhaustive by construction: a new
+    /// field does not compile here until it is compared.
+    fn mismatch(&self, other: &Self) -> Option<&'static str> {
+        let Self {
+            kernel_release,
+            boot_id,
+            cpu,
+            microcode,
+            online_cpus,
+            event_config,
+            code_version,
+        } = self;
+        if kernel_release != &other.kernel_release {
+            Some("kernel_release")
+        } else if boot_id != &other.boot_id {
+            Some("boot_id")
+        } else if cpu != &other.cpu {
+            Some("cpu")
+        } else if microcode != &other.microcode {
+            Some("microcode")
+        } else if online_cpus != &other.online_cpus {
+            Some("online_cpus")
+        } else if event_config != &other.event_config {
+            Some("event_config")
+        } else if code_version != &other.code_version {
+            Some("code_version")
+        } else {
+            None
+        }
+    }
+
+    /// The key field that could not be read, if any. An empty field is
+    /// never keyed on: it would match another unreadable host's empty
+    /// field across boots and kernels.
+    fn empty_field(&self) -> Option<&'static str> {
+        let Self {
+            kernel_release,
+            boot_id,
+            cpu,
+            microcode,
+            online_cpus,
+            event_config: _,
+            code_version,
+        } = self;
+        if kernel_release.is_empty() {
+            Some("kernel_release")
+        } else if boot_id.is_empty() {
+            Some("boot_id")
+        } else if cpu.is_empty() {
+            Some("cpu")
+        } else if microcode.is_empty() {
+            Some("microcode")
+        } else if online_cpus.is_empty() {
+            Some("online_cpus")
+        } else if code_version.is_empty() {
+            Some("code_version")
+        } else {
+            None
+        }
+    }
+}
+
+fn read_trimmed_file(path: &str) -> String {
+    std::fs::read_to_string(path)
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// A passed calibration's sums, as cached per host. Only passes are
+/// stored; a load re-runs the verdict on these sums before trusting them.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct CachedCalibration {
+    counter: u64,
+    local_timer: u64,
+    total: u64,
+    outside_interrupts: f64,
+    /// The CPU the binding was measured on (provenance for the reused
+    /// report string; the binding itself is per core type).
+    cpu: usize,
+}
+
+/// Why the calibration cache gave no binding. Logged and carried in the
+/// calibration report string on every measured run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CalibrationMiss {
+    Load(crate::host_qualification::LoadMiss),
+    KeyField(&'static str),
+    EmptyField(&'static str),
+    Inputs,
+    Hybrid,
+    Hypervisor,
+    NoCacheDir,
+    NoEvent,
+    VerdictRefused(String),
+}
+
+impl std::fmt::Display for CalibrationMiss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CalibrationMiss::Load(miss) => write!(f, "{miss}"),
+            CalibrationMiss::KeyField(field) => write!(f, "key field {field} changed"),
+            CalibrationMiss::EmptyField(field) => {
+                write!(f, "key field {field} unreadable, so no cache use")
+            }
+            CalibrationMiss::Inputs => write!(f, "cached inputs differ"),
+            CalibrationMiss::Hybrid => write!(f, "hybrid CPU: no calibration cache use"),
+            CalibrationMiss::Hypervisor => {
+                write!(f, "under a hypervisor: no calibration cache use")
+            }
+            CalibrationMiss::NoCacheDir => write!(f, "no cache directory on this host"),
+            CalibrationMiss::NoEvent => {
+                write!(f, "no documented interrupts-taken event for this CPU")
+            }
+            CalibrationMiss::VerdictRefused(why) => write!(f, "cached sums do not bind: {why}"),
+        }
+    }
+}
+
+/// Whether CPUID names a hybrid part (leaf 7 EDX bit 15), where a binding
+/// proven on one core type must not be reused on another.
+fn hybrid_cpu() -> bool {
+    std::arch::x86_64::__cpuid_count(7, 0).edx & (1 << 15) != 0
+}
+
+fn calibration_inputs(event_config: u64) -> String {
+    format!("event={event_config:#x}")
+}
+
+/// The report text for a reused binding: the sums it was measured with,
+/// its tightness (the outside share), and where it was measured, so a
+/// loose binding extended to later builds stays visible in every report.
+fn reused_calibration_text(key: &CalibrationKey, cached: CachedCalibration) -> String {
+    let outside = if cached.total == 0 {
+        0.0
+    } else {
+        cached.outside_interrupts / cached.total as f64 * 100.0
+    };
+    let boot: String = key.boot_id.chars().take(8).collect();
+    let version: String = key.code_version.chars().take(12).collect();
+    format!(
+        "reused calibration: counter {}, local timer {}, CPU total {}, \
+         outside {outside:.1}% measured on CPU {} boot {boot} probe {version}",
+        cached.counter, cached.local_timer, cached.total, cached.cpu
+    )
+}
+
+/// The cached binding's report text when one applies, with its miss named
+/// either way at info level. The production key and event config are read
+/// from the host here; tests inject them through
+/// [`consult_calibration_cache_at`].
+fn consult_calibration_cache(hypervisor: bool) -> Result<String, CalibrationMiss> {
+    let config =
+        irq_counter::interrupts_taken_event(CpuModel::host()).ok_or(CalibrationMiss::NoEvent)?;
+    let key = CalibrationKey::current(config);
+    let path = crate::host_qualification::calibration_cache_path(
+        calibration_digest::calibration_code_digest_prefix(),
+    );
+    match consult_calibration_cache_at(path, &key, config, hypervisor, hybrid_cpu()) {
+        Ok(cached) => {
+            let text = reused_calibration_text(&key, cached);
+            tracing::info!(
+                target: "xstate_probe::calibration_cache",
+                "calibration cache hit: {text}"
+            );
+            Ok(text)
+        }
+        Err(miss) => {
+            tracing::info!(
+                target: "xstate_probe::calibration_cache",
+                "calibration cache miss: {miss}"
+            );
+            Err(miss)
+        }
+    }
+}
+
+/// [`consult_calibration_cache`] with key, event config, path and hybrid
+/// fact injected, so it behaves identically on every test host.
+fn consult_calibration_cache_at(
+    path: Option<std::path::PathBuf>,
+    key: &CalibrationKey,
+    config: u64,
+    hypervisor: bool,
+    hybrid: bool,
+) -> Result<CachedCalibration, CalibrationMiss> {
+    if hypervisor {
+        return Err(CalibrationMiss::Hypervisor);
+    }
+    if hybrid {
+        return Err(CalibrationMiss::Hybrid);
+    }
+    if let Some(field) = key.empty_field() {
+        return Err(CalibrationMiss::EmptyField(field));
+    }
+    let path = path.ok_or(CalibrationMiss::NoCacheDir)?;
+    let (stored, inputs, cached) =
+        crate::host_qualification::load_entry::<CalibrationKey, CachedCalibration>(&path)
+            .map_err(CalibrationMiss::Load)?;
+    if let Some(field) = key.mismatch(&stored) {
+        return Err(CalibrationMiss::KeyField(field));
+    }
+    if inputs != calibration_inputs(config) {
+        return Err(CalibrationMiss::Inputs);
+    }
+    let kernel = irq_counter::CpuInterrupts {
+        local_timer: cached.local_timer,
+        total: cached.total,
+    };
+    let outside = if cached.total == 0 {
+        0.0
+    } else {
+        cached.outside_interrupts / cached.total as f64
+    };
+    irq_counter::calibration_verdict(cached.counter, kernel, outside)
+        .map_err(CalibrationMiss::VerdictRefused)?;
+    Ok(cached)
+}
+
+/// Stores a passed calibration's sums for the production key and config.
+fn store_calibration(cpu: usize, hypervisor: bool, sums: &CalibrationSum) {
+    let Some(config) = irq_counter::interrupts_taken_event(CpuModel::host()) else {
+        return;
+    };
+    let key = CalibrationKey::current(config);
+    let path = crate::host_qualification::calibration_cache_path(
+        calibration_digest::calibration_code_digest_prefix(),
+    );
+    store_calibration_at(path, &key, config, hypervisor, hybrid_cpu(), cpu, sums);
+}
+
+/// [`store_calibration`] with its facts injected: writes nothing and says
+/// so (returns `false`) under a hypervisor, on a hybrid part, or with an
+/// unreadable key field. Best effort like every cache here; called only on
+/// calibration success, under the probe lock, before the matrix runs.
+fn store_calibration_at(
+    path: Option<std::path::PathBuf>,
+    key: &CalibrationKey,
+    config: u64,
+    hypervisor: bool,
+    hybrid: bool,
+    cpu: usize,
+    sums: &CalibrationSum,
+) -> bool {
+    if hypervisor || hybrid || key.empty_field().is_some() {
+        return false;
+    }
+    let Some(path) = path else {
+        return false;
+    };
+    let cached = CachedCalibration {
+        counter: sums.counter,
+        local_timer: sums.kernel.local_timer,
+        total: sums.kernel.total,
+        outside_interrupts: sums.outside_interrupts,
+        cpu,
+    };
+    crate::host_qualification::store_for(&path, key, &calibration_inputs(config), &cached)
+}
+
+/// The calibrate-or-reuse decision behind seams, so its ordering is
+/// testable without a counter: Fresh neither consults nor stores; Cached
+/// reuses on a hit, and on a miss carries the reason in the measured text
+/// and stores a success before returning (a refusal stores nothing).
+fn calibrate_or_reuse(
+    source: CalibrationSource,
+    consult: impl FnOnce() -> Result<String, CalibrationMiss>,
+    measure: impl FnOnce() -> Result<(String, CalibrationSum), CalibrationFailure>,
+    store: impl FnOnce(&CalibrationSum),
+) -> Result<String, CalibrationFailure> {
+    match source {
+        CalibrationSource::Fresh => {
+            let (text, _) = measure()?;
+            Ok(format!(
+                "measured (calibration cache not consulted: fresh qualification); {text}"
+            ))
+        }
+        CalibrationSource::Cached => match consult() {
+            Ok(text) => Ok(text),
+            Err(miss) => {
+                let (text, sums) = measure()?;
+                store(&sums);
+                Ok(format!(
+                    "measured; calibration cache refused: {miss}; {text}"
+                ))
+            }
+        },
     }
 }
 
@@ -3034,5 +3419,304 @@ mod tests {
                 "xcr0 {xcr0:#x} dirty last XMM byte"
             );
         }
+    }
+
+    fn calibration_key() -> CalibrationKey {
+        CalibrationKey {
+            kernel_release: "7.1.3".into(),
+            boot_id: "boot-a".into(),
+            cpu: "AuthenticAMD family 0x1a model 0x11 stepping 0x0".into(),
+            microcode: "0xb101054".into(),
+            online_cpus: "0-315".into(),
+            event_config: 0x2c,
+            code_version: calibration_digest::CALIBRATION_CODE_DIGEST.to_owned(),
+        }
+    }
+
+    fn calibration_sum() -> CalibrationSum {
+        CalibrationSum {
+            counter: 200,
+            kernel: irq_counter::CpuInterrupts {
+                local_timer: 200,
+                total: 210,
+            },
+            outside_interrupts: 0.0,
+        }
+    }
+
+    fn cached_calibration() -> CachedCalibration {
+        CachedCalibration {
+            counter: 200,
+            local_timer: 200,
+            total: 210,
+            outside_interrupts: 0.0,
+            cpu: 3,
+        }
+    }
+
+    #[test]
+    fn calibration_key_mismatch_names_each_field() {
+        type Change = fn(&mut CalibrationKey);
+        let changes: [(&str, Change); 7] = [
+            ("kernel_release", |k| k.kernel_release.push('+')),
+            ("boot_id", |k| k.boot_id = "boot-b".into()),
+            ("cpu", |k| k.cpu.push('+')),
+            ("microcode", |k| k.microcode = "0xb101055".into()),
+            ("online_cpus", |k| k.online_cpus = "0-159".into()),
+            ("event_config", |k| k.event_config += 1),
+            ("code_version", |k| k.code_version.push('+')),
+        ];
+        let key = calibration_key();
+        assert_eq!(key.mismatch(&key.clone()), None, "positive control");
+        for (field, change) in changes {
+            let mut other = key.clone();
+            change(&mut other);
+            assert_eq!(key.mismatch(&other), Some(field), "field {field}");
+        }
+    }
+
+    #[test]
+    fn calibration_key_empty_fields_are_named() {
+        for field in [
+            "kernel_release",
+            "boot_id",
+            "cpu",
+            "microcode",
+            "online_cpus",
+        ] {
+            let mut key = calibration_key();
+            match field {
+                "kernel_release" => key.kernel_release.clear(),
+                "boot_id" => key.boot_id.clear(),
+                "cpu" => key.cpu.clear(),
+                "microcode" => key.microcode.clear(),
+                _ => key.online_cpus.clear(),
+            }
+            assert_eq!(key.empty_field(), Some(field), "field {field}");
+        }
+        assert_eq!(calibration_key().empty_field(), None);
+    }
+
+    #[test]
+    fn calibration_cache_hit_miss_reasons_are_named() {
+        const CONFIG: u64 = 0x2c;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("calibration.json");
+        let key = calibration_key();
+        // Absent, then a positive-control hit under the injected key (any
+        // binary identity: the key has no binary field by construction).
+        assert_eq!(
+            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG, false, false),
+            Err(CalibrationMiss::Load(
+                crate::host_qualification::LoadMiss::Absent
+            ))
+        );
+        assert!(store_calibration_at(
+            Some(path.clone()),
+            &key,
+            CONFIG,
+            false,
+            false,
+            3,
+            &calibration_sum(),
+        ));
+        assert_eq!(
+            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG, false, false),
+            Ok(cached_calibration())
+        );
+        // A changed key field is refused through the real load path, by name.
+        let mut other = key.clone();
+        other.boot_id = "boot-b".into();
+        assert_eq!(
+            consult_calibration_cache_at(Some(path.clone()), &other, CONFIG, false, false),
+            Err(CalibrationMiss::KeyField("boot_id"))
+        );
+        // Wrong inputs and an unreadable key field are each named.
+        assert_eq!(
+            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG + 1, false, false),
+            Err(CalibrationMiss::Inputs)
+        );
+        let mut empty = key.clone();
+        empty.online_cpus.clear();
+        assert_eq!(
+            consult_calibration_cache_at(Some(path.clone()), &empty, CONFIG, false, false),
+            Err(CalibrationMiss::EmptyField("online_cpus"))
+        );
+        // Hypervisor and hybrid consult nothing, even with an entry stored.
+        assert_eq!(
+            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG, true, false),
+            Err(CalibrationMiss::Hypervisor)
+        );
+        assert_eq!(
+            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG, false, true),
+            Err(CalibrationMiss::Hybrid)
+        );
+        // No cache directory is its own named miss.
+        assert_eq!(
+            consult_calibration_cache_at(None, &key, CONFIG, false, false),
+            Err(CalibrationMiss::NoCacheDir)
+        );
+        // A stored entry whose sums no longer bind is refused by name.
+        let mut bad = cached_calibration();
+        bad.counter = 0;
+        assert!(crate::host_qualification::store_for(
+            &path,
+            &key,
+            &calibration_inputs(CONFIG),
+            &bad,
+        ));
+        assert!(matches!(
+            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG, false, false),
+            Err(CalibrationMiss::VerdictRefused(_))
+        ));
+        // Garbage and truncated bytes are Corrupt; a bumped schema is Schema.
+        std::fs::write(&path, b"not json").unwrap();
+        assert_eq!(
+            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG, false, false),
+            Err(CalibrationMiss::Load(
+                crate::host_qualification::LoadMiss::Corrupt
+            ))
+        );
+        assert!(crate::host_qualification::store_for(
+            &path,
+            &key,
+            &calibration_inputs(CONFIG),
+            &cached_calibration(),
+        ));
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, &text[..text.len() / 2]).unwrap();
+        assert_eq!(
+            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG, false, false),
+            Err(CalibrationMiss::Load(
+                crate::host_qualification::LoadMiss::Corrupt
+            ))
+        );
+        assert!(crate::host_qualification::store_for(
+            &path,
+            &key,
+            &calibration_inputs(CONFIG),
+            &cached_calibration(),
+        ));
+        let before = std::fs::read(&path).unwrap();
+        let mut entry: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        entry["schema"] = serde_json::json!(999);
+        std::fs::write(&path, serde_json::to_vec(&entry).unwrap()).unwrap();
+        assert_ne!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "the schema edit changed no bytes"
+        );
+        assert_eq!(
+            consult_calibration_cache_at(Some(path.clone()), &key, CONFIG, false, false),
+            Err(CalibrationMiss::Load(
+                crate::host_qualification::LoadMiss::Schema
+            ))
+        );
+        // A non-regular file at the path is refused even as root.
+        let dirpath = directory.path().join("calibration-dir");
+        std::fs::create_dir(&dirpath).unwrap();
+        assert_eq!(
+            consult_calibration_cache_at(Some(dirpath), &key, CONFIG, false, false),
+            Err(CalibrationMiss::Load(
+                crate::host_qualification::LoadMiss::Unreadable
+            ))
+        );
+    }
+
+    #[test]
+    fn calibration_cache_store_gates_write_nothing() {
+        const CONFIG: u64 = 0x2c;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("calibration.json");
+        let key = calibration_key();
+        let mut empty = key.clone();
+        empty.microcode.clear();
+        for (hypervisor, hybrid, candidate) in [
+            (true, false, &key),
+            (false, true, &key),
+            (false, false, &empty),
+        ] {
+            assert!(!store_calibration_at(
+                Some(path.clone()),
+                candidate,
+                CONFIG,
+                hypervisor,
+                hybrid,
+                3,
+                &calibration_sum(),
+            ));
+            assert!(!path.exists(), "a gated store wrote the cache file");
+        }
+    }
+
+    #[test]
+    fn calibrate_or_reuse_orders_consult_measure_and_store() {
+        use std::cell::Cell;
+        // Fresh neither consults nor stores.
+        let consulted = Cell::new(false);
+        let stored = Cell::new(false);
+        let text = calibrate_or_reuse(
+            CalibrationSource::Fresh,
+            || {
+                consulted.set(true);
+                Ok("reused".into())
+            },
+            || Ok(("fresh sums".into(), calibration_sum())),
+            |_| stored.set(true),
+        )
+        .unwrap();
+        assert!(text.contains("not consulted") && text.contains("fresh sums"));
+        assert!(!consulted.get() && !stored.get());
+        // Cached hit reuses without measuring.
+        let text = calibrate_or_reuse(
+            CalibrationSource::Cached,
+            || Ok("reused".into()),
+            || panic!("measured on a hit"),
+            |_| panic!("stored on a hit"),
+        )
+        .unwrap();
+        assert_eq!(text, "reused");
+        // Cached miss measures, stores before returning, names the miss.
+        let stored = Cell::new(false);
+        let text = calibrate_or_reuse(
+            CalibrationSource::Cached,
+            || Err(CalibrationMiss::NoCacheDir),
+            || Ok(("fresh sums".into(), calibration_sum())),
+            |_| stored.set(true),
+        )
+        .unwrap();
+        assert!(stored.get());
+        assert!(text.contains("calibration cache refused:"));
+        // Refused and CounterLost calibrations store nothing.
+        for failure in [
+            CalibrationFailure::Refused("no".into()),
+            CalibrationFailure::CounterLost(irq_counter::CounterRefusal::Read),
+        ] {
+            let stored = Cell::new(false);
+            let result = calibrate_or_reuse(
+                CalibrationSource::Cached,
+                || Err(CalibrationMiss::NoCacheDir),
+                || Err(failure),
+                |_| stored.set(true),
+            );
+            assert!(result.is_err() && !stored.get());
+        }
+    }
+
+    #[test]
+    fn reused_calibration_label_carries_outside_boot_and_version() {
+        let key = calibration_key();
+        let text = reused_calibration_text(&key, cached_calibration());
+        assert!(
+            text.starts_with("reused calibration: counter 200"),
+            "{text}"
+        );
+        assert!(text.contains("outside 0.0%"), "{text}");
+        assert!(text.contains("measured on CPU 3 boot boot-a"), "{text}");
+        let version_prefix: String = calibration_digest::CALIBRATION_CODE_DIGEST
+            .chars()
+            .take(12)
+            .collect();
+        assert!(text.contains(&version_prefix), "{text}");
     }
 }

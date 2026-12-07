@@ -191,36 +191,53 @@ fn pin_watch_paths_cover_the_gitlink_sources_the_reader_reads() {
     assert!(paths.iter().all(|path| path.exists()));
 }
 
+/// The revision of `repo`'s working tree, which must be a Git checkout.
+fn revision_of(repo: &Path) -> build_support::GitRevision {
+    build_support::git_revision_in(repo)
+        .expect("git_revision_in refused the fixture repository")
+        .expect("the fixture repository has no revision")
+}
+
 #[test]
 fn untracked_generated_output_does_not_taint_version() {
     let repo = initialized_repo();
-    let expected = git(repo.path(), &["rev-parse", "--short=12", "HEAD"]);
+    let commit = git(repo.path(), &["rev-parse", "HEAD"]);
+    let short = git(repo.path(), &["rev-parse", "--short=12", "HEAD"]);
 
     let output = repo.path().join("ignored/e2e/run/results.jsonl");
     fs::create_dir_all(output.parent().expect("output had no parent"))
         .expect("failed to create generated output directory");
     fs::write(output, "generated\n").expect("failed to write generated output");
 
-    assert_eq!(build_support::git_short_sha_in(repo.path()), expected);
+    let revision = revision_of(repo.path());
+    assert_eq!(
+        revision,
+        build_support::GitRevision {
+            commit: commit.clone(),
+            dirty: false,
+        }
+    );
+    assert_eq!(revision.short(), short);
+    assert_eq!(revision.full(), commit);
 }
 
 #[test]
 fn tracked_worktree_and_index_changes_taint_version() {
     let repo = initialized_repo();
+    let commit = git(repo.path(), &["rev-parse", "HEAD"]);
     let clean = git(repo.path(), &["rev-parse", "--short=12", "HEAD"]);
 
     fs::write(repo.path().join("tracked.txt"), "modified\n")
         .expect("failed to modify tracked fixture");
-    assert_eq!(
-        build_support::git_short_sha_in(repo.path()),
-        format!("{clean}-dirty")
-    );
+    let revision = revision_of(repo.path());
+    assert!(revision.dirty);
+    assert_eq!(revision.short(), format!("{clean}-dirty"));
+    assert_eq!(revision.full(), format!("{commit}-dirty"));
 
     git(repo.path(), &["add", "tracked.txt"]);
-    assert_eq!(
-        build_support::git_short_sha_in(repo.path()),
-        format!("{clean}-dirty")
-    );
+    let revision = revision_of(repo.path());
+    assert_eq!(revision.short(), format!("{clean}-dirty"));
+    assert_eq!(revision.full(), format!("{commit}-dirty"));
 }
 
 fn commit_all(repo: &Path, message: &str) {
@@ -241,7 +258,9 @@ fn commit_all(repo: &Path, message: &str) {
 }
 
 /// A crate inside `repo` whose build script is `build_support::emit_git_revision`
-/// and whose binary prints the revision it embedded.
+/// and whose binaries print the revision it embedded: `provenance-fixture`
+/// the short form (`HERMIT_BUILD_GIT_SHA`), `commit` the full one
+/// (`HERMIT_BUILD_GIT_COMMIT`).
 fn provenance_fixture(repo: &Path) -> PathBuf {
     let crate_dir = repo.join("fixture");
     fs::create_dir_all(crate_dir.join("src")).expect("failed to create fixture crate");
@@ -282,6 +301,12 @@ fn main() {
         "fn main() { println!(\"{}\", env!(\"HERMIT_BUILD_GIT_SHA\")); }\n",
     )
     .expect("failed to write fixture binary");
+    fs::create_dir_all(crate_dir.join("src/bin")).expect("failed to create fixture bin dir");
+    fs::write(
+        crate_dir.join("src/bin/commit.rs"),
+        "fn main() { println!(\"{}\", env!(\"HERMIT_BUILD_GIT_COMMIT\")); }\n",
+    )
+    .expect("failed to write fixture commit binary");
     fs::write(crate_dir.join(".gitignore"), "/target\n").expect("failed to write .gitignore");
     commit_all(repo, "add fixture crate");
     crate_dir
@@ -289,11 +314,21 @@ fn main() {
 
 /// One fixture build with `HERMIT_STAMP_GIT_SHA` set to `stamp`, or removed.
 fn fixture_build(crate_dir: &Path, stamp: Option<&str>) -> std::process::Output {
+    fixture_build_with(crate_dir, stamp, &[])
+}
+
+/// [`fixture_build`] with `env` added to Cargo's environment.
+fn fixture_build_with(
+    crate_dir: &Path,
+    stamp: Option<&str>,
+    env: &[(&str, &str)],
+) -> std::process::Output {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
     command
         .current_dir(crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"))
+        .envs(env.iter().copied())
         .args(["build", "--message-format=json"]);
     match stamp {
         Some(value) => command.env(build_support::STAMP_GIT_SHA_ENV, value),
@@ -304,7 +339,16 @@ fn fixture_build(crate_dir: &Path, stamp: Option<&str>) -> std::process::Output 
 
 /// Build the fixture and return Cargo's JSON messages.
 fn checked_fixture_build(crate_dir: &Path, stamp: Option<&str>) -> Vec<serde_json::Value> {
-    let output = fixture_build(crate_dir, stamp);
+    checked_fixture_build_with(crate_dir, stamp, &[])
+}
+
+/// [`checked_fixture_build`] with `env` added to Cargo's environment.
+fn checked_fixture_build_with(
+    crate_dir: &Path,
+    stamp: Option<&str>,
+    env: &[(&str, &str)],
+) -> Vec<serde_json::Value> {
+    let output = fixture_build_with(crate_dir, stamp, env);
     assert!(
         output.status.success(),
         "fixture build failed: {}",
@@ -406,13 +450,17 @@ fn cargo_rebuilds_provenance_after_staging_a_tracked_edit() {
     checked_fixture_build(&crate_dir, Some("1"));
     assert_eq!(checked_output(&mut Command::new(&binary)), expected);
 
+    // The requirement changed: a stamped build must never claim a clean tree
+    // over an edit, so it reruns its build script on every build and an
+    // UNSTAGED tracked edit marks the stamp dirty. (Before, an unstaged edit
+    // left the stamp unchanged by design.)
     fs::write(repo.path().join("tracked.txt"), "modified\n")
         .expect("failed to modify tracked fixture");
     checked_fixture_build(&crate_dir, Some("1"));
     assert_eq!(
         checked_output(&mut Command::new(&binary)),
-        expected,
-        "an unstaged edit intentionally leaves embedded provenance unchanged"
+        format!("{expected}-dirty"),
+        "a stamped build reruns its build script, so an unstaged tracked edit marks it dirty"
     );
 
     git(repo.path(), &["add", "tracked.txt"]);
@@ -420,7 +468,7 @@ fn cargo_rebuilds_provenance_after_staging_a_tracked_edit() {
     assert_eq!(
         checked_output(&mut Command::new(&binary)),
         format!("{expected}-dirty"),
-        "staging changes the watched index and must refresh embedded provenance"
+        "a staged tracked edit marks a stamped build dirty"
     );
 
     commit_all(repo.path(), "commit the staged edit");
@@ -465,31 +513,150 @@ fn cargo_rebuilds_provenance_after_staging_a_tracked_edit() {
 fn only_an_explicit_opt_in_embeds_a_revision() {
     let repo = initialized_repo();
     let outside = tempfile::tempdir().expect("failed to create non-repository directory");
-    let expected = git(repo.path(), &["rev-parse", "--short=12", "HEAD"]);
+    let expected = build_support::GitRevision {
+        commit: git(repo.path(), &["rev-parse", "HEAD"]),
+        dirty: false,
+    };
 
     for opt_out in [None, Some(""), Some("0")] {
         assert_eq!(
-            build_support::embedded_git_sha_in(repo.path(), opt_out),
+            build_support::embedded_git_revision_in(repo.path(), opt_out),
             Ok(None)
         );
         assert_eq!(
-            build_support::embedded_git_sha_in(outside.path(), opt_out),
+            build_support::embedded_git_revision_in(outside.path(), opt_out),
             Ok(None),
             "an unstamped build must not need a Git checkout"
         );
     }
     assert_eq!(
-        build_support::embedded_git_sha_in(repo.path(), Some("1")),
+        build_support::embedded_git_revision_in(repo.path(), Some("1")),
         Ok(Some(expected))
     );
-    let error = build_support::embedded_git_sha_in(outside.path(), Some("1"))
+    let error = build_support::embedded_git_revision_in(outside.path(), Some("1"))
         .expect_err("a stamped build outside a checkout must fail");
     assert!(error.contains("requires a Git checkout"), "{error}");
     for misspelled in ["true", "yes", " 1"] {
-        let error = build_support::embedded_git_sha_in(repo.path(), Some(misspelled))
+        let error = build_support::embedded_git_revision_in(repo.path(), Some(misspelled))
             .expect_err("only 1 opts in");
         assert!(error.contains("must be 1"), "{error}");
     }
+}
+
+/// A stamped build embeds the full 40-digit commit, and the short form it
+/// also embeds is that commit's first 12 digits; an unstamped one embeds
+/// neither. The build script writes both from one read of the tree.
+#[test]
+fn a_stamped_cargo_build_embeds_the_full_commit() {
+    let repo = initialized_repo();
+    let crate_dir = provenance_fixture(repo.path());
+    let short = crate_dir.join("target/debug/provenance-fixture");
+    let full = crate_dir.join("target/debug/commit");
+
+    let messages = checked_fixture_build(&crate_dir, None);
+    assert_eq!(checked_output(&mut Command::new(&full)), "unknown");
+    assert!(
+        build_script_output(&messages).contains("cargo:rustc-env=HERMIT_BUILD_GIT_COMMIT=unknown"),
+        "{}",
+        build_script_output(&messages)
+    );
+
+    let commit = git(repo.path(), &["rev-parse", "HEAD"]);
+    checked_fixture_build(&crate_dir, Some("1"));
+    assert_eq!(checked_output(&mut Command::new(&full)), commit);
+    assert_eq!(checked_output(&mut Command::new(&short)), commit[..12]);
+
+    fs::write(repo.path().join("tracked.txt"), "modified\n")
+        .expect("failed to modify tracked fixture");
+    git(repo.path(), &["add", "tracked.txt"]);
+    checked_fixture_build(&crate_dir, Some("1"));
+    assert_eq!(
+        checked_output(&mut Command::new(&full)),
+        format!("{commit}-dirty")
+    );
+    assert_eq!(
+        checked_output(&mut Command::new(&short)),
+        format!("{}-dirty", &commit[..12])
+    );
+}
+
+/// A stamped build after an UNSTAGED edit to a tracked file reads dirty,
+/// although no HEAD, index or ref moved: the build script names a path it
+/// never creates, so Cargo reruns it on every stamped build. Undoing the edit
+/// makes the next stamped build clean again.
+#[test]
+fn a_stamped_build_after_an_unstaged_tracked_edit_reads_dirty() {
+    let repo = initialized_repo();
+    let crate_dir = provenance_fixture(repo.path());
+    let full = crate_dir.join("target/debug/commit");
+    let commit = git(repo.path(), &["rev-parse", "HEAD"]);
+
+    let messages = checked_fixture_build(&crate_dir, Some("1"));
+    assert_eq!(checked_output(&mut Command::new(&full)), commit);
+    let script_output = build_script_output(&messages);
+    assert!(
+        script_output.lines().any(|line| {
+            line.starts_with("cargo:rerun-if-changed=")
+                && line.ends_with(build_support::STAMP_RERUN_MARKER)
+        }),
+        "a stamped build must name its never-created rerun marker: {script_output}"
+    );
+
+    fs::write(repo.path().join("tracked.txt"), "unstaged edit\n")
+        .expect("failed to modify tracked fixture");
+    checked_fixture_build(&crate_dir, Some("1"));
+    assert_eq!(
+        checked_output(&mut Command::new(&full)),
+        format!("{commit}-dirty"),
+        "an unstaged tracked edit must mark a stamped build dirty"
+    );
+
+    fs::write(repo.path().join("tracked.txt"), "clean\n")
+        .expect("failed to restore tracked fixture");
+    checked_fixture_build(&crate_dir, Some("1"));
+    assert_eq!(
+        checked_output(&mut Command::new(&full)),
+        commit,
+        "undoing the edit must make the next stamped build clean again"
+    );
+}
+
+/// Two clean builds of one commit embed the same revision, whatever the
+/// checkout's path and the build's date: the stamp depends only on the
+/// source. (Whether the two binaries are byte-identical is a separate,
+/// measured question; this checks only what the stamp contributes.)
+#[test]
+fn two_builds_of_one_commit_embed_the_same_revision() {
+    let repo = initialized_repo();
+    let first = provenance_fixture(repo.path());
+    let commit = git(repo.path(), &["rev-parse", "HEAD"]);
+    let elsewhere = tempfile::tempdir().expect("failed to create a second checkout's parent");
+    let clone = elsewhere.path().join("a-different-path");
+    git(
+        elsewhere.path(),
+        &[
+            "clone",
+            "--quiet",
+            repo.path().to_str().expect("fixture path is UTF-8"),
+            clone.to_str().expect("fixture path is UTF-8"),
+        ],
+    );
+    assert_eq!(git(&clone, &["rev-parse", "HEAD"]), commit);
+    let second = clone.join("fixture");
+
+    // Days apart: a stamp that read the clock would differ.
+    checked_fixture_build_with(&first, Some("1"), &[("SOURCE_DATE_EPOCH", "0")]);
+    checked_fixture_build_with(&second, Some("1"), &[("SOURCE_DATE_EPOCH", "1764460800")]);
+    for binary in ["commit", "provenance-fixture"] {
+        let built_here = checked_output(&mut Command::new(first.join("target/debug").join(binary)));
+        let built_there =
+            checked_output(&mut Command::new(second.join("target/debug").join(binary)));
+        assert_eq!(built_here, built_there, "{binary}");
+    }
+    assert_eq!(
+        checked_output(&mut Command::new(first.join("target/debug/commit"))),
+        commit
+    );
 }
 
 fn write_reverie_pin(tree: &Path, rev: &str) {

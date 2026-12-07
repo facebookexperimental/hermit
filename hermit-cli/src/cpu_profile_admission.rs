@@ -1630,7 +1630,7 @@ pub fn refuse_unadmitted_launch(
 #[cfg(target_arch = "x86_64")]
 pub fn qualify_host() -> Result<Qualification, AdmissionRefusal> {
     qualify_host_with(&crate::host_qualification::HostKey::current(), |_| {
-        xstate_probe::qualify(xstate_probe::ProbeOptions::default())
+        xstate_probe::qualify_fresh(xstate_probe::ProbeOptions::default())
     })
 }
 
@@ -4066,4 +4066,60 @@ pub(crate) mod tests {
             }
         }
     }
+
+    /// The calibration cache's code version IS this digest of the probe
+    /// sources: any change to a hashed file fails here, and the only way
+    /// to pass again is to change `CALIBRATION_CODE_DIGEST` itself - which
+    /// changes every cache key and file name with it, so an unbumped pin
+    /// refresh cannot reuse bindings measured by older calibration code.
+    /// This test lives outside the hashed set on purpose.
+    #[test]
+    fn calibration_cache_version_matches_probe_sources() {
+        use sha2::Digest;
+        fn sha256_hex(bytes: &[u8]) -> String {
+            let digest = sha2::Sha256::digest(bytes);
+            digest.iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+        let files: [(&str, &[u8], &str); 4] = [
+            (
+                "xstate_probe/mod.rs",
+                include_bytes!("xstate_probe/mod.rs"),
+                PINNED_XSTATE_MOD_SHA256,
+            ),
+            (
+                "xstate_probe/irq_counter.rs",
+                include_bytes!("xstate_probe/irq_counter.rs"),
+                PINNED_IRQ_COUNTER_SHA256,
+            ),
+            (
+                "xstate_probe/asm.rs",
+                include_bytes!("xstate_probe/asm.rs"),
+                PINNED_ASM_SHA256,
+            ),
+            (
+                "host_qualification.rs",
+                include_bytes!("host_qualification.rs"),
+                PINNED_HOST_QUALIFICATION_SHA256,
+            ),
+        ];
+        let mut joined = String::new();
+        for (name, bytes, pinned) in files {
+            let actual = sha256_hex(bytes);
+            assert_eq!(actual, pinned, "{name} changed: refresh its pin");
+            joined.push_str(&actual);
+        }
+        assert_eq!(
+            sha256_hex(joined.as_bytes()),
+            crate::xstate_probe::calibration_digest::CALIBRATION_CODE_DIGEST,
+            "probe sources changed: CALIBRATION_CODE_DIGEST must change with them"
+        );
+    }
+    const PINNED_XSTATE_MOD_SHA256: &str =
+        "c93e1b349edbe6238cce3fefe6886b0f0db34da2a6bcd02397effc553c064d06";
+    const PINNED_IRQ_COUNTER_SHA256: &str =
+        "2d738cdc7afbcfabcd721afc32089953cb6922a7c5bc222e8d544423bade6158";
+    const PINNED_ASM_SHA256: &str =
+        "1a628a1b00f6763e336201baae51f0867e161902db3cbba519dad1616db247e0";
+    const PINNED_HOST_QUALIFICATION_SHA256: &str =
+        "f07cc6d2c8901611d8aebbaae38dea348c1dfc047e5c2d356e83dfee8efef646";
 }

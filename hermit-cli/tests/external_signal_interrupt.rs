@@ -71,6 +71,30 @@
 //! independent wall-clock deadline. A lost interruption is a hang, so each
 //! run must print `RESULT` within `RESULT_BOUND` of `READY`.
 //!
+//! Each guest run's CPU is bounded in phases (`PhaseClock`): a startup,
+//! `STARTUP_CPU_BOUND`, and the rest of the run, `RESULT_CPU_BOUND`. Where the
+//! guest's stdout streams, the startup ends at its `READY` line, or, for a
+//! guest mode that prints none (`ReadyLine::Never`), at the first sight of its
+//! process, and the rest ends at `RESULT`; such a guest's teardown after
+//! `RESULT`, until Hermit exits, has a phase of its own, `POST_RESULT_CPU_BOUND`,
+//! and a guest so declared that prints `READY` fails the cell by name. Under
+//! `--verify`, Hermit writes the guest's stdout only after both runs and their
+//! comparison, so readings of the cell's process tree mark the phases instead:
+//! each run's startup ends at the first sight of its guest process (by
+//! argv[0]), its rest when none of its processes is alive, and a compare
+//! phase, `COMPARE_CPU_BOUND`, runs from then until Hermit exits. Hermit's run
+//! lines are checked for order and count; a missing or misplaced one, or a run
+//! whose guest process was never seen, fails the cell by name. A guest can live
+//! less than one reading, so a reading is not the only sight of it: Hermit
+//! writes each run's INFO log to a file (`--keep-logs`), and a run whose log
+//! holds a syscall that a guest thread completed was seen (`VerifyLogs`). After
+//! a match Hermit deletes run 2's log and keeps run 1's, so the verdict on a
+//! run 2 that no reading saw waits for Hermit's verdict on the comparison
+//! (`HeldRunTwo`), while its line reaches the clock on time: a match, which
+//! compares every INFO record, with run 1's kept log showing a guest syscall,
+//! is the sight of it. Only a run that no reading saw and that neither its log
+//! nor that match shows fails as never seen.
+//!
 //! External cells send `SIGUSR1` from this host process, which is outside
 //! Hermit's deterministic schedule; the `usr2` cells add `SIGUSR2`, and the
 //! external-SIGCHLD cells send a caught `SIGCHLD` instead, to a guest that never
@@ -119,6 +143,8 @@ use std::cell::Cell;
 use std::fs;
 use std::io::BufRead;
 use std::io::BufReader;
+use std::io::Seek;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -144,10 +170,25 @@ use std::time::Instant;
 const WATCHDOG_BACKSTOP: Duration = Duration::from_secs(600);
 /// CPU bound on one whole cell (Hermit's whole process group).
 const CELL_CPU_BOUND: Duration = Duration::from_secs(10);
-/// CPU bound from starting Hermit to the guest's `READY` line.
+/// CPU bound on a guest run's startup (`PhaseClock`): from starting Hermit to
+/// the guest's `READY` line, or to the first sight of its process for a guest
+/// that prints none; under `--verify`, from the start of each run to the first
+/// sight of its guest process.
 const STARTUP_CPU_BOUND: Duration = Duration::from_secs(4);
-/// CPU bound from the guest's `READY` line to its `RESULT` line.
+/// CPU bound on the rest of a guest run (`PhaseClock`): from the end of its
+/// startup to the guest's `RESULT` line; under `--verify`, until none of the
+/// run's guest processes is alive.
 const RESULT_CPU_BOUND: Duration = Duration::from_secs(4);
+/// Under `--verify`, CPU bound from the exit of run 2's guest processes until
+/// Hermit exits: the comparison of the two runs and the output it then writes
+/// (`PhaseClock`). This span fell under the startup bound before the phases
+/// were per run, and it keeps that bound's 4 CPU-s.
+const COMPARE_CPU_BOUND: Duration = Duration::from_secs(4);
+/// For a streaming guest that prints no `READY` (`ReadyLine::Never`), CPU bound
+/// from its `RESULT` line until Hermit exits: the guest's teardown and Hermit's
+/// exit (`PhaseClock`). This span fell under the startup bound before, and it
+/// keeps that bound's 4 CPU-s.
+const POST_RESULT_CPU_BOUND: Duration = Duration::from_secs(4);
 /// One test's total CPU budget across all of its cells (children's CPU).
 /// At the owner rule's 60 s cap, because one budget serves every test in
 /// this file and the largest cell matrices run far more cells than the
@@ -155,8 +196,8 @@ const RESULT_CPU_BOUND: Duration = Duration::from_secs(4);
 const TEST_CPU_BUDGET: Duration = Duration::from_secs(60);
 /// CPU budget for compiling the guest (measured 0.44 s, above).
 const GUEST_COMPILE_CPU: Duration = Duration::from_secs(2);
-/// Wall backstop from starting Hermit to the guest's `READY` line: 8x the
-/// former 20 s wall-primary bound.
+/// Wall backstop on the span `STARTUP_CPU_BOUND` bounds: 8x the former 20 s
+/// wall-primary bound.
 const STARTUP_BOUND: Duration = Duration::from_secs(160);
 /// The per-test wall kill in `.config/nextest.toml` (57 s), before the runner
 /// scales it by `HERMIT_TEST_WALL_TIMEOUT_MULTIPLIER`.
@@ -164,12 +205,18 @@ const NEXTEST_WALL_KILL: Duration = Duration::from_secs(57);
 /// Wall time kept free below that kill for this harness to stop Hermit, reap
 /// it, and report which cell and phase ran out of time.
 const REPORT_MARGIN: Duration = Duration::from_secs(5);
-/// Wall backstop from the guest's `READY` line to its `RESULT` line: 8x the
-/// former 20 s wall-primary bound. The CPU bound above is primary; it
+/// Wall backstop on the span `RESULT_CPU_BOUND` bounds: 8x the former 20 s
+/// wall-primary bound. The CPU bound above is primary; it
 /// catches a lost interruption, which hangs or spins; neither is a timing
 /// assertion, which the `ELAPSED` windows below make on Hermit's virtual
 /// clock. Every passing run measured on 2026-09-28 finished in under 3 s.
 const RESULT_BOUND: Duration = Duration::from_secs(160);
+/// Wall backstop on the span `COMPARE_CPU_BOUND` bounds: the 160 s of
+/// `STARTUP_BOUND`, under which this span fell before.
+const COMPARE_BOUND: Duration = Duration::from_secs(160);
+/// Wall backstop on the span `POST_RESULT_CPU_BOUND` bounds: the 160 s of
+/// `STARTUP_BOUND`, under which this span fell before.
+const POST_RESULT_BOUND: Duration = Duration::from_secs(160);
 /// Wall-clock delay between `READY` and the external signal, so the guest has
 /// entered the blocking call. An early signal cannot make a broken Hermit pass:
 /// the handler would run first and the wait would then block with no waker.
@@ -389,22 +436,28 @@ fn guest() -> &'static Path {
         let status = loop {
             match compiler.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None)
-                    if Instant::now() < deadline && pgid_cpu(compiler_pgid) < GUEST_COMPILE_CPU =>
-                {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
                 Ok(None) => {
                     let cpu = pgid_cpu(compiler_pgid);
+                    if Instant::now() < deadline
+                        && cpu.as_ref().is_ok_and(|cpu| *cpu < GUEST_COMPILE_CPU)
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    // Over budget, past the backstop, or its CPU unreadable:
+                    // stop the compiler first, then report.
                     let _ = compiler.kill();
                     let reaped = compiler.wait();
+                    let used = match &cpu {
+                        Ok(cpu) => format!("{:.2}s CPU used", cpu.as_secs_f64()),
+                        Err(why) => format!("its CPU could not be read: {why}"),
+                    };
                     panic!(
                         "compiling {} did not finish within its {:.1}s CPU budget \
-                         ({:.2}s CPU used) or the test's wall backstop; \
+                         ({used}) or the test's wall backstop; \
                          the compiler was killed and reaped ({reaped:?})",
                         source.display(),
                         GUEST_COMPILE_CPU.as_secs_f64(),
-                        cpu.as_secs_f64(),
                     );
                 }
                 Err(error) => panic!("failed to wait for the guest's compiler: {error}"),
@@ -503,7 +556,10 @@ fn children_cpu() -> Duration {
 /// CPU time summed over the process tree rooted at `root` (each cell's
 /// Hermit starts its own process group, or its own session as leader, so
 /// the tree is the cell). Walking `children` files costs O(tree); a full
-/// `/proc` scan every 50 ms measured more CPU than the cell itself.
+/// `/proc` scan every 50 ms measured more CPU than the cell itself. A kernel
+/// without `CONFIG_PROC_CHILDREN` has no `children` files, and a walk of them
+/// would see the root alone, so there the walk scans `/proc` for parents
+/// instead (`ChildDiscovery`), at that cost.
 ///
 /// Each live process contributes only its own utime+stime; waited-for
 /// descendant CPU (cutime+cstime) is taken at the root alone, whose
@@ -512,51 +568,259 @@ fn children_cpu() -> Duration {
 /// once per ancestor the walk reads after each reap — the walk is not
 /// atomic, and cell teardown cascades exits through it — which
 /// inflated the reading and tripped the CPU budget on healthy cells.
-fn pgid_cpu(root: u32) -> Duration {
-    let clk_tck = {
-        let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        if tck > 0 { tck as u64 } else { 100 }
+///
+/// A tree that cannot be found is an error, which the caller reports by name
+/// after it has stopped its child.
+fn pgid_cpu(root: u32) -> Result<Duration, String> {
+    cell_tree(root, None).map(|sample| sample.cpu)
+}
+
+/// Clock ticks per second (`_SC_CLK_TCK`), the unit of `/proc/<pid>/stat`'s
+/// times.
+fn clock_ticks_per_second() -> u64 {
+    let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if tck > 0 { tck as u64 } else { 100 }
+}
+
+/// The fields of `/proc/<pid>/stat` this file reads.
+struct ProcStat {
+    comm: String,
+    ppid: u32,
+    /// utime + stime, in clock ticks.
+    own_ticks: u64,
+    /// cutime + cstime, the CPU of its waited-for descendants, in clock ticks.
+    reaped_ticks: u64,
+    /// When it started, in clock ticks after boot.
+    start: u64,
+}
+
+/// `pid`'s `/proc/<pid>/stat`, or `None` once it has gone. A field that does
+/// not parse reads as 0, as it always has here.
+fn proc_stat(pid: u32) -> Option<ProcStat> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    if fields.len() < 15 {
+        return None;
+    }
+    let field = |i: usize| -> u64 { fields.get(i).and_then(|f| f.parse().ok()).unwrap_or(0) };
+    let comm = match stat.find('(') {
+        Some(open) if open < close => stat[open + 1..close].to_string(),
+        _ => String::new(),
     };
-    let mut ticks: u64 = 0;
+    Some(ProcStat {
+        comm,
+        ppid: u32::try_from(field(1)).unwrap_or(0),
+        own_ticks: field(11).saturating_add(field(12)),
+        reaped_ticks: field(13).saturating_add(field(14)),
+        start: field(19),
+    })
+}
+
+/// Every live process's pid and parent pid, from one scan of `/proc`.
+fn parent_table() -> Result<Vec<(u32, u32)>, String> {
+    parent_table_in(Path::new("/proc"))
+}
+
+/// `parent_table` from the directory `proc_dir`. A scan that cannot read it,
+/// or whose table does not list this process, fails by name: an empty table
+/// would make a walk see its root alone.
+fn parent_table_in(proc_dir: &Path) -> Result<Vec<(u32, u32)>, String> {
+    let entries = match fs::read_dir(proc_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return Err(format!(
+                "cannot scan {} for the cell's processes: {error}",
+                proc_dir.display()
+            ));
+        }
+    };
+    let table: Vec<(u32, u32)> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter_map(|pid| Some((pid, proc_stat(pid)?.ppid)))
+        .collect();
+    if !table.iter().any(|&(pid, _)| pid == std::process::id()) {
+        return Err(format!(
+            "the scan of {} for the cell's processes does not list this process",
+            proc_dir.display()
+        ));
+    }
+    Ok(table)
+}
+
+/// How a walk of a process tree finds each process's children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildDiscovery {
+    /// `/proc/<pid>/task/*/children` (`CONFIG_PROC_CHILDREN`).
+    ChildrenFiles,
+    /// Each process's parent, from a scan of all of `/proc`: for a kernel
+    /// without `children` files, where a walk of them would see the root alone.
+    ParentScan,
+}
+
+impl ChildDiscovery {
+    /// `ChildrenFiles` if this kernel gives `root`, which must be alive, a
+    /// `children` file; otherwise `ParentScan`. A missing file never reads as
+    /// a process without children.
+    fn for_kernel(root: u32) -> Self {
+        if Path::new(&format!("/proc/{root}/task/{root}/children")).exists() {
+            Self::ChildrenFiles
+        } else {
+            Self::ParentScan
+        }
+    }
+}
+
+/// Visit each process of the tree rooted at `root` once (at most 4096), with
+/// its stat, finding children as `discovery` says; or say why the tree could
+/// not be found.
+fn walk_tree(
+    root: u32,
+    discovery: ChildDiscovery,
+    mut visit: impl FnMut(u32, &ProcStat),
+) -> Result<(), String> {
+    let parents = match discovery {
+        ChildDiscovery::ChildrenFiles => Vec::new(),
+        ChildDiscovery::ParentScan => parent_table()?,
+    };
     let mut stack = vec![root];
     let mut seen = std::collections::HashSet::new();
     while let Some(pid) = stack.pop() {
         if !seen.insert(pid) || seen.len() > 4096 {
             continue;
         }
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        let Some(stat) = proc_stat(pid) else {
             continue;
         };
-        let Some(close) = stat.rfind(')') else {
-            continue;
-        };
-        let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
-        if fields.len() < 15 {
-            continue;
-        }
-        let parse = |i: usize| fields.get(i).and_then(|f| f.parse::<u64>().ok());
-        // utime, stime for every process; cutime, cstime at the root only.
-        let fields = if pid == root {
-            [11, 12, 13, 14].as_slice()
-        } else {
-            [11, 12].as_slice()
-        };
-        for &i in fields {
-            ticks = ticks.saturating_add(parse(i).unwrap_or(0));
-        }
-        if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
-            for task in tasks.flatten() {
-                if let Ok(children) = fs::read_to_string(task.path().join("children")) {
-                    stack.extend(
-                        children
-                            .split_whitespace()
-                            .filter_map(|text| text.parse::<u32>().ok()),
-                    );
+        visit(pid, &stat);
+        match discovery {
+            ChildDiscovery::ChildrenFiles => {
+                let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+                    continue;
+                };
+                for task in tasks.flatten() {
+                    if let Ok(children) = fs::read_to_string(task.path().join("children")) {
+                        stack.extend(
+                            children
+                                .split_whitespace()
+                                .filter_map(|text| text.parse::<u32>().ok()),
+                        );
+                    }
                 }
             }
+            ChildDiscovery::ParentScan => stack.extend(
+                parents
+                    .iter()
+                    .filter(|&&(_, parent)| parent == pid)
+                    .map(|&(child, _)| child),
+            ),
         }
     }
-    Duration::from_secs_f64(ticks as f64 / clk_tck as f64)
+    Ok(())
+}
+
+/// One reading of a cell's process tree.
+struct Sample {
+    /// When the walk began, on this process's clock.
+    at: Instant,
+    /// When the walk began, in clock ticks after boot (the clock of a
+    /// `Guest`'s start time).
+    tick: u64,
+    /// The tree's CPU, as `pgid_cpu` sums it.
+    cpu: Duration,
+    /// The processes in the tree whose argv[0] is the guest's path, compared
+    /// as `pids_with_argv0` compares it.
+    guests: Vec<Guest>,
+}
+
+/// Read the tree rooted at `root`, finding children as this kernel allows.
+fn cell_tree(root: u32, guest_argv0: Option<&Path>) -> Result<Sample, String> {
+    cell_tree_by(root, guest_argv0, ChildDiscovery::for_kernel(root))
+}
+
+/// Read the tree rooted at `root`, finding children as `discovery` says.
+fn cell_tree_by(
+    root: u32,
+    guest_argv0: Option<&Path>,
+    discovery: ChildDiscovery,
+) -> Result<Sample, String> {
+    let at = Instant::now();
+    let tick = boot_ticks();
+    let want = guest_argv0.map(|path| path.as_os_str().as_encoded_bytes());
+    let mut ticks: u64 = 0;
+    let mut guests = Vec::new();
+    walk_tree(root, discovery, |pid, stat| {
+        // utime, stime for every process; cutime, cstime at the root only.
+        ticks = ticks.saturating_add(stat.own_ticks);
+        if pid == root {
+            ticks = ticks.saturating_add(stat.reaped_ticks);
+        }
+        if let Some(want) = want
+            && let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline"))
+            && cmdline.split(|byte| *byte == 0).next() == Some(want)
+        {
+            guests.push((pid, stat.start));
+        }
+    })?;
+    Ok(Sample {
+        at,
+        tick,
+        cpu: Duration::from_secs_f64(ticks as f64 / clock_ticks_per_second() as f64),
+        guests,
+    })
+}
+
+/// Take one reading of the cell's tree and give it to `phases`: the tree's
+/// CPU, or why the tree could not be read.
+fn take_reading(
+    phases: &mut PhaseClock,
+    root: u32,
+    guest_argv0: Option<&Path>,
+    discovery: ChildDiscovery,
+) -> Result<Duration, String> {
+    let sample = cell_tree_by(root, guest_argv0, discovery)?;
+    phases.observe_tree(sample.at, sample.tick, sample.cpu, &sample.guests);
+    Ok(sample.cpu)
+}
+
+/// The cell's CPU by process before a failed cell's kill, largest first: did
+/// Hermit, the guest or a helper burn it. A parent scan finds the processes
+/// on every kernel; it runs once per failure. The root's line includes its
+/// waited-for descendants, so the lines sum to the tree's CPU.
+fn cpu_breakdown(root: u32) -> String {
+    let tck = clock_ticks_per_second() as f64;
+    let mut entries: Vec<(u32, String, Duration)> = Vec::new();
+    let walked = walk_tree(root, ChildDiscovery::ParentScan, |pid, stat| {
+        let ticks = if pid == root {
+            stat.own_ticks.saturating_add(stat.reaped_ticks)
+        } else {
+            stat.own_ticks
+        };
+        let cpu = Duration::from_secs_f64(ticks as f64 / tck);
+        entries.push((pid, stat.comm.clone(), cpu));
+    });
+    if let Err(why) = walked {
+        return format!("no process-tree CPU before the kill: {why}");
+    }
+    if entries.is_empty() {
+        return "no process-tree CPU before the kill: Hermit had already exited".to_string();
+    }
+    entries.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    let total: Duration = entries.iter().map(|(_, _, cpu)| *cpu).sum();
+    let mut text = format!(
+        "process-tree CPU before the kill: {:.2}s over {} processes, largest first \
+         (the root includes its waited-for descendants):",
+        total.as_secs_f64(),
+        entries.len()
+    );
+    for (pid, comm, cpu) in entries.iter().take(8) {
+        text.push_str(&format!("\n  pid {pid} ({comm}) {:.2}s", cpu.as_secs_f64()));
+    }
+    if entries.len() > 8 {
+        text.push_str(&format!("\n  ... {} more", entries.len() - 8));
+    }
+    text
 }
 
 thread_local! {
@@ -638,7 +902,13 @@ fn phase_deadline(
 fn every_cell_phase_ends_by_the_tests_wall_deadline() {
     let start = Instant::now();
     let soon = start + Duration::from_secs(5);
-    for bound in [STARTUP_BOUND, RESULT_BOUND, WATCHDOG_BACKSTOP] {
+    for bound in [
+        STARTUP_BOUND,
+        RESULT_BOUND,
+        COMPARE_BOUND,
+        POST_RESULT_BOUND,
+        WATCHDOG_BACKSTOP,
+    ] {
         assert_eq!(
             phase_deadline(start, bound, soon),
             (soon, "the test's wall backstop"),
@@ -652,9 +922,2211 @@ fn every_cell_phase_ends_by_the_tests_wall_deadline() {
         );
     }
     assert!(
-        STARTUP_CPU_BOUND + RESULT_CPU_BOUND <= CELL_CPU_BOUND && CELL_CPU_BOUND <= TEST_CPU_BUDGET,
+        STARTUP_CPU_BOUND + RESULT_CPU_BOUND <= CELL_CPU_BOUND
+            && COMPARE_CPU_BOUND <= CELL_CPU_BOUND
+            && POST_RESULT_CPU_BOUND <= CELL_CPU_BOUND
+            && CELL_CPU_BOUND <= TEST_CPU_BUDGET,
         "phase CPU bounds must nest in the cell and test CPU budgets"
     );
+}
+
+/// How a cell's guest runs show this harness their phases (`PhaseClock`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellMode {
+    /// Without `--verify`, for a guest that prints `READY`: the guest's stdout
+    /// file grows as the guest writes, and `READY` ends its startup.
+    Streaming,
+    /// Without `--verify`, for a guest that prints no `READY` (`ReadyLine::Never`):
+    /// the first sight of its process ends its startup.
+    StreamingWithoutReady,
+    /// Under `--verify`, Hermit writes the guest's stdout only after both runs
+    /// and their comparison (`emit_compared_guest_output` in
+    /// hermit-cli/src/bin/hermit/verify.rs), so readings of the cell's process
+    /// tree mark its phases (`TreeClock`).
+    Verified,
+}
+
+/// Whether a cell's guest prints `READY` before it blocks, as the cell
+/// declares it. Every guest mode of tests/c/external_signal_interrupt.c does
+/// except its trial modes (`pdeath_main`, `exit_signal_main`, `stop_hup_main`
+/// and `hangup_main`), which print a `TRIAL` line per trial and then `RESULT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadyLine {
+    Printed,
+    Never,
+}
+
+/// A guest process: its pid, and its start time in clock ticks after boot
+/// (`/proc/<pid>/stat` field 22), which tells a reused pid apart.
+type Guest = (u32, u64);
+
+/// Now in clock ticks after boot (`CLOCK_BOOTTIME`), the clock and unit of a
+/// process's start time in `/proc/<pid>/stat`.
+fn boot_ticks() -> u64 {
+    let tck = clock_ticks_per_second();
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) };
+    assert_eq!(rc, 0, "clock_gettime(CLOCK_BOOTTIME) failed");
+    now.tv_sec as u64 * tck + now.tv_nsec as u64 * tck / 1_000_000_000
+}
+
+/// One phase of a cell, for its phase line: its name, its CPU, and how it
+/// ended (`open` for the phase still open when the cell ended).
+#[derive(Clone, Debug)]
+struct Span {
+    name: String,
+    cpu: Duration,
+    end: String,
+}
+
+impl Span {
+    fn new(name: impl Into<String>, cpu: Duration, end: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            cpu,
+            end: end.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Span {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let seconds = self.cpu.as_secs_f64();
+        write!(f, "{} {seconds:.2}s ({})", self.name, self.end)
+    }
+}
+
+/// The phase clock of a streaming cell: from starting Hermit to the end of its
+/// startup (`STARTUP_CPU_BOUND`, `STARTUP_BOUND`), then to the guest's `RESULT`
+/// line (`RESULT_CPU_BOUND`, `RESULT_BOUND`). The startup ends at the guest's
+/// `READY` line or, for a guest that prints none, at the first sight of its
+/// process; such a guest's teardown after `RESULT`, until Hermit exits, has a
+/// phase of its own (`POST_RESULT_CPU_BOUND`, `POST_RESULT_BOUND`).
+struct StdoutClock {
+    started: Instant,
+    test_deadline: Instant,
+    ready_line: ReadyLine,
+    /// When the startup ended, the cell's CPU then, and how it ended.
+    ready: Option<(Instant, Duration, String)>,
+    /// When the guest's `READY` line appeared.
+    stdout_ready: Option<Instant>,
+    /// Whether the guest's `RESULT` line has appeared.
+    has_result: bool,
+    /// When the `RESULT` line first appeared, and the cell's CPU then.
+    result: Option<(Instant, Duration)>,
+    /// Whether a guest declared to print no `READY` printed one.
+    ready_contradicted: bool,
+}
+
+impl StdoutClock {
+    fn observe_stdout(&mut self, ready: bool, result: bool, cpu: Duration, now: Instant) {
+        if ready && self.stdout_ready.is_none() {
+            self.stdout_ready = Some(now);
+            match self.ready_line {
+                ReadyLine::Printed => self.ready = Some((now, cpu, "READY".to_string())),
+                ReadyLine::Never => self.ready_contradicted = true,
+            }
+        }
+        if result && self.result.is_none() {
+            self.result = Some((now, cpu));
+        }
+        self.has_result = result;
+    }
+
+    /// Why the cell's `ReadyLine` declaration is wrong, if its guest showed it.
+    fn contradiction(&self) -> Option<String> {
+        if !self.ready_contradicted {
+            return None;
+        }
+        let why = "the cell declares that its guest prints no READY line (`ReadyLine::Never`), \
+                   but it printed one";
+        Some(why.to_string())
+    }
+
+    /// Why a guest that prints no `READY` has not let Hermit exit in time after
+    /// its `RESULT` line, at `now` with `cpu` used, if it has not.
+    fn post_result_failure(&self, cell: usize, cpu: Duration, now: Instant) -> Option<String> {
+        if self.ready_line == ReadyLine::Printed || self.ready.is_none() {
+            return None;
+        }
+        let (since, since_cpu) = self.result?;
+        let (deadline, limit) = phase_deadline(since, POST_RESULT_BOUND, self.test_deadline);
+        let used = cpu.saturating_sub(since_cpu);
+        if used < POST_RESULT_CPU_BOUND && now < deadline {
+            return None;
+        }
+        Some(format!(
+            "cell {cell}: Hermit still running {:.1}s after the guest's RESULT line \
+             ({:.2}s CPU of {:.1}s post-RESULT CPU bound), at {limit}: the guest's \
+             teardown or Hermit's exit did not finish",
+            now.saturating_duration_since(since).as_secs_f64(),
+            used.as_secs_f64(),
+            POST_RESULT_CPU_BOUND.as_secs_f64(),
+        ))
+    }
+
+    fn observe_guests(&mut self, guests: &[Guest], cpu: Duration, at: Instant) {
+        if self.ready_line == ReadyLine::Never
+            && self.ready.is_none()
+            && let Some(&(pid, _)) = guests.first()
+        {
+            self.ready = Some((at, cpu, format!("guest pid {pid}")));
+        }
+    }
+
+    fn startup_failure(&self, cell: usize, cpu: Duration, now: Instant) -> Option<String> {
+        if self.ready.is_some() {
+            return None;
+        }
+        let (deadline, limit) = phase_deadline(self.started, STARTUP_BOUND, self.test_deadline);
+        if cpu < STARTUP_CPU_BOUND && now < deadline {
+            return None;
+        }
+        let awaited = match self.ready_line {
+            ReadyLine::Printed => "no READY line",
+            ReadyLine::Never => "no guest process seen",
+        };
+        Some(format!(
+            "cell {cell}: {awaited} {:.1}s after starting Hermit \
+             ({:.2}s CPU of {:.1}s startup CPU bound), at {limit}",
+            now.saturating_duration_since(self.started).as_secs_f64(),
+            cpu.as_secs_f64(),
+            STARTUP_CPU_BOUND.as_secs_f64(),
+        ))
+    }
+
+    fn result_failure(
+        &self,
+        cell: usize,
+        cpu: Duration,
+        now: Instant,
+        external: bool,
+    ) -> Option<String> {
+        let (ready, ready_cpu, _) = self.ready.as_ref()?;
+        if self.has_result {
+            return None;
+        }
+        let (deadline, limit) = phase_deadline(*ready, RESULT_BOUND, self.test_deadline);
+        let result_cpu = cpu.saturating_sub(*ready_cpu);
+        if result_cpu < RESULT_CPU_BOUND && now < deadline {
+            return None;
+        }
+        let since = match self.ready_line {
+            ReadyLine::Printed => "READY",
+            ReadyLine::Never => "its guest process was seen",
+        };
+        Some(format!(
+            "cell {cell}: no RESULT line {:.1}s after {since} \
+             ({:.2}s CPU of {:.1}s result CPU bound), at {limit} \
+             (external={external}): the blocked call was not interrupted",
+            now.saturating_duration_since(*ready).as_secs_f64(),
+            result_cpu.as_secs_f64(),
+            RESULT_CPU_BOUND.as_secs_f64(),
+        ))
+    }
+
+    /// Why a cell that Hermit finished still fails: a guest that prints no
+    /// `READY` whose process was never seen.
+    fn end_failure(&self) -> Option<String> {
+        if self.ready_line == ReadyLine::Printed || self.ready.is_some() {
+            return None;
+        }
+        Some("no guest process with the guest's argv[0] was seen".to_string())
+    }
+
+    /// The phases so far, the open one last.
+    fn spans(&self, cell_cpu: Duration) -> Vec<Span> {
+        let Some((_, ready_cpu, how)) = &self.ready else {
+            return vec![Span::new("startup", cell_cpu, "open")];
+        };
+        let startup = Span::new("startup", *ready_cpu, how.as_str());
+        let Some((_, result_cpu)) = self.result else {
+            let open = cell_cpu.saturating_sub(*ready_cpu);
+            return vec![startup, Span::new("result", open, "open")];
+        };
+        let result = Span::new("result", result_cpu.saturating_sub(*ready_cpu), "RESULT");
+        if self.ready_line == ReadyLine::Printed {
+            return vec![startup, result];
+        }
+        let after = cell_cpu.saturating_sub(result_cpu);
+        vec![startup, result, Span::new("after RESULT", after, "open")]
+    }
+}
+
+/// Which phase of a verified cell is open (`TreeClock`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TreePhase {
+    /// From the start of a guest run to the first sight of its guest process.
+    Startup,
+    /// From that sight until none of the run's guest processes is alive.
+    Rest,
+    /// After run 2, until Hermit exits or a rerun's guest process is seen.
+    Compare,
+}
+
+/// The phase clock of a verified cell. Only readings of the cell's process
+/// tree move it from phase to phase, so when this harness reads a line of
+/// Hermit's stderr cannot move a boundary. Run 1's startup runs from starting
+/// Hermit to the first sight of a guest process (by argv[0]); the run's rest
+/// runs until none of its guest processes is alive; then run 2 starts and the
+/// same follows; after run 2 the compare phase runs until Hermit exits.
+///
+/// A process counts as a new run's guest only if it started (`/proc/<pid>/stat`
+/// field 22, the time of its fork) no earlier than the last reading that saw
+/// the previous run's guest processes alive, or, for run 1, than the tick just
+/// before Hermit was spawned. Hermit forks a run's guest only after the
+/// previous run's processes are gone, so a real guest always passes, however
+/// long its setup keeps it from its exec, while a process forked during the
+/// previous run before that reading is refused. A straggler forked after that
+/// reading, and never seen in its own run, would make a run of its own; the
+/// run count then fails the cell by name (`end_failure`), unless the straggler
+/// lives on beside the next run's guest, which needs Hermit to start a run
+/// while a process of the previous one lives.
+///
+/// If Hermit reruns the pair, the compare phase ends at the rerun's guest
+/// process and so also holds the rerun's own startup. Hermit's run lines are
+/// checked against the runs seen (`observe_line`).
+///
+/// A guest can start and exit between two readings. Hermit's INFO log of each
+/// run is a file, which does not vanish between readings, so a run whose log
+/// shows a syscall of its guest was seen (`VerifyLogs`, `observe_logged_run`):
+/// the cell reads that log when Hermit's run line ends a run that no reading
+/// saw, before it gives the clock the line. Run 2's log is deleted after a
+/// match, so run 2's sight is pending when its `:: Comparing...` line comes
+/// (`observe_pending_run_two`): the line and the readings after it are taken
+/// on time, and only the verdict on run 2 waits for Hermit's verdict on the
+/// comparison (`resolve_pending_run_two`, `HeldRunTwo`).
+struct TreeClock {
+    test_deadline: Instant,
+    phase: TreePhase,
+    /// The pair of runs (2 once Hermit has rerun the pair) and the run in it.
+    attempt: u32,
+    run: u8,
+    since: Instant,
+    since_cpu: Duration,
+    /// The open run's guest processes.
+    members: std::collections::HashSet<Guest>,
+    /// Every guest process seen so far.
+    known: std::collections::HashSet<Guest>,
+    /// The earliest start a new run's guest may have: the tick of the last
+    /// reading that saw a run's guest processes alive, or the spawn tick
+    /// before any.
+    guest_floor: u64,
+    /// The runs whose guest process was seen, by a reading or in Hermit's log
+    /// of the run, or, for a run 2, whose sight is pending (`pending_run_two`).
+    runs_found: usize,
+    /// Hermit's run lines so far, in arrival order.
+    lines: Vec<HermitRunLine>,
+    /// Why the cell already fails: a run line out of order, or a run that
+    /// ended without its guest process being seen.
+    fault: Option<String>,
+    spans: Vec<Span>,
+    /// A sight of run 2 that waits for Hermit's verdict on the comparison
+    /// (`observe_pending_run_two`): the index of the span it closed.
+    pending_run_two: Option<usize>,
+}
+
+impl TreeClock {
+    fn new(started: Instant, start_tick: u64, test_deadline: Instant) -> Self {
+        Self {
+            test_deadline,
+            phase: TreePhase::Startup,
+            attempt: 1,
+            run: 1,
+            since: started,
+            since_cpu: Duration::ZERO,
+            members: std::collections::HashSet::new(),
+            known: std::collections::HashSet::new(),
+            guest_floor: start_tick,
+            runs_found: 0,
+            lines: Vec::new(),
+            fault: None,
+            spans: Vec::new(),
+            pending_run_two: None,
+        }
+    }
+
+    /// The open phase's name, for the phase line and the failure texts.
+    fn name(&self) -> String {
+        let phase = match self.phase {
+            TreePhase::Startup => format!("run {} startup", self.run),
+            TreePhase::Rest => format!("run {} rest", self.run),
+            TreePhase::Compare => "compare".to_string(),
+        };
+        if self.attempt > 1 {
+            format!("attempt {} {phase}", self.attempt)
+        } else {
+            phase
+        }
+    }
+
+    /// Close the open phase at `at` with `cpu` used, as `end` says, and open
+    /// `next`.
+    fn close(&mut self, end: String, at: Instant, cpu: Duration, next: TreePhase) {
+        let span = Span::new(self.name(), cpu.saturating_sub(self.since_cpu), end);
+        self.spans.push(span);
+        self.phase = next;
+        self.since = at;
+        self.since_cpu = cpu;
+    }
+
+    /// A reading of the tree that began at `at`, at `tick` clock ticks after
+    /// boot, with `cpu` used and these `guests` alive.
+    fn observe_tree(&mut self, at: Instant, tick: u64, cpu: Duration, guests: &[Guest]) {
+        let mut fresh: Vec<Guest> = guests
+            .iter()
+            .copied()
+            .filter(|guest| guest.1 >= self.guest_floor && !self.known.contains(guest))
+            .collect();
+        fresh.sort_unstable_by_key(|&(pid, start)| (start, pid));
+        if self.phase == TreePhase::Rest {
+            if guests.iter().any(|guest| self.members.contains(guest)) {
+                // A process forked by the run's guest joins the run.
+                self.members.extend(guests.iter().copied());
+                self.guest_floor = tick;
+                fresh.clear();
+            } else {
+                let next = if self.run == 1 {
+                    TreePhase::Startup
+                } else {
+                    TreePhase::Compare
+                };
+                self.close("guest exit".to_string(), at, cpu, next);
+                if next == TreePhase::Startup {
+                    self.run = 2;
+                }
+            }
+        }
+        let first = fresh.first().map(|&(pid, _)| pid);
+        if let Some(pid) = first
+            && self.phase != TreePhase::Rest
+        {
+            let rerun = self.phase == TreePhase::Compare;
+            let end = if rerun {
+                format!("rerun guest pid {pid}")
+            } else {
+                format!("guest pid {pid}")
+            };
+            self.close(end, at, cpu, TreePhase::Rest);
+            if rerun {
+                self.attempt += 1;
+                self.run = 1;
+            }
+            self.runs_found += 1;
+            self.members = fresh.into_iter().collect();
+            self.guest_floor = tick;
+        }
+        self.known.extend(guests.iter().copied());
+    }
+
+    /// The run that Hermit's run line `line` ends, the guest runs that must have
+    /// been seen once it has ended, and the pairs of runs Hermit has begun;
+    /// `None` for `:: Run1...`, which ends no run.
+    fn run_ended_by(&self, line: HermitRunLine) -> Option<(u8, usize, usize)> {
+        let pairs = self
+            .lines
+            .iter()
+            .filter(|&&seen| seen == HermitRunLine::Run1)
+            .count();
+        match line {
+            HermitRunLine::Run1 => None,
+            HermitRunLine::Run2 => Some((1, 2 * pairs - 1, pairs)),
+            HermitRunLine::Comparing => Some((2, 2 * pairs, pairs)),
+        }
+    }
+
+    /// The run, and the number of its pair, that Hermit's run line `line`
+    /// would end with no sight of its guest process: the run that
+    /// `observe_line` fails by name unless Hermit's log of it shows its guest
+    /// first (`observe_logged_run`), or, for run 2, unless its sight is made
+    /// pending first (`observe_pending_run_two`). `None` for a line out of
+    /// order, which fails by its own name, and once the cell already fails.
+    fn unseen_run_ended_by(&self, line: HermitRunLine) -> Option<(u8, usize)> {
+        if self.fault.is_some() || line != next_run_line(self.lines.last().copied()) {
+            return None;
+        }
+        let (run, needed, pairs) = self.run_ended_by(line)?;
+        (self.runs_found < needed).then_some((run, pairs))
+    }
+
+    /// Hermit's INFO log of run 1, which the next run line (`:: Run2...`)
+    /// ends, shows a syscall of its guest, though no reading saw a guest
+    /// process: the guest started and exited between two readings, and the
+    /// run counts as seen.
+    /// No phase gains CPU by it. The run's CPU, all of it between readings,
+    /// stayed in the phase open since the previous run ended (the cell's
+    /// first startup, or the compare phase before a rerun), under that
+    /// phase's bound; that phase now closes at `at` with `cpu` used, and the
+    /// next opens there, as at the reading that sees a seen run's guest exit.
+    /// In any other phase this changes nothing: a rest is a seen run's, and
+    /// run 2's sight goes through `observe_pending_run_two`.
+    fn observe_logged_run(&mut self, at: Instant, cpu: Duration) {
+        match (self.phase, self.run) {
+            (TreePhase::Startup, 1) => {
+                self.close(LOGGED_RUN.to_string(), at, cpu, TreePhase::Startup);
+                self.run = 2;
+            }
+            (TreePhase::Compare, _) => {
+                self.close(format!("rerun {LOGGED_RUN}"), at, cpu, TreePhase::Startup);
+                self.attempt += 1;
+                self.run = 2;
+            }
+            _ => return,
+        }
+        self.runs_found += 1;
+    }
+
+    /// No reading saw run 2's guest when Hermit's `:: Comparing...` line came,
+    /// and Hermit deletes run 2's log after a match, so run 2's sight is
+    /// pending until Hermit's verdict on the comparison
+    /// (`resolve_pending_run_two`). Until then the run counts as seen: the
+    /// open startup closes at `at` with `cpu` used, the compare phase opens
+    /// there, and the line then reaches `observe_line` on time. A reading in
+    /// the meantime is therefore taken as after a seen run 2: a rerun's guest
+    /// ends the compare phase, and cannot stand for run 2. Only the verdict on
+    /// run 2 waits. Whether run 2's sight is now pending: only in run 2's
+    /// startup.
+    fn observe_pending_run_two(&mut self, at: Instant, cpu: Duration) -> bool {
+        if self.phase != TreePhase::Startup || self.run != 2 || self.pending_run_two.is_some() {
+            return false;
+        }
+        let pending = "no reading saw its guest; Hermit's verdict on the comparison decides";
+        self.close(pending.to_string(), at, cpu, TreePhase::Compare);
+        self.runs_found += 1;
+        self.pending_run_two = Some(self.spans.len() - 1);
+        true
+    }
+
+    /// Hermit's verdict on the comparison has decided run 2's pending sight
+    /// (`HeldRunTwo::release`). If its guest was `seen`, the sight stands. If
+    /// not, the sight is withdrawn and the cell fails by name, with
+    /// `observe_line`'s text for run 2.
+    fn resolve_pending_run_two(&mut self, seen: bool) {
+        let Some(span) = self.pending_run_two.take() else {
+            return;
+        };
+        if seen {
+            self.spans[span].end = LOGGED_RUN.to_string();
+            return;
+        }
+        self.spans[span].end = "no guest seen, by a reading or a log".to_string();
+        self.runs_found -= 1;
+        if self.fault.is_none() {
+            self.fault = Some(never_seen_fault(2, HermitRunLine::Comparing));
+        }
+    }
+
+    /// One of Hermit's run lines. It must come in Hermit's order, and a line
+    /// that ends a run must find that run's guest process already seen;
+    /// otherwise the cell fails by name.
+    fn observe_line(&mut self, line: HermitRunLine) {
+        let due = next_run_line(self.lines.last().copied());
+        self.lines.push(line);
+        if self.fault.is_some() {
+            return;
+        }
+        if line != due {
+            self.fault = Some(format!(
+                "Hermit's `{}` line came where its `{}` line was due",
+                line.text(),
+                due.text()
+            ));
+            return;
+        }
+        let Some((run, needed, _)) = self.run_ended_by(line) else {
+            return;
+        };
+        if self.runs_found < needed {
+            self.fault = Some(never_seen_fault(run, line));
+        }
+    }
+
+    /// Why the open phase, if it is `phase`, has run out at `now` with `cpu`
+    /// used, if it has.
+    fn phase_failure(
+        &self,
+        cell: usize,
+        cpu: Duration,
+        now: Instant,
+        phase: TreePhase,
+    ) -> Option<String> {
+        if self.phase != phase {
+            return None;
+        }
+        let (cpu_bound, wall_bound, bound) = match phase {
+            TreePhase::Startup => (STARTUP_CPU_BOUND, STARTUP_BOUND, "startup"),
+            TreePhase::Rest => (RESULT_CPU_BOUND, RESULT_BOUND, "result"),
+            TreePhase::Compare => (COMPARE_CPU_BOUND, COMPARE_BOUND, "compare"),
+        };
+        let (deadline, limit) = phase_deadline(self.since, wall_bound, self.test_deadline);
+        let used = cpu.saturating_sub(self.since_cpu);
+        if used < cpu_bound && now < deadline {
+            return None;
+        }
+        let state = match phase {
+            TreePhase::Startup => "no guest process seen since the run began",
+            TreePhase::Rest => {
+                "its guest processes still alive since the first was seen (the blocked \
+                 call was not interrupted, or the guest did not finish)"
+            }
+            TreePhase::Compare => {
+                "Hermit still running since run 2's guest processes exited (the \
+                 comparison did not finish)"
+            }
+        };
+        Some(format!(
+            "cell {cell}: {}: {state}, {:.1}s ({:.2}s CPU of {:.1}s {bound} CPU bound), \
+             at {limit}",
+            self.name(),
+            now.saturating_duration_since(self.since).as_secs_f64(),
+            used.as_secs_f64(),
+            cpu_bound.as_secs_f64(),
+        ))
+    }
+
+    /// Why a verified cell that Hermit finished still fails, if it does.
+    fn end_failure(&self) -> Option<String> {
+        if let Some(fault) = &self.fault {
+            return Some(fault.clone());
+        }
+        // A run 2 whose sight no verdict of Hermit's decided was never seen: a
+        // pending sight is never a pass (`resolve_pending_run_two`).
+        if self.pending_run_two.is_some() {
+            return Some(never_seen_fault(2, HermitRunLine::Comparing));
+        }
+        let due = next_run_line(self.lines.last().copied());
+        if due != HermitRunLine::Run1 || self.lines.is_empty() {
+            return Some(format!("Hermit exited without its `{}` line", due.text()));
+        }
+        let pairs = self
+            .lines
+            .iter()
+            .filter(|&&seen| seen == HermitRunLine::Comparing)
+            .count();
+        if self.runs_found == 2 * pairs {
+            return None;
+        }
+        Some(format!(
+            "{} guest runs were seen for {pairs} verified pair(s) of runs: the guest \
+             processes could not be told apart by run",
+            self.runs_found
+        ))
+    }
+
+    /// The phases so far, the open one last.
+    fn spans(&self, cell_cpu: Duration) -> Vec<Span> {
+        let mut spans = self.spans.clone();
+        let open = cell_cpu.saturating_sub(self.since_cpu);
+        spans.push(Span::new(self.name(), open, "open"));
+        spans
+    }
+}
+
+/// The Hermit run line due after `last` (`None`: before any).
+fn next_run_line(last: Option<HermitRunLine>) -> HermitRunLine {
+    match last {
+        None | Some(HermitRunLine::Comparing) => HermitRunLine::Run1,
+        Some(HermitRunLine::Run1) => HermitRunLine::Run2,
+        Some(HermitRunLine::Run2) => HermitRunLine::Comparing,
+    }
+}
+
+/// How a run that no reading saw ended, for the phase line, when Hermit's log
+/// of it shows a syscall of its guest (for run 2, possibly by a match with run
+/// 1's kept log, which shows one): its guest started and exited between two
+/// readings.
+const LOGGED_RUN: &str = "guest ran between readings, by Hermit's run log";
+
+/// Why the cell fails when the run `run` that Hermit's run line `line` ended
+/// was never seen: no reading saw its guest process, and neither its log nor,
+/// for run 2, a match shows its guest (`TreeClock::observe_line`,
+/// `TreeClock::resolve_pending_run_two`). The text is `observe_line`'s landed
+/// one.
+fn never_seen_fault(run: u8, line: HermitRunLine) -> String {
+    format!(
+        "run {run} ended (Hermit's `{}` line) but no guest process with the \
+         guest's argv[0] was seen in it",
+        line.text()
+    )
+}
+
+/// The phase clock of one cell, as its `CellMode` says.
+struct PhaseClock {
+    mode: CellMode,
+    stdout: StdoutClock,
+    tree: TreeClock,
+}
+
+impl PhaseClock {
+    /// A clock for a cell whose Hermit started at `started` (no earlier than
+    /// `start_tick`, in clock ticks after boot) and that runs as `mode` says.
+    fn new(started: Instant, start_tick: u64, test_deadline: Instant, mode: CellMode) -> Self {
+        let ready_line = if mode == CellMode::StreamingWithoutReady {
+            ReadyLine::Never
+        } else {
+            ReadyLine::Printed
+        };
+        Self {
+            mode,
+            stdout: StdoutClock {
+                started,
+                test_deadline,
+                ready_line,
+                ready: None,
+                stdout_ready: None,
+                has_result: false,
+                result: None,
+                ready_contradicted: false,
+            },
+            tree: TreeClock::new(started, start_tick, test_deadline),
+        }
+    }
+
+    /// What the guest's stdout file holds at `now`: whether it has the `READY`
+    /// line and the `RESULT` line. `cpu` is the cell's CPU then.
+    fn observe_stdout(&mut self, ready: bool, result: bool, cpu: Duration, now: Instant) {
+        self.stdout.observe_stdout(ready, result, cpu, now);
+    }
+
+    /// When the guest's `READY` line appeared on its stdout.
+    fn stdout_ready_at(&self) -> Option<Instant> {
+        self.stdout.stdout_ready
+    }
+
+    /// A reading of the cell's process tree that began at `at` (`tick` in
+    /// clock ticks after boot): the tree's CPU and its guest processes.
+    fn observe_tree(&mut self, at: Instant, tick: u64, cpu: Duration, guests: &[Guest]) {
+        match self.mode {
+            CellMode::Streaming => {}
+            CellMode::StreamingWithoutReady => self.stdout.observe_guests(guests, cpu, at),
+            CellMode::Verified => self.tree.observe_tree(at, tick, cpu, guests),
+        }
+    }
+
+    /// One line of Hermit's stderr.
+    fn observe_hermit_line(&mut self, line: &str) {
+        if self.mode == CellMode::Verified
+            && let Some(run_line) = hermit_run_line(line)
+        {
+            self.tree.observe_line(run_line);
+        }
+    }
+
+    /// For a verified cell, the run and the number of its pair that Hermit's
+    /// stderr line `line` ends with no sight yet of the run's guest process:
+    /// the run whose log the cell must read before it gives the clock `line`
+    /// (`VerifyLogs::guest_ran`).
+    fn unseen_run_ended_by(&self, line: &str) -> Option<(u8, usize)> {
+        if self.mode != CellMode::Verified {
+            return None;
+        }
+        self.tree.unseen_run_ended_by(hermit_run_line(line)?)
+    }
+
+    /// Hermit's INFO log of run 1, which `line` (`:: Run2...`) ends with no
+    /// sight yet of its guest (`unseen_run_ended_by`), shows a syscall of its
+    /// guest; `cpu` is the cell's CPU at `at`. Run 2 goes through
+    /// `observe_pending_run_two`.
+    fn observe_run_logged(&mut self, line: &str, at: Instant, cpu: Duration) {
+        if matches!(self.unseen_run_ended_by(line), Some((1, _))) {
+            self.tree.observe_logged_run(at, cpu);
+        }
+    }
+
+    /// Hermit's stderr line `line` (`:: Comparing...`) ends a run 2 that no
+    /// reading saw (`unseen_run_ended_by`), at `at` with `cpu` used: make its
+    /// sight pending (`TreeClock::observe_pending_run_two`) before the line
+    /// reaches the clock, so that the line reaches it on time. Whether the
+    /// sight is now pending; `resolve_pending_run_two` then settles it.
+    fn observe_pending_run_two(&mut self, line: &str, at: Instant, cpu: Duration) -> bool {
+        matches!(self.unseen_run_ended_by(line), Some((2, _)))
+            && self.tree.observe_pending_run_two(at, cpu)
+    }
+
+    /// Hermit's verdict on the comparison has decided a verified cell's
+    /// pending sight of run 2: its guest was `seen`, or the cell fails by name
+    /// (`TreeClock::resolve_pending_run_two`).
+    fn resolve_pending_run_two(&mut self, seen: bool) {
+        if self.mode == CellMode::Verified {
+            self.tree.resolve_pending_run_two(seen);
+        }
+    }
+
+    /// Why the cell already fails: a verified cell's Hermit run line out of
+    /// order or a run whose guest process was never seen, or a guest declared
+    /// to print no `READY` that printed one.
+    fn fault(&self, cell: usize) -> Option<String> {
+        let fault = match self.mode {
+            CellMode::Streaming => None,
+            CellMode::StreamingWithoutReady => self.stdout.contradiction(),
+            CellMode::Verified => self.tree.fault.clone(),
+        };
+        fault.map(|fault| format!("cell {cell}: {fault}"))
+    }
+
+    /// Why the open run's startup has run out at `now` with `cpu` used, if it
+    /// has.
+    fn startup_failure(&self, cell: usize, cpu: Duration, now: Instant) -> Option<String> {
+        match self.mode {
+            CellMode::Verified => self.tree.phase_failure(cell, cpu, now, TreePhase::Startup),
+            _ => self.stdout.startup_failure(cell, cpu, now),
+        }
+    }
+
+    /// Why the rest of the open run has run out at `now` with `cpu` used, if it
+    /// has.
+    fn result_failure(
+        &self,
+        cell: usize,
+        cpu: Duration,
+        now: Instant,
+        external: bool,
+    ) -> Option<String> {
+        match self.mode {
+            CellMode::Verified => self.tree.phase_failure(cell, cpu, now, TreePhase::Rest),
+            _ => self.stdout.result_failure(cell, cpu, now, external),
+        }
+    }
+
+    /// Why the cell's last phase has run out at `now` with `cpu` used, if it
+    /// has: a verified cell's comparison, or the teardown after `RESULT` of a
+    /// guest that prints no `READY`.
+    fn last_phase_failure(&self, cell: usize, cpu: Duration, now: Instant) -> Option<String> {
+        match self.mode {
+            CellMode::Streaming => None,
+            CellMode::StreamingWithoutReady => self.stdout.post_result_failure(cell, cpu, now),
+            CellMode::Verified => self.tree.phase_failure(cell, cpu, now, TreePhase::Compare),
+        }
+    }
+
+    /// Why a cell that Hermit finished (`hermit_succeeded`) still fails, if it
+    /// does: a verified cell's missing run line or unmatched runs, or a guest
+    /// process never seen where the startup waited for one. A failed Hermit
+    /// run reports its own failure.
+    fn end_failure(&self, cell: usize, hermit_succeeded: bool) -> Option<String> {
+        if !hermit_succeeded {
+            return None;
+        }
+        let why = match self.mode {
+            CellMode::Streaming => None,
+            CellMode::StreamingWithoutReady => self.stdout.end_failure(),
+            CellMode::Verified => self.tree.end_failure(),
+        };
+        why.map(|why| format!("cell {cell}: {why}"))
+    }
+
+    /// The cell's phase line, all in tree-read CPU: each phase's CPU and how it
+    /// ended, the rest of `tree_cpu` (Hermit's work outside the phases), and
+    /// `tree_cpu`, the cell's CPU at its last tree reading.
+    fn summary(&self, tree_cpu: Duration) -> String {
+        let spans = match self.mode {
+            CellMode::Verified => self.tree.spans(tree_cpu),
+            _ => self.stdout.spans(tree_cpu),
+        };
+        let phases: Duration = spans.iter().map(|span| span.cpu).sum();
+        let mut parts: Vec<String> = spans.iter().map(ToString::to_string).collect();
+        let other = tree_cpu.saturating_sub(phases);
+        parts.push(format!("other {:.2}s", other.as_secs_f64()));
+        parts.push(format!("tree readings {:.2}s CPU", tree_cpu.as_secs_f64()));
+        parts.join(", ")
+    }
+}
+
+/// The whole cell's limits: `CELL_CPU_BOUND`, what is left of the test's
+/// `TEST_CPU_BUDGET`, and the cell's wall backstop.
+struct CellBudget {
+    started: Instant,
+    deadline: Instant,
+    limit: &'static str,
+    test_cpu_before: Duration,
+}
+
+impl CellBudget {
+    fn new(started: Instant, test_deadline: Instant, test_cpu_before: Duration) -> Self {
+        let (deadline, limit) = phase_deadline(started, WATCHDOG_BACKSTOP, test_deadline);
+        Self {
+            started,
+            deadline,
+            limit,
+            test_cpu_before,
+        }
+    }
+
+    /// Why the cell is out of budget at `now` with `cell_cpu` used, if it is.
+    fn failure(
+        &self,
+        cell: usize,
+        cell_cpu: Duration,
+        now: Instant,
+        process_exited: bool,
+        ready: bool,
+    ) -> Option<String> {
+        if cell_cpu < CELL_CPU_BOUND
+            && self.test_cpu_before + cell_cpu < TEST_CPU_BUDGET
+            && now < self.deadline
+        {
+            return None;
+        }
+        Some(format!(
+            "cell {cell}: watchdog deadline {:.1}s after starting Hermit, at {}; \
+             cell CPU {:.2}s of {:.1}s, test CPU {:.2}s of {:.1}s; \
+             process_exited={process_exited}, ready={ready}",
+            now.saturating_duration_since(self.started).as_secs_f64(),
+            self.limit,
+            cell_cpu.as_secs_f64(),
+            CELL_CPU_BOUND.as_secs_f64(),
+            (self.test_cpu_before + cell_cpu).as_secs_f64(),
+            TEST_CPU_BUDGET.as_secs_f64(),
+        ))
+    }
+}
+
+/// The lines of Hermit's `run --verify` stderr that mark its guest runs, as
+/// Hermit prints them: `:: Run1...` and `:: Run2...` as each run starts
+/// (`diagnostic_eprintln!(":: {}", "Run1...".yellow().bold())` and the same for
+/// `Run2...`, hermit-cli/src/bin/hermit/run.rs:19582 and 19806), and
+/// `:: Comparing captured verification logs...` after both (an `eprintln!` in
+/// hermit-cli/src/bin/hermit/verify.rs:2293-2296).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HermitRunLine {
+    Run1,
+    Run2,
+    Comparing,
+}
+
+impl HermitRunLine {
+    const ALL: [Self; 3] = [Self::Run1, Self::Run2, Self::Comparing];
+
+    /// The line as Hermit prints it, without colour.
+    fn text(self) -> &'static str {
+        match self {
+            Self::Run1 => ":: Run1...",
+            Self::Run2 => ":: Run2...",
+            Self::Comparing => ":: Comparing captured verification logs...",
+        }
+    }
+}
+
+/// Which of those lines `line` is, ignoring the colour escapes Hermit may add.
+fn hermit_run_line(line: &str) -> Option<HermitRunLine> {
+    let plain = strip_sgr(line);
+    HermitRunLine::ALL
+        .into_iter()
+        .find(|run_line| plain.trim_end() == run_line.text())
+}
+
+/// `text` without its ANSI SGR escapes (`ESC [ ... m`).
+fn strip_sgr(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.clone().next() == Some('[') {
+            // Skip the escape through its final `m`.
+            chars.by_ref().find(|&c| c == 'm');
+        } else {
+            plain.push(c);
+        }
+    }
+    plain
+}
+
+/// Hermit's INFO logs of a verified cell's runs, kept in a directory of the
+/// cell's trial by `--keep-logs --verify-log-dir`. For each pair of runs Hermit
+/// creates one `run1_log_*` and one `run2_log_*` file there before it prints
+/// that pair's `:: Run1...` line (`temp_log_files_in` in
+/// hermit-cli/src/bin/hermit/verify.rs, called from the verified run in
+/// run.rs), and writes each run's INFO records to its file while the run goes
+/// on. A run's file stays when its guest process is gone, so, unlike a reading
+/// of the process tree, it cannot miss a guest that lived less than one
+/// reading. Hermit keeps run 1's log on every path, and both logs after any
+/// outcome but a match; after a match it deletes run 2's log
+/// (`compare_two_runs` in verify.rs), which is why the verdict on a run 2
+/// waits for Hermit's verdict (`HeldRunTwo`).
+struct VerifyLogs {
+    dir: PathBuf,
+    /// Every log file found so far, held open so that a file removed later is
+    /// still read: its device and inode, its name, and the open file.
+    held: Vec<((u64, u64), String, fs::File)>,
+}
+
+impl VerifyLogs {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            held: Vec::new(),
+        }
+    }
+
+    /// Whether run `run` (1 or 2) of Hermit's `pair`-th pair of runs had a
+    /// guest: whether at least `pair` of the run-`run` logs show a syscall
+    /// that a guest thread completed (`log_shows_a_guest_syscall`). Hermit
+    /// begins a pair only after both runs of the pair before it ran (it reruns
+    /// a pair only after comparing two finished runs), so the earlier pairs'
+    /// logs count `pair - 1`, and a later pair's log, which a late read of
+    /// Hermit's line may already find, exists only if this pair's run ran.
+    fn guest_ran(&mut self, run: u8, pair: usize) -> Result<bool, String> {
+        self.hold_new_logs()?;
+        let prefix = format!("run{run}_log_");
+        let mut shown = 0;
+        for (_, name, file) in &self.held {
+            if !name.starts_with(&prefix) {
+                continue;
+            }
+            match log_shows_a_guest_syscall(file) {
+                Ok(true) => shown += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    return Err(format!(
+                        "cannot read Hermit's verification log {name} in {}: {error}",
+                        self.dir.display()
+                    ));
+                }
+            }
+        }
+        Ok(shown >= pair)
+    }
+
+    /// Open and hold every run log in the directory that is not held yet.
+    fn hold_new_logs(&mut self) -> Result<(), String> {
+        let unlisted = |error: std::io::Error| {
+            format!(
+                "cannot list Hermit's verification logs in {}: {error}",
+                self.dir.display()
+            )
+        };
+        let mut found = Vec::new();
+        for entry in fs::read_dir(&self.dir).map_err(unlisted)? {
+            let entry = entry.map_err(unlisted)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("run1_log_") || name.starts_with("run2_log_")) {
+                continue;
+            }
+            let file = match fs::File::open(entry.path()) {
+                Ok(file) => file,
+                // A file removed since the listing has nothing left to hold.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(format!(
+                        "cannot open Hermit's verification log {name} in {}: {error}",
+                        self.dir.display()
+                    ));
+                }
+            };
+            let metadata = file.metadata().map_err(|error| {
+                format!("cannot stat Hermit's verification log {name}: {error}")
+            })?;
+            found.push(((metadata.dev(), metadata.ino()), name, file));
+        }
+        for (id, name, file) in found {
+            if !self.held.iter().any(|(held, _, _)| *held == id) {
+                self.held.push((id, name, file));
+            }
+        }
+        Ok(())
+    }
+
+    /// Move the logs out of the trial `trial`, which is deleted when the cell
+    /// returns, to the directory beside it, and say where they went. Explicit
+    /// `--keep-logs` turns off Hermit's own store for the logs of a failed
+    /// comparison (`failed_log_retention` in run.rs), so the cell keeps them.
+    fn keep_beside(&self, trial: &Path) -> String {
+        let kept = PathBuf::from(format!("{}-verify-logs", trial.display()));
+        match fs::rename(&self.dir, &kept) {
+            Ok(()) => format!("Hermit's verification logs are kept in {}", kept.display()),
+            Err(error) => format!(
+                "Hermit's verification logs could not be kept: moving {} to {} failed: {error}",
+                self.dir.display(),
+                kept.display()
+            ),
+        }
+    }
+}
+
+/// Hermit's line after a matched comparison, when it deleted run 2's log and
+/// kept run 1's (`compare_two_runs` in hermit-cli/src/bin/hermit/verify.rs,
+/// with the labels `run 1` and `run 2` that `run --verify` gives the runs).
+const DELETED_RUN_TWO_LOG_LINE: &str =
+    ":: Deleted run 2's log: it matched run 1's, which is kept as the golden log";
+
+/// Whether Hermit's stderr line `line` is `DELETED_RUN_TWO_LOG_LINE`.
+fn is_deleted_run_two_log_line(line: &str) -> bool {
+    strip_sgr(line).trim_end() == DELETED_RUN_TWO_LOG_LINE
+}
+
+/// A verified cell's run 2 that no reading saw, whose sight is pending
+/// (`PhaseClock::observe_pending_run_two`) because Hermit deletes its log if
+/// the comparison matches: the number of its pair of runs. Its
+/// `:: Comparing captured verification logs...` line has reached the phase
+/// clock on time; only the verdict on the run waits for Hermit's verdict on
+/// the comparison.
+struct HeldRunTwo {
+    pair: usize,
+}
+
+impl HeldRunTwo {
+    /// Whether Hermit's stderr line `line` decides a held run 2: the line
+    /// after a match that deleted run 2's log, or a run line, after which
+    /// Hermit has moved on.
+    fn decided_by(line: &str) -> bool {
+        is_deleted_run_two_log_line(line) || hermit_run_line(line).is_some()
+    }
+
+    /// Decide the held run 2 by Hermit's stderr line `next` (`decided_by`), or
+    /// by the end of Hermit's stderr (`None`), and settle its pending sight in
+    /// `phases` (`PhaseClock::resolve_pending_run_two`). After a match that
+    /// deleted run 2's log, run 2 was seen if the pair's run 1 log, which
+    /// Hermit keeps, shows a guest syscall: the match compared every INFO
+    /// record of the two logs exactly, the guest syscall records included
+    /// (`BitwiseInfoV1`), so run 2's log held the same record. After any other
+    /// outcome Hermit keeps run 2's log, and run 2 was seen only if that log
+    /// shows a guest syscall. A run 2 seen neither way fails by name with
+    /// `observe_line`'s text; a log that cannot be read is also the error
+    /// returned. A reading taken while the run was held cannot stand for it:
+    /// its line had already closed its startup and opened the compare phase.
+    fn release(
+        self,
+        next: Option<&str>,
+        phases: &mut PhaseClock,
+        logs: &mut VerifyLogs,
+    ) -> Result<(), String> {
+        let run = if next.is_some_and(is_deleted_run_two_log_line) {
+            1
+        } else {
+            2
+        };
+        let seen = logs.guest_ran(run, self.pair);
+        phases.resolve_pending_run_two(matches!(seen, Ok(true)));
+        seen.map(|_| ())
+    }
+}
+
+/// Whether the Hermit INFO log open as `file` holds, from its start, a Detcore
+/// record of a syscall that a guest thread completed (`is_guest_syscall_record`).
+fn log_shows_a_guest_syscall(file: &fs::File) -> std::io::Result<bool> {
+    let mut reader = file;
+    reader.seek(std::io::SeekFrom::Start(0))?;
+    for line in BufReader::new(reader).split(b'\n') {
+        if is_guest_syscall_record(&String::from_utf8_lossy(&line?)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether one line of a Hermit INFO log is a Detcore record of a syscall that
+/// a guest thread completed: a `DETLOG` record whose structured suffix
+/// (` DETLOG_RECORD=` and its JSON: `RECORD_SEPARATOR` and `DetLogRecord` in
+/// detcore/src/detlog.rs) has the event kind `syscall_result`, which Detcore
+/// gives only to syscalls that guest threads complete (`DetLogEvent`). Its
+/// other records, such as scheduler turns, prove nothing about a guest.
+fn is_guest_syscall_record(line: &str) -> bool {
+    let line = strip_sgr(line);
+    let Some((message, record)) = line.rsplit_once(" DETLOG_RECORD=") else {
+        return false;
+    };
+    message.contains("DETLOG ")
+        && serde_json::from_str::<serde_json::Value>(record.trim_end())
+            .is_ok_and(|record| record["event"]["kind"] == "syscall_result")
+}
+
+/// CPU seconds, for the phase-clock tests' timelines.
+fn cpu_secs(secs: f64) -> Duration {
+    Duration::from_secs_f64(secs)
+}
+
+/// A test deadline far past every phase-clock test's timeline, so that only
+/// the CPU bounds and each phase's own wall bound apply.
+fn far_deadline(t0: Instant) -> Instant {
+    t0 + Duration::from_secs(10_000)
+}
+
+/// Give `clock` a reading of the tree taken `secs` into a timeline that began
+/// at `t0`: at tick `secs * 100`, with `secs` of CPU used (CPU follows wall
+/// time here, as it nearly did in the measured cells) and these `guests`.
+fn read_tree(clock: &mut PhaseClock, t0: Instant, secs: f64, guests: &[Guest]) {
+    let tick = (secs * 100.0).round() as u64;
+    clock.observe_tree(t0 + cpu_secs(secs), tick, cpu_secs(secs), guests);
+}
+
+/// Under `--verify`, Hermit forwards the guest's stdout only after both runs
+/// and their comparison, so `READY` cannot end a verified run's startup. This
+/// timeline is synthetic: it follows the order of a failing CI cell on a Xeon
+/// Platinum 8321HC host (2026-11-29), whose Hermit had printed both run lines
+/// and was comparing when its 4.86 CPU-s were charged to startup, but the
+/// split of that CPU between the runs is made up.
+#[test]
+fn a_verified_cells_startup_bound_charges_each_runs_startup_not_the_whole_cell() {
+    let t0 = Instant::now();
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    read_tree(&mut clock, t0, 0.10, &[]);
+    clock.observe_hermit_line(":: Run1...");
+    read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut clock, t0, 2.20, &[(101, 20)]);
+    read_tree(&mut clock, t0, 2.30, &[]);
+    clock.observe_hermit_line(":: Run2...");
+    read_tree(&mut clock, t0, 2.55, &[(202, 240)]);
+    read_tree(&mut clock, t0, 4.50, &[(202, 240)]);
+    read_tree(&mut clock, t0, 4.60, &[]);
+    clock.observe_hermit_line(":: Comparing captured verification logs...");
+    let (cpu, now) = (cpu_secs(4.86), t0 + cpu_secs(4.86));
+    clock.observe_stdout(false, false, cpu, now);
+    assert_eq!(clock.startup_failure(1, cpu, now), None);
+    assert_eq!(clock.result_failure(1, cpu, now, false), None);
+}
+
+/// A verified run whose guest process was seen and then never ended lost its
+/// interruption: the run's result bound fails it, not its startup bound.
+#[test]
+fn a_hang_after_the_guest_started_is_charged_to_the_result_bound() {
+    let t0 = Instant::now();
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    clock.observe_hermit_line(":: Run1...");
+    read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut clock, t0, 4.26, &[(101, 20)]);
+    let (cpu, now) = (cpu_secs(4.26), t0 + cpu_secs(4.26));
+    let failure = clock
+        .startup_failure(1, cpu, now)
+        .or_else(|| clock.result_failure(1, cpu, now, false));
+    assert!(
+        failure
+            .as_deref()
+            .is_some_and(|text| text.contains("run 1") && text.contains("result CPU bound")),
+        "expected run 1's result bound, got {failure:?}"
+    );
+}
+
+/// A verified run whose guest process is never seen is held to the startup
+/// bound.
+#[test]
+fn a_run_whose_guest_never_starts_fails_by_the_startup_bound() {
+    let t0 = Instant::now();
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    read_tree(&mut clock, t0, 3.99, &[]);
+    let (cpu, now) = (cpu_secs(3.99), t0 + cpu_secs(3.99));
+    assert_eq!(clock.startup_failure(1, cpu, now), None);
+    let (cpu, now) = (cpu_secs(4.0), t0 + cpu_secs(4.0));
+    let failure = clock.startup_failure(1, cpu, now);
+    assert!(
+        failure
+            .as_deref()
+            .is_some_and(|text| text.contains("startup CPU bound")),
+        "{failure:?}"
+    );
+}
+
+/// A verified cell's second run whose guest process is never seen is held to
+/// the startup bound too.
+#[test]
+fn a_second_runs_slow_startup_fails_by_the_startup_bound() {
+    let t0 = Instant::now();
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    clock.observe_hermit_line(":: Run1...");
+    read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut clock, t0, 2.30, &[]);
+    clock.observe_hermit_line(":: Run2...");
+    read_tree(&mut clock, t0, 6.31, &[]);
+    let failure = clock.startup_failure(1, cpu_secs(6.31), t0 + cpu_secs(6.31));
+    assert!(
+        failure
+            .as_deref()
+            .is_some_and(|text| text.contains("startup CPU bound")),
+        "{failure:?}"
+    );
+}
+
+/// The whole-cell bound and the test's CPU budget apply whatever the phases.
+#[test]
+fn a_verified_cell_over_ten_seconds_fails_by_the_cell_bound() {
+    let t0 = Instant::now();
+    let budget = CellBudget::new(t0, far_deadline(t0), Duration::ZERO);
+    assert_eq!(
+        budget.failure(1, cpu_secs(9.99), t0 + cpu_secs(9.99), false, false),
+        None
+    );
+    let failure = budget.failure(1, CELL_CPU_BOUND, t0 + CELL_CPU_BOUND, false, false);
+    assert!(
+        failure
+            .as_deref()
+            .is_some_and(|text| text.contains("cell CPU 10.00s of 10.0s")),
+        "{failure:?}"
+    );
+    let spent = CellBudget::new(t0, far_deadline(t0), TEST_CPU_BUDGET - cpu_secs(1.0));
+    assert!(
+        spent
+            .failure(1, cpu_secs(1.0), t0 + cpu_secs(1.0), false, false)
+            .is_some()
+    );
+}
+
+/// A streaming cell keeps today's rule exactly: its guest's `RESULT` line ends
+/// its phases, and a guest that never prints one after `READY` fails by the
+/// result bound, with today's text.
+#[test]
+fn a_streaming_cell_keeps_its_result_bound() {
+    let t0 = Instant::now();
+    let mut ended = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Streaming);
+    ended.observe_stdout(true, false, cpu_secs(0.40), t0 + cpu_secs(0.40));
+    ended.observe_stdout(true, true, cpu_secs(1.20), t0 + cpu_secs(1.20));
+    let (cpu, now) = (cpu_secs(6.0), t0 + cpu_secs(6.0));
+    assert_eq!(ended.startup_failure(1, cpu, now), None);
+    assert_eq!(ended.result_failure(1, cpu, now, true), None);
+    let mut hung = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Streaming);
+    hung.observe_stdout(true, false, cpu_secs(0.40), t0 + cpu_secs(0.40));
+    let (cpu, now) = (cpu_secs(4.40), t0 + cpu_secs(4.40));
+    hung.observe_stdout(true, false, cpu, now);
+    let expected = "cell 1: no RESULT line 4.0s after READY \
+                    (4.00s CPU of 4.0s result CPU bound), at its phase bound \
+                    (external=true): the blocked call was not interrupted";
+    assert_eq!(
+        hung.result_failure(1, cpu, now, true).as_deref(),
+        Some(expected)
+    );
+}
+
+/// A process that started (was forked) before the last reading that saw run
+/// 1's guest processes alive belongs to run 1, however late it is first seen:
+/// Hermit forks run 2's guest only after run 1's processes are gone. So it
+/// cannot end run 2's startup, which goes on.
+#[test]
+fn a_process_left_from_run_one_does_not_end_run_twos_startup() {
+    let t0 = Instant::now();
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    clock.observe_hermit_line(":: Run1...");
+    read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut clock, t0, 2.20, &[(101, 20)]);
+    read_tree(&mut clock, t0, 2.30, &[]);
+    clock.observe_hermit_line(":: Run2...");
+    read_tree(&mut clock, t0, 2.40, &[(150, 200)]);
+    read_tree(&mut clock, t0, 6.31, &[(150, 200)]);
+    let failure = clock.startup_failure(1, cpu_secs(6.31), t0 + cpu_secs(6.31));
+    assert!(
+        failure
+            .as_deref()
+            .is_some_and(|text| text.contains("startup CPU bound")),
+        "{failure:?}"
+    );
+}
+
+/// Hermit colours its run lines when it colours its stderr.
+#[test]
+fn hermits_run_lines_are_recognised_with_or_without_colour() {
+    assert_eq!(hermit_run_line(":: Run1..."), Some(HermitRunLine::Run1));
+    assert_eq!(hermit_run_line(":: Run2..."), Some(HermitRunLine::Run2));
+    assert_eq!(
+        hermit_run_line(":: \u{1b}[1;33mRun2...\u{1b}[0m"),
+        Some(HermitRunLine::Run2)
+    );
+    assert_eq!(
+        hermit_run_line(":: \u{1b}[1;33mComparing captured verification logs...\u{1b}[0m"),
+        Some(HermitRunLine::Comparing)
+    );
+    assert_eq!(hermit_run_line("guest: :: Run2..."), None);
+    assert_eq!(hermit_run_line(":: Run3..."), None);
+}
+
+/// A verified cell's phase boundaries come from readings of its process tree,
+/// so a Hermit run line that this harness reads early or late moves none of
+/// them: the same readings give the same phases and verdicts wherever the
+/// line arrives, except before any reading has seen run 1's guest. There the
+/// line says run 1 ended with no guest seen, and the cell fails by name.
+#[test]
+fn a_late_run_line_does_not_move_a_boundary() {
+    let t0 = Instant::now();
+    let readings: Vec<(f64, Vec<Guest>)> = vec![
+        (0.25, vec![(101, 20)]),
+        (2.20, vec![(101, 20)]),
+        (2.30, vec![]),
+        (2.55, vec![(202, 240)]),
+        (4.50, vec![(202, 240)]),
+        (4.60, vec![]),
+    ];
+    let phases_with_run2_before = |reading: usize| {
+        let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+        clock.observe_hermit_line(":: Run1...");
+        for (index, (secs, guests)) in readings.iter().enumerate() {
+            if index == reading {
+                clock.observe_hermit_line(":: Run2...");
+            }
+            read_tree(&mut clock, t0, *secs, guests);
+        }
+        if reading == readings.len() {
+            clock.observe_hermit_line(":: Run2...");
+        }
+        clock.observe_hermit_line(":: Comparing captured verification logs...");
+        (clock.summary(cpu_secs(4.86)), clock.end_failure(1, true))
+    };
+    let on_time = phases_with_run2_before(3);
+    for reading in [1, 2, 4, 5, 6] {
+        assert_eq!(
+            phases_with_run2_before(reading),
+            on_time,
+            "Run2 read before reading {reading}"
+        );
+    }
+    assert!(
+        on_time.0.contains("run 2 startup 0.25s (guest pid 202)"),
+        "{on_time:?}"
+    );
+    assert_eq!(on_time.1, None);
+    let too_early = phases_with_run2_before(0);
+    let expected = "cell 1: run 1 ended (Hermit's `:: Run2...` line) but no guest process \
+                    with the guest's argv[0] was seen in it";
+    assert_eq!(too_early.1.as_deref(), Some(expected));
+}
+
+/// When Hermit reruns the pair because a host input changed, the comparison
+/// runs on until the rerun's guest process is seen (so it also holds the
+/// rerun's own startup), and the rerun's runs are bounded and counted like the
+/// first pair's.
+#[test]
+fn a_rerun_pair_is_bounded_and_counted() {
+    let t0 = Instant::now();
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    clock.observe_hermit_line(":: Run1...");
+    read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut clock, t0, 1.00, &[]);
+    clock.observe_hermit_line(":: Run2...");
+    read_tree(&mut clock, t0, 1.25, &[(202, 110)]);
+    read_tree(&mut clock, t0, 2.00, &[]);
+    clock.observe_hermit_line(":: Comparing captured verification logs...");
+    clock.observe_hermit_line(":: Run1...");
+    read_tree(&mut clock, t0, 2.50, &[(303, 230)]);
+    read_tree(&mut clock, t0, 3.00, &[]);
+    clock.observe_hermit_line(":: Run2...");
+    read_tree(&mut clock, t0, 3.25, &[(404, 310)]);
+    let summary = clock.summary(cpu_secs(3.25));
+    for part in [
+        "compare 0.50s (rerun guest pid 303)",
+        "attempt 2 run 1 rest 0.50s (guest exit)",
+        "attempt 2 run 2 startup 0.25s (guest pid 404)",
+    ] {
+        assert!(summary.contains(part), "{part:?} not in {summary:?}");
+    }
+    read_tree(&mut clock, t0, 7.26, &[(404, 310)]);
+    let failure = clock.result_failure(1, cpu_secs(7.26), t0 + cpu_secs(7.26), false);
+    assert!(
+        failure
+            .as_deref()
+            .is_some_and(|text| text.contains("attempt 2 run 2 rest")),
+        "{failure:?}"
+    );
+    read_tree(&mut clock, t0, 7.30, &[]);
+    clock.observe_hermit_line(":: Comparing captured verification logs...");
+    assert_eq!(clock.fault(1), None);
+    assert_eq!(clock.end_failure(1, true), None);
+}
+
+/// The comparison after a verified cell's two runs keeps its own bound.
+#[test]
+fn the_comparison_keeps_its_own_bound() {
+    let t0 = Instant::now();
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    clock.observe_hermit_line(":: Run1...");
+    read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut clock, t0, 1.00, &[]);
+    clock.observe_hermit_line(":: Run2...");
+    read_tree(&mut clock, t0, 1.25, &[(202, 110)]);
+    read_tree(&mut clock, t0, 2.00, &[]);
+    clock.observe_hermit_line(":: Comparing captured verification logs...");
+    let (cpu, now) = (cpu_secs(5.99), t0 + cpu_secs(5.99));
+    assert_eq!(clock.last_phase_failure(1, cpu, now), None);
+    let (cpu, now) = (cpu_secs(6.0), t0 + cpu_secs(6.0));
+    let expected = "cell 1: compare: Hermit still running since run 2's guest processes exited \
+                    (the comparison did not finish), 4.0s (4.00s CPU of 4.0s compare CPU bound), \
+                    at its phase bound";
+    let failure = clock.last_phase_failure(1, cpu, now);
+    assert_eq!(failure.as_deref(), Some(expected));
+    assert_eq!(clock.startup_failure(1, cpu, now), None);
+    assert_eq!(clock.result_failure(1, cpu, now, false), None);
+}
+
+/// Hermit's run lines must come in its order, and a verified cell that Hermit
+/// finished must have shown every one: otherwise the cell fails by name.
+#[test]
+fn an_out_of_order_or_missing_run_line_fails_by_name() {
+    let t0 = Instant::now();
+    let new_clock = || PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    let mut skipped = new_clock();
+    skipped.observe_hermit_line(":: Run1...");
+    read_tree(&mut skipped, t0, 0.25, &[(101, 20)]);
+    skipped.observe_hermit_line(":: Comparing captured verification logs...");
+    let fault = skipped.fault(1);
+    assert!(
+        fault
+            .as_deref()
+            .is_some_and(|text| text.ends_with("line came where its `:: Run2...` line was due")),
+        "{fault:?}"
+    );
+    let mut unfinished = new_clock();
+    unfinished.observe_hermit_line(":: Run1...");
+    read_tree(&mut unfinished, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut unfinished, t0, 1.00, &[]);
+    unfinished.observe_hermit_line(":: Run2...");
+    read_tree(&mut unfinished, t0, 1.25, &[(202, 110)]);
+    let expected = "cell 1: Hermit exited without its \
+                    `:: Comparing captured verification logs...` line";
+    assert_eq!(unfinished.end_failure(1, true).as_deref(), Some(expected));
+    let silent = new_clock();
+    let expected = "cell 1: Hermit exited without its `:: Run1...` line";
+    assert_eq!(silent.end_failure(1, true).as_deref(), Some(expected));
+}
+
+/// A verified run whose guest truly never started, so that no reading saw its
+/// process and Hermit's log of the run shows no syscall of a guest, fails by
+/// name as soon as Hermit's next run line says that the run is over (arm a).
+/// A run whose guest did run, but started and exited between two readings,
+/// was seen in Hermit's log of the run and passes (arm b): the shape of the
+/// cells that failed in continuous CI on 2026-11-30, whose run 2 guest lived
+/// less than one reading. The same shape with no sight in a log fails by name
+/// on run 2 (the control for arm b).
+#[test]
+fn a_verified_run_whose_guest_is_never_found_fails_by_name() {
+    let t0 = Instant::now();
+    // (a) Run 1's guest never started: no reading saw it, and its log shows no
+    // guest syscall, so the cell reports no sight of it before the line.
+    let mut unseen = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    unseen.observe_hermit_line(":: Run1...");
+    read_tree(&mut unseen, t0, 0.25, &[]);
+    assert_eq!(unseen.unseen_run_ended_by(":: Run2..."), Some((1, 1)));
+    unseen.observe_hermit_line(":: Run2...");
+    let expected = "cell 1: run 1 ended (Hermit's `:: Run2...` line) but no guest process \
+                    with the guest's argv[0] was seen in it";
+    assert_eq!(unseen.fault(1).as_deref(), Some(expected), "arm (a)");
+    // (b) Run 2's guest ran between the readings at 1.00 s and 2.00 s. The
+    // cell makes its sight pending at Hermit's next run line, before the line
+    // itself, which then reaches the clock on time; Hermit's verdict on the
+    // comparison shows its guest (`HeldRunTwo::release`).
+    let mut short = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    short.observe_hermit_line(":: Run1...");
+    read_tree(&mut short, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut short, t0, 1.00, &[]);
+    short.observe_hermit_line(":: Run2...");
+    read_tree(&mut short, t0, 2.00, &[]);
+    let comparing = ":: Comparing captured verification logs...";
+    assert_eq!(short.unseen_run_ended_by(comparing), Some((2, 1)));
+    assert!(short.observe_pending_run_two(comparing, t0 + cpu_secs(2.00), cpu_secs(2.00)));
+    short.observe_hermit_line(comparing);
+    short.resolve_pending_run_two(true);
+    assert_eq!(short.fault(1), None, "arm (b)");
+    assert_eq!(short.end_failure(1, true), None, "arm (b)");
+    let summary = short.summary(cpu_secs(2.10));
+    assert!(
+        summary.contains("run 2 startup 1.00s (guest ran between readings, by Hermit's run log)"),
+        "arm (b): {summary}"
+    );
+    // Control for (b): the same readings and lines with no sight in a log fail
+    // by name on run 2, as a run 2 whose guest never started must.
+    let mut never = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    never.observe_hermit_line(":: Run1...");
+    read_tree(&mut never, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut never, t0, 1.00, &[]);
+    never.observe_hermit_line(":: Run2...");
+    read_tree(&mut never, t0, 2.00, &[]);
+    never.observe_hermit_line(comparing);
+    let expected = "cell 1: run 2 ended (Hermit's `:: Comparing captured verification logs...` \
+                    line) but no guest process with the guest's argv[0] was seen in it";
+    assert_eq!(
+        never.fault(1).as_deref(),
+        Some(expected),
+        "control for arm (b)"
+    );
+}
+
+/// A verified run 1 that no reading saw, but whose guest Hermit's run log
+/// shows, counts as seen when Hermit's `:: Run2...` line ends it: in the first
+/// pair, from run 1's startup, and in a rerun pair, from the compare phase
+/// (`observe_logged_run`). The cell passes, and the next reading's guest opens
+/// run 2's phases. The first timeline is the shape of a cell that failed in
+/// continuous CI on 2026-11-30, whose run 1 guest lived less than one reading.
+/// The same timelines with no sight in a log fail by name on run 1 (the
+/// controls).
+#[test]
+fn a_verified_run_one_seen_only_in_its_log_counts_as_seen() {
+    let t0 = Instant::now();
+    let comparing = ":: Comparing captured verification logs...";
+    let expected = "cell 1: run 1 ended (Hermit's `:: Run2...` line) but no guest process \
+                    with the guest's argv[0] was seen in it";
+    // (1) The first pair: no reading saw run 1's guest; its log shows one.
+    let mut first = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    first.observe_hermit_line(":: Run1...");
+    read_tree(&mut first, t0, 0.50, &[]);
+    assert_eq!(first.unseen_run_ended_by(":: Run2..."), Some((1, 1)));
+    first.observe_run_logged(":: Run2...", t0 + cpu_secs(0.50), cpu_secs(0.50));
+    first.observe_hermit_line(":: Run2...");
+    assert_eq!(first.fault(1), None, "(1) run 1 seen by its log");
+    read_tree(&mut first, t0, 0.75, &[(202, 60)]);
+    read_tree(&mut first, t0, 1.50, &[]);
+    first.observe_hermit_line(comparing);
+    assert_eq!(first.fault(1), None, "(1)");
+    assert_eq!(first.end_failure(1, true), None, "(1)");
+    let summary = first.summary(cpu_secs(1.60));
+    for part in [
+        "run 1 startup 0.50s (guest ran between readings, by Hermit's run log)",
+        "run 2 startup 0.25s (guest pid 202)",
+        "run 2 rest 0.75s (guest exit)",
+    ] {
+        assert!(summary.contains(part), "(1): {part:?} not in {summary:?}");
+    }
+    // (2) Control for (1): the same readings and lines with no sight in a log.
+    let mut first_never = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    first_never.observe_hermit_line(":: Run1...");
+    read_tree(&mut first_never, t0, 0.50, &[]);
+    first_never.observe_hermit_line(":: Run2...");
+    assert_eq!(first_never.fault(1).as_deref(), Some(expected), "(2)");
+    // (3) A rerun pair: after a seen pair, no reading saw the rerun's run 1
+    // guest; its log shows one.
+    let rerun_clock = || {
+        let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+        clock.observe_hermit_line(":: Run1...");
+        read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+        read_tree(&mut clock, t0, 1.00, &[]);
+        clock.observe_hermit_line(":: Run2...");
+        read_tree(&mut clock, t0, 1.25, &[(202, 110)]);
+        read_tree(&mut clock, t0, 2.00, &[]);
+        clock.observe_hermit_line(comparing);
+        clock.observe_hermit_line(":: Run1...");
+        read_tree(&mut clock, t0, 2.50, &[]);
+        clock
+    };
+    let mut rerun = rerun_clock();
+    assert_eq!(rerun.unseen_run_ended_by(":: Run2..."), Some((1, 2)));
+    rerun.observe_run_logged(":: Run2...", t0 + cpu_secs(2.50), cpu_secs(2.50));
+    rerun.observe_hermit_line(":: Run2...");
+    assert_eq!(rerun.fault(1), None, "(3) rerun's run 1 seen by its log");
+    read_tree(&mut rerun, t0, 2.75, &[(404, 260)]);
+    let summary = rerun.summary(cpu_secs(2.75));
+    for part in [
+        "compare 0.50s (rerun guest ran between readings, by Hermit's run log)",
+        "attempt 2 run 2 startup 0.25s (guest pid 404)",
+    ] {
+        assert!(summary.contains(part), "(3): {part:?} not in {summary:?}");
+    }
+    // (4) Control for (3): the same rerun with no sight in a log.
+    let mut rerun_never = rerun_clock();
+    rerun_never.observe_hermit_line(":: Run2...");
+    assert_eq!(rerun_never.fault(1).as_deref(), Some(expected), "(4)");
+}
+
+/// A Detcore record of a syscall that a guest thread completed, as a Hermit
+/// INFO log holds it: the message of a `finish syscall` record (the form
+/// tests/common/kvm_waitid_copyout.rs reads from real logs) and its structured
+/// suffix (`RECORD_SEPARATOR` and `DetLogRecord` in detcore/src/detlog.rs).
+const GUEST_SYSCALL_RECORD: &str = "DETLOG [syscall][detcore, dtid 3] finish syscall #1: \
+     brk(0x0) = 0x5555555a3000 DETLOG_RECORD={\"schema\":1,\"event\":{\"kind\":\
+     \"syscall_result\",\"finished_syscall_number\":1}}";
+
+/// A real `finish syscall` record, copied byte for byte from line 17 of the
+/// kept `run1_log_*` of a passing ptrace `--verify` cell, the manifest's
+/// `c-programs/add-key-enosys`, in one validation run of Hermit 39a8580d
+/// (2026-11-30). It is a form fixture: it shows that a record as Hermit's file
+/// log writes it, with its timestamp and target prefix, reads as a guest's
+/// completed syscall. It does not come from an `external_signal_interrupt`
+/// cell: before this change the harness kept no run logs of its cells.
+const CAPTURED_GUEST_SYSCALL_RECORD: &str = r#"2026-11-30T11:01:23.065113Z  INFO detcore: DETLOG [syscall][detcore, dtid 3] finish syscall #2: brk(NULL) = Ok(93824992251904) DETLOG_RECORD={"schema":1,"event":{"kind":"syscall_result","finished_syscall_number":2}}"#;
+
+/// A Detcore record that is not a guest's completed syscall.
+const SCHEDULER_RECORD: &str =
+    "DETLOG [scheduler] committed turn DETLOG_RECORD={\"schema\":1,\"event\":{\"kind\":\"other\"}}";
+
+/// Only a record of a syscall that a guest thread completed shows a run's
+/// guest, whatever the log line's prefix and colour; Detcore's other records,
+/// a syscall only entered, text that merely contains the suffix, and a suffix
+/// that does not parse do not. Hermit builds its file logs without colour
+/// (`with_ansi(false)` in hermit-cli/src/bin/hermit/tracing.rs), so the colour
+/// case guards a change there: a reset after the record's JSON would otherwise
+/// make the JSON unreadable.
+#[test]
+fn a_run_log_shows_its_guest_only_by_a_completed_guest_syscall() {
+    assert!(is_guest_syscall_record(GUEST_SYSCALL_RECORD));
+    assert!(
+        is_guest_syscall_record(CAPTURED_GUEST_SYSCALL_RECORD),
+        "{CAPTURED_GUEST_SYSCALL_RECORD:?}"
+    );
+    let coloured =
+        format!("\u{1b}[32m INFO\u{1b}[0m detcore::syscalls: {GUEST_SYSCALL_RECORD}\u{1b}[0m");
+    assert!(is_guest_syscall_record(&coloured), "{coloured:?}");
+    let entered = GUEST_SYSCALL_RECORD.replace(
+        "\"syscall_result\",\"finished_syscall_number\":1",
+        "\"syscall\"",
+    );
+    for line in [
+        SCHEDULER_RECORD,
+        entered.as_str(),
+        "the guest wrote DETLOG_RECORD={\"schema\":1,\"event\":{\"kind\":\"syscall_result\"}}",
+        "DETLOG [syscall][detcore, dtid 3] finish syscall #1 DETLOG_RECORD={\"schema\":",
+        "",
+    ] {
+        assert!(!is_guest_syscall_record(line), "{line:?}");
+    }
+}
+
+/// Run `r` of Hermit's `k`-th pair of runs had a guest when at least `k` of the
+/// run-`r` logs show a completed guest syscall: a rerun pair's log counts only
+/// once it shows its own guest, a file that is not a run log never counts, and
+/// a log already found is still read after it is removed.
+#[test]
+fn verify_logs_count_a_guest_syscall_in_each_pairs_run_log() {
+    let dir = tempfile::tempdir().expect("failed to create a log directory");
+    let write = |name: &str, text: String| {
+        fs::write(dir.path().join(name), text).expect("failed to write a run log");
+    };
+    write(
+        "run1_log_aaaaa",
+        format!("{SCHEDULER_RECORD}\n{GUEST_SYSCALL_RECORD}\n"),
+    );
+    write("run2_log_bbbbb", format!("{SCHEDULER_RECORD}\n"));
+    write("verify.json", format!("{GUEST_SYSCALL_RECORD}\n"));
+    let mut logs = VerifyLogs::new(dir.path().to_path_buf());
+    assert_eq!(logs.guest_ran(1, 1), Ok(true));
+    assert_eq!(logs.guest_ran(2, 1), Ok(false));
+    write("run1_log_ccccc", format!("{SCHEDULER_RECORD}\n"));
+    assert_eq!(logs.guest_ran(1, 2), Ok(false));
+    write(
+        "run1_log_ccccc",
+        format!("{SCHEDULER_RECORD}\n{GUEST_SYSCALL_RECORD}\n"),
+    );
+    assert_eq!(logs.guest_ran(1, 2), Ok(true));
+    fs::remove_file(dir.path().join("run1_log_aaaaa")).expect("failed to remove a run log");
+    assert_eq!(logs.guest_ran(1, 2), Ok(true));
+}
+
+/// A run log that vanished after the listing is skipped, but a run log that
+/// cannot be opened for any other reason fails by name instead of reading as
+/// a run without a guest.
+#[test]
+fn verify_logs_fail_by_name_on_a_log_they_cannot_open() {
+    let dir = tempfile::tempdir().expect("failed to create a log directory");
+    std::os::unix::fs::symlink("nowhere", dir.path().join("run2_log_gone"))
+        .expect("failed to make a dangling link");
+    let mut logs = VerifyLogs::new(dir.path().to_path_buf());
+    assert_eq!(logs.guest_ran(2, 1), Ok(false));
+    std::os::unix::fs::symlink("run1_log_loop", dir.path().join("run1_log_loop"))
+        .expect("failed to make a looping link");
+    let opened = logs.guest_ran(1, 1);
+    let named = "cannot open Hermit's verification log run1_log_loop";
+    assert!(
+        opened.as_ref().is_err_and(|why| why.starts_with(named)),
+        "{opened:?}"
+    );
+}
+
+/// A run 2 that no reading saw, whose sight is pending while its
+/// `:: Comparing...` line reaches the clock on time (`HeldRunTwo`), is seen
+/// after a match that deleted its log only if the pair's run 1 log shows a
+/// guest syscall, and after any other outcome only if its own log does;
+/// otherwise its release fails it by name, with `observe_line`'s text.
+#[test]
+fn a_held_comparing_line_sees_run_two_only_by_its_match_or_its_log() {
+    let t0 = Instant::now();
+    let comparing = ":: Comparing captured verification logs...";
+    let expected = "cell 1: run 2 ended (Hermit's `:: Comparing captured verification logs...` \
+                    line) but no guest process with the guest's argv[0] was seen in it";
+    // Run 1 seen, run 2 never in a reading: its sight is pending, and its
+    // comparing line reaches the clock on time without failing it yet.
+    let held_clock = || {
+        let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+        clock.observe_hermit_line(":: Run1...");
+        read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+        read_tree(&mut clock, t0, 1.00, &[]);
+        clock.observe_hermit_line(":: Run2...");
+        read_tree(&mut clock, t0, 2.00, &[]);
+        assert_eq!(clock.unseen_run_ended_by(comparing), Some((2, 1)));
+        assert!(clock.observe_pending_run_two(comparing, t0 + cpu_secs(2.00), cpu_secs(2.00)));
+        clock.observe_hermit_line(comparing);
+        assert_eq!(clock.fault(1), None, "a pending run 2 has not failed yet");
+        (clock, HeldRunTwo { pair: 1 })
+    };
+    let logs_with = |run1: &str, run2: Option<&str>| {
+        let dir = tempfile::tempdir().expect("failed to create a log directory");
+        fs::write(dir.path().join("run1_log_aaaaa"), run1).expect("failed to write a run log");
+        if let Some(run2) = run2 {
+            fs::write(dir.path().join("run2_log_bbbbb"), run2).expect("failed to write a run log");
+        }
+        let logs = VerifyLogs::new(dir.path().to_path_buf());
+        (dir, logs)
+    };
+    let guest = format!("{SCHEDULER_RECORD}\n{GUEST_SYSCALL_RECORD}\n");
+    let no_guest = format!("{SCHEDULER_RECORD}\n");
+    // A match deleted run 2's log, and run 1's kept log shows a guest syscall.
+    let (mut clock, held) = held_clock();
+    let (_dir, mut logs) = logs_with(&guest, None);
+    let released = held.release(Some(DELETED_RUN_TWO_LOG_LINE), &mut clock, &mut logs);
+    assert_eq!(released, Ok(()));
+    assert_eq!(clock.fault(1), None, "a match, run 1 showing a guest");
+    assert_eq!(
+        clock.end_failure(1, true),
+        None,
+        "a match, run 1 showing a guest"
+    );
+    // A match, but run 1's kept log shows no guest syscall.
+    let (mut clock, held) = held_clock();
+    let (_dir, mut logs) = logs_with(&no_guest, None);
+    let released = held.release(Some(DELETED_RUN_TWO_LOG_LINE), &mut clock, &mut logs);
+    assert_eq!(released, Ok(()));
+    assert_eq!(
+        clock.fault(1).as_deref(),
+        Some(expected),
+        "a match, run 1 showing none"
+    );
+    // No match, so Hermit kept run 2's log, and it shows a guest syscall.
+    let (mut clock, held) = held_clock();
+    let (_dir, mut logs) = logs_with(&guest, Some(&guest));
+    assert_eq!(held.release(None, &mut clock, &mut logs), Ok(()));
+    assert_eq!(clock.fault(1), None, "no match, run 2 showing a guest");
+    // No match and run 2's log shows none, or no delete line and no run 2 log.
+    for run2 in [Some(no_guest.as_str()), None] {
+        let (mut clock, held) = held_clock();
+        let (_dir, mut logs) = logs_with(&guest, run2);
+        assert_eq!(
+            held.release(Some(":: Run1..."), &mut clock, &mut logs),
+            Ok(())
+        );
+        assert_eq!(clock.fault(1).as_deref(), Some(expected), "{run2:?}");
+    }
+}
+
+/// When Hermit reruns the pair after a divergence, a reading taken while run
+/// 2's sight is pending can see the rerun's run 1 guest before Hermit's
+/// `:: Run1...` line reaches this harness. That reading ends the compare phase
+/// as the rerun's (`rerun guest pid N`): it cannot stand for the run 2 whose
+/// log, kept after the divergence, shows no guest, and that run 2 fails by
+/// name when the rerun's line releases it.
+#[test]
+fn a_rerun_guest_seen_while_run_two_is_held_does_not_stand_for_run_two() {
+    let t0 = Instant::now();
+    let comparing = ":: Comparing captured verification logs...";
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    clock.observe_hermit_line(":: Run1...");
+    read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut clock, t0, 1.00, &[]);
+    clock.observe_hermit_line(":: Run2...");
+    read_tree(&mut clock, t0, 2.00, &[]);
+    assert!(clock.observe_pending_run_two(comparing, t0 + cpu_secs(2.00), cpu_secs(2.00)));
+    clock.observe_hermit_line(comparing);
+    let held = HeldRunTwo { pair: 1 };
+    // The rerun's run 1 guest, forked after the comparison.
+    read_tree(&mut clock, t0, 2.50, &[(303, 230)]);
+    let summary = clock.summary(cpu_secs(2.50));
+    assert!(
+        summary.contains("compare 0.50s (rerun guest pid 303)"),
+        "{summary}"
+    );
+    // Run 1's kept log shows a guest; run 2's, kept after the divergence,
+    // shows none.
+    let dir = tempfile::tempdir().expect("failed to create a log directory");
+    let guest = format!("{SCHEDULER_RECORD}\n{GUEST_SYSCALL_RECORD}\n");
+    fs::write(dir.path().join("run1_log_aaaaa"), guest).expect("failed to write a run log");
+    fs::write(
+        dir.path().join("run2_log_bbbbb"),
+        format!("{SCHEDULER_RECORD}\n"),
+    )
+    .expect("failed to write a run log");
+    let mut logs = VerifyLogs::new(dir.path().to_path_buf());
+    assert_eq!(
+        held.release(Some(":: Run1..."), &mut clock, &mut logs),
+        Ok(())
+    );
+    let expected = "cell 1: run 2 ended (Hermit's `:: Comparing captured verification logs...` \
+                    line) but no guest process with the guest's argv[0] was seen in it";
+    assert_eq!(clock.fault(1).as_deref(), Some(expected));
+    let summary = clock.summary(cpu_secs(2.50));
+    assert!(
+        summary.contains("run 2 startup 1.00s (no guest seen, by a reading or a log)"),
+        "{summary}"
+    );
+}
+
+/// A run 2 whose sight is still pending when Hermit has finished, because no
+/// verdict of Hermit's on the comparison ever decided it, fails by name with
+/// the never-seen text, though the runs counted balance the pairs: a pending
+/// sight is never a pass.
+#[test]
+fn a_run_two_still_pending_when_hermit_finishes_fails_by_name() {
+    let t0 = Instant::now();
+    let comparing = ":: Comparing captured verification logs...";
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    clock.observe_hermit_line(":: Run1...");
+    read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut clock, t0, 1.00, &[]);
+    clock.observe_hermit_line(":: Run2...");
+    read_tree(&mut clock, t0, 2.00, &[]);
+    assert!(clock.observe_pending_run_two(comparing, t0 + cpu_secs(2.00), cpu_secs(2.00)));
+    clock.observe_hermit_line(comparing);
+    assert_eq!(clock.fault(1), None, "a pending run 2 has not failed yet");
+    let expected = "cell 1: run 2 ended (Hermit's `:: Comparing captured verification logs...` \
+                    line) but no guest process with the guest's argv[0] was seen in it";
+    assert_eq!(clock.end_failure(1, true).as_deref(), Some(expected));
+}
+
+/// Hermit's line after a matched comparison is pinned to its source: the
+/// literal that `compare_two_runs` prints (hermit-cli/src/bin/hermit/verify.rs),
+/// with the labels that `run --verify` gives the runs, `run 1` and `run 2`
+/// (run.rs). It is recognised with or without a colour reset, and the line
+/// that would say run 1's log was deleted is not it. If Hermit rewords the
+/// line, no match is recognised, and run 2 is decided by its own log, which
+/// Hermit deleted: fail-closed, never a pass without a sight of its guest.
+#[test]
+fn the_deleted_run_two_log_line_is_hermits_exact_line() {
+    let (label1, label2) = ("run 1", "run 2");
+    let hermits = format!(
+        ":: Deleted {label2}'s log: it matched {label1}'s, which is kept as the golden log"
+    );
+    assert_eq!(DELETED_RUN_TWO_LOG_LINE, hermits);
+    assert!(is_deleted_run_two_log_line(DELETED_RUN_TWO_LOG_LINE));
+    let reset = format!("{DELETED_RUN_TWO_LOG_LINE}\u{1b}[0m");
+    assert!(is_deleted_run_two_log_line(&reset), "{reset:?}");
+    let run_one = ":: Deleted run 1's log: it matched run 2's, which is kept as the golden log";
+    assert!(!is_deleted_run_two_log_line(run_one), "{run_one:?}");
+}
+
+/// Guest runs that do not match Hermit's pairs of runs, such as a third
+/// generation of guest processes within one pair, fail the cell by name
+/// instead of being assigned to runs by guesswork.
+#[test]
+fn guest_runs_that_do_not_match_hermits_pairs_fail_by_name() {
+    let t0 = Instant::now();
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    clock.observe_hermit_line(":: Run1...");
+    read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut clock, t0, 0.50, &[]);
+    read_tree(&mut clock, t0, 0.75, &[(102, 60)]);
+    read_tree(&mut clock, t0, 1.00, &[]);
+    read_tree(&mut clock, t0, 1.25, &[(103, 110)]);
+    read_tree(&mut clock, t0, 1.50, &[]);
+    clock.observe_hermit_line(":: Run2...");
+    clock.observe_hermit_line(":: Comparing captured verification logs...");
+    let expected = "cell 1: 3 guest runs were seen for 1 verified pair(s) of runs: the guest \
+                    processes could not be told apart by run";
+    assert_eq!(clock.end_failure(1, true).as_deref(), Some(expected));
+}
+
+/// `cell_tree` finds a process in the tree by its argv[0], with its start
+/// time, by the parent scan on every kernel, by the `children` files where
+/// the kernel has them (`CONFIG_PROC_CHILDREN`), and by this kernel's choice
+/// (`ChildDiscovery::for_kernel`).
+#[test]
+fn cell_tree_finds_a_guest_by_argv0_on_either_discovery_path() {
+    let root = std::process::id();
+    // The path ends in `sleep`: a multicall `sleep` (coreutils, BusyBox)
+    // dispatches on the basename of argv[0] and would exit at once as an
+    // unknown program under any other name, leaving each reading of the
+    // tree to race the probe's exit. The full path stays unique to this
+    // probe, which is what the readings match.
+    let argv0 = PathBuf::from(format!("/nonexistent/esi-argv0-probe-{root}/sleep"));
+    let before = boot_ticks();
+    let mut child = Command::new("sleep")
+        .arg0(&argv0)
+        .arg("30")
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("failed to spawn sleep");
+    let pid = child.id();
+    let found = |discovery| {
+        let sample = cell_tree_by(root, Some(argv0.as_path()), discovery);
+        let guests = sample.map(|sample| sample.guests).unwrap_or_default();
+        guests
+            .iter()
+            .any(|&(pid, start)| pid == child.id() && start >= before)
+    };
+    let by_scan = found(ChildDiscovery::ParentScan);
+    let has_children_files = ChildDiscovery::for_kernel(root) == ChildDiscovery::ChildrenFiles;
+    let by_files = has_children_files.then(|| found(ChildDiscovery::ChildrenFiles));
+    let by_kernel = cell_tree(root, Some(argv0.as_path()))
+        .map(|sample| sample.guests)
+        .unwrap_or_default()
+        .iter()
+        .any(|&(pid, _)| pid == child.id());
+    let unnamed = cell_tree_by(root, None, ChildDiscovery::ParentScan)
+        .expect("the parent scan failed")
+        .guests;
+    let probe_alive = child
+        .try_wait()
+        .expect("failed to poll the argv0 probe")
+        .is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        probe_alive,
+        "the argv0 probe (pid {pid}) exited before every reading of the tree"
+    );
+    assert!(by_scan, "the parent scan missed pid {pid}");
+    // Only a kernel with CONFIG_PROC_CHILDREN can serve the children files.
+    assert_ne!(by_files, Some(false), "children files missed pid {pid}");
+    assert!(by_kernel, "this kernel's choice missed pid {pid}");
+    assert!(unnamed.is_empty(), "{unnamed:?}");
+}
+
+/// The stderr of one failing verified CI cell (2026-11-29), copied line for
+/// line from its test report, which shows no colour escapes.
+const CAPTURED_VERIFIED_STDERR: &str = ":: Run1...
+hermit: warning: /proc is mounted read-only; guest writes to procfs may fail with EROFS.
+:: Run2...
+hermit: warning: /proc is mounted read-only; guest writes to procfs may fail with EROFS.
+:: Comparing captured verification logs...";
+
+/// The run lines this harness recognises are the ones Hermit printed in that
+/// record, in its order, and a verified clock fed that stderr, with matching
+/// readings of the tree, finds nothing wrong.
+#[test]
+fn hermits_run_lines_match_what_hermit_prints() {
+    let parsed: Vec<HermitRunLine> = CAPTURED_VERIFIED_STDERR
+        .lines()
+        .filter_map(hermit_run_line)
+        .collect();
+    assert_eq!(parsed, HermitRunLine::ALL);
+    let printed: Vec<&str> = CAPTURED_VERIFIED_STDERR
+        .lines()
+        .filter(|line| line.starts_with(":: "))
+        .collect();
+    let texts: Vec<&str> = parsed.iter().map(|run_line| run_line.text()).collect();
+    assert_eq!(printed, texts);
+    let t0 = Instant::now();
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    let readings: Vec<(f64, Vec<Guest>)> = vec![
+        (0.25, vec![(101, 20)]),
+        (1.00, vec![]),
+        (1.25, vec![(202, 110)]),
+        (2.00, vec![]),
+    ];
+    for (secs, guests) in &readings {
+        read_tree(&mut clock, t0, *secs, guests);
+    }
+    for line in CAPTURED_VERIFIED_STDERR.lines() {
+        clock.observe_hermit_line(line);
+    }
+    assert_eq!(clock.fault(1), None);
+    assert_eq!(clock.end_failure(1, true), None);
+}
+
+/// A streaming cell keeps today's rule exactly: the tree's readings and
+/// Hermit's lines change nothing, and its startup fails with today's text.
+#[test]
+fn a_streaming_cell_ignores_the_tree_and_hermits_lines() {
+    let t0 = Instant::now();
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Streaming);
+    read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+    clock.observe_hermit_line(":: Run2...");
+    read_tree(&mut clock, t0, 4.0, &[(101, 20)]);
+    let (cpu, now) = (cpu_secs(4.0), t0 + cpu_secs(4.0));
+    clock.observe_stdout(false, false, cpu, now);
+    let expected = "cell 1: no READY line 4.0s after starting Hermit \
+                    (4.00s CPU of 4.0s startup CPU bound), at its phase bound";
+    let failure = clock.startup_failure(1, cpu, now);
+    assert_eq!(failure.as_deref(), Some(expected));
+    assert_eq!(clock.fault(1), None);
+    assert_eq!(clock.end_failure(1, true), None);
+}
+
+/// A streaming guest mode that prints no `READY` (`ReadyLine::Never`) ends its
+/// startup at the first sight of its process and keeps the result bound up to
+/// its `RESULT` line; one whose process is never seen fails by name.
+#[test]
+fn a_streaming_guest_without_ready_starts_at_its_process() {
+    let t0 = Instant::now();
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::StreamingWithoutReady);
+    read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut clock, t0, 4.24, &[(101, 20)]);
+    let (cpu, now) = (cpu_secs(4.24), t0 + cpu_secs(4.24));
+    clock.observe_stdout(false, false, cpu, now);
+    assert_eq!(clock.startup_failure(1, cpu, now), None);
+    assert_eq!(clock.result_failure(1, cpu, now, false), None);
+    let (cpu, now) = (cpu_secs(4.26), t0 + cpu_secs(4.26));
+    let expected = "cell 1: no RESULT line 4.0s after its guest process was seen \
+                    (4.01s CPU of 4.0s result CPU bound), at its phase bound \
+                    (external=false): the blocked call was not interrupted";
+    let failure = clock.result_failure(1, cpu, now, false);
+    assert_eq!(failure.as_deref(), Some(expected));
+    let mut unseen = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::StreamingWithoutReady);
+    read_tree(&mut unseen, t0, 1.0, &[]);
+    unseen.observe_stdout(false, true, cpu_secs(1.0), t0 + cpu_secs(1.0));
+    let expected = "cell 1: no guest process with the guest's argv[0] was seen";
+    assert_eq!(unseen.end_failure(1, true).as_deref(), Some(expected));
+}
+
+/// The cell's phase line says how each phase ended.
+#[test]
+fn the_phase_line_says_how_each_phase_ended() {
+    let t0 = Instant::now();
+    let mut verified = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    read_tree(&mut verified, t0, 0.25, &[(101, 20)]);
+    read_tree(&mut verified, t0, 2.30, &[]);
+    read_tree(&mut verified, t0, 2.55, &[(202, 240)]);
+    read_tree(&mut verified, t0, 4.60, &[]);
+    assert_eq!(
+        verified.summary(cpu_secs(4.86)),
+        "run 1 startup 0.25s (guest pid 101), run 1 rest 2.05s (guest exit), \
+         run 2 startup 0.25s (guest pid 202), run 2 rest 2.05s (guest exit), \
+         compare 0.26s (open), other 0.00s, tree readings 4.86s CPU"
+    );
+    let mut streaming = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Streaming);
+    streaming.observe_stdout(true, false, cpu_secs(0.40), t0 + cpu_secs(0.40));
+    streaming.observe_stdout(true, true, cpu_secs(1.20), t0 + cpu_secs(1.20));
+    assert_eq!(
+        streaming.summary(cpu_secs(1.50)),
+        "startup 0.40s (READY), result 0.80s (RESULT), other 0.30s, tree readings 1.50s CPU"
+    );
+}
+
+/// Only a cell that Hermit finished is checked at its end: a failed Hermit run
+/// reports its own failure, and a streaming cell with `READY` has nothing left
+/// to check.
+#[test]
+fn end_failure_applies_only_to_a_cell_hermit_finished() {
+    let t0 = Instant::now();
+    let silent = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    assert!(silent.end_failure(1, true).is_some());
+    assert_eq!(silent.end_failure(1, false), None);
+    let streaming = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Streaming);
+    assert_eq!(streaming.end_failure(1, true), None);
+}
+
+/// The CPU breakdown taken before a failed cell's kill names the processes of
+/// the tree, largest first.
+#[test]
+fn the_cpu_breakdown_names_the_trees_processes() {
+    let root = std::process::id();
+    let mut child = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("failed to spawn sleep");
+    let breakdown = cpu_breakdown(root);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        breakdown.starts_with("process-tree CPU before the kill:"),
+        "{breakdown}"
+    );
+    assert!(breakdown.contains(&format!("pid {root} (")), "{breakdown}");
+    assert!(
+        breakdown.contains(&format!("pid {} (", child.id())),
+        "{breakdown}"
+    );
+    let seconds: Vec<f64> = breakdown
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("pid "))
+        .filter_map(|line| line.rsplit(' ').next()?.strip_suffix('s')?.parse().ok())
+        .collect();
+    assert!(seconds.len() >= 2, "{breakdown}");
+    assert!(
+        seconds.windows(2).all(|pair| pair[0] >= pair[1]),
+        "{breakdown}"
+    );
+    // A root that has gone says so, rather than reporting 0 s over 0 processes.
+    assert_eq!(
+        cpu_breakdown(u32::MAX),
+        "no process-tree CPU before the kill: Hermit had already exited"
+    );
+}
+
+/// Hermit forks a run's guest and sets it up before its exec, and a reading in
+/// between sees the process under Hermit's own argv[0], not the guest's. A
+/// guest forked before such a reading and seen only after its exec still ends
+/// its run's startup: its start is checked against the last reading that saw
+/// the previous run's guest processes alive (the spawn tick for run 1), not
+/// against the reading just before it.
+#[test]
+fn a_guest_forked_before_a_reading_and_execd_after_it_ends_the_startup() {
+    let t0 = Instant::now();
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    // Run 1's guest is forked at tick 3, before the empty reading at tick 10.
+    read_tree(&mut clock, t0, 0.10, &[]);
+    read_tree(&mut clock, t0, 0.25, &[(101, 3)]);
+    read_tree(&mut clock, t0, 2.30, &[(101, 3)]);
+    // Run 2's guest is forked at tick 233, after the last reading that saw run
+    // 1's guest (230) and before the empty reading at tick 235.
+    read_tree(&mut clock, t0, 2.35, &[]);
+    read_tree(&mut clock, t0, 2.40, &[(202, 233)]);
+    let summary = clock.summary(cpu_secs(2.40));
+    for part in [
+        "run 1 startup 0.25s (guest pid 101)",
+        "run 2 startup 0.05s (guest pid 202)",
+    ] {
+        assert!(summary.contains(part), "{part:?} not in {summary:?}");
+    }
+}
+
+/// If a process of run 1 were still alive when run 2's guest appeared, run 1
+/// could not end and run 2's guest would join it, so the cell fails by name at
+/// Hermit's comparison line: two runs were announced and one was seen.
+#[test]
+fn a_run_one_process_alive_beside_run_twos_guest_fails_by_name() {
+    let t0 = Instant::now();
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    clock.observe_hermit_line(":: Run1...");
+    read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+    clock.observe_hermit_line(":: Run2...");
+    read_tree(&mut clock, t0, 1.25, &[(101, 20), (202, 110)]);
+    read_tree(&mut clock, t0, 2.00, &[]);
+    clock.observe_hermit_line(":: Comparing captured verification logs...");
+    let fault = clock.fault(1);
+    assert!(
+        fault
+            .as_deref()
+            .is_some_and(|text| text.starts_with("cell 1: run 2 ended")),
+        "{fault:?}"
+    );
+}
+
+/// A streaming guest that prints no `READY` keeps a bound after its `RESULT`
+/// line, until Hermit exits, where before the whole cell had the startup's.
+#[test]
+fn a_streaming_guest_without_ready_has_a_post_result_bound() {
+    let t0 = Instant::now();
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::StreamingWithoutReady);
+    read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
+    clock.observe_stdout(false, true, cpu_secs(1.20), t0 + cpu_secs(1.20));
+    let (cpu, now) = (cpu_secs(5.19), t0 + cpu_secs(5.19));
+    assert_eq!(clock.last_phase_failure(1, cpu, now), None);
+    assert_eq!(clock.result_failure(1, cpu, now, false), None);
+    let (cpu, now) = (cpu_secs(5.20), t0 + cpu_secs(5.20));
+    let expected = "cell 1: Hermit still running 4.0s after the guest's RESULT line \
+                    (4.00s CPU of 4.0s post-RESULT CPU bound), at its phase bound: the \
+                    guest's teardown or Hermit's exit did not finish";
+    let failure = clock.last_phase_failure(1, cpu, now);
+    assert_eq!(failure.as_deref(), Some(expected));
+    assert_eq!(
+        clock.summary(cpu_secs(5.20)),
+        "startup 0.25s (guest pid 101), result 0.95s (RESULT), after RESULT 4.00s (open), \
+         other 0.00s, tree readings 5.20s CPU"
+    );
+}
+
+/// A cell that declares its guest prints no `READY` (`ReadyLine::Never`), but
+/// whose guest prints one, fails by name: the declaration cannot quietly take
+/// the other rule.
+#[test]
+fn a_guest_declared_without_ready_that_prints_ready_fails_by_name() {
+    let t0 = Instant::now();
+    let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::StreamingWithoutReady);
+    assert_eq!(clock.fault(1), None);
+    clock.observe_stdout(true, false, cpu_secs(0.40), t0 + cpu_secs(0.40));
+    let expected = "cell 1: the cell declares that its guest prints no READY line \
+                    (`ReadyLine::Never`), but it printed one";
+    assert_eq!(clock.fault(1).as_deref(), Some(expected));
+}
+
+/// A parent scan that cannot list `/proc`, or that lists a directory without
+/// this process in it, fails by name rather than handing a walk an empty
+/// table.
+#[test]
+fn the_parent_scan_fails_by_name_when_proc_cannot_be_listed() {
+    let missing = parent_table_in(Path::new("/nonexistent/esi-proc"));
+    assert!(
+        missing
+            .as_ref()
+            .is_err_and(|why| why.starts_with("cannot scan /nonexistent/esi-proc")),
+        "{missing:?}"
+    );
+    let empty = tempfile::tempdir().expect("failed to create an empty directory");
+    let listed = parent_table_in(empty.path());
+    assert!(
+        listed
+            .as_ref()
+            .is_err_and(|why| why.ends_with("does not list this process")),
+        "{listed:?}"
+    );
+    assert!(parent_table().is_ok_and(|table| !table.is_empty()));
 }
 
 /// Run one cell. With `external`, send `SIGUSR1` to the guest process from
@@ -674,7 +3146,14 @@ fn run_cell_with_external_signals(
     args: &[&str],
     external_signals: &[libc::c_int],
 ) -> GuestRun {
-    run_cell_observed(backend, mode, args, external_signals, Observe::Default)
+    run_cell_observed(
+        backend,
+        mode,
+        args,
+        external_signals,
+        Observe::Default,
+        ReadyLine::Printed,
+    )
 }
 
 /// Run one cell as `run_cell_with_external_signals` does, observed as `observe`
@@ -735,8 +3214,17 @@ fn run_cell_observed(
     args: &[&str],
     external_signals: &[libc::c_int],
     observe: Observe,
+    ready_line: ReadyLine,
 ) -> GuestRun {
-    run_cell_with_run_options(backend, mode, &[], args, external_signals, observe)
+    run_cell_with_run_options(
+        backend,
+        mode,
+        &[],
+        args,
+        external_signals,
+        observe,
+        ready_line,
+    )
 }
 
 /// [`run_cell_observed`] with `run_options` added to `hermit run`'s options,
@@ -748,6 +3236,7 @@ fn run_cell_with_run_options(
     args: &[&str],
     external_signals: &[libc::c_int],
     observe: Observe,
+    ready_line: ReadyLine,
 ) -> GuestRun {
     // A typed PMU skid-overshoot refusal, and nothing else, runs the cell
     // again in a fresh trial directory (hermit_binary::hermit_output_with).
@@ -756,7 +3245,15 @@ fn run_cell_with_run_options(
     );
     let (output, (_trial, verify_report, info_log)) =
         hermit_binary::hermit_output_with(&label, || {
-            run_cell_attempt(backend, mode, run_options, args, external_signals, observe)
+            run_cell_attempt(
+                backend,
+                mode,
+                run_options,
+                args,
+                external_signals,
+                observe,
+                ready_line,
+            )
         });
     let stdout = String::from_utf8(output.stdout).expect("guest stdout should be UTF-8");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -799,6 +3296,7 @@ fn run_cell_attempt(
     args: &[&str],
     external_signals: &[libc::c_int],
     observe: Observe,
+    ready_line: ReadyLine,
 ) -> (
     std::process::Output,
     (tempfile::TempDir, Option<PathBuf>, Option<PathBuf>),
@@ -836,10 +3334,21 @@ fn run_cell_attempt(
     if let FutexMode::Polling = mode {
         command.arg("--debug-futex-mode=polling");
     }
+    // Hermit writes each verified run's INFO log in the trial and keeps run
+    // 1's, and run 2's unless the two matched; the cell reads them for a guest
+    // that no reading of the tree saw (`VerifyLogs`, `HeldRunTwo`).
+    let verify_log_dir = verify_report.is_some().then(|| {
+        let dir = trial.path().join("verify-logs");
+        fs::create_dir(&dir).expect("failed to create the verification log directory");
+        dir
+    });
     if let Some(report) = &verify_report {
         command
             .args(["--verify", "--verify-strict", "--verify-json"])
             .arg(report);
+    }
+    if let Some(dir) = &verify_log_dir {
+        command.arg("--keep-logs").arg("--verify-log-dir").arg(dir);
     }
     command
         .arg("--")
@@ -852,6 +3361,8 @@ fn run_cell_attempt(
     let (cell, test_deadline, test_cpu_before) = begin_cell(&format!(
         "{backend} {mode:?} {args:?} external_signals={external_signals:?} observe={observe:?}"
     ));
+    // Read before Hermit starts, so every process of the cell starts after it.
+    let spawn_tick = boot_ticks();
     let mut child = command
         .spawn()
         .unwrap_or_else(|error| panic!("failed to spawn hermit: {error}"));
@@ -875,14 +3386,21 @@ fn run_cell_attempt(
     });
 
     let started = Instant::now();
-    let (startup_deadline, startup_limit) = phase_deadline(started, STARTUP_BOUND, test_deadline);
-    let (cell_deadline, cell_limit) = phase_deadline(started, WATCHDOG_BACKSTOP, test_deadline);
+    let cell_mode = match (verify_report.is_some(), ready_line) {
+        (true, _) => CellMode::Verified,
+        (false, ReadyLine::Printed) => CellMode::Streaming,
+        (false, ReadyLine::Never) => CellMode::StreamingWithoutReady,
+    };
+    let discovery = ChildDiscovery::for_kernel(child.id());
+    let guest_argv0 = (cell_mode != CellMode::Streaming).then_some(program.as_path());
+    let mut verify_logs = verify_log_dir.map(VerifyLogs::new);
+    let mut held_run_two: Option<HeldRunTwo> = None;
+    let mut phases = PhaseClock::new(started, spawn_tick, test_deadline, cell_mode);
+    let budget = CellBudget::new(started, test_deadline, test_cpu_before);
     let mut lines = Vec::new();
     let mut truncated = false;
     let mut stderr_eof = false;
     let mut status = None;
-    let mut ready_at = None;
-    let mut ready_cpu = None;
     let mut cell_cpu = Duration::ZERO;
     let mut last_cpu_sample = Instant::now()
         .checked_sub(Duration::from_millis(100))
@@ -896,90 +3414,125 @@ fn run_cell_attempt(
         }
         if status.is_none() && last_cpu_sample.elapsed() >= Duration::from_millis(50) {
             last_cpu_sample = Instant::now();
-            cell_cpu = pgid_cpu(child.id());
+            match take_reading(&mut phases, child.id(), guest_argv0, discovery) {
+                Ok(cpu) => cell_cpu = cpu,
+                Err(why) => {
+                    if failure.is_none() {
+                        failure = Some(format!("cell {cell}: {why}"));
+                    }
+                }
+            }
         }
         let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
-        if ready_at.is_none() && stdout.lines().any(|line| line == "READY") {
-            ready_at = Some(Instant::now());
-            ready_cpu = Some(cell_cpu);
-        }
-        let has_result = stdout.lines().any(|line| line.starts_with("RESULT "));
+        phases.observe_stdout(
+            stdout.lines().any(|line| line == "READY"),
+            stdout.lines().any(|line| line.starts_with("RESULT ")),
+            cell_cpu,
+            Instant::now(),
+        );
         let now = Instant::now();
-        if failure.is_none()
-            && ready_at.is_none()
-            && status.is_none()
-            && (cell_cpu >= STARTUP_CPU_BOUND || now >= startup_deadline)
-        {
-            failure = Some(format!(
-                "cell {cell}: no READY line {:.1}s after starting Hermit \
-                 ({:.2}s CPU of {:.1}s startup CPU bound), at {startup_limit}",
-                (now - started).as_secs_f64(),
-                cell_cpu.as_secs_f64(),
-                STARTUP_CPU_BOUND.as_secs_f64(),
-            ));
+        if failure.is_none() {
+            failure = phases.fault(cell);
         }
-        if let Some(ready) = ready_at {
-            if !signalled && ready.elapsed() >= EXTERNAL_SIGNAL_DELAY {
-                let pids = pids_with_argv0(&program);
-                if let [pid] = pids[..] {
-                    for &signal in external_signals {
-                        // SAFETY: plain kill(2) on a pid read from /proc.
-                        if unsafe { libc::kill(pid, signal) } != 0 {
-                            failure = Some(format!(
-                                "kill({pid}, {signal}) failed: {}",
-                                std::io::Error::last_os_error()
-                            ));
-                            break;
-                        }
+        if failure.is_none() && status.is_none() {
+            failure = phases.startup_failure(cell, cell_cpu, now);
+        }
+        if let Some(ready) = phases.stdout_ready_at()
+            && !signalled
+            && ready.elapsed() >= EXTERNAL_SIGNAL_DELAY
+        {
+            let pids = pids_with_argv0(&program);
+            if let [pid] = pids[..] {
+                for &signal in external_signals {
+                    // SAFETY: plain kill(2) on a pid read from /proc.
+                    if unsafe { libc::kill(pid, signal) } != 0 {
+                        failure = Some(format!(
+                            "kill({pid}, {signal}) failed: {}",
+                            std::io::Error::last_os_error()
+                        ));
+                        break;
                     }
-                } else {
-                    failure = Some(format!(
-                        "expected exactly one guest process with argv[0] {}, found {pids:?}",
-                        program.display()
-                    ));
                 }
-                signalled = true;
-            }
-            let (result_deadline, result_limit) =
-                phase_deadline(ready, RESULT_BOUND, test_deadline);
-            let result_cpu = cell_cpu.saturating_sub(ready_cpu.unwrap_or(Duration::ZERO));
-            if failure.is_none()
-                && !has_result
-                && (result_cpu >= RESULT_CPU_BOUND || now >= result_deadline)
-            {
+            } else {
                 failure = Some(format!(
-                    "cell {cell}: no RESULT line {:.1}s after READY \
-                     ({:.2}s CPU of {:.1}s result CPU bound), at {result_limit} \
-                     (external={external}): the blocked call was not interrupted",
-                    (now - ready).as_secs_f64(),
-                    result_cpu.as_secs_f64(),
-                    RESULT_CPU_BOUND.as_secs_f64(),
+                    "expected exactly one guest process with argv[0] {}, found {pids:?}",
+                    program.display()
                 ));
             }
+            signalled = true;
         }
-        if failure.is_none()
-            && (cell_cpu >= CELL_CPU_BOUND
-                || test_cpu_before + cell_cpu >= TEST_CPU_BUDGET
-                || now >= cell_deadline)
-        {
-            failure = Some(format!(
-                "cell {cell}: watchdog deadline {:.1}s after starting Hermit, at {cell_limit}; \
-                 cell CPU {:.2}s of {:.1}s, test CPU {:.2}s of {:.1}s; \
-                 process_exited={}, ready={}",
-                (now - started).as_secs_f64(),
-                cell_cpu.as_secs_f64(),
-                CELL_CPU_BOUND.as_secs_f64(),
-                (test_cpu_before + cell_cpu).as_secs_f64(),
-                TEST_CPU_BUDGET.as_secs_f64(),
+        if failure.is_none() {
+            failure = phases.result_failure(cell, cell_cpu, now, external);
+        }
+        if failure.is_none() && status.is_none() {
+            failure = phases.last_phase_failure(cell, cell_cpu, now);
+        }
+        if failure.is_none() {
+            failure = budget.failure(
+                cell,
+                cell_cpu,
+                now,
                 status.is_some(),
-                ready_at.is_some(),
-            ));
+                phases.stdout_ready_at().is_some(),
+            );
         }
         if failure.is_some() {
             break;
         }
         match receive.recv_timeout(Duration::from_millis(10)) {
             Ok(StderrEvent::Line(line)) => {
+                if status.is_none() && hermit_run_line(&line).is_some() {
+                    // One more reading, taken in order like every other. It can
+                    // only observe a boundary earlier than the next periodic
+                    // reading would, never decide one, and it cannot help the
+                    // check this line triggers: Hermit prints a run line only
+                    // after that run's guest is gone.
+                    match take_reading(&mut phases, child.id(), guest_argv0, discovery) {
+                        Ok(cpu) => cell_cpu = cpu,
+                        Err(why) => {
+                            if failure.is_none() {
+                                failure = Some(format!("cell {cell}: {why}"));
+                            }
+                        }
+                    }
+                }
+                // Hermit's verdict on a comparison decides the run 2 whose
+                // sight is pending (`HeldRunTwo`).
+                if HeldRunTwo::decided_by(&line)
+                    && let Some(held) = held_run_two.take()
+                    && let Some(logs) = verify_logs.as_mut()
+                    && let Err(why) = held.release(Some(&line), &mut phases, logs)
+                    && failure.is_none()
+                {
+                    failure = Some(format!("cell {cell}: {why}"));
+                }
+                // A run that this line ends and that no reading saw may have had
+                // a guest that lived less than one reading. Run 1's log, kept
+                // and complete before Hermit prints `:: Run2...`, is read now.
+                // Run 2's log may be deleted on a match, so its sight is made
+                // pending, and only the verdict on it waits for Hermit's
+                // verdict on the comparison; the line itself reaches the clock
+                // now, on time, like every other line.
+                if let Some((run, pair)) = phases.unseen_run_ended_by(&line)
+                    && let Some(logs) = verify_logs.as_mut()
+                {
+                    if run == 2 {
+                        if phases.observe_pending_run_two(&line, Instant::now(), cell_cpu) {
+                            held_run_two = Some(HeldRunTwo { pair });
+                        }
+                    } else {
+                        match logs.guest_ran(run, pair) {
+                            Ok(true) => phases.observe_run_logged(&line, Instant::now(), cell_cpu),
+                            Ok(false) => {}
+                            Err(why) => {
+                                if failure.is_none() {
+                                    failure = Some(format!("cell {cell}: {why}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                phases.observe_hermit_line(&line);
                 if lines.len() < MAX_DIAGNOSTIC_LINES {
                     lines.push(line);
                 } else {
@@ -995,6 +3548,8 @@ fn run_cell_attempt(
         }
     }
 
+    // Who burned the tree's CPU, read before the kill scatters it.
+    let breakdown = failure.is_some().then(|| cpu_breakdown(child.id()));
     if failure.is_some() {
         kill_process_group(&mut child);
     }
@@ -1002,6 +3557,38 @@ fn run_cell_attempt(
     let waited_status = child.wait().expect("failed to wait for hermit");
     status.get_or_insert(waited_status);
     reader.join().expect("stderr reader panicked");
+    // Hermit's stderr has ended with no verdict line, so a held run 2 is
+    // decided by the logs Hermit left (`HeldRunTwo::release`).
+    if let Some(held) = held_run_two.take()
+        && let Some(logs) = verify_logs.as_mut()
+        && let Err(why) = held.release(None, &mut phases, logs)
+        && failure.is_none()
+    {
+        failure = Some(format!("cell {cell}: {why}"));
+    }
+    if failure.is_none() {
+        failure = phases.fault(cell);
+    }
+    // Read once Hermit has been reaped, so that every process it waited for is
+    // counted, its final teardown included.
+    let cell_total = test_cpu_used().saturating_sub(test_cpu_before);
+    if failure.is_none() {
+        failure = phases.end_failure(cell, status.is_some_and(|status| status.success()));
+    }
+    // A diverged pair's logs are the evidence of what differed (Hermit exits
+    // nonzero on a divergence), and a failed cell's are the evidence of why.
+    if let Some(logs) = &verify_logs
+        && (failure.is_some() || !status.is_some_and(|status| status.success()))
+    {
+        eprintln!("[esi] cell {cell}: {}", logs.keep_beside(trial.path()));
+    }
+    eprintln!(
+        "[esi] cell {cell} ended: {:.2}s CPU by rusage after Hermit exited ({:.1}s wall); \
+         children found by {discovery:?}; phases by tree readings: {}",
+        cell_total.as_secs_f64(),
+        started.elapsed().as_secs_f64(),
+        phases.summary(cell_cpu),
+    );
     let stdout = fs::read_to_string(&stdout_path).expect("failed to read guest stdout");
     let mut stderr = lines.join("\n");
     if truncated {
@@ -1020,8 +3607,11 @@ fn run_cell_attempt(
         &output,
     );
     if let Some(reason) = failure {
+        let breakdown = breakdown
+            .as_deref()
+            .unwrap_or("(Hermit had exited: no process-tree CPU)");
         panic!(
-            "{backend} {mode:?} {args:?}: {reason}\nguest stdout:\n{stdout}\nhermit stderr:\n{stderr}"
+            "{backend} {mode:?} {args:?}: {reason}\n{breakdown}\nguest stdout:\n{stdout}\nhermit stderr:\n{stderr}"
         );
     }
     (output, (trial, verify_report, info_log))
@@ -1249,7 +3839,15 @@ fn assert_role_cell_under(
     handler: &str,
     elapsed: std::ops::Range<u64>,
 ) -> GuestRun {
-    let run = run_cell_with_run_options(backend, mode, run_options, args, &[], Observe::Default);
+    let run = run_cell_with_run_options(
+        backend,
+        mode,
+        run_options,
+        args,
+        &[],
+        Observe::Default,
+        ReadyLine::Printed,
+    );
     assert!(
         run.status.success()
             && run.result_line() == Some(expected)
@@ -3048,7 +5646,14 @@ fn assert_nonleader_creator_takes_its_childs_sigchld_in_sigsuspend(backend: &str
         "RESULT call=sigsuspend role=creator trials={CREATOR_TRIALS} matched={CREATOR_TRIALS}"
     );
     assert_cell(backend, FutexMode::Precise, &args, false, &expected);
-    let run = run_cell_observed(backend, FutexMode::Precise, &args, &[], Observe::InfoLog);
+    let run = run_cell_observed(
+        backend,
+        FutexMode::Precise,
+        &args,
+        &[],
+        Observe::InfoLog,
+        ReadyLine::Printed,
+    );
     assert!(
         run.status.success()
             && run.result_line() == Some(expected.as_str())
@@ -3110,7 +5715,15 @@ fn assert_parent_death_signal_matches_in_every_run(backend: &str, role: &str) {
     let expected =
         format!("RESULT call=poll role={role} trials={PDEATH_TRIALS} matched={PDEATH_TRIALS}");
     for attempt in 0..PDEATH_RUNS {
-        let run = run_cell_observed(backend, FutexMode::Precise, &args, &[], Observe::InfoLog);
+        // The trial modes print no `READY` (`ReadyLine`).
+        let run = run_cell_observed(
+            backend,
+            FutexMode::Precise,
+            &args,
+            &[],
+            Observe::InfoLog,
+            ReadyLine::Never,
+        );
         assert!(
             run.status.success()
                 && run.result_line() == Some(expected.as_str())
@@ -3477,7 +6090,14 @@ fn run_inherited_terminal_cell_attempt(
         }
         if status.is_none() && last_cpu_sample.elapsed() >= Duration::from_millis(50) {
             last_cpu_sample = Instant::now();
-            cell_cpu = pgid_cpu(leader_pid as u32);
+            match pgid_cpu(leader_pid as u32) {
+                Ok(cpu) => cell_cpu = cpu,
+                Err(why) => {
+                    if failure.is_none() {
+                        failure = Some(format!("cell {cell}: {why}"));
+                    }
+                }
+            }
         }
         let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
         let now = Instant::now();
@@ -3502,7 +6122,13 @@ fn run_inherited_terminal_cell_attempt(
             ));
         }
         if let Some(ready) = ready_at {
-            if !signalled && status.is_none() && ready.elapsed() >= EXTERNAL_SIGNAL_DELAY {
+            // A failure already found in this pass, such as an unreadable
+            // tree, is kept: the send below sets `failure` to its own result.
+            if failure.is_none()
+                && !signalled
+                && status.is_none()
+                && ready.elapsed() >= EXTERNAL_SIGNAL_DELAY
+            {
                 let pids = pids_with_argv0(&program);
                 if let [pid] = pids[..] {
                     failure = match event {
@@ -3594,6 +6220,14 @@ fn run_inherited_terminal_cell_attempt(
     };
     drop(master);
     reader.join().expect("stderr reader panicked");
+    // Read once the leader has been reaped, so every process it waited for
+    // is counted.
+    let cell_total = test_cpu_used().saturating_sub(test_cpu_before);
+    eprintln!(
+        "[esi] cell {cell} ended: {:.2}s CPU by rusage after the leader exited ({:.1}s wall)",
+        cell_total.as_secs_f64(),
+        started.elapsed().as_secs_f64(),
+    );
     let stdout = fs::read_to_string(&stdout_path).expect("failed to read guest stdout");
     let mut stderr = lines.join("\n");
     if truncated {

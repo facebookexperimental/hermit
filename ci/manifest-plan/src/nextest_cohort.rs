@@ -637,7 +637,7 @@ pub fn verify(path: &Path) -> Result<(Option<ExecutionCohort>, Option<LaunchProo
         Some(LaunchProofRef {
             path: path.to_string_lossy().into_owned(),
             bytes: bytes.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            sha256: hex::encode(Sha256::digest(&bytes)),
         }),
     ))
 }

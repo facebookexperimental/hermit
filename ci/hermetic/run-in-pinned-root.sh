@@ -24,6 +24,14 @@
 #
 # --check-image only reads the exact local image reference. It shares the late
 # execution guard, uses the caller's Podman store, and creates no output paths.
+# Its status: 0, the image is present; 1, Podman says it is absent; 2, the pin
+# or the probe bound is missing or malformed (a missing podman is reported
+# first, as 127, before the bound is examined); 127, a command the probe runs was
+# not found: this wrapper's own line says so by name when podman is not on
+# PATH, and bash's or timeout's line does for timeout, but podman's own 127
+# reaches the caller the same way; any other status is Podman's or timeout's
+# own, for an inspection that could not answer (124 or 137 after both
+# timed-out attempts).
 #
 # HERMIT_PINNED_IMAGE_PROBE_BOUND_S, when set, replaces the 120 s WALL bound on
 # each of the exact-image probe's two attempts. It must be a positive integer
@@ -71,6 +79,10 @@ set -euo pipefail
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 DIGEST_FILE="$HERE/image.digest"
+# The README section that says how to install Podman and build the image.
+# scripts/lib/validate_pinned_image.rs names the same heading and checks that
+# README.md has it.
+README_SECTION="Running the validation suite"
 
 src=""; out=""; digest=""; src_mode="ro=true"; cargo_home=""; cargo_home_given=false; bundle_lower=""; hermit_bundle=""; hermit_bundle_given=false
 project_src=""; project_out=""; project_descriptor=""; project_mode="ro=true"
@@ -150,6 +162,7 @@ check_pinned_image() {
     if ! command -v podman >/dev/null 2>&1; then
         echo "run-in-pinned-root: podman is required to run the pinned validation image, but no podman was found on PATH." >&2
         echo "  Install it (Debian/Ubuntu: sudo apt-get install -y podman; Fedora: sudo dnf install -y podman), make sure 'podman --version' works, then rerun. Validation does not fall back to the host toolchain." >&2
+        echo "  See README.md's \"$README_SECTION\" section for the full validation setup (Nix and the images)." >&2
         return 127
     fi
     if [[ ! "$bound" =~ ^[1-9][0-9]*$ ]]; then
@@ -172,7 +185,7 @@ check_pinned_image() {
     if [[ "$status" == 1 ]]; then
         echo "run-in-pinned-root: image $digest is not present locally (Podman status 1)." >&2
         echo "  This path does not fall back to a tag or to the host." >&2
-        echo "  Rebuild it from the committed lock: ci/hermetic/build-image.sh" >&2
+        echo "  Build it from the committed lock as README.md's \"$README_SECTION\" section shows: ci/hermetic/build-image.sh builds the validation image, and ci/hermetic/build-composed-images.sh the composed test images." >&2
     elif [[ "$caller" == late && ( "$status" == 124 || "$status" == 137 ) ]]; then
         # A timed-out query says nothing about the image: on 2026-10-08, with
         # the host at load average 780, a query that normally takes 0.05 s

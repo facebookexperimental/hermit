@@ -343,6 +343,46 @@ pub(crate) fn from_manifest(manifest: &crate::app::manifest::Manifest) -> Result
     Ok(config)
 }
 
+/// The run config an audited step record's `inputs` and `command` stand for,
+/// which `hermit reproduce` loads with `--config` to rerun the step. Unlike
+/// [`from_manifest`] it adds nothing: a step record names every option its
+/// run was given, and was written after the x86-64-v2 psABI split, so there
+/// is no era to note and no profile to default.
+pub(crate) fn from_step_inputs(
+    inputs: &crate::app::manifest::Inputs,
+    command: &crate::app::manifest::Command,
+    hermit_version: &str,
+) -> Result<RunConfig, Error> {
+    // A rerun opens and writes an output option's path on this host, at
+    // startup, before any `--audit` check: one never reaches a config.
+    let outputs = crate::app::manifest::recorded_outputs(&inputs.global, &inputs.run);
+    anyhow::ensure!(
+        outputs.is_empty(),
+        "the step record's inputs name {}, which hermit never records; a rerun would write \
+         there",
+        outputs.join(", ")
+    );
+    let section = |entries: &BTreeMap<String, serde_json::Value>| {
+        entries
+            .iter()
+            .map(|(long, value)| {
+                serde_json::from_value(value.clone())
+                    .map(|value| (long.clone(), value))
+                    .with_context(|| {
+                        format!("the step record's value for {long} is not an option value")
+                    })
+            })
+            .collect::<Result<BTreeMap<String, Value>, Error>>()
+    };
+    let mut config = RunConfig::new();
+    config.hermit_version = Some(hermit_version.to_owned());
+    config.global = section(&inputs.global)?;
+    config.run = section(&inputs.run)?;
+    config.program = command.program.clone();
+    config.args = command.args.clone();
+    Ok(config)
+}
+
 /// One section of a manifest's `inputs`: option values by long name.
 pub(crate) type JsonSection = BTreeMap<String, serde_json::Value>;
 
@@ -1678,6 +1718,7 @@ mod tests {
         ("strace-only", &["--strace-only"]),
         ("tmp", &["--tmp=/tmp/guest tmp"]),
         ("image", &["--image=docker.io/library/busybox@sha256:00"]),
+        ("audit", &["--audit=/tmp/audit record"]),
         ("seed-from", &["--seed-from=Args"]),
         (
             "chaos-seeded-timeslice",
@@ -2882,5 +2923,32 @@ mod tests {
             external_selection(&schema, &raw).unwrap().is_none(),
             "ordinary builtin selection remains the original parser's responsibility"
         );
+    }
+
+    /// A step record's inputs that hold an output option never become a
+    /// rerun's config: the rerun would open and write the path the record
+    /// names, on the reproducing host, before any `--audit` check runs.
+    #[test]
+    fn step_inputs_holding_an_output_option_are_refused() {
+        let command = crate::app::manifest::Command {
+            program: Some("/bin/true".to_owned()),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let mut inputs = crate::app::manifest::Inputs::default();
+        inputs.run.insert("seed".to_owned(), serde_json::json!(3));
+        super::from_step_inputs(&inputs, &command, "v").unwrap();
+        inputs
+            .global
+            .insert("log-ring".to_owned(), serde_json::json!("64K"));
+        inputs
+            .global
+            .insert("log-ring-file".to_owned(), serde_json::json!("/x.ring"));
+        let message = format!(
+            "{:#}",
+            super::from_step_inputs(&inputs, &command, "v").unwrap_err()
+        );
+        assert!(message.contains("--log-ring-file"), "{message}");
+        assert!(message.contains("--log-ring,"), "{message}");
     }
 }

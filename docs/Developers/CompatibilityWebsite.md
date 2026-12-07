@@ -45,7 +45,15 @@ but cannot read that other private repository. A repository administrator must:
 3. Confirm the exact commits in `.github/compatibility-site-builder.json` are
    available in their named repositories. The parent commit's recorded Hermit
    gitlink must equal `hermit_commit`. Update these pins together when a reviewed
-   builder or presentation change is delivered.
+   builder or presentation change is delivered. In the same change, set
+   `applicable_cell_count` to the applicable population at `hermit_commit`: the
+   cells of `ci/compat-envelope/cells.json` whose status is green or red, for
+   example `git show <hermit_commit>:ci/compat-envelope/cells.json | jq '[.cells[]
+   | select(.status == "green" or .status == "red")] | length'`. The publication
+   gate refuses a new build whose site summary serves a different number of
+   applicable cells (`never_run_by_policy` false), which is the page's headline
+   denominator, and refuses a pin without a positive count. Restoring an
+   already-published build is not judged by this count.
 4. Run the manual fresh rebuild below and inspect its actual result and public
    byte verification. Then set the Actions repository variable
    `COMPATIBILITY_NIGHTLY_ENABLED` to `true` to enable the daily schedule. Leave

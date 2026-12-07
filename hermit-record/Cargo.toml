@@ -1,16 +1,16 @@
 [package]
 name = "hermit-record"
 description = "Hermit's ptrace recording tool, compiled apart from the hermit library so its Detcore instantiation builds in parallel."
-version = "0.5.7"
+version = "0.5.8"
 edition = "2024"
 license = "BSD-3-Clause"
 repository = "https://github.com/facebookexperimental/hermit"
 publish = false
 
 [dependencies]
-hermit-record-format = { version = "0.5.7", path = "../hermit-record-format" }
+hermit-record-format = { version = "0.5.8", path = "../hermit-record-format" }
 bincode = { version = "2", features = ["serde"] }
-detcore = { package = "hermit-detcore", version = "0.5.7", path = "../detcore" }
+detcore = { package = "hermit-detcore", version = "0.5.8", path = "../detcore" }
 libc = "0.2.186"
 reverie-core = { workspace = true }
 reverie-ptrace = { workspace = true }

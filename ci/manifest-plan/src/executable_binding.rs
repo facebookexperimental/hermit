@@ -108,7 +108,7 @@ impl HeldExecutable {
             }
             hash.update(&bytes[..n]);
         }
-        let actual = format!("{:x}", hash.finalize());
+        let actual = hex::encode(hash.finalize());
         if actual != identity.sha256 {
             return Err("static executable hash differs from its producer binding".into());
         }
@@ -163,7 +163,7 @@ pub fn measure(
         producer_backend,
         executable,
         binary_build_sha,
-        sha256: format!("{:x}", hash.finalize()),
+        sha256: hex::encode(hash.finalize()),
         dev: before.dev(),
         ino: before.ino(),
         size: before.size(),

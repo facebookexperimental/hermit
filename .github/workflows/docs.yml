@@ -14,8 +14,10 @@ on:
   # every day, the same schedule as "*", written differently so that the push
   # carrying it makes the pusher the schedule's actor. If the schedule stops
   # again, check who last changed this line before anything else.
+  # Re-stated 2026-11-29 in "*" form, same time, for the same reason: the
+  # push carrying this edit makes its pusher the schedule's actor.
   schedule:
-    - cron: "23 8 * * 0-6"
+    - cron: "23 8 * * *"
   workflow_dispatch:
     inputs:
       rebuild_compatibility:
@@ -63,7 +65,7 @@ jobs:
     # counts as canonical by its event name, without relying on the schedule
     # payload to name the repository's default branch.
     if: >-
-      github.repository == 'facebookexperimental/hermit' &&
+      (github.repository == 'facebookexperimental/hermit' || github.repository == 'rrnewton/hermit') &&
       (github.event_name == 'schedule' ||
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) &&
       (github.event_name != 'schedule' || vars.COMPATIBILITY_NIGHTLY_ENABLED == 'true')
@@ -710,6 +712,22 @@ jobs:
             "target/doc/compatibility/$identity" "$pins" "$index"
         done 3< "$retained"
 
+        # Fail closed before anything is deployed. A new latest build with no
+        # green cells, or with fewer than half the served build's green cells,
+        # refuses here; so does a never-published build whose newest
+        # measurement is missing or older than the served page's. Pages then
+        # keeps the served build. The summary is gzip bytes, so it is read
+        # with the plain raw media type: gh's sanitizer for `+json`
+        # responses fails on them (run 46726179598).
+        served_summary="$scratch/served-site-summary.json.gz"
+        gh api -H 'Accept: application/vnd.github.raw' \
+          "repos/${{ github.repository }}/contents/compatibility/latest/data/site-summary.json.gz?ref=$pages_sha" \
+          > "$served_summary"
+        latest_identity=$(jq -er '.latest_identity' "$pins")
+        python3 .github/scripts/publish-compatibility-site.py check-publishable \
+          "$pins" "$previous" "target/doc/compatibility/$latest_identity" "$served_summary" \
+          .github/compatibility-site-builder.json
+
         python3 .github/scripts/publish-compatibility-site.py \
           finalize "$pins" target/doc/compatibility "$releases" \
           .github/compatibility-site-builder.json
@@ -785,7 +803,7 @@ jobs:
     name: Deploy to GitHub Pages
     needs: [build, site-data-consistency]
     if: >-
-      github.repository == 'facebookexperimental/hermit' &&
+      (github.repository == 'facebookexperimental/hermit' || github.repository == 'rrnewton/hermit') &&
       (github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     permissions:
       contents: write

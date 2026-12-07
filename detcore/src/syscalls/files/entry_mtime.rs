@@ -699,7 +699,7 @@ mod tests {
             Sysno::openat,
             Sysno::write,
             Sysno::utimensat,
-            Sysno::newfstatat,
+            crate::arch::FSTATAT,
         ] {
             assert!(!changes_entries(sysno), "{sysno}");
         }

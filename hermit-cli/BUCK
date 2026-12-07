@@ -8,6 +8,7 @@ load("@fbcode//hermetic_infra/hermit/fb-only:release.bzl", "HERMIT_REVERIE_PIN",
 # DELETED WITHOUT NOTICE - DO NOT DEPEND ON IT.
 load("@fbcode//hermetic_infra/hermit/fb-only/gated_tests:defs.bzl", "gated_test", "hermit_host_lit_test", "hermit_host_test", "run_gated_only")
 load("@fbcode//hermetic_infra/hermit/hermit-cli:integration_tests.bzl", "hermit_integration_tests")
+# x86-64-v2 baseline; collapse to one real file through the reverie cell once cross-cell loads work.
 load("@fbcode_macros//build_defs:clippy_configuration.bzl", "clippy_configuration")
 load("@fbcode_macros//build_defs:cpp_binary.bzl", "cpp_binary")
 load("@fbcode_macros//build_defs:export_files.bzl", "buck_export_file")
@@ -18,6 +19,10 @@ load("@fbsource//tools/build_defs:rust_unittest.bzl", "rust_unittest")
 load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
 load(":release_alias.bzl", "hermit_release_aliases", "hermit_release_targets")
 
+HERMIT_X86_64_V2_RUSTC_FLAGS = select({
+    "DEFAULT": [],
+    "ovr_config//cpu:x86_64": ["-Ctarget-cpu=x86-64-v2"],
+})
 oncall("hermit")
 
 # Upstream's hermit-cli/clippy.toml, for Buck's Clippy (see PACKAGE beside this file).
@@ -79,6 +84,10 @@ LIBHERMIT_DEPS = [
 # (reverie:reverie-liteinst-exec-stop), beside their exec-stop dependency.
 LIBHERMIT_TEST_DEPS = [
     "//hermetic_infra/reverie:reverie-liteinst-exec-stop" if dep == "//hermetic_infra/reverie:reverie-liteinst" else dep for dep in LIBHERMIT_DEPS
+] + [
+    # Cargo dev-dependency parity: cpu_profile_admission's calibration
+    # version-pin test hashes the probe sources with sha2.
+    "fbsource//third-party/rust:sha2",
 ]
 
 # libhermit's production dependencies: the shared list with
@@ -87,7 +96,8 @@ LIBHERMIT_TEST_DEPS = [
 # plus that feature's direct loader and digest dependencies. The inguest
 # crate itself comes through named_deps, as in the test harnesses.
 LIBHERMIT_PROD_DEPS = [dep for dep in LIBHERMIT_DEPS if dep != "//hermetic_infra/reverie:reverie-liteinst"] + [
-    "fbsource//third-party/rust:sha2-010",
+    "fbsource//third-party/rust:hex",
+    "fbsource//third-party/rust:sha2",
     "//hermetic_infra/reverie:reverie-liteinst-exec-stop-private",  # @manual name:reverie_liteinst
     "//hermetic_infra/reverie:reverie-loader",
 ]
@@ -189,7 +199,7 @@ rust_library(
                     ("reverie-inguest", "//hermetic_infra/reverie:reverie-inguest"),
                     ("reverie-loader", "//hermetic_infra/reverie:reverie-loader"),
                     ("ruzstd", "fbsource//third-party/rust:ruzstd"),
-                    ("sha2", "fbsource//third-party/rust:sha2-010"),
+                    ("sha2", "fbsource//third-party/rust:sha2"),
                     ("syn", "fbsource//third-party/rust:syn2"),
                 ],
             },
@@ -251,6 +261,7 @@ rust_library(
     # per-image link contracts that only a final binary link can resolve, so
     # this library must not become a shared object.
     preferred_linkage = "static",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     # :libhermit-unittest below, which needs the prefixed source layout.
@@ -281,11 +292,22 @@ rust_unittest(
         "reverie_inguest": "//hermetic_infra/reverie:reverie-inguest-exec-stop",
     },
     resources = [":hermit-test-fixtures"],
-    run_env = LIBHERMIT_TEST_RUN_ENV,
+    # Trunk continuous also runs this ungated target directly, where the
+    # real_random cases would otherwise compile their guest with the host
+    # `cc`: a host toolchain whose objects declare x86-64-v3 builds a guest
+    # the cases' x86-64-v2 profile refuses at setup. Pass the same
+    # Buck-built guest the gated wrapper passes; the Cargo build, which
+    # never loads this file, keeps the host `cc` and caps it at
+    # x86-64-v2 in ptrace_random_failure_tests.rs.
+    run_env = LIBHERMIT_TEST_RUN_ENV
+    | {
+        "HERMIT_RANDOM_FAILURE_GUEST": "$(location :random-copy-fatal-guest)",
+    },
     # The test fixtures are project-relative, as Cargo's CARGO_MANIFEST_DIR.
     rustc_flags = [
         "--env-set=CARGO_MANIFEST_DIR=$(location :hermit-test-fixtures)",
-    ],
+    ]
+    + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = LIBHERMIT_TEST_DEPS,
@@ -312,7 +334,7 @@ rust_binary(
         "reverie": "//hermetic_infra/reverie:reverie",
         "reverie_inguest": "//hermetic_infra/reverie:reverie-inguest-exec-stop",
     },
-    rustc_flags = ["--test"],
+    rustc_flags = ["--test"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     # The binary is already a libtest harness.
@@ -333,6 +355,7 @@ rust_binary(
     crate_root = "src/bin/hermit/main.rs",
     link_group_map = [],
     link_style = "static_pic",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     # main.rs only starts libhermit's application (hermit::app), whose unit
@@ -406,9 +429,10 @@ cpp_binary(
 
 gated_test(
     name = "libhermit-unittest-gated",
-    # The guests some unit tests launch in place of host programs, set only
-    # here and not in LIBHERMIT_TEST_RUN_ENV: this target is the only route
-    # CI uses to run these unit tests, and the open-source build, whose
+    # The guests some unit tests launch in place of host programs, set here
+    # and not in LIBHERMIT_TEST_RUN_ENV (HERMIT_RANDOM_FAILURE_GUEST is also
+    # set on :libhermit-unittest itself, which trunk runs ungated): the
+    # gated route is the only one diff CI uses, and the open-source build, whose
     # gated_test defines nothing, keeps its :libhermit-unittest on the host
     # programs and the host `cc`, as Cargo does, and never loads tests/BUCK
     # for it.
@@ -453,6 +477,7 @@ rust_binary(
     # the dynamic loader (libunwind.so.8) before it can run.
     link_group_map = [],
     link_style = "static_pic",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [
         "fbsource//third-party/rust:libc",
         "fbsource//third-party/rust:nix",
@@ -514,6 +539,7 @@ rust_binary(
     srcs = ["src/bin/verification-report.rs"],
     autocargo = {"ignore_rule": True},
     crate_root = "src/bin/verification-report.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [
@@ -657,7 +683,7 @@ rust_binary(
             "hermit-cli/tests/fixtures/isa/isa_needed.c",
         ]
     },
-    rustc_flags = ["--test"],
+    rustc_flags = ["--test"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     # The binary is already a libtest harness.
@@ -689,6 +715,7 @@ rust_binary(
             "hermit-cli/tests/common/host_fact_v3.rs",
         ]
     },
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     # host_fact_v3.rs's unit tests run in the harnesses that include

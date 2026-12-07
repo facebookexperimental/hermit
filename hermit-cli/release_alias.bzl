@@ -4,8 +4,14 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+# x86-64-v2 baseline; collapse to one real file through the reverie cell once cross-cell loads work.
 load("@fbsource//tools/build_defs:rust_binary.bzl", "rust_binary")
 load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
+
+HERMIT_X86_64_V2_RUSTC_FLAGS = select({
+    "DEFAULT": [],
+    "ovr_config//cpu:x86_64": ["-Ctarget-cpu=x86-64-v2"],
+})
 
 def hermit_release_targets(srcs, deps, unstamped_env):
     """:_libhermit-release and :_hermit-release, libhermit and hermit as the
@@ -82,6 +88,7 @@ def hermit_release_targets(srcs, deps, unstamped_env):
         },
         # As :libhermit: its link contracts need a final binary link.
         preferred_linkage = "static",
+        rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
         # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
         target_compatible_with = ["ovr_config//cpu:x86_64"],
         unittests = False,
@@ -98,9 +105,12 @@ def hermit_release_targets(srcs, deps, unstamped_env):
         "-Wl,-rpath,$ORIGIN/../install_pkg/rsrcs/hermit-runtime:$ORIGIN/install/rsrcs/hermit-runtime",
     ]
     if open_source:
-        rpath = {"rustc_flags": [arg for flag in rpath_flags for arg in ("-C", "link-arg=" + flag)]}
+        rpath = {"rustc_flags": [arg for flag in rpath_flags for arg in ("-C", "link-arg=" + flag)] + HERMIT_X86_64_V2_RUSTC_FLAGS}
     else:
-        rpath = {"linker_flags": rpath_flags}
+        rpath = {
+            "linker_flags": rpath_flags,
+            "rustc_flags": HERMIT_X86_64_V2_RUSTC_FLAGS,
+        }
 
     rust_binary(
         name = "_hermit-release",

@@ -468,7 +468,7 @@ fn manifest_sha256(inputs: &ManifestInputs) -> Result<String, String> {
         );
         digest.update(contents);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(hex::encode(digest.finalize()))
 }
 
 #[cfg(test)]

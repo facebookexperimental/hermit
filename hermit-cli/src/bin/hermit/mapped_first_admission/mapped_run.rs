@@ -635,10 +635,10 @@ unsafe fn run_inner_with_capture(
                             errors.push("actual observer evidence has a partial frame".to_owned());
                         }
                         tracing::debug!(
-                            "MAPPED_OBSERVER_EVIDENCE count={} bytes={} sha256={:x}",
+                            "MAPPED_OBSERVER_EVIDENCE count={} bytes={} sha256={}",
                             frames.len(),
                             bytes.len(),
-                            sha2::Sha256::digest(&bytes)
+                            hex::encode(sha2::Sha256::digest(&bytes))
                         );
                         for frame in frames {
                             let hex: String =

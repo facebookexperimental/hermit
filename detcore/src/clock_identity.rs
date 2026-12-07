@@ -1036,6 +1036,88 @@ mod tests {
         }
     }
 
+    /// A slice-boundary schedule that carries a stop-anchor table (stream
+    /// version 2) is refused at preparation as the policy refusal, by name,
+    /// never as an unreadable file, which takes the loader's panic class: this
+    /// build records and checks no stop anchors. The same schedule without the
+    /// table is admitted.
+    #[test]
+    fn a_schedule_with_a_stop_anchor_table_is_a_policy_refusal_at_preparation() {
+        use detcore_model::schedule::SchedEvent;
+        use detcore_model::schedule::boundary::AnchorMark;
+        use detcore_model::schedule::boundary::Record;
+        use detcore_model::schedule::boundary::Schedule;
+
+        use crate::preemptions::boundary_recording::BoundaryRecording;
+        use crate::types::DetTid;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tid = DetTid::from_raw(1);
+        let records = vec![
+            Record::Event(SchedEvent::branches(tid, 1)),
+            Record::Event(SchedEvent::branches(tid, 2)),
+        ];
+        let v1 = dir.path().join("v1.json");
+        Recording::Boundaries(
+            BoundaryRecording::new(
+                PreemptionRecord::from_sched_events_with_identity(Vec::new(), Some(V1)),
+                Schedule::new(records.clone()).unwrap(),
+            )
+            .unwrap(),
+        )
+        .write(&v1)
+        .unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&v1).unwrap()).unwrap();
+        *value
+            .pointer_mut("/rcb_history/recording/slice_boundary_recording/schedule")
+            .unwrap() = serde_json::to_value(
+            Schedule::with_anchors(
+                records,
+                vec![AnchorMark {
+                    index: 1,
+                    granted: Some(1),
+                    committed_time: None,
+                }],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let v2 = dir.path().join("v2.json");
+        std::fs::write(&v2, serde_json::to_vec(&value).unwrap()).unwrap();
+        for (path, refused) in [(&v1, false), (&v2, true)] {
+            // --replay-schedule-from, a strict slice-boundary replay.
+            let state = PmuState::new();
+            let mut cfg = prepared(&amd());
+            cfg.sequentialize_threads = true;
+            cfg.strict_schedule_boundaries = true;
+            cfg.replay_schedule_from = Some(path.clone());
+            let result = prepare_run_with(&cfg, &on(&amd(), &state));
+            if refused {
+                assert!(
+                    matches!(&result, Err(PrepareError::Refused(reason))
+                        if reason.contains("stop-anchor table")),
+                    "{:?}",
+                    result.err()
+                );
+            } else {
+                assert!(result.is_ok(), "{:?}", result.err());
+            }
+            // --replay-preemptions-from takes only the legacy form, so it
+            // refuses a slice-boundary recording either way, but as policy,
+            // and a version-2 one by its anchor table.
+            let state = PmuState::new();
+            let mut cfg = prepared(&amd());
+            cfg.replay_preemptions_from = Some(path.clone());
+            match prepare_run_with(&cfg, &on(&amd(), &state)) {
+                Err(PrepareError::Refused(reason)) => {
+                    assert_eq!(reason.contains("stop-anchor table"), refused, "{reason}");
+                }
+                other => panic!("--replay-preemptions-from: {:?}", other.err()),
+            }
+        }
+    }
+
     /// A legacy schedule's `--stacktrace-event` indices are resolved before
     /// the pin too. On current main an index at or past the end names the
     /// events the run makes after the schedule runs out, so it resolves

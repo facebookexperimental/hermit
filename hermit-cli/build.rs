@@ -13,8 +13,10 @@
 //! for a release build, the source revision so the released binary can be
 //! traced back to a commit. Regular builds embed no revision; set
 //! `HERMIT_STAMP_GIT_SHA=1` to stamp one (see `build_support::emit_git_revision`).
-//! Both values are exposed to the crate through `cargo:rustc-env` and read with
-//! `env!` in `src/bin/hermit/version.rs`.
+//! These values are exposed to the crate through `cargo:rustc-env` and read
+//! with `env!` in `src/bin/hermit/version.rs`; the stamp's full commit is read
+//! by `src/build_info.rs` (`source_revision`), which `hermit run --audit`
+//! records.
 //!
 //! Only the Cargo/OSS build runs this script. The fbcode (Buck) build derives
 //! its version from `build_info::BuildInfo` instead, so nothing here needs to

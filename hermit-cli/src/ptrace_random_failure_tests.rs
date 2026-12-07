@@ -248,16 +248,15 @@ mod real_random {
         Rejected(std::process::ExitStatus),
     }
 
-    fn compile_once(source: &Path, binary: &Path) -> CompileOutcome {
+    fn compile_once(source: &Path, binary: &Path, march: Option<&str>) -> CompileOutcome {
         use std::os::unix::process::CommandExt;
         use std::os::unix::process::ExitStatusExt;
         let mut command = Command::new("cc");
-        command
-            .args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"])
-            .arg(source)
-            .arg("-o")
-            .arg(binary)
-            .process_group(0);
+        command.args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"]);
+        if let Some(march) = march {
+            command.arg(march);
+        }
+        command.arg(source).arg("-o").arg(binary).process_group(0);
         // SAFETY: the closure only lowers this child's own address-space
         // rlimit between fork and exec.
         unsafe {
@@ -314,9 +313,9 @@ mod real_random {
         }
     }
 
-    fn compile_fixture(name: &str, source: &Path, binary: &Path) {
+    fn compile_fixture(name: &str, source: &Path, binary: &Path, march: Option<&str>) {
         for attempt in 0..=COMPILE_MAX_RETRIES {
-            match compile_once(source, binary) {
+            match compile_once(source, binary, march) {
                 CompileOutcome::Built => return,
                 CompileOutcome::Rejected(status) => {
                     panic!("{name} fixture compile failed: {status}");
@@ -421,7 +420,15 @@ mod real_random {
             let source = fixture.path().join(format!("{name}.c"));
             let binary = fixture.path().join(name);
             std::fs::write(&source, bytes).unwrap();
-            compile_fixture(name, &source, &binary);
+            // The guest runs under GUEST_PROFILE (x86-64-v2), so cap its
+            // own objects there; a host toolchain defaulting higher would
+            // otherwise build a guest the per-exec ISA check refuses. The
+            // permission probe runs on the host, uncapped. Startup objects
+            // and the interpreter can still declare more on some hosts;
+            // assert_guest_fits_profile below remains the named setup
+            // check for those, and Buck passes its prebuilt guest instead.
+            let march = (name == "guest").then_some("-march=x86-64-v2");
+            compile_fixture(name, &source, &binary, march);
             binary
         };
         let overridden = std::env::var_os("HERMIT_RANDOM_FAILURE_GUEST");

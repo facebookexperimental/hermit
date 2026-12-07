@@ -24,5 +24,5 @@
 # HERMIT_REVERIE_PIN with every other derived pin site. Each value stays one
 # line, `NAME = "value"`.
 
-HERMIT_VERSION = "0.5.7"
-HERMIT_REVERIE_PIN = "d3d0d968bfd08007ffa1a79386323f0af894940c"
+HERMIT_VERSION = "0.5.8"
+HERMIT_REVERIE_PIN = "ab15740a1c4f228d66ec761a2c59d6fc8107122f"

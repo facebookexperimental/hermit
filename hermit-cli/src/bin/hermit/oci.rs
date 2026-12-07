@@ -344,6 +344,16 @@ impl OciRunOpts {
         // A run config records a `hermit run` command line, and this run's
         // image is resolved from the store rather than given as an option, so
         // a saved config could not reproduce it.
+        // An audited run's record holds the `hermit run` options it was
+        // given, which this command does not capture.
+        if self.run.audit_dir().is_some() {
+            return Err(Error::msg(format!(
+                "`hermit oci run` does not accept --audit: an audited run records the \
+                 `hermit run` options it was given. Resolve the image id with `hermit oci \
+                 inspect {:?}` and run `hermit run --image <ID> --audit DIR ...` instead.",
+                self.image_ref
+            )));
+        }
         if let Some(option) = self.run.run_config_option() {
             return Err(Error::msg(format!(
                 "`hermit oci run` does not accept {option}: run configs are read and written \

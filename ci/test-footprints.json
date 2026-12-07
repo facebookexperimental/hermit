@@ -1066,6 +1066,7 @@
       "super.full_leveldb_strict_determinism",
       "super.ipc_determinism_diagnostic",
       "super.managed_jvm_strict_verify_diagnostics",
+      "super.musl_full_build_detcore",
       "super.network_syscall_determinism_diagnostic",
       "super.pmu_analyze_hello_race_stress_calibrated_skid",
       "super.pmu_buck_chaos_cases",
@@ -1108,7 +1109,8 @@
       "quick-super-setup.nextest",
       "super.build_pinned_leveldb_super_fixture",
       "super.build_release_hermit",
-      "super.build_workspace"
+      "super.build_workspace",
+      "super.musl_full_build_detcore"
     ]
   },
   "version": 2

@@ -25,42 +25,97 @@ pub const STAMP_GIT_SHA_ENV: &str = "HERMIT_STAMP_GIT_SHA";
 /// `src/bin/hermit/version.rs` says `source revision not embedded` for this value.
 pub const UNSTAMPED_GIT_SHA: &str = "unknown";
 
+/// The variable that carries the full commit a stamped build embeds:
+/// `<40 hex digits>`, the same with `-dirty`, or [`UNSTAMPED_GIT_SHA`].
+/// `hermit::build_info::source_revision` reads it, and `hermit run --audit`
+/// records it as `hermit.source` in `step.json`.
+pub const BUILD_GIT_COMMIT_ENV: &str = "HERMIT_BUILD_GIT_COMMIT";
+
+/// The revision of a Git working tree, as a stamped build embeds it.
+///
+/// It depends only on the source: the commit `HEAD` names and whether
+/// tracked files or the index differ from it. It never depends on the time,
+/// the host or the checkout's path, so two clean builds of one commit embed
+/// the same value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRevision {
+    /// `git rev-parse HEAD`: 40 lowercase hex digits.
+    pub commit: String,
+    /// Tracked or index changes against `commit`, as `git status` reports
+    /// them. Untracked output does not alter source provenance. A stamped
+    /// build reruns its build script on every build ([`STAMP_RERUN_MARKER`]),
+    /// so this is recomputed each time: an unstaged edit to a tracked file
+    /// marks the stamp dirty, and a stamped build never claims a clean tree
+    /// over an edit.
+    pub dirty: bool,
+}
+
+impl GitRevision {
+    /// `HERMIT_BUILD_GIT_SHA`'s form: the commit's first 12 digits, with
+    /// `-dirty` when the tree was dirty.
+    pub fn short(&self) -> String {
+        self.with_dirty_suffix(&self.commit[..12])
+    }
+
+    /// [`BUILD_GIT_COMMIT_ENV`]'s form: all 40 digits, with `-dirty` when the
+    /// tree was dirty.
+    pub fn full(&self) -> String {
+        self.with_dirty_suffix(&self.commit)
+    }
+
+    fn with_dirty_suffix(&self, digits: &str) -> String {
+        if self.dirty {
+            format!("{digits}-dirty")
+        } else {
+            digits.to_owned()
+        }
+    }
+}
+
 /// The revision to embed for the given `HERMIT_STAMP_GIT_SHA` value: `None`
-/// for a regular build, the revision of `root` for a stamped one.
+/// for a regular build, the revision of `root` for a stamped one. The short
+/// and the full form a build embeds both come from this one read, so they
+/// always name the same commit.
 ///
 /// Only `1` opts in, and unset, empty, or `0` opts out. Any other value is an
 /// error so that a misspelled opt-in cannot quietly produce an unstamped
 /// release. A stamped build outside a Git checkout is also an error rather
 /// than a release that reports `unknown`.
-pub fn embedded_git_sha_in(root: &Path, stamp: Option<&str>) -> Result<Option<String>, String> {
+pub fn embedded_git_revision_in(
+    root: &Path,
+    stamp: Option<&str>,
+) -> Result<Option<GitRevision>, String> {
     match stamp {
         None | Some("" | "0") => Ok(None),
-        Some("1") => {
-            let sha = git_short_sha_in(root);
-            if sha == UNSTAMPED_GIT_SHA {
-                Err(format!(
-                    "{STAMP_GIT_SHA_ENV}=1 requires a Git checkout, but `git rev-parse HEAD` failed in {}",
-                    root.display()
-                ))
-            } else {
-                Ok(Some(sha))
-            }
-        }
+        Some("1") => match git_revision_in(root)? {
+            Some(revision) => Ok(Some(revision)),
+            None => Err(format!(
+                "{STAMP_GIT_SHA_ENV}=1 requires a Git checkout, but `git rev-parse HEAD` failed in {}",
+                root.display()
+            )),
+        },
         Some(other) => Err(format!(
             "{STAMP_GIT_SHA_ENV} must be 1 (stamp the revision) or unset; got {other:?}"
         )),
     }
 }
 
-/// Emit `HERMIT_BUILD_GIT_SHA` and the rerun triggers it needs.
+/// The file a stamped build names in `cargo:rerun-if-changed` and never
+/// creates, under `OUT_DIR`. Cargo reruns a build script on every build
+/// while one of its watched paths is missing, so a stamped build recomputes
+/// its revision, dirty flag included, every time it is built.
+pub const STAMP_RERUN_MARKER: &str = "hermit-stamp-reruns-on-every-build";
+
+/// Emit `HERMIT_BUILD_GIT_SHA`, [`BUILD_GIT_COMMIT_ENV`] and the rerun
+/// triggers they need.
 ///
 /// A regular build runs no Git command and registers no HEAD/index watch
 /// for the revision, so moving HEAD or the index cannot rerun the script
 /// or change the binary (the Reverie pin's separate narrow watch in
 /// `reverie_pin_watch_paths` — submodule HEAD only — is the exception,
 /// and it exists because the pin has no manifest left to watch). A stamped
-/// build watches the Git metadata that can change the revision or dirty
-/// state, as before.
+/// build reruns this script on every build ([`STAMP_RERUN_MARKER`]), so its
+/// embedded revision and dirty flag always describe the tree being built.
 pub fn emit_git_revision() {
     println!("cargo:rerun-if-env-changed={STAMP_GIT_SHA_ENV}");
     let stamp = std::env::var_os(STAMP_GIT_SHA_ENV).map(|value| {
@@ -68,14 +123,24 @@ pub fn emit_git_revision() {
             .into_string()
             .unwrap_or_else(|value| panic!("{STAMP_GIT_SHA_ENV} is not UTF-8: {value:?}"))
     });
-    match embedded_git_sha_in(Path::new("."), stamp.as_deref()) {
-        Ok(None) => println!("cargo:rustc-env=HERMIT_BUILD_GIT_SHA={UNSTAMPED_GIT_SHA}"),
-        Ok(Some(sha)) => {
-            println!("cargo:rustc-env=HERMIT_BUILD_GIT_SHA={sha}");
-            // Arbitrary tracked worktree files are intentionally not watched:
-            // avoiding one Cargo dependency per file keeps incremental builds
-            // fast, and staging an edit refreshes the dirty marker through the
-            // watched index.
+    match embedded_git_revision_in(Path::new("."), stamp.as_deref()) {
+        Ok(None) => {
+            println!("cargo:rustc-env=HERMIT_BUILD_GIT_SHA={UNSTAMPED_GIT_SHA}");
+            println!("cargo:rustc-env={BUILD_GIT_COMMIT_ENV}={UNSTAMPED_GIT_SHA}");
+        }
+        Ok(Some(revision)) => {
+            println!("cargo:rustc-env=HERMIT_BUILD_GIT_SHA={}", revision.short());
+            println!("cargo:rustc-env={BUILD_GIT_COMMIT_ENV}={}", revision.full());
+            // Rerun on EVERY stamped build. Watching HEAD, the index and the
+            // refs alone misses an unstaged edit to a tracked file, and the
+            // binary would then hold the edit under a stamp that says clean.
+            // The marker is never created, so Cargo always reruns this script.
+            let out_dir =
+                std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR for a build script");
+            println!(
+                "cargo:rerun-if-changed={}",
+                Path::new(&out_dir).join(STAMP_RERUN_MARKER).display()
+            );
             for path in git_watch_paths() {
                 println!("cargo:rerun-if-changed={}", path.display());
             }
@@ -84,18 +149,29 @@ pub fn emit_git_revision() {
     }
 }
 
-/// Short git revision of the working tree at `root`, with a `-dirty` suffix
-/// when tracked or index changes exist. Untracked output does not alter source
-/// provenance. Falls back to `unknown` outside a git checkout (for example, a
-/// source tarball).
-pub fn git_short_sha_in(root: &Path) -> String {
-    let Some(sha) = git(root, &["rev-parse", "--short=12", "HEAD"]) else {
-        return "unknown".to_owned();
+/// The revision of the working tree at `root`: `Ok(None)` outside a Git
+/// checkout (for example, a source tarball), and an error when `HEAD` names
+/// something other than a 40-digit commit (a SHA-256 repository), which a
+/// stamped build refuses rather than embed in a form no reader accepts.
+pub fn git_revision_in(root: &Path) -> Result<Option<GitRevision>, String> {
+    let Some(commit) = git(root, &["rev-parse", "HEAD"]) else {
+        return Ok(None);
     };
+    let is_full_commit = commit.len() == 40
+        && commit
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if !is_full_commit {
+        return Err(format!(
+            "`git rev-parse HEAD` in {} printed {commit:?}, which is not a 40-digit lowercase \
+             hex commit",
+            root.display()
+        ));
+    }
     let dirty = git(root, &["status", "--porcelain", "--untracked-files=no"])
         .map(|status| !status.is_empty())
         .unwrap_or(true);
-    if dirty { format!("{sha}-dirty") } else { sha }
+    Ok(Some(GitRevision { commit, dirty }))
 }
 
 /// Git metadata that can change the embedded revision or dirty state. Resolve

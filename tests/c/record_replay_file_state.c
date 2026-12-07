@@ -36,25 +36,45 @@ static int write_all(int fd, const char* bytes, size_t length) {
   return 0;
 }
 
-int main(void) {
-  // Work under the guest's /tmp, not the host-shared /var/tmp. `hermit run`,
-  // which every verify-mode manifest cell uses, binds a fresh private host
-  // directory (created under the host's temporary directory) over /tmp for
-  // each execution, including each of the two verify runs. Concurrent copies
-  // of this test therefore no longer race on one host directory, and the fixed
-  // name keeps the two verify runs identical. FICLONE is still exercised when
-  // the filesystem holding that host directory supports reflinks; where it
-  // does not, the existing "clone unsupported" branch is taken. The relative
-  // working directory is not used: the hermetic lane mounts it as a tmpfs,
-  // where FICLONE is always unsupported. `hermit record` does not privatise
-  // /tmp, so concurrent runs of the cargo record test still share the host
-  // directory.
-  const char* dir = "/tmp/hermit-record-file-state";
-  const char* file = "/tmp/hermit-record-file-state/data";
-  const char* source = "/tmp/hermit-record-file-state/source";
-  const char* clone = "/tmp/hermit-record-file-state/clone";
-  const char* write_only_clone =
-      "/tmp/hermit-record-file-state/write-only-clone";
+int main(int argc, char** argv) {
+  // The work directory is per-execution unique: the cargo record test
+  // passes a fresh harness-owned path as argv[1] (a nonexistent name
+  // inside its own tempdir, so the mkdir below creates it), because
+  // `hermit record` does not privatise /tmp and concurrent copies of
+  // this guest on one host used to race on the fixed directory below:
+  // one copy's startup/cleanup unlink could remove another copy's
+  // just-created data file between its close and its reopen, which
+  // surfaced as open(reopen) ENOENT. The record/replay arguments are
+  // recorded, so replay uses the same unique path. With no argument
+  // (verify-mode manifest cells, where `hermit run` binds a fresh
+  // private host directory over /tmp for each execution), the fixed
+  // name under /tmp is used, which is private there by construction.
+  // PRECONDITION: a caller without a per-execution private /tmp
+  // (a future record/naked mode, --no-namespace, or --tmp naming a
+  // shared directory) must pass argv[1]; the fixed name alone races.
+  // FICLONE is still exercised when the filesystem holding the work
+  // directory supports reflinks; where it does not, the existing
+  // "clone unsupported" branch is taken. The relative working
+  // directory is not used: the hermetic lane mounts it as a tmpfs,
+  // where FICLONE is always unsupported.
+  const char* dir =
+      argc > 1 ? argv[1] : "/tmp/hermit-record-file-state";
+  char file[4096];
+  char source[4096];
+  char clone[4096];
+  char write_only_clone[4096];
+  if (snprintf(file, sizeof(file), "%s/data", dir) >= (int)sizeof(file) ||
+      snprintf(source, sizeof(source), "%s/source", dir) >=
+          (int)sizeof(source) ||
+      snprintf(clone, sizeof(clone), "%s/clone", dir) >= (int)sizeof(clone) ||
+      snprintf(
+          write_only_clone,
+          sizeof(write_only_clone),
+          "%s/write-only-clone",
+          dir) >= (int)sizeof(write_only_clone)) {
+    fprintf(stderr, "work directory path too long: %s\n", dir);
+    return 1;
+  }
 
   unlink(write_only_clone);
   unlink(clone);

@@ -36,6 +36,7 @@ def gated_test(
     env = {},
     labels = [],
     abi_probe = None,
+    guest_clock_probe = None,
     pmu_probe = None,
     allow_cpuid_re = True,
     counted_retries = 0,
@@ -44,7 +45,21 @@ def gated_test(
     run_ignored_cases = [],
     require_gates = False,
 ):
-    _unused = (name, test, env, labels, abi_probe, pmu_probe, allow_cpuid_re, counted_retries, gates, only_cases, run_ignored_cases, require_gates)  # @unused
+    _unused = (
+        name,
+        test,
+        env,
+        labels,
+        abi_probe,
+        guest_clock_probe,
+        pmu_probe,
+        allow_cpuid_re,
+        counted_retries,
+        gates,
+        only_cases,
+        run_ignored_cases,
+        require_gates,
+    )  # @unused
 
 def hermit_host_test(name, test, args = [], env = {}, labels = [], allow_cpuid_re = True):
     _unused = (allow_cpuid_re,)  # @unused

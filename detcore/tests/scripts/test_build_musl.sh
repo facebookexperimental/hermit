@@ -12,6 +12,9 @@ echo "Invoking script test: $0 $*"
 MUSL_TARBALL="$1"
 shift
 RUNNER="$*"
+# Optional: a make fragment naming a bounded subset of the build
+# (musl_subset.make). Unset, the whole of libc builds, as the nightly tier runs it.
+MUSL_SUBSET_MAKEFILE="${MUSL_SUBSET_MAKEFILE:-}"
 
 MUSL_VER=1.2.1
 MUSL_SOURCE_WORK_DIR=$(mktemp -d)
@@ -36,11 +39,18 @@ cd build
 echo; echo "Configure step:"
 $TIME ../musl-${MUSL_VER}/configure --prefix=""
 
-echo; echo "Parallel build step (stdout to file):"
-echo "Build prefixed with: $RUNNER"
-# Here we explicitly want $RUNNER to split into multiple words:
-# shellcheck disable=SC2086
-/bin/time --verbose ${RUNNER} -- make -j > ./build_output.txt
+# Here we explicitly want $RUNNER to split into multiple words.
+if [ -n "$MUSL_SUBSET_MAKEFILE" ]; then
+    echo; echo "Parallel subset build step, $MUSL_SUBSET_MAKEFILE (stdout to file):"
+    echo "Build prefixed with: $RUNNER"
+    # shellcheck disable=SC2086
+    /bin/time --verbose ${RUNNER} -- make -j -f Makefile -f "$MUSL_SUBSET_MAKEFILE" subset > ./build_output.txt
+else
+    echo; echo "Parallel build step (stdout to file):"
+    echo "Build prefixed with: $RUNNER"
+    # shellcheck disable=SC2086
+    /bin/time --verbose ${RUNNER} -- make -j > ./build_output.txt
+fi
 
 echo
 echo "Successfully finished build. Lines of stdout: $(wc -l ./build_output.txt | awk '{ print $1 }' )"

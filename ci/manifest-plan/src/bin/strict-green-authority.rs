@@ -632,7 +632,7 @@ fn verify_surface(
     }
     validate_surface_shape(surface, &reference.bytes, register_cadence)
         .map_err(|error| format!("{context} run {run} {surface}: {error}"))?;
-    let sha256 = format!("{:x}", Sha256::digest(&reference.bytes));
+    let sha256 = hex::encode(Sha256::digest(&reference.bytes));
     Ok(AcceptedSurface {
         reference_path: pair.reference_path,
         observed_path: pair.observed_path,

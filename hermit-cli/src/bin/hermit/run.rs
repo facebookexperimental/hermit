@@ -32,6 +32,7 @@ use std::time::SystemTime;
 
 use clap::Parser;
 
+mod audited;
 #[cfg(test)]
 mod preemption_tests;
 use colored::Colorize;
@@ -2451,6 +2452,37 @@ pub struct RunOpts {
     /// while the image itself stays read-only.
     #[clap(long, value_name = "OCI-REFERENCE")]
     image: Option<String>,
+
+    /// Run the guest as an auditable step and write its record to DIR, which
+    /// must be absent or an empty directory. `hermit reproduce DIR` reruns the
+    /// step and checks that it produces the same output. An audited run is an
+    /// `--image` run on the ptrace backend, and implies `--strict`; without
+    /// `--epoch` (or `HERMIT_EPOCH`) its virtual clock starts at the fixed,
+    /// documented default 2026-01-01T00:00:00Z, never at the host's time. The
+    /// guest gets an empty writable `/outbox`, whose files the record keeps;
+    /// everything else it can write (its private `/tmp` and any tmpfs `--mount`)
+    /// is listed by digest and then discarded. DIR receives `step.json` (the
+    /// inputs, the Hermit binary's SHA-256 and the result), `listing.json` (every
+    /// path the guest could write, with its kind, mode, owner and digest),
+    /// `execution.json` (this execution's start time and host) and
+    /// `objects/sha256/` (stdout, stderr and the kept files, by SHA-256). The
+    /// guest's stdout and stderr are printed after it exits, stdout then stderr.
+    /// Refused with `--audit`, each by name: anything that would give the guest
+    /// a host input the record cannot pin (`--bind`, a bind `--mount`, `--tmp`,
+    /// `--env NAME` without a value, `--network=host`, `--record-networking`,
+    /// `--replay-networking`, `--happens-before`, an input drawn from the host),
+    /// a stdin other than `/dev/null` or a closed one, `--verify` and
+    /// `--verify-run` (check an audited command at L2 with a separate
+    /// `--verify --verify-strict` run), `--no-namespace`, `--namespace-only`, a
+    /// debugger, a backend other than ptrace, a replayed schedule or preemption
+    /// record (`--replay-schedule-from`, `--replay-preemptions-from`), a file
+    /// Hermit would write from inside the image (`--record-preemptions-to`,
+    /// `--stacktrace-event` with a path, `--preemption-stacktrace-log-file`,
+    /// `--record-access-trace-to`, `--summary-json`, `--work-span-report`),
+    /// `--backend-engagement-json`, the global `--unsafe-ignore-host-seccomp`,
+    /// and a `--mount` target the image lacks outside `/tmp` and `/outbox`.
+    #[clap(long, value_name = "DIR")]
+    audit: Option<PathBuf>,
 
     /// Exactly like "seed" but we generate a seed for you. This is useful if multiple
     /// hermit runs execute in parallel and rand based collisions exist.  "Args" generates
@@ -15279,6 +15311,10 @@ impl RunOpts {
                 .context("native exec currently requires in-guest-trap"));
         }
         self.refuse_unapplied_config()?;
+        // Static, like the refusals around it: before stdin, any probe or
+        // the image.
+        self.refuse_unauditable_options()?;
+        self.refuse_unauditable_global_options(global)?;
         self.resolve_preemption_settings()?;
         if let Some(path) = &self.backend_engagement_json {
             clear_machine_record(path, "backend engagement")?;
@@ -15381,6 +15417,8 @@ impl RunOpts {
         // base chosen from the free windows is saved and reported with the
         // others, and a refusal here comes before stdin is read.
         self.resolve_guest_ids()?;
+        // Every input is resolved now, and stdin is still unread.
+        self.refuse_audit_with_host_drawn_inputs()?;
         // Once every implicit input it records is resolved, and before the
         // guest starts, so a run that fails or hangs still leaves it.
         self.write_saved_config()?;
@@ -15421,7 +15459,13 @@ impl RunOpts {
             None
         };
         let verification = self.verify || self.verify_run.is_some();
-        let application_stdin = if self.application_backend.is_some() {
+        let application_stdin = if self.audit.is_some() {
+            // The audited run's guest reads an empty stdin
+            // (`run_with_output_backend_timeout`), so a stdin with input in
+            // it is refused rather than dropped.
+            audited::admit_audit_stdin(stdin.take()?)?;
+            None
+        } else if self.application_backend.is_some() {
             // DBT streams this reservation during live or saved-run execution.
             // The common live owner replays it without pre-draining stdin;
             // library output-capturing backends reserve their input below.
@@ -15695,6 +15739,8 @@ impl RunOpts {
             )
         } else if let Some(directory) = &self.verify_run {
             self.verify_run(directory, global)
+        } else if self.audit.is_some() {
+            self.run_audited(global)
         } else {
             let (status, _, _) = self.run(global, false)?;
             self.write_backend_engagement_after_run()?;
@@ -16642,6 +16688,35 @@ impl RunOpts {
         Ok(())
     }
 
+    /// Four of the run options that make Detcore write a file at a path given
+    /// on the command line, from the process that runs the guest, each with
+    /// whether it is given. Every `hermit analyze` trial would write that same
+    /// path, and in an `--image` run the path resolves inside the image's
+    /// root. Read by [`Self::options_trials_refuse`] and by `--audit`'s
+    /// refusals, which also refuse the others, `--summary-json` and
+    /// `--work-span-report`, by name.
+    pub(crate) fn options_detcore_writes_to_a_path(&self) -> [(bool, &'static str); 4] {
+        let config = &self.det_opts.det_config;
+        [
+            (
+                config.record_preemptions_to.is_some(),
+                "--record-preemptions-to",
+            ),
+            (
+                config
+                    .stacktrace_event
+                    .iter()
+                    .any(|(_, path)| path.is_some()),
+                "--stacktrace-event with a path",
+            ),
+            (
+                config.preemption_stacktrace_log_file.is_some(),
+                "--preemption-stacktrace-log-file",
+            ),
+            (config.access_trace.is_some(), "--record-access-trace-to"),
+        ]
+    }
+
     /// The run options `hermit analyze` and `hermit bisect` cannot pass to
     /// their trials, each with the reason, as given. Every trial would either
     /// leave the deterministic, isolated setup the trials are compared in,
@@ -16653,6 +16728,7 @@ impl RunOpts {
         let config = &self.det_opts.det_config;
         const SHARED: &str = "every trial writes that same path, so only the last trial's output \
                               would remain";
+        let [record, stacktrace, preemption_log, access] = self.options_detcore_writes_to_a_path();
         [
             (
                 self.config.is_some(),
@@ -16697,11 +16773,7 @@ impl RunOpts {
                 "it makes every trial wait for a debugger, and only the first trial could take \
                  the adapter's port",
             ),
-            (
-                config.record_preemptions_to.is_some(),
-                "--record-preemptions-to",
-                SHARED,
-            ),
+            (record.0, record.1, SHARED),
             (
                 config.replay_schedule_from.is_some(),
                 "--replay-schedule-from",
@@ -16717,24 +16789,9 @@ impl RunOpts {
                  analyze as --run1-preemptions or --run2-preemptions, and to bisect as --good or \
                  --bad",
             ),
-            (
-                config
-                    .stacktrace_event
-                    .iter()
-                    .any(|(_, path)| path.is_some()),
-                "--stacktrace-event with a path",
-                SHARED,
-            ),
-            (
-                config.preemption_stacktrace_log_file.is_some(),
-                "--preemption-stacktrace-log-file",
-                SHARED,
-            ),
-            (
-                config.access_trace.is_some(),
-                "--record-access-trace-to",
-                SHARED,
-            ),
+            (stacktrace.0, stacktrace.1, SHARED),
+            (preemption_log.0, preemption_log.1, SHARED),
+            (access.0, access.1, SHARED),
         ]
         .into_iter()
         .filter_map(|(given, option, reason)| given.then_some((option, reason)))
@@ -17555,7 +17612,7 @@ impl RunOpts {
     /// reference: tags and IDs can name the same content through different
     /// spellings.
     fn materialize_image_rootfs(&self, image_ref: &str) -> Result<PathBuf, Error> {
-        let materialized = crate::app::image::materialize_rootfs(image_ref)?;
+        let materialized = crate::app::image::materialize_rootfs(image_ref, self.rootfs_variant())?;
         crate::app::image::ensure_materialized_identity_matches(
             image_ref,
             self.manifest_image.as_ref(),
@@ -20513,7 +20570,23 @@ impl RunOpts {
             // (bound at the rootfs's /tmp before these mounts, so the
             // pre-chroot path resolves there); one under an earlier
             // user mount is left to container setup, as in host mode.
-            let mut image_mounts: Vec<Mount> = Vec::with_capacity(self.mount.len());
+            let mut image_mounts: Vec<Mount> = Vec::with_capacity(self.mount.len() + 1);
+            // An audited run's fresh, empty /outbox, before the caller's
+            // mounts, on the mount point the audited tree holds
+            // (`RootfsVariant::Audited`), so nothing is created in the
+            // image's cached tree.
+            if self.audit.is_some() {
+                self.refuse_unusable_image_outbox(&rootfs)?;
+                let outbox: MountArg = format!("type=tmpfs,target={}", audited::OUTBOX)
+                    .parse()
+                    .map_err(|error| anyhow::anyhow!("the outbox mount does not parse: {error}"))?;
+                image_mounts.push(
+                    outbox
+                        .mount
+                        .clone()
+                        .target(rootfs.join(crate::app::image::OUTBOX_DIR)),
+                );
+            }
             for (index, mount) in self.mount.iter().enumerate() {
                 let target = mount.get_target().to_path_buf();
                 let rel = target.strip_prefix("/").unwrap_or(&target).to_path_buf();
@@ -20540,6 +20613,9 @@ impl RunOpts {
                             "the guest's private /tmp",
                         )?;
                     } else {
+                        // An audited run never creates a target in the
+                        // image's cached tree.
+                        self.refuse_missing_audit_mount_target(&rootfs, &target)?;
                         prepare_image_mount_target(
                             &rootfs,
                             &rel,
@@ -20573,6 +20649,9 @@ impl RunOpts {
             // line).
             for (_, target, _) in &workdir_binds {
                 identity_sources.add_user_bind(target, None);
+            }
+            if self.audit.is_some() {
+                identity_sources.add_user_tmpfs(Path::new(audited::OUTBOX));
             }
             for mount in &self.mount {
                 match image_mount_kind(mount)? {

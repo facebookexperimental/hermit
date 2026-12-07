@@ -207,6 +207,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "block-buffer"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "bstr"
 version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -364,6 +373,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "const-oid"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
 name = "constant_time_eq"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -446,9 +461,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "crypto-common"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "dagrun"
 version = "0.15.0"
-source = "git+https://github.com/rrnewton/agent-utils.git?rev=132dd98d1518973ec7d53b0537e53fdb83b62f20#132dd98d1518973ec7d53b0537e53fdb83b62f20"
+source = "git+https://github.com/rrnewton/agent-utils.git?rev=ac2403a530f1d51b69d22115baecbc567407b1e1#ac2403a530f1d51b69d22115baecbc567407b1e1"
 dependencies = [
  "dagrun-model",
  "libc",
@@ -462,7 +486,7 @@ dependencies = [
 [[package]]
 name = "dagrun-model"
 version = "0.1.0"
-source = "git+https://github.com/rrnewton/agent-utils.git?rev=132dd98d1518973ec7d53b0537e53fdb83b62f20#132dd98d1518973ec7d53b0537e53fdb83b62f20"
+source = "git+https://github.com/rrnewton/agent-utils.git?rev=ac2403a530f1d51b69d22115baecbc567407b1e1#ac2403a530f1d51b69d22115baecbc567407b1e1"
 dependencies = [
  "libc",
  "serde_json",
@@ -499,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "detcore-liteinst"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bincode",
  "detcore-model",
@@ -510,13 +534,13 @@ dependencies = [
  "reverie-liteinst",
  "reverie-rpc-transport",
  "serde",
- "sha2",
+ "sha2 0.10.9",
  "tempfile",
 ]
 
 [[package]]
 name = "detcore-model"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "bincode",
@@ -532,14 +556,14 @@ dependencies = [
  "reverie-syscalls",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.10.9",
  "shell-words",
  "tracing",
 ]
 
 [[package]]
 name = "detcore-testutils"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "hermit-detcore",
  "hermit-test-workdir",
@@ -565,8 +589,28 @@ version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
- "block-buffer",
- "crypto-common",
+ "block-buffer 0.10.4",
+ "crypto-common 0.1.7",
+]
+
+[[package]]
+name = "digest"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+dependencies = [
+ "block-buffer 0.12.1",
+ "const-oid",
+ "crypto-common 0.2.2",
+]
+
+[[package]]
+name = "digest-io"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2de63d600bc7fab91180bc17385f29b342468dc8ef2af09dceba450a293de3da"
+dependencies = [
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -888,11 +932,11 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hermetic_infra_hermit_flaky-tests"
-version = "0.5.7"
+version = "0.5.8"
 
 [[package]]
 name = "hermetic_infra_hermit_tests"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "close-err",
  "hermit-detcore",
@@ -904,14 +948,14 @@ dependencies = [
 
 [[package]]
 name = "hermit-cdylib"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "hermit-run",
 ]
 
 [[package]]
 name = "hermit-detcore"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -937,7 +981,7 @@ dependencies = [
  "ruzstd 0.9.0",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.1",
  "tempfile",
  "test-case",
  "tokio",
@@ -947,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-detcore-tests"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "chrono",
  "detcore-model",
@@ -967,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-inguest-engine"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "hermit-detcore",
  "libc",
@@ -982,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-install"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "reverie-liteinst-artifact",
  "serde_json",
@@ -991,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-lit-guests"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "close-err",
  "libc",
@@ -1002,24 +1046,26 @@ dependencies = [
 
 [[package]]
 name = "hermit-manifest-plan"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "blake3",
  "chrono",
  "dagrun",
  "detcore-model",
+ "digest-io",
+ "hex",
  "libc",
  "serde",
  "serde_json",
  "serde_yaml",
- "sha2",
+ "sha2 0.11.1",
  "shell-words",
  "toml",
 ]
 
 [[package]]
 name = "hermit-record"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bincode",
  "hermit-detcore",
@@ -1034,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-record-format"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bincode",
  "goblin",
@@ -1049,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-replay"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "hermit-detcore",
@@ -1066,11 +1112,11 @@ dependencies = [
 
 [[package]]
 name = "hermit-resources"
-version = "0.5.7"
+version = "0.5.8"
 
 [[package]]
 name = "hermit-run"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "addr2line",
  "anyhow",
@@ -1090,6 +1136,7 @@ dependencies = [
  "hermit-resources",
  "hermit-run-kvm",
  "hermit-run-ptrace",
+ "hex",
  "iced-x86",
  "libc",
  "nix 0.30.1",
@@ -1115,7 +1162,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha1_smol",
- "sha2",
+ "sha2 0.11.1",
  "shell-words",
  "syn 2.0.119",
  "tar",
@@ -1131,7 +1178,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-run-kvm"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "hermit-detcore",
  "reverie-kvm",
@@ -1139,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-run-ptrace"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "hermit-detcore",
  "reverie-core",
@@ -1148,14 +1195,14 @@ dependencies = [
 
 [[package]]
 name = "hermit-test-workdir"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "hermit-verify"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "clap",
@@ -1176,6 +1223,15 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hybrid-array"
+version = "0.4.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
+dependencies = [
+ "typenum",
+]
 
 [[package]]
 name = "iana-time-zone"
@@ -1774,7 +1830,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "reverie-core"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "addr2line",
  "anyhow",
@@ -1802,9 +1858,10 @@ dependencies = [
 
 [[package]]
 name = "reverie-inguest"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bincode",
+ "hex",
  "libc",
  "nix 0.30.1",
  "reverie-core",
@@ -1814,7 +1871,7 @@ dependencies = [
  "reverie-syscalls",
  "safeptrace",
  "serde",
- "sha2",
+ "sha2 0.11.1",
  "syscalls",
  "tempfile",
  "tokio",
@@ -1823,7 +1880,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-kvm"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "futures 0.3.33",
  "goblin",
@@ -1836,13 +1893,12 @@ dependencies = [
  "reverie-kvm-core",
  "reverie-linuxemu",
  "serde",
- "thiserror",
  "tracing",
 ]
 
 [[package]]
 name = "reverie-kvm-core"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "futures 0.3.33",
  "goblin",
@@ -1855,7 +1911,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-linuxemu"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "cc",
  "futures 0.3.33",
@@ -1871,7 +1927,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-linuxemu-ext-procfs"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "libc",
  "reverie-linuxemu",
@@ -1882,7 +1938,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-liteinst"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bincode",
  "iced-x86",
@@ -1901,22 +1957,23 @@ dependencies = [
 
 [[package]]
 name = "reverie-liteinst-artifact"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "goblin",
+ "hex",
  "libc",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.1",
 ]
 
 [[package]]
 name = "reverie-loader"
-version = "0.5.7"
+version = "0.5.8"
 
 [[package]]
 name = "reverie-memory"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "syscalls",
  "zerocopy",
@@ -1924,11 +1981,11 @@ dependencies = [
 
 [[package]]
 name = "reverie-proc-grammar"
-version = "0.5.7"
+version = "0.5.8"
 
 [[package]]
 name = "reverie-process"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bincode",
  "bitflags 2.13.1",
@@ -1944,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-ptrace"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1975,21 +2032,21 @@ dependencies = [
 
 [[package]]
 name = "reverie-rpc-transport"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "async-trait",
  "bincode",
  "libc",
  "reverie-core",
  "serde",
- "sha2",
+ "sha2 0.11.1",
  "thiserror",
  "tokio",
 ]
 
 [[package]]
 name = "reverie-signal"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "kvm-bindings",
  "libc",
@@ -1998,7 +2055,7 @@ dependencies = [
 
 [[package]]
 name = "reverie-syscalls"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bitflags 2.13.1",
  "derive_more",
@@ -2062,7 +2119,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "safeptrace"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bitflags 2.13.1",
  "futures 0.3.33",
@@ -2204,7 +2261,18 @@ checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
- "digest",
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "sha2"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.0",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -2376,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "test-allocator"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "libc",
 ]
@@ -2417,7 +2485,7 @@ dependencies = [
 [[package]]
 name = "testrun-core"
 version = "0.1.0"
-source = "git+https://github.com/rrnewton/agent-utils.git?rev=132dd98d1518973ec7d53b0537e53fdb83b62f20#132dd98d1518973ec7d53b0537e53fdb83b62f20"
+source = "git+https://github.com/rrnewton/agent-utils.git?rev=ac2403a530f1d51b69d22115baecbc567407b1e1#ac2403a530f1d51b69d22115baecbc567407b1e1"
 dependencies = [
  "libc",
  "serde",

@@ -18,6 +18,7 @@ use sha2::Sha256;
 
 use super::compatibility_graph::InputFile;
 use super::compatibility_graph::Package;
+use super::compatibility_graph::lower_hex;
 
 pub fn full_oid(value: &str) -> bool {
     value.len() == 40
@@ -181,7 +182,7 @@ fn source_digest(root: &Path, track: bool) -> Result<String, String> {
             println!("cargo:rerun-if-changed={}", path.display());
         }
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(lower_hex(hash.finalize()))
 }
 
 pub fn source(root: &Path, track: bool) -> Result<serde_json::Value, String> {
@@ -453,7 +454,7 @@ fn cargo_marker(root: &Path, owner: u32) -> Result<serde_json::Value, String> {
     }
     Ok(
         serde_json::json!({"type":"regular", "mode":"100644", "uid":owner,
-        "bytes_hex":"", "sha256":format!("{:x}", Sha256::digest(b""))}),
+        "bytes_hex":"", "sha256":lower_hex(Sha256::digest(b""))}),
     )
 }
 
@@ -486,8 +487,8 @@ fn cargo_state(root: &Path) -> Result<serde_json::Value, String> {
         "commit":git(root, &["rev-parse", "--verify", "HEAD^{commit}"])?,
         "tree":git(root, &["rev-parse", "--verify", "HEAD^{tree}"])?,
         "raw_status":git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"])?,
-        "index_sha256":format!("{:x}", Sha256::digest(bytes)),
-        "index_flags_sha256":format!("{:x}", Sha256::digest(flags.as_bytes()))
+        "index_sha256":lower_hex(Sha256::digest(bytes)),
+        "index_flags_sha256":lower_hex(Sha256::digest(flags.as_bytes()))
     }))
 }
 
@@ -580,7 +581,7 @@ fn cargo_repository(
     }
     Ok(
         serde_json::json!({"kind":"git", "commit":expected, "tree":before["tree"],
-        "sha256":format!("{:x}",hash.finalize()), "source_sha256":content,
+        "sha256":lower_hex(hash.finalize()), "source_sha256":content,
         "cargo_marker_before":marker,
         "cargo_marker_after":marker_after,
         "before":before, "after":after, "gitlinks":children}),
@@ -1215,7 +1216,7 @@ mod tests {
         std::fs::write(&metadata_path, &bytes).unwrap();
         let input = InputFile {
             path: metadata_path,
-            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            sha256: lower_hex(Sha256::digest(&bytes)),
         };
         let measured = snapshot(&input, false).expect("submodule snapshot");
         assert_eq!(measured["reverie"].as_array().unwrap().len(), 1);
@@ -1392,7 +1393,7 @@ mod tests {
         std::fs::write(&metadata_path, &bytes).unwrap();
         let input = InputFile {
             path: metadata_path,
-            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            sha256: lower_hex(Sha256::digest(&bytes)),
         };
         let measured = snapshot_in(&input, false, Some(&cache));
         let measured = measured.expect("git-core submodule snapshot");

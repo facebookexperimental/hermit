@@ -17,6 +17,7 @@
 )]
 
 mod analyze;
+mod audit;
 pub mod backend_hook;
 mod bisect;
 mod clean;
@@ -371,9 +372,16 @@ fn args_from_matches_with_schema(
     // Epoch admission must use the same global backend as the eventual launch.
     if let Subcommand::Run(run) = &mut args.command {
         run.set_backend(args.global.backend);
+        // `--audit` implies `--strict`, for everything below that reads it.
+        run.apply_audit_implications();
     }
     if run_epoch_source == Some(ValueSource::DefaultValue) {
         match &mut args.command {
+            // An audited run without `--epoch` starts at the documented
+            // default (`detcore_model::config::DEFAULT_EPOCH_STR`), which the
+            // option already holds, never at the host's time; its record
+            // writes the epoch out.
+            Subcommand::Run(run) if run.audit_dir().is_some() => {}
             Subcommand::Run(run) => run.capture_default_epoch(capture_now),
             Subcommand::Oci(oci) => oci.capture_default_run_epoch(capture_now),
             _ => unreachable!("only run subcommands carry an epoch"),
@@ -553,6 +561,11 @@ enum Subcommand {
     #[clap(name = "run", trailing_var_arg = true)]
     Run(Box<RunOpts>),
 
+    /// Rerun a step that `hermit run --audit=DIR` recorded, and check that it
+    /// produces the output its record holds.
+    #[clap(name = "reproduce")]
+    Reproduce(audit::reproduce::ReproduceOpts),
+
     /// Trace a program's syscalls through the selected backend.
     #[clap(name = "strace")]
     Strace(StraceOpts),
@@ -726,6 +739,8 @@ impl Subcommand {
             | Subcommand::InstructionMap(_)
             | Subcommand::RewriteExclusives(_)
             | Subcommand::VerifyInputs(_) => false,
+            // The rerun is a child `hermit run`, which makes its own checks.
+            Subcommand::Reproduce(_) => false,
         }
     }
 
@@ -865,6 +880,7 @@ impl Subcommand {
             Subcommand::RewriteExclusives(x) => x.main(),
             Subcommand::Oci(x) => x.main(global),
             Subcommand::VerifyInputs(x) => x.main(),
+            Subcommand::Reproduce(x) => x.main(),
         }
     }
 }
@@ -2033,7 +2049,7 @@ mod tests {
             );
         }
         let verdict = Error::new(AnalyzeVerdict::reproduced_without_schedule(
-            "no event decides",
+            "reproduced without it",
             None,
         ));
         assert_eq!(failure_exit_code(&verdict), 0);
@@ -2041,8 +2057,10 @@ mod tests {
             classify_failure(&verdict),
             "HERMIT_ANALYZE_VERDICT class=reproduced-without-schedule"
         );
-        // The same words without the type stay an internal failure.
-        let prose = Error::msg("no event of the target schedule decides the outcome");
+        // The same words without the type stay an internal failure. These
+        // are the words the verdict opens with where analyze builds it
+        // (`analyze::phases`, the empty-prefix verdict), and must stay so.
+        let prose = Error::msg("the target is reproduced without the target schedule");
         assert_eq!(failure_exit_code(&prose), HERMIT_INTERNAL_FAILURE_EXIT);
         assert_eq!(
             classify_failure(&prose),

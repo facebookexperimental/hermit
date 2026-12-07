@@ -1,7 +1,9 @@
-load("@fbcode//hermetic_infra/hermit/fb-only/gated_tests:defs.bzl", "gated_test", "run_gated_only")
+load("@fbcode//hermetic_infra/hermit/fb-only/gated_tests:defs.bzl", "gated_test", "hermit_host_test", "run_gated_only")
 load("@fbcode//hermetic_infra/reverie/constraints:liteinst-runtime-flags.bzl", "LITEINST_RUNTIME_FLAGS_CONSTRAINT", "LITEINST_RUNTIME_SELECT_RUSTC_FLAGS")
+# x86-64-v2 baseline; collapse to one real file through the reverie cell once cross-cell loads work.
 load("@fbcode_macros//build_defs:clippy_configuration.bzl", "clippy_configuration")
 load("@fbcode_macros//build_defs:export_files.bzl", "buck_export_file", "export_file")
+load("@fbcode_macros//build_defs:fbcode_configured_alias.bzl", "fbcode_configured_alias")
 load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup", "buck_sh_test")
 load("@fbcode_macros//build_defs:sanitizers.bzl", "sanitizers")
 load("@fbsource//tools/build_defs:rust_binary.bzl", "rust_binary")
@@ -10,6 +12,10 @@ load("@fbsource//tools/build_defs:rust_unittest.bzl", "rust_unittest")
 load("@fbsource//tools/build_defs:selects.bzl", "selects")
 load("@fbsource//tools/build_defs:testpilot_defs.bzl", "tpx_labels")
 
+HERMIT_X86_64_V2_RUSTC_FLAGS = select({
+    "DEFAULT": [],
+    "ovr_config//cpu:x86_64": ["-Ctarget-cpu=x86-64-v2"],
+})
 oncall("hermit")
 
 # Upstream's detcore/clippy.toml, for Buck's Clippy (see PACKAGE beside this file).
@@ -59,7 +65,8 @@ rust_library(
     rustc_flags = select({
         "DEFAULT": [],
         LITEINST_RUNTIME_FLAGS_CONSTRAINT: LITEINST_RUNTIME_SELECT_RUSTC_FLAGS,
-    }),
+    })
+    + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # detcore virtualizes the x86 cpuid instruction (raw_cpuid crate and the
     # cpuid interception module are x86-64-only), so the hermit stack is
     # inherently x86; arm CI must skip it instead of failing rustc.
@@ -79,7 +86,7 @@ rust_library(
     test_run_env = {"MALLOC_CONF": "background_thread:false"},
     # Unit tests keep invariant assertions on in every mode, opt included,
     # as Cargo's `validate` profile does.
-    test_rustc_flags = sanitized_feature + ["-Cdebug-assertions=on"],
+    test_rustc_flags = sanitized_feature + ["-Cdebug-assertions=on"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
     test_srcs = glob([
         "src/**/*.rs",
         # include_str! test data.
@@ -109,7 +116,7 @@ rust_library(
         "fbsource//third-party/rust:ruzstd",
         "fbsource//third-party/rust:serde",
         "fbsource//third-party/rust:serde_json",
-        "fbsource//third-party/rust:sha2-010",
+        "fbsource//third-party/rust:sha2",
         "fbsource//third-party/rust:tempfile",
         "fbsource//third-party/rust:tokio",
         "fbsource//third-party/rust:tracing",
@@ -137,10 +144,11 @@ rust_library(
     srcs = ["src/digest.rs"],
     autocargo = {"ignore_rule": True},
     crate_root = "src/digest.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     deps = [
         "fbsource//third-party/rust:hex",
         "fbsource//third-party/rust:serde",
-        "fbsource//third-party/rust:sha2-010",
+        "fbsource//third-party/rust:sha2",
     ],
 )
 
@@ -158,6 +166,7 @@ rust_library(
         "cargo_toml_dir": "tests/testutils/",
     },
     named_deps = {"reverie": "//hermetic_infra/reverie:reverie"},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [
@@ -203,7 +212,7 @@ rust_unittest(
     link_style = "static_pic",  # T196869422: [global_allocator] requires static linkage to function
     named_deps = {"reverie": "//hermetic_infra/reverie:reverie"},
     run_env = test_run_env,
-    rustc_flags = sanitized_feature,
+    rustc_flags = sanitized_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [
@@ -239,7 +248,7 @@ rust_unittest(
     link_style = "static_pic",  # T196869422: [global_allocator] requires static linkage to function
     named_deps = {"reverie": "//hermetic_infra/reverie:reverie"},
     run_env = test_run_env,
-    rustc_flags = sanitized_feature,
+    rustc_flags = sanitized_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [
@@ -289,7 +298,7 @@ rust_unittest(
     link_style = "static_pic",  # [global_allocator] requires static linkage to function
     named_deps = {"reverie": "//hermetic_infra/reverie:reverie"},
     run_env = test_run_env,
-    rustc_flags = sanitized_feature,
+    rustc_flags = sanitized_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [
@@ -316,11 +325,64 @@ export_file(
     src = "tests/testdata/musl-1.2.1.tar.gz",
 )
 
-buck_sh_test(
+# The subset make fragment and its mremap probe source travel together:
+# musl_subset.make resolves the probe beside itself
+# (MREMAP_PROBE_SRC := $(dir $(lastword $(MAKEFILE_LIST)))mremap_probe.c),
+# so the two files form one filegroup whose directory MUSL_SUBSET_MAKEFILE
+# points into.
+buck_filegroup(
+    name = "musl_subset",
+    srcs = {
+        "mremap_probe.c": "tests/scripts/mremap_probe.c",
+        "musl_subset.make": "tests/scripts/musl_subset.make",
+    },
+)
+
+# Builds a bounded subset of Musl under Hermit (tests/scripts/musl_subset.make):
+# every kind of build step, process and syscall the whole libc build runs, with
+# 81 of its 2,661 compiles plus the mremap probe's compile. The whole build
+# took 5,573 s in an uncapped local dev-mode run, nine times the 600 s test
+# timeout; it runs nightly as super.musl_full_build_detcore, landed with this
+# change.
+# The runner is an opt-configured Hermit (:hermit-opt below, the
+# ci/buck-e2e/BUCK hermit-opt precedent), so the diff-time entity, which
+# TestInfra schedules only in dev-nosan mode, still runs per diff inside the
+# opt budget. A dev-mode Hermit is excluded (the lead's relay decision 2,
+# 2026-11-25): the dev subset does not fit the per-test cap (a budget of
+# 1.5 times the worst case, at most 60 CPU-s), because even before the probe
+# its worst was 59.09 CPU-s (median 57.55), a budget of about 89 CPU-s, and
+# the final subset only adds work (the probe's compile, link and run, and
+# -Wl,-e,_dlstart on the shared link).
+# Measured subset cost, by mode and host (no budget is asserted here;
+# the enforced budget is set from CI-host runs in a fix-forward change):
+# opt Hermit runs measured 2026-11-25 on an AuthenticAMD EPYC 9D64 host at
+# fbsource 2c8e3698a6e9 took 11.83, 11.91 and 11.84 CPU-s (worst 11.91)
+# over 11.97, 12.06 and 11.98 s of wall (worst 12.06); a by-name buck2
+# proof run in buck2's default dev mode on an AMD EPYC 9D85 host under
+# load used 23.19 CPU-s for the subset itself. A CPU figure derived
+# from the first measurement alone (1.5x 11.91 = 18 CPU-s) would kill
+# passes like the second, so none is set on the target here.
+# Parity score, same measurement: syscall names 65 -> 65, outcome-class
+# differences 0, tree signatures 7 -> 7, programs and edges 15 -> 15 plus the
+# declared probe (exact two-sided allowance), compile classes 19/19, Hermit
+# CPU ratio 26.8x. Evidence hashes are in this change's commit message.
+# On Sapphire Rapids-class hosts that fail Hermit's x86-64-v3 XINUSE
+# qualification Hermit policy-refuses before compiling. This target runs
+# as a hermit_host_test so that refusal goes through gated_tests'
+# host-fact verdict: once that wiring lands, such a host reports a named,
+# counted skip instead of a failure, and capable hosts run the test.
+fbcode_configured_alias(
+    name = "hermit-opt",
+    actual = "//hermetic_infra/hermit/hermit-cli:hermit",
+    additional_constraints = ["ovr_config//build_mode/constraints:opt"],
+    platform = "ovr_config//platform/linux:x86_64-fbcode",
+)
+
+hermit_host_test(
     name = "test_build_musl_detcore",
     args = [
         "$(location :musl_srcs)",
-        "$(location //hermetic_infra/hermit/hermit-cli:hermit)",
+        "$(location :hermit-opt)",
         "run",
         # The script unpacks and configures Musl in a host mktemp directory
         # under /tmp, then builds it under Hermit from build/ next to the
@@ -328,17 +390,19 @@ buck_sh_test(
         # which hides the sources; mount the host /tmp as the guest /tmp.
         "--tmp=/tmp",
     ],
-    # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
-    target_compatible_with = ["ovr_config//cpu:x86_64"],
+    env = {
+        "MUSL_SUBSET_MAKEFILE": "$(location :musl_subset)/musl_subset.make",
+    },
+    # Keep passing-run details (the script's /bin/time CPU lines) so the
+    # enforced CPU budget can be set from CI-host-class runs.
+    labels = ["tpx:always-upload-passing-details"],
     test = "tests/scripts/test_build_musl.sh",
-    deps = [
-        ":musl_srcs",
-    ],
 )
 
 rust_binary(
     name = "syscaller",
     srcs = ["scripts/syscaller.rs"],
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [

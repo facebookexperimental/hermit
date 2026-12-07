@@ -51,7 +51,7 @@ fn consumer_source_declaration() -> artifact::ConsumerSourceDeclaration<'static>
             name: "detcore-liteinst",
             target: "detcore_liteinst",
             manifest_relative: "detcore-liteinst/Cargo.toml",
-            version: "0.5.7",
+            version: "0.5.8",
         }),
         runtime_packages: &[
             artifact::DeclaredRuntimePackage {
@@ -404,7 +404,7 @@ fn qualify(
                     manifest,
                     None,
                     format!(
-                        "path+file://{}#0.5.7",
+                        "path+file://{}#0.5.8",
                         root.join("detcore-liteinst").display()
                     ),
                     "detcore_liteinst_initialize",

@@ -16,6 +16,7 @@ load(
     "repository_root_standalone_test",
 )
 load("@fbcode//hermetic_infra/hermit/tests:record_workloads.bzl", "record_c_workloads")
+# x86-64-v2 baseline; collapse to one real file through the reverie cell once cross-cell loads work.
 load("@fbcode_macros//build_defs:cpp_binary.bzl", "cpp_binary")
 load("@fbcode_macros//build_defs:export_files.bzl", "buck_export_file", "export_file")
 load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup", "buck_genrule", "buck_sh_binary", "cxx_genrule")
@@ -31,6 +32,10 @@ load(
     "hermit_verify_c_bin",
 )
 
+HERMIT_X86_64_V2_RUSTC_FLAGS = select({
+    "DEFAULT": [],
+    "ovr_config//cpu:x86_64": ["-Ctarget-cpu=x86-64-v2"],
+})
 # Everything in each of these test folders is an active test. To
 # disable it, delete or move to a disabled/ folder.
 
@@ -118,6 +123,7 @@ rust_binary(
     name = "standalone_stacktrace_events",
     srcs = ["standalone/stacktrace_events.rs"],
     crate_root = "standalone/stacktrace_events.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [
@@ -131,6 +137,7 @@ rust_binary(
     name = "network_bind_rs",
     srcs = ["standalone/network_bind.rs"],
     crate_root = "standalone/network_bind.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [],
@@ -140,6 +147,7 @@ rust_binary(
     name = "network_bind_full_rs",
     srcs = ["standalone/network_bind_full.rs"],
     crate_root = "standalone/network_bind_full.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [
@@ -534,6 +542,7 @@ rust_binary(
     srcs = ["chaos/nanosleep-threads-nocrash-rust.rs"],
     allocator = "malloc",
     crate_root = "chaos/nanosleep-threads-nocrash-rust.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
     deps = [
@@ -545,6 +554,7 @@ rust_binary(
     name = "chaos_hello_chaos",
     srcs = ["chaos/hello_chaos.rs"],
     crate_root = "chaos/hello_chaos.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
 )
@@ -561,6 +571,7 @@ rust_binary(
     srcs = ["chaos/cas_sequence.rs"],
     allocator = "malloc",
     crate_root = "chaos/cas_sequence.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
 )
@@ -582,6 +593,7 @@ rust_binary(
     srcs = ["chaos/cas_sequence_sweep_control.rs"],
     allocator = "malloc",
     crate_root = "chaos/cas_sequence_sweep_control.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
 )
@@ -590,6 +602,7 @@ rust_binary(
     name = "chaos_keyvalue_bin",
     srcs = ["chaos/keyvalue.rs"],
     crate_root = "chaos/keyvalue.rs",
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
 )
@@ -649,7 +662,10 @@ export_file(
 export_file(
     name = "e2e_defaults_yaml",
     src = "e2e/manifests/defaults.yaml",
-    visibility = ["//hermetic_infra/hermit/flaky-tests:run_hello_race_mini"],
+    visibility = [
+        "//hermetic_infra/hermit/flaky-tests:bind_same",
+        "//hermetic_infra/hermit/flaky-tests:run_hello_race_mini",
+    ],
 )
 
 cpp_binary(

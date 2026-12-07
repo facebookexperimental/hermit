@@ -1,6 +1,13 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 """Small regression tests for nightly append-only publication handoffs."""
 
 import copy
+import gzip
 import json
 import os
 import shutil
@@ -489,6 +496,28 @@ class RetentionTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(b"requires one builder-config path", result.stderr)
 
+    def test_check_retention_also_requires_the_applicable_cell_count(self):
+        # The rebuild asks check-retention before an expensive rebuild, so a pin
+        # that declares no applicable population is refused there, not after.
+        declared = json.loads(BUILDER.read_bytes())["applicable_cell_count"]
+        result = self.helper("check-retention", BUILDER)
+        self.assertIn(
+            f"builder config applicable_cell_count is {declared}".encode(), result.stdout
+        )
+        for case, value in (("missing", None), ("zero", 0), ("bool", True), ("text", "4282")):
+            config = {"retention": self.retention}
+            if value is not None:
+                config["applicable_cell_count"] = value
+            with self.subTest(case=case):
+                result = self.helper(
+                    "check-retention", self.config(text=json.dumps(config)), check=False
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    b"applicable_cell_count is missing or not a positive integer",
+                    result.stderr,
+                )
+
     def test_not_before_is_inclusive_to_the_second(self):
         retention = dict(self.retention, budget_bytes=10**12)
         self.set_published("4", NOT_BEFORE)
@@ -719,6 +748,461 @@ class RetentionTests(unittest.TestCase):
         result = self.finalize(root, retention, check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"retained tree {'5' * 64} disagrees".encode(), result.stderr)
+
+
+class PublicationGateTests(unittest.TestCase):
+    """check-publishable keeps the served page when a new latest is broken."""
+
+    # The served and planted builds of 2026-11-21: b1d671880e71 served 2,509
+    # green and 679 red cells; c938603380d1 replaced it with 0 and 0.
+    SERVED, BROKEN, NEW = "b" * 64, "c" * 64, "d" * 64
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        baseline = json.loads(PINS.read_bytes())
+        self.template = copy.deepcopy(baseline["releases"][-1])
+        # The applicable population each summary() tree serves, which check()
+        # declares in its builder config unless a test names another count.
+        self.applicable = {}
+
+    def pin(self, identity, green, red):
+        pin = copy.deepcopy(self.template)
+        pin.update(
+            identity=identity,
+            tag="compatibility-website-" + identity,
+            asset="compatibility-website-" + identity + ".tar.gz",
+            release_title="Compatibility website " + identity,
+        )
+        pin["counts"] = dict(pin["counts"], green_cell_count=green, red_cell_count=red)
+        return pin
+
+    def registry(self, latest, pins):
+        return {
+            "schema_version": 1,
+            "release_repository": "rrnewton/hermit",
+            "latest_identity": latest,
+            "releases": sorted(pins, key=lambda pin: pin["identity"]),
+        }
+
+    def summary(self, name, passes, red, when, never=3, not_applicable=0):
+        applicable = {"never_run_by_policy": False}
+        cells = (
+            [{"latest_result": "pass", "latest_result_time": when, **applicable}] * passes
+            + [
+                {"latest_result": "product_failure", "latest_result_time": when, **applicable}
+            ]
+            * red
+            + [{"latest_result": None, "latest_result_time": None, **applicable}] * never
+            + [
+                {
+                    "latest_result": None,
+                    "latest_result_time": None,
+                    "never_run_by_policy": True,
+                }
+            ]
+            * not_applicable
+        )
+        path = self.root / name / "data" / "site-summary.json.gz"
+        path.parent.mkdir(parents=True)
+        with gzip.open(path, "wb") as stream:
+            stream.write(json.dumps({"cells": cells}).encode())
+        self.applicable[self.root / name] = passes + red + never
+        return path
+
+    def builder_config(self, name, applicable_cell_count):
+        """The checked-in builder config with its applicable_cell_count replaced
+        (None removes it)."""
+        config = json.loads(BUILDER.read_bytes())
+        config.pop("applicable_cell_count", None)
+        if applicable_cell_count is not None:
+            config["applicable_cell_count"] = applicable_cell_count
+        path = self.root / name
+        path.write_text(json.dumps(config))
+        return path
+
+    def check(self, proposed, published, tree, served, applicable=None, config=None):
+        files = []
+        for name, value in (("proposed.json", proposed), ("published.json", published)):
+            files.append(self.root / name)
+            files[-1].write_text(json.dumps(value))
+        if config is None:
+            declared = applicable if applicable is not None else self.applicable.get(tree, 1)
+            config = self.builder_config("builder.json", declared)
+        return subprocess.run(
+            [
+                sys.executable,
+                str(HELPER),
+                "check-publishable",
+                *map(str, files),
+                str(tree),
+                str(served),
+                str(config),
+            ],
+            capture_output=True,
+            text=True,
+        )
+
+    def served_page(self, green=2509, red=679, when="2026-11-17T03:10:19Z"):
+        served = self.pin(self.SERVED, green, red)
+        summary = self.summary("served", green, red, when)
+        return served, self.registry(self.SERVED, [served]), summary
+
+    def test_a_planted_zero_green_build_is_refused(self):
+        served, published, served_summary = self.served_page()
+        broken = self.pin(self.BROKEN, 0, 0)
+        self.summary("broken", 0, 0, None, never=16289)
+        result = self.check(
+            self.registry(self.BROKEN, [served, broken]),
+            published,
+            self.root / "broken",
+            served_summary,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{self.BROKEN} has 0 green cells", result.stderr)
+        self.assertIn(f"keeping the served latest build {self.SERVED}", result.stderr)
+
+    def test_a_normal_new_build_is_accepted(self):
+        served, published, served_summary = self.served_page()
+        new = self.pin(self.NEW, 2515, 677)
+        self.summary("new", 2515, 677, "2026-12-01T09:30:00.123456+00:00")
+        result = self.check(
+            self.registry(self.NEW, [served, new]),
+            published,
+            self.root / "new",
+            served_summary,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"new build {self.NEW}: 2515 green cells", result.stdout)
+
+    def test_a_new_build_keeping_less_than_half_the_green_cells_is_refused(self):
+        served, published, served_summary = self.served_page(green=2508)
+        for green, accepted in ((1254, True), (1253, False)):
+            with self.subTest(green=green):
+                new = self.pin(self.NEW, green, 679)
+                tree = self.root / f"new-{green}"
+                self.summary(tree.name, green, 679, "2026-12-01T09:30:00Z")
+                result = self.check(
+                    self.registry(self.NEW, [served, new]), published, tree, served_summary
+                )
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
+                if not accepted:
+                    self.assertIn("fewer than 1/2 of the served build's 2508", result.stderr)
+
+    def test_a_new_build_must_record_a_measurement_no_older_than_the_served_page(self):
+        served, published, served_summary = self.served_page()
+        new = self.pin(self.NEW, 2509, 679)
+        for when, message in (
+            (None, "records no measurement time"),
+            ("2026-11-16T21:00:00Z", "is older than the served page's"),
+        ):
+            with self.subTest(when=when):
+                tree = self.root / f"new-{when}"
+                path = tree / "data" / "site-summary.json.gz"
+                path.parent.mkdir(parents=True)
+                cells = [{"latest_result": "pass", "latest_result_time": when}] * 2509
+                with gzip.open(path, "wb") as stream:
+                    stream.write(json.dumps({"cells": cells}).encode())
+                result = self.check(
+                    self.registry(self.NEW, [served, new]), published, tree, served_summary
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+    def test_a_new_build_passes_with_an_equal_or_absent_served_measurement_time(self):
+        # A builder-pin bump rebuilds the same ledger: no test reruns, so the
+        # newest time EQUALS the served page's and must pass. A served page
+        # with no measurement time at all (c938 before the 2026-12-01
+        # rollback) cannot make a new build stale.
+        new = self.pin(self.NEW, 2509, 679)
+        for case, served_when in (("equal", "2026-11-14T07:07:11Z"), ("absent", None)):
+            with self.subTest(case=case):
+                served = self.pin(self.SERVED, 2509, 679)
+                published = self.registry(self.SERVED, [served])
+                served_summary = self.summary(
+                    f"served-{case}", 0 if served_when is None else 2509, 0, served_when
+                )
+                tree = self.root / f"new-{case}"
+                self.summary(tree.name, 2509, 679, "2026-11-14T07:07:11+00:00")
+                result = self.check(
+                    self.registry(self.NEW, [served, new]), published, tree, served_summary
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = (
+                    "the served page records no measurement time"
+                    if served_when is None
+                    else "the served page's newest is 2026-11-14T07:07:11+00:00"
+                )
+                self.assertIn(expected, result.stdout)
+
+    def test_only_measured_cells_carry_the_newest_measurement_time(self):
+        # The page's "Latest selected measurement" reads green and red cells;
+        # a time on a cell with no result does not make a build fresh.
+        served, published, served_summary = self.served_page()
+        new = self.pin(self.NEW, 2509, 679)
+        tree = self.root / "new"
+        path = tree / "data" / "site-summary.json.gz"
+        path.parent.mkdir(parents=True)
+        cells = [{"latest_result": "pass", "latest_result_time": "2026-11-16T00:00:00Z"}] * 2509
+        cells.append({"latest_result": None, "latest_result_time": "2026-12-01T00:00:00Z"})
+        with gzip.open(path, "wb") as stream:
+            stream.write(json.dumps({"cells": cells}).encode())
+        result = self.check(
+            self.registry(self.NEW, [served, new]), published, tree, served_summary
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("is older than the served page's", result.stderr)
+
+    def test_unreadable_or_malformed_inputs_refuse_by_name(self):
+        served, published, served_summary = self.served_page()
+        new = self.pin(self.NEW, 2509, 679)
+        proposed = self.registry(self.NEW, [served, new])
+        missing = self.check(proposed, published, self.root / "absent", served_summary)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("cannot read the candidate site summary", missing.stderr)
+
+        corrupt = self.root / "corrupt" / "data" / "site-summary.json.gz"
+        corrupt.parent.mkdir(parents=True)
+        corrupt.write_bytes(gzip.compress(b'{"cells": []}')[:-12] + b"\x00" * 12)
+        result = self.check(proposed, published, self.root / "corrupt", served_summary)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot read the candidate site summary", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+        for name, when in (("zoneless", "2026-12-01T09:30:00"), ("garbled", "yesterday")):
+            with self.subTest(timestamp=when):
+                self.summary(name, 2509, 679, when)
+                result = self.check(proposed, published, self.root / name, served_summary)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("latest_result_time", result.stderr)
+
+        uncounted = copy.deepcopy(new)
+        del uncounted["counts"]["green_cell_count"]
+        self.summary("uncounted", 2509, 679, "2026-12-01T09:30:00Z")
+        result = self.check(
+            self.registry(self.NEW, [served, uncounted]),
+            published,
+            self.root / "uncounted",
+            served_summary,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("records no green_cell_count", result.stderr)
+
+    def test_a_restore_faces_the_half_rule_but_not_the_time_rule(self):
+        # Restoring an older published build while the served page shows
+        # NEWER times passes (rollback); restoring one with under half the
+        # served green cells is refused like any replacement.
+        served = self.pin(self.SERVED, 2509, 679)
+        older = self.pin(self.BROKEN, 2400, 700)
+        published = self.registry(self.SERVED, [served, older])
+        served_summary = self.summary("served", 2509, 679, "2026-11-30T00:00:00Z")
+        self.summary("older", 2400, 700, "2026-11-10T00:00:00Z")
+        result = self.check(
+            self.registry(self.BROKEN, [served, older]),
+            published,
+            self.root / "older",
+            served_summary,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"restoring published build {self.BROKEN}", result.stdout)
+        thin = self.pin(self.BROKEN, 1200, 700)
+        self.summary("thin", 1200, 700, "2026-11-10T00:00:00Z")
+        result = self.check(
+            self.registry(self.BROKEN, [served, thin]),
+            self.registry(self.SERVED, [served, thin]),
+            self.root / "thin",
+            served_summary,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("fewer than 1/2 of the served build's 2509", result.stderr)
+
+    def test_the_served_summary_must_count_the_green_cells_the_pin_records(self):
+        served, published, served_summary = self.served_page()
+        new = self.pin(self.NEW, 2509, 679)
+        self.summary("new", 0, 0, "2026-12-01T09:30:00Z")
+        result = self.check(
+            self.registry(self.NEW, [served, new]),
+            published,
+            self.root / "new",
+            served_summary,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("serves 0 passing cells but its pin records 2509", result.stderr)
+
+    def test_restoring_a_published_build_is_judged_by_its_green_cells(self):
+        # The 2026-12-01 rollback: served c938 (0 green), restore b1d6.
+        served = self.pin(self.SERVED, 2509, 679)
+        broken = self.pin(self.BROKEN, 0, 0)
+        published = self.registry(self.BROKEN, [served, broken])
+        broken_summary = self.summary("broken", 0, 0, None, never=16289)
+        self.summary("restored", 2509, 679, "2026-11-17T03:10:19Z")
+        result = self.check(
+            self.registry(self.SERVED, [served, broken]),
+            published,
+            self.root / "restored",
+            broken_summary,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"restoring published build {self.SERVED}", result.stdout)
+        # Restoring a published 0-green build is refused like a new one.
+        served_summary = self.summary("served-b", 2509, 679, "2026-11-17T03:10:19Z")
+        result = self.check(
+            self.registry(self.BROKEN, [served, broken]),
+            self.registry(self.SERVED, [served, broken]),
+            self.root / "broken",
+            served_summary,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("has 0 green cells", result.stderr)
+
+    def test_an_unchanged_latest_is_not_a_replacement(self):
+        served, published, served_summary = self.served_page()
+        result = self.check(published, published, self.root / "absent", served_summary)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"latest stays {self.SERVED}", result.stdout)
+
+    # The reviewed builder config declares the applicable population, the cells
+    # of hermit's cells.json at its hermit_commit whose status is green or red;
+    # a new build's site summary must serve exactly that many cells whose
+    # never_run_by_policy is false. Here 2,509 + 679 + 3 = 3,191.
+    APPLICABLE = 2509 + 679 + 3
+
+    def test_a_new_build_serving_another_applicable_count_is_refused(self):
+        # A build that drops applicable cells from the page (as reduce.py's
+        # omissions did: 2,758 of 4,282 on 2026-12-01) or adds some is refused
+        # by name, and the served page stays.
+        served, published, served_summary = self.served_page()
+        new = self.pin(self.NEW, 2509, 679)
+        self.summary("new", 2509, 679, "2026-12-01T09:30:00Z", not_applicable=40)
+        for declared in (self.APPLICABLE + 1, self.APPLICABLE - 1):
+            with self.subTest(declared=declared):
+                result = self.check(
+                    self.registry(self.NEW, [served, new]),
+                    published,
+                    self.root / "new",
+                    served_summary,
+                    applicable=declared,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    f"candidate latest build {self.NEW} serves {self.APPLICABLE} "
+                    "applicable cells (never_run_by_policy false), but the builder "
+                    f"config declares applicable_cell_count {declared}",
+                    result.stderr,
+                )
+                self.assertIn(f"keeping the served latest build {self.SERVED}", result.stderr)
+
+    def test_a_new_build_serving_the_declared_applicable_count_passes(self):
+        # Cells whose never_run_by_policy is true are outside the population.
+        served, published, served_summary = self.served_page()
+        new = self.pin(self.NEW, 2509, 679)
+        self.summary("new", 2509, 679, "2026-12-01T09:30:00Z", not_applicable=40)
+        result = self.check(
+            self.registry(self.NEW, [served, new]),
+            published,
+            self.root / "new",
+            served_summary,
+            applicable=self.APPLICABLE,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            f"{self.APPLICABLE} applicable cells, the builder config's "
+            "applicable_cell_count",
+            result.stdout,
+        )
+
+    def test_a_builder_config_without_a_positive_applicable_cell_count_is_refused(self):
+        served, published, served_summary = self.served_page()
+        new = self.pin(self.NEW, 2509, 679)
+        self.summary("new", 2509, 679, "2026-12-01T09:30:00Z")
+        proposed = self.registry(self.NEW, [served, new])
+        for case, value in (
+            ("missing", None),
+            ("zero", 0),
+            ("negative", -1),
+            ("bool", True),
+            ("text", str(self.APPLICABLE)),
+        ):
+            config = self.builder_config(f"builder-{case}.json", value)
+            # Refused before judging: an unchanged latest needs a valid pin too.
+            for name, registry in (("new", proposed), ("unchanged", published)):
+                with self.subTest(case=case, latest=name):
+                    result = self.check(
+                        registry, published, self.root / "new", served_summary, config=config
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(
+                        "applicable_cell_count is missing or not a positive integer",
+                        result.stderr,
+                    )
+                    self.assertNotIn("Traceback", result.stderr)
+
+    def test_a_candidate_cell_without_a_boolean_never_run_by_policy_is_refused(self):
+        served, published, served_summary = self.served_page()
+        new = self.pin(self.NEW, 2509, 679)
+        tree = self.root / "new"
+        path = tree / "data" / "site-summary.json.gz"
+        path.parent.mkdir(parents=True)
+        when = "2026-12-01T09:30:00Z"
+        cells = [
+            {"latest_result": "pass", "latest_result_time": when, "never_run_by_policy": False}
+        ] * 2509 + [
+            {
+                "latest_result": "product_failure",
+                "latest_result_time": when,
+                "never_run_by_policy": False,
+            }
+        ] * 679
+        for case, flag in (("absent", None), ("text", "false")):
+            with self.subTest(case=case):
+                odd = {"latest_result": None, "latest_result_time": None}
+                if flag is not None:
+                    odd["never_run_by_policy"] = flag
+                with gzip.open(path, "wb") as stream:
+                    stream.write(json.dumps({"cells": cells + [odd]}).encode())
+                result = self.check(
+                    self.registry(self.NEW, [served, new]),
+                    published,
+                    tree,
+                    served_summary,
+                    applicable=2509 + 679 + 1,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    f"the candidate site summary cell {2509 + 679} has no boolean "
+                    "never_run_by_policy",
+                    result.stderr,
+                )
+
+    def test_a_restore_is_not_judged_by_the_applicable_count(self):
+        # Restoring an already-published build (a rollback) keeps the restore
+        # rules: its applicable population is a fixed historical fact.
+        served = self.pin(self.SERVED, 2509, 679)
+        older = self.pin(self.NEW, 2509, 679)
+        published = self.registry(self.SERVED, [served, older])
+        served_summary = self.summary("served", 2509, 679, "2026-11-17T03:10:19Z")
+        self.summary("older", 2509, 679, "2026-11-01T00:00:00Z")
+        result = self.check(
+            self.registry(self.NEW, [served, older]),
+            published,
+            self.root / "older",
+            served_summary,
+            applicable=self.APPLICABLE + 1093,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"restoring published build {self.NEW}", result.stdout)
+
+    def test_docs_workflow_runs_the_gate_before_finalize(self):
+        workflow = (ROOT / ".github/workflows/docs.yml").read_text()
+        gate = workflow.index("publish-compatibility-site.py check-publishable")
+        finalize = workflow.index("finalize \"$pins\" target/doc/compatibility")
+        extract = workflow.index("publish-compatibility-site.py extract")
+        self.assertLess(extract, gate)
+        self.assertLess(gate, finalize)
+        # The gate reads the reviewed builder config's applicable_cell_count.
+        builder = workflow.index(".github/compatibility-site-builder.json", gate)
+        self.assertLess(builder, finalize)
 
 
 if __name__ == "__main__":

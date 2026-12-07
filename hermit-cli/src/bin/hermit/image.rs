@@ -83,6 +83,36 @@ const DEV_SYMLINKS: &[(&str, &str)] = &[
 /// left on disk; clearing `~/.cache/hermit/oci-rootfs` reclaims them.
 const ROOTFS_LAYOUT_VERSION: &str = "rootfs-layout-v4-dev";
 
+/// Which tree of an image a run gets.
+///
+/// `hermit run --audit` keeps whatever the guest writes under `/outbox`, so
+/// its image root must hold an empty `/outbox` directory to mount a fresh
+/// tmpfs on. The root is read-only and created once per image, so that
+/// directory is made when the tree is materialized, never at run time: a
+/// mountpoint created at run time in the shared tree would stay there for
+/// every later run of the image
+/// (<https://github.com/facebookexperimental/hermit/issues/505>). An
+/// ordinary run must see exactly the image, so the audited tree is a second,
+/// separately keyed copy: the plain tree, its cache key and every ordinary
+/// run are unchanged, and only `--audit` pays for the extra copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RootfsVariant {
+    /// The image's tree, as every run without `--audit` gets it.
+    Plain,
+    /// The same tree plus an empty `/outbox` directory where the image has
+    /// no entry of that name, for `hermit run --audit`.
+    Audited,
+}
+
+/// The extra cache-key field of the audited tree. The plain tree's key has
+/// no such field, so it stays byte-identical to the key before audited
+/// trees existed.
+const AUDITED_ROOTFS_LAYOUT: &str = "audited-outbox-v1";
+
+/// The directory, relative to the image root, that an audited tree gains
+/// and that `hermit run --audit` mounts a fresh tmpfs on.
+pub(crate) const OUTBOX_DIR: &str = "outbox";
+
 /// Basename of the captured `Config.Env` file (one `KEY=VALUE` per line).
 const ENV_BASENAME: &str = ".hermit-oci-env";
 /// Basename of the captured `Config.WorkingDir` file (single line).
@@ -266,6 +296,13 @@ pub(crate) fn resolved_image_identity(
 /// the SHA-256 of the complete image reference so distinct references cannot
 /// alias after filesystem sanitization.
 fn rootfs_cache_dir(image_ref: &str) -> Result<PathBuf, Error> {
+    rootfs_cache_dir_for(image_ref, RootfsVariant::Plain)
+}
+
+/// [`rootfs_cache_dir`] for one [`RootfsVariant`]. The plain tree's key is
+/// exactly the key [`rootfs_cache_dir`] has always computed; the audited
+/// tree's key adds a third NUL-separated field, so the two never alias.
+fn rootfs_cache_dir_for(image_ref: &str, variant: RootfsVariant) -> Result<PathBuf, Error> {
     let base = if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
         PathBuf::from(xdg)
     } else if let Ok(home) = std::env::var("HOME") {
@@ -278,6 +315,10 @@ fn rootfs_cache_dir(image_ref: &str) -> Result<PathBuf, Error> {
     let mut keyed = Vec::from(image_ref.as_bytes());
     keyed.push(0);
     keyed.extend_from_slice(ROOTFS_LAYOUT_VERSION.as_bytes());
+    if variant == RootfsVariant::Audited {
+        keyed.push(0);
+        keyed.extend_from_slice(AUDITED_ROOTFS_LAYOUT.as_bytes());
+    }
     let key = Digest::new(&keyed).to_string();
     Ok(base.join("hermit").join("oci-rootfs").join(key))
 }
@@ -289,8 +330,8 @@ fn rootfs_cache_dir(image_ref: &str) -> Result<PathBuf, Error> {
 /// (for example the literal `oci-dir@sha256:...`) can ever alias a local
 /// key. Store keys and the layout version mixed in by `rootfs_cache_dir`
 /// are unchanged.
-fn local_rootfs_cache_dir(identity: &str) -> Result<PathBuf, Error> {
-    rootfs_cache_dir(&format!("\0hermit-local-image\0{identity}"))
+fn local_rootfs_cache_dir(identity: &str, variant: RootfsVariant) -> Result<PathBuf, Error> {
+    rootfs_cache_dir_for(&format!("\0hermit-local-image\0{identity}"), variant)
 }
 
 /// The cache directory for any `--image` value. Store references keep the
@@ -298,13 +339,16 @@ fn local_rootfs_cache_dir(identity: &str) -> Result<PathBuf, Error> {
 /// domain-separated content identity (see [`local_rootfs_cache_dir`]) so
 /// two paths holding the same image share a tree and a changed image can
 /// never alias an older one.
-fn cache_dir_for(image_ref: &str) -> Result<PathBuf, Error> {
+fn cache_dir_for(image_ref: &str, variant: RootfsVariant) -> Result<PathBuf, Error> {
     use crate::app::image_source::ImageSourceRef;
     match crate::app::image_source::parse_image_source(image_ref) {
-        ImageSourceRef::StoreReference => rootfs_cache_dir(&canonical_image_ref(image_ref)),
-        ImageSourceRef::Local { kind, path } => {
-            local_rootfs_cache_dir(&crate::app::image_source::local_identity(kind, &path)?)
+        ImageSourceRef::StoreReference => {
+            rootfs_cache_dir_for(&canonical_image_ref(image_ref), variant)
         }
+        ImageSourceRef::Local { kind, path } => local_rootfs_cache_dir(
+            &crate::app::image_source::local_identity(kind, &path)?,
+            variant,
+        ),
         ImageSourceRef::BareRelative { kind, remainder } => Err(
             crate::app::image_source::bare_relative_error(kind, &remainder),
         ),
@@ -341,9 +385,13 @@ pub(crate) fn live_cache_keys(
 ) -> Result<std::collections::BTreeSet<String>, Error> {
     let mut keys = std::collections::BTreeSet::new();
     for r in live_refs {
-        let dir = rootfs_cache_dir(&canonical_image_ref(r))?;
-        if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
-            keys.insert(name.to_string());
+        // A live image keeps both of its trees: the plain one and, where an
+        // audited run made one, the audited one.
+        for variant in [RootfsVariant::Plain, RootfsVariant::Audited] {
+            let dir = rootfs_cache_dir_for(&canonical_image_ref(r), variant)?;
+            if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+                keys.insert(name.to_string());
+            }
         }
     }
     if let Some(base) = cache_base()? {
@@ -477,12 +525,19 @@ pub(crate) fn read_image_config(image_ref: &str) -> Result<ImageConfig, Error> {
     // chroot those host paths no longer resolve, so a lookup failure here
     // falls through to the in-root copy instead of failing the run. A
     // malformed local source is still refused by name at materialization.
-    if let Ok(cache) = cache_dir_for(image_ref)
-        && let Some(mut host) = read_image_config_files(&env_file(&cache), &workdir_file(&cache))?
-    {
-        host.cmd = read_argv_file(&cache.join(CMD_BASENAME));
-        host.entrypoint = read_argv_file(&cache.join(ENTRYPOINT_BASENAME));
-        return Ok(host);
+    //
+    // Both trees of an image hold the same config files, written by the same
+    // `finish_materialized_rootfs`; an audited run may have materialized
+    // only the audited one, so it is read when the plain one is absent.
+    for variant in [RootfsVariant::Plain, RootfsVariant::Audited] {
+        if let Ok(cache) = cache_dir_for(image_ref, variant)
+            && let Some(mut host) =
+                read_image_config_files(&env_file(&cache), &workdir_file(&cache))?
+        {
+            host.cmd = read_argv_file(&cache.join(CMD_BASENAME));
+            host.entrypoint = read_argv_file(&cache.join(ENTRYPOINT_BASENAME));
+            return Ok(host);
+        }
     }
     // Fall back to the in-root copy (post-chroot view).
     if let Some(mut in_root) = read_image_config_files(
@@ -566,11 +621,18 @@ pub(crate) fn ensure_materialized_identity_matches(
 /// determinism) or `docker.io/library/busybox:latest`, or name a local image
 /// input — `oci-dir:/path` or `docker-archive:/path.tar` with an absolute or
 /// `./`-/`../`-relative path (see [`crate::app::image_source`]).
-pub(crate) fn materialize_rootfs(image_ref: &str) -> Result<MaterializedRootfs, Error> {
+///
+/// `variant` selects the tree: [`RootfsVariant::Plain`] for an ordinary run,
+/// [`RootfsVariant::Audited`] for `hermit run --audit` (see
+/// [`RootfsVariant`]). The two are materialized and cached independently.
+pub(crate) fn materialize_rootfs(
+    image_ref: &str,
+    variant: RootfsVariant,
+) -> Result<MaterializedRootfs, Error> {
     use crate::app::image_source::ImageSourceRef;
     match crate::app::image_source::parse_image_source(image_ref) {
         ImageSourceRef::Local { kind, path } => {
-            return materialize_via_local_source(kind, &path);
+            return materialize_via_local_source(kind, &path, variant);
         }
         ImageSourceRef::BareRelative { kind, remainder } => {
             return Err(crate::app::image_source::bare_relative_error(
@@ -595,8 +657,8 @@ pub(crate) fn materialize_rootfs(image_ref: &str) -> Result<MaterializedRootfs, 
         .map(|(_, resolved)| image_from_resolved(image_ref, resolved))
         .transpose()?;
     let cache = match &resolved_store {
-        Some((_, resolved)) => rootfs_cache_dir(&resolved.id)?,
-        None => rootfs_cache_dir(&canonical_image_ref(image_ref))?,
+        Some((_, resolved)) => rootfs_cache_dir_for(&resolved.id, variant)?,
+        None => rootfs_cache_dir_for(&canonical_image_ref(image_ref), variant)?,
     };
     let rootfs = cache.join("rootfs");
     if ready_marker(&cache).exists() {
@@ -617,7 +679,9 @@ pub(crate) fn materialize_rootfs(image_ref: &str) -> Result<MaterializedRootfs, 
 
     // Copy the merged tree out of the local podman store's overlay layers.
     let materialized = match &resolved_store {
-        Some((store, resolved)) => materialize_via_podman_store(store, resolved, &cache, &rootfs)?,
+        Some((store, resolved)) => {
+            materialize_via_podman_store(store, resolved, &cache, &rootfs, variant)?
+        }
         None => false,
     };
     if materialized {
@@ -644,6 +708,7 @@ fn materialize_via_podman_store(
     resolved: &crate::app::podman_store::ResolvedImage,
     cache: &Path,
     rootfs: &Path,
+    variant: RootfsVariant,
 ) -> Result<bool, Error> {
     let Ok(layers) = store.overlay_dirs(resolved) else {
         return Ok(false);
@@ -656,7 +721,7 @@ fn materialize_via_podman_store(
         apply_overlay_layer(Path::new(layer), rootfs)?;
     }
     let config = store.config(resolved)?;
-    finish_materialized_rootfs(cache, rootfs, &config)?;
+    finish_materialized_rootfs(cache, rootfs, &config, variant)?;
     Ok(true)
 }
 
@@ -693,9 +758,17 @@ fn remove_tree(path: &Path) {
 }
 
 /// Materialize a local image input (`oci-dir:`/`docker-archive:`) into the
-/// rootfs cache, keyed by its verified content identity. Verification of
-/// every digest and diff_id happens in `image_source::load_local_image`
-/// before anything is applied; podman is never invoked on this path.
+/// rootfs cache, keyed by its verified content identity; podman is never
+/// invoked on this path.
+///
+/// The cache is checked first. For an OCI layout, finding the identity
+/// reads and verifies only the index, the manifest and the config: the
+/// manifest digest pins every layer, and a ready tree was built from layers
+/// that were verified, so a cache hit reads and hashes no layer bytes. On a
+/// miss, each layer's blob digest, size and diff_id are verified in one read
+/// of the blob ([`crate::app::image_source::PendingLocalImage::verify`])
+/// before anything is applied. A docker archive is verified whole when it
+/// is opened, because its identity comes from scanning the archive.
 ///
 /// Materialization is atomic at cache granularity: layers apply into a
 /// per-identity, per-process staging directory beside the final cache
@@ -708,15 +781,35 @@ fn remove_tree(path: &Path) {
 fn materialize_via_local_source(
     kind: crate::app::image_source::LocalImageKind,
     path: &Path,
+    variant: RootfsVariant,
 ) -> Result<MaterializedRootfs, Error> {
-    let loaded = crate::app::image_source::load_local_image(kind, path)?;
-    let identity = Some(image_from_local_identity(kind, &loaded.identity)?);
-    let cache = local_rootfs_cache_dir(&loaded.identity)?;
+    let pending = crate::app::image_source::open_local_image(kind, path)?;
+    let cache = local_rootfs_cache_dir(&pending.identity(), variant)?;
+    materialize_local_at(
+        kind,
+        pending,
+        &cache,
+        variant,
+        &mut crate::app::image_source::LayerHashCount::default(),
+    )
+}
+
+/// [`materialize_via_local_source`] with the cache directory given, adding
+/// the layer bytes it hashes to `hashed` (none on a cache hit).
+fn materialize_local_at(
+    kind: crate::app::image_source::LocalImageKind,
+    pending: crate::app::image_source::PendingLocalImage,
+    cache: &Path,
+    variant: RootfsVariant,
+    hashed: &mut crate::app::image_source::LayerHashCount,
+) -> Result<MaterializedRootfs, Error> {
+    let image_identity = pending.identity();
+    let identity = Some(image_from_local_identity(kind, &image_identity)?);
     let rootfs = cache.join("rootfs");
-    if ready_marker(&cache).exists() {
+    if ready_marker(cache).exists() {
         tracing::info!(
             "Reusing cached OCI rootfs for {} at {}",
-            loaded.identity,
+            image_identity,
             rootfs.display()
         );
         return Ok(MaterializedRootfs {
@@ -728,15 +821,15 @@ fn materialize_via_local_source(
         .parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| Error::msg("OCI rootfs cache dir has no parent".to_string()))?;
-    std::fs::create_dir_all(&base)
-        .with_context(|| format!("Failed to create rootfs cache dir {}", base.display()))?;
     let key = cache
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    // Clean up staging leftovers on entry: our own earlier staging, and
-    // staging from processes that no longer exist. A live concurrent
-    // materializer's staging (its pid still exists) is left alone.
+    // Clean up staging leftovers first: our own earlier staging, and staging
+    // from processes that no longer exist. A live concurrent materializer's
+    // staging (its pid still exists) is left alone. This runs before
+    // verification, so a miss that is then refused leaves no stale staging
+    // behind either.
     let my_pid = std::process::id();
     if let Ok(entries) = std::fs::read_dir(&base) {
         let prefix = format!("{key}.staging-");
@@ -754,6 +847,10 @@ fn materialize_via_local_source(
             }
         }
     }
+    // A miss: verify every layer before anything is created or applied.
+    let loaded = pending.verify(hashed)?;
+    std::fs::create_dir_all(&base)
+        .with_context(|| format!("Failed to create rootfs cache dir {}", base.display()))?;
     let staging = base.join(format!("{key}.staging-{my_pid}"));
     let staging_rootfs = staging.join("rootfs");
     let apply = (|| -> Result<(), Error> {
@@ -765,7 +862,7 @@ fn materialize_via_local_source(
             )
         })?;
         crate::app::image_source::apply_layers(&loaded, &staging_rootfs)?;
-        finish_materialized_rootfs(&staging, &staging_rootfs, &loaded.config)?;
+        finish_materialized_rootfs(&staging, &staging_rootfs, &loaded.config, variant)?;
         std::fs::write(ready_marker(&staging), loaded.identity.as_bytes())
             .context("Failed to write OCI rootfs readiness marker")?;
         Ok(())
@@ -778,23 +875,23 @@ fn materialize_via_local_source(
     // materializer) wins; an incomplete final entry can only be a leftover
     // from before staging existed, because this path never writes to the
     // final location directly, so it is cleared to unblock the rename.
-    if ready_marker(&cache).exists() {
+    if ready_marker(cache).exists() {
         remove_tree(&staging);
         return Ok(MaterializedRootfs {
             path: rootfs,
             identity,
         });
     }
-    if std::fs::symlink_metadata(&cache).is_ok() {
-        remove_tree(&cache);
+    if std::fs::symlink_metadata(cache).is_ok() {
+        remove_tree(cache);
     }
-    match std::fs::rename(&staging, &cache) {
+    match std::fs::rename(&staging, cache) {
         Ok(()) => Ok(MaterializedRootfs {
             path: rootfs,
             identity,
         }),
         Err(rename_err) => {
-            if ready_marker(&cache).exists() {
+            if ready_marker(cache).exists() {
                 remove_tree(&staging);
                 Ok(MaterializedRootfs {
                     path: rootfs,
@@ -902,6 +999,7 @@ fn finish_materialized_rootfs(
     cache: &Path,
     rootfs: &Path,
     config: &crate::app::podman_store::ImageRunConfig,
+    variant: RootfsVariant,
 ) -> Result<(), Error> {
     if let Ok(meta) = std::fs::symlink_metadata(rootfs)
         && meta.file_type().is_symlink()
@@ -921,6 +1019,34 @@ fn finish_materialized_rootfs(
     for dir in REQUIRED_DIRS {
         ensure_real_dir(rootfs, dir)
             .with_context(|| format!("Failed to create rootfs mount point {dir}"))?;
+    }
+    // The audited tree's `/outbox` mountpoint. An entry the image already
+    // has there, of any kind (lstat, so a broken symlink counts), is the
+    // image's own and is left alone: `hermit run --audit` decides whether it
+    // can mount on it. It is not a required directory, so an image whose
+    // `/outbox` is a file or a symlink still materializes.
+    if variant == RootfsVariant::Audited {
+        let outbox = rootfs.join(OUTBOX_DIR);
+        match std::fs::symlink_metadata(&outbox) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&outbox).with_context(|| {
+                    format!(
+                        "Failed to create the audit mount point {}",
+                        outbox.display()
+                    )
+                })?;
+                // Not left to the host's umask.
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&outbox, std::fs::Permissions::from_mode(0o755))
+                    .with_context(|| format!("Failed to set the mode of {}", outbox.display()))?;
+            }
+            Err(e) => {
+                return Err(
+                    Error::from(e).context(format!("Failed to inspect {}", outbox.display()))
+                );
+            }
+        }
     }
     // Container runtimes provide /etc/hostname; images often omit it. An
     // existing entry of any kind (lstat, so a broken symlink counts) is
@@ -1504,7 +1630,7 @@ mod tests {
     fn local_cache_key_is_domain_separated_from_store_refs() {
         let identity =
             "oci-dir@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let local = local_rootfs_cache_dir(identity).unwrap();
+        let local = local_rootfs_cache_dir(identity, RootfsVariant::Plain).unwrap();
         let store = rootfs_cache_dir(identity).unwrap();
         assert_ne!(
             local, store,
@@ -1512,6 +1638,7 @@ mod tests {
         );
         let other_local = local_rootfs_cache_dir(
             "docker-archive@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            RootfsVariant::Plain,
         )
         .unwrap();
         assert_ne!(local, other_local);
@@ -1564,7 +1691,8 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("sentinel"), b"host").unwrap();
         std::os::unix::fs::symlink(&outside, rootfs.join("etc")).unwrap();
-        let err = finish_materialized_rootfs(&cache, &rootfs, &config).unwrap_err();
+        let err =
+            finish_materialized_rootfs(&cache, &rootfs, &config, RootfsVariant::Plain).unwrap_err();
         assert!(
             format!("{err:#}").contains("symlink"),
             "refusal must name the symlink: {err:#}"
@@ -1586,7 +1714,8 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("null"), b"host-null").unwrap();
         std::os::unix::fs::symlink(&outside, rootfs.join("dev")).unwrap();
-        let err = finish_materialized_rootfs(&cache, &rootfs, &config).unwrap_err();
+        let err =
+            finish_materialized_rootfs(&cache, &rootfs, &config, RootfsVariant::Plain).unwrap_err();
         assert!(format!("{err:#}").contains("symlink"), "{err:#}");
         assert_eq!(
             std::fs::read(outside.join("null")).unwrap(),
@@ -1605,7 +1734,7 @@ mod tests {
         std::fs::write(&sentinel, b"host-secret").unwrap();
         std::os::unix::fs::symlink(&sentinel, rootfs.join(ENV_BASENAME)).unwrap();
         std::os::unix::fs::symlink(&sentinel, rootfs.join(CMD_BASENAME)).unwrap();
-        finish_materialized_rootfs(&cache, &rootfs, &config).unwrap();
+        finish_materialized_rootfs(&cache, &rootfs, &config, RootfsVariant::Plain).unwrap();
         assert_eq!(
             std::fs::read(&sentinel).unwrap(),
             b"host-secret",
@@ -1631,7 +1760,7 @@ mod tests {
     fn finish_on_plain_tree_creates_expected_entries() {
         let tmp = tempfile::TempDir::new().unwrap();
         let (cache, rootfs, config) = finish_fixture(tmp.path());
-        finish_materialized_rootfs(&cache, &rootfs, &config).unwrap();
+        finish_materialized_rootfs(&cache, &rootfs, &config, RootfsVariant::Plain).unwrap();
         for dir in REQUIRED_DIRS {
             assert!(rootfs.join(dir).is_dir(), "{dir}");
         }
@@ -1644,5 +1773,283 @@ mod tests {
             std::fs::read_link(rootfs.join("dev/ptmx")).unwrap(),
             PathBuf::from("pts/ptmx")
         );
+        // The plain tree is the image's: no audit mount point.
+        assert!(
+            std::fs::symlink_metadata(rootfs.join(OUTBOX_DIR)).is_err(),
+            "a plain tree must not gain /{OUTBOX_DIR}"
+        );
+    }
+
+    /// The plain tree's cache key is exactly the key computed before audited
+    /// trees existed (the reference, a NUL, the layout version), so every
+    /// cached plain tree stays valid; the audited tree's key differs from it
+    /// for store and local images alike.
+    #[test]
+    fn the_audited_tree_has_its_own_key_and_the_plain_key_is_unchanged() {
+        let reference = "docker.io/library/busybox@sha256:abc123";
+        let mut keyed = Vec::from(reference.as_bytes());
+        keyed.push(0);
+        keyed.extend_from_slice(ROOTFS_LAYOUT_VERSION.as_bytes());
+        let before = Digest::new(&keyed).to_string();
+        let plain = rootfs_cache_dir_for(reference, RootfsVariant::Plain).unwrap();
+        assert_eq!(plain.file_name().unwrap().to_str().unwrap(), before);
+        assert_eq!(plain, rootfs_cache_dir(reference).unwrap());
+        let audited = rootfs_cache_dir_for(reference, RootfsVariant::Audited).unwrap();
+        assert_ne!(plain, audited);
+        assert_eq!(plain.parent(), audited.parent());
+        let identity =
+            "oci-dir@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_ne!(
+            local_rootfs_cache_dir(identity, RootfsVariant::Plain).unwrap(),
+            local_rootfs_cache_dir(identity, RootfsVariant::Audited).unwrap()
+        );
+    }
+
+    /// An audited tree gains an empty `/outbox` directory, mode 0755, and is
+    /// otherwise finished exactly like a plain one.
+    #[test]
+    fn an_audited_tree_gains_an_empty_outbox() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (cache, rootfs, config) = finish_fixture(tmp.path());
+        finish_materialized_rootfs(&cache, &rootfs, &config, RootfsVariant::Audited).unwrap();
+        let outbox = rootfs.join(OUTBOX_DIR);
+        let meta = std::fs::symlink_metadata(&outbox).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o755);
+        assert_eq!(std::fs::read_dir(&outbox).unwrap().count(), 0);
+        for dir in REQUIRED_DIRS {
+            assert!(rootfs.join(dir).is_dir(), "{dir}");
+        }
+        assert!(rootfs.join("dev/null").is_file());
+    }
+
+    /// An image that ships its own `/outbox` keeps it, whatever it is: a
+    /// directory with content, a file, a symlink, a dangling symlink. None of
+    /// them stops the tree from materializing; `hermit run --audit` decides
+    /// whether it can mount there.
+    #[test]
+    fn an_audited_tree_leaves_the_images_own_outbox_alone() {
+        type Plant = fn(&Path);
+        let cases: [(&str, Plant); 4] = [
+            ("directory with content", |outbox| {
+                std::fs::create_dir(outbox).unwrap();
+                std::fs::write(outbox.join("kept"), b"image bytes").unwrap();
+            }),
+            ("file", |outbox| {
+                std::fs::write(outbox, b"image file").unwrap()
+            }),
+            ("symlink", |outbox| {
+                std::os::unix::fs::symlink("etc", outbox).unwrap()
+            }),
+            ("dangling symlink", |outbox| {
+                std::os::unix::fs::symlink("/nonexistent", outbox).unwrap()
+            }),
+        ];
+        for (what, plant) in cases {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (cache, rootfs, config) = finish_fixture(tmp.path());
+            let outbox = rootfs.join(OUTBOX_DIR);
+            plant(&outbox);
+            let before = std::fs::symlink_metadata(&outbox).unwrap();
+            finish_materialized_rootfs(&cache, &rootfs, &config, RootfsVariant::Audited)
+                .unwrap_or_else(|e| panic!("{what}: {e:#}"));
+            let after = std::fs::symlink_metadata(&outbox).unwrap();
+            assert_eq!(before.file_type(), after.file_type(), "{what}");
+            match what {
+                "directory with content" => {
+                    assert_eq!(std::fs::read(outbox.join("kept")).unwrap(), b"image bytes")
+                }
+                "file" => assert_eq!(std::fs::read(&outbox).unwrap(), b"image file"),
+                "symlink" => {
+                    assert_eq!(std::fs::read_link(&outbox).unwrap(), PathBuf::from("etc"))
+                }
+                _ => assert_eq!(
+                    std::fs::read_link(&outbox).unwrap(),
+                    PathBuf::from("/nonexistent")
+                ),
+            }
+        }
+    }
+
+    /// Open the OCI layout at `dir` and materialize it at `cache`, counting
+    /// the layer bytes hashed.
+    fn materialize_test_layout(
+        dir: &Path,
+        cache: &Path,
+    ) -> (
+        Result<MaterializedRootfs, Error>,
+        crate::app::image_source::LayerHashCount,
+    ) {
+        use crate::app::image_source::LocalImageKind;
+        let pending = crate::app::image_source::open_local_image(LocalImageKind::OciDir, dir)
+            .expect("the test layout's index, manifest and config verify");
+        let mut hashed = crate::app::image_source::LayerHashCount::default();
+        let result = materialize_local_at(
+            LocalImageKind::OciDir,
+            pending,
+            cache,
+            RootfsVariant::Plain,
+            &mut hashed,
+        );
+        (result, hashed)
+    }
+
+    /// A cache hit hashes no layer bytes. The second materialization finds
+    /// the tree the first made, after the layer blobs were removed, so it
+    /// cannot have read them: the manifest digest, which the cache key is,
+    /// pins every layer.
+    #[test]
+    fn an_oci_cache_hit_hashes_no_layer_bytes() {
+        use crate::app::image_source::LayerHashCount;
+        use crate::app::image_source::TestOciFault;
+        use crate::app::image_source::TestOciLayer;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let image = tmp.path().join("image");
+        let layout = crate::app::image_source::write_test_oci_layout(
+            &image,
+            &[TestOciLayer {
+                tar: crate::app::image_source::test_tar(&[("hello.txt", b"hi")]),
+                gzip: true,
+            }],
+            TestOciFault::None,
+        );
+        let cache = tmp.path().join("oci-rootfs").join("key");
+
+        let (built, first) = materialize_test_layout(&image, &cache);
+        let built = built.expect("the first materialization misses and builds the tree");
+        assert_eq!(first.stored, layout.stored_bytes);
+
+        for blob in &layout.blobs {
+            std::fs::remove_file(blob).unwrap();
+        }
+        let (reused, second) = materialize_test_layout(&image, &cache);
+        let reused = reused.expect("a ready tree is reused without the layer blobs");
+        assert_eq!(second, LayerHashCount::default());
+        assert_eq!(reused.path, built.path);
+        assert_eq!(reused.identity, built.identity);
+        assert_eq!(std::fs::read(reused.path.join("hello.txt")).unwrap(), b"hi");
+    }
+
+    /// A miss hashes each stored byte once and each decompressed byte once:
+    /// a gzipped layer's blob and its tar, and an uncompressed layer's blob,
+    /// which is its tar and so needs one digest for both.
+    #[test]
+    fn an_oci_cache_miss_hashes_each_stored_and_decompressed_byte_once() {
+        use crate::app::image_source::LayerHashCount;
+        use crate::app::image_source::TestOciFault;
+        use crate::app::image_source::TestOciLayer;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let image = tmp.path().join("image");
+        let layout = crate::app::image_source::write_test_oci_layout(
+            &image,
+            &[
+                TestOciLayer {
+                    tar: crate::app::image_source::test_tar(&[("gz.txt", &[7u8; 50_000])]),
+                    gzip: true,
+                },
+                TestOciLayer {
+                    tar: crate::app::image_source::test_tar(&[("plain.txt", b"plain")]),
+                    gzip: false,
+                },
+            ],
+            TestOciFault::None,
+        );
+        let cache = tmp.path().join("oci-rootfs").join("key");
+        let (built, hashed) = materialize_test_layout(&image, &cache);
+        let built = built.expect("a whole layout materializes");
+        assert_eq!(
+            hashed,
+            LayerHashCount {
+                stored: layout.stored_bytes,
+                decompressed: layout.gzip_tar_bytes,
+            }
+        );
+        assert_eq!(
+            std::fs::read(built.path.join("gz.txt")).unwrap(),
+            [7u8; 50_000]
+        );
+        assert_eq!(
+            std::fs::read(built.path.join("plain.txt")).unwrap(),
+            b"plain"
+        );
+        assert!(ready_marker(&cache).exists());
+    }
+
+    /// A layer whose blob digest, declared size or diff_id is wrong is
+    /// refused by name, and leaves no ready tree, no tree at all and no
+    /// staging directory: not its own, and not the stale staging an
+    /// interrupted earlier import left. A live concurrent materializer's
+    /// staging is left alone.
+    #[test]
+    fn an_oci_layer_that_fails_verification_leaves_no_ready_tree_and_no_staging() {
+        use crate::app::image_source::TestOciFault;
+        use crate::app::image_source::TestOciLayer;
+        let cases: [(&str, TestOciFault, &str); 3] = [
+            ("blob digest", TestOciFault::None, "digest mismatch"),
+            ("size", TestOciFault::Size(1), "size mismatch"),
+            ("diff_id", TestOciFault::DiffId(0), "diff_id mismatch"),
+        ];
+        for (what, fault, expected) in cases {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let image = tmp.path().join("image");
+            let layout = crate::app::image_source::write_test_oci_layout(
+                &image,
+                &[
+                    TestOciLayer {
+                        tar: crate::app::image_source::test_tar(&[("a.txt", b"a")]),
+                        gzip: true,
+                    },
+                    TestOciLayer {
+                        tar: crate::app::image_source::test_tar(&[("b.txt", b"b")]),
+                        gzip: false,
+                    },
+                ],
+                fault,
+            );
+            if what == "blob digest" {
+                // Same length, different bytes: only the digest can tell.
+                let mut bytes = std::fs::read(&layout.blobs[1]).unwrap();
+                bytes[0] ^= 0xff;
+                std::fs::write(&layout.blobs[1], bytes).unwrap();
+            }
+            let base = tmp.path().join("oci-rootfs");
+            let cache = base.join("key");
+            // An interrupted earlier import whose process is gone (no pid is
+            // 4294967295) left staging; a live concurrent materializer (pid 1
+            // exists) has its own.
+            let stale = base.join("key.staging-4294967295");
+            let live = base.join("key.staging-1");
+            for dir in [&stale, &live] {
+                std::fs::create_dir_all(dir.join("rootfs")).unwrap();
+                std::fs::write(dir.join("rootfs").join("partial"), b"x").unwrap();
+            }
+            let (result, _) = materialize_test_layout(&image, &cache);
+            let err = match result {
+                Ok(_) => panic!("{what}: a faulty layer must be refused"),
+                Err(err) => format!("{err:#}"),
+            };
+            assert!(err.contains(expected), "{what}: {err}");
+            assert!(!ready_marker(&cache).exists(), "{what}: no ready tree");
+            assert!(
+                std::fs::symlink_metadata(&cache).is_err(),
+                "{what}: nothing at the cache path"
+            );
+            let mut staging: Vec<String> = std::fs::read_dir(&base)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .filter(|name| name.contains(".staging-"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            staging.sort();
+            assert_eq!(
+                staging,
+                ["key.staging-1"],
+                "{what}: only the live materializer's staging may remain"
+            );
+        }
     }
 }

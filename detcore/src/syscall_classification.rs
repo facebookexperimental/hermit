@@ -1147,6 +1147,56 @@ pub(crate) const fn is_mount_ns_admin_refused_syscall(sysno: Sysno) -> bool {
     )
 }
 
+/// What `unshare(flags)` answers in the deterministic container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnshareAnswer {
+    /// Nothing to unshare: Linux answers 0 and changes nothing.
+    NoOp,
+    /// A bit no unshare flag uses: Linux's `EINVAL`.
+    Invalid,
+    /// Valid flags that ask to unshare something: the container's named
+    /// refusal, `EPERM` ([`is_mount_ns_admin_refused_syscall`]).
+    Refused,
+}
+
+/// The flags `unshare` takes on Linux: `CLONE_THREAD`, `CLONE_FS`,
+/// `CLONE_SIGHAND`, `CLONE_VM`, `CLONE_FILES`, `CLONE_SYSVSEM`, every
+/// namespace flag (`CLONE_NS_ALL`: cgroup, IPC, mount, network, PID, time,
+/// user, UTS) and `UNSHARE_EMPTY_MNTNS`, as `check_unshare_flags` lists them
+/// (kernel/fork.c:3118-3120 in v7.1.3; values from include/uapi/linux/sched.h
+/// and include/linux/ns/ns_common_types.h:198-210). The mask is an `int`
+/// there, so its complement sign-extends to the `unsigned long` argument and
+/// every bit above 31 is outside it too.
+pub(crate) const UNSHARE_FLAGS: u64 = 0x7e17_0f80;
+
+/// What `unshare(flags)` answers in the deterministic container, in Linux's
+/// order. `ksys_unshare` (kernel/fork.c:3191 in v7.1.3) validates the flags
+/// before anything else (`check_unshare_flags`, :3224), so a bit outside
+/// [`UNSHARE_FLAGS`] is `EINVAL` before any permission is looked at, whatever
+/// else the mask asks. A mask of nothing passes that check and every later
+/// step without changing anything, so Linux answers 0. Valid flags that ask to
+/// unshare something are refused by name, as before
+/// ([`is_mount_ns_admin_refused_syscall`]).
+///
+/// Named residual: `check_unshare_flags` goes on to refuse `CLONE_THREAD`,
+/// `CLONE_SIGHAND` and `CLONE_VM` with `EINVAL` for a process with other
+/// threads or shared handlers (:3128-3139). And for a process sharing
+/// nothing, Linux answers 0 to the flags that unshare no namespace
+/// (`CLONE_THREAD`, `CLONE_FS`, `CLONE_SIGHAND`, `CLONE_VM`, `CLONE_FILES`,
+/// `CLONE_SYSVSEM`). Detcore still refuses all of these with `EPERM`. The
+/// answer is a function of `flags` alone, never forwarded to the host,
+/// identical on every backend (the classification and the dispatch are
+/// Detcore's own) and across `--verify` and record/replay.
+pub(crate) const fn unshare_answer(flags: u64) -> UnshareAnswer {
+    if flags & !UNSHARE_FLAGS != 0 {
+        UnshareAnswer::Invalid
+    } else if flags == 0 {
+        UnshareAnswer::NoOp
+    } else {
+        UnshareAnswer::Refused
+    }
+}
+
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(#787): Deterministic no-op success set.
 /// Credential-setting syscalls (`setuid`/`setgid` and their `re-`, `res-`, and
@@ -3154,6 +3204,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `unshare` validates its flags before it looks at any permission, as
+    /// Linux's `ksys_unshare` does (`check_unshare_flags`, kernel/fork.c:3116
+    /// in v7.1.3): a mask of nothing succeeds, every bit outside the flags
+    /// `unshare` takes is `EINVAL` whatever else the mask asks, and only valid
+    /// flags reach the container's refusal. Every one of the 64 bits is
+    /// checked, alone and beside a namespace flag.
+    #[test]
+    fn unshare_validates_its_flags_before_the_refusal() {
+        // CLONE_THREAD, CLONE_FS, CLONE_SIGHAND, CLONE_VM, CLONE_FILES,
+        // CLONE_SYSVSEM, the eight CLONE_NEW* flags of CLONE_NS_ALL and
+        // UNSHARE_EMPTY_MNTNS, as v7.1.3 include/uapi/linux/sched.h numbers
+        // them.
+        let valid: &[u64] = &[
+            0x0001_0000, // CLONE_THREAD
+            0x0000_0200, // CLONE_FS
+            0x0000_0800, // CLONE_SIGHAND
+            0x0000_0100, // CLONE_VM
+            0x0000_0400, // CLONE_FILES
+            0x0004_0000, // CLONE_SYSVSEM
+            0x0200_0000, // CLONE_NEWCGROUP
+            0x0800_0000, // CLONE_NEWIPC
+            0x0002_0000, // CLONE_NEWNS
+            0x4000_0000, // CLONE_NEWNET
+            0x2000_0000, // CLONE_NEWPID
+            0x0000_0080, // CLONE_NEWTIME
+            0x1000_0000, // CLONE_NEWUSER
+            0x0400_0000, // CLONE_NEWUTS
+            0x0010_0000, // UNSHARE_EMPTY_MNTNS
+        ];
+        assert_eq!(unshare_answer(0), UnshareAnswer::NoOp, "nothing to unshare");
+        for bit in 0..64 {
+            let flag = 1u64 << bit;
+            let expected = if valid.contains(&flag) {
+                UnshareAnswer::Refused
+            } else {
+                UnshareAnswer::Invalid
+            };
+            assert_eq!(unshare_answer(flag), expected, "bit {bit} ({flag:#x})");
+            // Beside a namespace flag: validation comes first.
+            let with_namespace = flag | 0x1000_0000;
+            assert_eq!(
+                unshare_answer(with_namespace),
+                expected,
+                "bit {bit} with CLONE_NEWUSER ({with_namespace:#x})"
+            );
+        }
+        let every_valid_flag = valid.iter().fold(0, |mask, flag| mask | flag);
+        assert_eq!(every_valid_flag, 0x7e17_0f80);
+        assert_eq!(unshare_answer(every_valid_flag), UnshareAnswer::Refused);
+        assert_eq!(unshare_answer(u64::MAX), UnshareAnswer::Invalid);
     }
 
     #[test]

@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 """GitHub Actions adapter for the maintained, source-pinned website builder.
 
 Python keeps this adapter on the existing builder/publisher API. It contains no
@@ -147,6 +153,7 @@ def configuration(path=CONFIG):
             "parent_repository",
             "parent_commit",
             "hermit_commit",
+            "applicable_cell_count",
             "retention",
         }
         or value["schema"] != 2
@@ -439,7 +446,33 @@ def published_registry(scratch):
     selected = run(
         [sys.executable, HELPER, "select-registry", CHECKED_IN, ROOT, previous]
     )
-    return json.loads(selected), previous
+    # The gh-pages commit is returned too, so the publication gate reads the
+    # served summary from the same snapshot as the served registry.
+    return json.loads(selected), previous, pages
+
+
+def served_site_summary(scratch, pages):
+    """The site summary compatibility/latest/ serves at gh-pages commit `pages`."""
+    summary = scratch / "served-site-summary.json.gz"
+    # 12,339,525 bytes at gh-pages 19ae378f on 2026-12-01; run()'s 120 s
+    # default is sized for small reads.  The media type is the plain raw
+    # one: gh passes every response whose Content-Type ends in json through
+    # its control-character sanitizer (go-gh pkg/api/http_client.go,
+    # sanitizerRoundTripper), which fails on gzip bytes ("transform: short
+    # source buffer", run 46726179598).
+    summary.write_bytes(
+        run(
+            [
+                "gh",
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw",
+                f"repos/{DEPLOY_REPOSITORY}/contents/compatibility/latest/data/site-summary.json.gz?ref={pages}",
+            ],
+            timeout=300,
+        )
+    )
+    return summary
 
 
 def updated_registry(previous, pin):
@@ -654,7 +687,11 @@ def rebuild(
         "github_compatibility_archive",
         parent / "ci-hub/compatibility-website/nightly_publication.py",
     )
-    prior, previous_file = published_registry(scratch)
+    prior, previous_file, pages = published_registry(scratch)
+    # Both served inputs of the publication gate come from the same gh-pages
+    # commit, and both are read before the build: a read that fails refuses
+    # in seconds, not after hours of building (run 46726179598).
+    served_summary = served_site_summary(scratch, pages)
     website = builder.build(
         scratch / "builds",
         series_ref=ledger_commit,
@@ -702,6 +739,22 @@ def rebuild(
                 previous_file,
             ]
         )
+        # The publication gate refuses before a release exists, so a broken
+        # build is neither released nor deployed (docs.yml runs the same gate
+        # again before it deploys any registry, fresh or handed off).
+        gate = run(
+            [
+                sys.executable,
+                HELPER,
+                "check-publishable",
+                registry,
+                previous_file,
+                website.path,
+                served_summary,
+                config_path if config_path is not None else CONFIG,
+            ]
+        )
+        print(gate.decode().strip(), file=sys.stderr, flush=True)
         require_sources(parent, config)
         website.recheck()
         registry_asset = publish_release(

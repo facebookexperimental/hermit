@@ -63,6 +63,7 @@ pub(crate) const CONTROLLER_TARGET: &str = "hermit::controller";
 ///
 /// Below are options common to all subcommands.
 #[derive(Debug, Parser, Clone)]
+#[command(group(clap::ArgGroup::new(HOST_OUTPUTS).multiple(true)))]
 pub struct GlobalOpts {
     /// The verbosity level of log output.
     #[clap(short, long, value_name = "LEVEL", env = "HERMIT_LOG")]
@@ -70,7 +71,7 @@ pub struct GlobalOpts {
 
     /// Log to a file instead of the terminal. The path is resolved on the HOST,
     /// exactly like a shell redirect, not inside the container the guest runs in.
-    #[clap(long, value_name = "FILE", env = "HERMIT_LOG_FILE")]
+    #[clap(long, value_name = "FILE", env = "HERMIT_LOG_FILE", group = HOST_OUTPUTS)]
     pub log_file: Option<PathBuf>,
 
     /// Stop the run (exit 123) once hermit's tracing output exceeds SIZE bytes.
@@ -119,12 +120,18 @@ pub struct GlobalOpts {
     /// with `hermit log-diff FILE`, or compare two with `hermit log-diff A B`.
     /// SIZE is a byte count with an optional K/M/G/T suffix in powers of 1024,
     /// at least 4K. The file is SIZE plus 64 bytes.
-    #[clap(long, value_name = "SIZE", value_parser = parse_max_log_bytes, requires = "log_ring_file")]
+    #[clap(
+        long,
+        value_name = "SIZE",
+        value_parser = parse_max_log_bytes,
+        requires = "log_ring_file",
+        group = HOST_OUTPUTS
+    )]
     pub log_ring: Option<u64>,
 
     /// The --log-ring file. Like --log-file it is opened on the HOST, before the
     /// guest's container exists, and replaced if it exists.
-    #[clap(long, value_name = "FILE", requires = "log_ring")]
+    #[clap(long, value_name = "FILE", requires = "log_ring", group = HOST_OUTPUTS)]
     pub log_ring_file: Option<PathBuf>,
 
     /// The --log-ring file, opened in the host's filename namespace (see
@@ -180,6 +187,14 @@ pub struct GlobalOpts {
     #[clap(long, global = true)]
     pub unsafe_ignore_host_seccomp: bool,
 }
+
+/// The clap group of every global option that names, or shapes, a file hermit
+/// writes on the host: hermit opens these before any subcommand runs
+/// (`open_log_file`). The group is the classification: a manifest and an
+/// audited record leave its members out (`manifest::drop_outputs`), and
+/// `hermit reproduce` refuses a record that holds one. A global option that
+/// takes a path must be in it (`every_global_option_that_takes_a_path_is_a_host_output`).
+pub(crate) const HOST_OUTPUTS: &str = "host-outputs";
 
 /// The bound on one log file: HERMIT_LOG_MAX_BYTES (`env`), or `tighter`
 /// where that is smaller. `env` 0 lifts both, as the variable documents.
@@ -433,6 +448,45 @@ impl GlobalOpts {
 
 #[cfg(test)]
 mod tests {
+    /// Every global option whose value is a path is a host output, marked in
+    /// its own clap definition: hermit opens these before any subcommand runs
+    /// (`open_log_file`), so a run config or an audited record that names one
+    /// makes hermit write there. A new path option fails this test until it
+    /// is classified where it is declared.
+    #[test]
+    fn every_global_option_that_takes_a_path_is_a_host_output() {
+        use clap::CommandFactory;
+        let hermit = super::super::Args::command();
+        let outputs = super::super::manifest::global_outputs();
+        for arg in hermit.get_arguments() {
+            let Some(long) = arg.get_long() else {
+                continue;
+            };
+            let takes_path = arg.get_value_parser().type_id()
+                == std::any::TypeId::of::<std::path::PathBuf>()
+                || matches!(
+                    arg.get_value_hint(),
+                    clap::ValueHint::AnyPath
+                        | clap::ValueHint::FilePath
+                        | clap::ValueHint::DirPath
+                        | clap::ValueHint::ExecutablePath
+                )
+                || arg.get_value_names().into_iter().flatten().any(|name| {
+                    ["FILE", "DIR", "PATH"]
+                        .iter()
+                        .any(|word| name.as_str().contains(word))
+                });
+            if takes_path {
+                assert!(
+                    outputs.iter().any(|output| output == long),
+                    "--{long} takes a host path and is not classified: if hermit writes \
+                     it, give it `group = HOST_OUTPUTS`"
+                );
+            }
+        }
+        assert_eq!(outputs, ["log-file", "log-ring", "log-ring-file"]);
+    }
+
     use std::io::Write;
 
     use super::*;

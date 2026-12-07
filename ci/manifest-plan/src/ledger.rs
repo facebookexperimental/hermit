@@ -759,8 +759,8 @@ impl CellEvidenceBinding {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "series-{:x}",
-            Sha256::digest(format!("{{{body}}}").as_bytes())
+            "series-{}",
+            hex::encode(Sha256::digest(format!("{{{body}}}").as_bytes()))
         )
     }
 
@@ -1977,7 +1977,7 @@ impl TestResultsEvidenceV9 {
 
         let population_bytes = serde_json::to_vec(&self.selected)
             .map_err(|error| format!("cannot encode schema 9 selected population: {error}"))?;
-        let population_sha256 = format!("{:x}", Sha256::digest(population_bytes));
+        let population_sha256 = hex::encode(Sha256::digest(population_bytes));
         if !is_lower_hex(&self.population_sha256, 64) || self.population_sha256 != population_sha256
         {
             return Err("schema 9 test_results population_sha256 mismatch".into());
@@ -2138,7 +2138,7 @@ impl TestResultsEvidenceV9 {
                 .ok_or("schema 9 artifact row count overflowed u64")?;
         }
 
-        let digest = format!("{:x}", Sha256::digest(artifact_bytes));
+        let digest = hex::encode(Sha256::digest(artifact_bytes));
         if digest != self.artifact.sha256 {
             return Err("schema 9 test-results artifact sha256 mismatch".into());
         }
@@ -2442,7 +2442,7 @@ mod tests {
             canonical,
             br#"{"schema_version":5,"run_id":null,"started_at":null,"finished_at":null,"host":null,"slot":null,"repo":null,"cwd":null,"profile":null,"selection_mode":null,"commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit_anchored":null,"tree_dirty":false,"result":"pass","exit_code":null,"executed_tests":null,"filtered_tests":null,"coverage":null,"full_coverage":null,"checks":null,"gates_run":null,"gates_expected":null,"failures":null,"dag_jobs":null,"concurrent_validates":null,"known_flaky_failure":null,"solo_rerun_confirmation":null,"real_seconds":null,"user_seconds":null,"sys_seconds":null,"log_file":null,"source":null,"cell_results":null,"gates":[],"a_extension":1,"tree":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","z_extension":2}"#.as_slice()
         );
-        let digest = format!("{:x}", Sha256::digest(&canonical));
+        let digest = hex::encode(Sha256::digest(&canonical));
         assert_eq!(
             digest,
             "e909dc57a7de484727d13d556895ad1afd547c956700987ab1945d2d5fb7bb5d"
@@ -3084,10 +3084,7 @@ mod tests {
             nodes: vec!["test.alpha".into(), "test.beta".into()],
             compatibility: true,
         };
-        let population_sha256 = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&selected).unwrap())
-        );
+        let population_sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&selected).unwrap()));
         serde_json::json!({
             "schema_version": 9,
             "run_id": "run-9",
@@ -3215,7 +3212,7 @@ mod tests {
 
     fn bind_schema9_artifact(value: &mut Value, bytes: &[u8], row_count: u64) {
         value["test_results"]["artifact"]["sha256"] =
-            serde_json::json!(format!("{:x}", Sha256::digest(bytes)));
+            serde_json::json!(hex::encode(Sha256::digest(bytes)));
         value["test_results"]["artifact"]["row_count"] = serde_json::json!(row_count);
     }
 
@@ -3599,10 +3596,10 @@ mod tests {
             nodes: vec!["test.alpha".into(), "test.beta".into()],
             compatibility: false,
         };
-        compatibility_unselected["test_results"]["population_sha256"] = serde_json::json!(format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&unselected_population).unwrap())
-        ));
+        compatibility_unselected["test_results"]["population_sha256"] =
+            serde_json::json!(hex::encode(Sha256::digest(
+                serde_json::to_vec(&unselected_population).unwrap()
+            )));
         bind_schema9_artifact(
             &mut compatibility_unselected,
             &schema9_artifact_bytes(&schema9_artifact_rows()),
@@ -3637,8 +3634,7 @@ mod tests {
         shrunk["executed_tests"] = serde_json::json!(3);
         shrunk["passed_tests"] = serde_json::json!(2);
         shrunk["filtered_tests"] = serde_json::json!(3);
-        shrunk["test_results"]["population_sha256"] = serde_json::json!(format!(
-            "{:x}",
+        shrunk["test_results"]["population_sha256"] = serde_json::json!(hex::encode(
             Sha256::digest(serde_json::to_vec(&shrunk_selected).unwrap())
         ));
         bind_schema9_artifact(&mut shrunk, &bytes, 3);

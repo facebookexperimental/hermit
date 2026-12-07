@@ -14,6 +14,7 @@
 )]
 
 mod cpuinfo_sessions;
+mod fs_ioc_getversion;
 mod ignored_signal_waits;
 mod inode_reuse;
 mod notification_fds;
@@ -1584,8 +1585,21 @@ fn dup_shares_status_flags_but_not_cloexec() {
 
 #[test]
 fn fcntl_advisory_set_lock_succeeds() {
-    det_test_fn_sequential_without_pmu(|| {
-        let path = b"/tmp/detcore-fcntl-lock\0";
+    // One lock file per test process, named before the helper so every guest
+    // repetition opens the same immutable path: TMPDIR (or /tmp), this test
+    // process's pid and a per-process counter. That isolates the fixture from
+    // concurrent test processes on one host; no wall clock reaches the guest.
+    use std::os::unix::ffi::OsStrExt;
+    static NEXT_LOCK_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = NEXT_LOCK_ID.fetch_add(1, Ordering::Relaxed);
+    let mut lock_path = std::env::var_os("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    lock_path.push(format!("detcore-fcntl-lock-{}-{id}", std::process::id()));
+    let path = std::ffi::CString::new(lock_path.as_os_str().as_bytes())
+        .expect("lock path contains no NUL");
+    det_test_fn_sequential_without_pmu(move || {
+        let path = path.as_bytes_with_nul();
         let fd = unsafe {
             libc::open(
                 path.as_ptr().cast(),
@@ -1593,17 +1607,37 @@ fn fcntl_advisory_set_lock_succeeds() {
                 0o600,
             )
         };
-        assert!(fd >= 0);
+        assert!(fd >= 0, "open errno={:?}", nix::errno::Errno::last());
 
         let mut lock: libc::flock = unsafe { std::mem::zeroed() };
         lock.l_type = libc::F_WRLCK as libc::c_short;
         lock.l_whence = libc::SEEK_SET as libc::c_short;
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETLK, &lock) }, 0);
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETLK, &lock) },
+            0,
+            "F_SETLK F_WRLCK errno={:?}",
+            nix::errno::Errno::last()
+        );
 
         lock.l_type = libc::F_UNLCK as libc::c_short;
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETLK, &lock) }, 0);
-        assert_eq!(unsafe { libc::close(fd) }, 0);
-        assert_eq!(unsafe { libc::unlink(path.as_ptr().cast()) }, 0);
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETLK, &lock) },
+            0,
+            "F_SETLK F_UNLCK errno={:?}",
+            nix::errno::Errno::last()
+        );
+        assert_eq!(
+            unsafe { libc::close(fd) },
+            0,
+            "close errno={:?}",
+            nix::errno::Errno::last()
+        );
+        assert_eq!(
+            unsafe { libc::unlink(path.as_ptr().cast()) },
+            0,
+            "unlink errno={:?}",
+            nix::errno::Errno::last()
+        );
     });
 }
 

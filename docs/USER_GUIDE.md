@@ -1680,11 +1680,10 @@ a recording chose by the declarations) or `explicit`;
 its rerun (`hermit run --from`)
 presents the same profile. x86-64-v2 is exactly the psABI level.
 What an older document means by it is told by its version: a
-recording from before the split (recording version 0x1a0, naming
-x86-64-v2 or no profile) replays on the legacy table it recorded
-with, which also advertised AVX, BMI1, HLE, AVX2, BMI2, RTM and
-ADX; a pre-split manifest (schema v1/v2) or saved run config
-(hermit-run-config/v1) likewise reruns on that table, with the
+pre-split manifest (schema v1/v2) or saved run config
+(hermit-run-config/v1) naming x86-64-v2 or no profile reruns on
+the legacy table it ran with, which also advertised AVX, BMI1,
+HLE, AVX2, BMI2, RTM and ADX, with the
 migration recorded in the run's manifest as
 `cpu_profile_migration` and a line in the log saying so. That
 table's public name is `x86-64-v2-legacy`: a manifest or saved
@@ -1699,7 +1698,11 @@ era-mapped profile wins over the environment variable, which
 supplies a value only where neither the document nor the flag
 names one, so overriding a document's era takes the flag. New recordings record the psABI table's digest
 as well as its name, and replay refuses a digest that is not
-this replayer's. The legacy table cannot be recorded onto.
+this replayer's. The legacy table cannot be recorded onto. A
+recording from before the split (recording version 0x1a0)
+replayed on the legacy table only up to recording version
+0x1a1; replay now refuses it by its version, as it refuses every
+recording an older version made.
 
 So software built for x86-64-v3 (CentOS Stream 10's glibc, for example)
 starts wherever v3 can be offered. Where it cannot, its loader prints
@@ -1736,6 +1739,20 @@ run is refused by name (exit 122), and never falls back to v2:
 
 An explicit `--cpu-profile x86-64-v3` is refused in these cases; `auto`
 presents x86-64-v2 instead, unless the program declares x86-64-v3.
+
+One check failure is a measured property of specific Intel host classes, not
+a transient error: on Skylake-SP and Cooper Lake servers (Xeon Gold 6138 and
+Platinum 8321HC measured) and on Sapphire Rapids servers without AMX (Xeon
+Gold 6450C measured), the SSE bit (bit 1) of the XSAVE header a guest reads
+depends on whether the host saved and restored the guest's FPU state since
+the guest last initialized it, even though the register values themselves do
+not change. A guest that executes XSAVE, takes a signal, or reads its own
+xstate can therefore observe host scheduling, which no deterministic run may
+expose, and the ptrace backend cannot intercept those reads. The refusal
+names it: `XINUSE is not stable across a host FPU reload`. On these hosts
+x86-64-v3 is unavailable until a backend that intercepts the XSAVE family
+can present a canonical state image; x86-64-v2 runs, including the `auto`
+fallback, are unaffected.
 
 The guest's CPUID leaf 0xD describes the host's real XSAVE layout, because a
 guest's XSAVE runs on the host. A recording therefore binds those host facts,

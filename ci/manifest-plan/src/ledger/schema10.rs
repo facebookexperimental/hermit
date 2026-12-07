@@ -996,7 +996,7 @@ impl CellArtifactResultV10 {
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

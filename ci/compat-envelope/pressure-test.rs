@@ -9,9 +9,8 @@
 //!
 //! ```cargo
 //! [dependencies]
-//! chrono = "0.4"
 //! csv = "1"
-//! dagrun = { version = "0.15.0", git = "https://github.com/rrnewton/agent-utils.git", rev = "132dd98d1518973ec7d53b0537e53fdb83b62f20" }
+//! dagrun = { version = "0.15.0", git = "https://github.com/rrnewton/agent-utils.git", rev = "ac2403a530f1d51b69d22115baecbc567407b1e1" }
 //! hermit-manifest-plan = { path = "../manifest-plan" }
 //! serde = { version = "1", features = ["derive"] }
 //! serde_json = "1"

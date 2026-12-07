@@ -8,7 +8,7 @@
 //! ```cargo
 //! [dependencies]
 //! serde_json = "1"
-//! chrono = "0.4"
+//! chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 //! ```
 //!
 //! Per-day count of retries by failure class and error-kind signature,
