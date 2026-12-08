@@ -29087,7 +29087,10 @@ fn strict_verified_stdout_of(guest: &Path, guest_args: &[&str]) -> String {
 /// (`Scheduler::unshare_task_check`): EINVAL beside a live thread, 0 alone
 /// and 0 right after a thread was joined (natively that row is racy, EINVAL
 /// in 2 of 8 runs measured on devbig449 while the kernel had not yet
-/// released the thread; Hermit gives Linux's usual 0 every time), and
+/// released the thread; Hermit gives Linux's usual 0 every time), 0 for
+/// `CLONE_VM` once a vfork child (glibc's posix_spawn) has exec'd or exited
+/// (`ThreadTree::mm_shares`; 200 of 200 native runs printed 0, and before,
+/// Detcore refused it by name for the rest of the caller's life), and
 /// EINVAL before EPERM for a caller without CAP_SYS_ADMIN. Strict verify at
 /// bitwise parity, printing what Linux prints.
 #[test]
@@ -29118,6 +29121,9 @@ fn run_ptrace_unshare_of_task_sharing_flags_follows_linux() {
          alone unshare(CLONE_FS): 0\n\
          alone fcntl(kept, F_GETFD): 0\n\
          child status: 0\n\
+         after posix_spawn's exec, unshare(CLONE_VM): 0\n\
+         after a vfork child's exit, unshare(CLONE_VM): 0\n\
+         vfork child status: 0\n\
          without CAP_SYS_ADMIN, unshare(CLONE_NEWUTS|CLONE_THREAD) beside a thread: -1 Invalid argument\n\
          without CAP_SYS_ADMIN, unshare(CLONE_NEWUTS): -1 Operation not permitted\n\
          done\n"

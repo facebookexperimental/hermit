@@ -3838,7 +3838,7 @@
       "disposition": "guest-fixture",
       "path": "tests/c/unshare_task_rows.c",
       "runner": "hermit-cli/tests/cli.rs",
-      "why": "tests/c/unshare_task_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_unshare_of_task_sharing_flags_follows_linux compiles this guest, whose threads unshare CLONE_FILES and CLONE_FS and keep their copies, and which asks CLONE_SYSVSEM, CLONE_THREAD, CLONE_SIGHAND and CLONE_VM beside another thread and alone, and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
+      "why": "tests/c/unshare_task_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_unshare_of_task_sharing_flags_follows_linux compiles this guest, whose threads unshare CLONE_FILES and CLONE_FS and keep their copies, and which asks CLONE_SYSVSEM, CLONE_THREAD, CLONE_SIGHAND and CLONE_VM beside another thread and alone, and CLONE_VM once a vfork child (posix_spawn) has exec'd or exited, and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
     },
     {
       "disposition": "guest-fixture",
