@@ -238,6 +238,19 @@ impl<T: RecordOrReplay> Detcore<T> {
                 kinds_named(plan.flags),
                 error
             );
+            // Linux has implemented unshare since 2.6.16, so ENOSYS from the
+            // performed call means the Linux provider beneath this backend
+            // does not implement it: a named refusal, not a Linux answer
+            // (docs/ARCHITECTURE.md principle 6).
+            if plan.flags != 0 && matches!(error, Error::Errno(Errno::ENOSYS)) {
+                let reason = format!(
+                    "unshare(flags={}): the Linux provider beneath this backend does not implement it (ENOSYS); named refusal, with --allow-unsupported-syscalls the guest receives ENOSYS",
+                    crate::syscalls::namespace_refusal::clone_flag_names(plan.flags)
+                );
+                return Err(self
+                    .refuse_unshare_divergence(guest, Errno::ENOSYS, &reason)
+                    .await);
+            }
             return Ok(());
         }
         if plan.flags & libc::CLONE_NEWPID as u64 != 0 && plan.children_differed {
@@ -362,7 +375,26 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Result<i64, Error> {
         let (sysno, args) = call.into_parts();
         let domain = sysno == Sysno::setdomainname;
-        let result = self.passthrough(guest, call).await?;
+        let result = match self.passthrough(guest, call).await {
+            // Linux always implements both calls, so ENOSYS means the Linux
+            // provider beneath this backend does not: a named refusal
+            // (docs/ARCHITECTURE.md principle 6).
+            Err(Error::Errno(Errno::ENOSYS)) => {
+                let reason = format!(
+                    "{sysno}: the Linux provider beneath this backend does not implement it (ENOSYS); named refusal, with --allow-unsupported-syscalls the guest receives ENOSYS"
+                );
+                detlog!("[dtid {}] {}", guest.thread_state().dettid, reason);
+                let dettid = guest.thread_state().dettid;
+                crate::syscalls::helpers::report_refusal_reason(
+                    self.cfg.panic_on_unsupported_syscalls,
+                    &format!("[dtid {dettid}] {reason}"),
+                );
+                return self
+                    .refuse_unserviceable_operation_because(guest, sysno, Errno::ENOSYS, &reason)
+                    .await;
+            }
+            other => other?,
+        };
         // The kernel copied exactly `len` bytes, at most `__NEW_UTS_LEN`
         // (64), from the guest's buffer before it succeeded.
         let len = args.arg1;
