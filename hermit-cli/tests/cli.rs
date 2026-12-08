@@ -210,6 +210,7 @@ static SETNS_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static UNSHARE_TASK_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLOSE_RANGE_UNSHARE_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static USER_NS_FSID_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static SETNS_REFUSAL_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGKILL_ROBUST_PSHARED_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GUEST_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCESS_SIGNAL_TARGET_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -3582,6 +3583,11 @@ fn sigchld_busy_sibling_guest() -> &'static Path {
 /// `tests/c/unshare_task_rows.c`, built once per test process.
 fn unshare_task_rows_guest() -> &'static Path {
     UNSHARE_TASK_ROWS_GUEST.get_or_init(|| compile_c_guest("unshare_task_rows"))
+}
+
+/// `tests/c/setns_refusal_rows.c`, built once per test process.
+fn setns_refusal_rows_guest() -> &'static Path {
+    SETNS_REFUSAL_ROWS_GUEST.get_or_init(|| compile_c_guest("setns_refusal_rows"))
 }
 
 /// `tests/c/user_ns_fsid_rows.c`, built once per test process.
@@ -28107,6 +28113,77 @@ fn run_ptrace_close_range_unshare_acts_on_the_callers_copy() {
          close_range(3, 3, unknown flag): -1 Invalid argument\n\
          close_range(9, 3, UNSHARE): -1 Invalid argument\n\
          done\n"
+    );
+}
+
+/// tests/c/setns_refusal_rows.c: the setns(2) calls Detcore refuses by name
+/// (`Detcore::handle_setns`): into a user, PID, mount or time namespace
+/// through the nsfs file of its namespace link, and through a pidfd. With
+/// `--allow-unsupported-syscalls` each refusal is logged by its reason and the
+/// guest receives EPERM, while an O_PATH namespace descriptor gets Linux's
+/// EBADF first. Without the flag, under `--strict`, the run stops at the
+/// first refusal with the policy-refusal exit, naming it.
+#[test]
+fn run_ptrace_setns_refuses_by_name_what_it_does_not_model() {
+    let _guard = hermit_run_guard();
+    let guest = setns_refusal_rows_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--allow-unsupported-syscalls",
+        "--",
+        guest,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(
+        stdout(&output),
+        "setns(user, its type): -1 Operation not permitted\n\
+         setns(pid, its type): -1 Operation not permitted\n\
+         setns(mnt, its type): -1 Operation not permitted\n\
+         setns(time, its type): -1 Operation not permitted\n\
+         pidfd_open: ok\n\
+         setns(pidfd, CLONE_NEWUTS): -1 Operation not permitted\n\
+         setns(O_PATH uts, CLONE_NEWUTS): -1 Bad file descriptor\n\
+         done\n"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for reason in [
+        "setns into a user namespace: Detcore does not follow a task's move between user namespaces",
+        "setns into a PID namespace",
+        "setns into a mount namespace: the mount model does not follow",
+        "setns into a time namespace: Detcore's virtual clock is one for the run",
+        "setns through a pidfd",
+    ] {
+        assert!(
+            stderr.contains(reason),
+            "missing refusal {reason:?}:\n{stderr}"
+        );
+    }
+    let strict = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--",
+        guest,
+    ];
+    let output = hermit(&strict);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("setns into a user namespace"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 

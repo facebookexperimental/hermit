@@ -2990,6 +2990,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/setns_refusal_rows.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/setns_refusal_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_setns_refuses_by_name_what_it_does_not_model compiles this guest, which calls setns into a user, PID, mount and time namespace and through a pidfd, and through an O_PATH namespace descriptor, and requires each named refusal's reason on standard error with EPERM for the guest under --allow-unsupported-syscalls, Linux's EBADF for the O_PATH descriptor, and the policy-refusal exit under --strict; it remains a guest fixture because its CLI test checks exact stdout and the refusal messages."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/setns_rows.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/setns_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_setns_enters_namespaces_by_their_nsfs_files compiles this guest, which enters UTS namespaces in turn by their nsfs files, from a child too, gets Linux's EINVAL, EBADF and EPERM rows, and goes back into its first IPC, cgroup and network namespaces, and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output (unshare -Ur natively); it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
