@@ -1010,6 +1010,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "hermit-fetch"
+version = "0.5.8"
+
+[[package]]
+name = "hermit-fetch-core"
+version = "0.5.8"
+dependencies = [
+ "blake3",
+ "serde",
+ "sha1",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "hermit-fetch-https"
+version = "0.5.8"
+
+[[package]]
 name = "hermit-inguest-engine"
 version = "0.5.8"
 dependencies = [
@@ -2243,6 +2264,17 @@ dependencies = [
  "ryu",
  "serde",
  "unsafe-libyaml",
+]
+
+[[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.0",
+ "digest 0.11.3",
 ]
 
 [[package]]

@@ -1,0 +1,19 @@
+[package]
+name = "hermit-fetch-core"
+description = "Pinned-hash fetcher core: fat hashes, lockfile, content-addressed store and streaming multi-hasher for Hermit reproducible builds."
+version = "0.5.8"
+edition = "2024"
+license = "BSD-3-Clause"
+repository = "https://github.com/facebookexperimental/hermit"
+publish = false
+
+[dependencies]
+blake3 = "1.8.6"
+serde = { version = "1.0.219", features = ["derive"] }
+sha1 = "0.11.0"
+sha2 = "0.11"
+thiserror = "2.0.21"
+toml = "0.8.23"
+
+[dev-dependencies]
+tempfile = "3.27.0"

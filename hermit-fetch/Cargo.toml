@@ -1,0 +1,8 @@
+[package]
+name = "hermit-fetch"
+description = "Pinned-hash fetcher binary for Hermit reproducible builds: A1a package skeleton; the fetch and publish CLI lands in A1b."
+version = "0.5.8"
+edition = "2024"
+license = "BSD-3-Clause"
+repository = "https://github.com/facebookexperimental/hermit"
+publish = false
