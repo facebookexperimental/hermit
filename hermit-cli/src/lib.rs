@@ -1352,11 +1352,13 @@ impl std::error::Error for LiteinstInGuestRefusal {}
 /// Refuses, before the guest starts, an in-guest LiteInst run that the runtime
 /// cannot honour or could not monitor.
 ///
-/// - A maximum timeslice. Reverie's in-guest Tool host has no preemption timer:
-///   its `set_timer` refuses with `ENOSYS`, and Detcore treats a failed
-///   `set_timer` as fatal (`.expect("Failed to set timer")`), so the guest
-///   would panic at its first scheduling point. The CLI refuses
-///   `--max-timeslice` earlier; this covers library callers.
+/// - A maximum timeslice, while the backend's capability row says it does not
+///   deliver preemption timer events ([`backend_delivers_preemption_timer`]):
+///   patched LiteInst's `set_timer` refuses with `ENOSYS`, and the trap
+///   route's `set_timer_precise` does, and Detcore treats a failed timer
+///   request as fatal (`.expect("Failed to set timer")`), so the guest would
+///   panic at its first scheduling point. The CLI refuses `--max-timeslice`
+///   earlier, on the same capability; this covers library callers.
 /// - A kernel older than Linux 6.5 ([`in_guest_liteinst_kernel_gap`]).
 /// - A guest program that would run code before, or without, the runtime's
 ///   constructor ([`in_guest_liteinst_program_gap`]).
@@ -1378,7 +1380,9 @@ fn refuse_in_guest_liteinst_run(
 ) -> Result<(), Error> {
     let reason = if let Some(conflict) = in_guest_trap_site_patching_conflict(command, backend) {
         Some(conflict)
-    } else if config.max_timeslice.is_some() {
+    } else if config.max_timeslice.is_some() && !backend_delivers_preemption_timer(backend) {
+        // Keyed on the backend's stated capability, not on its name: a
+        // timeslice needs the preemption timer delivered.
         Some(
             "it cannot deliver Detcore's preemption timer yet (the in-guest Tool host refuses \
              set_timer with ENOSYS), so the run would fail at its first timeslice; pass \
@@ -4145,9 +4149,11 @@ pub fn backend_capabilities(backend: Backend) -> reverie::BackendCapabilities {
         // capabilities stand in, and `run_kvm` refuses the run.
         #[cfg(not(target_arch = "x86_64"))]
         Backend::Kvm => reverie::BackendCapabilities::KVM,
-        // Site patching changes how a syscall reaches the Tool, not what the
-        // Tool host can do, so in-guest-trap has in-guest LiteInst's capabilities.
-        Backend::Liteinst | Backend::InGuestTrap => reverie::BackendCapabilities::LITEINST_IN_GUEST,
+        // Patched sites reach the Tool without trapping, so only the trap
+        // route can keep a paused guest clock and arm its overflow as a timer;
+        // each route has its own row. Today they state the same values.
+        Backend::Liteinst => reverie::BackendCapabilities::LITEINST_IN_GUEST,
+        Backend::InGuestTrap => reverie::BackendCapabilities::LITEINST_IN_GUEST_TRAP,
     }
 }
 
