@@ -233,3 +233,84 @@ fn creating_a_network_link_is_refused_by_name() {
         );
     }
 }
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-X2): TUN/TAP devices refused by name.
+/// Creating a TUN or a TAP device (`TUNSETIFF` on `/dev/net/tun`) in a
+/// network namespace the guest made is refused by name: the kernel gives a
+/// TAP device a random hardware address, and a TUN device, which has none, a
+/// random IPv6 link-local interface identifier (both measured natively: two
+/// runs differ). Under the default fail-closed policy the run stops with the
+/// named reason (exit 122); with `--allow-unsupported-syscalls` the guest's
+/// ioctl fails with EOPNOTSUPP and it runs on.
+#[test]
+fn creating_a_tun_or_tap_device_is_refused_by_name() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("hermit-cli should be inside the repository");
+    let build_root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("tun-device-refusal-{}", std::process::id()));
+    fs::create_dir_all(&build_root).expect("failed to create guest build directory");
+    let guest = build_root.join("network_namespaces");
+    let mut compile = Command::new("cc");
+    compile
+        .args(["-O2", "-Wall", "-Wextra", "-Werror", "-pthread"])
+        .arg(repository.join("hermit-cli/tests/fixtures/network_namespaces.c"))
+        .arg("-o")
+        .arg(&guest);
+    command_output(compile, "network namespace guest compilation");
+
+    for (kind, named) in [("tun", "a TUN device"), ("tap", "a TAP device")] {
+        let mut strict = Command::new("timeout");
+        strict
+            .args(["--kill-after", "5s", "120s"])
+            .arg(env!("CARGO_BIN_EXE_hermit"))
+            .args([
+                "--backend=ptrace",
+                "run",
+                "--strict",
+                detcore_model::config::CANONICAL_TEST_EPOCH_ARG,
+                "--base-env=minimal",
+                "--",
+            ])
+            .arg(&guest)
+            .args(["tundev", kind])
+            .stdin(std::process::Stdio::null());
+        let rendered = format!("{strict:?}");
+        let output = hermit_test::hermit_output(&rendered, &mut strict);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(122),
+            "{kind}: TUNSETIFF must stop a fail-closed run as a policy refusal\n\
+             stdout:\n{}\nstderr:\n{stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            stderr.contains(&format!("ioctl(TUNSETIFF)"))
+                && stderr.contains(&format!("creating or attaching {named}")),
+            "{kind}: the refusal does not name the operation\nstderr:\n{stderr}"
+        );
+
+        let mut allowed = Command::new("timeout");
+        allowed
+            .args(["--kill-after", "5s", "120s"])
+            .arg(env!("CARGO_BIN_EXE_hermit"))
+            .args([
+                "--backend=ptrace",
+                "run",
+                "--allow-unsupported-syscalls",
+                "--base-env=minimal",
+                "--",
+            ])
+            .arg(&guest)
+            .args(["tundev", kind])
+            .stdin(std::process::Stdio::null());
+        let output = command_output(allowed, &format!("{kind} with unsupported calls allowed"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(&format!("tundev {kind}: EOPNOTSUPP")),
+            "{kind}: the guest did not receive EOPNOTSUPP\nstdout:\n{stdout}"
+        );
+    }
+}

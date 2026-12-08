@@ -8,7 +8,7 @@
 
 // What a guest sees of the network namespaces it makes.
 //
-// Usage: network_namespaces two|threads|scm|clone|linkadd [dummy|veth|batch]
+// Usage: network_namespaces two|threads|scm|clone|linkadd [dummy|veth|batch]|tundev [tun|tap]
 //
 // Prints a report whose identities are mapped to labels in first-seen order
 // (namespace links and cookies run-wide; ports, abstract names and netlink
@@ -20,6 +20,8 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/if_tun.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
@@ -589,6 +591,22 @@ static int linkadd(const char *kind) {
   return 0;
 }
 
+// A TUN or TAP device made in a network namespace the guest made: the outcome
+// of TUNSETIFF on /dev/net/tun.
+static int tundev(const char *kind) {
+  if (unshare(CLONE_NEWNET) != 0) die("unshare(CLONE_NEWNET)");
+  int fd = open("/dev/net/tun", O_RDWR);
+  if (fd < 0) die("open /dev/net/tun");
+  struct ifreq r;
+  memset(&r, 0, sizeof r);
+  int tap = strcmp(kind, "tap") == 0;
+  strcpy(r.ifr_name, tap ? "tap0" : "tun0");
+  r.ifr_flags = (tap ? IFF_TAP : IFF_TUN) | IFF_NO_PI;
+  int ret = ioctl(fd, TUNSETIFF, &r) == 0 ? 0 : -errno;
+  printf("tundev %s: %s\n", kind, ret == -EOPNOTSUPP ? "EOPNOTSUPP" : outcome(ret));
+  return 0;
+}
+
 static int pipe_go[2], pipe_done[2];
 
 static void *sibling(void *unused) {
@@ -643,6 +661,7 @@ int main(int argc, char **argv) {
           : strcmp(mode, "scm") == 0   ? scm()
           : strcmp(mode, "clone") == 0 ? clone_mode()
           : strcmp(mode, "linkadd") == 0 ? linkadd(argc > 2 ? argv[2] : "dummy")
+          : strcmp(mode, "tundev") == 0  ? tundev(argc > 2 ? argv[2] : "tun")
                                        : two();
   printf("labels: namespaces=%d cookies=%d\n", ns_links.n, cookies.n);
   return r;
