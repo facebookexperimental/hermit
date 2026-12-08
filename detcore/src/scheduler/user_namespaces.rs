@@ -16,10 +16,9 @@
 //! caller, which must be single-threaded (the flag implies `CLONE_THREAD`),
 //! into a new namespace below its own; Detcore performs it and records it in
 //! the caller's turn, as [`UserNamespaces::enter_new`] of the caller's process
-//! (`syscalls::unshare_namespaces`). `setns` Detcore refuses (EPERM,
-//! `syscall_classification::is_mount_ns_admin_refused_syscall`). So the
-//! record, kept in the creator's clone turn and the unsharer's turn, is
-//! complete. An exec does not change a process's namespace.
+//! (`syscalls::unshare_namespaces`). A `setns` into a user namespace Detcore
+//! refuses by name (`Detcore::handle_setns`). So the record, kept in the
+//! creator's clone turn and the unsharer's turn, is complete. An exec does not change a process's namespace.
 //!
 //! A namespace is named by the number the record gives it when a clone makes
 //! it, never reused; the container's namespace has none. A process's chain is

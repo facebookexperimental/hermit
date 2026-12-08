@@ -324,10 +324,13 @@ unsafe fn initialize_detcore(inputs: InitializationInputs) {
         }
     }
     // Detcore's exit-dependency refusals name only the capability; this
-    // backend adds its name and the alternative.
+    // backend adds its name and the alternative. ptrace is none: its
+    // schedule waits for each child's exit to be published, so it refuses
+    // the same guest (`detcore::exit_dependencies`).
     detcore::exit_dependencies::set_backend_advice(
         "in-guest LiteInst (--backend=liteinst or --backend=in-guest-trap) cannot run this \
-         program; run it with --backend=ptrace.",
+         program, nor can ptrace, which waits for each child's exit to be published; serve \
+         that file system or listener from a process outside the run.",
     );
     // Coord rulings A and D.1: Detcore checks every descriptor that arrives
     // later; this checks the ones the process image starts with. A forked
@@ -337,8 +340,8 @@ unsafe fn initialize_detcore(inputs: InitializationInputs) {
         Ok(Some((fd, what))) => fail(&format!(
             "in-guest LiteInst refuses a guest that starts holding {what} (descriptor {fd}): \
              Hermit holds every guest's turn until an exit completes, and a guest serving that \
-             descriptor could make another guest's exit wait forever; run this program with \
-             --backend=ptrace"
+             descriptor could make another guest's exit wait forever; ptrace refuses it too, so \
+             serve that file system or listener from a process outside the run"
         )),
         Err(error) => fail(&format!(
             "cannot list the descriptors this process started with: {}",

@@ -525,21 +525,50 @@ mod tests {
         // 71 and this one refuse each other. after(71); digest computed at
         // this head.
         (72, "c71cd84b9073f559", "878bf500cb907b38"),
-        // `ChangeFileOwner` carries the kernel's owner as a `KnownOwner` (an
-        // id a guest-made user namespace does not map is unknown to its
-        // caller), `FileOwnerEntry` and its response read the ownership
-        // table's entry, and the digest now covers the ownership table's
-        // payload types in file_owner.rs (`FILE_OWNER_WIRE`), which
-        // `OwnerChange` changed with them. A build at 72 and this one refuse
-        // each other. after(72); digest computed at this head.
-        (73, "f27260b220c4a934", "878bf500cb907b38"),
-        // `OwnerChange::inode` becomes an `Option`: an ownership change no
-        // longer numbers a file, and names no number for a file nothing has
-        // numbered yet (its entry waits, pending, for the file's first
-        // numbering). Bincode encodes the field by position in the
-        // `ChangeFileOwner` response, so a build at 73 and this one refuse
-        // each other. after(73); digest computed at this head.
-        (74, "c2b0c76142f624bd", "878bf500cb907b38"),
+        // Adds `UtsAuthorityOver` and `EnterNamespace` and their responses:
+        // setns(2) through the nsfs files Detcore saw opened
+        // (nested-containers). A build at 72 and this one refuse each
+        // other. after(72); digest computed at this head.
+        (73, "2ec2c8122ad93977", "878bf500cb907b38"),
+        // Adds `PrivateTable` and its response: a task's unshare of its
+        // descriptor table (unshare(CLONE_FILES), close_range with
+        // CLOSE_RANGE_UNSHARE) marks its process's tables private in the lock
+        // ledger. A build at 73 and this one refuse each other. after(73);
+        // digest computed at this head.
+        (74, "46f2d20580ad9d9d", "878bf500cb907b38"),
+        // Brings the guest-mount model's messages, which
+        // `GlobalRequest::GuestMounts` and its response carry boxed, and the
+        // types they carry into the digest (domain 15, `GUEST_MOUNTS_WIRE`):
+        // d687cfa4 had appended `MountRpc::ReserveOverlayTempNames` with the
+        // revision unchanged, since the digest did not read guest_mounts.rs.
+        // Adds `MountRpc::TrackOverlay`, `GuardedWorkDirs`, `OverlayWatches`,
+        // `OverlaysReleased` and `OverlayPresentation`, their answers, and
+        // `DirIdentity` (the review of 98cefe1d, section 2). A build at 74 and
+        // this one refuse each other. after(74); digest computed at this head.
+        (75, "bff2766ec387972a", "878bf500cb907b38"),
+        // Adds `MountOp::CloneMountNs` (a clone with CLONE_NEWNS, committed
+        // as the model's copy of the caller's namespace) and the operands
+        // field of `MountRpc::Reconcile` (the kernel mount IDs of the call's
+        // operands, identified before the reading: a call whose operand the
+        // host detached depends on it). Both are guest-mount messages, which
+        // domain 15 (`GUEST_MOUNTS_WIRE`) covers. A build at 75 and this one
+        // refuse each other. after(75); digest computed at this head.
+        (76, "41e054ef1124e7c3", "878bf500cb907b38"),
+        // Adds `Resources::signal_wake_mask`: the scheduler readies a
+        // signalfd reader or an rt_sigtimedwait waiter at the send that
+        // queues a signal it waits for (nested-containers, the signalfd wake).
+        // A build at 76 and this one refuse each other. after(76); digest
+        // computed at this head.
+        (77, "41e054ef1124e7c3", "5281b09240644c36"),
+        // The ownership table's messages (the review of 98cefe1d, section
+        // 3): `ChangeFileOwner` carries the kernel's owner as a `KnownOwner`
+        // (an id a guest-made user namespace does not map is unknown to its
+        // caller), `FileOwnerEntry` and its response read the table's entry,
+        // `OwnerChange::inode` becomes an `Option` (a change numbers no file),
+        // and the digest covers the ownership table's payload types in
+        // file_owner.rs (domain 16, `FILE_OWNER_WIRE`). A build at 77 and this
+        // one refuse each other. after(77); digest computed at this head.
+        (78, "5ab4f3d2a0cfa858", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
@@ -658,6 +687,24 @@ mod tests {
     /// `procfs_selector_opener` this revision adds.
     const OPEN_FILE_MODEL_WIRE: [&str; 1] = ["struct OpenFileDescription {"];
 
+    /// The guest-mount model's messages, in guest_mounts.rs, which
+    /// `GlobalRequest::GuestMounts` and `GlobalResponse::GuestMounts` carry
+    /// boxed, and every type they carry from there: bincode encodes all of
+    /// them by position. The enums' own digest sees only the boxes, so
+    /// before these were digested a variant appended to `MountRpc`
+    /// (`ReserveOverlayTempNames`, d687cfa4) left the revision unchanged.
+    const GUEST_MOUNTS_WIRE: [&str; 9] = [
+        "pub enum MountRpc {",
+        "pub enum MountReply {",
+        "pub struct KernelMount {",
+        "pub struct KernelTable {",
+        "pub enum WireFileType {",
+        "pub struct WireFact {",
+        "pub enum MountOp {",
+        "pub struct Outcome {",
+        "pub struct DirIdentity {",
+    ];
+
     /// The ownership table's types, in file_owner.rs, that
     /// `GlobalRequest::ChangeFileOwner` and `FileOwnerEntry` and their
     /// responses carry: a file's owner, a caller's known owner, the ids a call
@@ -717,10 +764,11 @@ mod tests {
     /// `source` and `task_stat`, of 2b-3's in `source`, of the SIGALRM
     /// control in `source` (`SIGALRM_CONTROL_WIRE`), of the lock types in
     /// procfs/locks.rs (`PROCFS_LOCKS_WIRE`), of the procfs open file model
-    /// in procfs.rs (`PROCFS_FILE_WIRE`), and of the open file description
-    /// the shared open-file model encodes, in fd.rs (`OPEN_FILE_MODEL_WIRE`):
-    /// their variants, fields, payload types, order and attributes, not
-    /// their documentation.
+    /// in procfs.rs (`PROCFS_FILE_WIRE`), of the open file description
+    /// the shared open-file model encodes, in fd.rs (`OPEN_FILE_MODEL_WIRE`),
+    /// and of the guest-mount model's messages, in guest_mounts.rs
+    /// (`GUEST_MOUNTS_WIRE`): their variants, fields, payload types, order
+    /// and attributes, not their documentation.
     fn definition_digest(
         source: &str,
         payload: &str,
@@ -753,6 +801,7 @@ mod tests {
         let procfs_locks = wire_items(include_str!("procfs/locks.rs"), &PROCFS_LOCKS_WIRE);
         let procfs_file = wire_items(include_str!("procfs.rs"), &PROCFS_FILE_WIRE);
         let open_file_model = wire_items(include_str!("fd.rs"), &OPEN_FILE_MODEL_WIRE);
+        let guest_mounts = wire_items(include_str!("guest_mounts.rs"), &GUEST_MOUNTS_WIRE);
         let file_owner = wire_items(include_str!("file_owner.rs"), &FILE_OWNER_WIRE);
         fnv_domains(&[
             (0, request.as_bytes()),
@@ -767,7 +816,8 @@ mod tests {
             (12, procfs_locks.as_bytes()),
             (13, procfs_file.as_bytes()),
             (14, open_file_model.as_bytes()),
-            (15, file_owner.as_bytes()),
+            (15, guest_mounts.as_bytes()),
+            (16, file_owner.as_bytes()),
         ])
     }
 

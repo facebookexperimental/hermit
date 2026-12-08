@@ -20330,7 +20330,7 @@ impl RunOpts {
             if backend {
                 PlannedMount::backend(mount)
             } else {
-                PlannedMount::hermit(mount)
+                PlannedMount::caller(mount)
             }
         };
         let dev_shm = private_dev_shm(self.dev_shm_covering_targets());
@@ -23141,7 +23141,7 @@ pub(super) fn complete_container_config(
     config.directory_placeholder = identity_sources
         .and_then(IdentityGuard::directory_placeholder)
         .map(Path::to_path_buf);
-    config.container_procfs = identity_sources.is_some();
+    config.in_hermit_container = identity_sources.is_some();
     config.host_input_snapshots = identity_sources
         .map(IdentityGuard::host_input_snapshots)
         .unwrap_or_default();

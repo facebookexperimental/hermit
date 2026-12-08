@@ -8,7 +8,7 @@
 
 // What a guest sees of the network namespaces it makes.
 //
-// Usage: network_namespaces two|threads|scm|clone
+// Usage: network_namespaces two|threads|scm|clone|linkadd [dummy|veth|batch]|tundev [tun|tap]
 //
 // Prints a report whose identities are mapped to labels in first-seen order
 // (namespace links and cookies run-wide; ports, abstract names and netlink
@@ -20,6 +20,8 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/if_tun.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
@@ -480,6 +482,131 @@ static int clone_mode(void) {
   return 0;
 }
 
+// One rtnetlink attribute appended to the message `h` (of capacity `cap`).
+static struct rtattr *add_attr(struct nlmsghdr *h, size_t cap, int type, const void *data,
+                               size_t len) {
+  struct rtattr *a = (struct rtattr *)((char *)h + NLMSG_ALIGN(h->nlmsg_len));
+  if (NLMSG_ALIGN(h->nlmsg_len) + RTA_SPACE(len) > cap) die("netlink message too long");
+  a->rta_type = type;
+  a->rta_len = RTA_LENGTH(len);
+  if (len) {
+    if (data)
+      memcpy(RTA_DATA(a), data, len);
+    else
+      memset(RTA_DATA(a), 0, len);
+  }
+  h->nlmsg_len = NLMSG_ALIGN(h->nlmsg_len) + RTA_SPACE(len);
+  return a;
+}
+
+static void end_nest(struct nlmsghdr *h, struct rtattr *nest) {
+  nest->rta_len = (char *)h + h->nlmsg_len - (char *)nest;
+}
+
+struct link_request {
+  struct nlmsghdr h;
+  struct ifinfomsg i;
+  char attrs[512];
+};
+
+static void build_link_add(struct link_request *req, const char *name, const char *kind,
+                           const char *peer);
+
+// `ip link add NAME type KIND [peer name PEER]` as one RTM_NEWLINK request:
+// 0 when the kernel created the link, or -errno from the send or the ack.
+// With `batched`, the request is the second datagram of a sendmmsg batch whose
+// first is a link dump request.
+static int link_add_send(const char *name, const char *kind, const char *peer, int batched) {
+  int fd = nl_socket();
+  struct link_request req;
+  build_link_add(&req, name, kind, peer);
+  if (batched) {
+    struct {
+      struct nlmsghdr h;
+      struct ifinfomsg i;
+    } dump = {.h = {.nlmsg_len = sizeof dump,
+                    .nlmsg_type = RTM_GETLINK,
+                    .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP,
+                    .nlmsg_seq = 2},
+              .i = {.ifi_family = AF_UNSPEC}};
+    struct iovec iov[2] = {{&dump, sizeof dump}, {&req, req.h.nlmsg_len}};
+    struct mmsghdr msgs[2];
+    memset(msgs, 0, sizeof msgs);
+    msgs[0].msg_hdr.msg_iov = &iov[0];
+    msgs[0].msg_hdr.msg_iovlen = 1;
+    msgs[1].msg_hdr.msg_iov = &iov[1];
+    msgs[1].msg_hdr.msg_iovlen = 1;
+    int sent = sendmmsg(fd, msgs, 2, 0);
+    int e = errno;
+    close(fd);
+    if (sent < 0) return -e;
+    return sent == 2 ? 0 : -EIO;
+  }
+  if (send(fd, &req, req.h.nlmsg_len, 0) < 0) {
+    int e = errno;
+    close(fd);
+    return -e;
+  }
+  char buf[4096];
+  ssize_t n = recv(fd, buf, sizeof buf, 0);
+  close(fd);
+  if (n < 0) return -errno;
+  struct nlmsghdr *h = (struct nlmsghdr *)buf;
+  if (!NLMSG_OK(h, n) || h->nlmsg_type != NLMSG_ERROR) return -EPROTO;
+  return ((struct nlmsgerr *)NLMSG_DATA(h))->error;
+}
+
+static void build_link_add(struct link_request *req_out, const char *name, const char *kind,
+                           const char *peer) {
+  struct link_request req;
+  memset(&req, 0, sizeof req);
+  req.h.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+  req.h.nlmsg_type = RTM_NEWLINK;
+  req.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK;
+  req.h.nlmsg_seq = 1;
+  req.i.ifi_family = AF_UNSPEC;
+  add_attr(&req.h, sizeof req, IFLA_IFNAME, name, strlen(name) + 1);
+  struct rtattr *info = add_attr(&req.h, sizeof req, IFLA_LINKINFO, NULL, 0);
+  add_attr(&req.h, sizeof req, IFLA_INFO_KIND, kind, strlen(kind));
+  if (peer) {
+    struct rtattr *data = add_attr(&req.h, sizeof req, IFLA_INFO_DATA, NULL, 0);
+    struct rtattr *peer_info = add_attr(&req.h, sizeof req, 1 /* VETH_INFO_PEER */, NULL,
+                                        sizeof(struct ifinfomsg));
+    add_attr(&req.h, sizeof req, IFLA_IFNAME, peer, strlen(peer) + 1);
+    end_nest(&req.h, peer_info);
+    end_nest(&req.h, data);
+  }
+  end_nest(&req.h, info);
+  *req_out = req;
+}
+
+// Creating a dummy link, or a veth pair, in a network namespace the guest made;
+// `batch` sends the dummy's request behind a dump request in one sendmmsg.
+static int linkadd(const char *kind) {
+  if (unshare(CLONE_NEWNET) != 0) die("unshare(CLONE_NEWNET)");
+  int r = strcmp(kind, "veth") == 0    ? link_add_send("v0", "veth", "v1", 0)
+          : strcmp(kind, "batch") == 0 ? link_add_send("d0", "dummy", NULL, 1)
+                                       : link_add_send("d0", kind, NULL, 0);
+  printf("linkadd %s: %s\n", kind, r == -EOPNOTSUPP ? "EOPNOTSUPP" : outcome(r));
+  return 0;
+}
+
+// A TUN or TAP device made in a network namespace the guest made: the outcome
+// of TUNSETIFF on /dev/net/tun.
+static int tundev(const char *kind) {
+  if (unshare(CLONE_NEWNET) != 0) die("unshare(CLONE_NEWNET)");
+  int fd = open("/dev/net/tun", O_RDWR);
+  if (fd < 0) die("open /dev/net/tun");
+  struct ifreq r;
+  memset(&r, 0, sizeof r);
+  int tap = strcmp(kind, "tap") == 0;
+  strcpy(r.ifr_name, tap ? "tap0" : "tun0");
+  r.ifr_flags = (tap ? IFF_TAP : IFF_TUN) | IFF_NO_PI;
+  int ret = ioctl(fd, TUNSETIFF, &r) == 0 ? 0 : -errno;
+  printf("tundev %s: %s\n", kind, ret == -EOPNOTSUPP ? "EOPNOTSUPP" : outcome(ret));
+  return 0;
+}
+
 static int pipe_go[2], pipe_done[2];
 
 static void *sibling(void *unused) {
@@ -533,6 +660,8 @@ int main(int argc, char **argv) {
   int r = strcmp(mode, "threads") == 0 ? threads()
           : strcmp(mode, "scm") == 0   ? scm()
           : strcmp(mode, "clone") == 0 ? clone_mode()
+          : strcmp(mode, "linkadd") == 0 ? linkadd(argc > 2 ? argv[2] : "dummy")
+          : strcmp(mode, "tundev") == 0  ? tundev(argc > 2 ? argv[2] : "tun")
                                        : two();
   printf("labels: namespaces=%d cookies=%d\n", ns_links.n, cookies.n);
   return r;

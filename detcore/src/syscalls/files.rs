@@ -5106,6 +5106,11 @@ impl<T: RecordOrReplay> Detcore<T> {
                 detfd.procfs_drop_schedstat_snapshot_for_read_at(position as u64)
             })?;
         }
+        // A UTS name shows the record anew at every read
+        // (`ProcfsFile::drop_snapshot_formatted_at_every_read`).
+        guest.thread_state().with_detfd(fd, |detfd| {
+            detfd.procfs_drop_snapshot_formatted_at_every_read()
+        })?;
         // A refusal recorded by an earlier read of this description
         // refuses this read too, before any bytes are taken.
         self.procfs_sanitize_refusal_gate(guest, fd).await?;
@@ -8472,6 +8477,18 @@ impl<T: RecordOrReplay> Detcore<T> {
                 // and every step below follows the type decided there.
                 let (fd_type, host_stat) =
                     self.add_opened_fd(guest, fd, call.flags(), fd_type).await?;
+                // AUTONOMOUS-BOT-IMPLEMENTED
+                // An nsfs file opened by a namespace link names the namespace
+                // the link shows now, which `setns` through it enters
+                // (`Detcore::handle_setns`).
+                if crate::syscalls::namespace::is_namespace_link_spelling(&procfs_spelling) {
+                    let target = Box::pin(self.nsfs_target_of(guest, &procfs_spelling)).await;
+                    if target.is_some() {
+                        let _ = guest
+                            .thread_state()
+                            .with_detfd(fd, |detfd| detfd.set_nsfs_target(target));
+                    }
+                }
                 // A file in the property area the snapshot does not hold,
                 // which this open reached live: one made after the snapshot.
                 let live_read = match property_unknown.take() {
@@ -9602,9 +9619,15 @@ impl<T: RecordOrReplay> Detcore<T> {
     ///
     /// The pinned Reverie revision exposes close_range as `Syscall::Other`. The
     /// common flags=0 operation cannot block and is deterministic for the
-    /// process-local descriptor table. CLOSE_RANGE_UNSHARE and
-    /// CLOSE_RANGE_CLOEXEC need separate shared-table modeling, so return ENOSYS
-    /// for nonzero flags rather than letting strict execution silently diverge.
+    /// process-local descriptor table. `CLOSE_RANGE_CLOEXEC` marks the range
+    /// close-on-exec instead (`__range_cloexec`). `CLOSE_RANGE_UNSHARE` first
+    /// gives a caller whose table another task shares a copy of its own
+    /// (`dup_fd`, fs/file.c `close_range`), and the close or the marking acts
+    /// on that copy alone: Detcore's record copies the table the same way once
+    /// the call succeeded (`Detcore::unshare_descriptor_table`), then mirrors
+    /// the close or the marking on the copy. The kernel performs every form,
+    /// and answers Linux's checks (`EINVAL` for an unknown flag or `first >
+    /// last`) before anything is unshared.
     pub async fn handle_close_range<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -9623,15 +9646,31 @@ impl<T: RecordOrReplay> Detcore<T> {
         // the interval first (`EINVAL`), which the performed call answers.
         // Container runtimes use it before exec (crun's
         // `mark_or_close_fds_ge_than`), falling back to listing
-        // `/proc/self/fd` otherwise. CLOSE_RANGE_UNSHARE stays a
-        // feature-absence ENOSYS: Detcore would have to split the table.
+        // `/proc/self/fd` otherwise.
+        const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
         const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+        // Linux's checks come before anything is unshared or closed; the
+        // performed call answers them, and nothing changes.
+        if flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 || first > last {
+            return self
+                .record_or_replay(guest, call)
+                .await
+                .map_err(Error::from);
+        }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-unshare-files): close_range with
+        // CLOSE_RANGE_UNSHARE, the caller's table copied first as the kernel
+        // copies it.
+        let unshare = flags & CLOSE_RANGE_UNSHARE != 0;
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(nested-containers-s2): close_range with
         // CLOSE_RANGE_CLOEXEC, performed by the kernel, records followed.
-        if flags == CLOSE_RANGE_CLOEXEC {
+        if flags & CLOSE_RANGE_CLOEXEC != 0 {
             let result = self.record_or_replay(guest, call).await;
             if result.is_ok() {
+                if unshare {
+                    self.unshare_descriptor_table(guest).await;
+                }
                 for fd in guest.thread_state().descriptors_in_range(first, last) {
                     if !guest.thread_state().set_unmodelled_cloexec(fd, true) {
                         let _ = guest
@@ -9641,9 +9680,6 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
             }
             return result.map_err(Error::from);
-        }
-        if flags != 0 {
-            return Err(Errno::ENOSYS.into());
         }
         if first <= last
             && let Some(refusal) = self
@@ -9665,13 +9701,30 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             return refusal;
         }
-        let channel_ends = self.pipe_channel_ends_in(guest, first, last);
+        // With CLOSE_RANGE_UNSHARE, a table another task shares keeps every
+        // descriptor the call closes in the caller's copy: closing a channel
+        // end there readies nothing for its peer.
+        let copies = unshare
+            && guest
+                .thread_state()
+                .file_metadata
+                .lock()
+                .unwrap()
+                .may_be_shared();
+        let channel_ends = if copies {
+            Vec::new()
+        } else {
+            self.pipe_channel_ends_in(guest, first, last)
+        };
         let lock_tracked = match range {
             Some(range) => self.lock_tracked_descriptions(guest, range),
             None => Vec::new(),
         };
         let result = self.record_or_replay(guest, call).await;
         if result.is_ok() {
+            if unshare {
+                self.unshare_descriptor_table(guest).await;
+            }
             let released = guest.thread_state_mut().remove_fd_range(first, last);
             for open_file_id in released {
                 self.release_port_for_open_file(guest, open_file_id).await;
@@ -12247,7 +12300,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         &self,
         guest: &mut G,
         fd: RawFd,
-    ) -> Result<Option<Vec<u8>>, Errno> {
+    ) -> Result<Option<Vec<u8>>, Error> {
         let (rendering, task) = guest.thread_state().with_detfd(fd, |detfd| {
             (
                 detfd.procfs_mount_table_rendering(),
@@ -12260,13 +12313,22 @@ impl<T: RecordOrReplay> Detcore<T> {
         let task = task.map_or(guest.thread_state().dettid, |task| {
             crate::types::DetTid::from_raw(task.thread.unwrap_or(task.process))
         });
-        Ok(self
+        match self
             .modeled_mount_table(
                 guest,
                 task,
                 rendering == crate::procfs::MountTableRendering::Mounts,
             )
-            .await)
+            .await
+        {
+            Ok(table) => Ok(table),
+            // The model holds the task's namespace but cannot place its root:
+            // refused by name through the unsupported-operation policy, as a
+            // rendered `smaps` it cannot describe is (`refuse_address_space_file`).
+            Err(reason) => Err(self
+                .refuse_address_space_file(guest, format!("its mount table: {reason}"))
+                .await),
+        }
     }
 
     /// The runtime of `thread`, its user plus system time, where it is the
@@ -12553,10 +12615,13 @@ impl<T: RecordOrReplay> Detcore<T> {
             None
         };
         // A task's `schedstat` shows the runtime anew at a read at 0
-        // (`ProcfsFile::drop_schedstat_snapshot_for_read_at`).
+        // (`ProcfsFile::drop_schedstat_snapshot_for_read_at`), and a UTS name
+        // the record at every read
+        // (`ProcfsFile::drop_snapshot_formatted_at_every_read`).
         guest.thread_state().with_detfd(call.fd(), |detfd| {
             let cursor = detfd.procfs_position().map_or(0, |(offset, _)| offset);
-            detfd.procfs_drop_schedstat_snapshot_for_read_at(cursor as u64)
+            detfd.procfs_drop_schedstat_snapshot_for_read_at(cursor as u64);
+            detfd.procfs_drop_snapshot_formatted_at_every_read();
         })?;
         // A refusal recorded by an earlier read of this description
         // refuses this read too, before any bytes are taken.
@@ -12951,9 +13016,12 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         }
         // A task's `schedstat` shows the runtime anew at a read at 0
-        // (`ProcfsFile::drop_schedstat_snapshot_for_read_at`).
+        // (`ProcfsFile::drop_schedstat_snapshot_for_read_at`), and a UTS name
+        // the record at every read
+        // (`ProcfsFile::drop_snapshot_formatted_at_every_read`).
         guest.thread_state().with_detfd(call.fd(), |detfd| {
-            detfd.procfs_drop_schedstat_snapshot_for_read_at(offset as u64)
+            detfd.procfs_drop_schedstat_snapshot_for_read_at(offset as u64);
+            detfd.procfs_drop_snapshot_formatted_at_every_read();
         })?;
         // A refusal recorded by an earlier read of this description
         // refuses this read too, before any bytes are taken.
@@ -13716,6 +13784,17 @@ impl<T: RecordOrReplay> Detcore<T> {
         ) {
             return refusal;
         }
+        if let Some(refusal) = self
+            .link_creation_refusal(
+                guest,
+                call.fd(),
+                Sysno::write,
+                &[vec![(call.buf().map_or(0, |buf| buf.as_raw()), call.len())]],
+            )
+            .await
+        {
+            return refusal;
+        }
 
         if call.len() > 0 {
             self.fifo_polls_if_a_guest_holds_its_peer(guest, call.fd(), FifoPeer::Reader)
@@ -13959,6 +14038,19 @@ impl<T: RecordOrReplay> Detcore<T> {
                 return refusal;
             }
         }
+        if self.netlink_route_fd(guest, call.fd()) {
+            let segments = Self::read_iov_segments(
+                guest,
+                call.iov().map(|iov| iov.as_raw()).unwrap_or(0),
+                call.len(),
+            )?;
+            if let Some(refusal) = self
+                .link_creation_refusal(guest, call.fd(), Sysno::writev, &[segments])
+                .await
+            {
+                return refusal;
+            }
+        }
 
         self.fifo_polls_if_a_guest_holds_its_peer(guest, call.fd(), FifoPeer::Reader)
             .await;
@@ -14111,12 +14203,30 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .refuse_unserviceable_operation(guest, sysno, Errno::ENOSYS)
                 .await;
         }
+        // A signalfd `handle_signalfd4` made physically nonblocking: a
+        // logically blocking read waits in Detcore's turns and a logically
+        // nonblocking one is made once, as `read`'s
+        // (`execute_nonblockable_fd_syscall`); one made on a physically
+        // blocking descriptor (record/replay's) is the kernel's one call.
+        let polled = guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.physically_nonblocking())
+            .unwrap_or(false);
         loop {
             let before =
                 crate::syscalls::signal::capture_signalfd_buffer(guest, &extents, usize::MAX);
-            let result = self
-                .record_or_replay_preserving_tool_errors(guest, call)
-                .await;
+            let result = match call.into() {
+                Syscall::Readv(readv) if polled => {
+                    self.execute_nonblockable_fd_syscall(guest, readv).await
+                }
+                Syscall::Preadv2(preadv2) if polled => {
+                    self.execute_nonblockable_fd_syscall(guest, preadv2).await
+                }
+                _ => {
+                    self.record_or_replay_preserving_tool_errors(guest, call)
+                        .await
+                }
+            };
             match result {
                 Ok(read) if read > 0 => {
                     let Some(kept) = self
@@ -14440,6 +14550,11 @@ impl<T: RecordOrReplay> Detcore<T> {
                 rng_output,
             )
             .await
+        } else if fd_type == FdType::Signalfd && physically_nonblocking {
+            // Where no child-exit ledger reconciles the records, a signalfd
+            // `handle_signalfd4` made physically nonblocking reads as `read`'s
+            // does: a logically blocking read waits in Detcore's turns.
+            self.execute_nonblockable_fd_syscall(guest, call).await
         } else if fd_type == FdType::Inotify {
             // As `read`: a blocking readv with nothing queued waits in
             // Detcore's turns, never in the kernel holding this thread's turn
@@ -14675,6 +14790,11 @@ impl<T: RecordOrReplay> Detcore<T> {
                 rng_output,
             )
             .await
+        } else if detfd.ty() == FdType::Signalfd && offset == -1 && detfd.physically_nonblocking() {
+            // As `readv` of such a signalfd where no child-exit ledger
+            // reconciles its records: a logically blocking read waits in
+            // Detcore's turns.
+            self.execute_nonblockable_fd_syscall(guest, call).await
         } else if detfd.ty() == FdType::Inotify && offset == -1 {
             // At the current offset (-1) an inotify descriptor reads as
             // `readv` does (`do_preadv2` calls `do_readv`), so its rename
@@ -15941,9 +16061,10 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// still recorded and replayed, with the kernel given `flags | O_NONBLOCK`
     /// in record and the recorded result returned in replay; a FIONBIO returns
     /// before `record_or_replay`, so neither phase records or applies it. Other
-    /// sockets, eventfds and inotify instances stay external in record/replay
-    /// (`handle_eventfd2` and `handle_inotify_init1` make those two physically
-    /// nonblocking only outside it). A pipe whose
+    /// sockets, eventfds, inotify instances and signalfds stay external in
+    /// record/replay (`handle_eventfd2`, `handle_inotify_init1` and
+    /// `handle_signalfd4` make those three physically nonblocking only outside
+    /// it). A pipe whose
     /// physical O_NONBLOCK came from the guest rather than from Detcore is also
     /// kept nonblocking; in record/replay the only such pipes are `pipe2` pipes,
     /// which Detcore has already made nonblocking.
@@ -15961,7 +16082,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                 FdType::Socket if internal_socket => {
                     !self.cfg.recordreplay_modes || physically_nonblocking
                 }
-                FdType::Socket | FdType::Eventfd | FdType::Inotify => !self.cfg.recordreplay_modes,
+                FdType::Socket | FdType::Eventfd | FdType::Inotify | FdType::Signalfd => {
+                    !self.cfg.recordreplay_modes
+                }
                 _ => false,
             }
     }
@@ -16394,7 +16517,14 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         probe: syscalls::Fcntl,
     ) -> Result<i64, Error> {
-        self.await_granted_exit_teardowns(guest).await;
+        self.await_granted_exit_teardowns(
+            guest,
+            "a waiting record lock's try (fcntl F_SETLKW, F_SETLKW64 or F_OFD_SETLKW) was made \
+             before the host had torn down every process whose exit the schedule granted: the \
+             backend did not report the teardown in time, so the try's answer may follow the \
+             host's timing",
+        )
+        .await;
         self.record_or_replay_preserving_tool_errors(guest, probe)
             .await
     }
@@ -16411,30 +16541,30 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// never which turn is next. A backend that reports no teardown (DBT,
     /// SaBRe, whose scheduler holds every turn until a physical exit itself)
     /// is not waited for: a named limitation. After
-    /// `flock_model::TEARDOWN_BACKSTOP` the wait ends with a determinism loss
-    /// by name, and the try is made anyway.
-    async fn await_granted_exit_teardowns<G: Guest<Self>>(&self, guest: &mut G) {
+    /// `flock_model::TEARDOWN_BACKSTOP` the wait ends with the determinism
+    /// loss `loss` by name, and the caller goes on anyway. Whether every
+    /// teardown was seen reported: `false` after the backstop, and on a
+    /// backend that reports none.
+    pub(crate) async fn await_granted_exit_teardowns<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        loss: &str,
+    ) -> bool {
         let backend = &self.cfg.backend;
         let reported = crate::scheduler::child_exit_publication(backend).is_ok()
             || backend.process_exits_complete_asynchronously;
         if !reported {
-            return;
+            return false;
         }
         let in_guest = backend.tool_shares_guest_descriptor_table
             || backend.runs_guest_code_between_injections;
         let started = std::time::Instant::now();
         let mut polls: u64 = 0;
+        let mut reported_all = true;
         while crate::tool_global::exit_teardowns_pending(guest).await {
             if started.elapsed() >= flock_model::TEARDOWN_BACKSTOP {
-                crate::tool_global::report_determinism_loss(
-                    guest,
-                    "a waiting record lock's try (fcntl F_SETLKW, F_SETLKW64 or F_OFD_SETLKW) \
-                     was made before the host had torn down every process whose exit the \
-                     schedule granted: the backend did not report the teardown in time, so \
-                     the try's answer may follow the host's timing"
-                        .to_owned(),
-                )
-                .await;
+                crate::tool_global::report_determinism_loss(guest, loss.to_owned()).await;
+                reported_all = false;
                 break;
             }
             polls += 1;
@@ -16450,11 +16580,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         if polls > 0 {
             // Host time, at debug level only: no INFO record may carry it.
             tracing::debug!(
-                "[detcore] a waiting record lock's try waited {:?} ({polls} poll(s)) for the host \
-                 teardown of granted exits",
+                "[detcore] a wait for the host teardown of granted exits took {:?} ({polls} \
+                 poll(s))",
                 started.elapsed()
             );
         }
+        reported_all
     }
 
     /// The guest's own `F_SETLEASE` through `fd` succeeded, leaving its open
@@ -18240,6 +18371,73 @@ impl<T: RecordOrReplay> Detcore<T> {
         if let Some((arming, owner)) = self.ioctl_producer_arming(guest, call) {
             self.refuse_host_timed_producer(guest, fd, arming, owner)
                 .await?;
+        }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-X2): bridge creation refused by
+        // name, as rtnetlink link creation is (`Detcore::link_creation_refusal`):
+        // the kernel gives a new bridge a random hardware address.
+        const SIOCBRADDBR: u32 = 0x89a0;
+        if command == SIOCBRADDBR {
+            let reason = format!(
+                "ioctl(SIOCBRADDBR) on fd {fd}: creating a network bridge is not supported: the \
+                 kernel would give it a random hardware address, which Hermit does not \
+                 determinize (named refusal; with --allow-unsupported-syscalls the guest \
+                 receives EOPNOTSUPP)"
+            );
+            let dettid = guest.thread_state().dettid;
+            crate::syscalls::helpers::report_refusal_reason(
+                self.cfg.panic_on_unsupported_syscalls,
+                &format!("[dtid {dettid}] {reason}"),
+            );
+            return self
+                .refuse_unserviceable_operation_because(
+                    guest,
+                    syscalls::Sysno::ioctl,
+                    Errno::EOPNOTSUPP,
+                    &reason,
+                )
+                .await;
+        }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-X2): TUN/TAP devices refused by
+        // name: a TAP device gets a random hardware address and a TUN device a
+        // random IPv6 link-local interface identifier (both measured).
+        const TUNSETIFF: u32 = 0x4004_54ca;
+        if command == TUNSETIFF {
+            // `struct ifreq`: the name (IFNAMSIZ bytes), then `ifr_flags`.
+            const IFF_TUN: i16 = 0x0001;
+            const IFF_TAP: i16 = 0x0002;
+            let flags = AddrMut::<i16>::from_raw(args.arg2 + libc::IFNAMSIZ)
+                .and_then(|address| guest.memory().read_value(address).ok());
+            let what = match flags {
+                Some(flags) if flags & IFF_TAP != 0 => {
+                    "a TAP device: the kernel would give it a random hardware address, and an \
+                     IPv6 link-local address derived from it"
+                }
+                Some(flags) if flags & IFF_TUN != 0 => {
+                    "a TUN device: the kernel would give it a random IPv6 link-local interface \
+                     identifier"
+                }
+                _ => "a TUN or TAP device: the kernel would give it random link identifiers",
+            };
+            let reason = format!(
+                "ioctl(TUNSETIFF) on fd {fd}: creating or attaching {what}, which Hermit does not \
+                 determinize (named refusal; with --allow-unsupported-syscalls the guest receives \
+                 EOPNOTSUPP)"
+            );
+            let dettid = guest.thread_state().dettid;
+            crate::syscalls::helpers::report_refusal_reason(
+                self.cfg.panic_on_unsupported_syscalls,
+                &format!("[dtid {dettid}] {reason}"),
+            );
+            return self
+                .refuse_unserviceable_operation_because(
+                    guest,
+                    syscalls::Sysno::ioctl,
+                    Errno::EOPNOTSUPP,
+                    &reason,
+                )
+                .await;
         }
         // Before anything else, so a refused call has no other effect.
         let (call, _owner_copy) = self.screen_ioctl_owner(guest, call).await?;
@@ -21487,7 +21685,27 @@ impl<T: RecordOrReplay> Detcore<T> {
             let pending = crate::syscalls::helpers::pending_real_time_among(guest, mask).await;
             crate::syscalls::helpers::act_on_pending_real_time(guest, pending, mask, 0).await;
         }
-        let signalfd = self.record_or_replay(guest, call).await? as RawFd;
+        // A new signalfd is physically nonblocking, as an eventfd is
+        // (`handle_eventfd2`), and the guest's flags stay in the model, so
+        // F_GETFL and F_SETFL keep the guest's own O_NONBLOCK
+        // (`keeps_physically_nonblocking`). A logically blocking read then
+        // waits in Detcore's turns, each attempt a nonblocking read at a
+        // deterministic point (`execute_nonblockable_fd_syscall`'s
+        // nonblockize-and-retry), instead of in the kernel outside the
+        // schedule, where the moment the kernel queued the signal (a child's
+        // physical exit, on the host's timing) decided at which turn the
+        // reader came back: conmon's SIGCHLD signalfd read rejoined the
+        // schedule one turn later in some runs of an identical invocation. A
+        // call on an existing signalfd (`ufd` not -1) changes only its mask,
+        // and record/replay keeps its blocking descriptors, as for an eventfd.
+        let internally_nonblocking =
+            call.fd() == -1 && self.cfg.use_nonblocking_sockets() && !self.cfg.recordreplay_modes;
+        let injected = if internally_nonblocking {
+            call.with_flags(call.flags() | syscalls::SfdFlags::SFD_NONBLOCK)
+        } else {
+            call
+        };
+        let signalfd = self.record_or_replay(guest, injected).await? as RawFd;
         // A real-time timer expiration this descriptor, or a copy a fork
         // inherits, could read is never kept pending
         // (`Scheduler::real_time_expiration_fate`), a `SIGEV_THREAD_ID`
@@ -21548,6 +21766,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                 self.add_fd(guest, signalfd, creation_flags, FdType::Signalfd)
                     .await?;
             }
+        }
+        if internally_nonblocking {
+            self.maybe_set_nonblocking_fd(guest, signalfd);
         }
         // Its fdinfo's `sigmask:`, which no call reads back: the mask this
         // call set, which Linux keeps without SIGKILL and SIGSTOP
@@ -25398,6 +25619,42 @@ mod test {
                     assert_eq!(
                         tool.keeps_physically_nonblocking(
                             crate::fd::FdType::Inotify,
+                            false,
+                            physically_nonblocking,
+                            false
+                        ),
+                        sequentialize_threads && !recordreplay_modes,
+                        "sequentialize_threads {sequentialize_threads}, record/replay \
+                         {recordreplay_modes}, physically nonblocking {physically_nonblocking}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A signalfd stays physically nonblocking through the guest's F_SETFL and
+    /// FIONBIO wherever `handle_signalfd4` made it so at creation, as an
+    /// eventfd or an inotify instance does: with sequentialized threads,
+    /// outside record and replay. A guest that clears O_NONBLOCK on it then
+    /// still reads it in Detcore's turns rather than in the kernel outside the
+    /// schedule. Elsewhere the guest's request reaches the kernel.
+    #[test]
+    fn signalfds_stay_physically_nonblocking_where_detcore_waits() {
+        for sequentialize_threads in [false, true] {
+            for recordreplay_modes in [false, true] {
+                let tool = crate::Detcore {
+                    detpid: crate::types::DetPid::from_raw(3),
+                    cfg: crate::Config {
+                        sequentialize_threads,
+                        recordreplay_modes,
+                        ..Default::default()
+                    },
+                    record_or_replay: crate::record_or_replay::NoopTool,
+                };
+                for physically_nonblocking in [false, true] {
+                    assert_eq!(
+                        tool.keeps_physically_nonblocking(
+                            crate::fd::FdType::Signalfd,
                             false,
                             physically_nonblocking,
                             false

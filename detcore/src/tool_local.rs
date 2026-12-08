@@ -1414,9 +1414,17 @@ impl FileMetadata {
 
     /// One thread of `process` holds this table, and nothing else does
     /// ([`Self::holders`]): a copy made for it, by a `clone` without
-    /// `CLONE_FILES` or by an `exec`.
+    /// `CLONE_FILES`, by an `exec`, or by an unshare of the table
+    /// (`Detcore::unshare_descriptor_table`).
     pub(crate) fn hold_alone(&mut self, process: DetPid) {
         self.holders = BTreeMap::from([(process, 1)]);
+    }
+
+    /// Whether another thread may hold this table too, which Linux's
+    /// `unshare_fd` asks (`files->count > 1`): more than one thread is
+    /// counted ([`Self::holders`]), or the holders are not known.
+    pub(crate) fn may_be_shared(&self) -> bool {
+        self.holders.is_empty() || self.holders.values().sum::<usize>() > 1
     }
 
     /// A thread of `process` that holds this table exits, with its whole
@@ -6772,9 +6780,10 @@ pub struct ThreadState<T> {
     /// the one its thread-group leader holds now, which procfs reads for
     /// the process's descriptor links (`/proc/self/fd/N`, `/proc/<pid>/fd/N`,
     /// `/dev/fd/N`). A new process sets it to the table it starts with (its
-    /// creator's under `CLONE_FILES`, a copy otherwise), and an exec to the
-    /// table exec gives it; `unshare` is refused, so a leader's table
-    /// changes at nothing else. A thread (`CLONE_THREAD`) copies its
+    /// creator's under `CLONE_FILES`, a copy otherwise), an exec to the
+    /// table exec gives it, and the leader's own unshare of its table
+    /// (`unshare(CLONE_FILES)`, `close_range(CLOSE_RANGE_UNSHARE)`;
+    /// `Detcore::unshare_descriptor_table`) to its copy. A thread (`CLONE_THREAD`) copies its
     /// creator's. A plain copy suffices: it changes only where the group has
     /// one thread (a new process, a successful exec), and a failed exec
     /// restores the exec'ing thread's own copy. `None` where it is not
@@ -8912,6 +8921,7 @@ impl<T> ThreadState<T> {
             replay_served_from_log: false,
             reads_signalfd: false,
             read_fd: None,
+            signal_wake_mask: 0,
             polls_guest_state_only: false,
             polls_a_named_fifo: false,
             relies_on_guest_held_marks: false,
@@ -9144,6 +9154,22 @@ impl<T> ThreadState<T> {
             first
         });
         timerfds
+    }
+
+    /// The union of the signals every signalfd in this thread's descriptor
+    /// table reads, as Detcore records them (`FdinfoFacts::Signalfd`); a
+    /// signalfd whose mask the model does not hold counts as reading every
+    /// signal (`Resources::signal_wake_mask`).
+    pub(crate) fn signalfd_masks(&self) -> u64 {
+        self.metadata()
+            .file_handles
+            .values()
+            .filter(|detfd| matches!(detfd.ty(), FdType::Signalfd))
+            .map(|detfd| match detfd.fdinfo_facts() {
+                Some(crate::fd::FdinfoFacts::Signalfd { mask }) => mask,
+                _ => !0,
+            })
+            .fold(0, |union, mask| union | mask)
     }
 
     /// Whether this thread's descriptor table holds a signalfd, as Detcore
