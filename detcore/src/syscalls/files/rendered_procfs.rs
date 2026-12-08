@@ -501,17 +501,19 @@ fn on_nosymfollow_mount(fd: i32) -> Option<bool> {
     Some(stat.f_flags as u64 & ST_NOSYMFOLLOW != 0)
 }
 
-/// Linux's `fs.protected_symlinks`, read now, or `None` if unreadable.
+/// Linux's `fs.protected_symlinks`, read now, or `None` if unreadable: a host
+/// setting (`crate::host_fs`).
 fn protected_symlinks() -> Option<bool> {
     let mut bytes = [0u8; 16];
+    let (dirfd, path) = crate::host_fs::at("/proc/sys/fs/protected_symlinks").ok()?;
     // SAFETY: the path is NUL-terminated; the descriptor is owned below.
     let fd = WalkFd(
         raw_errno(unsafe {
             raw_syscall(
                 libc::SYS_openat,
                 [
-                    libc::AT_FDCWD as u64,
-                    c"/proc/sys/fs/protected_symlinks".as_ptr() as u64,
+                    dirfd as u64,
+                    path.as_ptr() as u64,
                     (libc::O_RDONLY | libc::O_CLOEXEC) as u64,
                     0,
                     0,
@@ -5156,8 +5158,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             [process, thread] => format!("/proc/{process}/task/{thread}/comm"),
             _ => return Err(unreadable),
         };
-        let file =
-            crate::util::RawFd::open(Path::new(&path), libc::O_RDONLY).map_err(|_| unreadable)?;
+        let file = crate::host_fs::open(&path, libc::O_RDONLY).map_err(|_| unreadable)?;
         if !comm_file_is_on_procfs(&file) {
             return Err("the task's comm path is not on a procfs");
         }

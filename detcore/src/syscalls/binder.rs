@@ -315,23 +315,19 @@ pub(crate) fn identity(
 /// [`identity`] of the file `fd_link`, a `/proc/<tid>/fd/<n>` entry, refers
 /// to, from host procfs and sysfs.
 pub(crate) fn identity_of(fd_link: &std::path::Path) -> Identity {
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
-    let stat = std::fs::metadata(fd_link)
+    let stat = crate::host_fs::metadata(fd_link)
         .ok()
         .map(|metadata| (metadata.mode(), metadata.rdev()));
     identity(
         stat,
         || {
-            let path = std::ffi::CString::new(fd_link.as_os_str().as_bytes()).ok()?;
-            // SAFETY: a zeroed `statfs` is a valid value of the plain C struct.
-            let mut file_system: libc::statfs = unsafe { std::mem::zeroed() };
-            // SAFETY: a NUL-terminated path and a buffer this frame owns.
-            let status = unsafe { libc::statfs(path.as_ptr(), &mut file_system) };
-            (status == 0).then_some(file_system.f_type as i64)
+            crate::host_fs::statfs(fd_link)
+                .ok()
+                .map(|file_system| file_system.f_type)
         },
-        || std::fs::read_to_string("/proc/misc").ok(),
-        || binder_devices_parameter(|path| std::fs::read_to_string(path).ok()),
+        || crate::host_fs::read_to_string("/proc/misc").ok(),
+        || binder_devices_parameter(|path| crate::host_fs::read_to_string(path).ok()),
     )
 }
 
@@ -382,7 +378,7 @@ pub(crate) fn held_binder_descriptor(
     skip: impl Fn(RawFd) -> bool,
     identify: impl Fn(&std::path::Path) -> Identity,
 ) -> std::io::Result<Option<(RawFd, Identity)>> {
-    crate::util::find_in_directory(fd_directory, |name| {
+    crate::host_fs::find_in_directory(fd_directory, |name| {
         let fd: RawFd = name.to_str()?.parse().ok()?;
         if skip(fd) {
             return None;
@@ -441,7 +437,7 @@ pub(crate) fn sys_module_binder_modules(
 /// the raw-syscall walker ([`crate::util::find_in_directory`]) to the end.
 pub(crate) fn directory_entries(directory: &std::path::Path) -> std::io::Result<Vec<String>> {
     let mut names = Vec::new();
-    crate::util::find_in_directory(directory, |name| {
+    crate::host_fs::find_in_directory(directory, |name| {
         if name != "." && name != ".." {
             names.push(name.to_string_lossy().into_owned());
         }
@@ -623,7 +619,7 @@ pub(crate) fn kvm_strict_binder_admission(
 ) -> Option<String> {
     kvm_strict_binder_admission_with(
         config,
-        |path| std::fs::read_to_string(path),
+        |path| crate::host_fs::read_to_string(path),
         host_sys_module_binder_modules,
         || {
             held_binder_descriptor(
@@ -664,17 +660,7 @@ fn kvm_strict_binder_admission_with(
 /// [`sys_module_binder_modules`] of the host's `/sys/module`, from `statfs`
 /// and a listing of every entry.
 fn host_sys_module_binder_modules() -> Result<Vec<&'static str>, String> {
-    let file_system = {
-        // SAFETY: a zeroed `statfs` is a valid value of the plain C struct.
-        let mut file_system: libc::statfs = unsafe { std::mem::zeroed() };
-        // SAFETY: a NUL-terminated path and a buffer this frame owns.
-        let status = unsafe { libc::statfs(c"/sys/module".as_ptr(), &mut file_system) };
-        if status == 0 {
-            Ok(file_system.f_type as i64)
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    };
+    let file_system = crate::host_fs::statfs("/sys/module").map(|file_system| file_system.f_type);
     let listing = directory_entries(std::path::Path::new("/sys/module"));
     sys_module_binder_modules(file_system, listing)
 }

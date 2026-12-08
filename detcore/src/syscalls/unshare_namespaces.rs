@@ -265,7 +265,8 @@ impl OtherNsPlan {
 /// The `Threads:` count of the `/proc/<pid>/status` file at `path`, or why
 /// it cannot be read.
 fn kernel_thread_count(path: &str) -> Result<u64, String> {
-    let status = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    // A host path (`crate::host_fs`): the caller's own process in host procfs.
+    let status = crate::host_fs::read_to_string(path).map_err(|error| error.to_string())?;
     status
         .lines()
         .find_map(|line| line.strip_prefix("Threads:"))
@@ -408,6 +409,12 @@ impl<T: RecordOrReplay> Detcore<T> {
                 flags,
                 kinds_named(plan.flags)
             );
+        }
+        // A new cgroup namespace is rooted at the caller's cgroup: the record
+        // of namespaces takes it before the unshare (the guest-mount model
+        // reads and renders cgroup mounts from it).
+        if flags & libc::CLONE_NEWCGROUP as u64 != 0 {
+            Box::pin(self.prepare_cgroup_root(guest)).await;
         }
         Ok(plan)
     }

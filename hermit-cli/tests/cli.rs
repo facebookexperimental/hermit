@@ -16015,6 +16015,76 @@ fn a_host_detach_under_a_locked_hidden_mount_answers_as_linux() {
     );
 }
 
+/// unshare(CLONE_NEWCGROUP|CLONE_NEWNS) in one call, against Linux on this
+/// host's kernel: Linux names a cgroup mount's root from the reader's cgroup
+/// namespace root (`cgroup_show_path`). The guest owns a cgroup namespace (so
+/// it may mount cgroup2), mounts cgroup2, moves into a sub-cgroup, and then
+/// makes a new cgroup and mount namespace in one call: from there the
+/// mount's root is one level above the reader's root, `/..`. Natively under
+/// `unshare -Urm`, and under Hermit, both print the same roots; Hermit
+/// commits the unshare against its read-back (it stopped by name before:
+/// "model mount ... has no counterpart in the kernel table").
+#[test]
+fn a_combined_cgroup_and_mount_unshare_names_cgroup_roots_as_linux() {
+    let _guard = hermit_run_guard();
+    let scratch = tempfile::Builder::new()
+        .prefix("cgroup-unshare-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the scratch directory");
+    let guest = r#"
+        set -eu
+        D=$1
+        if [ "${IN_CGNS:-}" != 1 ]; then IN_CGNS=1 exec unshare --cgroup /bin/sh -c "$0" "$0" "$1"; fi
+        mkdir -p "$D/cg"
+        mount -t cgroup2 none "$D/cg"
+        echo "outer: $(grep " $D/cg " /proc/self/mountinfo | cut -d' ' -f4)"
+        # A sub-cgroup named after this run's scratch directory, removed again.
+        S="$D/cg/$(basename "$(dirname "$D")")-$(basename "$D")"
+        mkdir "$S"
+        echo $$ > "$S/cgroup.procs"
+        unshare --cgroup --mount /bin/sh -c "echo inner: \$(grep ' $D/cg ' /proc/self/mountinfo | cut -d' ' -f4)"
+        echo $$ > "$D/cg/cgroup.procs"
+        rmdir "$S"
+    "#;
+    let leg = |name: &str| {
+        let dir = scratch.path().join(name);
+        fs::create_dir_all(&dir).expect("failed to create the leg's directory");
+        dir
+    };
+    let native_dir = leg("native");
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "/bin/sh",
+            "-c",
+            guest,
+        ])
+        .arg(guest)
+        .arg(&native_dir)
+        .output()
+        .expect("failed to run the native leg");
+    assert!(native.status.success(), "native leg failed: {native:?}");
+    assert_eq!(stdout(&native), "outer: /\ninner: /..\n", "native Linux");
+    let hermit_dir = leg("hermit");
+    let hermit_dir = hermit_dir.to_str().expect("scratch path is UTF-8");
+    let args = [
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--",
+        "/bin/sh",
+        "-c",
+        guest,
+        guest,
+        hermit_dir,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), stdout(&native), "Hermit answers as Linux");
+}
+
 /// A guest's own mount namespace, through the mount model (plan
 /// 2026-11-19-hermit-guest-mounts): `unshare -m`, a private tree, a tmpfs
 /// mounted and shown in the guest's mountinfo, then unmounted, under
@@ -16463,12 +16533,15 @@ fn run_ptrace_pivot_root_moves_a_sibling_working_directory() {
 
 /// tests/c/pivot_root_without_proc.c: pivot_root into a root with no /proc,
 /// then getcwd and chdir, a link that follows a symbolic link, a pipe, an
-/// epoll and an exec of a program in the new root. On KVM each of these went
-/// through the supervisor's own /proc (descriptor links, a magic-link
-/// `linkat`, the loader's executable path) or read a host setting from it at
-/// first use (Detcore's pipe floor), and failed once the task's root had no
-/// /proc; they now go through handles opened before any pivot. Linux's lines
-/// on each backend, at L2.
+/// epoll, a bind of a TCP socket to an ephemeral port and an exec of a program
+/// in the new root. On KVM each of these went through the supervisor's own
+/// /proc (descriptor links, a magic-link `linkat`, the loader's executable
+/// path) or read a host setting from it at first use (Detcore's pipe floor,
+/// and its `ip_local_port_range` for the bind, where the read failed and the
+/// tool panicked), and failed once the task's root had no /proc. They now go
+/// through handles opened before any pivot: LinuxEmu's `/proc` handle, and
+/// Detcore's host root (`crate::host_fs`), from which every host path Detcore
+/// reads is looked up. Linux's lines on each backend, at L2.
 fn run_guest_pivot_root_into_a_root_without_proc(backend: &str) {
     let guest = pivot_root_without_proc_guest()
         .to_str()
@@ -16480,7 +16553,7 @@ fn run_guest_pivot_root_into_a_root_without_proc(backend: &str) {
     assert_eq!(
         run_l2_shell_script(backend, &script),
         "proc: absent\ncwd: /\nsub: /sub\nlink: 0 data\npipe: hi\nepoll: 0\n\
-         after exec: cwd=/\nrc=0\n",
+         bind: 0 assigned\nafter exec: cwd=/\nrc=0\n",
         "{backend}"
     );
 }
@@ -16763,6 +16836,63 @@ fn run_kvm_a_bind_of_procfs_is_refused_by_name() {
             "the Linux provider declines statx: KVM: a lookup that reaches procfs is refused \
              with EACCES: the guest's /proc is synthesized, and this provider exposes no procfs \
              file system to identify, bind or mount from"
+        ),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!stdout(&output).contains("rc="), "{}", stdout(&output));
+}
+
+/// On KVM a read below a procfs the guest mounted (`mount -t proc proc DIR`)
+/// reaches the host's procfs, which the Linux provider exposes no file
+/// system of: its EACCES carries the typed refusal `Procfs`, and Detcore
+/// refuses the call by name rather than hand the guest an EACCES where Linux
+/// reads the file. On ptrace, the reference, the read succeeds, as on Linux.
+/// The ptrace run is not verified: ptrace reads such a procfs raw, which is
+/// not deterministic yet (another change addresses it).
+#[test]
+fn run_kvm_a_read_below_a_procfs_mounted_elsewhere_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_a_read_below_a_procfs_mounted_elsewhere_is_refused_by_name") {
+        eprintln!("skipping the KVM procfs-elsewhere read case: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let script = r#"
+        mkdir -p /tmp/np
+        unshare -m sh -c 'mount --make-rprivate / && mount -t proc proc /tmp/np \
+            && head -1 /tmp/np/self/status; echo "rc=$?"'
+        echo done
+    "#;
+    let args = |backend: &'static str| {
+        [
+            backend,
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ]
+    };
+    let ptrace = args("--backend=ptrace");
+    let output = hermit(&ptrace);
+    assert_success(&output, &ptrace);
+    assert_eq!(stdout(&output), "Name:\thead\nrc=0\ndone\n");
+    let args = args("--backend=kvm");
+    let output = hermit(&args);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{args:?}: {}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains(
+            "refused by the backend: KVM: a lookup that reaches procfs is refused with EACCES: \
+             the guest's /proc is synthesized, and this provider exposes no procfs file system \
+             to identify, bind or mount from"
         ),
         "{}",
         stderr(&output)

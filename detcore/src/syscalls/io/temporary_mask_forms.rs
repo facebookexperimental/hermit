@@ -119,11 +119,12 @@ use crate::types::LogicalTime;
 /// A status that cannot be read or parsed is Hermit's own failure
 /// (`Error::Tool`), never an errno the guest's call could see.
 fn fd_table_max_fds(tid: reverie::Pid) -> Result<usize, Error> {
-    let status = std::fs::read_to_string(format!("/proc/{tid}/status")).map_err(|error| {
-        Error::Tool(anyhow::anyhow!(
-            "reading /proc/{tid}/status for a pselect6's descriptor table size: {error}"
-        ))
-    })?;
+    let status =
+        crate::host_fs::read_to_string(format!("/proc/{tid}/status")).map_err(|error| {
+            Error::Tool(anyhow::anyhow!(
+                "reading /proc/{tid}/status for a pselect6's descriptor table size: {error}"
+            ))
+        })?;
     status
         .lines()
         .find_map(|line| line.strip_prefix("FDSize:"))

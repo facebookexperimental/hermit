@@ -4685,7 +4685,7 @@ fn proc_status_signal_mask(pid: DetPid, tid: Option<DetTid>, field: &str) -> Opt
         Some(tid) => format!("/proc/{}/task/{}/status", pid.as_raw(), tid.as_raw()),
         None => format!("/proc/{}/status", pid.as_raw()),
     };
-    parse_proc_status_signal_mask(&std::fs::read_to_string(path).ok()?, field)
+    parse_proc_status_signal_mask(&crate::host_fs::read_to_string(path).ok()?, field)
 }
 
 fn parse_proc_status_signal_mask(status: &str, field: &str) -> Option<u64> {
@@ -12642,7 +12642,7 @@ impl Scheduler {
             return Ok(*state);
         }
         let process = self.sigchld_process(thread);
-        let stat = std::fs::read(format!(
+        let stat = crate::host_fs::read(format!(
             "/proc/{}/task/{}/stat",
             process.as_raw(),
             thread.as_raw()
@@ -14348,12 +14348,12 @@ impl Scheduler {
             self.sigchld_process(thread).as_raw(),
             thread.as_raw()
         );
-        match std::fs::read_link(format!("{task}/fd/{fd}")) {
+        match crate::host_fs::read_link(format!("{task}/fd/{fd}")) {
             Ok(target) if target == std::path::Path::new("anon_inode:[signalfd]") => {}
             Ok(_) => return BackgroundReadSignals::NotSignalfd,
             Err(_) => return BackgroundReadSignals::Unknown,
         }
-        std::fs::read_to_string(format!("{task}/fdinfo/{fd}"))
+        crate::host_fs::read_to_string(format!("{task}/fdinfo/{fd}"))
             .ok()
             .and_then(|info| {
                 info.lines()
@@ -25745,7 +25745,7 @@ impl ExitedThreadBarrier {
         } else {
             "its pidfd does not report it exited".to_string()
         };
-        match std::fs::read(format!(
+        match crate::host_fs::read(format!(
             "/proc/{}/task/{}/stat",
             self.physical_pid, self.physical_tid
         )) {

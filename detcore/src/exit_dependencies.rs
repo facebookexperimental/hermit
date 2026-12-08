@@ -196,7 +196,7 @@ fn descriptor_exit_dependency_with(
 pub fn held_exit_dependency(
     fd_directory: &Path,
 ) -> std::io::Result<Option<(String, &'static str)>> {
-    crate::util::find_in_directory(fd_directory, |name| {
+    crate::host_fs::find_in_directory(fd_directory, |name| {
         descriptor_exit_dependency(&fd_directory.join(name))
             .map(|what| (name.to_string_lossy().into_owned(), what))
     })

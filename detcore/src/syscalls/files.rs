@@ -534,18 +534,6 @@ pub(crate) fn reported_pipe_capacity(host: i64) -> i64 {
     host.min(i64::from(deterministic_pipe_capacity_bytes()))
 }
 
-/// Reads now the host settings this module reads once per run from `/proc`
-/// (the pipe floor, `pipe-max-size` or its probe, and the default huge page
-/// size), before any guest code: on a backend that runs this Tool on the
-/// guest task's own host thread, a guest's `pivot_root` can move that
-/// thread's root to one without `/proc`, and a first read after it would
-/// find no setting. The settings are fixed for the run, so reading them
-/// early changes no answer.
-pub(crate) fn read_host_settings_now() {
-    let _ = host_pipe_floor();
-    let _ = default_huge_page_size();
-}
-
 /// Whether two pages is the capacity no host load can change on this host:
 /// whether its `pipe-max-size` is at least two pages, decided once per process.
 /// Linux caps a new unprivileged pipe at `pipe-max-size` and, under
@@ -657,7 +645,7 @@ fn below_two_page_pipe_floor(what: &str) -> String {
 fn host_pipe_max_size() -> Option<i64> {
     static MAX: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
-        std::fs::read_to_string("/proc/sys/fs/pipe-max-size")
+        crate::host_fs::read_to_string("/proc/sys/fs/pipe-max-size")
             .ok()?
             .trim()
             .parse()
@@ -1695,18 +1683,30 @@ fn opened_controlling_terminal(pid: i32, fd: RawFd, host_stat: Option<&libc::sta
     let rdev = match host_stat {
         Some(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFCHR => stat.st_rdev,
         Some(_) => return false,
-        None => match std::fs::metadata(format!("/proc/{pid}/fd/{fd}")) {
+        None => match crate::host_fs::metadata(format!("/proc/{pid}/fd/{fd}")) {
             Ok(metadata) if metadata.file_type().is_char_device() => metadata.rdev(),
             Ok(_) => return false,
             Err(_) => return true,
         },
     };
-    let session = match procfs::process::Process::new(pid).and_then(|process| process.stat()) {
-        Ok(stat) => stat.session,
-        Err(_) => return true,
+    let Some(session) = crate::host_fs::read(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| stat_session(&stat))
+    else {
+        return true;
     };
-    let tty_drivers = std::fs::read_to_string("/proc/tty/drivers").ok();
+    let tty_drivers = crate::host_fs::read_to_string("/proc/tty/drivers").ok();
     may_have_acquired_controlling_terminal(pid, session, rdev, tty_drivers.as_deref())
+}
+
+/// The session ID (the sixth field) of a `/proc/<pid>/stat` line, read past
+/// the command name, which may hold spaces and parentheses
+/// (fs/proc/array.c `do_task_stat`).
+fn stat_session(stat: &[u8]) -> Option<i32> {
+    let after_name = &stat[stat.iter().rposition(|&byte| byte == b')')? + 1..];
+    let fields = std::str::from_utf8(after_name).ok()?;
+    // State, parent, process group, then the session.
+    fields.split_ascii_whitespace().nth(3)?.parse().ok()
 }
 
 /// Why the pin failed, and which descriptors Linux had already created when it did.
@@ -2334,7 +2334,7 @@ fn property_copy_identity(copy: &Path) -> Option<detcore_model::host_input::Host
 
 fn hash_property_copy(copy: &Path) -> Option<detcore_model::host_input::HostFileIdentity> {
     use sha2::Digest;
-    let contents = std::fs::read(copy).ok()?;
+    let contents = crate::host_fs::read(copy).ok()?;
     let digest = sha2::Sha256::digest(&contents);
     let content = u64::from_be_bytes(digest[..8].try_into().ok()?);
     Some(detcore_model::host_input::HostFileIdentity::of_snapshot(
@@ -2391,7 +2391,7 @@ fn resolved_open_path(
     if !crate::procfs_inode::tool_can_name_guest_descriptors(backend) {
         return None;
     }
-    let link = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok()?;
+    let link = crate::host_fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok()?;
     // A deleted or anonymous target is not a stable object name.
     link.is_absolute().then_some(link)
 }
@@ -2570,11 +2570,11 @@ pub(crate) fn classify_process_directory(
 fn process_directory_descriptor(tid: i32, fd: RawFd) -> ProcessDirectoryDescriptor {
     let facts = (|| {
         let (link, on_procfs) = descriptor_identity(tid, fd)?;
-        let target = std::fs::metadata(format!("/proc/{tid}/fd/{fd}")).ok()?;
-        let parent = std::fs::metadata(format!("/proc/{tid}/fd/{fd}/.."))
+        let target = crate::host_fs::metadata(format!("/proc/{tid}/fd/{fd}")).ok()?;
+        let parent = crate::host_fs::metadata(format!("/proc/{tid}/fd/{fd}/.."))
             .ok()
             .map(|parent| (parent.dev(), parent.ino()));
-        let guest_proc_dev = std::fs::metadata(format!("/proc/{tid}/root/proc"))
+        let guest_proc_dev = crate::host_fs::metadata(format!("/proc/{tid}/root/proc"))
             .ok()
             .filter(|proc| proc.ino() == PROC_ROOT_INO)
             .map(|proc| proc.dev());
@@ -2596,7 +2596,7 @@ fn process_directory_descriptor(tid: i32, fd: RawFd) -> ProcessDirectoryDescript
 fn default_huge_page_size() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        std::fs::read_to_string("/proc/meminfo")
+        crate::host_fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|meminfo| {
                 let line = meminfo
@@ -2616,15 +2616,8 @@ fn default_huge_page_size() -> u64 {
 /// cloned without CLONE_FILES). `None` when either cannot be read.
 fn descriptor_identity(tid: i32, fd: RawFd) -> Option<(PathBuf, bool)> {
     let path = format!("/proc/{tid}/fd/{fd}");
-    let link = std::fs::read_link(&path).ok()?;
-    let path = std::ffi::CString::new(path).ok()?;
-    let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: `path` is NUL-terminated and `buf` is large enough for statfs.
-    if unsafe { libc::statfs(path.as_ptr(), buf.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: statfs succeeded, so it filled `buf`.
-    let on_procfs = unsafe { buf.assume_init() }.f_type as u64
+    let link = crate::host_fs::read_link(&path).ok()?;
+    let on_procfs = crate::host_fs::statfs(&path).ok()?.f_type as u64
         == reverie::syscalls::linux_abi::PROC_SUPER_MAGIC as u64;
     Some((link, on_procfs))
 }
@@ -2641,8 +2634,8 @@ fn descriptor_identity(tid: i32, fd: RawFd) -> Option<(PathBuf, bool)> {
 /// [`climbed_out_of_unrendered_cwd`].
 pub(crate) fn resolved_at_fdcwd_path(pid: i32, path: &Path) -> Option<PathBuf> {
     debug_assert!(!path.is_absolute());
-    let root = std::fs::read_link(format!("/proc/{pid}/root")).ok()?;
-    let cwd = match std::fs::read_link(format!("/proc/{pid}/cwd")) {
+    let root = crate::host_fs::read_link(format!("/proc/{pid}/root")).ok()?;
+    let cwd = match crate::host_fs::read_link(format!("/proc/{pid}/cwd")) {
         Ok(cwd) => cwd,
         Err(error) if error.raw_os_error() == Some(libc::ENAMETOOLONG) => {
             return climbed_out_of_unrendered_cwd(pid, &root, path);
@@ -2688,13 +2681,12 @@ fn climbed_out_of_unrendered_cwd(pid: i32, root: &Path, path: &Path) -> Option<P
     if climbs == 0 {
         return None;
     }
-    let climbed = crate::util::RawFd::open(
-        Path::new(&format!("/proc/{pid}/cwd/{}", climb_spelling(climbs))),
+    let climbed = crate::host_fs::open(
+        format!("/proc/{pid}/cwd/{}", climb_spelling(climbs)),
         libc::O_PATH | libc::O_DIRECTORY,
     )
     .ok()?;
-    let directory =
-        crate::util::raw_read_link(Path::new(&format!("/proc/self/fd/{}", climbed.raw()))).ok()?;
+    let directory = crate::host_fs::read_link(format!("/proc/self/fd/{}", climbed.raw())).ok()?;
     let guest_directory = directory.strip_prefix(root).ok()?;
     Some(joined_verbatim(&Path::new("/").join(guest_directory), rest))
 }
@@ -4924,7 +4916,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // the guest-path result above as their sole authority.
         if identity.is_none()
             && guest.config().recordreplay_modes
-            && let Ok(metadata) = std::fs::metadata(path)
+            && let Ok(metadata) = crate::host_fs::metadata(path)
         {
             identity = Some((metadata.dev(), metadata.ino()));
         }
@@ -8180,7 +8172,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             )
         };
         result == 0
-            && std::fs::metadata(launcher)
+            && crate::host_fs::metadata(launcher)
                 .is_ok_and(|meta| (meta.dev(), meta.ino()) == (opened.st_dev, opened.st_ino))
     }
 
@@ -8826,11 +8818,8 @@ impl<T: RecordOrReplay> Detcore<T> {
                         guest.thread_state().physical_tid,
                     )
                     .then(|| {
-                        crate::util::raw_read_link(Path::new(&format!(
-                            "/proc/{}/fd/{fd}",
-                            guest.tid().as_raw()
-                        )))
-                        .ok()
+                        crate::host_fs::read_link(format!("/proc/{}/fd/{fd}", guest.tid().as_raw()))
+                            .ok()
                     })
                     .flatten();
                     // A FIFO, a socket or a device holds no bytes the run's
@@ -11648,7 +11637,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // where the tool shares the guest's descriptors (DBT), whatever path
         // reached it.
         let path = if guest.config().backend.tool_shares_guest_descriptor_table {
-            std::fs::read_link(format!("/proc/thread-self/fd/{}", call.fd())).ok()
+            crate::host_fs::read_link(format!("/proc/thread-self/fd/{}", call.fd())).ok()
         } else {
             guest
                 .thread_state()
@@ -11824,7 +11813,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 // Mount/unshare/setns are refused once Detcore starts, so a
                 // tracer-side snapshot of this task's namespace is immutable.
                 let mountinfo_path = format!("/proc/{}/mountinfo", guest.pid().as_raw());
-                let mountinfo_contents = std::fs::read(&mountinfo_path).map_err(|error| {
+                let mountinfo_contents = crate::host_fs::read(&mountinfo_path).map_err(|error| {
                     Error::Tool(anyhow::anyhow!(
                         "failed to read {mountinfo_path} while validating fdinfo mnt_id: {error}"
                     ))
@@ -14387,13 +14376,14 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .is_some_and(|at| guest.memory().read_exact(at, &mut raw).is_ok())
                 || {
                     use std::os::unix::fs::FileExt;
-                    std::fs::File::open(format!("/proc/{}/mem", guest.tid().as_raw()))
+                    crate::host_fs::open_read(format!("/proc/{}/mem", guest.tid().as_raw()))
                         .and_then(|mem| mem.read_exact_at(&mut raw, address as u64))
                         .is_ok()
                 };
             if !read {
                 // A maps listing that cannot be read decides nothing: refuse.
-                let maps = std::fs::read_to_string(format!("/proc/{}/maps", guest.tid().as_raw()));
+                let maps =
+                    crate::host_fs::read_to_string(format!("/proc/{}/maps", guest.tid().as_raw()));
                 if let Ok(maps) = &maps
                     && !signalfd_range_is_mapped(maps, address, raw.len())
                 {
@@ -14558,7 +14548,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     return false;
                 };
                 let Ok(maps) =
-                    std::fs::read_to_string(format!("/proc/{}/maps", guest.tid().as_raw()))
+                    crate::host_fs::read_to_string(format!("/proc/{}/maps", guest.tid().as_raw()))
                 else {
                     return false;
                 };
@@ -20293,7 +20283,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .to_owned()
         })?;
         let read = |name: &str| -> Result<IdMap, String> {
-            let text = crate::util::raw_read_file(&directory.join(name))
+            let text = crate::host_fs::read(directory.join(name))
                 .map_err(|error| format!("reading the thread's {name}: {error}"))?;
             IdMap::parse(&text).map_err(|error| format!("the thread's {name}: {}", error.0))
         };
@@ -23845,7 +23835,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // descriptor says which directory it is, whatever spelling opened it
         // (`/proc/self/fd/N` of a descriptor of `/proc`).
         let kernel_named = || {
-            std::fs::read_link(format!("/proc/thread-self/fd/{fd}"))
+            crate::host_fs::read_link(format!("/proc/thread-self/fd/{fd}"))
                 .is_ok_and(|kernel| listing::classify(&kernel, 0, 0).is_some())
         };
         // A spelling with `..` names the directory Linux's walk reaches over
@@ -24207,7 +24197,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let tool_sees_caller =
             crate::procfs_inode::tool_can_name_guest_descriptors(&self.cfg.backend);
         let directory_metadata = tool_sees_caller
-            .then(|| std::fs::metadata(&link).ok())
+            .then(|| crate::host_fs::metadata(&link).ok())
             .flatten();
         let on_procfs = match (&directory_metadata, rendered_procfs::proc_device()) {
             (Some(metadata), Some(device)) => metadata.dev() == device,
@@ -24220,7 +24210,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         let directory = listed_directory(
             tool_sees_caller,
-            || std::fs::read_link(&link).ok(),
+            || crate::host_fs::read_link(&link).ok(),
             || {
                 Self::own_descriptor_link_from_fact(guest, fd)
                     .flatten()
@@ -24290,7 +24280,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             return false;
         }
         let link = format!("{}/fd/{fd}", self.caller_proc_directory(guest));
-        std::fs::metadata(link).is_ok_and(|metadata| {
+        crate::host_fs::metadata(link).is_ok_and(|metadata| {
             self.is_caller_descriptor_identity(
                 guest,
                 (metadata.dev(), metadata.ino()),
@@ -25139,7 +25129,7 @@ fn caller_descriptor_identity_matches(
 ) -> bool {
     [Some(caller), process].into_iter().flatten().any(|owner| {
         kinds.iter().any(|kind| {
-            std::fs::metadata(format!("{owner}/{kind}"))
+            crate::host_fs::metadata(format!("{owner}/{kind}"))
                 .is_ok_and(|expected| observed == (expected.dev(), expected.ino()))
         })
     })
@@ -25156,7 +25146,7 @@ fn runtime_owned_descriptor_entry(name: &[u8], owns: impl FnOnce(RawFd) -> bool)
 
 /// The signals a signalfd reads, from its `/proc/<pid>/fdinfo` entry.
 fn signalfd_sigmask(pid: i32, fd: i32) -> Option<u64> {
-    let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).ok()?;
+    let info = crate::host_fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).ok()?;
     let mask = info
         .lines()
         .find_map(|line| line.strip_prefix("sigmask:"))?;

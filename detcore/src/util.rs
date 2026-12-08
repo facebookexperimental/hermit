@@ -113,11 +113,7 @@ pub fn punch_out_print(msg: &str) {
     use std::io::Write;
     // TODO: if we want this to be more performant, we can have a lazy static
     // global file handle for this. This, however, keeps it simple for occasional usage.œ
-    if let Ok(mut tty) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-    {
+    if let Ok(mut tty) = crate::host_fs::open_file("/dev/tty", libc::O_RDWR, 0) {
         writeln!(tty, "{}", msg).unwrap();
     } else {
         // If devtty doesn't exist, we just use stderr.
@@ -698,6 +694,16 @@ impl RawFd {
         Ok(Self(fd))
     }
 
+    /// The open descriptor `fd`, which this value owns from here on and
+    /// closes when dropped.
+    ///
+    /// # Safety
+    ///
+    /// `fd` is an open descriptor no other value owns.
+    pub(crate) unsafe fn from_owned(fd: u64) -> Self {
+        Self(fd)
+    }
+
     /// `name`, relative to this directory, opened with `flags` (`O_CLOEXEC`
     /// added) by a raw `openat`.
     pub fn open_at(&self, name: &std::ffi::OsStr, flags: libc::c_int) -> std::io::Result<Self> {
@@ -907,9 +913,17 @@ pub fn raw_read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 /// read, and a listing that fills it is read again, from the start, into one
 /// twice the size.
 pub fn raw_read_listing(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    read_listing_opened(|| RawFd::open(path, libc::O_RDONLY))
+}
+
+/// [`raw_read_listing`] of the listing `open` opens, once per read from the
+/// start.
+pub(crate) fn read_listing_opened(
+    open: impl Fn() -> std::io::Result<RawFd>,
+) -> std::io::Result<Vec<u8>> {
     let mut capacity = 64 * 1024;
     loop {
-        let file = RawFd::open(path, libc::O_RDONLY)?;
+        let file = open()?;
         let mut contents = vec![0_u8; capacity];
         let mut filled = 0;
         while filled < capacity {
@@ -979,6 +993,19 @@ pub fn descriptor_names(records: &[u8]) -> Vec<i32> {
 /// is the guest's, and the allocation moves the guest's own `malloc` results
 /// and can grow its program break (see `find_in_directory`).
 pub fn canonicalize(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    canonicalize_with(path, &|absolute| {
+        Ok((libc::AT_FDCWD as u64, raw_path(absolute)?))
+    })
+}
+
+/// [`canonicalize`], each absolute path on the walk looked up from the
+/// descriptor and name `at` gives for it, and a relative `path` from the
+/// calling thread's working directory, as before (`crate::host_fs::canonicalize`
+/// looks absolute paths up from the host root and takes no relative path).
+pub(crate) fn canonicalize_with(
+    path: &std::path::Path,
+    at: &dyn Fn(&std::path::Path) -> std::io::Result<(u64, std::ffi::CString)>,
+) -> std::io::Result<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
     let error = std::io::Error::from_raw_os_error;
@@ -1038,7 +1065,23 @@ pub fn canonicalize(path: &std::path::Path) -> std::io::Result<std::path::PathBu
     };
     push(&mut pending, bytes);
     let is_directory = |path: &std::path::Path| {
-        raw_stat(path).map(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR)
+        let (dirfd, name) = at(path)?;
+        // SAFETY: a NUL-terminated name; an all-zero `stat` is a valid value.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        raw_zero_result(unsafe {
+            raw_syscall(
+                libc::SYS_newfstatat,
+                [
+                    dirfd,
+                    name.as_ptr() as u64,
+                    &mut stat as *mut libc::stat as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+        })?;
+        Ok::<bool, std::io::Error>(stat.st_mode & libc::S_IFMT == libc::S_IFDIR)
     };
     let mut links = 0;
     while let Some(piece) = pending.pop() {
@@ -1052,8 +1095,7 @@ pub fn canonicalize(path: &std::path::Path) -> std::io::Result<std::path::PathBu
             continue;
         }
         let candidate = resolved.join(std::ffi::OsStr::from_bytes(&piece));
-        let spelled = std::ffi::CString::new(candidate.as_os_str().as_bytes())
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let (dirfd, spelled) = at(&candidate)?;
         // A target that fills the buffer may have been cut short: read again
         // into a larger one.
         let mut target = vec![0_u8; libc::PATH_MAX as usize];
@@ -1064,7 +1106,7 @@ pub fn canonicalize(path: &std::path::Path) -> std::io::Result<std::path::PathBu
                 raw_syscall(
                     libc::SYS_readlinkat,
                     [
-                        libc::AT_FDCWD as u64,
+                        dirfd,
                         spelled.as_ptr() as u64,
                         target.as_mut_ptr() as u64,
                         target.len() as u64,

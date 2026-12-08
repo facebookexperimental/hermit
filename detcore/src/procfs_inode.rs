@@ -76,7 +76,6 @@ use std::io;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -514,12 +513,12 @@ fn procfs_mounts_at(
     // the device.
     type Key = (u64, Option<u64>, u64, u64, PathBuf, u64);
     static PROCFS_DEVICES: OnceLock<Mutex<HashMap<Key, Arc<[ProcfsMount]>>>> = OnceLock::new();
-    let namespace = std::fs::metadata(task.join("ns/mnt"))?;
+    let namespace = crate::host_fs::stat(task.join("ns/mnt"))?;
     let root_link = task.join("root");
     let root = identify(&root_link, true)?;
-    let root_path = std::fs::read_link(&root_link)?;
+    let root_path = crate::host_fs::read_link(&root_link)?;
     let key = (
-        namespace.ino(),
+        namespace.st_ino,
         root.mount_id,
         root.device,
         root.inode,
@@ -588,14 +587,17 @@ pub(crate) fn descriptor_procfs_path(
 /// frame is resolved as before.
 pub(crate) fn mount_root_in(task: &Path, point: &Path) -> io::Result<Option<u64>> {
     let root_link = task.join("root");
-    let root_path = std::fs::read_link(&root_link)?;
+    let root_path = crate::host_fs::read_link(&root_link)?;
     let Ok(rel) = point.strip_prefix(&root_path) else {
         return mount_root(point);
     };
-    let root = c_path(&root_link)?;
+    // The task's root through its procfs link, a host path
+    // (`crate::host_fs`); the walk below it is in the task's own frame.
+    let (start, root) = crate::host_fs::at(&root_link)?;
     // SAFETY: `root` is NUL-terminated; the call only opens a descriptor.
     let dirfd = unsafe {
-        libc::open(
+        libc::openat(
+            start,
             root.as_ptr(),
             libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY,
         )
@@ -668,10 +670,11 @@ const INTERRUPTED_ATTEMPTS: usize = 8;
 /// would try again without end. The close is not: Linux releases the
 /// descriptor before anything that can interrupt it.
 fn read_checking_close(path: &str) -> io::Result<Vec<u8>> {
-    let c_path = c_path(Path::new(path))?;
+    // A task's procfs file, a host path (`crate::host_fs`).
+    let (start, c_path) = crate::host_fs::at(path)?;
     let fd = retrying_interrupted("open", path, || {
         // SAFETY: `c_path` is NUL-terminated.
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        let fd = unsafe { libc::openat(start, c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
         if fd < 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -1081,7 +1084,7 @@ fn within_table(
 pub(crate) fn inspect_link(link: &Path, device: u64, inode: u64) -> Result<(PathBuf, u64), String> {
     let mount_id = check_link_object(link, device, inode)?
         .ok_or_else(|| format!("the kernel does not report the mount of {}", link.display()))?;
-    let canonical = std::fs::read_link(link).map_err(|error| {
+    let canonical = crate::host_fs::read_link(link).map_err(|error| {
         format!(
             "cannot read the link {}: {}",
             link.display(),
@@ -1110,20 +1113,14 @@ fn refuse_deleted(link: &Path, canonical: PathBuf) -> Result<PathBuf, String> {
 /// reached through.
 pub(crate) fn is_on_procfs(link: &Path, device: u64, inode: u64) -> Result<bool, String> {
     check_link_object(link, device, inode)?;
-    let path = CString::new(link.as_os_str().as_bytes())
-        .map_err(|_| format!("{} contains a NUL byte", link.display()))?;
-    let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: `path` is NUL-terminated and `buf` is large enough for statfs.
-    if unsafe { libc::statfs(path.as_ptr(), buf.as_mut_ptr()) } != 0 {
-        return Err(format!(
+    let filesystem = crate::host_fs::statfs(link).map_err(|error| {
+        format!(
             "cannot statfs {}: {}",
             link.display(),
-            describe_io_error(&io::Error::last_os_error())
-        ));
-    }
-    // SAFETY: statfs succeeded, so it filled `buf`.
-    Ok(unsafe { buf.assume_init() }.f_type as u64
-        == reverie::syscalls::linux_abi::PROC_SUPER_MAGIC as u64)
+            describe_io_error(&error)
+        )
+    })?;
+    Ok(filesystem.f_type as u64 == reverie::syscalls::linux_abi::PROC_SUPER_MAGIC as u64)
 }
 
 /// Requires that the magic link `link` lead to inode `inode` on `device`, and
@@ -1159,9 +1156,10 @@ struct FileIdentity {
     mount_root: Option<bool>,
 }
 
-/// The identity of the file at `path`, following a final link when `follow`
-/// is set, as a magic link is followed: to the object it leads to, through
-/// the mount it was reached through.
+/// The identity of the file at the host path `path` (`crate::host_fs`, a
+/// task's procfs link), following a final link when `follow` is set, as a
+/// magic link is followed: to the object it leads to, through the mount it
+/// was reached through.
 fn identify(path: &Path, follow: bool) -> io::Result<FileIdentity> {
     // `AT_NO_AUTOMOUNT`, which `stat` implies, so that looking does not
     // trigger an automount at the path's last component.
@@ -1169,7 +1167,8 @@ fn identify(path: &Path, follow: bool) -> io::Result<FileIdentity> {
     if !follow {
         flags |= libc::AT_SYMLINK_NOFOLLOW;
     }
-    identify_at(libc::AT_FDCWD, &c_path(path)?, flags)
+    let (start, path) = crate::host_fs::at(path)?;
+    identify_at(start, &path, flags)
 }
 
 /// `path` as a C string.
@@ -1418,6 +1417,7 @@ pub(crate) async fn preserving_errno<F: std::future::Future>(work: F) -> F::Outp
 mod tests {
     use std::fs::File;
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
 
     use super::*;
 

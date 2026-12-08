@@ -1421,7 +1421,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         if self.cfg.recordreplay_modes {
             return None;
         }
-        std::fs::read_link(format!("{}/root", self.caller_proc_directory(guest)))
+        crate::host_fs::read_link(format!("{}/root", self.caller_proc_directory(guest)))
             .ok()
             .map(Some)
     }
@@ -1467,7 +1467,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // link is unreadable. DBT and SaBRe read their own `thread-self`.
         let visible = crate::procfs_inode::tool_can_name_guest_descriptors(&self.cfg.backend);
         let entry = visible
-            .then(|| std::fs::metadata(&link).ok())
+            .then(|| crate::host_fs::metadata(&link).ok())
             .flatten()
             .map(|metadata| (metadata.dev(), metadata.ino()));
         if let (Some(identity), Some(entry)) = (identity, entry)
@@ -1486,7 +1486,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         if !on_procfs {
             return false;
         }
-        match visible.then(|| std::fs::read_link(&link)) {
+        match visible.then(|| crate::host_fs::read_link(&link)) {
             Some(Ok(path)) if path.is_absolute() => {
                 let absent = |path: &Path| {
                     procfs_name(path).is_some_and(|name| name.absent_at(self.cfg.proc_level))
@@ -1547,7 +1547,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         fd: RawFd,
     ) -> Option<PathBuf> {
         let path = if crate::procfs_inode::tool_can_name_guest_descriptors(&self.cfg.backend) {
-            std::fs::read_link(format!("{}/fd/{fd}", self.caller_proc_directory(guest))).ok()?
+            crate::host_fs::read_link(format!("{}/fd/{fd}", self.caller_proc_directory(guest)))
+                .ok()?
         } else {
             PathBuf::from(
                 <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(

@@ -9,7 +9,11 @@
 /*
  * pivot_root into a root with no /proc, then the calls a backend may serve
  * through its own /proc: getcwd and chdir, a link that follows a symbolic
- * link, a pipe, an epoll, and an exec of a program in the new root.
+ * link, a pipe, an epoll, and an exec of a program in the new root. And a
+ * bind of a TCP socket to an ephemeral port, for which Hermit reads the
+ * host's /proc/sys/net/ipv4/ip_local_port_range: a host path, which the
+ * guest's root must not hide where Hermit's tool runs on the guest's own
+ * thread (KVM).
  *
  * Usage: pivot_root_without_proc DIR
  *
@@ -24,6 +28,7 @@
  *   link: 0 data
  *   pipe: hi
  *   epoll: 0
+ *   bind: 0 assigned
  *   after exec: cwd=/
  */
 
@@ -35,8 +40,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netinet/in.h>
 #include <sys/epoll.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -165,6 +172,16 @@ int main(int argc, char** argv) {
   printf(
       "epoll: %d\n",
       epoll < 0 ? -1 : epoll_ctl(epoll, EPOLL_CTL_ADD, pipe_fds[0], &event));
+  int tcp = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  struct sockaddr_in address = {.sin_family = AF_INET};
+  socklen_t address_length = sizeof(address);
+  int bound = tcp < 0 ? -1 : bind(tcp, (struct sockaddr*)&address, sizeof(address));
+  int named =
+      bound < 0 ? -1 : getsockname(tcp, (struct sockaddr*)&address, &address_length);
+  printf(
+      "bind: %d %s\n",
+      bound,
+      named == 0 && address.sin_port != 0 ? "assigned" : strerror(errno));
   fflush(stdout);
   execl("/prog", "/prog", "after-exec", (char*)NULL);
   fail("execl");

@@ -305,7 +305,7 @@ impl Scheduler {
     /// `Name:` line is the leader's `comm`, which need not be UTF-8,
     /// and only the ASCII signal lines are parsed from it.
     fn shared_pending_from_status_file(process: DetPid) -> Option<u64> {
-        let status = std::fs::read(format!("/proc/{}/status", process.as_raw())).ok()?;
+        let status = crate::host_fs::read(format!("/proc/{}/status", process.as_raw())).ok()?;
         crate::syscalls::KernelSignalState::parse_bytes(&status).map(|state| state.shared_pending)
     }
 

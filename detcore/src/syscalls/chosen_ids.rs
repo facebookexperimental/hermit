@@ -871,7 +871,8 @@ impl<T: RecordOrReplay> Detcore<T> {
                 );
             }
         };
-        let status = std::fs::read_to_string(format!("/proc/{tid}/status")).unwrap_or_default();
+        let status =
+            crate::host_fs::read_to_string(format!("/proc/{tid}/status")).unwrap_or_default();
         let filters = status
             .lines()
             .find_map(|line| line.strip_prefix("Seccomp_filters:"))
@@ -1393,7 +1394,7 @@ fn without_untraced(mut args: [u8; CLONE_ARGS_SIZE_VER2]) -> [u8; CLONE_ARGS_SIZ
 /// The host's pid_max, read at each call, since it can change: an ID at or
 /// above it is not one `set_tid` can give.
 fn pid_max() -> Option<i32> {
-    std::fs::read_to_string("/proc/sys/kernel/pid_max")
+    crate::host_fs::read_to_string("/proc/sys/kernel/pid_max")
         .ok()?
         .trim()
         .parse()
@@ -1553,17 +1554,18 @@ fn pid_namespace_depth(tid: i32, flags: u64) -> Option<usize> {
     // ioctl_ns(2): _IO(0xb7, 0x2).
     const NS_GET_PARENT: u64 = 0xb702;
     let new = usize::from(flags & libc::CLONE_NEWPID as u64 != 0);
-    let own = match std::fs::metadata("/proc/self/ns/pid") {
+    let own = match crate::host_fs::metadata("/proc/self/ns/pid") {
         Ok(own) => own,
         // No `pid` entry beside the others: a kernel without PID namespaces.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return std::path::Path::new("/proc/self/ns")
-                .is_dir()
+            return crate::host_fs::metadata("/proc/self/ns")
+                .is_ok_and(|ns| ns.is_dir())
                 .then_some(new);
         }
         Err(_) => return None,
     };
-    let mut namespace = std::fs::File::open(format!("/proc/{tid}/ns/pid_for_children")).ok()?;
+    let mut namespace =
+        crate::host_fs::open_read(format!("/proc/{tid}/ns/pid_for_children")).ok()?;
     for depth in 0..=MAX_SET_TID {
         let here = namespace.metadata().ok()?;
         if (here.dev(), here.ino()) == (own.dev(), own.ino()) {
@@ -1740,7 +1742,7 @@ pub(crate) fn range_faults(witness: FaultWitness, address: usize, len: usize) ->
     let Some(limit) = user_memory_end() else {
         return false;
     };
-    let Ok(smaps) = std::fs::read_to_string(format!("/proc/{tid}/smaps")) else {
+    let Ok(smaps) = crate::host_fs::read_to_string(format!("/proc/{tid}/smaps")) else {
         return false;
     };
     range_faults_in(&smaps, limit, address, len)
@@ -1940,7 +1942,7 @@ where
 /// What holds `id` on the host, for a refusal: the task's name and its
 /// process, or that only a process group or session holds it.
 pub fn holder_of(id: i32) -> String {
-    let status = std::fs::read_to_string(format!("/proc/{id}/status")).ok();
+    let status = crate::host_fs::read_to_string(format!("/proc/{id}/status")).ok();
     let field = |name: &str| {
         status.as_deref().and_then(|status| {
             status

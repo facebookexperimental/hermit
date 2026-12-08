@@ -594,7 +594,7 @@ pub(crate) fn guest_task_procfs(
     let task = PathBuf::from(format!("/proc/{tid}"));
     // Raw syscalls: in-guest Detcore must not call libc's wrappers
     // (`crate::util::raw_syscall`).
-    let namespace = |path: &Path| crate::util::raw_stat(path).ok().map(|stat| stat.st_ino);
+    let namespace = |path: &Path| crate::host_fs::stat(path).ok().map(|stat| stat.st_ino);
     (namespace(&task.join("ns/mnt"))? == namespace(Path::new("/proc/self/ns/mnt"))?).then_some(task)
 }
 
@@ -1516,7 +1516,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// The calling thread's root directory as the tool sees it, read from its
     /// procfs directory ([`Self::guest_task_directory`]).
     pub(crate) fn guest_root<G: Guest<Self>>(&self, guest: &G) -> Option<PathBuf> {
-        crate::util::raw_read_link(&self.guest_task_directory(guest)?.join("root")).ok()
+        crate::host_fs::read_link(self.guest_task_directory(guest)?.join("root")).ok()
     }
 
     /// The absolute spelling of an `exe` link the caller names by `path`
@@ -1543,8 +1543,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         } else {
             task.join("fd").join(dirfd.to_string())
         };
-        let directory = std::fs::read_link(directory).ok()?;
-        let root = std::fs::read_link(task.join("root")).ok()?;
+        let directory = crate::host_fs::read_link(directory).ok()?;
+        let root = crate::host_fs::read_link(task.join("root")).ok()?;
         Some(
             Path::new("/")
                 .join(directory.strip_prefix(&root).ok()?)
@@ -1809,7 +1809,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// canonical.
     pub(crate) fn declared_launcher(&self) -> Option<PathBuf> {
         let launcher = self.cfg.launch_image.as_ref()?.launcher.as_ref()?;
-        Some(crate::util::canonicalize(launcher).unwrap_or_else(|_| launcher.clone()))
+        Some(crate::host_fs::canonicalize(launcher).unwrap_or_else(|_| launcher.clone()))
     }
 
     /// Answer a readlink of an `exe` link from `exe` (`Self::launched_exe`)
@@ -1882,11 +1882,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         // Reopening the pinned descriptor's own procfs link opens the same
         // inode, whatever the path names by now.
-        let file = crate::util::RawFd::open(
-            Path::new(&format!("/proc/self/fd/{}", pinned.raw())),
-            libc::O_RDONLY,
-        )
-        .map_err(|_| "the image is unreadable")?;
+        let file = crate::host_fs::open(format!("/proc/self/fd/{}", pinned.raw()), libc::O_RDONLY)
+            .map_err(|_| "the image is unreadable")?;
         let layout = crate::exec_record::ElfLayout::read_file(&file)
             .ok_or("the image is not an ELF64 executable")?;
         Ok((layout, stat.st_ino))
@@ -1899,7 +1896,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let (layout, _) = self.recorded_image_layout(guest)?;
         let auxv = self
             .guest_task_directory(guest)
-            .and_then(|directory| crate::util::raw_read_file(&directory.join("auxv")).ok())
+            .and_then(|directory| crate::host_fs::read(directory.join("auxv")).ok())
             .ok_or("the auxiliary vector is unreadable")?;
         let at_phdr = crate::exec_record::auxv_entry(&auxv, libc::AT_PHDR)
             .ok_or("the auxiliary vector has no AT_PHDR")?;
@@ -1963,7 +1960,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             );
             return None;
         };
-        let image = crate::util::RawFd::open(&directory.join("exe"), libc::O_RDONLY)
+        let image = crate::host_fs::open(directory.join("exe"), libc::O_RDONLY)
             .ok()
             .as_ref()
             .and_then(IsaNeeds::read_file);
@@ -1971,11 +1968,11 @@ impl<T: RecordOrReplay> Detcore<T> {
         // read on its own evidence: its first file mapping at or above
         // AT_BASE (its segment holding file offset 0, which need not be at
         // AT_BASE itself), in the process's memory.
-        let base = crate::util::raw_read_file(&directory.join("auxv"))
+        let base = crate::host_fs::read(directory.join("auxv"))
             .ok()
             .and_then(|auxv| crate::exec_record::auxv_entry(&auxv, libc::AT_BASE))
             .filter(|&base| base != 0);
-        let maps = base.and_then(|_| crate::util::raw_read_file(&directory.join("maps")).ok());
+        let maps = base.and_then(|_| crate::host_fs::read(directory.join("maps")).ok());
         let mapping = base
             .zip(maps.as_deref())
             .and_then(|(base, maps)| crate::exec_record::first_image_mapping(maps, base));
@@ -2009,7 +2006,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         }
         let (what, needed) = crate::exec_record::first_needing_above(level, &objects)?;
-        let path = crate::util::raw_read_link(&directory.join("exe"))
+        let path = crate::host_fs::read_link(directory.join("exe"))
             .map_or_else(|_| "?".into(), |path| path.display().to_string());
         let what = match (what, &mapping) {
             ("its program interpreter", Some((_, loader))) if !loader.is_empty() => {
@@ -2053,13 +2050,13 @@ impl<T: RecordOrReplay> Detcore<T> {
             return None;
         }
         let directory = guest_task_objects_procfs(&self.cfg.backend, guest.tid().as_raw())?;
-        let base = crate::util::raw_read_file(&directory.join("auxv"))
+        let base = crate::host_fs::read(directory.join("auxv"))
             .ok()
             .and_then(|auxv| crate::exec_record::auxv_entry(&auxv, libc::AT_BASE))
             .filter(|&base| base != 0)?;
-        let maps = crate::util::raw_read_file(&directory.join("maps")).ok()?;
+        let maps = crate::host_fs::read(directory.join("maps")).ok()?;
         let (start, end, loader) = crate::exec_record::image_mapping_range(&maps, base)?;
-        let executable = crate::util::raw_read_link(&directory.join("exe"))
+        let executable = crate::host_fs::read_link(directory.join("exe"))
             .map_or_else(|_| "?".into(), |path| path.display().to_string());
         let watch = crate::loader_cpu_abort::Watch {
             start,
@@ -2241,7 +2238,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let (layout, ino) = self.recorded_image_layout(guest)?;
         let maps = self
             .guest_task_directory(guest)
-            .and_then(|directory| crate::util::raw_read_file(&directory.join("maps")).ok())
+            .and_then(|directory| crate::host_fs::read(directory.join("maps")).ok())
             .ok_or("the mappings are unreadable")?;
         let text = layout
             .text
@@ -2291,15 +2288,13 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// 1. `None` where either cannot be read.
     fn break_randomized<G: Guest<Self>>(&self, guest: &G) -> Option<bool> {
         let personality =
-            crate::util::raw_read_file(&self.guest_task_directory(guest)?.join("personality"))
-                .ok()?;
+            crate::host_fs::read(self.guest_task_directory(guest)?.join("personality")).ok()?;
         let personality =
             u64::from_str_radix(std::str::from_utf8(&personality).ok()?.trim(), 16).ok()?;
         if personality & libc::ADDR_NO_RANDOMIZE as u64 != 0 {
             return Some(false);
         }
-        let level =
-            crate::util::raw_read_file(Path::new("/proc/sys/kernel/randomize_va_space")).ok()?;
+        let level = crate::host_fs::read("/proc/sys/kernel/randomize_va_space").ok()?;
         Some(
             std::str::from_utf8(&level)
                 .ok()?
@@ -2314,8 +2309,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// its `/proc/<pid>/stat` ([`crate::exec_record::stat_start_brk`]), read
     /// where the tool reaches its procfs.
     fn kernel_start_brk<G: Guest<Self>>(&self, guest: &G) -> Option<u64> {
-        let stat =
-            crate::util::raw_read_file(&self.guest_task_directory(guest)?.join("stat")).ok()?;
+        let stat = crate::host_fs::read(self.guest_task_directory(guest)?.join("stat")).ok()?;
         // The command name may be any bytes; the fields after it are ASCII.
         crate::exec_record::stat_start_brk(&String::from_utf8_lossy(&stat))
     }

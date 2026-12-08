@@ -23,7 +23,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::btree_map::Entry;
 use std::fmt::Debug;
-use std::fs;
 use std::fs::File;
 use std::io::Write;
 use std::num::NonZeroUsize;
@@ -1371,7 +1370,7 @@ impl DevicePool {
     /// devices as before ([`Self::new`]).
     fn for_this_mount_namespace() -> Self {
         let mut pool = Self::new();
-        match std::fs::metadata("/proc") {
+        match crate::host_fs::metadata("/proc") {
             Ok(proc) => {
                 pool.devices.insert(
                     std::os::unix::fs::MetadataExt::dev(&proc),
@@ -2385,7 +2384,7 @@ impl GlobalState {
             NetworkTraceMode::Record => Some(NetworkEngine::new_record(cfg.epoch)),
             NetworkTraceMode::Replay => {
                 let path = path.expect("network trace replay requires a trace path");
-                let trace = File::open(path)
+                let trace = crate::host_fs::open_read(path)
                     .map_err(|error| error.to_string())
                     .and_then(|mut file| {
                         NetworkTraceV2::read_framed(&mut file).map_err(|error| error.to_string())
@@ -2462,7 +2461,7 @@ impl GlobalState {
             .map_err(|error| error.to_string())
             .and_then(|trace| trace.encode_framed().map_err(|error| error.to_string()))
             .and_then(|bytes| {
-                let mut file = File::create(path).map_err(|error| error.to_string())?;
+                let mut file = crate::host_fs::create(path).map_err(|error| error.to_string())?;
                 file.write_all(&bytes).map_err(|error| error.to_string())
             });
         if let Err(error) = result {
@@ -2547,7 +2546,7 @@ impl GlobalState {
         *self.launcher_identity.get_or_init(|| {
             use std::os::unix::fs::MetadataExt;
             let launcher = self.cfg.launch_image.as_ref()?.launcher.as_ref()?;
-            let meta = std::fs::metadata(launcher).ok()?;
+            let meta = crate::host_fs::metadata(launcher).ok()?;
             Some((meta.dev(), meta.ino()))
         })
     }
@@ -2816,7 +2815,7 @@ impl GlobalState {
         summary.dispatch_stats = request.dispatch_stats;
         if let Some(path) = request.json {
             let json = serde_json::to_string_pretty(&summary).map_err(|error| error.to_string())?;
-            fs::write(path, json + "\n")
+            crate::host_fs::write(path, json + "\n")
                 .map_err(|error| format!("writing {}: {error}", path.display()))?;
         }
         report_run_summary(
@@ -2932,7 +2931,7 @@ impl GlobalState {
                 // output both succeeded. Output errors retain their ordinary class.
                 if let Some(path) = print_summary_to_json_file {
                     let json = serde_json::to_string_pretty(&summary)?;
-                    fs::write(path, json + "\n")?;
+                    crate::host_fs::write(path, json + "\n")?;
                 }
                 Ok((summary, description))
             });
@@ -3062,9 +3061,9 @@ impl GlobalState {
         use detcore_model::host_input::StdioKind;
         use detcore_model::host_input::StdioKinds;
         let task = PathBuf::from(format!("/proc/{pid}"));
-        let read = |path: &Path| std::fs::read_to_string(path).ok();
+        let read = |path: &Path| crate::host_fs::read_to_string(path).ok();
         let is_root = image.is_some_and(|(_, ino)| {
-            let exe = std::fs::read_link(task.join("exe"));
+            let exe = crate::host_fs::read_link(task.join("exe"));
             let maps = read(&task.join("maps"));
             matches!((exe, maps), (Ok(exe), Some(maps))
                 if detcore_model::host_input::maps_name_image(&maps, exe.as_os_str().as_bytes(), ino))
@@ -3085,7 +3084,7 @@ impl GlobalState {
         let drivers = read(Path::new("/proc/tty/drivers"));
         let kind = |fd: i32| {
             let entry = task.join("fd").join(fd.to_string());
-            let link = match std::fs::read_link(&entry) {
+            let link = match crate::host_fs::read_link(&entry) {
                 Ok(link) => link,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     return StdioKind::Closed;
@@ -3428,6 +3427,9 @@ impl GlobalTool for GlobalState {
 
     /// Called once during startup.
     async fn init_global_state(cfg: &Config) -> GlobalState {
+        // The handles host paths are looked up from (`host_fs`), opened
+        // before any guest code runs.
+        crate::host_fs::init();
         // A backend whose guest thread IDs are not host tasks never reads a
         // host task's `/proc` signal state for them (`read_kernel_signal_state`).
         crate::syscalls::refuse_host_signal_state_reads(&cfg.backend);
@@ -4248,7 +4250,7 @@ impl GlobalState {
         let sched = self.sched.lock().unwrap();
         let dettid = DetTid::from_raw(from.as_raw());
         let (pid, tid) = sched.controller_capture_task(dettid, mm, fact)?;
-        let root = File::open("/proc").ok()?;
+        let root = crate::host_fs::open_read("/proc").ok()?;
         let metadata = root.metadata().ok()?;
         if !metadata.is_dir()
             || metadata.dev() != fact.procfs_device
@@ -4301,7 +4303,7 @@ impl GlobalState {
     fn host_diskstats(&self) -> Result<Vec<u8>, i32> {
         self.host_diskstats
             .get_or_init(|| {
-                std::fs::read("/proc/diskstats")
+                crate::host_fs::read("/proc/diskstats")
                     .map_err(|error| error.raw_os_error().unwrap_or(libc::EIO))
             })
             .clone()
@@ -6520,8 +6522,25 @@ impl GlobalState {
                 R::MarkPivotedRoot(())
             }
             GlobalRequest::GuestMounts(rpc) => {
-                let _sched = self.lock_rpc_scheduler(false).await;
-                R::GuestMounts(Box::new(self.guest_mounts_request(dtid, *rpc)))
+                let mut sched = self.lock_rpc_scheduler(false).await;
+                // A task about to make a cgroup namespace: Detcore's record of
+                // namespaces takes its root, which the guest-mount model reads
+                // back (`ReaderCgroupRoots`).
+                if let crate::guest_mounts::MountRpc::PrepareCgroupRoot { path } = &*rpc {
+                    sched
+                        .thread_tree
+                        .other_namespaces
+                        .prepare_cgroup_root(dtid, path);
+                    R::GuestMounts(Box::new(crate::guest_mounts::MountReply::Seeded))
+                } else {
+                    let namespaces = &sched.thread_tree.other_namespaces;
+                    let roots = crate::guest_mounts::ReaderCgroupRoots {
+                        current: namespaces.cgroup_root_of(dtid),
+                        pending: namespaces.pending_cgroup_root(dtid),
+                    };
+                    self.guest_mounts.lock().unwrap().set_reader_cgroup(roots);
+                    R::GuestMounts(Box::new(self.guest_mounts_request(dtid, *rpc)))
+                }
             }
             GlobalRequest::RootChanged(task) => {
                 // The task the path names: a process's number names its
@@ -9094,7 +9113,7 @@ impl GlobalState {
     // This function reads from the file and returns the range
     // Start of range is at index 0, end of range is at index 1.
     fn read_port_range() -> Vec<u16> {
-        let contents = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        let contents = crate::host_fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
             .expect("File should be present");
         let range: Vec<u16> = contents
             .split_whitespace()
@@ -9541,8 +9560,9 @@ pub enum SignalScope {
 /// `MountReply::ConfirmRefusal`, a refusal for a lock the model infers, which the
 /// kernel confirms. 83 retypes the guest overlays' lifetime record
 /// (`OverlayUnmountCandidates`, `OverlaysUnmounted`, `TrackOverlay`'s layers)
-/// for the model's release decision. 83 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 83;
+/// for the model's release decision. 84 adds `MountRpc::PrepareCgroupRoot`, the
+/// root of the cgroup namespace a task is about to make. 84 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 84;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -11455,7 +11475,7 @@ pub async fn mark_past_first_execve<G, T>(
             .changed_root
             .load(std::sync::atomic::Ordering::SeqCst),
     )
-    .and_then(|task| std::fs::metadata(task.join("exe")).ok())
+    .and_then(|task| crate::host_fs::metadata(task.join("exe")).ok())
     .map(|meta| {
         use std::os::unix::fs::MetadataExt;
         (meta.dev(), meta.ino())
@@ -11540,14 +11560,14 @@ pub(crate) async fn record_host_input<G, T>(
 /// the host; the flag keeps a filesystem that would revalidate from doing
 /// so.
 fn cached_file_type(path: &std::path::Path) -> Option<(libc::mode_t, u64)> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // A host path (`crate::host_fs`): the descriptor's link below `/proc`.
+    let (dirfd, path) = crate::host_fs::at(path).ok()?;
     let mut buffer = std::mem::MaybeUninit::<libc::statx>::uninit();
     // SAFETY: `path` is NUL-terminated and `buffer` has room for a whole
     // `struct statx`.
     let result = unsafe {
         libc::statx(
-            libc::AT_FDCWD,
+            dirfd,
             path.as_ptr(),
             libc::AT_STATX_DONT_SYNC,
             libc::STATX_TYPE | libc::STATX_MODE | libc::STATX_INO,
@@ -14303,7 +14323,8 @@ where
 {
     if let Some(backtrace) = guest.backtrace() {
         if let Some(path) = m_path {
-            let file = File::create(path).expect("Failed to open preemption stacktrace log file");
+            let file = crate::host_fs::create(path)
+                .expect("Failed to open preemption stacktrace log file");
             serde_json::to_writer(file, &backtrace.force_pretty()).unwrap();
         } else {
             crate::util::capped_eprintln!("{}", backtrace.force_pretty());
@@ -16541,7 +16562,8 @@ pub fn hermit_task_named(caller: DetTid, tgid: Option<i32>, tid: i32) -> bool {
     if !in_hermits_group || !descends_from(caller.as_raw(), hermit) {
         return false;
     }
-    let namespace = |path: String| fs::metadata(path).map(|meta| (meta.dev(), meta.ino()));
+    let namespace =
+        |path: String| crate::host_fs::metadata(path).map(|meta| (meta.dev(), meta.ino()));
     match (
         namespace(format!("/proc/{}/ns/pid", caller.as_raw())),
         namespace("/proc/self/ns/pid".to_owned()),
@@ -16556,7 +16578,7 @@ pub fn hermit_task_named(caller: DetTid, tgid: Option<i32>, tid: i32) -> bool {
 /// for any of its threads). A task that cannot be read is not.
 fn descends_from(task: i32, ancestor: i32) -> bool {
     let parent = |pid: i32| -> Option<i32> {
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let stat = crate::host_fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // The command name may hold spaces and parentheses: fields resume
         // after the last ')', as state, ppid.
         stat.rsplit_once(')')?

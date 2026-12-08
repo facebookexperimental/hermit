@@ -213,7 +213,7 @@ impl RejoinWriter {
     /// Create the log in `dir`, header included, so that a recording with no
     /// readmissions still has one.
     pub(crate) fn create(dir: &Path) -> io::Result<Self> {
-        let mut file = File::create(dir.join(REJOIN_LOG_NAME))?;
+        let mut file = crate::host_fs::create(dir.join(REJOIN_LOG_NAME))?;
         file.write_all(format!("{HEADER}\n").as_bytes())?;
         Ok(RejoinWriter { file })
     }
@@ -241,8 +241,8 @@ pub(crate) fn ordered(rejoins: &[Rejoin]) -> Result<(), String> {
 /// Replay side: read the log the recording in `dir` wrote.
 pub(crate) fn read(dir: &Path) -> Result<VecDeque<Rejoin>, String> {
     let path = dir.join(REJOIN_LOG_NAME);
-    let text =
-        std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let text = crate::host_fs::read_to_string(&path)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
     parse(&text)
 }
 
