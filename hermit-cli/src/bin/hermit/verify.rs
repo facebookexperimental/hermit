@@ -684,6 +684,7 @@ fn runtime_stats(summary: &RunSummary) -> RuntimeStats {
             .as_ref()
             .map(|histogram| histogram.compact()),
         initial_signals: summary.initial_signals,
+        host_mounts_followed: summary.host_mounts_followed.clone(),
     }
 }
 

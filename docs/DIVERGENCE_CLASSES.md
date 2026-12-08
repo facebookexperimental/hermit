@@ -223,6 +223,39 @@ The one remaining case is a coincidence: a host file replaced during an attempt
 before the divergence, and an unrelated flaky product divergence in that same
 attempt. That attempt earns the one retry.
 
+### A host mount the host detached during a run
+
+A run's mount namespace starts as a copy of the host's, so it holds host
+mounts the guest is never shown. Removing a mount point on the host (a login
+manager tearing down `/run/user/<uid>`, another tool unmounting under
+`/data`) detaches the copies of the mounts there in every namespace,
+whatever their propagation (`detach_mounts`). The guest-mount model sees the
+detach at its next reading of the namespace, and decides:
+
+- It stops the run by name wherever a guest result can observe the detach:
+  a mount the guest is shown, one the guest's call is about to use, one a
+  guest call made, copied, named or consulted, any mount when a task of the
+  namespace has its root moved by `chroot`, and a later call that reads the
+  changed place (an umount of its unlocked parent, a non-recursive bind or a
+  move of it, an umount or move of a mount that covered it).
+- It follows the detach as host input, without stopping, in two cases: a
+  mount whose location no guest root reaches, because another mount covers
+  it (Hermit's own `/run` over the host's `/run/user/<uid>`), and a hidden
+  host mount that no guest call made, copied, touched or was shown, whose
+  change comes only through the host filesystem (lead-449 ruling on seat C
+  finding 1, 2026-12-08, (B); the owner may overrule).
+
+For the mounts it follows, L2 determinism holds relative to an unchanging
+host filesystem, as for every other host-file input: a lookup the guest
+makes there sees the host's change. Each one is named in the run's
+evidence, so a later divergence can be attributed to host churn:
+
+- a WARN line with the stable prefix `HERMIT_HOST_MOUNT_FOLLOWED`, with the
+  count, the model namespace and, for each mount, its kernel mount ID, why it
+  was followed (`covered` or `untouched-host-original`) and its mount point;
+- the run summary's `host_mounts_followed` (`--summary-json`), and each run's
+  `runtime.runN.host_mounts_followed` in a `--verify-json` report.
+
 ### Between separate runs
 
 Two separate invocations of the same command and seed have no shared side

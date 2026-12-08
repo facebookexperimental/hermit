@@ -588,6 +588,12 @@ mod tests {
         // (domain 17, `RECORD_LOCK_WAIT_WIRE`). A build at 80 and this one
         // refuse each other. after(80); digest computed at this head.
         (81, "d9df914dd7c124e1", "5281b09240644c36"),
+        // Adds `MountReply::ConfirmRefusal` (domain 15, `GUEST_MOUNTS_WIRE`):
+        // a refusal for a lock the model infers, which the performer has the
+        // kernel confirm before the guest receives it (third review seat,
+        // round 2, C2). A build at 81 and this one refuse each other.
+        // after(81); digest computed at this head.
+        (82, "8725f008562c4418", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

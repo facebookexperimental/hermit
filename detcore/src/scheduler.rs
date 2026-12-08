@@ -25291,6 +25291,9 @@ impl Scheduler {
                 watch: None,
                 stdio_changed: Vec::new(),
                 initial_signals: None,
+                // GlobalState adds the host mounts the guest-mount model
+                // followed (`GuestMountState::followed_host_mounts`).
+                host_mounts_followed: Vec::new(),
                 // GlobalState names the files the exclusive rewrite left
                 // unchanged for want of mapping symbols (aarch64).
                 exclusive_rewrite_unmarked: Vec::new(),

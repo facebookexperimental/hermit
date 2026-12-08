@@ -3267,6 +3267,7 @@ impl GlobalState {
         // since its recording. Like `preemption`, outside the INFO view.
         summary.host_inputs = host_inputs;
         summary.initial_signals = self.initial_signals();
+        summary.host_mounts_followed = self.guest_mounts.lock().unwrap().followed_host_mounts();
         if let Some(replay) = &self.replay_host_inputs {
             summary.host_inputs_changed = replay.lock().unwrap().changes().to_vec();
         }
@@ -9536,8 +9537,10 @@ pub enum SignalScope {
 /// which a chown from a guest-made user namespace asks before it changes
 /// anything, and makes the `ChangeFileOwner` response's file number optional
 /// (a change numbers no file). 81 adds `RecordLockWait`, the waiting POSIX
-/// record locks kept for Linux's deadlock check. 81 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 81;
+/// record locks kept for Linux's deadlock check. 82 adds
+/// `MountReply::ConfirmRefusal`, a refusal for a lock the model infers, which the
+/// kernel confirms. 82 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 82;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
