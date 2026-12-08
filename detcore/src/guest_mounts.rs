@@ -2635,6 +2635,15 @@ impl GuestMountState {
     /// when it does but cannot place the task's root, since a rendering from
     /// any other root would not be Linux's.
     fn render(&mut self, task: DetTid, mounts: bool) -> Result<Option<Vec<u8>>, String> {
+        // A task a clone put in a namespace the model did not make: `ns_of`
+        // would fall back to the launch namespace, whose table is not its.
+        if self.pending_clones.contains(&Self::task_key(task)) {
+            return Err(
+                "the clone that made the task's mount namespace could not be modeled, so its \
+                 mount table cannot be shown"
+                    .to_owned(),
+            );
+        }
         let Some(ns) = self.ns_of(task) else {
             return Ok(None);
         };
@@ -3098,6 +3107,9 @@ mod tests {
                 .expect("a namespace"),
         )
         .unwrap();
+        // The child whose clone was not committed is refused by name, not
+        // shown the launch namespace's table (third review seat, C3).
+        assert!(state.render(unplaced, false).is_err());
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(text.contains(" /tmp/w "), "{text}");
         assert!(!text.contains("/data"), "{text}");
