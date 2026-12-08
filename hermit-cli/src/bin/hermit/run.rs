@@ -20297,7 +20297,7 @@ impl RunOpts {
             if backend {
                 PlannedMount::backend(mount)
             } else {
-                PlannedMount::hermit(mount)
+                PlannedMount::caller(mount)
             }
         };
         let dev_shm = private_dev_shm(self.dev_shm_covering_targets());
