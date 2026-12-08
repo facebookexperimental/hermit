@@ -1718,6 +1718,13 @@ mod tests {
         ("strace-only", &["--strace-only"]),
         ("tmp", &["--tmp=/tmp/guest tmp"]),
         ("image", &["--image=docker.io/library/busybox@sha256:00"]),
+        (
+            "image-root",
+            &[
+                "--image=docker.io/library/busybox@sha256:00",
+                "--image-root=read-only",
+            ],
+        ),
         ("audit", &["--audit=/tmp/audit record"]),
         ("seed-from", &["--seed-from=Args"]),
         (
