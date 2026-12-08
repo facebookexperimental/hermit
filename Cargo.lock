@@ -472,7 +472,7 @@ dependencies = [
 [[package]]
 name = "dagrun"
 version = "0.15.0"
-source = "git+https://github.com/rrnewton/agent-utils.git?rev=ac2403a530f1d51b69d22115baecbc567407b1e1#ac2403a530f1d51b69d22115baecbc567407b1e1"
+source = "git+https://github.com/rrnewton/agent-utils.git?rev=db0f7488ce403a82e7166b1db4b973f3057e6840#db0f7488ce403a82e7166b1db4b973f3057e6840"
 dependencies = [
  "dagrun-model",
  "libc",
@@ -486,7 +486,7 @@ dependencies = [
 [[package]]
 name = "dagrun-model"
 version = "0.1.0"
-source = "git+https://github.com/rrnewton/agent-utils.git?rev=ac2403a530f1d51b69d22115baecbc567407b1e1#ac2403a530f1d51b69d22115baecbc567407b1e1"
+source = "git+https://github.com/rrnewton/agent-utils.git?rev=db0f7488ce403a82e7166b1db4b973f3057e6840#db0f7488ce403a82e7166b1db4b973f3057e6840"
 dependencies = [
  "libc",
  "serde_json",
@@ -2515,7 +2515,7 @@ dependencies = [
 [[package]]
 name = "testrun-core"
 version = "0.1.0"
-source = "git+https://github.com/rrnewton/agent-utils.git?rev=ac2403a530f1d51b69d22115baecbc567407b1e1#ac2403a530f1d51b69d22115baecbc567407b1e1"
+source = "git+https://github.com/rrnewton/agent-utils.git?rev=db0f7488ce403a82e7166b1db4b973f3057e6840#db0f7488ce403a82e7166b1db4b973f3057e6840"
 dependencies = [
  "libc",
  "serde",
