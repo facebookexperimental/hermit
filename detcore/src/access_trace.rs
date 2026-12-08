@@ -26,7 +26,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::fs::File;
 use std::io;
 use std::io::BufWriter;
 use std::io::Write;
@@ -1331,7 +1330,10 @@ impl AccessTraceWriter {
         max_bytes: Option<u64>,
     ) -> io::Result<Self> {
         let mut writer = Self::with_header(
-            Box::new(BufWriter::with_capacity(1 << 20, File::create(path)?)),
+            Box::new(BufWriter::with_capacity(
+                1 << 20,
+                crate::host_fs::create(path)?,
+            )),
             TraceHeader::new(from).with_untyped_descriptors(untyped_descriptors),
             max_records,
             max_bytes,

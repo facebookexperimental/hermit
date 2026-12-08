@@ -16668,12 +16668,15 @@ fn run_ptrace_pivot_root_moves_a_sibling_working_directory() {
 
 /// tests/c/pivot_root_without_proc.c: pivot_root into a root with no /proc,
 /// then getcwd and chdir, a link that follows a symbolic link, a pipe, an
-/// epoll and an exec of a program in the new root. On KVM each of these went
-/// through the supervisor's own /proc (descriptor links, a magic-link
-/// `linkat`, the loader's executable path) or read a host setting from it at
-/// first use (Detcore's pipe floor), and failed once the task's root had no
-/// /proc; they now go through handles opened before any pivot. Linux's lines
-/// on each backend, at L2.
+/// epoll, a bind of a TCP socket to an ephemeral port and an exec of a program
+/// in the new root. On KVM each of these went through the supervisor's own
+/// /proc (descriptor links, a magic-link `linkat`, the loader's executable
+/// path) or read a host setting from it at first use (Detcore's pipe floor,
+/// and its `ip_local_port_range` for the bind, where the read failed and the
+/// tool panicked), and failed once the task's root had no /proc. They now go
+/// through handles opened before any pivot: LinuxEmu's `/proc` handle, and
+/// Detcore's host root (`crate::host_fs`), from which every host path Detcore
+/// reads is looked up. Linux's lines on each backend, at L2.
 fn run_guest_pivot_root_into_a_root_without_proc(backend: &str) {
     let guest = pivot_root_without_proc_guest()
         .to_str()
@@ -16685,7 +16688,7 @@ fn run_guest_pivot_root_into_a_root_without_proc(backend: &str) {
     assert_eq!(
         run_l2_shell_script(backend, &script),
         "proc: absent\ncwd: /\nsub: /sub\nlink: 0 data\npipe: hi\nepoll: 0\n\
-         after exec: cwd=/\nrc=0\n",
+         bind: 0 assigned\nafter exec: cwd=/\nrc=0\n",
         "{backend}"
     );
 }
@@ -16968,6 +16971,63 @@ fn run_kvm_a_bind_of_procfs_is_refused_by_name() {
             "the Linux provider declines statx: KVM: a lookup that reaches procfs is refused \
              with EACCES: the guest's /proc is synthesized, and this provider exposes no procfs \
              file system to identify, bind or mount from"
+        ),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!stdout(&output).contains("rc="), "{}", stdout(&output));
+}
+
+/// On KVM a read below a procfs the guest mounted (`mount -t proc proc DIR`)
+/// reaches the host's procfs, which the Linux provider exposes no file
+/// system of: its EACCES carries the typed refusal `Procfs`, and Detcore
+/// refuses the call by name rather than hand the guest an EACCES where Linux
+/// reads the file. On ptrace, the reference, the read succeeds, as on Linux.
+/// The ptrace run is not verified: ptrace reads such a procfs raw, which is
+/// not deterministic yet (another change addresses it).
+#[test]
+fn run_kvm_a_read_below_a_procfs_mounted_elsewhere_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_a_read_below_a_procfs_mounted_elsewhere_is_refused_by_name") {
+        eprintln!("skipping the KVM procfs-elsewhere read case: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let script = r#"
+        mkdir -p /tmp/np
+        unshare -m sh -c 'mount --make-rprivate / && mount -t proc proc /tmp/np \
+            && head -1 /tmp/np/self/status; echo "rc=$?"'
+        echo done
+    "#;
+    let args = |backend: &'static str| {
+        [
+            backend,
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ]
+    };
+    let ptrace = args("--backend=ptrace");
+    let output = hermit(&ptrace);
+    assert_success(&output, &ptrace);
+    assert_eq!(stdout(&output), "Name:\thead\nrc=0\ndone\n");
+    let args = args("--backend=kvm");
+    let output = hermit(&args);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{args:?}: {}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains(
+            "refused by the backend: KVM: a lookup that reaches procfs is refused with EACCES: \
+             the guest's /proc is synthesized, and this provider exposes no procfs file system \
+             to identify, bind or mount from"
         ),
         "{}",
         stderr(&output)

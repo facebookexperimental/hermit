@@ -83,8 +83,10 @@ pub(crate) fn effective_ids_for_virtual_root(image: &SetIdImage, no_new_privs: b
 pub(crate) fn set_id_image(path: &Path) -> Option<SetIdImage> {
     let stat = crate::util::raw_stat(path).ok()?;
     let nosuid = mount_flags(path)? & libc::ST_NOSUID != 0;
-    let uid_map = crate::util::raw_read_file(Path::new("/proc/self/uid_map")).ok()?;
-    let gid_map = crate::util::raw_read_file(Path::new("/proc/self/gid_map")).ok()?;
+    // The tool's own maps, the guest's user namespace's: host paths
+    // (`crate::host_fs`), whatever root the image is below.
+    let uid_map = crate::host_fs::read("/proc/self/uid_map").ok()?;
+    let gid_map = crate::host_fs::read("/proc/self/gid_map").ok()?;
     Some(SetIdImage {
         mode: stat.st_mode,
         uid: stat.st_uid,

@@ -55,13 +55,11 @@
 //! caller to log.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::fs::File;
 use std::io::Write;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -294,7 +292,7 @@ pub(crate) fn capture(
     let (cfg, exit, death) = (cfg.clone(), *exit, *death);
     run_within(end + HELPER_SLACK, move |abandoned| {
         // A memory that is already gone still leaves the notes worth keeping.
-        let mem = File::open(format!("/proc/{}/mem", exit.tid.as_raw())).ok();
+        let mem = crate::host_fs::open_read(format!("/proc/{}/mem", exit.tid.as_raw())).ok();
         let dying = Dying {
             exit: &exit,
             death: &death,
@@ -393,7 +391,7 @@ fn capture_abandonable(
 ) -> anyhow::Result<Outcome> {
     let end = capture_end(dying.start, cfg.time_limit, dying.exit.deadline);
     let snapshot = Snapshot::read(dying)?;
-    fs::create_dir_all(&cfg.dir)?;
+    crate::host_fs::create_dir_all(&cfg.dir)?;
     let _lock = DirLock::acquire(&cfg.dir, end)?;
     remove_orphaned_temps(&cfg.dir, cfg.time_limit * 2)?;
     let used = regular_file_bytes(&cfg.dir)?;
@@ -419,17 +417,17 @@ fn capture_abandonable(
             let segments = snapshot.segments(tier);
             let result = write_core(&temp, budget, deadline, &snapshot, &segments, mem);
             if result.is_err() {
-                let _ = fs::remove_file(&temp);
+                let _ = crate::host_fs::remove_file(&temp);
             }
             result
         },
     )?;
     if written.is_some() {
         if abandoned.load(Ordering::SeqCst) {
-            let _ = fs::remove_file(&temp);
+            let _ = crate::host_fs::remove_file(&temp);
             anyhow::bail!("the tracer gave up on this capture");
         }
-        fs::rename(&temp, &path)?;
+        crate::host_fs::rename(&temp, &path)?;
         return Ok(Outcome::Written { path });
     }
     Ok(Outcome::NoRoom { budget })
@@ -485,7 +483,7 @@ struct DirLock {
 
 impl DirLock {
     fn acquire(dir: &Path, deadline: Instant) -> anyhow::Result<Self> {
-        let file = File::open(dir)?;
+        let file = crate::host_fs::open_read(dir)?;
         loop {
             // SAFETY: flock on a descriptor this function owns.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -509,7 +507,7 @@ impl DirLock {
 fn free_name(dir: &Path, stem: &str) -> std::io::Result<String> {
     let mut name = format!("{stem}.zst");
     for n in 1u32.. {
-        if !dir.join(&name).try_exists()? {
+        if !crate::host_fs::try_exists(dir.join(&name))? {
             break;
         }
         name = format!("{stem}.{n}.zst");
@@ -532,17 +530,17 @@ fn remove_orphaned_temps(dir: &Path, min_age: Duration) -> std::io::Result<()> {
     // can run in the guest's process. As with std's read_dir, a directory
     // that cannot be opened is the caller's error, and a listing error ends
     // the cleanup without failing the capture.
-    drop(crate::util::RawFd::open(
+    drop(crate::host_fs::open(
         dir,
         libc::O_RDONLY | libc::O_DIRECTORY,
     )?);
-    let _ = crate::util::find_in_directory(dir, |name| {
+    let _ = crate::host_fs::find_in_directory(dir, |name| {
         let text = name.to_string_lossy();
         if !(text.starts_with(".hermit-") && text.contains("core.") && text.ends_with(".zst.tmp")) {
             return None::<()>;
         }
         let path = dir.join(name);
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
+        let Ok(metadata) = crate::host_fs::symlink_metadata(&path) else {
             return None;
         };
         let old = metadata
@@ -551,7 +549,7 @@ fn remove_orphaned_temps(dir: &Path, min_age: Duration) -> std::io::Result<()> {
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age >= min_age);
         if metadata.is_file() && old {
-            let _ = fs::remove_file(&path);
+            let _ = crate::host_fs::remove_file(&path);
         }
         None
     });
@@ -561,8 +559,8 @@ fn remove_orphaned_temps(dir: &Path, min_age: Duration) -> std::io::Result<()> {
 /// Bytes held by the regular files directly in `dir`.
 fn regular_file_bytes(dir: &Path) -> std::io::Result<u64> {
     let mut total = 0u64;
-    let failed =
-        crate::util::find_in_directory(dir, |name| match fs::symlink_metadata(dir.join(name)) {
+    let failed = crate::host_fs::find_in_directory(dir, |name| {
+        match crate::host_fs::symlink_metadata(dir.join(name)) {
             Ok(metadata) => {
                 if metadata.file_type().is_file() {
                     total = total.saturating_add(metadata.len());
@@ -570,7 +568,8 @@ fn regular_file_bytes(dir: &Path) -> std::io::Result<u64> {
                 None
             }
             Err(error) => Some(error),
-        })?;
+        }
+    })?;
     match failed {
         Some(error) => Err(error),
         None => Ok(total),
@@ -681,7 +680,7 @@ fn in_core_order(mut tids: Vec<i32>, dumper: i32) -> Vec<i32> {
 /// The TIDs listed in `/proc/<tgid>/task`, or none when it cannot be read.
 fn thread_ids(tgid: i32) -> Vec<i32> {
     let mut tids = Vec::new();
-    let _ = crate::util::find_in_directory(Path::new(&format!("/proc/{tgid}/task")), |name| {
+    let _ = crate::host_fs::find_in_directory(format!("/proc/{tgid}/task"), |name| {
         tids.extend(name.to_str().and_then(|name| name.parse::<i32>().ok()));
         None::<()>
     });
@@ -808,7 +807,7 @@ impl Snapshot {
             })
             .collect();
         let cmdline = process.cmdline().unwrap_or_default().join(" ");
-        let auxv = fs::read(format!("/proc/{tid}/auxv")).ok();
+        let auxv = crate::host_fs::read(format!("/proc/{tid}/auxv")).ok();
         let identity = Identity::read(dying.death, cmdline)?;
         let mut notes = Vec::new();
         for (index, thread) in dying.threads.iter().enumerate() {
@@ -981,7 +980,7 @@ fn holds_anonymous_pages(map: &MemoryMap) -> bool {
 /// anonymous private and shared, ELF headers, private hugetlb) when it cannot
 /// be read. Unknown bits are ignored.
 fn coredump_filter(tid: i32) -> CoredumpFlags {
-    fs::read_to_string(format!("/proc/{tid}/coredump_filter"))
+    crate::host_fs::read_to_string(format!("/proc/{tid}/coredump_filter"))
         .ok()
         .and_then(|text| u32::from_str_radix(text.trim(), 16).ok())
         .map_or(
@@ -1400,12 +1399,9 @@ fn write_core(
     segments: &[Segment],
     mem: Option<&File>,
 ) -> Result<u64, WriteError> {
-    let _ = fs::remove_file(temp);
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(temp)?;
+    let _ = crate::host_fs::remove_file(temp);
+    let file =
+        crate::host_fs::open_file(temp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)?;
     let mut out = Compressed {
         file,
         buf: Vec::with_capacity(CHUNK),
@@ -1473,6 +1469,8 @@ fn read_fully(mem: &File, buf: &mut [u8], addr: u64) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     /// The TGID of this test process, whose threads the tests offer.

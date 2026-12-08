@@ -303,7 +303,7 @@ impl ReaderContext {
 }
 
 fn read_views(tid: i32, fact: ControllerCaptureFact) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
-    let root = File::open("/proc").map_err(|_| "controller procfs open failed")?;
+    let root = crate::host_fs::open_read("/proc").map_err(|_| "controller procfs open failed")?;
     let metadata = root
         .metadata()
         .map_err(|_| "controller procfs identity failed")?;

@@ -184,14 +184,10 @@ pub fn write_without_waiting_for_a_reader(fd: RawFd, bytes: &[u8]) -> io::Result
                 )
             },
             libc::S_IFIFO | libc::S_IFCHR => {
-                let path = proc_self_fd_path(fd);
-                // SAFETY: `path` is NUL-terminated.
-                let reopened = unsafe {
-                    libc::open(
-                        path.as_ptr().cast(),
-                        libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY,
-                    )
-                };
+                let reopened = reopen_own(
+                    &proc_self_fd_path(fd),
+                    libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY,
+                );
                 if reopened < 0 {
                     let errno = match last_errno() {
                         libc::ENXIO => libc::EPIPE,
@@ -303,14 +299,10 @@ pub fn last_errno() -> i32 {
 /// `O_NOCTTY`: a session leader (the container init) must not acquire the
 /// terminal as its controlling terminal by writing a diagnostic to it.
 fn write_through_new_description(fd: RawFd, bytes: &[u8]) -> i32 {
-    let path = proc_self_fd_path(fd);
-    // SAFETY: `path` is NUL-terminated.
-    let reopened = unsafe {
-        libc::open(
-            path.as_ptr().cast(),
-            libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY,
-        )
-    };
+    let reopened = reopen_own(
+        &proc_self_fd_path(fd),
+        libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY,
+    );
     if reopened < 0 {
         // ENXIO is a pipe with no reader: nothing written, nothing raised.
         return 0;
@@ -321,6 +313,20 @@ fn write_through_new_description(fd: RawFd, bytes: &[u8]) -> i32 {
     // SAFETY: closes only the descriptor opened above.
     unsafe { libc::close(reopened) };
     errno
+}
+
+/// The NUL-terminated absolute host path `path` (`/proc/self/fd/<fd>`)
+/// opened with `flags`, looked up from the host root (`crate::host_fs`), so
+/// that a guest's `pivot_root` or mount namespace on the thread this runs on
+/// cannot hide it; without allocating.
+fn reopen_own(path: &[u8; 32], flags: libc::c_int) -> libc::c_int {
+    match crate::host_fs::root_fd() {
+        // SAFETY: `path` is NUL-terminated and starts with `/`, so its tail is
+        // a NUL-terminated relative name.
+        Some(root) => unsafe { libc::openat(root, path[1..].as_ptr().cast(), flags) },
+        // SAFETY: `path` is NUL-terminated.
+        None => unsafe { libc::open(path.as_ptr().cast(), flags) },
+    }
 }
 
 /// `/proc/self/fd/<fd>` as a NUL-terminated path, built without allocating:

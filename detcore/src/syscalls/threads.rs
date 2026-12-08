@@ -1546,7 +1546,7 @@ mod status_files {
     pub(super) fn read(pid: Pid, tid: Pid) -> Result<Vec<u8>, Errno> {
         if !enabled() {
             let path = format!("/proc/{}/task/{}/status", pid.as_raw(), tid.as_raw());
-            return std::fs::read(path).map_err(|_| Errno::ESRCH);
+            return crate::host_fs::read(path).map_err(|_| Errno::ESRCH);
         }
         let key = (pid.as_raw(), tid.as_raw());
         let kept = open().get(&key).cloned();
@@ -1559,7 +1559,7 @@ mod status_files {
             open().remove(&key);
         }
         let path = format!("/proc/{}/task/{}/status", key.0, key.1);
-        let file = File::open(path).map_err(|_| Errno::ESRCH)?;
+        let file = crate::host_fs::open_read(path).map_err(|_| Errno::ESRCH)?;
         let bytes = read_whole(&file).map_err(|_| Errno::ESRCH)?;
         let mut files = open();
         if files.len() < CAPACITY {
@@ -2101,7 +2101,7 @@ fn snapshot_process_group(pid: Pid) -> Result<libc::pid_t, Errno> {
 
 fn guest_fd_status_flags(pid: Pid, fd: libc::c_int) -> Result<libc::c_int, Errno> {
     let path = format!("/proc/{}/fdinfo/{}", pid.as_raw(), fd);
-    let contents = std::fs::read_to_string(path).map_err(|_| Errno::EBADF)?;
+    let contents = crate::host_fs::read_to_string(path).map_err(|_| Errno::EBADF)?;
     let flags = contents
         .lines()
         .find_map(|line| line.strip_prefix("flags:"))
@@ -5152,16 +5152,16 @@ impl<T: RecordOrReplay> Detcore<T> {
         path: &std::path::Path,
     ) -> Option<crate::exec_record::ExecRecord> {
         let task = self.guest_task_directory(guest)?;
-        let root = std::fs::read_link(task.join("root")).ok()?;
+        let root = crate::host_fs::read_link(task.join("root")).ok()?;
         let inside = |link: std::path::PathBuf| {
             Some(std::path::Path::new("/").join(link.strip_prefix(&root).ok()?))
         };
-        let cwd = inside(std::fs::read_link(task.join("cwd")).ok()?)?;
+        let cwd = inside(crate::host_fs::read_link(task.join("cwd")).ok()?)?;
         let spelled = if path.is_absolute() || dirfd == libc::AT_FDCWD {
             cwd.join(path)
         } else {
             let descriptor = task.join("fd").join(dirfd.to_string());
-            let directory = inside(std::fs::read_link(descriptor).ok()?)?;
+            let directory = inside(crate::host_fs::read_link(descriptor).ok()?)?;
             // An empty path names the descriptor itself; without
             // `AT_EMPTY_PATH` the exec fails, and the record with it.
             if path.as_os_str().is_empty() {
@@ -5255,7 +5255,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let named = std::fs::metadata(root.join(spelled.strip_prefix("/").ok()?))
             .ok()
             .map(|metadata| (metadata.dev(), metadata.ino()));
-        let tool_image = std::fs::metadata("/proc/self/exe")
+        let tool_image = crate::host_fs::metadata("/proc/self/exe")
             .ok()
             .map(|metadata| (metadata.dev(), metadata.ino()));
         (Some(record.identity()) == named && Some(record.identity()) != tool_image)
@@ -5287,8 +5287,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let no_new_privs =
             if crate::procfs_inode::tool_can_name_guest_descriptors(&self.cfg.backend) {
                 let status =
-                    crate::util::raw_read_file(&self.guest_task_directory(guest)?.join("status"))
-                        .ok()?;
+                    crate::host_fs::read(self.guest_task_directory(guest)?.join("status")).ok()?;
                 crate::secure_exec::no_new_privs(&status)?
             } else {
                 false
@@ -5824,7 +5823,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // file is an unrelated host task's, so the set counts as unread.
         let host_readable = matches!(witness, super::chosen_ids::FaultWitness::HostMaps(_));
         let capabilities = host_readable
-            .then(|| std::fs::read_to_string(status).ok())
+            .then(|| crate::host_fs::read_to_string(status).ok())
             .flatten()
             .and_then(|status| {
                 status
@@ -7743,7 +7742,7 @@ fn mapping_is_writable(pid: i32, address: usize) -> bool {
 /// `/proc/<pid>/maps`, or `None` if no mapping contains it or the file cannot be
 /// read.
 fn mapping_permissions(pid: i32, address: usize) -> Option<[u8; 4]> {
-    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    let maps = crate::host_fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
     maps.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
         let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
@@ -10251,7 +10250,7 @@ mod tests {
 /// read as bytes: its `Name:` line is the thread's `comm`, which need
 /// not be UTF-8, and only the ASCII `Uid:` field is decoded.
 pub(crate) fn real_uid(tid: i32) -> Option<u32> {
-    let status = std::fs::read(format!("/proc/{tid}/status")).ok()?;
+    let status = crate::host_fs::read(format!("/proc/{tid}/status")).ok()?;
     uid_from_status_bytes(&status)
 }
 

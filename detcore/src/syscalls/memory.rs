@@ -663,7 +663,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // sequentialized schedule.
         let smaps = self
             .guest_task_directory(guest)
-            .and_then(|directory| crate::util::raw_read_listing(&directory.join("smaps")).ok());
+            .and_then(|directory| crate::host_fs::read_listing(directory.join("smaps")).ok());
         let check = if requested <= current {
             BrkMappingCheck::Shrink { new_end, old_end }
         } else {

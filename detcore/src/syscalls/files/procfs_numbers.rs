@@ -119,7 +119,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         } else {
             PathBuf::from(format!("/proc/thread-self/fd/{dirfd}"))
         };
-        let base = std::fs::read_link(link).ok()?;
+        let base = crate::host_fs::read_link(link).ok()?;
         (base.is_absolute() && !base.as_os_str().as_bytes().ends_with(b" (deleted)"))
             .then_some(base)
     }
@@ -622,7 +622,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             return None;
         }
-        let kernel = std::fs::read_link(format!("/proc/thread-self/fd/{fd}")).ok()?;
+        let kernel = crate::host_fs::read_link(format!("/proc/thread-self/fd/{fd}")).ok()?;
         let held = ids::named_ids(&kernel);
         if held.is_empty() {
             return kernel.starts_with("/proc").then_some(kernel);
@@ -688,6 +688,7 @@ fn open_path(from: RawFd, names: Vec<OsString>, absolute: bool) -> Option<OwnedF
 /// among its components and the kernel's numbers. `None` for a directory
 /// that was removed.
 fn resolved_name(fd: &OwnedFd) -> Option<PathBuf> {
-    let name = std::fs::read_link(format!("/proc/thread-self/fd/{}", fd.as_raw_fd())).ok()?;
+    let name =
+        crate::host_fs::read_link(format!("/proc/thread-self/fd/{}", fd.as_raw_fd())).ok()?;
     (name.is_absolute() && !name.as_os_str().as_bytes().ends_with(b" (deleted)")).then_some(name)
 }

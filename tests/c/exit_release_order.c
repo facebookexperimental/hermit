@@ -16,7 +16,10 @@
  * Linux's exit closes the descriptors upwards (close_files), but queues each
  * final fput as task work, which runs last in, first out after the closes
  * (fs/file_table.c, kernel/task_work.c): the highest descriptor's pipe is
- * released first. Linux prints:
+ * released first. The parent closes its own write ends before it lets the
+ * child exit (the `go` pipe), so the child's exit drops every last reference
+ * whatever the schedule: were the child to exit first, the parent's own
+ * closes, one call each, upwards, would release the pipes. Linux prints:
  *   exit: ready 2 1 0
  */
 
@@ -47,21 +50,34 @@ int main(void) {
       return 1;
     }
   }
+  int go[2];
+  if (pipe(go) != 0) {
+    perror("pipe");
+    return 1;
+  }
   pid_t child = fork();
   if (child < 0) {
     perror("fork");
     return 1;
   }
   if (child == 0) {
+    close(go[1]);
     for (int k = 0; k < PIPES; k++) {
       close(pipes[k][0]);
     }
-    /* Exit holding the write ends. */
+    /* Wait until the parent holds no write end, then exit holding them. */
+    char byte;
+    if (read(go[0], &byte, 1) < 0) {
+      _exit(1);
+    }
     _exit(0);
   }
+  close(go[0]);
   for (int k = 0; k < PIPES; k++) {
     close(pipes[k][1]);
   }
+  /* The child may exit now: end of file on `go`. */
+  close(go[1]);
   if (waitpid(child, NULL, 0) != child) {
     perror("waitpid");
     return 1;

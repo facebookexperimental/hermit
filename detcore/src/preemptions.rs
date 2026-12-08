@@ -8293,7 +8293,7 @@ fn read_preemption_record(path: &Path) -> PreemptionRecord {
 
         use anyhow::Context;
 
-        let mut file = std::fs::File::open(path)?;
+        let mut file = crate::host_fs::open_read(path)?;
         let start = file.stream_position().unwrap_or(0);
         let recording = if file.seek(SeekFrom::Start(start)).is_ok() {
             streaming::parse_utf8_pass::<serde::de::IgnoredAny, _>(&mut file)?;
