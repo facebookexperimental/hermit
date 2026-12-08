@@ -28438,21 +28438,35 @@ fn run_ptrace_clone_pidfd_gives_the_parent_a_pidfd() {
 
 /// tests/c/exec_with_blocked_sibling.c: the main thread of a two-thread
 /// process execs while its other thread is blocked in `epoll_wait`, a pipe
-/// read, `pthread_cond_wait` or `pause`. Linux's exec kills that thread
-/// wherever it is blocked (`de_thread`, fs/exec.c) and goes on. On KVM the
-/// blocked thread's Tool callback waits for a turn that the exec, which
+/// read, `pthread_cond_wait` or `pause`; running a loop with no system call,
+/// or one of system calls that do not block; taking a signal sent just before
+/// the exec; running a loop in its signal handler; or exited and never
+/// joined. Linux's exec kills that thread wherever it is (`de_thread`,
+/// fs/exec.c) and goes on, and the new image's one thread is the leader. On
+/// KVM a blocked thread's Tool callback waits for a turn that the exec, which
 /// holds the turn, never gives up, and reverie-kvm waited for it to finish
 /// before replacing the image, so the run hung after the first line
-/// (dh-g9fxwh; `cargo` through its rustup proxy hung the same way). Every
-/// run must print Linux's two lines and reach bitwise parity with INFO
+/// (dh-g9fxwh; `cargo` through its rustup proxy hung the same way); a
+/// running thread waits in its preemption or syscall callback the same way.
+/// Every run must print Linux's two lines and reach bitwise parity with INFO
 /// messages compared, on KVM and on ptrace, the reference.
 fn run_exec_with_blocked_sibling(backend: &str) {
     let _guard = hermit_run_guard();
     let guest = exec_with_blocked_sibling_guest()
         .to_str()
         .expect("guest path should be UTF-8");
-    for mode in ["epoll", "pipe", "futex", "pause"] {
-        let expected = format!("{mode}: exec with the sibling blocked\nafter {mode}: rc=0\n");
+    for (mode, state) in [
+        ("epoll", "the sibling blocked"),
+        ("pipe", "the sibling blocked"),
+        ("futex", "the sibling blocked"),
+        ("pause", "the sibling blocked"),
+        ("spin", "the sibling running"),
+        ("syscall", "the sibling running"),
+        ("signal", "a signal on its way to the sibling"),
+        ("handler", "the sibling running"),
+        ("zombie", "the sibling exited and not joined"),
+    ] {
+        let expected = format!("{mode}: exec with {state}\nafter {mode}: rc=0\n");
         let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let report = directory.path().join("verify.json");
         let report_arg = report.to_str().expect("report path should be UTF-8");
