@@ -1676,6 +1676,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/namespace_kind_calls.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/namespace_kind_calls.c is owned by hermit-cli/tests/cli.rs: run_no_namespace_clone_and_unshare_agree_on_every_namespace_kind runs it on the ptrace backend under run --no-namespace, with and without --allow-unsupported-syscalls, and in a user namespace of the launcher's own. It makes one unshare, clone or clone3 of one namespace kind and prints what the call returned, so the test can show that the three calls agree on every kind: a user, mount or time namespace is refused by name, and the PID, UTS, IPC, cgroup and network kinds are Linux's to answer. It needs exact output per call and kind, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/namespace_mount_rows.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/namespace_mount_rows.c is owned by hermit-cli/tests/cli.rs: guest_mount_and_user_namespaces_read_as_on_linux runs its mountns, userns and pivot modes: unshare(CLONE_NEWNS) with / made recursively private, a bind and a tmpfs mounted, read through, listed in /proc/self/mountinfo and unmounted; unshare(CLONE_NEWUSER) with the overflow id before a map and 0 after the guest writes its own maps; and crun's pivot_root sequence into a bind-mounted directory with the old root detached. Each mode's exact output is what Linux prints in a rootless fixture, and each requires run --strict --verify --verify-strict at bitwise parity, so it remains a guest fixture rather than a manifest cell."

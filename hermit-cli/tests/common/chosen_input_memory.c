@@ -24,7 +24,9 @@
  * over the PID namespace and gets EPERM. No test-only product hook, seccomp
  * filter, or broad errno acceptance is involved. (It used a new user and PID
  * namespace with its own set_tid [1] until --no-namespace refused by name a
- * clone that makes a namespace.)
+ * clone that makes a user namespace; the guest's own set_tid then needs one,
+ * and chosen IDs, whose rewrite gives this EPERM, exist only under
+ * --no-namespace.)
  */
 #define _GNU_SOURCE
 #include <errno.h>

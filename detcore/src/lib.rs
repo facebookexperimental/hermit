@@ -8271,22 +8271,23 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     let result = match unshare_answer(flags) {
                         UnshareAnswer::NoOp => Ok(0),
                         UnshareAnswer::Invalid => Err(Error::Errno(Errno::EINVAL)),
-                        // A namespace-making mask outside hermit-cli's
-                        // container (`DetConfig::in_hermit_container`:
-                        // `--no-namespace`, a library caller) is refused by
-                        // name: the call would run in the launcher's
-                        // namespaces, while Detcore's records of the guest's
-                        // namespaces (user, PID, UTS, IPC, cgroup, network
-                        // and mount) assume that container. The mount kinds
-                        // already reached the refusal below; this covers the
-                        // others (cold review of 98cefe1d, item 8 finding 1).
-                        // A mask of the task-sharing flags alone makes no
-                        // namespace and keeps its answer.
+                        // Outside hermit-cli's container
+                        // (`DetConfig::in_hermit_container`: `--no-namespace`,
+                        // a library caller) a mask that makes a namespace
+                        // whose records assume that container (user, mount,
+                        // time) is refused by name, as such a `clone` and
+                        // `clone3` are: one decision,
+                        // `unshare_namespaces::refused_outside_hermit_container`
+                        // (seat A, round 2, G1). The PID, UTS, IPC, cgroup
+                        // and network kinds are decided below, as in the
+                        // container. A mask of the task-sharing flags alone
+                        // makes no namespace and keeps its answer.
                         UnshareAnswer::Refused
                             if !self.cfg.in_hermit_container
-                                && flags
-                                    & crate::syscalls::unshare_namespaces::NAMESPACE_MAKING_FLAGS
-                                    != 0 =>
+                                && crate::syscalls::unshare_namespaces::refused_outside_hermit_container(
+                                    flags
+                                        & crate::syscalls::unshare_namespaces::NAMESPACE_MAKING_FLAGS,
+                                ) != 0 =>
                         {
                             self.refuse_namespace_operation(guest, call).await
                         }

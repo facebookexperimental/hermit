@@ -114,8 +114,12 @@ fn chosen_clone_preserves_old_stack_inputs_and_native_output_aliases() {
 /// facility refusal cannot impersonate the failure/fallback path this test
 /// exercises. (The original call used to make a new user and PID namespace
 /// with its own set_tid [1]; --no-namespace now refuses a clone that makes a
-/// namespace by name, so the guest's call is a plain one, which reaches the
-/// same rewritten EPERM and fallback.)
+/// user namespace by name, so the guest's call is a plain one, which reaches
+/// the same rewritten EPERM and fallback. A guest without capabilities can
+/// pass its own set_tid only for a PID namespace a user namespace of its own
+/// owns, and chosen IDs, whose rewrite gives this EPERM, exist only under
+/// --no-namespace, so the check of a guest's own set_tid array in the
+/// footprint has no form left.)
 #[test]
 fn chosen_clone_eperm_fallback_preserves_original_input_and_output_aliases() {
     if own_pid_namespace_unavailable(

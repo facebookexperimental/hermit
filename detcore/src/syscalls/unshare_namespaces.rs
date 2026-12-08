@@ -144,11 +144,64 @@ pub(crate) const MOUNT_NAMESPACE_FLAGS: u64 = libc::CLONE_NEWNS as u64 | 0x0010_
 
 /// Every `unshare` flag that makes a namespace: this module's kinds, the
 /// mount namespace's and `CLONE_NEWTIME`. Outside hermit-cli's container
-/// (`DetConfig::in_hermit_container`) a mask with any of them is refused by
-/// name before it is decided, since the records of the guest's namespaces
-/// assume that container.
+/// (`DetConfig::in_hermit_container`) a mask with any of them that
+/// [`refused_outside_hermit_container`] names is refused by name before it is
+/// decided.
 pub(crate) const NAMESPACE_MAKING_FLAGS: u64 =
     OTHER_NAMESPACE_FLAGS | MOUNT_NAMESPACE_FLAGS | CLONE_NEWTIME;
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-G1): which namespaces a guest may make
+// outside Hermit's container.
+/// The namespace kinds a guest may make where it does not run in hermit-cli's
+/// container (`--no-namespace`, a library caller): those whose records hold
+/// for a namespace made below the launcher's namespaces as they do below
+/// Hermit's (seat A, round 2, G1, with the lead's ruling):
+///
+/// - `CLONE_NEWPID`: the record numbers every level from `NSpid`
+///   (`scheduler::pid_namespaces`), and the chosen IDs plan each level
+///   (`chosen_ids::plan_clone_id`); a `CLONE_NEWPID` child gets its chosen
+///   ID at bitwise parity under `--no-namespace`.
+/// - `CLONE_NEWUTS`: Detcore's alone (this module's documentation): the
+///   kernel's UTS namespace is never changed, and Detcore makes Linux's
+///   capability check itself from `capget`.
+/// - `CLONE_NEWIPC`: Detcore refuses System V IPC and POSIX message queues
+///   (`syscall_classification::is_unsupported_async_ipc_syscall`), so it keeps
+///   no IPC state to key by namespace.
+/// - `CLONE_NEWCGROUP`: every `/proc/<pid>/cgroup` renders relative to the
+///   root, `0::/` (`procfs::sanitize_process_cgroup`), which a new cgroup
+///   namespace's root is.
+/// - `CLONE_NEWNET`: a new namespace gets a binding ledger of its own that
+///   starts as Linux starts a new namespace's (`net_binding`), and its
+///   sockets an `SO_NETNS_COOKIE` of their own (`syscalls::net_namespaces`);
+///   neither reads the namespace the run started in.
+///
+/// Refused by name there: `CLONE_NEWUSER`, since Detcore's fixed virtual
+/// root identity is the guest's real identity only in Hermit's container,
+/// where the guest is root by the container's map: outside it the kernel
+/// knows the launcher's uid, so a guest-made user namespace's map, written
+/// from the uid the guest is shown, is refused where Linux accepts it
+/// (measured: `uid_map` `0 0 1` gets `EPERM` under `--no-namespace`), and the
+/// record of user namespaces (`scheduler::user_namespaces`) is rooted at the
+/// container's; the mount namespace's flags, since the mount model and the
+/// mount table it presents start from the container's launch namespace
+/// (`Detcore::handle_guest_mount_call` runs only there); and `CLONE_NEWTIME`,
+/// refused everywhere (Detcore's virtual clock is one for the run).
+pub(crate) const NAMESPACES_MADE_OUTSIDE_HERMIT_CONTAINER: u64 = (libc::CLONE_NEWPID
+    | libc::CLONE_NEWUTS
+    | libc::CLONE_NEWIPC
+    | libc::CLONE_NEWCGROUP
+    | libc::CLONE_NEWNET) as u64;
+
+/// The namespaces of `namespaces` (namespace-making flags only: an
+/// `unshare` mask's [`NAMESPACE_MAKING_FLAGS`], a `clone`'s or `clone3`'s
+/// `CLONE_NEW*` bits) that a guest outside hermit-cli's container may not
+/// make ([`NAMESPACES_MADE_OUTSIDE_HERMIT_CONTAINER`]): the one decision
+/// `unshare`, `clone` and `clone3` share there. Nonzero means the call is
+/// refused by name.
+pub(crate) fn refused_outside_hermit_container(namespaces: u64) -> u64 {
+    namespaces & !NAMESPACES_MADE_OUTSIDE_HERMIT_CONTAINER
+}
 
 /// The namespace flags refused by name, with the reason each names.
 const REFUSED_NAMESPACE_FLAGS: [(u64, &str); 1] = [(
@@ -1033,5 +1086,49 @@ impl<T: RecordOrReplay> Detcore<T> {
                     crate::scheduler::other_namespaces::initial_domainname().to_vec(),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod outside_hermit_container_tests {
+    use super::CLONE_NEWTIME;
+    use super::NAMESPACE_MAKING_FLAGS;
+    use super::NAMESPACES_MADE_OUTSIDE_HERMIT_CONTAINER;
+    use super::refused_outside_hermit_container;
+
+    /// Outside Hermit's container a user, mount or time namespace is
+    /// refused and the PID, UTS, IPC, cgroup and network kinds are admitted,
+    /// the one answer `unshare`, `clone` and `clone3` read; a mask is refused
+    /// for the refused kinds it names, and only those.
+    #[test]
+    fn outside_hermits_container_user_mount_and_time_namespaces_are_refused() {
+        const UNSHARE_EMPTY_MNTNS: u64 = 0x0010_0000;
+        for (flag, refused) in [
+            (libc::CLONE_NEWUSER as u64, true),
+            (libc::CLONE_NEWNS as u64, true),
+            (UNSHARE_EMPTY_MNTNS, true),
+            (CLONE_NEWTIME, true),
+            (libc::CLONE_NEWPID as u64, false),
+            (libc::CLONE_NEWUTS as u64, false),
+            (libc::CLONE_NEWIPC as u64, false),
+            (libc::CLONE_NEWCGROUP as u64, false),
+            (libc::CLONE_NEWNET as u64, false),
+        ] {
+            assert_eq!(
+                refused_outside_hermit_container(flag),
+                if refused { flag } else { 0 },
+                "{flag:#x}"
+            );
+        }
+        let user_and_pid = (libc::CLONE_NEWUSER | libc::CLONE_NEWPID) as u64;
+        assert_eq!(
+            refused_outside_hermit_container(user_and_pid),
+            libc::CLONE_NEWUSER as u64
+        );
+        // Every kind admitted is one an unshare can make.
+        assert_eq!(
+            NAMESPACES_MADE_OUTSIDE_HERMIT_CONTAINER & !NAMESPACE_MAKING_FLAGS,
+            0
+        );
     }
 }
