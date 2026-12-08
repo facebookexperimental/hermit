@@ -7775,7 +7775,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     // call, so the mount model can resolve the task's later
                     // mount-family calls from it.
                     let (_, args) = call.into_parts();
-                    let root = Box::pin(self.identify_chroot_root(guest, args.arg0 as usize)).await;
+                    let root = Box::pin(self.identify_chroot_root(guest, args.arg0)).await;
                     let result = self.passthrough(guest, call).await;
                     if result.is_ok() {
                         guest

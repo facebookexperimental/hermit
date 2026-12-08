@@ -1286,7 +1286,7 @@ impl GuestMountState {
                 detail: "the caller's mount namespace is not modeled".to_owned(),
             };
         };
-        let table = match self.from_namespace_root(task, ns, table) {
+        let table = match self.rebased_on_namespace_root(task, ns, table) {
             Ok(table) => table,
             Err(detail) => return MountReply::Diverged { detail },
         };
@@ -1401,7 +1401,7 @@ impl GuestMountState {
     /// `statmount` named each mount point from the caller's root, or none
     /// for a mount outside it: that one's is where the model holds it, and
     /// a mount outside it the model does not hold stops the run by name.
-    fn from_namespace_root<'t>(
+    fn rebased_on_namespace_root<'t>(
         &self,
         task: DetTid,
         ns: nsm::NsId,
@@ -1576,7 +1576,7 @@ impl GuestMountState {
             return diverged("the caller's mount namespace is not modeled".to_owned());
         };
         let new_ns = matches!(op, MountOp::UnshareMountNs { .. });
-        let outcome = match self.from_namespace_root(task, ns, &outcome.table) {
+        let outcome = match self.rebased_on_namespace_root(task, ns, &outcome.table) {
             Ok(std::borrow::Cow::Borrowed(_)) => outcome,
             Ok(std::borrow::Cow::Owned(table)) => Outcome {
                 result: outcome.result,
@@ -2437,7 +2437,7 @@ mod tests {
         };
         let ns = state.ns_of(task).expect("seeded");
         let points: Vec<Vec<u8>> = state
-            .from_namespace_root(task, ns, &below_jail)
+            .rebased_on_namespace_root(task, ns, &below_jail)
             .expect("every mount placed")
             .mounts
             .iter()
