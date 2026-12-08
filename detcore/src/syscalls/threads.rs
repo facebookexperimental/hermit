@@ -662,6 +662,7 @@ pub(super) async fn complete_selected_emulated_wait4<G, T>(
     guest: &mut G,
     call: syscalls::Wait4,
     child: DetPid,
+    visible: i32,
 ) -> Result<i64, Error>
 where
     G: Guest<Detcore<T>>,
@@ -670,15 +671,17 @@ where
     await_selected_child_cpu_publication(guest, child, "wait4").await?;
     // Selection already applied `__WNOTHREAD` through the logical owner
     // filter; the backend's raw wait4 accepts only WNOHANG and WUNTRACED.
-    // Keep exactly those, as the waitid exact-child completion does.
+    // Keep exactly those, as the waitid exact-child completion does. The
+    // child is named, and answered, by its pid in the caller's PID
+    // namespace (`visible`), as the backend's kernel names it there.
     let exact = call
-        .with_pid(child.as_raw())
+        .with_pid(visible)
         .with_options(WaitPidFlag::from_bits_retain(
             call.options().bits() & (libc::WNOHANG | libc::WUNTRACED),
         ));
     let result = guest.inject(exact).await;
     match result {
-        Ok(pid) if pid == i64::from(child.as_raw()) => {}
+        Ok(pid) if pid == i64::from(visible) => {}
         // The supported KVM wait4 selects/consumes before either status or
         // rusage copyout. EFAULT therefore consumed this exact child too.
         Err(Errno::EFAULT) => {}
@@ -5969,12 +5972,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         // (https://github.com/rrnewton/hermit/issues/4090). Its process-group
         // ids are not translated yet, nor are emulated waits.
         let nested = guest.thread_state().nested_pid_namespace;
-        if nested && (call.pid() == 0 || call.pid() < -1 || serial_emulated_wait) {
+        if nested && (call.pid() == 0 || call.pid() < -1) {
             return Err(self
                 .refuse_nested_pid(
                     guest,
                     reverie::syscalls::Sysno::wait4,
-                    "a process-group wait, or a wait on a backend that emulates child waits",
+                    "a process-group wait",
                 )
                 .await);
         }
@@ -6039,13 +6042,14 @@ impl<T: RecordOrReplay> Detcore<T> {
                         };
                     };
                     let _ = await_exact_child_physical_exit(guest, child).await;
-                    let exact_call = call.with_pid(
-                        self.guest_visible_pid(guest, reverie::syscalls::Sysno::wait4, child)
-                            .await?,
-                    );
+                    let visible = self
+                        .guest_visible_pid(guest, reverie::syscalls::Sysno::wait4, child)
+                        .await?;
+                    let exact_call = call.with_pid(visible);
                     loop {
                         let result = if serial_emulated_wait {
-                            complete_selected_emulated_wait4(guest, exact_call, child).await
+                            complete_selected_emulated_wait4(guest, exact_call, child, visible)
+                                .await
                         } else {
                             guest
                                 .inject_with_retry(exact_call)
@@ -6109,7 +6113,16 @@ impl<T: RecordOrReplay> Detcore<T> {
                     if let Some(child) = ready {
                         let _ = await_exact_child_physical_exit(guest, child).await;
                         let result = if serial_emulated_wait {
-                            complete_selected_emulated_wait4(guest, call, child).await
+                            match self
+                                .guest_visible_pid(guest, reverie::syscalls::Sysno::wait4, child)
+                                .await
+                            {
+                                Ok(visible) => {
+                                    complete_selected_emulated_wait4(guest, call, child, visible)
+                                        .await
+                                }
+                                Err(error) => Err(error),
+                            }
                         } else {
                             match self
                                 .guest_visible_pid(guest, reverie::syscalls::Sysno::wait4, child)

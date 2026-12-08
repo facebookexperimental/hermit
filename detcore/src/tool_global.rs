@@ -388,6 +388,9 @@ struct ChildRegistration {
     physical_ids: Option<(i32, i32)>,
     maybe_priority: Option<Priority>,
     parent_is_kernel_blocked: bool,
+    /// The child's `NSpid` as its backend reported it, for a child below the
+    /// container's PID namespace.
+    child_nspid: Option<Result<Vec<i32>, String>>,
 }
 
 #[derive(Debug)]
@@ -4872,7 +4875,7 @@ impl GlobalState {
         let (exec_reconnect, is_exec_caller_after_local_mm_swap) = {
             let pending = self.pending_exec_states.lock().unwrap();
             let reconnect = match &request {
-                GlobalRequest::CreateChildThread(child, process, _, None, _, _, _)
+                GlobalRequest::CreateChildThread(child, process, _, None, _, _, _, _)
                     if *child == dtid && *child == *process =>
                 {
                     pending.get(process).cloned()
@@ -5583,6 +5586,7 @@ impl GlobalState {
                 exit_signal,
                 physical_ids,
                 priority,
+                child_nspid,
             ) => {
                 if let Some(prepared) = &exec_reconnect {
                     let mut sched = self.lock_rpc_scheduler(false).await;
@@ -5661,6 +5665,7 @@ impl GlobalState {
                                 physical_ids,
                                 maybe_priority: priority,
                                 parent_is_kernel_blocked: false,
+                                child_nspid,
                             },
                         )
                         .await;
@@ -5681,6 +5686,7 @@ impl GlobalState {
                 flags,
                 exit_signal,
                 priority,
+                child_nspid,
             ) => match self
                 .recv_create_child_thread(
                     from,
@@ -5695,6 +5701,7 @@ impl GlobalState {
                         physical_ids: None,
                         maybe_priority: priority,
                         parent_is_kernel_blocked: true,
+                        child_nspid,
                     },
                 )
                 .await
@@ -7580,6 +7587,7 @@ impl GlobalState {
             physical_ids,
             maybe_priority,
             parent_is_kernel_blocked,
+            child_nspid,
         } = registration;
         #[cfg(feature = "physical-mm-test-support")]
         if flags.is_none() && rpc_sender.as_raw() == child_dettid.as_raw() {
@@ -7855,13 +7863,20 @@ impl GlobalState {
                 } else if chain.is_empty() {
                     pid_namespaces.forget(child_dettid);
                 } else {
-                    let recorded =
-                        crate::scheduler::pid_namespaces::read_nspid(child_detpid, child_dettid)
-                            .and_then(|nspid| {
-                                pid_namespaces
-                                    .record(child_dettid, &chain, &nspid)
-                                    .map_err(|error| error.to_string())
-                            });
+                    // As its backend reported them in its creator's call
+                    // (`Guest::namespace_pids`), on every backend alike.
+                    let recorded = child_nspid
+                        .clone()
+                        .unwrap_or_else(|| {
+                            Err("its backend reported no pids for it in its PID namespaces \
+                                 (Guest::namespace_pids)"
+                                .to_owned())
+                        })
+                        .and_then(|nspid| {
+                            pid_namespaces
+                                .record(child_dettid, &chain, &nspid)
+                                .map_err(|error| error.to_string())
+                        });
                     if let Err(reason) = recorded {
                         error!(
                             "[detcore, dtid {}] cannot record its pids in its PID namespaces: {}",
@@ -9562,7 +9577,7 @@ pub enum SignalScope {
 /// (`OverlayUnmountCandidates`, `OverlaysUnmounted`, `TrackOverlay`'s layers)
 /// for the model's release decision. 84 adds `MountRpc::PrepareCgroupRoot`, the
 /// root of the cgroup namespace a task is about to make. 84 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 84;
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 85;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -9760,6 +9775,10 @@ pub enum GlobalRequest {
         libc::c_int,
         Option<(i32, i32)>,
         Option<Priority>,
+        // The child's pid in each PID namespace, as its backend reports them
+        // (`Guest::namespace_pids`), for a child below the container's
+        // namespace; `None` for one in it.
+        Option<Result<Vec<i32>, String>>,
     ),
 
     /// A vfork child registering itself while its parent is blocked inside the
@@ -9774,6 +9793,8 @@ pub enum GlobalRequest {
         CloneFlags,
         libc::c_int,
         Option<Priority>,
+        // As `CreateChildThread`'s.
+        Option<Result<Vec<i32>, String>>,
     ),
 
     /// New thread is alive and waiting to run its first instruction.  Contains the dettid
@@ -13483,6 +13504,31 @@ fn is_replay_root(config: &Config, dettid: DetTid) -> bool {
 /// Nonblocking: future returning does not guarantee anything about the central scheduler,
 /// except that it will eventually give a slot to the child.  Then the protocol is that
 /// child will subsequently make a `thread_start_request` to gate the start of its execution.
+/// The `NSpid` of a child its creator (`guest`) just made with clone `flags`
+/// (`None` for a fork), as its backend reports it (`Guest::namespace_pids`),
+/// for a child below the container's PID namespace: one made with
+/// `CLONE_NEWPID`, by a task below it, or after its creator's
+/// `unshare(CLONE_NEWPID)`. `None` for a child in the container's.
+fn reported_child_nspid<G, T>(
+    guest: &G,
+    child_dettid: DetTid,
+    flags: Option<CloneFlags>,
+) -> Option<Result<Vec<i32>, String>>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let state = guest.thread_state();
+    let nested = flags.is_some_and(|flags| flags.contains(CloneFlags::CLONE_NEWPID))
+        || state.nested_pid_namespace
+        || state.pid_for_children_unshared;
+    nested.then(|| {
+        guest
+            .namespace_pids(reverie::Pid::from_raw(child_dettid.as_raw()))
+            .map_err(|error| format!("Guest::namespace_pids of {child_dettid}: {error:?}"))
+    })
+}
+
 pub async fn create_child_thread<G, T>(
     guest: &mut G,
     child_dettid: DetTid,
@@ -13556,6 +13602,7 @@ where
             exit_signal,
             physical_ids,
             starting_priority,
+            reported_child_nspid(guest, child_dettid, flags),
         ),
     )
     .await;
@@ -13613,6 +13660,7 @@ pub async fn create_vfork_child_thread<G, T>(
             vfork.flags,
             vfork.exit_signal,
             starting_priority,
+            reported_child_nspid(guest, child_dettid, Some(vfork.flags)),
         ),
     )
     .await;
@@ -19006,6 +19054,7 @@ mod tests {
             physical_ids: None,
             maybe_priority: Some(DEFAULT_PRIORITY),
             parent_is_kernel_blocked: false,
+            child_nspid: None,
         };
         for child in [root, refusing] {
             let flags = (child != root).then(CloneFlags::empty);
@@ -19433,6 +19482,7 @@ mod tests {
                             physical_ids: None,
                             maybe_priority: Some(priority),
                             parent_is_kernel_blocked: is_vfork,
+                            child_nspid: None,
                         }
                     )
                     .await,
@@ -19490,6 +19540,7 @@ mod tests {
                             physical_ids: None,
                             maybe_priority: Some(DEFAULT_PRIORITY),
                             parent_is_kernel_blocked: false,
+                            child_nspid: None,
                         }
                     )
                     .await,
@@ -19535,6 +19586,7 @@ mod tests {
             physical_ids: None,
             maybe_priority: Some(DEFAULT_PRIORITY),
             parent_is_kernel_blocked: false,
+            child_nspid: None,
         };
         assert!(matches!(
             state
@@ -19683,6 +19735,7 @@ mod tests {
                 physical_ids: None,
                 maybe_priority: Some(DEFAULT_PRIORITY),
                 parent_is_kernel_blocked: false,
+                child_nspid: None,
             };
             let mut sender = root;
             let mut mm = current;
@@ -19742,6 +19795,7 @@ mod tests {
                     physical_ids: None,
                     maybe_priority: Some(DEFAULT_PRIORITY),
                     parent_is_kernel_blocked: false,
+                    child_nspid: None,
                 };
                 assert!(matches!(
                     state
@@ -19811,6 +19865,7 @@ mod tests {
                         physical_ids: None,
                         maybe_priority: Some(DEFAULT_PRIORITY),
                         parent_is_kernel_blocked: false,
+                        child_nspid: None,
                     },
                 )
                 .await,
@@ -19861,6 +19916,7 @@ mod tests {
                             physical_ids: None,
                             maybe_priority: Some(DEFAULT_PRIORITY),
                             parent_is_kernel_blocked: false,
+                            child_nspid: None,
                         },
                     )
                     .await,
@@ -19976,6 +20032,7 @@ mod tests {
                             physical_ids: None,
                             maybe_priority: Some(DEFAULT_PRIORITY),
                             parent_is_kernel_blocked: false,
+                            child_nspid: None,
                         },
                     )
                     .await,
@@ -20109,6 +20166,7 @@ mod tests {
                         physical_ids: Some((-1, -1)),
                         maybe_priority: Some(DEFAULT_PRIORITY),
                         parent_is_kernel_blocked: false,
+                        child_nspid: None,
                     },
                 )
                 .await;
@@ -24049,6 +24107,7 @@ mod tests {
                 exit_signal,
                 None,
                 Some(DEFAULT_PRIORITY),
+                None,
             )],
             "external registration must send one correctly gated real RPC"
         );
@@ -24254,6 +24313,7 @@ mod tests {
                     libc::SIGCHLD,
                     None,
                     Some(DEFAULT_PRIORITY),
+                    None,
                 ),
             ),
         ));
@@ -24518,6 +24578,7 @@ mod tests {
                     libc::SIGCHLD,
                     None,
                     Some(DEFAULT_PRIORITY),
+                    None,
                 ),
             ),
         ));
@@ -25041,6 +25102,7 @@ mod tests {
                         CloneFlags::CLONE_VFORK | CloneFlags::CLONE_VM,
                         libc::SIGCHLD,
                         Some(DEFAULT_PRIORITY),
+                        None,
                     ),
                 ),
             )
@@ -25135,6 +25197,7 @@ mod tests {
             libc::SIGCHLD,
             None,
             Some(DEFAULT_PRIORITY),
+            None,
         )
     }
 
@@ -25487,6 +25550,7 @@ mod tests {
                         CloneFlags::CLONE_VFORK | CloneFlags::CLONE_VM,
                         libc::SIGCHLD,
                         Some(DEFAULT_PRIORITY),
+                        None,
                     ),
                 ),
             )
@@ -25636,6 +25700,7 @@ mod tests {
                         libc::SIGCHLD,
                         None,
                         Some(DEFAULT_PRIORITY),
+                        None,
                     ),
                 ),
             )
@@ -25824,6 +25889,7 @@ mod tests {
                         libc::SIGCHLD,
                         physical_ids,
                         Some(DEFAULT_PRIORITY),
+                        None,
                     ),
                 ),
             )
@@ -25947,6 +26013,7 @@ mod tests {
                         libc::SIGCHLD,
                         None,
                         Some(DEFAULT_PRIORITY),
+                        None,
                     ),
                 ),
             )
@@ -26193,6 +26260,7 @@ mod tests {
                         libc::SIGCHLD,
                         None,
                         Some(DEFAULT_PRIORITY),
+                        None,
                     ),
                 ),
             )
@@ -26275,6 +26343,7 @@ mod tests {
                         libc::SIGCHLD,
                         None,
                         Some(DEFAULT_PRIORITY),
+                        None,
                     ),
                 ),
             )
@@ -26693,7 +26762,7 @@ mod tests {
     fn boundary_self_registration_is_not_a_parent_child_or_ordinary_grant() {
         let root = super::ROOT_DETPID;
         let request =
-            GlobalRequest::CreateChildThread(root, root, 0, None, libc::SIGCHLD, None, None);
+            GlobalRequest::CreateChildThread(root, root, 0, None, libc::SIGCHLD, None, None, None);
         assert!(super::registers_own_image(root, &request));
         assert!(!super::registers_own_image(DetTid::from_raw(17), &request));
         assert!(super::registers_own_image(
@@ -26719,6 +26788,7 @@ mod tests {
             0,
             CloneFlags::CLONE_VFORK | CloneFlags::CLONE_VM,
             libc::SIGCHLD,
+            None,
             None,
         );
         assert!(!super::registers_own_image(root, &vfork));
@@ -28194,6 +28264,7 @@ mod tests {
                         libc::SIGCHLD,
                         None,
                         Some(DEFAULT_PRIORITY),
+                        None,
                     ),
                 ),
             )
@@ -28564,6 +28635,7 @@ mod tests {
                     libc::SIGCHLD,
                     Some((physical_pid, physical_tid)),
                     Some(DEFAULT_PRIORITY),
+                    None,
                 ),
             ),
         );

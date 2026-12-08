@@ -380,6 +380,7 @@ static PIVOT_ROOT_WITHOUT_PROC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXIT_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLOSE_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static MEMFD_SEALS_FEXECVE_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static CLONE_NEWPID_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHROOT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4405,6 +4406,31 @@ fn memfd_seals_fexecve_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "memfd-seals-fexecve guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn clone_newpid_guest() -> &'static Path {
+    CLONE_NEWPID_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("clone-newpid");
+        fs::create_dir_all(&build_root).expect("failed to create the clone-newpid guest directory");
+        let guest = build_root.join("clone_newpid");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/clone_newpid.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the clone-newpid guest");
+        assert!(
+            output.status.success(),
+            "clone-newpid guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -17145,6 +17171,36 @@ fn run_kvm_outputs_after_a_first_process_unshare_covers_their_directory() {
 #[test]
 fn run_ptrace_outputs_after_a_first_process_unshare_covers_their_directory() {
     run_outputs_after_a_first_process_unshare_covers_their_directory("--backend=ptrace");
+}
+
+/// tests/c/clone_newpid.c: clone(CLONE_NEWPID) makes the init of a new PID
+/// namespace, which sees itself as pid 1 and its parent as 0, and forks a
+/// child it sees as 2 (which sees its parent as 1) and waits for; the parent
+/// sees the init by the pid clone and wait4 both return. On ptrace the kernel
+/// keeps the namespace and Detcore chooses the pids; on KVM the Linux
+/// provider keeps it (reverie-linuxemu's `pid_ns`). Each backend at L2, and
+/// the pids each prints, in the new namespace and from the parent, are the
+/// same on both.
+#[test]
+fn run_a_clone_newpid_childs_pids_are_the_same_on_kvm_and_ptrace() {
+    let guest = clone_newpid_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let _guard = hermit_run_guard();
+    let script = format!("{guest}; echo rc=$?");
+    let ptrace = run_l2_shell_script("--backend=ptrace", &script);
+    assert_eq!(
+        ptrace,
+        "init: getpid=1 gettid=1 getppid=0\ngrandchild: getpid=2 getppid=1\n\
+         init: fork=2 waited=2 status=0\nparent: getpid=5 clone=7 waited=7 same=1 status=0\n\
+         rc=0\n",
+        "ptrace"
+    );
+    if kvm_unavailable("run_a_clone_newpid_childs_pids_are_the_same_on_kvm_and_ptrace") {
+        eprintln!("skipping the KVM half of the CLONE_NEWPID case: /dev/kvm is unavailable");
+        return;
+    }
+    assert_eq!(run_l2_shell_script("--backend=kvm", &script), ptrace, "kvm");
 }
 
 /// A mount in Hermit's container namespace, the run's first, with no

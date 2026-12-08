@@ -611,6 +611,12 @@ mod tests {
         // renders cgroup mounts from (`cgroup_show_path`). A build at 83 and
         // this one refuse each other. after(83); digest computed at this head.
         (84, "5a678e957f22ccb2", "5281b09240644c36"),
+        // CreateChildThread and CreateVforkChildThread carry the child's pid
+        // in each PID namespace as its backend reports it
+        // (`Guest::namespace_pids`), which the record of a nested task's pids
+        // takes in place of a read of the host's `/proc`. A build at 84 and
+        // this one refuse each other. after(84); digest computed at this head.
+        (85, "c7971df862198c99", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
