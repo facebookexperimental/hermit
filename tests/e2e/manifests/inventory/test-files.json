@@ -5473,6 +5473,90 @@
       "why": "tests/manifest-cli.rs is owned by test-corpus operators: This rust-script command lists, renders, and runs centrally declared manifest cells for interactive inspection. It is a method over the test corpus rather than a guest workload, and classifying it as a manifest test would recursively ask the CLI to execute itself under Hermit."
     },
     {
+      "disposition": "support-data",
+      "path": "tests/nested-containers/README.md",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/README.md is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It documents the prototype harness, its declared input pins and the results measured at the prototype head; it is documentation, not an executable workload."
+    },
+    {
+      "disposition": "support-data",
+      "path": "tests/nested-containers/inputs/base.sha256",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/inputs/base.sha256 is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It records the digests and RPM versions of the base image s0-make-base.sh builds from host binaries; data, not a workload."
+    },
+    {
+      "disposition": "support-data",
+      "path": "tests/nested-containers/inputs/nss/SHA256SUMS",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/inputs/nss/SHA256SUMS is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It pins the files-only nsswitch.conf input by sha256; data, not a workload."
+    },
+    {
+      "disposition": "support-data",
+      "path": "tests/nested-containers/inputs/nss/nsswitch.conf",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/inputs/nss/nsswitch.conf is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): The files-only NSS configuration the harness binds into Hermit's private /etc as a declared input pin; data, not a workload."
+    },
+    {
+      "disposition": "support-data",
+      "path": "tests/nested-containers/probes/native-all.txt",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/probes/native-all.txt is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): The native oracle output of probe-ns.sh from a rootless fixture, compared by hand with Hermit runs; data, not a workload."
+    },
+    {
+      "disposition": "special-driver",
+      "path": "tests/nested-containers/probes/probe-ns.sh",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/probes/probe-ns.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): A guest script exercising one namespace or mount operation per step, run once per step by run-probe.sh on each backend; orchestration over util-linux tools rather than one manifest guest."
+    },
+    {
+      "disposition": "special-driver",
+      "path": "tests/nested-containers/probes/run-probe.sh",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/probes/run-probe.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It runs each probe-ns.sh step as its own bounded hermit run and tabulates the results; orchestration, not a guest."
+    },
+    {
+      "disposition": "support-data",
+      "path": "tests/nested-containers/probes/steps.txt",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/probes/steps.txt is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): The probe's step list, read by run-probe.sh; data, not a workload."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/nested-containers/repro/sigchld_epoll.c",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/repro/sigchld_epoll.c is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): The minimal reproduction of hermit issue 579 (an epoll_pwait interrupted by SIGCHLD whose answer depended on the host timing of an exiting child's teardown); compiled and run by hand under --verify --verify-strict, not by a manifest cell."
+    },
+    {
+      "disposition": "special-driver",
+      "path": "tests/nested-containers/scripts/accept.sh",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/scripts/accept.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It runs one strict verify run and two fresh runs of the S1 or S2 guest through safehermit and compares their digests; orchestration, not a guest."
+    },
+    {
+      "disposition": "special-driver",
+      "path": "tests/nested-containers/scripts/fresh-tally.sh",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/scripts/fresh-tally.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It runs N fresh strict runs of the S1 or S2 guest and tallies their digests; orchestration, not a guest."
+    },
+    {
+      "disposition": "special-driver",
+      "path": "tests/nested-containers/scripts/h1-podman-build.sh",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/scripts/h1-podman-build.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): The S1 guest: an offline podman build of a one-step Containerfile in private storage; a multi-program podman workload rather than one manifest guest."
+    },
+    {
+      "disposition": "special-driver",
+      "path": "tests/nested-containers/scripts/h2-podman-run.sh",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/scripts/h2-podman-run.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): The S2 guest: podman run through conmon and crun of a pinned image; a multi-program podman workload rather than one manifest guest."
+    },
+    {
+      "disposition": "special-driver",
+      "path": "tests/nested-containers/scripts/s0-make-base.sh",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/scripts/s0-make-base.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It builds the harness's pinned base image from host binaries on the host, outside Hermit; input preparation, not a guest."
+    },
+    {
       "disposition": "guest-fixture",
       "path": "tests/python/hashseed_order.py",
       "runner": "hermit-cli Python integration targets",
