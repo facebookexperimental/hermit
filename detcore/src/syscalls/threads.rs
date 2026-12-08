@@ -6258,15 +6258,15 @@ impl<T: RecordOrReplay> Detcore<T> {
         // NULL rejection and whole-siginfo writes; ptrace, DBT and
         // nonsequential execution retain their existing path.
         if guest.config().backend.emulates_child_waits && guest.config().sequentialize_threads {
-            // Its selector reads the guest's pid as a DetPid
-            // (`emulated_waitid::handle`), so a nested caller is refused by name
+            // A nested caller's child pid is translated there
+            // (`emulated_waitid::handle`); its process-group ids are not yet
             // (https://github.com/rrnewton/hermit/issues/4155).
-            if guest.thread_state().nested_pid_namespace {
+            if guest.thread_state().nested_pid_namespace && call.which() == libc::P_PGID as i32 {
                 return Err(self
                     .refuse_nested_pid(
                         guest,
                         reverie::syscalls::Sysno::waitid,
-                        "a wait on a backend that emulates child waits",
+                        "a process-group wait",
                     )
                     .await);
             }
