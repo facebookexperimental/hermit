@@ -264,6 +264,9 @@ static NAMESPACE_KIND_CALLS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CREDENTIAL_SETTER_IDS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static TMPFS_REMOUNT_IDENTITY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OVERLAY_LAYERS_TWO_FS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static SETNS_PID_NAMESPACE_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static SETNS_PIDFD_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static PID_NAMESPACE_INIT_KILL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static FUSE_SERVE_STDIN_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static LAST_BAND_BACKGROUND_CALL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_POLLER_BESIDE_SLEEPERS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -30766,14 +30769,18 @@ fn run_kvm_unshare_of_a_shared_descriptor_table_is_refused_by_name() {
 }
 
 /// tests/c/setns_refusal_rows.c: the setns(2) calls Detcore refuses by name
-/// (`Detcore::handle_setns`): into a user, PID or time namespace through the
-/// nsfs file of its namespace link, into a mount namespace the mount model
-/// does not hold (here the run's own, before any mount-family call seeded
-/// the model; one it holds is followed), through a pidfd, and through
-/// an nsfs file Detcore did not see opened by a namespace link, which it
-/// cannot name (`Detcore::setns_unrecorded`): one reopened through
-/// `/proc/self/fd`, and one opened through a symlink to the link (natively,
-/// in its own namespaces, both enter: 0). With
+/// (`Detcore::handle_setns`): into a mount namespace the mount model does
+/// not hold (here the run's own, before any mount-family call seeded the
+/// model; one it holds is followed), and through an nsfs file Detcore did
+/// not see opened by a namespace link, which it cannot name
+/// (`Detcore::setns_unrecorded`): one reopened through `/proc/self/fd`, and
+/// one opened through a symlink to the link (natively, in its own
+/// namespaces, both enter: 0). Its other rows are Linux's answers, as
+/// natively in Hermit's namespace shape (`unshare -Urmuipnf --mount-proc`):
+/// into its own user namespace EINVAL (`userns_install`), its own PID
+/// namespace 0, its own time namespace the kernel's EPERM (the host's,
+/// owned outside the container), and through a pidfd for itself into its
+/// UTS namespace 0. With
 /// `--allow-unsupported-syscalls` each refusal is logged by its reason and the
 /// guest receives EPERM, while an O_PATH namespace descriptor gets Linux's
 /// EBADF first. Without the flag, under `--strict`, the run stops at the
@@ -30797,12 +30804,12 @@ fn run_ptrace_setns_refuses_by_name_what_it_does_not_model() {
     assert_success(&output, &args);
     assert_eq!(
         stdout(&output),
-        "setns(user, its type): -1 Operation not permitted\n\
-         setns(pid, its type): -1 Operation not permitted\n\
+        "setns(user, its type): -1 Invalid argument\n\
+         setns(pid, its type): 0\n\
          setns(mnt, its type): -1 Operation not permitted\n\
          setns(time, its type): -1 Operation not permitted\n\
          pidfd_open: ok\n\
-         setns(pidfd, CLONE_NEWUTS): -1 Operation not permitted\n\
+         setns(pidfd, CLONE_NEWUTS): 0\n\
          setns(O_PATH uts, CLONE_NEWUTS): -1 Bad file descriptor\n\
          reopen uts through /proc/self/fd: ok\n\
          setns(uts reopened through /proc/self/fd, CLONE_NEWUTS): -1 Operation not permitted\n\
@@ -30818,18 +30825,11 @@ fn run_ptrace_setns_refuses_by_name_what_it_does_not_model() {
         2,
         "the reopened and the symlinked descriptor are each refused by name:\n{stderr}"
     );
-    for reason in [
-        "setns into a user namespace: Detcore does not follow a task's move between user namespaces",
-        "setns into a PID namespace",
-        "setns into a mount namespace: the mount model does not hold the namespace the descriptor names",
-        "setns into a time namespace: Detcore's virtual clock is one for the run",
-        "setns through a pidfd",
-    ] {
-        assert!(
-            stderr.contains(reason),
-            "missing refusal {reason:?}:\n{stderr}"
-        );
-    }
+    let reason = "setns into a mount namespace: the mount model does not hold the namespace the descriptor names";
+    assert!(
+        stderr.contains(reason),
+        "missing refusal {reason:?}:\n{stderr}"
+    );
     let strict = [
         "--backend=ptrace",
         "run",
@@ -30847,7 +30847,7 @@ fn run_ptrace_setns_refuses_by_name_what_it_does_not_model() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("setns into a user namespace"),
+        String::from_utf8_lossy(&output.stderr).contains("setns into a mount namespace"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -31793,6 +31793,185 @@ fn run_ptrace_an_overlay_spanning_file_systems_without_xino_stops_by_name() {
             .contains("an overlay whose layers are on more than one file system, with xino off"),
         "{}",
         stderr(&output)
+    );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-3994)
+/// tests/c/pid_namespace_init_kill.c, each mode natively (in a user and PID
+/// namespace of its own) and at L2 (ptrace backend), with the same output:
+/// a SIGKILL from the namespace above kills the init and its exit takes its
+/// two members with it (`send_signal_locked` forces it; `zap_pid_ns_processes`);
+/// a member's SIGKILL to the init, pid 1 to it, is discarded and returns 0
+/// (`sig_task_ignored`); and an init that exits on its own takes its members
+/// with it. Before, each run ended with a determinism-loss refusal: the
+/// victims' deaths were left to host timing
+/// (https://github.com/rrnewton/hermit/issues/3994,
+/// https://github.com/rrnewton/hermit/issues/4155).
+#[test]
+fn run_ptrace_a_pid_namespace_inits_death_takes_its_namespace_as_on_linux() {
+    let _guard = hermit_run_guard();
+    let guest = futex_c_guest(&PID_NAMESPACE_INIT_KILL_GUEST, "pid_namespace_init_kill")
+        .to_str()
+        .expect("guest path should be UTF-8");
+    for (mode, expected) in [
+        (
+            "outside",
+            "kill(init, SIGKILL): 0\ninit: killed by signal 9\nmember 0 gone: yes\n\
+             member 1 gone: yes\n",
+        ),
+        (
+            "inside",
+            "member's kill(1, SIGKILL): 0 \ninit alive after it: yes\nkill(init, SIGKILL): 0\n\
+             init: killed by signal 9\nmember 0 gone: yes\nmember 1 gone: yes\n",
+        ),
+        (
+            "exits",
+            "init: exited 7\nmember 0 gone: yes\nmember 1 gone: yes\n",
+        ),
+    ] {
+        let native = Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--pid",
+                "--fork",
+                "--mount-proc",
+                "--",
+            ])
+            .arg(guest)
+            .arg(mode)
+            .output()
+            .expect("run pid_namespace_init_kill natively");
+        assert!(native.status.success(), "{mode} natively: {native:?}");
+        assert_eq!(stdout(&native), expected, "{mode} natively");
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let report = directory.path().join("verify.json");
+        let report_arg = report.to_str().expect("report path should be UTF-8");
+        let args = [
+            "--backend=ptrace",
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            report_arg,
+            "--",
+            guest,
+            mode,
+        ];
+        let output = hermit(&args);
+        assert_success(&output, &args);
+        assert_bitwise_parity(report_arg, mode);
+        assert_eq!(stdout(&output), expected, "{mode}: {}", stderr(&output));
+    }
+}
+
+/// Runs the guest `name` natively in a user and PID namespace of its own
+/// (`unshare -Urpf --mount-proc`, the shape of Hermit's container), then
+/// under Hermit at L2 (ptrace backend), and requires `expected` from both.
+fn assert_setns_guest_as_on_linux(cell: &'static OnceLock<PathBuf>, name: &str, expected: &str) {
+    let guest = futex_c_guest(cell, name)
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "--",
+        ])
+        .arg(guest)
+        .output()
+        .unwrap_or_else(|error| panic!("run {name} natively: {error}"));
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), expected, "{name} natively");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_bitwise_parity(report_arg, name);
+    assert_eq!(stdout(&output), expected, "{name}: {}", stderr(&output));
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-setns-pid)
+/// tests/c/setns_pid_namespace.c: `setns(fd, CLONE_NEWPID)` changes only the
+/// namespace the caller's children are made in (`pidns_install`,
+/// kernel/pid_namespace.c). The caller keeps its pid and its namespace, its
+/// `pid_for_children` link names the target, and its next child is pid 2
+/// there with no parent in it (getppid 0), recorded from the child's pids
+/// in each namespace; that child cannot enter its parent's namespace, an
+/// ancestor of its own (EINVAL), and a descriptor of the wrong kind is
+/// EINVAL. The caller then enters its own namespace again and its next
+/// child is in it. Before, the first setns was refused by name (podman cp
+/// into a running container stopped there). At L2 (ptrace backend), with
+/// the native output.
+#[test]
+fn run_ptrace_setns_into_a_pid_namespace_moves_only_the_callers_children() {
+    let _guard = hermit_run_guard();
+    assert_setns_guest_as_on_linux(
+        &SETNS_PID_NAMESPACE_GUEST,
+        "setns_pid_namespace",
+        "setns(P, CLONE_NEWPID): 0\n\
+         own pid kept: yes\n\
+         pid_for_children is P: same\n\
+         own pid namespace kept: yes\n\
+         child in P: pid 2, ppid 0, setns(parent's, CLONE_NEWPID): EINVAL, \
+         setns(P, CLONE_NEWNET): EINVAL\n\
+         setns(own, CLONE_NEWPID): 0\n\
+         pid_for_children is its own again: same\n\
+         next child sees its parent: yes\n\
+         init exited 0\n",
+    );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-setns-pidfd)
+/// tests/c/setns_pidfd.c: `setns(pidfd, flags)` joins several namespaces of
+/// the pidfd's process at once (`setns`, `validate_nsset`, kernel/nsproxy.c):
+/// flags 0 and a bit that names no namespace are EINVAL; joining its PID,
+/// UTS, IPC, mount, network and cgroup namespaces shows its host name, every
+/// namespace link matches the process's (the PID one for the caller's
+/// children), and a forked process is pid 2 in its PID namespace. Before,
+/// a setns through a pidfd was refused by name (podman exec stopped there).
+/// At L2 (ptrace backend), with the native output.
+#[test]
+fn run_ptrace_setns_through_a_pidfd_joins_its_processs_namespaces() {
+    let _guard = hermit_run_guard();
+    assert_setns_guest_as_on_linux(
+        &SETNS_PIDFD_GUEST,
+        "setns_pidfd",
+        "setns(pidfd, 0): EINVAL\n\
+         setns(pidfd, CLONE_VM): EINVAL\n\
+         setns(pidfd, pid|uts|ipc|mnt|net|cgroup): 0\n\
+         host name: pidfd-target\n\
+         uts: same\n\
+         ipc: same\n\
+         mnt: same\n\
+         net: same\n\
+         cgroup: same\n\
+         pid_for_children: same\n\
+         forked process is pid 2 with no parent in it: yes\n\
+         target exited 0\n",
     );
 }
 

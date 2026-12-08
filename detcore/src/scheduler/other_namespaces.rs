@@ -310,7 +310,9 @@ pub enum ChildPidNamespace {
     /// The namespace the creator's `unshare(CLONE_NEWPID)` made, still
     /// without an init: the new process is its init.
     InitOf(u32),
-    /// That namespace, whose init is this.
+    /// An existing namespace, whose init is this: the one the creator's
+    /// unshare made, or one its `setns(CLONE_NEWPID)` entered, at any depth
+    /// below the creator's own (`OtherNamespaces::set_pid_for_children`).
     Joins(DetPid),
 }
 
@@ -729,6 +731,35 @@ impl OtherNamespaces {
         self.user_namespaces.insert(named, id);
     }
 
+    /// The PID namespace numbered `id`: `Some(None)` for the container's (0),
+    /// `Some(Some(init))` for one this record numbered with that init, and
+    /// `None` for a number it never gave a PID namespace.
+    pub fn pid_namespace_init(&self, id: u32) -> Option<Option<DetPid>> {
+        if id == 0 {
+            return Some(None);
+        }
+        self.pid_namespaces
+            .iter()
+            .find(|(_, numbered)| **numbered == id)
+            .map(|(init, _)| Some(*init))
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-setns-pid): a setns into a PID
+    // namespace moves only the namespace the caller's children are made in.
+    /// `task`'s `setns(CLONE_NEWPID)` succeeded (`pidns_install`,
+    /// kernel/pid_namespace.c): the processes it makes from now on go to the
+    /// existing namespace numbered `id`, whose init is `init`, or, with
+    /// `None`, to its own namespace again. Its own namespace is unchanged.
+    pub fn set_pid_for_children(&mut self, task: DetTid, target: Option<(u32, DetPid)>) {
+        let mut namespaces = self.of(task);
+        namespaces.pid_for_children = target.map(|(id, init)| ChildrenPidNamespace {
+            id,
+            init: Some(init),
+        });
+        self.set(task, namespaces);
+    }
+
     /// The number of the PID namespace whose init is `init`, or 0 for the
     /// container's (`None`). An init this record never numbered reads as 0.
     pub fn pid_namespace_id(&self, init: Option<DetPid>) -> u32 {
@@ -969,6 +1000,31 @@ mod tests {
         // The creator of a task that reuses a number decides its namespaces.
         assert!(record.inherit(t(4), None, FORK).is_empty());
         assert_eq!(record.of(t(4)), TaskNamespaces::default());
+    }
+
+    /// A setns into a PID namespace moves where the caller's children go,
+    /// to that namespace's init, and back to its own with `None`; the
+    /// number of each namespace leads back to its init.
+    #[test]
+    fn a_setns_into_a_pid_namespace_sends_the_callers_children_there() {
+        let mut record = OtherNamespaces::default();
+        record.inherit(t(3), None, 0);
+        assert_eq!(
+            record.inherit(t(4), Some(t(3)), libc::CLONE_NEWPID as u64 | FORK),
+            vec![(NamespaceKind::Pid, 1)]
+        );
+        record.bind_init(t(3), 1, t(4));
+        record.set_pid_for_children(t(3), None);
+        assert_eq!(record.pid_namespace_init(1), Some(Some(t(4))));
+        assert_eq!(record.pid_namespace_init(0), Some(None));
+        assert_eq!(record.pid_namespace_init(7), None);
+        record.set_pid_for_children(t(3), Some((1, t(4))));
+        assert_eq!(record.children_of(t(3)), ChildPidNamespace::Joins(t(4)));
+        assert_eq!(record.links(t(3), None, None).pid, 0);
+        assert_eq!(record.links(t(3), None, None).pid_for_children, Some(1));
+        record.set_pid_for_children(t(3), None);
+        assert_eq!(record.children_of(t(3)), ChildPidNamespace::Creators);
+        assert_eq!(record.links(t(3), None, None).pid_for_children, Some(0));
     }
 
     #[test]

@@ -4024,13 +4024,66 @@ impl ThreadTree {
         self.pid_ns_depth.insert(pid, depth);
     }
 
-    /// `pid` was made after its creator's `unshare(CLONE_NEWPID)`, into the
-    /// namespace that unshare made, whose init already exists: it lives one
-    /// level below its creator's (`pid_ns_depth`), and is no init
+    /// `pid` was made into an existing namespace its creator's children go
+    /// to, whose init is `init`: the one its creator's `unshare(CLONE_NEWPID)`
+    /// made, one level below the creator's, or one its creator's
+    /// `setns(CLONE_NEWPID)` entered, at any depth below it. It lives at the
+    /// init's depth (`pid_ns_depth`), and is no init
     /// (`other_namespaces::ChildPidNamespace::Joins`).
-    pub fn join_children_pid_namespace(&mut self, pid: DetPid) {
-        let depth = self.pid_ns_depth(pid) + 1;
+    pub fn join_children_pid_namespace(&mut self, pid: DetPid, init: DetPid) {
+        let depth = self.pid_ns_depth(init);
         self.pid_ns_depth.insert(pid, depth);
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-setns-pid): the record of a
+    // successful setns into a PID namespace.
+    /// `task`'s `setns(CLONE_NEWPID)` into the PID namespace numbered `id`
+    /// succeeded, so the kernel found that namespace to be the task's own or
+    /// one below it (`pidns_install`, kernel/pid_namespace.c): record where
+    /// its children go (`OtherNamespaces::set_pid_for_children`).
+    /// `Ok(true)` where that is not its own namespace, `Ok(false)` where it
+    /// is. `Err` where the record disagrees with the kernel: a number it
+    /// never gave a PID namespace, or a namespace that is neither the task's
+    /// nor below it.
+    pub fn enter_pid_namespace_for_children(
+        &mut self,
+        task: DetTid,
+        id: u32,
+    ) -> Result<bool, String> {
+        let Some(target) = self.other_namespaces.pid_namespace_init(id) else {
+            return Err(format!(
+                "the record numbered no PID namespace {id}, which the kernel let task {task} enter"
+            ));
+        };
+        let own = self.pid_namespaces.chain_of(task);
+        let Some(init) = target else {
+            // The container's namespace, below nothing the run made.
+            return if own.is_empty() {
+                self.other_namespaces.set_pid_for_children(task, None);
+                Ok(false)
+            } else {
+                Err(format!(
+                    "task {task}, in a nested PID namespace, entered the container's, an \
+                     ancestor of its own, which Linux refuses"
+                ))
+            };
+        };
+        let chain = self.pid_namespaces.chain_of(init);
+        if !chain.starts_with(&own) || chain.last() != Some(&init) {
+            return Err(format!(
+                "task {task} (PID namespaces {own:?}) entered the PID namespace of init {init} \
+                 (namespaces {chain:?}), which the record does not hold at or below its own"
+            ));
+        }
+        if chain.len() == own.len() {
+            self.other_namespaces.set_pid_for_children(task, None);
+            Ok(false)
+        } else {
+            self.other_namespaces
+                .set_pid_for_children(task, Some((id, init)));
+            Ok(true)
+        }
     }
 
     /// The identities `task`'s namespace links show
@@ -9131,12 +9184,14 @@ impl Scheduler {
     }
 
     /// `exiting`'s exit was just granted. If it is a PID namespace's init, its
-    /// namespace ends with it: Linux's `zap_pid_namespace` sends SIGKILL to
-    /// every live process left in it, which then die at host-timed moments
-    /// Detcore does not order, so that is a determinism loss, named here
-    /// (https://github.com/rrnewton/hermit/issues/4155). Every other thread is
-    /// stopped at a request or parked at this grant, so which members are
-    /// live is fixed by the schedule. A zombie is already dead.
+    /// namespace ends with it: Linux's `zap_pid_ns_processes` sends SIGKILL
+    /// to every live process left in it. They are retired at this grant as
+    /// committed SIGKILL victims (`retire_namespace_zap_victims`,
+    /// https://github.com/rrnewton/hermit/issues/4155); where one cannot be,
+    /// they die at host-timed moments Detcore does not order, a determinism
+    /// loss named here. Every other thread is stopped at a request or parked
+    /// at this grant, so which members are live is fixed by the schedule. A
+    /// zombie is already dead.
     fn note_pid_namespace_end(&mut self, exiting: DetPid) {
         if self.thread_tree.pid_namespaces.namespace_of(exiting) != Some(exiting) {
             return;
@@ -9153,6 +9208,12 @@ impl Scheduler {
         live.sort();
         live.dedup();
         if !live.is_empty() {
+            // Retired at this grant where every member can be
+            // (`retire_namespace_zap_victims`); otherwise they die at
+            // host-timed moments, a loss named here.
+            if self.retire_namespace_zap_victims(exiting) {
+                return;
+            }
             self.namespace_zap_victims.extend(live.iter().copied());
             self.note_determinism_loss(format!(
                 "PID namespace init {exiting} exited while its namespace still held live processes {live:?}; Linux kills them at host-timed moments (https://github.com/rrnewton/hermit/issues/4155)"

@@ -6,16 +6,17 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// setns_refusal_rows.c: the setns(2) calls Detcore refuses by name, one per
-// row, for a run with --allow-unsupported-syscalls, where each refusal is
-// logged by name and the guest receives EPERM: setns into a user, PID,
-// mount or time namespace through the nsfs file of its namespace link, and
-// through a pidfd, and through an nsfs file Detcore did not see opened by a
-// namespace link (reopened through /proc/self/fd, or opened through a symlink
-// to the link), which it cannot name. Also the rows Linux answers before any
-// refusal: EBADF for an O_PATH namespace descriptor. Natively these calls succeed or fail as
-// Linux decides; under Hermit they are named refusals, which this guest
-// prints as each call's answer.
+// setns_refusal_rows.c: setns(2) calls, one per row, for a run with
+// --allow-unsupported-syscalls, where each refusal is logged by name and the
+// guest receives EPERM: setns into a user, PID, mount or time namespace
+// through the nsfs file of its namespace link, through a pidfd, and through
+// an nsfs file Detcore did not see opened by a namespace link (reopened
+// through /proc/self/fd, or opened through a symlink to the link), which it
+// cannot name. Also the rows Linux answers before any refusal: EBADF for an
+// O_PATH namespace descriptor. Natively these calls succeed or fail as Linux
+// decides; under Hermit the user, PID, time and pidfd rows (each into the
+// caller's own namespace) are Linux's answers and the others named refusals,
+// which this guest prints as each call's answer.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

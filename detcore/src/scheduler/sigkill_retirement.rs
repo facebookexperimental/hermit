@@ -72,6 +72,9 @@ struct Reservation {
     /// Native group intents installed before the reservation reply can let
     /// the sender await or issue its kill. The registry retains late members.
     input_freezes: Vec<reverie::reserved_input::InputFreezeCohort>,
+    /// The processes a killed namespace init's exit takes with it
+    /// ([`NamespaceInitSigkill::Killed`]), which no guest sent the signal.
+    zapped: BTreeSet<DetPid>,
 }
 
 /// A reserved send: its token, and whether the victims include the sender's
@@ -92,6 +95,29 @@ pub struct SigkillReservation {
     pub includes_sender: bool,
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-3994): what a SIGKILL does to a PID
+// namespace's init, decided from the record alone.
+/// What a SIGKILL does to a PID namespace's init
+/// ([`Scheduler::namespace_init_sigkill`]). Decided from Detcore's record
+/// alone, so every run, and a replay, decides it alike; the same decision
+/// serves every backend, which differ only in who carries the deaths out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NamespaceInitSigkill {
+    /// The sender lives in the init's namespace or one below it: Linux
+    /// discards the signal. An init is `SIGNAL_UNKILLABLE`, and
+    /// `sig_task_ignored` (kernel/signal.c) drops a default-action signal to
+    /// it unless `send_signal_locked` forced it, which it does only for a
+    /// sender the init's namespace cannot see (`!task_pid_nr_ns(current,
+    /// task_active_pid_ns(t))`), one in an ancestor namespace.
+    Spared,
+    /// The sender lives above: the init dies, and its exit kills every other
+    /// live process of its namespace, nested namespaces included
+    /// (`zap_pid_ns_processes`, kernel/pid_namespace.c, from the init's
+    /// `exit_notify`, kernel/exit.c): these, in DetPid order.
+    Killed { members: Vec<DetPid> },
+}
+
 /// Why a send is not reserved, so it keeps the ordinary path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SigkillRefusal {
@@ -107,9 +133,14 @@ pub(crate) enum SigkillRefusal {
     /// In record or replay, a victim has a background operation in flight:
     /// its result may never be recorded, so the send keeps the ordinary path.
     BackgroundOperation(DetTid),
-    /// A victim process is a PID namespace's init, which Linux protects from
-    /// SIGKILL sent inside its namespace: the kill may be discarded.
+    /// A victim process is a PID namespace's init whose namespace's end
+    /// would wait for a guest outside it to reap a member, which the run
+    /// refuses by name (`Scheduler::refuse_exit_waiting_for_a_reap`).
     NamespaceInit(DetPid),
+    /// Every target is a PID namespace's init the sender lives in, or below:
+    /// Linux discards the signal, so nothing dies and nothing is retired
+    /// ([`NamespaceInitSigkill::Spared`]).
+    Spared,
 }
 
 /// A SIGKILL fence, or a sender's `kill`, waited past
@@ -278,16 +309,38 @@ impl Scheduler {
         }
         let mut victims = Vec::new();
         let mut includes_sender = false;
+        // A namespace init the sender cannot kill is spared; one it can kill
+        // takes its namespace's live processes with it, which follow the
+        // targets ([`Self::namespace_init_sigkill`]).
+        let mut killed: Vec<DetPid> = Vec::new();
+        let mut zapped: Vec<DetPid> = Vec::new();
         for target in targets {
             if !self.thread_tree.thread_group_leaders.contains(target) {
                 return Err(SigkillRefusal::NoTarget);
             }
             if self.thread_tree.is_pid_namespace_init(*target) {
-                crate::detlog::write_loss_notice(&format!(
-                    "a SIGKILL victim, process {target}, is a PID namespace's init, which Linux may protect from it, so the send keeps its host-timed retirement (https://github.com/rrnewton/hermit/issues/3994)"
-                ));
-                return Err(SigkillRefusal::NamespaceInit(*target));
+                match self.namespace_init_sigkill(sender, *target) {
+                    NamespaceInitSigkill::Spared => continue,
+                    NamespaceInitSigkill::Killed { members } => {
+                        if let Some((member, parent)) =
+                            self.pid_namespace_end_waits_for_a_reap(*target)
+                        {
+                            self.refuse_exit_waiting_for_a_reap(*target, member, parent);
+                            return Err(SigkillRefusal::NamespaceInit(*target));
+                        }
+                        zapped.extend(members);
+                    }
+                }
             }
+            killed.push(*target);
+        }
+        zapped.sort();
+        zapped.dedup();
+        zapped.retain(|member| !killed.contains(member));
+        if killed.is_empty() {
+            return Err(SigkillRefusal::Spared);
+        }
+        for target in killed.iter().chain(zapped.iter()) {
             // A prior terminal cause stands: a process whose exit was already
             // granted keeps that exit's status and notification.
             if self.thread_tree.granted_exits.contains(target) {
@@ -349,12 +402,54 @@ impl Scheduler {
                 uid,
                 includes_sender,
                 input_freezes,
+                zapped: zapped.iter().copied().collect(),
             },
         );
         Ok(SigkillReservation {
             token,
             includes_sender,
         })
+    }
+
+    /// What a SIGKILL that `sender` sends does to `init`, a PID namespace's
+    /// init ([`NamespaceInitSigkill`]): spared where `init`'s namespace is in
+    /// the sender's own chain (the sender lives in it or below), killed with
+    /// its namespace's live processes otherwise.
+    pub(crate) fn namespace_init_sigkill(
+        &self,
+        sender: DetTid,
+        init: DetPid,
+    ) -> NamespaceInitSigkill {
+        if self
+            .thread_tree
+            .pid_namespaces
+            .chain_of(sender)
+            .contains(&init)
+        {
+            return NamespaceInitSigkill::Spared;
+        }
+        NamespaceInitSigkill::Killed {
+            members: self.namespace_zap_members(init),
+        }
+    }
+
+    /// The live processes of `init`'s PID namespace other than `init`,
+    /// nested namespaces included, in DetPid order: those Linux's
+    /// `zap_pid_ns_processes` kills when `init` exits.
+    pub(crate) fn namespace_zap_members(&self, init: DetPid) -> Vec<DetPid> {
+        let mut live: Vec<DetPid> = self
+            .thread_tree
+            .pid_namespaces
+            .members(init)
+            .into_iter()
+            .filter_map(|task| self.thread_tree.process_of(task))
+            .filter(|process| {
+                *process != init && self.live_process_threads(*process).next().is_some()
+            })
+            .collect();
+        live.sort();
+        live.dedup();
+        live
     }
 
     /// The live threads of `target` other than `sender` that a kill of
@@ -455,6 +550,57 @@ impl Scheduler {
             self.logically_kill_thread(&victim.tid, &victim.process, victim.mm);
         }
         victims
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-3994): a namespace's end retires its
+    // members at the init's exit grant.
+    /// `init`, a PID namespace's init, was just granted its exit with other
+    /// processes of its namespace still live: Linux's `zap_pid_ns_processes`
+    /// (kernel/pid_namespace.c), from the init's `exit_notify`
+    /// (kernel/exit.c), sends each SIGKILL. Retire them as committed victims
+    /// at this grant, in DetPid order (states 2 to 4 above, with no
+    /// reservation: no guest sends the signal); turn selection then waits
+    /// until each one's physical exit is accounted. None is notified to a
+    /// parent: each one's parent is the init or another member, all dying,
+    /// which the dying init reaps inside its exit, unless the parent is
+    /// outside the namespace, which the init's exit already refuses by name
+    /// where that parent would have to reap it
+    /// (`Scheduler::pid_namespace_end_waits_for_a_reap`). Returns false where
+    /// one cannot be retired at the grant, which keeps the host-timed path.
+    pub(crate) fn retire_namespace_zap_victims(&mut self, init: DetPid) -> bool {
+        if !retires_sigkill_at_the_kill_turn(&self.backend) {
+            return false;
+        }
+        // The init's own thread stands for the sender: it is no member, so
+        // no victim is excluded for it.
+        let init_thread = DetTid::from_raw(init.as_raw());
+        let mut victims = Vec::new();
+        for member in self.namespace_zap_members(init) {
+            if self.thread_tree.granted_exits.contains(&member) {
+                continue;
+            }
+            match self.kill_victims(init_thread, member) {
+                Ok(of_member) => victims.extend(of_member),
+                Err(_) => return false,
+            }
+        }
+        for victim in &victims {
+            self.sigkill.dying.insert(victim.process);
+            self.thread_tree.granted_exits.insert(victim.process);
+            self.record_committed_sigkill(victim.tid, Some(victim.process));
+            self.record_exit_code(victim.process, libc::SIGKILL);
+        }
+        for victim in &victims {
+            info!(
+                "[scheduler] retiring dettid {} of process {}, which the end of PID namespace {} kills",
+                victim.tid, victim.process, init
+            );
+            self.sigkill.unaccounted.insert(victim.tid);
+            self.logically_kill_thread(&victim.tid, &victim.process, victim.mm);
+        }
+        self.sigkill.dying.clear();
+        true
     }
 
     /// Route a consuming receipt of `tid` (its deregistration, after its final
@@ -590,7 +736,21 @@ impl Scheduler {
         // them the kernel's coalesced SIGCHLD names.
         let cohort = (processes.len() > 1).then_some(token);
         for process in processes {
-            if !already_notified.contains(&process) {
+            // A process the zap kills whose parent dies in this same
+            // transition is reparented to its namespace's reaper, the dying
+            // init, which reaps it inside its own exit
+            // (`zap_pid_ns_processes`): no live guest is notified of it.
+            let parent_dies_too = reservation.zapped.contains(&process)
+                && self
+                    .thread_tree
+                    .parent_process(&process)
+                    .is_some_and(|parent| {
+                        reservation
+                            .victims
+                            .iter()
+                            .any(|victim| victim.process == parent)
+                    });
+            if !already_notified.contains(&process) && !parent_dies_too {
                 self.own_killed_child_notification(
                     process,
                     reservation.uid,
@@ -1326,18 +1486,76 @@ mod tests {
         assert!(live(&scheduler, 2));
     }
 
-    /// A PID namespace's init may ignore the SIGKILL, so a send that would
-    /// kill one keeps the ordinary path.
-    #[test]
-    fn a_pid_namespace_init_is_not_reserved() {
+    /// [`family`], with process 3 the init of a PID namespace of its own
+    /// (its thread 4 with it) and process 5, its child, a member of that
+    /// namespace.
+    fn namespace_family() -> Scheduler {
         let mut scheduler = family();
-        let [sender, target] = [2, 3].map(DetPid::from_raw);
-        scheduler.thread_tree.mark_pid_namespace_init(target);
+        let [init, worker, member] = [3, 4, 5].map(DetPid::from_raw);
+        scheduler.thread_tree.add_child(init, member, true);
+        super::super::test::register_known_thread_for(&mut scheduler, member);
+        scheduler.record_thread_mm(member, MmId::initial(member));
+        scheduler.thread_tree.mark_pid_namespace_init(init);
+        let namespaces = &mut scheduler.thread_tree.pid_namespaces;
+        namespaces.record(init, &[init], &[3, 1]).unwrap();
+        namespaces.record(worker, &[init], &[4, 2]).unwrap();
+        namespaces.record(member, &[init], &[5, 3]).unwrap();
+        scheduler
+    }
+
+    /// A SIGKILL to a PID namespace's init from a process above its
+    /// namespace kills it (`send_signal_locked` forces it), and the init's
+    /// exit kills the namespace's other processes (`zap_pid_ns_processes`):
+    /// all are victims of the one send, retired at its commit.
+    #[test]
+    fn a_namespace_init_killed_from_above_takes_its_namespace_with_it() {
+        let mut scheduler = namespace_family();
+        let [sender, init] = [2, 3].map(DetPid::from_raw);
         assert_eq!(
-            scheduler.reserve_sigkill(sender, target, 0),
-            Err(SigkillRefusal::NamespaceInit(target))
+            scheduler.namespace_init_sigkill(sender, init),
+            NamespaceInitSigkill::Killed {
+                members: vec![DetPid::from_raw(5)]
+            }
         );
-        assert!(live(&scheduler, 3));
+        let reserved = scheduler.reserve_sigkill(sender, init, 0).unwrap();
+        let victims = scheduler.commit_sigkill(reserved.token, true);
+        assert_eq!(
+            victims.iter().map(|v| v.tid.as_raw()).collect::<Vec<_>>(),
+            [3, 4, 5]
+        );
+        assert!(!live(&scheduler, 3) && !live(&scheduler, 4) && !live(&scheduler, 5));
+        assert!(live(&scheduler, 2));
+    }
+
+    /// A SIGKILL to a PID namespace's init from inside its namespace is
+    /// discarded (`sig_task_ignored`): nothing is reserved and every process
+    /// lives on.
+    #[test]
+    fn a_namespace_init_is_spared_a_sigkill_from_inside() {
+        let mut scheduler = namespace_family();
+        let [init, member] = [3, 5].map(DetPid::from_raw);
+        assert_eq!(
+            scheduler.namespace_init_sigkill(member, init),
+            NamespaceInitSigkill::Spared
+        );
+        assert_eq!(
+            scheduler.reserve_sigkill(member, init, 0),
+            Err(SigkillRefusal::Spared)
+        );
+        assert!(live(&scheduler, 3) && live(&scheduler, 5));
+    }
+
+    /// An init's exit takes its namespace's live processes with it: they are
+    /// retired at the init's grant, and turn selection waits for each one's
+    /// physical exit.
+    #[test]
+    fn a_namespace_inits_exit_retires_its_members_at_the_grant() {
+        let mut scheduler = namespace_family();
+        let init = DetPid::from_raw(3);
+        assert!(scheduler.retire_namespace_zap_victims(init));
+        assert!(!live(&scheduler, 5));
+        assert!(scheduler.sigkill.unaccounted.contains(&DetTid::from_raw(5)));
+        assert!(live(&scheduler, 2));
     }
 
     /// A backend that reports deaths another way is not covered.
