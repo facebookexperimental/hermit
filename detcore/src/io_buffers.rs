@@ -1359,6 +1359,13 @@ mod event_tests {
         /// of 0 ([`Self::unshare_injections`]), as a Linux provider that does
         /// not implement it answers `ENOSYS`.
         unshare_errno: Option<Errno>,
+        /// Enabled by a close_range row that is performed: the arguments of
+        /// each injected `close_range`, which this fake kernel answers with 0.
+        close_range_injections: Option<Vec<(usize, usize, usize)>>,
+        /// What this fake ledger answers `GlobalRequest::FlockCloseCheck`
+        /// with, and how many it was asked.
+        flock_close_refusal: Option<String>,
+        flock_close_checks: Mutex<usize>,
         /// Each `GlobalRequest::UnshareNamespaces` (flags, `unshares_fs`,
         /// `owner_may_differ`): the namespaces a performed unshare records.
         namespace_records: Mutex<Vec<(u64, bool, bool)>>,
@@ -1527,6 +1534,10 @@ mod event_tests {
                         crate::scheduler::other_namespaces::UnshareTaskCheck::Admit
                     })
                 }
+                GlobalRequest::FlockCloseCheck(..) => {
+                    *self.flock_close_checks.lock().unwrap() += 1;
+                    GlobalResponse::FlockCloseCheck(self.flock_close_refusal.clone())
+                }
                 GlobalRequest::UnshareNamespaces(flags, unshares_fs, owner_may_differ) => {
                     self.namespace_records.lock().unwrap().push((
                         flags,
@@ -1673,6 +1684,12 @@ mod event_tests {
             {
                 injected.push(args.arg0);
                 return self.unshare_errno.map_or(Ok(0), Err);
+            }
+            if number == Sysno::close_range
+                && let Some(injected) = self.close_range_injections.as_mut()
+            {
+                injected.push((args.arg0, args.arg1, args.arg2));
+                return Ok(0);
             }
             if number == Sysno::capget
                 && let Some(effective) = self.effective_capabilities
@@ -1883,6 +1900,9 @@ mod event_tests {
             effective_capabilities: None,
             namespace_records: Mutex::new(Vec::new()),
             unshare_errno: None,
+            close_range_injections: None,
+            flock_close_refusal: None,
+            flock_close_checks: Mutex::new(0),
         };
         (tool, guest)
     }
@@ -2297,6 +2317,141 @@ mod event_tests {
                 "close_range={close_range}: the descriptor stays"
             );
             assert_eq!(*guest.private_tables.lock().unwrap(), 0);
+        }
+    }
+
+    /// close_range's close refusals on a descriptor table another thread of
+    /// the caller's process holds too, from that thread: a close of a
+    /// listener a blocking accept waits on (`Detcore::refuse_close_of_waited_listener`),
+    /// and, where no host lock decides a file (this fixture is KVM-like), a
+    /// close that would drop the last reference of a locked description
+    /// (`Detcore::refuse_flock_close`, which asks the lock ledger; this fake
+    /// one refuses). Without CLOSE_RANGE_UNSHARE the close acts on the shared
+    /// table, and each is refused by name (this fixture allows unsupported
+    /// operations, so the refusal is `EOPNOTSUPP`) before anything is
+    /// performed. With it, Linux closes in the caller's copy (`dup_fd`), which
+    /// drops no reference the shared table keeps: the accept goes on waiting
+    /// there, the locked description keeps its reference, and neither
+    /// refusal applies. Detcore splits the table (an injected
+    /// `unshare(CLONE_FILES)` and the record's copy), then closes in the copy
+    /// alone; the shared table keeps the descriptor (and its accept wait).
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_range_refuses_closes_in_a_shared_table_but_not_in_its_copy() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Held {
+            WaitedListener,
+            LockedDescription,
+        }
+        const CLOSE_RANGE_UNSHARE: usize = 1 << 1;
+        for held in [Held::WaitedListener, Held::LockedDescription] {
+            for unshare in [false, true] {
+                let (_tool, mut guest) = event_guest(FdType::Regular, None);
+                guest.unshare_injections = Some(Vec::new());
+                guest.close_range_injections = Some(Vec::new());
+                let pid = guest.thread.detpid.unwrap();
+                // A thread of process 1 that is not its leader, whose table a
+                // second thread holds too.
+                guest.thread.dettid = DetTid::from_raw(2);
+                guest.thread.file_metadata.lock().unwrap().join_holder(pid);
+                match held {
+                    Held::WaitedListener => {
+                        guest
+                            .thread
+                            .file_metadata
+                            .lock()
+                            .unwrap()
+                            .add_accept_wait(FD);
+                    }
+                    Held::LockedDescription => {
+                        // A flock the model decided through this description.
+                        guest
+                            .thread
+                            .with_detfd(FD, |detfd| {
+                                detfd.set_flock_identity(crate::fd::FlockIdentity {
+                                    dev: 1,
+                                    ino: 123,
+                                    own_flock: None,
+                                    modelled: true,
+                                })
+                            })
+                            .unwrap();
+                        guest.flock_close_refusal = Some("the fake ledger's refusal".to_owned());
+                    }
+                }
+                let shared = Arc::clone(&guest.thread.file_metadata);
+                let output = InfoCapture(Arc::new(Mutex::new(Vec::new())));
+                let subscriber = tracing_subscriber::fmt()
+                    .without_time()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::INFO)
+                    .with_writer(output.clone())
+                    .finish();
+                let _subscriber = tracing::subscriber::set_default(subscriber);
+                let tool = <Detcore as Tool>::new(guest.pid(), &guest.config);
+                let flags = if unshare { CLOSE_RANGE_UNSHARE } else { 0 };
+                let call = Syscall::from_raw(
+                    Sysno::close_range,
+                    SyscallArgs::new(FD as usize, FD as usize, flags, 0, 0, 0),
+                );
+                let result = tool
+                    .handle_syscall_event(&mut guest, call)
+                    .await
+                    .map_err(|error| error.into_errno().expect("an errno"));
+                let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+                let case = format!("{held:?}, unshare={unshare}");
+                let copied = !Arc::ptr_eq(&shared, &guest.thread.file_metadata);
+                assert!(
+                    shared.lock().unwrap().file_handles.contains_key(&FD),
+                    "{case}: the shared table keeps the descriptor"
+                );
+                if !unshare {
+                    assert_eq!(result, Err(Errno::EOPNOTSUPP), "{case}: {text}");
+                    assert_eq!(
+                        guest.close_range_injections.as_deref(),
+                        Some(&[][..]),
+                        "{case}: nothing is performed"
+                    );
+                    assert!(!copied, "{case}");
+                    if held == Held::LockedDescription {
+                        assert_eq!(*guest.flock_close_checks.lock().unwrap(), 1, "{case}");
+                    }
+                    continue;
+                }
+                assert_eq!(result, Ok(0), "{case}: {text}");
+                assert_eq!(
+                    guest.unshare_injections.as_deref(),
+                    Some(&[libc::CLONE_FILES as usize][..]),
+                    "{case}: the table is split first"
+                );
+                assert_eq!(
+                    guest.close_range_injections.as_deref(),
+                    Some(&[(FD as usize, FD as usize, 0)][..]),
+                    "{case}: then the call is performed on the copy, without UNSHARE"
+                );
+                assert!(copied, "{case}: the record is copied");
+                assert!(
+                    !guest
+                        .thread
+                        .file_metadata
+                        .lock()
+                        .unwrap()
+                        .file_handles
+                        .contains_key(&FD),
+                    "{case}: the copy no longer holds the descriptor"
+                );
+                assert_eq!(
+                    *guest.flock_close_checks.lock().unwrap(),
+                    0,
+                    "{case}: the ledger is not asked"
+                );
+                if held == Held::WaitedListener {
+                    assert_eq!(
+                        shared.lock().unwrap().waited_listener_in(0..=u32::MAX),
+                        Some(FD),
+                        "{case}: the accept still waits in the shared table"
+                    );
+                }
+            }
         }
     }
 
