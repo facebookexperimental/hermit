@@ -17226,16 +17226,26 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
             stderr(&output)
         );
     }
-    for (call, expected) in [("seccomp", "seccomp: Function not implemented\n")] {
-        let output =
-            no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], &[call]);
-        assert_eq!(output.status.code(), Some(1), "{call}: {}", stderr(&output));
-        assert_eq!(stdout(&output), expected, "{call}: {}", stderr(&output));
-    }
+    let output =
+        no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], &["seccomp"]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "seccomp: {}",
+        stderr(&output)
+    );
+    assert_eq!(
+        stdout(&output),
+        "seccomp: Function not implemented\n",
+        "seccomp: {}",
+        stderr(&output)
+    );
     // "nested": unshare(CLONE_NEWPID) is performed (the guest here is root
     // in this test's user namespace), and Linux then refuses a clone3 with
     // CLONE_NEWPID from a task whose children namespace is not its own
-    // (`copy_pid_ns`), EINVAL, before it looks at the set_tid array.
+    // (`copy_pid_ns`), EINVAL, before it looks at the set_tid array. The
+    // set_tid refusal this case reached before 163fe384 is reached by
+    // `clone3_set_tid_in_a_guest_made_pid_namespace_is_refused_by_name`.
     let output =
         no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], &["nested"]);
     assert_eq!(output.status.code(), Some(0), "nested: {}", stderr(&output));
@@ -17245,6 +17255,91 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
         "nested: {}",
         stderr(&output)
     );
+}
+
+/// A clone3 whose set_tid array names pids in a PID namespace the guest made
+/// is refused by name (`Detcore::refuse_nested_pid`,
+/// https://github.com/rrnewton/hermit/issues/4155): Detcore does not
+/// translate those pids, and Linux would create the task with the chosen ID,
+/// as the native runs below show. Each way into such a namespace reaches it:
+/// the caller of unshare(CLONE_NEWPID) itself, whose child is that
+/// namespace's init and whose array's entry 0 is the ID there
+/// (`unshare-set-tid`); that init, the first child after the unshare
+/// (`unshare-init-set-tid`); and the init of a clone3(CLONE_NEWPID)
+/// (`newpid-set-tid`). Commit 163fe384 moved the only guest-level case of
+/// this refusal, chosen_guest_ids' `nested`, to Linux's earlier EINVAL (a
+/// CLONE_NEWPID clone after unshare(CLONE_NEWPID), `copy_pid_ns`), which
+/// stays asserted here and in the `--no-namespace` test above (cold review
+/// of 98cefe1d, item 4 finding 2). Hermit's own namespaces, so neither a
+/// chosen-ID rule nor `--no-namespace`'s refusal of a guest's unshare comes
+/// first.
+#[test]
+fn clone3_set_tid_in_a_guest_made_pid_namespace_is_refused_by_name() {
+    let guest = chosen_guest_ids_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let refusal = "clone3 from a nested PID namespace is not supported: clone3 set_tid names \
+                   pids in a namespace Detcore does not translate \
+                   (https://github.com/rrnewton/hermit/issues/4155)";
+    let _guard = hermit_run_guard();
+    for (call, before) in [
+        ("unshare-set-tid", ""),
+        ("unshare-init-set-tid", ""),
+        ("newpid-set-tid", "newpid child: own ID 1\n"),
+    ] {
+        let args = ["run", "--strict", "--base-env=minimal", "--", guest, call];
+        let output = hermit(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{call}: stdout:\n{}\nstderr:\n{}",
+            stdout(&output),
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(refusal),
+            "{call}: no named refusal:\n{}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("HERMIT_POLICY_REFUSAL class=policy-refusal"),
+            "{call}: {}",
+            stderr(&output)
+        );
+        assert_eq!(stdout(&output), before, "{call}: {}", stderr(&output));
+    }
+    let args = [
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--",
+        guest,
+        "nested",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), "clone3 nested: Invalid argument\n");
+    // What Linux does with the two unshare cases, where this host admits a
+    // PID namespace of the test's own: it creates each task with its ID.
+    if own_pid_namespace_unavailable(
+        "clone3_set_tid_in_a_guest_made_pid_namespace_is_refused_by_name",
+    ) {
+        return;
+    }
+    for (call, expected) in [
+        (
+            "unshare-set-tid",
+            "clone3 unshare-set-tid: created, exit 0\n",
+        ),
+        (
+            "unshare-init-set-tid",
+            "init's clone3: created, exit 0\ninit: exit 0\n",
+        ),
+    ] {
+        let native = native_chosen_ids_fixture(own_pid_namespace(), &[call]);
+        assert_success(&native, &["native", call]);
+        assert_eq!(stdout(&native), expected, "native {call}");
+    }
 }
 
 /// A `--pid-base` whose first IDs a task already holds (PID 1, this
