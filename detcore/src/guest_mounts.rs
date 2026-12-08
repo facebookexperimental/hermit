@@ -1679,6 +1679,31 @@ impl GuestMountState {
         ))
     }
 
+    /// Why a bind is refused by name when its source lies on a mount the
+    /// guest is not shown (third review seat, finding 5): the copy would be
+    /// shown with that host filesystem's facts, its device path, its
+    /// options and the host path of its root within the filesystem, which
+    /// Detcore does not present (the static container table never shows a
+    /// hidden mount). A remount or a move is not a bind of a source.
+    fn hidden_bind_source(
+        &self,
+        op: &MountOp,
+        facts: &[Result<WireFact, i32>],
+    ) -> Option<&'static str> {
+        let MountOp::Mount { flags, .. } = op else {
+            return None;
+        };
+        if flags & nsm::MS_BIND == 0 || flags & (nsm::MS_REMOUNT | nsm::MS_MOVE) != 0 {
+            return None;
+        }
+        let source = facts.first()?.as_ref().ok()?;
+        let mount = self.model.mount_by_kernel(source.kernel_mount_id)?;
+        (!self.presented.contains_key(&mount)).then_some(
+            "a bind whose source is on a mount the guest is not shown (a host mount whose \
+             filesystem facts Detcore does not present)",
+        )
+    }
+
     /// Record the mounts a guest call's operands resolved on, with their
     /// parents and their children, as consulted by that call
     /// ([`Self::touched`]).
@@ -1849,6 +1874,9 @@ impl GuestMountState {
         self.note_touched(facts);
         if let Some(detail) = self.depends_on_host_change(op, facts) {
             return MountReply::Diverged { detail };
+        }
+        if let Some(reason) = self.hidden_bind_source(op, facts) {
+            return refuse(reason);
         }
         match self
             .model
@@ -2722,6 +2750,83 @@ mod tests {
                 std::fs::read_to_string(other).expect("read"),
                 "another run's table"
             );
+        }
+    }
+
+    /// Third review seat, finding 5: a bind whose source is on a hidden host
+    /// mount is refused by name, since its copy would be shown with the host
+    /// filesystem's device path, options and root path; a bind from a shown
+    /// mount is admitted.
+    #[test]
+    fn a_bind_from_a_hidden_mount_is_refused_by_name() {
+        let view = shown_view(&[10, 11]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let task = DetTid::from_raw(3);
+        let mut state = GuestMountState::default();
+        let handle = |state: &mut GuestMountState, rpc: MountRpc| {
+            state.handle(task, rpc, &mut Pool(0), &mut Devs(0), &view, &presentation)
+        };
+        let seed = KernelTable {
+            ns_id: 77,
+            mounts: vec![
+                km(100, 99, 10, "/", 1),
+                km(101, 100, 13, "/boot", 4),
+                km(102, 100, 11, "/tmp/w", 2),
+            ],
+        };
+        assert_eq!(
+            handle(
+                &mut state,
+                MountRpc::Seed {
+                    table: seed,
+                    now: (0, 0),
+                }
+            ),
+            MountReply::Seeded
+        );
+        handle(
+            &mut state,
+            MountRpc::Prepare {
+                kernel_ns: 77,
+                cap_sys_admin: true,
+            },
+        );
+        let bind = |source_mount: u64, source: &str| MountRpc::Decide {
+            op: MountOp::Mount {
+                source: Some(source.as_bytes().to_vec()),
+                target: b"/tmp/w/b".to_vec(),
+                fstype: None,
+                flags: nsm::MS_BIND,
+                data: None,
+            },
+            facts: vec![
+                Ok(WireFact {
+                    kernel_mount_id: source_mount,
+                    path: b"/".to_vec(),
+                    file_type: WireFileType::Directory,
+                    is_mount_root: true,
+                    final_is_symlink: false,
+                }),
+                Ok(WireFact {
+                    kernel_mount_id: 102,
+                    path: b"/tmp/w/b".to_vec(),
+                    file_type: WireFileType::Directory,
+                    is_mount_root: false,
+                    final_is_symlink: false,
+                }),
+            ],
+        };
+        match handle(&mut state, bind(101, "/boot")) {
+            MountReply::Refuse {
+                errno: libc::EPERM,
+                unsupported: true,
+                reason,
+            } => assert!(reason.contains("not shown"), "{reason}"),
+            other => panic!("a bind of a hidden mount should be refused by name, got {other:?}"),
+        }
+        match handle(&mut state, bind(102, "/tmp/w")) {
+            MountReply::Admit { .. } => {}
+            other => panic!("a bind of a shown mount should be admitted, got {other:?}"),
         }
     }
 
