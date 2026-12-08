@@ -30,6 +30,7 @@ pub(crate) mod guest_send_admission;
 #[cfg(test)]
 mod guest_send_admission_tests;
 pub(crate) mod itimer_coalesce;
+pub(crate) mod other_namespaces;
 pub(crate) mod parked;
 #[cfg(test)]
 pub(crate) mod parked_tests;
@@ -3110,12 +3111,15 @@ pub struct ThreadTree {
 
     /// How many PID namespaces below the container's each process lives in;
     /// absent means zero. A child inherits its creator's depth and adds one
-    /// for `CLONE_NEWPID` (`enter_new_pid_namespace`); `unshare` and `setns`
-    /// are refused, so `clone` is the only way in. Linux's `find_new_reaper`
+    /// for `CLONE_NEWPID` (`enter_new_pid_namespace`), or for a creator whose
+    /// `unshare(CLONE_NEWPID)` made a namespace for its children
+    /// (`other_namespaces`; `join_children_pid_namespace` after its init);
+    /// `setns` is refused. Linux's `find_new_reaper`
     /// looks for a subreaper only among ancestors at the exited process's
     /// own depth (`find_child_reaper`).
     pid_ns_depth: HashMap<DetPid, u32>,
-    /// Processes created with `CLONE_NEWPID`: each is the init of a PID
+    /// Processes created with `CLONE_NEWPID`, or as the first child after
+    /// their creator's `unshare(CLONE_NEWPID)`: each is the init of a PID
     /// namespace, which Linux marks `SIGNAL_UNKILLABLE` against senders inside
     /// it (`sigkill_retirement`).
     pid_namespace_inits: HashSet<DetPid>,
@@ -3127,6 +3131,10 @@ pub struct ThreadTree {
     /// its creator's, and `clone(CLONE_NEWUSER)` puts it in a new one below
     /// (`Self::enter_new_user_namespace`).
     pub(crate) user_namespaces: user_namespaces::UserNamespaces,
+    /// Each task's UTS, IPC and cgroup namespaces, the PID namespace an
+    /// `unshare(CLONE_NEWPID)` made for its children, and the identity every
+    /// recorded namespace shows (`other_namespaces`).
+    pub(crate) other_namespaces: other_namespaces::OtherNamespaces,
     /// Each task's name, Linux's `task_struct::comm` (`procfs::task_stat`),
     /// which a rendered `/proc/<pid>/stat` shows where its guest threads are
     /// not host tasks whose name the tool reads (`Detcore::comm_source`,
@@ -3952,6 +3960,27 @@ impl ThreadTree {
     pub fn enter_new_pid_namespace(&mut self, pid: DetPid) {
         let depth = self.pid_ns_depth(pid) + 1;
         self.pid_ns_depth.insert(pid, depth);
+    }
+
+    /// `pid` was made after its creator's `unshare(CLONE_NEWPID)`, into the
+    /// namespace that unshare made, whose init already exists: it lives one
+    /// level below its creator's (`pid_ns_depth`), and is no init
+    /// (`other_namespaces::ChildPidNamespace::Joins`).
+    pub fn join_children_pid_namespace(&mut self, pid: DetPid) {
+        let depth = self.pid_ns_depth(pid) + 1;
+        self.pid_ns_depth.insert(pid, depth);
+    }
+
+    /// The identities `task`'s namespace links show
+    /// (`other_namespaces::OtherNamespaces::links`), from its PID namespace
+    /// (`pid_namespaces`) and its process's user namespace
+    /// (`user_namespaces`).
+    pub fn namespace_links(&self, task: DetTid) -> other_namespaces::NamespaceLinks {
+        let user = self
+            .process_of(task)
+            .and_then(|process| self.user_namespaces.innermost(process));
+        self.other_namespaces
+            .links(task, self.pid_namespaces.namespace_of(task), user)
     }
 
     /// `pid_ns_depth` of `pid`.

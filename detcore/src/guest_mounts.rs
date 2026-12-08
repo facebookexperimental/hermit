@@ -1329,11 +1329,6 @@ mod tests {
             self.0 += 1;
             Some(self.0)
         }
-        fn reserve(&mut self) -> Option<u64> {
-            self.0 += 1;
-            Some(self.0)
-        }
-        fn bind_reserved(&mut self, _number: u64, _raw: u64) {}
     }
     struct Devs(u64);
     impl DeviceNumbering for Devs {
@@ -1354,7 +1349,7 @@ mod tests {
             magic: 0x9123683e,
             sb_flags: 0,
             mnt_attr: 0,
-            propagation: MS_PRIVATE,
+            propagation: 1 << 18,
             peer_group: 0,
             master: 0,
             fs_type: b"btrfs".to_vec(),
@@ -1383,7 +1378,6 @@ mod tests {
                 classic,
                 ShownRow {
                     root: b"/".to_vec(),
-                    mount_options: b"rw,relatime".to_vec(),
                     fstype: b"btrfs".to_vec(),
                     source: b"none".to_vec(),
                     super_options: b"rw".to_vec(),

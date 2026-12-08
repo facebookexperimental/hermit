@@ -120,6 +120,8 @@ use crate::scheduler::ThreadNextTurn;
 use crate::scheduler::entropy_to_priority;
 use crate::scheduler::guest_send_admission::SendAdmission;
 use crate::scheduler::guest_send_admission::SendScope;
+use crate::scheduler::other_namespaces::ChildPidNamespace;
+use crate::scheduler::other_namespaces::NamespaceKind;
 use crate::scheduler::parked::*;
 use crate::scheduler::process_signal_receiver::ProcessSignalReceiver;
 use crate::scheduler::real_timer::DequeueAck;
@@ -6251,6 +6253,23 @@ impl GlobalState {
                     .note_lease(process, open_file, lease, slots);
                 R::DescriptionLease(())
             }
+            GlobalRequest::UnshareNamespaces(flags) => {
+                let mut sched = self.lock_rpc_scheduler(false).await;
+                R::UnshareNamespaces(sched.thread_tree.other_namespaces.unshare(dtid, flags))
+            }
+            GlobalRequest::SetUtsName(domain, name) => {
+                let mut sched = self.lock_rpc_scheduler(false).await;
+                R::SetUtsName(
+                    sched
+                        .thread_tree
+                        .other_namespaces
+                        .set_uts_name(dtid, domain, name),
+                )
+            }
+            GlobalRequest::NamespaceLinks(task) => {
+                let sched = self.lock_rpc_scheduler(false).await;
+                R::NamespaceLinks(sched.thread_tree.namespace_links(task))
+            }
             GlobalRequest::LedgerLockRows => {
                 let sched = self.lock_rpc_scheduler(false).await;
                 let listed = sched.procfs_listing(None).processes;
@@ -7267,11 +7286,40 @@ impl GlobalState {
                     // before the child can run (4262 design §3.4).
                     sched.child_ends_timer_observability(child_dettid);
                 }
+                // A process made after its creator's unshare(CLONE_NEWPID)
+                // goes to the namespace that unshare made for the creator's
+                // children: as its init when it is the first
+                // (`scheduler::other_namespaces`).
+                let children_namespace = if is_group_leader && flags.is_some() {
+                    sched
+                        .thread_tree
+                        .other_namespaces
+                        .children_of(parent_dettid)
+                } else {
+                    ChildPidNamespace::Creators
+                };
                 let new_pid_namespace = is_group_leader
-                    && flags.is_some_and(|flags| flags.contains(CloneFlags::CLONE_NEWPID));
+                    && (flags.is_some_and(|flags| flags.contains(CloneFlags::CLONE_NEWPID))
+                        || matches!(children_namespace, ChildPidNamespace::InitOf(_)));
                 if new_pid_namespace {
                     sched.thread_tree.enter_new_pid_namespace(child_dettid);
                     sched.thread_tree.mark_pid_namespace_init(child_dettid);
+                } else if let ChildPidNamespace::Joins(_) = children_namespace {
+                    sched.thread_tree.join_children_pid_namespace(child_dettid);
+                }
+                // The child's UTS, IPC and cgroup namespaces, and the number
+                // of each namespace its clone made, in Linux's creation order
+                // (`scheduler::other_namespaces`).
+                let made = sched.thread_tree.other_namespaces.inherit(
+                    child_dettid,
+                    flags.is_some().then_some(parent_dettid),
+                    flags.map_or(0, |flags| u64::from(flags.bits() as u32)),
+                );
+                if let ChildPidNamespace::InitOf(id) = children_namespace {
+                    sched
+                        .thread_tree
+                        .other_namespaces
+                        .bind_init(parent_dettid, id, child_dettid);
                 }
                 // A new process made with CLONE_NEWUSER lives in a new user
                 // namespace below its creator's, recorded in its creator's
@@ -7280,6 +7328,16 @@ impl GlobalState {
                     && flags.is_some_and(|flags| flags.contains(CloneFlags::CLONE_NEWUSER))
                 {
                     sched.thread_tree.enter_new_user_namespace(child_dettid);
+                    let named = sched.thread_tree.user_namespaces.innermost(child_dettid);
+                    if let (Some(named), Some((_, id))) = (
+                        named,
+                        made.iter().find(|(kind, _)| *kind == NamespaceKind::User),
+                    ) {
+                        sched
+                            .thread_tree
+                            .other_namespaces
+                            .bind_user_namespace(named, *id);
+                    }
                 }
                 // A nested task's pid in each namespace is fixed now, in its
                 // creator's turn, before either runs again
@@ -7288,6 +7346,8 @@ impl GlobalState {
                 let mut chain = pid_namespaces.chain_of(parent_dettid);
                 if new_pid_namespace {
                     chain.push(child_dettid);
+                } else if let ChildPidNamespace::Joins(init) = children_namespace {
+                    chain.push(init);
                 }
                 if let Some(reason) = pid_namespaces.untranslatable(parent_dettid) {
                     let reason = format!("its creator {parent_dettid}: {reason}");
@@ -9994,6 +10054,20 @@ pub enum GlobalRequest {
     /// line spells), or none, and how many slots of the caller's table name
     /// it (`procfs::locks::LockLedger::note_lease`). Appended last.
     DescriptionLease(OpenFileId, Option<String>, u32),
+    /// The sender's `unshare` with these `CLONE_NEW*` flags succeeded: record
+    /// the namespaces it made, in its own turn
+    /// (`scheduler::other_namespaces::OtherNamespaces::unshare`). Appended
+    /// last.
+    UnshareNamespaces(u64),
+    /// The sender set its UTS namespace's host name (`false`) or domain name
+    /// (`true`) to these bytes
+    /// (`scheduler::other_namespaces::OtherNamespaces::set_uts_name`).
+    /// Appended last.
+    SetUtsName(bool, Vec<u8>),
+    /// The identities the namespace links of this task show
+    /// (`scheduler::other_namespaces::OtherNamespaces::links`). Appended
+    /// last.
+    NamespaceLinks(DetTid),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10452,6 +10526,14 @@ pub enum GlobalResponse {
     FdinfoLockOwners(Result<Vec<i64>, String>),
     /// The ledger noted the description's lease. Appended last.
     DescriptionLease(()),
+    /// The answer to `GlobalRequest::UnshareNamespaces`: each namespace the
+    /// unshare made, with its number, in creation order. Appended last.
+    UnshareNamespaces(Vec<(crate::scheduler::other_namespaces::NamespaceKind, u32)>),
+    /// The answer to `GlobalRequest::SetUtsName`: the number of the UTS
+    /// namespace whose name changed. Appended last.
+    SetUtsName(u32),
+    /// The answer to `GlobalRequest::NamespaceLinks`. Appended last.
+    NamespaceLinks(crate::scheduler::other_namespaces::NamespaceLinks),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -11291,6 +11373,68 @@ where
         GlobalResponse::InPidNamespaceInit(init) => init,
         GlobalResponse::ThreadExited => false,
         other => panic!("unexpected response to InPidNamespaceInit: {other:?}"),
+    }
+}
+
+/// Record, in the sender's turn, that its `unshare` with these `CLONE_NEW*`
+/// `flags` succeeded (`GlobalRequest::UnshareNamespaces`): each namespace it
+/// made, with its number, in creation order, or `None` for a thread the
+/// scheduler no longer knows.
+pub(crate) async fn unshare_namespaces<G, T>(
+    guest: &mut G,
+    flags: u64,
+) -> Option<Vec<(crate::scheduler::other_namespaces::NamespaceKind, u32)>>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::UnshareNamespaces(flags))
+        .await
+        .1
+    {
+        GlobalResponse::UnshareNamespaces(made) => Some(made),
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to UnshareNamespaces: {other:?}"),
+    }
+}
+
+/// Record, in the sender's turn, that it set its UTS namespace's host name
+/// (`domain` false) or domain name to `name` (`GlobalRequest::SetUtsName`):
+/// the namespace's number, or `None` for a thread the scheduler no longer
+/// knows.
+pub(crate) async fn set_uts_name<G, T>(guest: &mut G, domain: bool, name: Vec<u8>) -> Option<u32>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::SetUtsName(domain, name))
+        .await
+        .1
+    {
+        GlobalResponse::SetUtsName(namespace) => Some(namespace),
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to SetUtsName: {other:?}"),
+    }
+}
+
+/// The identities `task`'s namespace links show
+/// (`GlobalRequest::NamespaceLinks`), or `None` for a sender the scheduler no
+/// longer knows.
+pub(crate) async fn namespace_links<G, T>(
+    guest: &mut G,
+    task: DetTid,
+) -> Option<crate::scheduler::other_namespaces::NamespaceLinks>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::NamespaceLinks(task))
+        .await
+        .1
+    {
+        GlobalResponse::NamespaceLinks(links) => Some(links),
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to NamespaceLinks: {other:?}"),
     }
 }
 
