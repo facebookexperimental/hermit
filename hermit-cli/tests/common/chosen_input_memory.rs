@@ -107,12 +107,15 @@ fn chosen_clone_preserves_old_stack_inputs_and_native_output_aliases() {
     }
 }
 
-/// Dropping the outer capabilities makes only Hermit's added outer set_tid
-/// fail with EPERM. The unchanged original call still creates PID 1 in its new
-/// user/PID namespace. Both the original argument block and its set_tid [1]
-/// occupy the old overwrite footprint. Require the actual rewritten EPERM and
-/// honest host-ID report, so an earlier facility refusal cannot impersonate the
-/// failure/fallback path this test exercises.
+/// Dropping every capability makes only Hermit's added set_tid fail with
+/// EPERM. The unchanged original call, a plain clone3, still creates its task.
+/// The original argument block occupies the old overwrite footprint. Require
+/// the actual rewritten EPERM and honest host-ID report, so an earlier
+/// facility refusal cannot impersonate the failure/fallback path this test
+/// exercises. (The original call used to make a new user and PID namespace
+/// with its own set_tid [1]; --no-namespace now refuses a clone that makes a
+/// namespace by name, so the guest's call is a plain one, which reaches the
+/// same rewritten EPERM and fallback.)
 #[test]
 fn chosen_clone_eperm_fallback_preserves_original_input_and_output_aliases() {
     if own_pid_namespace_unavailable(

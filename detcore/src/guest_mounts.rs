@@ -868,6 +868,11 @@ fn presented_super_options(fs_type: &[u8], data: &[u8]) -> Vec<u8> {
             keyed(b"gid", value(b"gid").map(<[u8]>::to_vec));
             out.push(b"inode64".to_vec());
         }
+        // The keyed types (`KEYED_FS`) print no option a mount passes: sysfs
+        // and mqueue have no `show_options`, and cgroup2 prints the host's
+        // global root flags, presented as the declared fixed set none
+        // (`presented_keyed_facts`).
+        t if KEYED_FS.contains(&t) => {}
         b"devpts" => {
             keyed(b"uid", value(b"uid").map(<[u8]>::to_vec));
             keyed(b"gid", value(b"gid").map(<[u8]>::to_vec));
@@ -1042,6 +1047,43 @@ fn below(path: &[u8], base: &[u8]) -> Option<Vec<u8>> {
 /// container's user namespace; a superblock first seen on a mount Hermit
 /// installed, of one of these types, is owned by that namespace.
 const CONTAINER_OWNED_FS: [&[u8]; 4] = [b"tmpfs", b"proc", b"mqueue", b"devpts"];
+
+/// Filesystem types whose superblock the kernel gives to later mounts of
+/// the same type: cgroup2 one for the whole host (`cgroup_init_fs_context`
+/// sets `fc->global`), mqueue one per IPC namespace and sysfs one per
+/// network namespace (keyed `get_tree`). A guest's own mount of one can
+/// land on the superblock of a host mount the guest is never shown, and is
+/// then shown that superblock's options.
+const KEYED_FS: [&[u8]; 3] = [b"sysfs", b"mqueue", b"cgroup2"];
+
+/// The facts presented for the superblock of a hidden host mount of a keyed
+/// type (`KEYED_FS`), which a guest's mount may reuse: nothing of the host's
+/// configuration. The read-only state and the superblock flags
+/// (`show_sb_opts`) are kept; the filesystem's own options are not. sysfs
+/// and mqueue print none (no `show_options`). cgroup2 prints the host's
+/// global root flags (`cgroup_show_options`: nsdelegate, favordynmods,
+/// memory_localevents, memory_recursiveprot, memory_hugetlb_accounting,
+/// pids_localevents), which only a mount from the initial cgroup namespace
+/// sets (`apply_cgroup_root_flags`, kernel/cgroup/cgroup.c) and a guest
+/// cannot: they are presented as a declared fixed set, none, as on a kernel
+/// built without `CONFIG_CGROUP_FAVOR_DYNMODS` whose init mounted cgroup2
+/// with no options. The source is the type's name: a hidden mount is never
+/// shown, and a guest mount on its superblock shows its own source.
+fn presented_keyed_facts(m: &KernelMount) -> nsm::FsFacts {
+    let without_fs_options = KernelMount {
+        fs_options: Vec::new(),
+        ..m.clone()
+    };
+    nsm::FsFacts {
+        fs_type: m.fs_type.clone(),
+        source: m.fs_type.clone(),
+        super_options: without_fs_options.super_options(),
+        magic: m.magic,
+        dev_major: 0,
+        block_size: PRESENTED_BLOCK_SIZE,
+        name_max: PRESENTED_NAME_MAX,
+    }
+}
 
 impl GuestMountState {
     fn task_key(task: DetTid) -> nsm::TaskKey {
@@ -1751,19 +1793,30 @@ impl GuestMountState {
                 sb_from_shown.insert(raw_dev);
             }
             if !sb_facts.contains_key(&raw_dev) || row.is_some() {
-                sb_facts.insert(
-                    raw_dev,
-                    nsm::FsFacts {
-                        fs_type: row.map_or_else(|| m.fs_type.clone(), |r| r.fstype.clone()),
-                        source: row.map_or_else(|| m.source.clone(), |r| r.source.clone()),
-                        super_options: row
-                            .map_or_else(|| m.super_options(), |r| r.super_options.clone()),
+                let facts = match row {
+                    Some(r) => nsm::FsFacts {
+                        fs_type: r.fstype.clone(),
+                        source: r.source.clone(),
+                        super_options: r.super_options.clone(),
                         magic: m.magic,
                         dev_major: 0,
                         block_size: PRESENTED_BLOCK_SIZE,
                         name_max: PRESENTED_NAME_MAX,
                     },
-                );
+                    // A keyed superblock a guest mount can reuse shows nothing
+                    // of the host's configuration (`presented_keyed_facts`).
+                    None if KEYED_FS.contains(&m.fs_type.as_slice()) => presented_keyed_facts(m),
+                    None => nsm::FsFacts {
+                        fs_type: m.fs_type.clone(),
+                        source: m.source.clone(),
+                        super_options: m.super_options(),
+                        magic: m.magic,
+                        dev_major: 0,
+                        block_size: PRESENTED_BLOCK_SIZE,
+                        name_max: PRESENTED_NAME_MAX,
+                    },
+                };
+                sb_facts.insert(raw_dev, facts);
             }
             sb_owned.entry(raw_dev).or_insert_with(|| {
                 m.unique_id > copies_end && CONTAINER_OWNED_FS.contains(&m.fs_type.as_slice())
@@ -3169,6 +3222,125 @@ mod tests {
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(!text.contains("host-secret"), "{text}");
         assert!(!text.contains("/dev/host"), "{text}");
+    }
+
+    /// A guest's own mount of a keyed filesystem type can land on the
+    /// superblock of a host mount the guest is never shown: cgroup2 has one
+    /// superblock for the whole host (`fc->global`), mqueue one per IPC
+    /// namespace. The mount is shown its own source and none of the host's
+    /// options (cgroup2's root flags), in mountinfo and in mounts.
+    #[test]
+    fn a_guest_mount_on_a_hidden_keyed_superblock_shows_no_host_options() {
+        let keyed = |mut m: KernelMount, fs_type: &str, source: &str, options: &str| {
+            m.fs_type = fs_type.as_bytes().to_vec();
+            m.source = source.as_bytes().to_vec();
+            m.fs_options = options.as_bytes().to_vec();
+            m
+        };
+        let host_flags = "nsdelegate,favordynmods,memory_recursiveprot";
+        let mut table = vec![
+            km(100, 99, 10, "/", 1),
+            keyed(
+                km(101, 100, 11, "/sys/fs/cgroup", 2),
+                "cgroup2",
+                "cgroup2",
+                host_flags,
+            ),
+            keyed(km(102, 100, 12, "/dev/mqueue", 3), "mqueue", "mqueue", ""),
+        ];
+        let view = shown_view(&[10]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let task = DetTid::from_raw(3);
+        let mut state = GuestMountState::default();
+        let handle = |state: &mut GuestMountState, rpc: MountRpc| {
+            state.handle(task, rpc, &mut Pool(0), &mut Devs(0), &view, &presentation)
+        };
+        assert_eq!(
+            handle(
+                &mut state,
+                MountRpc::Seed {
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: table.clone(),
+                    },
+                    now: (0, 0),
+                }
+            ),
+            MountReply::Seeded
+        );
+        // The kernel's rows for the guest's mounts carry the shared
+        // superblock (its device) and its options, and the call's source.
+        for (unique, classic, target, fs_type, minor, options) in [
+            (103, 13, "/cg", "cgroup2", 2, host_flags),
+            (104, 14, "/mq", "mqueue", 3, ""),
+        ] {
+            handle(
+                &mut state,
+                MountRpc::Prepare {
+                    kernel_ns: 77,
+                    cap_sys_admin: true,
+                },
+            );
+            table.push(keyed(
+                km(unique, 100, classic, target, minor),
+                fs_type,
+                "none",
+                options,
+            ));
+            let reply = handle(
+                &mut state,
+                MountRpc::Commit {
+                    op: MountOp::Mount {
+                        source: Some(b"none".to_vec()),
+                        target: target.as_bytes().to_vec(),
+                        fstype: Some(fs_type.as_bytes().to_vec()),
+                        flags: 0,
+                        data: None,
+                    },
+                    facts: vec![Ok(WireFact {
+                        kernel_mount_id: 100,
+                        path: target.as_bytes().to_vec(),
+                        file_type: WireFileType::Directory,
+                        is_mount_root: false,
+                        final_is_symlink: false,
+                    })],
+                    outcome: Outcome {
+                        result: Ok(0),
+                        table: KernelTable {
+                            ns_id: 77,
+                            mounts: table.clone(),
+                        },
+                    },
+                    now: (0, 0),
+                },
+            );
+            assert!(
+                matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+                "{target}: {reply:?}"
+            );
+        }
+        let info = String::from_utf8(state.render(task, false).unwrap().unwrap()).unwrap();
+        assert!(
+            info.contains(" /cg rw,relatime - cgroup2 none rw\n"),
+            "{info}"
+        );
+        assert!(
+            info.contains(" /mq rw,relatime - mqueue none rw\n"),
+            "{info}"
+        );
+        let listing = String::from_utf8(state.render(task, true).unwrap().unwrap()).unwrap();
+        assert!(
+            listing.contains("none /cg cgroup2 rw,relatime 0 0\n"),
+            "{listing}"
+        );
+        assert!(
+            listing.contains("none /mq mqueue rw,relatime 0 0\n"),
+            "{listing}"
+        );
+        for text in [&info, &listing] {
+            assert!(!text.contains("nsdelegate"), "{text}");
+            assert!(!text.contains("memory_recursiveprot"), "{text}");
+        }
     }
 
     /// A caller that dropped CAP_SYS_ADMIN from its effective set (crun

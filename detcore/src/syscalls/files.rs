@@ -58,6 +58,11 @@ use crate::dirents::*;
 use crate::fd::*;
 use crate::fifo_peer::FifoPeer;
 use crate::file_owner::FileOwner;
+use crate::file_owner::IdMap;
+use crate::file_owner::KnownOwner;
+use crate::file_owner::NamespaceCaller;
+use crate::file_owner::NamespaceChown;
+use crate::file_owner::NamespaceIdMaps;
 use crate::file_owner::OwnerRequest;
 use crate::procfs::DeviceNodeAttribute;
 use crate::procfs::MountInfoSnapshot;
@@ -528,6 +533,18 @@ pub(crate) fn reported_pipe_capacity(host: i64) -> i64 {
     host.min(i64::from(deterministic_pipe_capacity_bytes()))
 }
 
+/// Reads now the host settings this module reads once per run from `/proc`
+/// (the pipe floor, `pipe-max-size` or its probe, and the default huge page
+/// size), before any guest code: on a backend that runs this Tool on the
+/// guest task's own host thread, a guest's `pivot_root` can move that
+/// thread's root to one without `/proc`, and a first read after it would
+/// find no setting. The settings are fixed for the run, so reading them
+/// early changes no answer.
+pub(crate) fn read_host_settings_now() {
+    let _ = host_pipe_floor();
+    let _ = default_huge_page_size();
+}
+
 /// Whether two pages is the capacity no host load can change on this host:
 /// whether its `pipe-max-size` is at least two pages, decided once per process.
 /// Linux caps a new unprivileged pipe at `pipe-max-size` and, under
@@ -806,6 +823,65 @@ const STAGING_LEN: usize = std::mem::size_of::<libc::stat>()
 /// ptrace sets). It is not proven on the KVM backend, whose guest memory is
 /// the backend's own, nor on the in-guest backends, where no such access has
 /// been validated: there the calls are refused by name, before any call.
+/// Why a waiting record lock that would wait is refused by name on this
+/// run, if it is (`Detcore::wait_for_record_lock`). Linux ends the wait for a
+/// signal (`wait_event_interruptible` in `do_lock_file_wait`, fs/locks.c,
+/// returns `-ERESTARTSYS`), and Detcore ends it the same way only where it
+/// can tell that a signal is pending for the waiting thread and hand the
+/// kernel's delivery a restart errno: a backend that reports the guest's
+/// signal state and lets a restart errno reach the kernel
+/// (`BackendCapabilities::supports_blocked_wait_signal_interruption`: ptrace
+/// and e9patch), or the in-guest delivery gate, which decides deliverability
+/// from the thread's published mask (`Config::in_guest_signal_delivery`).
+/// Anywhere else no signal could ever end the wait, and a restart errno
+/// could reach guest code, so the wait is refused rather than kept with
+/// other semantics.
+fn record_lock_wait_refusal(cfg: &crate::Config) -> Option<&'static str> {
+    (!cfg.backend.supports_blocked_wait_signal_interruption && !cfg.in_guest_signal_delivery)
+        .then_some(
+            "this backend neither reports the guest's signal state with restart errnos reaching \
+             the kernel's signal delivery (supports_blocked_wait_signal_interruption) nor runs \
+             the in-guest delivery gate, so Detcore cannot end the wait for a signal as Linux's \
+             wait_event_interruptible in do_lock_file_wait does",
+        )
+}
+
+#[cfg(test)]
+mod record_lock_wait_refusal_tests {
+    use reverie::BackendCapabilities;
+
+    use super::*;
+
+    /// A waiting record lock waits only where a signal can end it as Linux
+    /// ends it: ptrace and e9patch, and an in-guest backend under the
+    /// delivery gate. Every other backend refuses it by name.
+    #[test]
+    fn a_record_lock_wait_is_refused_where_no_signal_could_end_it() {
+        let refused = |backend: BackendCapabilities, gate: bool| {
+            let cfg = crate::Config {
+                backend,
+                in_guest_signal_delivery: gate,
+                ..Default::default()
+            };
+            record_lock_wait_refusal(&cfg).is_some()
+        };
+        assert!(!refused(BackendCapabilities::PTRACE, false));
+        assert!(!refused(BackendCapabilities::E9PATCH, false));
+        assert!(!refused(BackendCapabilities::LITEINST_IN_GUEST, true));
+        for (name, backend) in [
+            (
+                "liteinst without the gate",
+                BackendCapabilities::LITEINST_IN_GUEST,
+            ),
+            ("dbt", BackendCapabilities::DBT),
+            ("sabre", BackendCapabilities::SABRE),
+            ("kvm", BackendCapabilities::KVM),
+        ] {
+            assert!(refused(backend, false), "{name}");
+        }
+    }
+}
+
 fn generation_route_refusal(backend: &reverie::BackendCapabilities) -> Option<&'static str> {
     (!backend.host_task_reads_reach_guest_threads).then_some(
         "this backend's guest memory access is not proven end to end for this call (Detcore \
@@ -9657,15 +9733,101 @@ impl<T: RecordOrReplay> Detcore<T> {
         // CLOSE_RANGE_UNSHARE, the caller's table copied first as the kernel
         // copies it.
         let unshare = flags & CLOSE_RANGE_UNSHARE != 0;
+        if unshare && let Some(reason) = Self::leader_table_unshare_refusal(guest).await {
+            let reason = format!("close_range(CLOSE_RANGE_UNSHARE): {reason}");
+            crate::syscalls::helpers::report_refusal_reason(
+                self.cfg.panic_on_unsupported_syscalls,
+                &format!("[dtid {}] {reason}", guest.thread_state().dettid),
+            );
+            return self
+                .refuse_unserviceable_operation_because(
+                    guest,
+                    Sysno::close_range,
+                    Errno::EPERM,
+                    &reason,
+                )
+                .await;
+        }
+        let cloexec = flags & CLOSE_RANGE_CLOEXEC != 0;
+        let range = match (i32::try_from(first), i32::try_from(last)) {
+            (Ok(first), Ok(last)) => Some(first..=last),
+            (Ok(first), Err(_)) => Some(first..=RawFd::MAX),
+            _ => None,
+        };
+        if !cloexec {
+            if let Some(refusal) = self
+                .refuse_close_of_waited_listener(guest, Sysno::close_range, first..=last)
+                .await
+            {
+                return refusal;
+            }
+            if let Some(range) = range.clone()
+                && let Some(refusal) = self
+                    .refuse_flock_close(guest, Sysno::close_range, range)
+                    .await
+            {
+                return refusal;
+            }
+        }
+        // A table another task shares is split first, by the kernel's own
+        // `unshare(CLONE_FILES)` (`unshare_fd`, the `dup_fd` Linux's
+        // close_range also makes first), and Detcore's record with it
+        // (`Self::unshare_descriptor_table`); the call is then performed
+        // without CLOSE_RANGE_UNSHARE, on the caller's copy alone. A Linux
+        // provider that does not implement that unshare (ENOSYS) refuses the
+        // call by name: it is never performed on the shared table.
+        let copies = unshare
+            && guest
+                .thread_state()
+                .file_metadata
+                .lock()
+                .unwrap()
+                .may_be_shared();
+        let mut copied = false;
+        let call = if copies {
+            let split = Syscall::from_raw(
+                Sysno::unshare,
+                reverie::syscalls::SyscallArgs::new(libc::CLONE_FILES as usize, 0, 0, 0, 0, 0),
+            );
+            match guest.inject(split).await {
+                Ok(_) => copied = self.unshare_descriptor_table(guest).await,
+                Err(Errno::ENOSYS) => {
+                    let reason = "close_range(CLOSE_RANGE_UNSHARE) on a descriptor table another task shares: the Linux provider beneath this backend does not implement unshare(CLONE_FILES) (ENOSYS), by which Detcore splits the table first (named refusal; with --allow-unsupported-syscalls the guest receives ENOSYS)";
+                    crate::syscalls::helpers::report_refusal_reason(
+                        self.cfg.panic_on_unsupported_syscalls,
+                        &format!("[dtid {}] {reason}", guest.thread_state().dettid),
+                    );
+                    return self
+                        .refuse_unserviceable_operation_because(
+                            guest,
+                            Sysno::close_range,
+                            Errno::ENOSYS,
+                            reason,
+                        )
+                        .await;
+                }
+                Err(errno) => return Err(errno.into()),
+            }
+            Syscall::from_raw(
+                Sysno::close_range,
+                reverie::syscalls::SyscallArgs::new(
+                    first as usize,
+                    last as usize,
+                    (flags & !CLOSE_RANGE_UNSHARE) as usize,
+                    0,
+                    0,
+                    0,
+                ),
+            )
+        } else {
+            call
+        };
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(nested-containers-s2): close_range with
         // CLOSE_RANGE_CLOEXEC, performed by the kernel, records followed.
-        if flags & CLOSE_RANGE_CLOEXEC != 0 {
+        if cloexec {
             let result = self.record_or_replay(guest, call).await;
             if result.is_ok() {
-                if unshare {
-                    self.unshare_descriptor_table(guest).await;
-                }
                 for fd in guest.thread_state().descriptors_in_range(first, last) {
                     if !guest.thread_state().set_unmodelled_cloexec(fd, true) {
                         let _ = guest
@@ -9676,36 +9838,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             return result.map_err(Error::from);
         }
-        if first <= last
-            && let Some(refusal) = self
-                .refuse_close_of_waited_listener(guest, Sysno::close_range, first..=last)
-                .await
-        {
-            return refusal;
-        }
-
-        let range = match (i32::try_from(first), i32::try_from(last)) {
-            (Ok(first), Ok(last)) => Some(first..=last),
-            (Ok(first), Err(_)) => Some(first..=RawFd::MAX),
-            _ => None,
-        };
-        if let Some(range) = range.clone()
-            && let Some(refusal) = self
-                .refuse_flock_close(guest, Sysno::close_range, range)
-                .await
-        {
-            return refusal;
-        }
-        // With CLOSE_RANGE_UNSHARE, a table another task shares keeps every
-        // descriptor the call closes in the caller's copy: closing a channel
-        // end there readies nothing for its peer.
-        let copies = unshare
-            && guest
-                .thread_state()
-                .file_metadata
-                .lock()
-                .unwrap()
-                .may_be_shared();
+        // A copy's closes ready nothing for a channel end's peer: the shared
+        // table keeps every descriptor the call closes in the copy.
         let channel_ends = if copies {
             Vec::new()
         } else {
@@ -9717,10 +9851,15 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
         let result = self.record_or_replay(guest, call).await;
         if result.is_ok() {
-            if unshare {
-                self.unshare_descriptor_table(guest).await;
-            }
             let released = guest.thread_state_mut().remove_fd_range(first, last);
+            if copied {
+                guest
+                    .thread_state()
+                    .file_metadata
+                    .lock()
+                    .unwrap()
+                    .size_as_unshared_copy();
+            }
             for open_file_id in released {
                 self.release_port_for_open_file(guest, open_file_id).await;
             }
@@ -12767,6 +12906,61 @@ impl<T: RecordOrReplay> Detcore<T> {
         res
     }
 
+    /// The kernel attempt of a `read`, `readv` or `preadv2` of signalfd `fd`,
+    /// as `execute_nonblockable_fd_syscall` makes it: a logically blocking
+    /// read of a signalfd `handle_signalfd4` made physically nonblocking
+    /// waits in Detcore's turns, each attempt a nonblocking read. That wait
+    /// is deterministic only where the schedule fixes when every signal it
+    /// can read is queued (`scheduler::signalfd_wait_order`): ptrace and
+    /// e9patch (the exit-publication hold), LiteInst's in-guest runtime (no
+    /// turn before a physical exit) and KVM (the backend queues signals).
+    /// Elsewhere (DBT and SaBRe today) a `SIGCHLD` the kernel queues at a
+    /// host-timed moment would decide which attempt finds it, so a read that
+    /// would wait is refused by name through the unsupported-operation
+    /// policy (ENOSYS where unsupported operations are allowed), and a read
+    /// that finds a record, or one that may not wait (a logically
+    /// nonblocking descriptor, `RWF_NOWAIT`), is the kernel's one attempt
+    /// (<https://github.com/facebookexperimental/hermit/issues/582>).
+    async fn signalfd_read_attempt<G, C>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+        call: C,
+    ) -> Result<i64, Error>
+    where
+        G: Guest<Self>,
+        C: SyscallInfo + crate::syscalls::helpers::NonblockableSyscall + Into<Syscall> + Copy,
+    {
+        let waits_in_turns = guest
+            .thread_state()
+            .with_detfd(fd, |detfd| {
+                detfd.physically_nonblocking() && !detfd.is_nonblocking()
+            })
+            .unwrap_or(false);
+        let unordered = crate::scheduler::signalfd_wait_order(&self.cfg.backend).err();
+        let Some(unsupported) =
+            unordered.filter(|_| waits_in_turns && !call.flags_forbid_waiting())
+        else {
+            return self.execute_nonblockable_fd_syscall(guest, call).await;
+        };
+        let result = self
+            .record_or_replay_preserving_tool_errors(guest, call.into())
+            .await;
+        if !matches!(result, Err(Error::Errno(Errno::EAGAIN))) {
+            return result;
+        }
+        let reason = format!(
+            "a blocking read of a signalfd that would wait is not supported here: {unsupported}, \
+             completes no process exit before the next turn and does not queue signals itself, \
+             so a SIGCHLD the kernel queues at a host-timed moment would decide which of the \
+             read's attempts in Detcore's turns finds it \
+             (https://github.com/facebookexperimental/hermit/issues/582)"
+        );
+        tracing::error!("[detcore, dtid {}] {}", guest.thread_state().dettid, reason);
+        self.refuse_unserviceable_operation_because(guest, call.number(), Errno::ENOSYS, &reason)
+            .await
+    }
+
     /// One read of signalfd `call`, as the kernel answers it, with each
     /// record put through the child-exit ledger and the discarded-at-send
     /// record (`reconcile_signalfd_records`). A read whose every record was
@@ -12783,7 +12977,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             let extents = [(call.buf().map_or(0, |buf| buf.as_raw()), call.len())];
             let before =
                 crate::syscalls::signal::capture_signalfd_buffer(guest, &extents, call.len());
-            let result = self.execute_nonblockable_fd_syscall(guest, call).await;
+            let result = self.signalfd_read_attempt(guest, call.fd(), call).await;
             // A SIGCHLD read here goes through the child-exit ledger as
             // one delivered to a handler does. A read whose every record
             // was a dropped duplicate reads again, as if those copies had
@@ -14212,10 +14406,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 crate::syscalls::signal::capture_signalfd_buffer(guest, &extents, usize::MAX);
             let result = match call.into() {
                 Syscall::Readv(readv) if polled => {
-                    self.execute_nonblockable_fd_syscall(guest, readv).await
+                    self.signalfd_read_attempt(guest, fd, readv).await
                 }
                 Syscall::Preadv2(preadv2) if polled => {
-                    self.execute_nonblockable_fd_syscall(guest, preadv2).await
+                    self.signalfd_read_attempt(guest, fd, preadv2).await
                 }
                 _ => {
                     self.record_or_replay_preserving_tool_errors(guest, call)
@@ -14446,7 +14640,16 @@ impl<T: RecordOrReplay> Detcore<T> {
                 self.fill_random_device_iovecs(guest, stream, &iovecs, offset)
             })?
         };
-        if written > 0 && self.cfg.detlog_io_buffers && crate::detlog_observed!() {
+        // Kept whether or not this module's INFO records are observed: the
+        // observer decides for itself, by its own target, whether it runs
+        // (`io_buffers::observed`). Asking here as well made two decisions
+        // that a per-module filter, or tracing's per-callsite interest cache,
+        // can answer differently; an observer that then ran without this
+        // geometry re-read an iovec array the output may have overwritten,
+        // and returned a failed read to the guest as its errno after the
+        // bytes and the cursor were committed. Computing it reads no guest
+        // memory.
+        if written > 0 && self.cfg.detlog_io_buffers {
             *rng_output = Some(crate::io_buffers::rng_readv_extents(&iovecs, written)?);
         }
         Ok(written as i64)
@@ -14548,8 +14751,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         } else if fd_type == FdType::Signalfd && physically_nonblocking {
             // Where no child-exit ledger reconciles the records, a signalfd
             // `handle_signalfd4` made physically nonblocking reads as `read`'s
-            // does: a logically blocking read waits in Detcore's turns.
-            self.execute_nonblockable_fd_syscall(guest, call).await
+            // does: a logically blocking read waits in Detcore's turns where
+            // the backend orders signal queueing (`signalfd_read_attempt`).
+            self.signalfd_read_attempt(guest, call.fd(), call).await
         } else if fd_type == FdType::Inotify {
             // As `read`: a blocking readv with nothing queued waits in
             // Detcore's turns, never in the kernel holding this thread's turn
@@ -14788,8 +14992,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         } else if detfd.ty() == FdType::Signalfd && offset == -1 && detfd.physically_nonblocking() {
             // As `readv` of such a signalfd where no child-exit ledger
             // reconciles its records: a logically blocking read waits in
-            // Detcore's turns.
-            self.execute_nonblockable_fd_syscall(guest, call).await
+            // Detcore's turns where the backend orders signal queueing.
+            self.signalfd_read_attempt(guest, call.fd(), call).await
         } else if detfd.ty() == FdType::Inotify && offset == -1 {
             // At the current offset (-1) an inotify descriptor reads as
             // `readv` does (`do_preadv2` calls `do_readv`), so its rename
@@ -15541,6 +15745,27 @@ impl<T: RecordOrReplay> Detcore<T> {
         // the call reports (statx fills `stx_uid` and `stx_gid` only with
         // `STATX_UID` and `STATX_GID`); a file without an entry shows the
         // kernel's answer, as before the table existed (`crate::file_owner`).
+        // The entry is in the container's namespace's ids: a reader in a user
+        // namespace a guest made is shown each id through that namespace's
+        // maps, an id they do not map as the overflow id (`from_kuid_munged`,
+        // as `cp_new_stat` fills `st_uid`). The kernel's own answer is
+        // already in the reader's namespace.
+        let owner = match (owner, self.caller_namespace_id_maps(guest)) {
+            (None, _) | (Some(_), Ok(None)) => owner,
+            (Some(owner), Ok(Some(maps))) => Some(maps.shown(owner)),
+            (Some(_), Err(reason)) => {
+                return Err(self
+                    .refuse_ownership_by_name(
+                        guest,
+                        Sysno::newfstatat,
+                        &format!(
+                            "a stat from a user namespace a guest made, of a file whose owner \
+                             Detcore keeps, through id maps Detcore cannot read: {reason}"
+                        ),
+                    )
+                    .await);
+            }
+        };
         if let Some(owner) = owner {
             if stat.mask.contains(StatxMask::STATX_UID) {
                 stat.uid = owner.uid;
@@ -16419,23 +16644,27 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// `poll` makes it: only the waiting thread's virtual time advances, by
     /// the backoff, and no clock is coarsened or reset.
     ///
+    /// A traditional POSIX request that would wait is checked for a cycle of
+    /// waiters as Linux checks it before it queues the request
+    /// (`posix_locks_deadlock`, fs/locks.c), from Detcore's own records of
+    /// the waiting requests ([`Self::record_lock_deadlock_check`],
+    /// `record_lock_waits`): the request whose wait would close the cycle
+    /// fails with `EDEADLK`. An OFD request is never checked, as in Linux, so
+    /// a cycle of OFD waiters waits until a signal ends a wait.
+    ///
     /// A signal ends the wait with `ERESTARTSYS`, as Linux's
     /// `wait_event_interruptible` in `do_lock_file_wait` ends it, so a handler
-    /// makes the call fail with `EINTR`, or restart under `SA_RESTART`: after
-    /// each try that would wait, the thread's own pending signals are read in
-    /// its turn as an emulated `nanosleep` reads them before it parks
-    /// (`signal::sleep_signal` with `SleepCheck::BeforePark`), and one that is
-    /// unblocked and caught or acted on by default ends the wait. A signal
-    /// that arrives during a backoff sleep therefore ends the wait at the next
-    /// try, at most 100 ms of virtual time later, where Linux wakes the waiter
-    /// at once. As for that `nanosleep`, `SIGCHLD` and the signals a
-    /// host-timed source can post are held, and do not end the wait.
-    ///
-    /// Not reproduced, named limitations: `EDEADLK` for a waiting POSIX lock
-    /// that would close a cycle of waiters (`posix_locks_deadlock` needs the
-    /// waiter queued in the kernel, and no try ever queues one), so such a
-    /// cycle waits forever, as Linux's undetected cycles do; and a lock held
-    /// by a process outside the run, whose release follows the host's timing.
+    /// makes the call fail with `EINTR`, or restart under `SA_RESTART`
+    /// ([`Self::record_lock_wait_interrupted`]).
+    /// The backoff sleep is the scheduler's interruptible sleep, the one an
+    /// emulated `nanosleep` parks in: a signal another guest thread sends, a
+    /// timer's, or the scheduler's own copy of a child's exit `SIGCHLD` ends
+    /// it in the sending turn, and the woken thread decides in its own turn,
+    /// as that `nanosleep` decides (`signal::sleep_signal` with
+    /// `SleepCheck::AfterWake`), so the wait ends when Linux's would.
+    /// Where Detcore cannot tell that a signal is pending for the thread
+    /// (`record_lock_wait_refusal`), a wait that would wait is refused by
+    /// name instead.
     // TODO-HUMAN-REVIEW(nested-containers-s2): polling a waiting record lock
     // with virtual-clock backoff in place of a kernel wait.
     async fn wait_for_record_lock<G: Guest<Self>>(
@@ -16446,6 +16675,34 @@ impl<T: RecordOrReplay> Detcore<T> {
         let probe = call.with_cmd(crate::syscalls::helpers::record_lock_nonblocking(
             call.cmd(),
         ));
+        let posix = !matches!(call.cmd(), syscalls::FcntlCmd::F_OFD_SETLKW(_));
+        let result = self
+            .wait_for_record_lock_tries(guest, call, probe, posix)
+            .await;
+        if posix {
+            let waiter = guest.thread_state().dettid;
+            crate::tool_global::record_lock_wait(
+                guest,
+                crate::record_lock_waits::RecordLockWaitOp::Ended {
+                    waiter,
+                    took: result.is_ok(),
+                },
+            )
+            .await;
+        }
+        result
+    }
+
+    /// The tries of [`Self::wait_for_record_lock`], until one takes the lock,
+    /// fails, closes a cycle of waiters (`posix` requests only) or a signal
+    /// ends the wait.
+    async fn wait_for_record_lock_tries<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Fcntl,
+        probe: syscalls::Fcntl,
+        posix: bool,
+    ) -> Result<i64, Error> {
         let mut delay = std::time::Duration::from_millis(1);
         loop {
             let answer = self.record_lock_attempt(guest, probe).await;
@@ -16454,35 +16711,222 @@ impl<T: RecordOrReplay> Detcore<T> {
                     if crate::syscalls::helpers::record_lock_would_wait(Err(*errno)) => {}
                 _ => return answer,
             }
-            if crate::syscalls::signal::sleep_signal(
-                guest,
-                crate::syscalls::signal::SleepCheck::BeforePark,
-                false,
-            )
-            .await?
-                == crate::syscalls::signal::SleepSignal::Pending
-            {
+            if posix {
+                Box::pin(self.record_lock_deadlock_check(guest, call)).await?;
+            }
+            if let Some(why) = record_lock_wait_refusal(&self.cfg) {
+                let reason = format!(
+                    "a waiting record lock (fcntl {:?}) would wait: {why}",
+                    call.cmd()
+                );
+                tracing::warn!(
+                    "[dtid {}] refused by name: {reason}",
+                    guest.thread_state().dettid
+                );
+                return self
+                    .refuse_unserviceable_operation_because(
+                        guest,
+                        Sysno::fcntl,
+                        Errno::ENOLCK,
+                        &reason,
+                    )
+                    .await;
+            }
+            if Self::record_lock_wait_interrupted(guest, delay).await? {
                 return Err(Errno::ERESTARTSYS.into());
             }
-            let request = Self::sleep_request(guest, delay).await;
-            crate::tool_global::resource_request(guest, request).await;
             delay = (delay * 2).min(std::time::Duration::from_millis(100));
         }
     }
 
+    /// The backoff sleep of a waiting record lock after a try that would
+    /// wait, `delay` of virtual time, and whether a signal ends the wait
+    /// (`wait_event_interruptible` in `do_lock_file_wait` returns
+    /// `-ERESTARTSYS` once a signal is pending that is unblocked and not
+    /// ignored, fs/locks.c). A signal already pending for the thread ends it
+    /// before it sleeps (`signal::sleep_signal` with
+    /// `SleepCheck::BeforePark`). The sleep is the scheduler's interruptible
+    /// one (`NANOSLEEP_FYI`, `scheduler::sleep_signal`): a cross-task signal,
+    /// a timer's signal at its due time, or the scheduler's own copy of a
+    /// child's exit `SIGCHLD` wakes it in the turn that sends it, and the
+    /// woken thread decides in its own turn as an emulated `nanosleep` does
+    /// (`SleepCheck::AfterWake`): a signal still pending for it, the
+    /// scheduler's held `SIGCHLD` it was woken for, or one it claimed, ends
+    /// the wait; a wake whose signal was taken back sleeps no more, and the
+    /// wait tries again.
+    async fn record_lock_wait_interrupted<G: Guest<Self>>(
+        guest: &mut G,
+        delay: std::time::Duration,
+    ) -> Result<bool, Error> {
+        use crate::syscalls::signal::SleepCheck;
+        use crate::syscalls::signal::SleepSignal;
+        use crate::syscalls::signal::sleep_signal;
+        if sleep_signal(guest, SleepCheck::BeforePark, false).await? == SleepSignal::Pending {
+            return Ok(true);
+        }
+        let mut request = Self::sleep_request(guest, delay).await;
+        request.fyi(crate::resources::NANOSLEEP_FYI);
+        let crate::tool_global::ResumeStatus::Signaled(signals) =
+            crate::tool_global::resource_request(guest, request).await
+        else {
+            return Ok(false);
+        };
+        // Taken at every wake, so a wake leaves nothing for a later sleep.
+        let _ = crate::tool_global::take_sleep_interruption(guest).await;
+        Ok(
+            match sleep_signal(guest, SleepCheck::AfterWake(signals), false).await? {
+                SleepSignal::Pending | SleepSignal::Held | SleepSignal::Claimed => true,
+                SleepSignal::None => false,
+            },
+        )
+    }
+
+    /// Linux's deadlock check (`posix_locks_deadlock`, fs/locks.c) for the
+    /// waiting POSIX record lock `call`, whose try just found a conflicting
+    /// lock: `F_GETLK` (or `F_GETLK64`) for the same lock names the process
+    /// that holds the conflicting lock Linux would queue the request behind
+    /// (`posix_test_lock` and `posix_lock_inode` take the first conflicting
+    /// lock of the same list, by the same test), made through the recorder
+    /// in guest scratch so the guest's own `struct flock` is untouched
+    /// ([`Self::record_lock_holder`]). The global state walks its records of
+    /// the waiting requests from that holder (`record_lock_waits`) and
+    /// queues this one unless it would close a cycle. `Err(EDEADLK)` when it
+    /// would, as Linux fails such a request; the run stops by name when the
+    /// walk cannot be decided as Linux decides it (a holder the caller's PID
+    /// namespace cannot name on a chain that may lead back to the caller, or
+    /// a stale record that stayed stale for `MAX_UNDECIDED_TRIES` tries).
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-s2): EDEADLK for a waiting POSIX
+    // record lock from Detcore's own records of the waiting requests.
+    async fn record_lock_deadlock_check<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Fcntl,
+    ) -> Result<(), Error> {
+        use crate::record_lock_waits::RecordLockWaitOp;
+        use crate::record_lock_waits::Verdict;
+        let holder = self.record_lock_holder(guest, call).await?;
+        let waiter = guest.thread_state().dettid;
+        let verdict = crate::tool_global::record_lock_wait(
+            guest,
+            RecordLockWaitOp::Blocked { waiter, holder },
+        )
+        .await;
+        let reason = match verdict {
+            Verdict::Waits | Verdict::Undecided | Verdict::Noted => return Ok(()),
+            Verdict::Deadlock => return Err(Errno::EDEADLK.into()),
+            Verdict::Undecidable => format!(
+                "a waiting record lock (fcntl {:?}) is blocked on a chain of waiting record locks \
+                 that reaches a holder whose pid the waiter's PID namespace cannot see (F_GETLK \
+                 answered {holder:?}): Detcore cannot decide, as Linux's posix_locks_deadlock \
+                 does, whether the wait closes a cycle of waiters (EDEADLK)",
+                call.cmd()
+            ),
+            Verdict::Unsettled => format!(
+                "a waiting record lock (fcntl {:?}) would close a cycle of waiting record locks \
+                 through a waiter whose blocking process changed its record locks at each of \
+                 {} tries: Detcore cannot decide, as Linux's posix_locks_deadlock does, whether \
+                 the wait closes the cycle (EDEADLK)",
+                call.cmd(),
+                crate::record_lock_waits::MAX_UNDECIDED_TRIES
+            ),
+        };
+        tracing::warn!("[dtid {waiter}] refused by name: {reason}");
+        self.refuse_unserviceable_operation_because(guest, Sysno::fcntl, Errno::EOPNOTSUPP, &reason)
+            .await
+            .map(|_| ())
+    }
+
+    /// The holder `F_GETLK` (or `F_GETLK64`, for `F_SETLKW64`) names for the
+    /// lock the waiting POSIX record lock `call` asks for, in the caller's
+    /// turn (`fcntl_getlk`): the first conflicting lock Linux finds, its
+    /// owner's thread-group id as the caller's PID namespace sees it
+    /// (`locks_translate_pid`), -1 for an OFD lock and 0 for an owner that
+    /// namespace cannot see. The query reads a copy of the guest's
+    /// `struct flock` in guest stack scratch, whose borrowed bytes are put
+    /// back, so the guest's own struct is untouched; it goes through the
+    /// recorder like the tries (`hermit_record_format::event::fcntl_output`
+    /// keeps what it writes), so a replay sees the same holder.
+    async fn record_lock_holder<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Fcntl,
+    ) -> Result<crate::record_lock_waits::RecordLockHolder, Error> {
+        use reverie::syscalls::FcntlCmd;
+
+        use crate::record_lock_waits::RecordLockHolder;
+        // `struct flock` and `struct flock64` are one layout on 64-bit Linux.
+        let (lock, wide) = match call.cmd() {
+            FcntlCmd::F_SETLKW(Some(lock)) => (lock, false),
+            FcntlCmd::F_SETLKW64(Some(lock)) => (lock.cast::<libc::flock>(), true),
+            _ => return Ok(RecordLockHolder::Free),
+        };
+        // The try just read the same struct, so this read succeeds.
+        let request: libc::flock = guest.memory().read_value(lock)?;
+        let mut stack = guest.stack().await;
+        let scratch: reverie::syscalls::AddrMut<libc::flock> = stack.reserve();
+        let mut saved = [0u8; std::mem::size_of::<libc::flock>()];
+        guest
+            .memory()
+            .read_exact(scratch.cast(), &mut saved)
+            .map_err(Error::from)?;
+        let guard = stack.commit().map_err(Error::from)?;
+        guest.memory().write_value(scratch, &request)?;
+        let query = reverie::syscalls::Addr::from(scratch);
+        let query = call.with_cmd(if wide {
+            FcntlCmd::F_GETLK64(Some(query.cast()))
+        } else {
+            FcntlCmd::F_GETLK(Some(query))
+        });
+        let result = self
+            .record_or_replay_preserving_tool_errors(guest, query)
+            .await;
+        let answer: Result<libc::flock, _> = guest.memory().read_value(scratch);
+        let _ = guest.memory().write_exact(scratch.cast(), &saved);
+        drop(guard);
+        result?;
+        let answer = answer?;
+        Ok(match (i32::from(answer.l_type), answer.l_pid) {
+            (libc::F_UNLCK, _) => RecordLockHolder::Free,
+            (_, -1) => RecordLockHolder::Ofd,
+            (_, 0) => RecordLockHolder::Unseen,
+            (_, pid) => RecordLockHolder::Pid(pid),
+        })
+    }
+
+    /// A call of the caller's process that can change its record locks (a
+    /// close, `close_range`, `dup2` or `dup3`, an exec, an exit, `unshare`,
+    /// or a record lock or unlock that succeeded): every waiting request
+    /// blocked by its process may have been woken in Linux, so the records
+    /// of them are stale until their next try (`record_lock_waits`). Only
+    /// where the guest's threads are sequentialized, the one place Detcore
+    /// keeps those records ([`Self::wait_for_record_lock`]).
+    pub(crate) async fn note_record_lock_activity<G: Guest<Self>>(&self, guest: &mut G) {
+        if !self.cfg.sequentialize_threads {
+            return;
+        }
+        let thread = guest.thread_state().dettid;
+        crate::tool_global::record_lock_wait(
+            guest,
+            crate::record_lock_waits::RecordLockWaitOp::Activity { thread },
+        )
+        .await;
+    }
+
     /// One try of a waiting record lock ([`Self::wait_for_record_lock`]), in
     /// the caller's turn: `probe`, its nonblocking form, made through the
-    /// recording once the host has torn down every process whose exit the
-    /// schedule granted ([`Self::await_granted_exit_teardowns`]). Linux
-    /// releases an exiting process's record locks in `exit_files`, which the
-    /// host runs at its own moment after Detcore grants the exit, so without
-    /// the wait a try just after a holder's exit found the lock held in one
-    /// run and free in another, and the virtual time the waiter took it
-    /// followed the host. With it, the try's answer is a function of the
-    /// schedule: every exit granted before this turn has released its locks,
-    /// and no later one has begun. Not covered, a named limitation: a holder
-    /// that dies by a signal without an exit grant, whose death the scheduler
-    /// records only at its host-timed deregistration.
+    /// recording once the host has torn down every process whose death the
+    /// schedule fixed ([`Self::await_granted_exit_teardowns`]): a granted
+    /// exit, a SIGKILL retired at its sender's turn, or a delivered signal
+    /// whose default action ends the process
+    /// (`Scheduler::granted_exit_processes`). Linux releases
+    /// a dying process's record locks in `exit_files`, which the host runs at
+    /// its own moment after the turn that fixed the death, so without the
+    /// wait a try just after a holder's death found the lock held in one run
+    /// and free in another, and the virtual time the waiter took it followed
+    /// the host. With it, the try's answer is a function of the schedule:
+    /// every death fixed before this turn has released its locks, and no
+    /// later one has begun.
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(nested-containers-s2): a waiting record lock's try
     // made after the host teardown of every granted exit.
@@ -16497,7 +16941,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     }
 
     /// Hold the caller's turn until the backend has reported the host
-    /// teardown of every process whose exit the scheduler granted and whose
+    /// teardown of every process whose death the scheduler fixed and whose
     /// parent has not reaped it (`tool_global::exit_teardowns_pending`), on
     /// the backends that report teardowns (ptrace and e9patch with ptrace when
     /// the tracer consumes the final status; LiteInst and in-guest-trap at the
@@ -19486,10 +19930,16 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// changes no entry and is not looked up again. Without virtual metadata,
     /// `stat` shows the host's metadata and nothing is recorded, as before.
     ///
-    /// The guest stays root for permission checks (the design's first
-    /// version): the kernel checks the host owner, which the guest is, and
-    /// the table changes no permission. The secure-execution decision for a
-    /// set-id image (`crate::secure_exec`) still reads the host owner.
+    /// **A caller in a user namespace a guest made** names its ids, and owns
+    /// or is capable over files, through that namespace's maps
+    /// (`crate::file_owner`; [`Self::check_namespace_ownership_change`]): an
+    /// id the namespace does not map is Linux's `EINVAL` (`chown_common`),
+    /// and a change `chown_ok` or `chgrp_ok` refuses is `EPERM`, before
+    /// anything changes. In the container's own namespace the guest stays
+    /// root for permission checks (the design's first version): the kernel
+    /// checks the host owner, which the guest is, and the table changes no
+    /// permission there. The secure-execution decision for a set-id image
+    /// (`crate::secure_exec`) still reads the host owner.
     ///
     /// **Residual, also stated.** This emulates ownership permission and target
     /// validation, not every write-time filesystem policy. In particular a
@@ -19608,6 +20058,31 @@ impl<T: RecordOrReplay> Detcore<T> {
             result?;
         }
 
+        // Namespace half: a caller in a user namespace a guest made names
+        // ids, and owns or is capable over files, through that namespace's
+        // maps, and its errors come before anything changes. From here the
+        // request is in the container's namespace's ids, the table's.
+        let request = Self::ownership_request(&call)?;
+        let request = match self.caller_namespace_id_maps(guest) {
+            Ok(None) => request,
+            Ok(Some(maps)) => {
+                self.check_namespace_ownership_change(guest, &call, &maps, request)
+                    .await?
+            }
+            Err(reason) => {
+                return Err(self
+                    .refuse_ownership_by_name(
+                        guest,
+                        call.number(),
+                        &format!(
+                            "a chown-family call from a user namespace a guest made, whose \
+                             id maps Detcore cannot read: {reason}"
+                        ),
+                    )
+                    .await);
+            }
+        };
+
         // Metadata half, delegated to the kernel. The identity assignment is
         // deliberately not performed, but everything else a successful chown
         // does is, by reissuing the same call with the `(-1, -1)` sentinel:
@@ -19650,23 +20125,14 @@ impl<T: RecordOrReplay> Detcore<T> {
 
         // Identity half, into Detcore's ownership table.
         if guest.config().virtualize_metadata {
-            self.record_ownership_change(guest, &call).await?;
+            self.record_ownership_change(guest, &call, request).await?;
         }
         Ok(0)
     }
 
-    // AUTONOMOUS-BOT-IMPLEMENTED
-    // TODO-HUMAN-REVIEW(nested-containers-M8): recording a successful chown's
-    // ids in Detcore's ownership table.
-    /// Record the ids the successful ownership change `call` names in
-    /// Detcore's ownership table, for the object the call changed, and log
-    /// the change (see [`Self::handle_ownership_change`]).
-    async fn record_ownership_change<G: Guest<Self>>(
-        &self,
-        guest: &mut G,
-        call: &Syscall,
-    ) -> Result<(), Error> {
-        let request = match call {
+    /// The ids the `chown`-family call `call` names, as it names them.
+    fn ownership_request(call: &Syscall) -> Result<OwnerRequest, Error> {
+        Ok(match call {
             Syscall::Fchown(c) => OwnerRequest::from_call(c.owner(), c.group()),
             #[cfg(target_arch = "x86_64")]
             Syscall::Chown(c) => OwnerRequest::from_call(c.owner(), c.group()),
@@ -19674,30 +20140,377 @@ impl<T: RecordOrReplay> Detcore<T> {
             Syscall::Lchown(c) => OwnerRequest::from_call(c.owner(), c.group()),
             Syscall::Fchownat(c) => OwnerRequest::from_call(c.owner(), c.group()),
             _ => return Err(Error::Errno(Errno::ENOSYS)),
+        })
+    }
+
+    /// `call` with the ids `owner` and `group`, raw, and the rest as it is.
+    fn with_ownership_ids(call: &Syscall, owner: u32, group: u32) -> Result<Syscall, Error> {
+        Ok(match call {
+            Syscall::Fchown(c) => Syscall::Fchown(
+                syscalls::Fchown::new()
+                    .with_fd(c.fd())
+                    .with_owner(owner)
+                    .with_group(group),
+            ),
+            #[cfg(target_arch = "x86_64")]
+            Syscall::Chown(c) => Syscall::Chown(
+                syscalls::Chown::new()
+                    .with_path(c.path())
+                    .with_owner(owner)
+                    .with_group(group),
+            ),
+            #[cfg(target_arch = "x86_64")]
+            Syscall::Lchown(c) => Syscall::Lchown(
+                syscalls::Lchown::new()
+                    .with_path(c.path())
+                    .with_owner(owner)
+                    .with_group(group),
+            ),
+            Syscall::Fchownat(c) => Syscall::Fchownat(
+                syscalls::Fchownat::new()
+                    .with_dirfd(c.dirfd())
+                    .with_path(c.path())
+                    .with_owner(owner)
+                    .with_group(group)
+                    .with_flags(c.flags()),
+            ),
+            _ => return Err(Error::Errno(Errno::ENOSYS)),
+        })
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-M8): reading a guest-made user
+    // namespace's id maps for the ownership table.
+    /// The id maps of the user namespace the calling thread lives in, when
+    /// that is one a guest made (`ThreadState::in_guest_user_namespace`),
+    /// composed down to the container's namespace; `Ok(None)` for the
+    /// container's own namespace, whose ids are the ownership table's.
+    ///
+    /// Linux keeps each namespace's maps, written once by the guest, and
+    /// Detcore asks them of the kernel rather than keep a copy: the tool
+    /// reads the thread's `uid_map` and `gid_map` from its procfs directory.
+    /// The tool lives in the container's user namespace, so `uid_m_show`
+    /// prints every outer id as the container's namespace names it, however
+    /// deep the guest nested its namespaces (kernel/user_namespace.c). What
+    /// the guest wrote before this call is all there: guest threads run one
+    /// at a time and a map is written by one guest call.
+    ///
+    /// `Err` names why the maps cannot be read: the tool runs inside the
+    /// guest (it would read the outer ids in the guest's parent namespace),
+    /// guest threads are not host tasks it can name (KVM, whose Linux
+    /// provider refuses `CLONE_NEWUSER`, so no such namespace exists there),
+    /// or the read itself failed. The callers refuse by name.
+    pub(crate) fn caller_namespace_id_maps<G: Guest<Self>>(
+        &self,
+        guest: &G,
+    ) -> Result<Option<NamespaceIdMaps>, String> {
+        if !guest.thread_state().in_guest_user_namespace {
+            return Ok(None);
+        }
+        if self.cfg.backend.tool_shares_guest_descriptor_table {
+            return Err(
+                "the tool runs inside the guest on this backend, where a map names \
+                        its outer ids in the guest's parent namespace, not the container's"
+                    .to_owned(),
+            );
+        }
+        let directory = crate::syscalls::namespace::guest_task_objects_procfs(
+            &self.cfg.backend,
+            guest.tid().as_raw(),
+        )
+        .ok_or_else(|| {
+            "guest threads are not host tasks whose maps the tool can read on this backend"
+                .to_owned()
+        })?;
+        let read = |name: &str| -> Result<IdMap, String> {
+            let text = crate::util::raw_read_file(&directory.join(name))
+                .map_err(|error| format!("reading the thread's {name}: {error}"))?;
+            IdMap::parse(&text).map_err(|error| format!("the thread's {name}: {}", error.0))
         };
+        Ok(Some(NamespaceIdMaps {
+            uid: read("uid_map")?,
+            gid: read("gid_map")?,
+        }))
+    }
+
+    /// The caller's filesystem user and group ids, in the container's
+    /// namespace's ids: the tool's own effective ids, which every guest
+    /// thread shares, since Detcore performs no credential change for the
+    /// guest (`syscall_classification::is_credential_identity_noop_syscall`).
+    fn caller_filesystem_ids() -> (u32, u32) {
+        // SAFETY: neither call takes an argument or can fail.
+        let (uid, gid) = unsafe {
+            (
+                crate::util::raw_syscall(libc::SYS_geteuid, [0; 6]),
+                crate::util::raw_syscall(libc::SYS_getegid, [0; 6]),
+            )
+        };
+        (uid as u32, gid as u32)
+    }
+
+    /// Refuse an ownership operation Detcore cannot answer as Linux would
+    /// (`reason`), by name: the run stops under the default fail-closed
+    /// policy; with `--allow-unsupported-syscalls` the reason is logged and
+    /// the guest receives `EPERM`.
+    pub(crate) async fn refuse_ownership_by_name<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        reason: &str,
+    ) -> Error {
+        let reason = format!(
+            "{reason} (named refusal; with --allow-unsupported-syscalls the guest receives EPERM)"
+        );
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!("[dtid {}] {sysno}: {reason}", guest.thread_state().dettid),
+        );
+        match self
+            .refuse_unserviceable_operation_because(guest, sysno, Errno::EPERM, &reason)
+            .await
+        {
+            Ok(_) => Error::Errno(Errno::EPERM),
+            Err(error) => error,
+        }
+    }
+
+    /// Stop the run by name: a guest's `chown`-family call took effect in
+    /// the kernel, and Detcore's ownership table cannot follow it (`detail`).
+    /// Never a guest result.
+    async fn ownership_table_divergence<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        detail: &str,
+    ) -> ! {
+        let message = format!(
+            "[dtid {}] {sysno}: ownership table divergence: {detail}",
+            guest.thread_state().dettid
+        );
+        crate::syscalls::helpers::report_refusal_reason(true, &message);
+        crate::tool_global::report_policy_refusal(guest, message).await;
+        crate::tool_global::unrecoverable_shutdown(guest, detcore_model::HERMIT_POLICY_REFUSAL_EXIT)
+            .await
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-M8): Linux's user-namespace rules
+    // for a chown-family call from a guest-made user namespace.
+    /// The checks Linux makes of a `chown`-family call `call`, naming the ids
+    /// `request`, from a caller in a user namespace a guest made, whose maps
+    /// are `maps`, before anything changes: the request in the container's
+    /// namespace's ids if Linux lets it through, else the call's errno.
+    ///
+    /// - An id the namespace does not map is `EINVAL` (`chown_common`,
+    ///   fs/open.c: `make_kuid` and `setattr_vfsuid`). The guest's call goes
+    ///   to the kernel as it is, which holds the same maps Detcore read: it
+    ///   answers with its own error in its own order (a lookup error, then
+    ///   `EROFS` from `mnt_want_write`, then `EINVAL`) and changes nothing.
+    ///   A success there would be a host change the table cannot follow, a
+    ///   named stop.
+    /// - Otherwise `setattr_prepare`'s `chown_ok` and `chgrp_ok` decide
+    ///   (fs/attr.c; `crate::file_owner::namespace_chown`), from the file's
+    ///   owner (Detcore's entry, else the kernel's answer read back into the
+    ///   container's ids), the caller's ids, and its `CAP_CHOWN` as `capget`
+    ///   reports it, which counts only over a file whose owner and group the
+    ///   namespace maps (`capable_wrt_inode_uidgid`, kernel/capability.c). A
+    ///   refusal is `EPERM`, after `EROFS`: Linux checks the mount first, so
+    ///   the same call with a user id the namespace does not map goes to the
+    ///   kernel, whose `EROFS` or lookup error is the answer, and whose
+    ///   `EINVAL` (the mount is writable) means `EPERM`.
+    /// - What neither the kernel's answer nor the table can tell (a
+    ///   namespace that maps the overflow id itself; whether the caller owns
+    ///   a file when its namespace maps neither) is refused by name.
+    async fn check_namespace_ownership_change<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: &Syscall,
+        maps: &NamespaceIdMaps,
+        request: OwnerRequest,
+    ) -> Result<OwnerRequest, Error> {
+        let sysno = call.number();
+        let Some(down) = maps.request_down(request) else {
+            return match self.record_or_replay(guest, *call).await {
+                Err(errno) => Err(Error::Errno(errno)),
+                Ok(_) => {
+                    self.ownership_table_divergence(
+                        guest,
+                        sysno,
+                        "the kernel accepted ids the caller's user namespace does not map, \
+                         so it changed the host owner",
+                    )
+                    .await
+                }
+            };
+        };
+        if request.names_no_id() {
+            return Ok(down);
+        }
+        let stat = self.ownership_target_stat(guest, call).await?;
+        let raw = RawInode::new(stat.st_dev, stat.st_ino);
+        let entry = if guest.config().virtualize_metadata {
+            crate::tool_global::file_owner_entry(guest, raw, stat.st_nlink > 0).await
+        } else {
+            None
+        };
+        let current = match entry {
+            Some(entry) => KnownOwner::known(entry),
+            None => match maps.kernel_owner(FileOwner {
+                uid: stat.st_uid,
+                gid: stat.st_gid,
+            }) {
+                Ok(current) => current,
+                Err(error) => {
+                    return Err(self
+                        .refuse_ownership_by_name(
+                            guest,
+                            sysno,
+                            &format!(
+                                "a chown-family call from a user namespace a guest made, of \
+                                 a file whose owner it cannot tell: {}",
+                                error.0
+                            ),
+                        )
+                        .await);
+                }
+            },
+        };
+        let cap_chown = if maps.maps_owner(current) {
+            match Self::inject_effective_capabilities(guest).await? {
+                // CAP_CHOWN is capability 0 (include/uapi/linux/capability.h).
+                Some(effective) => effective & 1 != 0,
+                None => {
+                    return Err(self
+                        .refuse_ownership_by_name(
+                            guest,
+                            sysno,
+                            "a chown-family call from a user namespace a guest made, whose \
+                             CAP_CHOWN Detcore could not read with capget",
+                        )
+                        .await);
+                }
+            }
+        } else {
+            false
+        };
+        let (fsuid, fsgid) = Self::caller_filesystem_ids();
+        let caller = NamespaceCaller {
+            maps,
+            fsuid,
+            fsgid,
+            cap_chown,
+        };
+        match crate::file_owner::namespace_chown(&caller, current, down) {
+            NamespaceChown::Allowed => Ok(down),
+            NamespaceChown::Undecidable(reason) => Err(self
+                .refuse_ownership_by_name(
+                    guest,
+                    sysno,
+                    &format!("a chown-family call from a user namespace a guest made: {reason}"),
+                )
+                .await),
+            NamespaceChown::Denied => {
+                let Some(unmapped) = maps.uid.unmapped_inner() else {
+                    return Err(self
+                        .refuse_ownership_by_name(
+                            guest,
+                            sysno,
+                            "a chown-family call that Linux refuses with EPERM, from a user \
+                             namespace that maps every user id, so no call can ask the \
+                             kernel whether the mount is read-only first",
+                        )
+                        .await);
+                };
+                let probe = Self::with_ownership_ids(call, unmapped, u32::MAX)?;
+                match self.record_or_replay(guest, probe).await {
+                    Err(Errno::EINVAL) => Err(Error::Errno(Errno::EPERM)),
+                    Err(errno) => Err(Error::Errno(errno)),
+                    Ok(_) => {
+                        self.ownership_table_divergence(
+                            guest,
+                            sysno,
+                            "the kernel accepted a user id the caller's user namespace does \
+                             not map, so it changed the host owner",
+                        )
+                        .await
+                    }
+                }
+            }
+        }
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-M8): recording a successful chown's
+    // ids in Detcore's ownership table.
+    /// Record the ids `request` (in the container's namespace's ids) that the
+    /// successful ownership change `call` names in Detcore's ownership table,
+    /// for the object the call changed, and log the change (see
+    /// [`Self::handle_ownership_change`]).
+    async fn record_ownership_change<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: &Syscall,
+        request: OwnerRequest,
+    ) -> Result<(), Error> {
         if request.names_no_id() {
             return Ok(());
         }
+        crate::race_probe::delay(crate::race_probe::OWNERSHIP_TARGET_LOOKUP).await;
         let stat = match self.ownership_target_stat(guest, call).await {
             Ok(stat) => stat,
             // The call changed its target, and no guest thread ran since, but
             // the target is gone: something outside the container removed or
-            // replaced it. The table cannot name the file, so the change is
-            // lost, loudly.
+            // replaced it. The table cannot name the file, so it cannot keep
+            // the owner the guest is about to be told it set: the run stops
+            // by name rather than report a change it lost.
             Err(error) => {
-                warn!(
-                    "[dtid {}] {:?} succeeded, but its target could not be found again \
-                     ({:?}); the ownership table does not record the change",
-                    guest.thread_state().dettid,
+                self.ownership_table_divergence(
+                    guest,
                     call.number(),
-                    error
-                );
-                return Ok(());
+                    &format!(
+                        "the call took effect, but its target could not be found again \
+                         ({error:?}), so the ownership table cannot record the owner it set: \
+                         something outside the container removed or replaced the file"
+                    ),
+                )
+                .await
             }
         };
-        let kernel = FileOwner {
+        // The kernel's answer, read back into the container's namespace's
+        // ids for a caller in a guest-made user namespace, whose maps the
+        // checks before the call already read.
+        let shown = FileOwner {
             uid: stat.st_uid,
             gid: stat.st_gid,
+        };
+        let kernel = match self.caller_namespace_id_maps(guest) {
+            Ok(None) => KnownOwner::known(shown),
+            Ok(Some(maps)) => match maps.kernel_owner(shown) {
+                Ok(kernel) => kernel,
+                Err(error) => {
+                    self.ownership_table_divergence(
+                        guest,
+                        call.number(),
+                        &format!(
+                            "the changed file's owner, which the checks before the call \
+                             could tell, can no longer be told: {}",
+                            error.0
+                        ),
+                    )
+                    .await
+                }
+            },
+            Err(reason) => {
+                self.ownership_table_divergence(
+                    guest,
+                    call.number(),
+                    &format!(
+                        "the caller's user namespace maps, which the checks before the call \
+                         read, can no longer be read: {reason}"
+                    ),
+                )
+                .await
+            }
         };
         let change = change_file_owner(
             guest,
@@ -19708,14 +20521,23 @@ impl<T: RecordOrReplay> Detcore<T> {
         )
         .await;
         if let Some(change) = change {
-            detlog!(
-                "[dtid {}] {:?} changed the owner of inode {} from {} to {}",
-                guest.thread_state().dettid,
-                call.number(),
-                change.inode.as_raw(),
-                change.before,
-                change.after
-            );
+            match change.inode {
+                Some(inode) => detlog!(
+                    "[dtid {}] {:?} changed the owner of inode {} from {} to {}",
+                    guest.thread_state().dettid,
+                    call.number(),
+                    inode.as_raw(),
+                    change.before,
+                    change.after
+                ),
+                None => detlog!(
+                    "[dtid {}] {:?} changed the owner of a file not yet numbered from {} to {}",
+                    guest.thread_state().dettid,
+                    call.number(),
+                    change.before,
+                    change.after
+                ),
+            }
         }
         Ok(())
     }
@@ -21339,6 +22161,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         // schedule one turn later in some runs of an identical invocation. A
         // call on an existing signalfd (`ufd` not -1) changes only its mask,
         // and record/replay keeps its blocking descriptors, as for an eventfd.
+        // The waiting attempts see a pending set the schedule fixes only on a
+        // backend that orders a child's SIGCHLD before the next turn
+        // (`scheduler::signalfd_wait_order`: ptrace and e9patch by the
+        // exit-publication hold, LiteInst's in-guest runtime, KVM); elsewhere
+        // (DBT, SaBRe) a read that would wait is refused by name
+        // (`signalfd_read_attempt`).
         let internally_nonblocking =
             call.fd() == -1 && self.cfg.use_nonblocking_sockets() && !self.cfg.recordreplay_modes;
         let injected = if internally_nonblocking {

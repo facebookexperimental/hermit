@@ -72,6 +72,7 @@ pub use detcore::nonwaiting_write;
 mod chosen_input_tests;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod fatal_core_reader_tests;
+pub mod guest_signals;
 pub mod physical_exit_watch;
 pub mod preemption_admission;
 pub mod proc_mount;

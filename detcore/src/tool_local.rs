@@ -1152,6 +1152,16 @@ impl FileMetadata {
         }
     }
 
+    /// This table is the copy `close_range(CLOSE_RANGE_UNSHARE)` made, with
+    /// its range already closed: Linux sizes such a copy from the highest
+    /// descriptor below the range when the range covers the highest one open
+    /// (`dup_fd` with its `punch_hole`, `sane_fdtable_size`), which is the
+    /// highest descriptor the copy still holds, rounded as a fork's copy is
+    /// (`Self::forked_descriptor_capacity`).
+    pub(crate) fn size_as_unshared_copy(&mut self) {
+        self.descriptor_capacity = self.forked_descriptor_capacity();
+    }
+
     /// Note the run's `--proc` level ([`Self::proc_level`]).
     pub(crate) fn note_proc_level(&mut self, level: detcore_model::config::ProcLevel) {
         self.proc_level = Some(level);
@@ -1425,6 +1435,12 @@ impl FileMetadata {
     /// counted ([`Self::holders`]), or the holders are not known.
     pub(crate) fn may_be_shared(&self) -> bool {
         self.holders.is_empty() || self.holders.values().sum::<usize>() > 1
+    }
+
+    /// How many threads of `process` hold this table ([`Self::holders`]): 0
+    /// where none is counted, or the holders are not known.
+    pub(crate) fn holding_threads_of(&self, process: DetPid) -> usize {
+        self.holders.get(&process).copied().unwrap_or(0)
     }
 
     /// A thread of `process` that holds this table exits, with its whole
@@ -5858,6 +5874,14 @@ impl ChildCpuPublication {
 pub(crate) struct ProcessCpuTime {
     snapshot: ProcessCpuSnapshot,
     exited_children: BTreeMap<DetPid, ProcessCpuSnapshot>,
+    /// Each exited child's own (user, system) time as its final accounting
+    /// left it (`record_exited_child`): what Linux puts in that exit's
+    /// `SIGCHLD` siginfo (`do_notify_parent`, kernel/signal.c: the child's
+    /// threads' times, without its own reaped children's), which a signalfd
+    /// read or a wait can take after the child is reaped. Kept until the pid
+    /// names a new child (`prepare_child`).
+    #[serde(default)]
+    child_exit_times: BTreeMap<DetPid, (LogicalTime, LogicalTime)>,
     /// Each thread's own (user, system) time as of its last accounting, which
     /// another thread's CPU clock of it reads (`crate::cpu_clock`). An entry
     /// leaves once its thread has exited and left the scheduler, unless the
@@ -5908,7 +5932,8 @@ impl ProcessCpuTime {
     }
 
     fn record_exited_child(&mut self, pid: DetPid, child: ProcessCpuSnapshot) {
-        self.exited_children
+        let recorded = *self
+            .exited_children
             .entry(pid)
             .and_modify(|previous| {
                 previous.user = previous.user.max(child.user);
@@ -5917,6 +5942,8 @@ impl ProcessCpuTime {
                 previous.children_system = previous.children_system.max(child.children_system);
             })
             .or_insert(child);
+        self.child_exit_times
+            .insert(pid, (recorded.user, recorded.system));
     }
 
     fn reap_child(&mut self, pid: DetPid) {
@@ -5931,6 +5958,7 @@ impl ProcessCpuTime {
 
     fn prepare_child(&mut self, pid: DetPid) {
         self.exited_children.remove(&pid);
+        self.child_exit_times.remove(&pid);
     }
 }
 
@@ -8075,12 +8103,16 @@ impl<T> ThreadState<T> {
         if Arc::ptr_eq(&holder, &self.process_cpu_time) {
             return;
         }
-        let (publication, snapshot) = {
+        let (publication, snapshot, exit_times) = {
             let mut holder = holder.lock().expect("process CPU time mutex poisoned");
             let Some(publication) = holder.child_cpu_publications.remove(&pid) else {
                 return;
             };
-            (publication, holder.exited_children.remove(&pid))
+            (
+                publication,
+                holder.exited_children.remove(&pid),
+                holder.child_exit_times.remove(&pid),
+            )
         };
         {
             let mut own = self
@@ -8090,6 +8122,9 @@ impl<T> ThreadState<T> {
             own.child_cpu_publications.insert(pid, publication);
             if let Some(snapshot) = snapshot {
                 own.exited_children.insert(pid, snapshot);
+            }
+            if let Some(times) = exit_times {
+                own.child_exit_times.insert(pid, times);
             }
         }
         owners.insert(pid, Arc::clone(&self.process_cpu_time));
@@ -8122,6 +8157,36 @@ impl<T> ThreadState<T> {
             .get(&pid)
             .is_some_and(|current| Arc::ptr_eq(current, &publication))
             && parent.exited_children.contains_key(&pid)
+    }
+
+    /// The (user, system) time that the exit `SIGCHLD` of `pid`, a child of
+    /// this process, reports (`ProcessCpuTime::child_exit_times`): kept by
+    /// this process's accounting, or by the accounting that holds the
+    /// child's publication after a re-parenting (`child_cpu_owners`), until
+    /// the pid names a new child. `None` for a pid whose exit no accounting
+    /// here was told of.
+    pub(crate) fn child_exit_cpu_time(&self, pid: DetPid) -> Option<(LogicalTime, LogicalTime)> {
+        let own = self
+            .process_cpu_time
+            .lock()
+            .expect("process CPU time mutex poisoned")
+            .child_exit_times
+            .get(&pid)
+            .copied();
+        own.or_else(|| {
+            let holder = self
+                .child_cpu_owners
+                .lock()
+                .expect("child CPU owners mutex poisoned")
+                .get(&pid)
+                .cloned()?;
+            holder
+                .lock()
+                .expect("process CPU time mutex poisoned")
+                .child_exit_times
+                .get(&pid)
+                .copied()
+        })
     }
 
     pub(crate) fn has_exited_child_process_cpu_time(&self, pid: DetPid) -> bool {

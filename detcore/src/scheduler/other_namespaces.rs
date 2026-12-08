@@ -167,6 +167,19 @@ impl NamespaceKind {
     }
 }
 
+/// The schedule's answer to Linux's `check_unshare_flags` for the flags of
+/// an `unshare` that unshare no namespace's sharing
+/// (`Scheduler::unshare_task_check`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnshareTaskCheck {
+    /// Nothing in the record makes Linux refuse the mask.
+    Admit,
+    /// Linux answers `EINVAL`: the caller's thread group is not empty.
+    Einval,
+    /// The record cannot decide; a refusal by name, for this reason.
+    Refuse(String),
+}
+
 /// The namespace an nsfs file names, which a guest opened by one of its
 /// task's namespace links (`/proc/<pid>/ns/<name>`, `ns_get_path`): read
 /// from the record as that link showed it at the open, and kept with the

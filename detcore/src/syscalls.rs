@@ -31,6 +31,7 @@ pub(crate) use files::may_name_file_or_descriptor;
 pub(crate) use files::procfs_levels::take_proc_device;
 pub(crate) use files::read_guest_exact;
 pub(crate) use files::read_guest_prefix;
+pub(crate) use files::read_host_settings_now;
 pub(crate) use files::rendered_procfs;
 pub(crate) use files::vectored_offset;
 pub(crate) use threads::VIRTUAL_CPUSET_BYTES;
@@ -76,6 +77,7 @@ pub(crate) use signal::SleepCheck;
 #[cfg(test)]
 pub(crate) use signal::SleepSignal;
 pub(crate) use signal::claim_still_pending;
+pub(crate) use signal::sigchld_info_with_cpu_times;
 /// An emulated sleep's own check, for the in-guest delivery gate's tests (A5
 /// step 3c.1c).
 #[cfg(test)]

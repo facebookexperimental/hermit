@@ -683,6 +683,7 @@ fn runtime_stats(summary: &RunSummary) -> RuntimeStats {
             .syscall_histogram
             .as_ref()
             .map(|histogram| histogram.compact()),
+        initial_signals: summary.initial_signals,
     }
 }
 

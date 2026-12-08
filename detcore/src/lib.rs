@@ -73,6 +73,7 @@ mod io_buffers;
 mod iovecs;
 #[allow(unused)]
 mod ivar;
+pub mod launcher_signals;
 // Its refusal runs only where CPU profiles do (x86-64).
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 mod loader_cpu_abort;
@@ -97,6 +98,7 @@ mod procfs_inode;
 mod procmaps;
 pub mod race_probe;
 pub mod random;
+mod record_lock_waits;
 mod record_or_replay;
 pub mod refused_signal_controls;
 mod reserved_input;
@@ -1434,6 +1436,42 @@ impl<T: RecordOrReplay> Detcore<T> {
                  backend's parent-death signal could not be disarmed: {error}",
                 guest.thread_state().dettid
             );
+        }
+    }
+
+    /// Declares the signal state the run's first image starts with: the
+    /// signals whose action is `SIG_IGN` and the signal mask, which Linux
+    /// keeps across `execve` from whatever started Hermit
+    /// (`detcore_model::summary::InitialSignals`). Hermit does not change
+    /// them. They are an input of the run, so they are declared, as read
+    /// before the guest runs an instruction: in the compared log, in the
+    /// run's summary, and in a recording's metadata, whose replay starts its
+    /// guest with the recorded state. Reverie's preemption signal is Hermit's,
+    /// not the guest's, and is left out. A backend that cannot report the
+    /// state declares it unreadable.
+    async fn declare_initial_signals<G: Guest<Self>>(&self, guest: &mut G) {
+        let dettid = guest.thread_state().dettid;
+        let hermits = crate::signal_state::sigbit(reverie::PERF_EVENT_SIGNAL as i32);
+        match crate::syscalls::read_guest_thread_signal_state(guest) {
+            Ok(state) => {
+                let initial = detcore_model::summary::InitialSignals {
+                    ignored: state.ignored & !hermits,
+                    blocked: state.blocked & !hermits,
+                };
+                detlog!(
+                    "[detcore, dtid {}] the guest starts with signal state {} (a declared input)",
+                    dettid,
+                    initial
+                );
+                tool_global::declare_initial_signals(guest, initial).await;
+            }
+            Err(errno) => {
+                debug!("[detcore, dtid {dettid}] the guest's starting signal state: {errno}");
+                detlog!(
+                    "[detcore, dtid {}] the guest's starting signal state is unreadable",
+                    dettid
+                );
+            }
         }
     }
 
@@ -2986,6 +3024,11 @@ impl<T: RecordOrReplay> Detcore<T> {
             self.normalize_reported_itimer_real(guest).await;
         }
         if signal.signal() == Some(Signal::SIGCHLD)
+            && !self.cfg.backend.reports_kernel_child_exit_signals
+        {
+            self.sigchld_delivered_with_cpu_times(guest).await;
+        }
+        if signal.signal() == Some(Signal::SIGCHLD)
             && self.cfg.backend.reports_kernel_child_exit_signals
             && !self.child_exit_sigchld_delivers(guest).await
         {
@@ -3575,22 +3618,46 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
         // A delivery stop: a kept copy's `InboundSignal` request follows.
         let control = scheduler::child_exit_sigchld::taken_control(&info, true);
-        match tool_global::child_exit_sigchld(guest, control).await {
-            ChildExitSigchldAnswer::Claimed(dropped) => !dropped,
-            ChildExitSigchldAnswer::OwnCopy(OwnCopy::Duplicate) => false,
+        let delivered = match tool_global::child_exit_sigchld(guest, control).await {
+            ChildExitSigchldAnswer::Claimed(true)
+            | ChildExitSigchldAnswer::OwnCopy(OwnCopy::Duplicate) => return false,
             ChildExitSigchldAnswer::OwnCopy(OwnCopy::Deliver(own))
-            | ChildExitSigchldAnswer::ClaimedFor(own) => {
-                if let Err(errno) = guest.set_signal_info(own.to_bytes()) {
-                    warn!(
-                        "[dtid {}] the SIGCHLD for child {} keeps its siginfo: {}",
-                        guest.thread_state().dettid,
-                        own.pid,
-                        errno
-                    );
-                }
-                true
-            }
-            _ => true,
+            | ChildExitSigchldAnswer::ClaimedFor(own) => own.to_bytes(),
+            _ => info,
+        };
+        // Its CPU times are Hermit's logical ones, never the host's
+        // (`syscalls::signal::sigchld_info_with_cpu_times`).
+        let delivered = crate::syscalls::sigchld_info_with_cpu_times(guest, delivered).await;
+        if delivered != info
+            && let Err(errno) = guest.set_signal_info(delivered)
+        {
+            warn!(
+                "[dtid {}] a SIGCHLD keeps its siginfo: {}",
+                guest.thread_state().dettid,
+                errno
+            );
+        }
+        true
+    }
+
+    /// A `SIGCHLD` delivered on a backend whose kernel copy of a child's exit
+    /// does not reach the child-exit ledger
+    /// (`BackendCapabilities::reports_kernel_child_exit_signals`), with
+    /// Hermit's logical CPU times in its siginfo, as the ledger's deliveries
+    /// get them (`Self::child_exit_sigchld_delivers`).
+    async fn sigchld_delivered_with_cpu_times<G: Guest<Self>>(&self, guest: &mut G) {
+        let Some(info) = guest.signal_info() else {
+            return;
+        };
+        let delivered = crate::syscalls::sigchld_info_with_cpu_times(guest, info).await;
+        if delivered != info
+            && let Err(errno) = guest.set_signal_info(delivered)
+        {
+            warn!(
+                "[dtid {}] a SIGCHLD keeps the kernel's CPU times: {}",
+                guest.thread_state().dettid,
+                errno
+            );
         }
     }
 
@@ -5293,6 +5360,11 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         // pipe or socket never depends on the tracer's descriptors then. The
         // outcome is kept; a failure is reported only if a guest needs it.
         let _ = syscalls::anonymous_object_devices();
+        // Likewise the host settings read once per run, before a guest's
+        // pivot_root can move the root of the thread a backend runs this
+        // Tool on (`read_host_settings_now`).
+        syscalls::read_host_settings_now();
+        let _ = procfs::memory_map::smaps::host_thp();
         Self {
             detpid,
             cfg: cfg.clone(),
@@ -7000,6 +7072,11 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         // the execve, `handle_execveat` already installed it; a backend that
         // runs execve natively, as DBT does, reaches only this callback.)
         guest.thread_state_mut().adopt_process_files();
+        // The run's first image declares the signal state it starts with,
+        // before the guest runs an instruction (`Self::declare_initial_signals`).
+        if !guest.thread_state().past_global_first_execve {
+            self.declare_initial_signals(guest).await;
+        }
         // The guest's first image is entered by an execve. A backend that traces
         // the guest from before it (ptrace) intercepts that execve and counts it
         // as the guest's first syscall. A backend that starts the guest already
@@ -8191,7 +8268,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 SyscallClassification::Determinized if call.number() == Sysno::unshare => {
                     let (_, args) = call.into_parts();
                     let flags = args.arg0 as u64;
-                    match unshare_answer(flags) {
+                    let result = match unshare_answer(flags) {
                         UnshareAnswer::NoOp => Ok(0),
                         UnshareAnswer::Invalid => Err(Error::Errno(Errno::EINVAL)),
                         // A namespace-making mask outside hermit-cli's
@@ -8230,7 +8307,14 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                         UnshareAnswer::Refused => {
                             self.refuse_namespace_operation(guest, call).await
                         }
+                    };
+                    // A private descriptor table drops the caller's reference
+                    // to the shared one, whose last reference releases the
+                    // caller's record locks (`unshare_fd`, kernel/fork.c).
+                    if result.is_ok() && flags & libc::CLONE_FILES as u64 != 0 {
+                        self.note_record_lock_activity(guest).await;
                     }
+                    result
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
                 // TODO-HUMAN-REVIEW(#724): Deterministic EPERM for privileged mount
@@ -8290,6 +8374,26 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // identical across --verify and record/replay.
                 SyscallClassification::Determinized if call.number() == Sysno::openat2 => {
                     Err(Error::Errno(Errno::ENOSYS))
+                }
+                // AUTONOMOUS-BOT-IMPLEMENTED
+                // In a user namespace the guest made, the identity queries are
+                // the kernel's answers there (`ThreadState::in_guest_user_namespace`),
+                // so `setfsuid` and `setfsgid`, still no-ops, return the
+                // kernel's current fs-id there, as their previous one: an
+                // injected setfsuid(-1) or setfsgid(-1) reports it and changes
+                // nothing (`__sys_setfsuid`: an id the namespace does not map
+                // returns the old fs-id). Elsewhere the virtual root's 0, below.
+                SyscallClassification::Determinized
+                    if matches!(call.number(), Sysno::setfsuid | Sysno::setfsgid)
+                        && guest.thread_state().in_guest_user_namespace =>
+                {
+                    self.reset_parent_death_on_credential_change(guest, &call)
+                        .await;
+                    let query = Syscall::from_raw(
+                        call.number(),
+                        reverie::syscalls::SyscallArgs::new(u32::MAX as usize, 0, 0, 0, 0, 0),
+                    );
+                    guest.inject(query).await.map_err(Error::from)
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
                 // TODO-HUMAN-REVIEW(#787): BATCH 38. The credential-setting family
@@ -8383,6 +8487,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // synchronization. The pinned Reverie exposes close_range as a raw
                 // call, so dispatch by Sysno before the typed match.
                 SyscallClassification::Determinized if call.number() == Sysno::close_range => {
+                    self.note_record_lock_activity(guest).await;
                     self.handle_close_range(guest, call).await
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
@@ -8446,7 +8551,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     Syscall::Open(o) => Box::pin(self.handle_openat(guest, o.into())).await,
                     #[cfg(target_arch = "x86_64")]
                     Syscall::Creat(o) => Box::pin(self.handle_openat(guest, o.into())).await,
-                    Syscall::Close(s) => self.handle_close(guest, s).await,
+                    Syscall::Close(s) => {
+                        self.note_record_lock_activity(guest).await;
+                        self.handle_close(guest, s).await
+                    }
                     Syscall::Read(s) if self.sock_diag_reply_fd(guest, s.fd()) => {
                         self.handle_sock_diag_read(guest, s).await
                     }
@@ -8589,7 +8697,23 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     Syscall::Readlink(s) => self.handle_readlink(guest, s).await,
                     // AUTONOMOUS-BOT-IMPLEMENTED
                     Syscall::Readlinkat(s) => self.handle_readlinkat(guest, s).await,
-                    Syscall::Fcntl(s) => self.handle_fcntl(guest, s).await,
+                    Syscall::Fcntl(s) => {
+                        let result = self.handle_fcntl(guest, s).await;
+                        // A record lock or unlock that succeeded can change the
+                        // caller's record locks (`record_lock_waits`).
+                        if result.is_ok()
+                            && matches!(
+                                s.cmd(),
+                                reverie::syscalls::FcntlCmd::F_SETLK(_)
+                                    | reverie::syscalls::FcntlCmd::F_SETLK64(_)
+                                    | reverie::syscalls::FcntlCmd::F_SETLKW(_)
+                                    | reverie::syscalls::FcntlCmd::F_SETLKW64(_)
+                            )
+                        {
+                            self.note_record_lock_activity(guest).await;
+                        }
+                        result
+                    }
                     // AUTONOMOUS-BOT-IMPLEMENTED
                     // TODO-HUMAN-REVIEW(PR-912)
                     Syscall::Ioctl(s)
@@ -8709,13 +8833,25 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     // TODO-HUMAN-REVIEW(#663)
                     Syscall::Setpriority(s) => self.handle_setpriority(guest, s).await,
                     Syscall::Uname(s) => self.handle_uname(guest, s).await,
-                    Syscall::ExitGroup(s) => self.handle_exit_group(guest, s).await,
-                    Syscall::Exit(s) => self.handle_exit(guest, s).await,
+                    Syscall::ExitGroup(s) => {
+                        self.note_record_lock_activity(guest).await;
+                        self.handle_exit_group(guest, s).await
+                    }
+                    Syscall::Exit(s) => {
+                        self.note_record_lock_activity(guest).await;
+                        self.handle_exit(guest, s).await
+                    }
 
                     Syscall::Dup(w) => self.handle_dup(guest, w).await.map_err(Into::into),
                     #[cfg(target_arch = "x86_64")]
-                    Syscall::Dup2(w) => self.handle_dup2(guest, w).await,
-                    Syscall::Dup3(w) => self.handle_dup3(guest, w).await,
+                    Syscall::Dup2(w) => {
+                        self.note_record_lock_activity(guest).await;
+                        self.handle_dup2(guest, w).await
+                    }
+                    Syscall::Dup3(w) => {
+                        self.note_record_lock_activity(guest).await;
+                        self.handle_dup3(guest, w).await
+                    }
                     #[cfg(target_arch = "x86_64")]
                     Syscall::Pipe(w) => self.handle_pipe2(guest, w.into()).await,
                     Syscall::Pipe2(w) => self.handle_pipe2(guest, w).await,
@@ -9056,8 +9192,14 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                             .await
                     }
 
-                    Syscall::Execve(s) => self.handle_execveat(guest, s.into()).await,
-                    Syscall::Execveat(s) => self.handle_execveat(guest, s).await,
+                    Syscall::Execve(s) => {
+                        self.note_record_lock_activity(guest).await;
+                        self.handle_execveat(guest, s.into()).await
+                    }
+                    Syscall::Execveat(s) => {
+                        self.note_record_lock_activity(guest).await;
+                        self.handle_execveat(guest, s).await
+                    }
 
                     Syscall::Getcpu(s) => self.handle_getcpu(guest, s).await,
 
@@ -9358,9 +9500,8 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 Box::pin(Self::unmap_orphaned_staging_pages(guest)).await;
             }
 
-            // Where the schedule waits for an exit (asynchronous exit
-            // completion, or the publication hold), a descriptor that would make
-            // this guest serve another guest's exit ends the run before anything
+            // With asynchronous exit completion, a descriptor that would make this
+            // guest serve another guest's exit ends the run before anything
             // observes the result (crate::exit_dependencies), as a binder
             // descriptor does under --strict
             // (`Detcore::refuse_strict_binder_descriptors`).

@@ -1,0 +1,172 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+/*
+ * pivot_root into a root with no /proc, then the calls a backend may serve
+ * through its own /proc: getcwd and chdir, a link that follows a symbolic
+ * link, a pipe, an epoll, and an exec of a program in the new root.
+ *
+ * Usage: pivot_root_without_proc DIR
+ *
+ * Builds DIR/new as a small root holding this program and the two libraries
+ * it loads, makes it the root with unshare(CLONE_NEWNS), a private tree, a
+ * bind of DIR/new onto itself and pivot_root(".", "old"), and prints one
+ * line per step. Run it as a child of a shell: a backend may refuse the
+ * run's first process its own mount namespace. Linux prints:
+ *   proc: absent
+ *   cwd: /
+ *   sub: /sub
+ *   link: 0 data
+ *   pipe: hi
+ *   epoll: 0
+ *   after exec: cwd=/
+ */
+
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static void fail(const char* what) {
+  printf("%s: %s\n", what, strerror(errno));
+  exit(1);
+}
+
+static void copy(const char* from, const char* to, mode_t mode) {
+  int in = open(from, O_RDONLY | O_CLOEXEC);
+  if (in < 0) {
+    fail(from);
+  }
+  int out = open(to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+  if (out < 0) {
+    fail(to);
+  }
+  char buffer[65536];
+  for (;;) {
+    ssize_t n = read(in, buffer, sizeof(buffer));
+    if (n < 0) {
+      fail("read");
+    }
+    if (n == 0) {
+      break;
+    }
+    if (write(out, buffer, (size_t)n) != n) {
+      fail("write");
+    }
+  }
+  close(in);
+  close(out);
+}
+
+static void path(char* out, size_t size, const char* dir, const char* name) {
+  if ((size_t)snprintf(out, size, "%s/%s", dir, name) >= size) {
+    errno = ENAMETOOLONG;
+    fail(name);
+  }
+}
+
+int main(int argc, char** argv) {
+  char buffer[4096];
+  if (argc == 2 && strcmp(argv[1], "after-exec") == 0) {
+    if (getcwd(buffer, sizeof(buffer)) == NULL) {
+      fail("getcwd after exec");
+    }
+    printf("after exec: cwd=%s\n", buffer);
+    return 0;
+  }
+  if (argc != 2) {
+    fprintf(stderr, "usage: %s DIR\n", argv[0]);
+    return 2;
+  }
+  char new_root[512];
+  char name[600];
+  path(new_root, sizeof(new_root), argv[1], "new");
+  const char* directories[] = {"", "/old", "/sub", "/lib64"};
+  if (mkdir(argv[1], 0755) != 0 && errno != EEXIST) {
+    fail("mkdir");
+  }
+  for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); i++) {
+    snprintf(name, sizeof(name), "%s%s", new_root, directories[i]);
+    if (mkdir(name, 0755) != 0 && errno != EEXIST) {
+      fail("mkdir");
+    }
+  }
+  path(name, sizeof(name), new_root, "file");
+  int file = open(name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (file < 0 || write(file, "data", 4) != 4) {
+    fail("file");
+  }
+  close(file);
+  path(name, sizeof(name), new_root, "sym");
+  if (symlink("file", name) != 0) {
+    fail("symlink");
+  }
+  path(name, sizeof(name), new_root, "prog");
+  copy("/proc/self/exe", name, 0755);
+  path(name, sizeof(name), new_root, "lib64/ld-linux-x86-64.so.2");
+  copy("/lib64/ld-linux-x86-64.so.2", name, 0755);
+  path(name, sizeof(name), new_root, "lib64/libc.so.6");
+  copy("/lib64/libc.so.6", name, 0755);
+
+  if (unshare(CLONE_NEWNS) != 0) {
+    fail("unshare");
+  }
+  if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+    fail("mount --make-rprivate /");
+  }
+  if (mount(new_root, new_root, NULL, MS_BIND | MS_REC, NULL) != 0) {
+    fail("mount --rbind");
+  }
+  if (chdir(new_root) != 0) {
+    fail("chdir");
+  }
+  if (syscall(SYS_pivot_root, ".", "old") != 0) {
+    fail("pivot_root");
+  }
+
+  printf("proc: %s\n", access("/proc/self", F_OK) == 0 ? "present" : "absent");
+  if (getcwd(buffer, sizeof(buffer)) == NULL) {
+    fail("getcwd");
+  }
+  printf("cwd: %s\n", buffer);
+  if (chdir("sub") != 0 || getcwd(buffer, sizeof(buffer)) == NULL) {
+    fail("sub");
+  }
+  printf("sub: %s\n", buffer);
+  if (chdir("/") != 0) {
+    fail("chdir /");
+  }
+  int linked = linkat(AT_FDCWD, "sym", AT_FDCWD, "hard", AT_SYMLINK_FOLLOW);
+  int hard = open("hard", O_RDONLY | O_CLOEXEC);
+  ssize_t length = hard < 0 ? -1 : read(hard, buffer, 4);
+  printf("link: %d %.*s\n", linked, length < 0 ? 0 : (int)length, buffer);
+  int pipe_fds[2];
+  if (pipe(pipe_fds) != 0 || write(pipe_fds[1], "hi", 2) != 2 ||
+      read(pipe_fds[0], buffer, 2) != 2) {
+    fail("pipe");
+  }
+  printf("pipe: %.2s\n", buffer);
+  int epoll = epoll_create1(EPOLL_CLOEXEC);
+  struct epoll_event event = {.events = EPOLLIN, .data = {.fd = pipe_fds[0]}};
+  printf(
+      "epoll: %d\n",
+      epoll < 0 ? -1 : epoll_ctl(epoll, EPOLL_CTL_ADD, pipe_fds[0], &event));
+  fflush(stdout);
+  execl("/prog", "/prog", "after-exec", (char*)NULL);
+  fail("execl");
+  return 1;
+}

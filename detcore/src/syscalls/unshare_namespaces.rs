@@ -156,8 +156,13 @@ const REFUSED_NAMESPACE_FLAGS: [(u64, &str); 1] = [(
     "unshare(CLONE_NEWTIME): time namespaces are not supported; Detcore's virtual clock is one for the whole run",
 )];
 
-/// The `unshare` flags that unshare no namespace, performed with the rest
-/// (module documentation).
+/// The flags that unshare no namespace whose `unshare` Linux decides from
+/// the caller's thread group, signal-handler table and address space alone
+/// and then performs as nothing (`check_unshare_flags`): decided from the
+/// schedule's records (`Scheduler::unshare_task_check`), never performed.
+const MODELED_TASK_FLAGS: u64 = (libc::CLONE_THREAD | libc::CLONE_SIGHAND | libc::CLONE_VM) as u64;
+
+/// The `unshare` flags that unshare no namespace (module documentation).
 const TASK_SHARING_FLAGS: u64 = (libc::CLONE_THREAD
     | libc::CLONE_FS
     | libc::CLONE_SIGHAND
@@ -229,6 +234,51 @@ impl<T: RecordOrReplay> Detcore<T> {
         if flags & !UNSHARE_FLAGS != 0 {
             return Err(Errno::EINVAL.into());
         }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-unshare-files): Linux's
+        // check_unshare_flags, decided from the schedule's records.
+        // Linux's `check_unshare_flags` comes before every other check
+        // (`ksys_unshare`), the `CAP_SYS_ADMIN` one included. For the flags
+        // that unshare no namespace's sharing it is decided from the
+        // schedule's own records (`Scheduler::unshare_task_check`), never from
+        // the host-timed moment the kernel releases a thread that exited, and
+        // those flags are never performed (`MODELED_TASK_FLAGS`).
+        if flags & (MODELED_TASK_FLAGS | libc::CLONE_NEWUSER as u64) != 0 {
+            use crate::scheduler::other_namespaces::UnshareTaskCheck;
+            match crate::tool_global::unshare_task_check(guest, flags).await {
+                None | Some(UnshareTaskCheck::Admit) => {}
+                Some(UnshareTaskCheck::Einval) => {
+                    detlog!(
+                        "[dtid {}] unshare({:#x}): the caller's thread group is not empty: EINVAL",
+                        dettid,
+                        flags
+                    );
+                    return Err(Errno::EINVAL.into());
+                }
+                Some(UnshareTaskCheck::Refuse(reason)) => {
+                    let reason = format!(
+                        "unshare(flags={}): {reason} (named refusal; with --allow-unsupported-syscalls the guest receives EINVAL)",
+                        crate::syscalls::namespace_refusal::clone_flag_names(flags)
+                    );
+                    detlog!("[dtid {}] {}", dettid, reason);
+                    return Err(self
+                        .refuse_unshare_because(guest, Errno::EINVAL, &reason)
+                        .await);
+                }
+            }
+        }
+        if flags & libc::CLONE_FILES as u64 != 0
+            && let Some(reason) = Self::leader_table_unshare_refusal(guest).await
+        {
+            let reason = format!(
+                "unshare(flags={}): {reason}",
+                crate::syscalls::namespace_refusal::clone_flag_names(flags)
+            );
+            detlog!("[dtid {}] {}", dettid, reason);
+            return Err(self
+                .refuse_unshare_because(guest, Errno::EPERM, &reason)
+                .await);
+        }
         for (flag, reason) in REFUSED_NAMESPACE_FLAGS {
             if flags & flag != 0 {
                 detlog!(
@@ -270,9 +320,15 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             self.require_cap_sys_admin(guest, Sysno::unshare).await?;
         }
+        // The kernel makes its own `thread_group_empty` check for a new user
+        // namespace, which the schedule's record already passed: let it catch
+        // up with every thread exit the schedule granted first.
+        if new_user {
+            self.await_kernel_thread_group(guest).await;
+        }
         let plan = OtherNsPlan {
             flags: flags & OTHER_NAMESPACE_FLAGS,
-            performed: flags & !VIRTUAL_NAMESPACE_FLAGS,
+            performed: flags & !(VIRTUAL_NAMESPACE_FLAGS | MODELED_TASK_FLAGS),
             unshares_fs: flags & (libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_FS) as u64
                 != 0,
             unshares_files: flags & libc::CLONE_FILES as u64 != 0,
@@ -303,7 +359,29 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         plan: OtherNsPlan,
         result: &Result<i64, Error>,
+        declined: Option<&'static str>,
     ) -> Result<(), Error> {
+        // Linux has implemented unshare since 2.6.16, so ENOSYS from the
+        // performed call means the Linux provider beneath this backend does
+        // not implement it: a named refusal, not a Linux answer
+        // (docs/ARCHITECTURE.md principle 6), whatever the performed mask
+        // asked, a mask of the flags that unshare no namespace included.
+        // A provider that declines the call for this task names why
+        // (`declined`, its typed refusal's diagnostic).
+        if plan.performed != 0 && matches!(result, Err(Error::Errno(Errno::ENOSYS))) {
+            let flags = crate::syscalls::namespace_refusal::clone_flag_names(plan.performed);
+            let reason = match declined {
+                Some(diagnostic) => format!(
+                    "unshare(flags={flags}): the Linux provider declines unshare: {diagnostic} (named refusal; with --allow-unsupported-syscalls the guest receives ENOSYS)"
+                ),
+                None => format!(
+                    "unshare(flags={flags}): the Linux provider beneath this backend does not implement it (ENOSYS); named refusal, with --allow-unsupported-syscalls the guest receives ENOSYS"
+                ),
+            };
+            return Err(self
+                .refuse_unshare_because(guest, Errno::ENOSYS, &reason)
+                .await);
+        }
         if result.is_ok() && plan.unshares_fs {
             // `unshare_fs` gave the caller a copy of its filesystem
             // information if another task shared it: the flag that tells
@@ -328,19 +406,6 @@ impl<T: RecordOrReplay> Detcore<T> {
                 kinds_named(plan.flags),
                 error
             );
-            // Linux has implemented unshare since 2.6.16, so ENOSYS from the
-            // performed call means the Linux provider beneath this backend
-            // does not implement it: a named refusal, not a Linux answer
-            // (docs/ARCHITECTURE.md principle 6).
-            if plan.flags != 0 && matches!(error, Error::Errno(Errno::ENOSYS)) {
-                let reason = format!(
-                    "unshare(flags={}): the Linux provider beneath this backend does not implement it (ENOSYS); named refusal, with --allow-unsupported-syscalls the guest receives ENOSYS",
-                    crate::syscalls::namespace_refusal::clone_flag_names(plan.performed)
-                );
-                return Err(self
-                    .refuse_unshare_because(guest, Errno::ENOSYS, &reason)
-                    .await);
-            }
             return Ok(());
         }
         if plan.flags & libc::CLONE_NEWPID as u64 != 0 && plan.children_differed {
@@ -389,6 +454,96 @@ impl<T: RecordOrReplay> Detcore<T> {
             );
         }
         Ok(())
+    }
+
+    /// Why Detcore refuses an unshare of the calling task's descriptor table
+    /// (`unshare(CLONE_FILES)`, `close_range(CLOSE_RANGE_UNSHARE)`), or
+    /// `None`. A process's leader whose table another live thread of its
+    /// process holds too is refused: each thread's record of its process's
+    /// table (`ThreadState::process_files`) would go on naming the table those
+    /// threads keep, while Linux's `/proc/<pid>/fd` shows the leader's copy.
+    /// The holders guest calls counted can still name threads that exited (a
+    /// thread's exit leaves the table only where the run pairs `AF_UNIX`
+    /// sockets, `Detcore::release_table_at_exit`), so a live other thread is
+    /// asked of the schedule (`Scheduler::unshare_task_check` with
+    /// `CLONE_THREAD`), as `check_unshare_flags` asks it.
+    pub(crate) async fn leader_table_unshare_refusal<G: Guest<Self>>(
+        guest: &mut G,
+    ) -> Option<String> {
+        let (dettid, process) = {
+            let state = guest.thread_state();
+            (state.dettid, state.detpid.unwrap_or(state.dettid))
+        };
+        if dettid != process {
+            return None;
+        }
+        let threads = guest
+            .thread_state()
+            .file_metadata
+            .lock()
+            .unwrap()
+            .holding_threads_of(process);
+        if threads <= 1 {
+            return None;
+        }
+        match crate::tool_global::unshare_task_check(guest, libc::CLONE_THREAD as u64).await {
+            None | Some(crate::scheduler::other_namespaces::UnshareTaskCheck::Admit) => None,
+            Some(_) => Some(
+                "a process's leader unshares the descriptor table another live thread of its process still holds: Detcore keeps each thread's record of its process's table, which would then name the table those threads keep, not the leader's copy that /proc/<pid>/fd shows (named refusal; with --allow-unsupported-syscalls the guest receives EPERM)".to_owned(),
+            ),
+        }
+    }
+
+    /// Hold the caller's turn until the kernel's thread group of the caller's
+    /// process counts the caller alone (`Threads:` of its `/proc/<pid>/status`),
+    /// as the schedule's record already does (`Scheduler::unshare_task_check`
+    /// admitted the call): under ptrace a thread that exited stays in the
+    /// kernel's group until the tracer reaps it, at a host-timed moment, and
+    /// the kernel's own `thread_group_empty` check (`CLONE_NEWUSER` implies
+    /// `CLONE_THREAD`) would then answer by host timing. No other guest
+    /// thread runs meanwhile, so the host decides only how long the turn
+    /// lasts. Only where guest task IDs name host tasks the tool can read;
+    /// for at most `flock_model::TEARDOWN_BACKSTOP`, then a determinism loss
+    /// by name.
+    async fn await_kernel_thread_group<G: Guest<Self>>(&self, guest: &mut G) {
+        let backend = &self.cfg.backend;
+        if !crate::procfs_inode::guest_tids_name_host_tasks(backend, None) {
+            return;
+        }
+        let in_guest = backend.tool_shares_guest_descriptor_table
+            || backend.runs_guest_code_between_injections;
+        let path = format!("/proc/{}/status", guest.pid().as_raw());
+        let threads = || {
+            std::fs::read_to_string(&path).ok().and_then(|status| {
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Threads:"))
+                    .and_then(|count| count.trim().parse::<u64>().ok())
+            })
+        };
+        let started = std::time::Instant::now();
+        loop {
+            match threads() {
+                // Nothing to wait for where the count cannot be read.
+                None => return,
+                Some(count) if count <= 1 => return,
+                Some(_) => {}
+            }
+            if started.elapsed() >= crate::syscalls::files::flock_model::TEARDOWN_BACKSTOP {
+                crate::tool_global::report_determinism_loss(
+                    guest,
+                    "unshare(CLONE_NEWUSER) was performed while the kernel still counted a thread the schedule had let exit: the kernel's thread_group_empty check may follow the host's timing"
+                        .to_owned(),
+                )
+                .await;
+                return;
+            }
+            if !in_guest && tokio::runtime::Handle::try_current().is_ok() {
+                tokio::time::sleep(crate::syscalls::files::flock_model::TEARDOWN_POLL).await;
+            } else {
+                std::thread::sleep(crate::syscalls::files::flock_model::TEARDOWN_POLL);
+            }
+        }
     }
 
     /// The calling task's descriptor table was just unshared by the kernel
@@ -555,7 +710,19 @@ impl<T: RecordOrReplay> Detcore<T> {
             );
             guest.inject(call).await.map_err(Error::from)
         };
-        self.commit_other_namespaces(guest, plan, &result).await?;
+        // A provider that carries unshare for other tasks but declines it for
+        // this one names why with a typed refusal, taken before another
+        // injection replaces it.
+        let declined = if matches!(result, Err(Error::Errno(Errno::ENOSYS))) {
+            guest
+                .take_unsupported_refusal()
+                .filter(|refusal| refusal.errno == Errno::ENOSYS)
+                .map(|refusal| refusal.diagnostic)
+        } else {
+            None
+        };
+        self.commit_other_namespaces(guest, plan, &result, declined)
+            .await?;
         result
     }
 
@@ -662,6 +829,28 @@ impl<T: RecordOrReplay> Detcore<T> {
         // `flags` is an int.
         let nstype = args.arg1 as i32 as u32 as u64;
         let dettid = guest.thread_state().dettid;
+        // `setns` takes its descriptor with `fdget`, which refuses an
+        // `O_PATH` file as it refuses no file at all: EBADF, before anything
+        // else. The descriptor's own status flags say which it is.
+        let status = guest
+            .inject(
+                reverie::syscalls::Fcntl::new()
+                    .with_fd(fd)
+                    .with_cmd(reverie::syscalls::FcntlCmd::F_GETFL),
+            )
+            .await;
+        match status {
+            Err(Errno::EBADF) => return Err(Errno::EBADF.into()),
+            Ok(flags) if flags & libc::O_PATH as i64 != 0 => {
+                detlog!(
+                    "[dtid {}] setns: fd {} is an O_PATH descriptor: EBADF",
+                    dettid,
+                    fd
+                );
+                return Err(Errno::EBADF.into());
+            }
+            _ => {}
+        }
         let target = match guest
             .thread_state()
             .with_detfd(fd, |detfd| detfd.nsfs_target())
