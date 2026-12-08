@@ -8,6 +8,29 @@ These models have no backend scheduling integration. Any future integration
 must place serial grants and wave grants under the same run authority; the
 current serial scheduler does not participate in such an authority.
 
+## Run protocol
+
+`RunProtocol` owns one model run's wave or serial effect. It retains that state
+when an external handle is dropped; only explicit completion can release it.
+A second wave or serial grant is refused while either remains active. A missing
+endpoint, stale first effect owner or backend failure can permanently abort the
+model run with a named cause while retaining its custody diagnostics.
+
+Wave construction consumes an opaque, non-cloneable admission permit. The
+controller computes admission itself, derives domains from the report and binds
+the permit to the exact ordered candidates and a run-specific census epoch.
+Starting a wave or serial effect advances the checked epoch, invalidating older
+censuses and permits. Public callers cannot manufacture a wave from arbitrary
+domain numbers. Current admission never mints a permit; protocol tests use
+private synthetic fixtures and do not establish physical custody.
+
+The runtime still must associate exactly one controller with a physical run,
+collect facts under retained stops, and route all execution paths through it.
+The model accepts exact compute nanoseconds separately from the branch count;
+deriving those values through the existing deterministic clock policy remains
+an adapter obligation. The serial deadline phase is not implemented by this
+model: it remains a named admission obligation below.
+
 ## Admission
 
 Before a compute wave, the runtime must collect every live task's complete

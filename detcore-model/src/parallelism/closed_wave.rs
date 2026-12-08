@@ -8,11 +8,11 @@
 
 //! A closed wave's compute and effect leases, independent of its executor.
 //!
-//! The caller freezes membership from committed scheduler state, after proving
-//! memory-domain independence and stopping every unmodelled writer. This module
-//! enforces the resulting protocol; it does not discover sharing, stop a guest,
-//! intercept instructions, or certify a backend. In particular, distinct domain
-//! numbers are an admission decision, not evidence of independence.
+//! Production construction consumes the opaque admission permit owned by
+//! [`super::run_protocol::RunProtocol`], which retains the wave and excludes
+//! its serial effects. This module enforces the resulting wave protocol; it
+//! does not discover sharing, stop a guest, intercept instructions, or certify
+//! a backend. Distinct domain numbers alone are not evidence of independence.
 //!
 //! Physical width limits only how many of the frozen members can run at once.
 //! Endpoints retain their exact new-work samples until every member is stopped.
@@ -63,6 +63,8 @@ pub struct Member {
 
 /// New compute work only: neither inherited clock history nor effect charges.
 /// Nanoseconds are kept exactly; publication never rounds or divides by width.
+/// The future runtime adapter must derive them from deterministic guest progress
+/// using the run's time policy; this model does not certify that derivation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ComputeProgress {
     pub rcbs: u64,
@@ -275,11 +277,31 @@ pub struct ClosedWave {
 }
 
 impl ClosedWave {
+    /// Only the owning run protocol can consume an admitted membership.
+    pub(super) fn from_admission(
+        permit: super::run_protocol::AdmissionPermit,
+        id: WaveId,
+        committed_time: LogicalTime,
+    ) -> Result<Self, Refusal> {
+        Self::build(id, permit.into_members(), committed_time, &[])
+    }
+
+    /// Explicit synthetic fixture for this module's protocol tests only.
+    #[cfg(test)]
+    fn new(
+        id: WaveId,
+        members: Vec<Member>,
+        committed_time: LogicalTime,
+        outstanding: &[ExternalObligation],
+    ) -> Result<Self, Refusal> {
+        Self::build(id, members, committed_time, outstanding)
+    }
+
     /// `members` is already in scheduler order. Neither callback readiness nor
     /// physical width participates in this constructor's membership decision.
     /// The caller supplies all outstanding obligations, including custody not
     /// represented in the run queue. A nonempty list refuses before any grant.
-    pub fn new(
+    fn build(
         id: WaveId,
         members: Vec<Member>,
         committed_time: LogicalTime,
@@ -323,6 +345,10 @@ impl ClosedWave {
             obligations: Vec::new(),
             retired_obligations: Vec::new(),
         })
+    }
+
+    pub fn id(&self) -> WaveId {
+        self.id
     }
 
     pub fn phase(&self) -> Phase {
@@ -822,6 +848,17 @@ mod tests {
                     let lease = wave.grant_effect(segment.task).unwrap();
                     effects.push((lease.segment(), wave.commit_effect(&lease, 7).unwrap()));
                 }
+                assert_eq!(
+                    effects
+                        .iter()
+                        .map(|(segment, _)| *segment)
+                        .collect::<Vec<_>>(),
+                    members
+                        .iter()
+                        .map(|member| member.segment)
+                        .collect::<Vec<_>>(),
+                    "effects follow the original member order, not arrival order"
+                );
                 assert_eq!(wave.phase(), Phase::Complete);
                 let observed = (publication, effects, wave.committed_time());
                 if let Some(reference) = &reference {
@@ -1055,8 +1092,8 @@ mod tests {
         }
         let published = wave.publish_compute().unwrap().time;
         let first = wave.grant_effect(leases[0].member.segment.task).unwrap();
-        let exec_cleanup = wave
-            .cancel_effect(&first, leases[1].member.segment, Cancellation::ExecSibling)
+        let first_fatal_cleanup = wave
+            .cancel_effect(&first, leases[1].member.segment, Cancellation::FatalSignal)
             .unwrap();
         let fatal_cleanup = wave
             .cancel_effect(&first, leases[2].member.segment, Cancellation::FatalSignal)
@@ -1073,17 +1110,17 @@ mod tests {
         assert_eq!(
             wave.commit_effect(&first, 1),
             Err(Refusal::OutstandingObligations(vec![
-                exec_cleanup,
+                first_fatal_cleanup,
                 fatal_cleanup
             ]))
         );
         wave.complete_external(&first, fatal_cleanup).unwrap();
         assert_eq!(
             wave.commit_effect(&first, 1),
-            Err(Refusal::OutstandingObligations(vec![exec_cleanup]))
+            Err(Refusal::OutstandingObligations(vec![first_fatal_cleanup]))
         );
         assert_eq!(wave.committed_time(), published);
-        wave.complete_external(&first, exec_cleanup).unwrap();
+        wave.complete_external(&first, first_fatal_cleanup).unwrap();
         wave.commit_effect(&first, 1).unwrap();
         assert_eq!(wave.committed_time().as_nanos(), published.as_nanos() + 1);
         assert_eq!(wave.phase(), Phase::Complete);

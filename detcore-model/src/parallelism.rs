@@ -15,3 +15,4 @@
 
 pub mod admission;
 pub mod closed_wave;
+pub mod run_protocol;
