@@ -262,6 +262,7 @@ static UTS_NAME_PROCFS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCFS_ALIAS_OPATH_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static NAMESPACE_KIND_CALLS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CREDENTIAL_SETTER_IDS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static TMPFS_REMOUNT_IDENTITY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static FUSE_SERVE_STDIN_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static LAST_BAND_BACKGROUND_CALL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_POLLER_BESIDE_SLEEPERS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -31365,6 +31366,67 @@ fn run_ptrace_a_uts_name_file_shows_the_record_at_every_read_and_spelling() {
          path, pread at 2: 4 [ter|]\n\
          dirfd-relative, read after lseek 0: 6 [after|]\n\
          second procfs, pread at 0: 6 [after|]\n"
+    );
+}
+
+/// tests/c/tmpfs_remount_identity.c's output natively, in a user namespace
+/// of its own (`unshare -Ur`, measured with the guest).
+const TMPFS_REMOUNT_IDENTITY_OUTPUT: &str = "first: mkdir moved the root's mtime: yes\n\
+     second: entries 0\n\
+     second: root has the first root's mtime: no\n";
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-C)
+/// A tmpfs mounted where an unmounted one was is a new file system whose
+/// root has none of the old root's metadata, though Linux gives it the
+/// anonymous device the old one freed and the same root inode number (1), so
+/// the two roots share a host (st_dev, st_ino) pair. Detcore's inode pool,
+/// keyed by that pair, answered the new root with the old root's number and
+/// mtime; whether Linux reused the device follows host activity, so two runs
+/// of podman under Hermit numbered the same container directory differently
+/// (an intermittent L2 divergence, ino 19806 against 21665, seen on the
+/// envdir example). Now a superblock the guest creates forgets what the pool
+/// knew on its raw device. At L2 (ptrace backend), with the native output.
+#[test]
+fn run_ptrace_a_tmpfs_on_a_reused_device_has_none_of_the_old_roots_metadata() {
+    let _guard = hermit_run_guard();
+    let guest = futex_c_guest(&TMPFS_REMOUNT_IDENTITY_GUEST, "tmpfs_remount_identity")
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let native_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let native = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--"])
+        .arg(guest)
+        .arg(native_dir.path().join("mnt"))
+        .output()
+        .expect("run tmpfs_remount_identity natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), TMPFS_REMOUNT_IDENTITY_OUTPUT, "natively");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+        "/tmp/remount-dir",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_bitwise_parity(report_arg, "tmpfs remount");
+    assert_eq!(
+        stdout(&output),
+        TMPFS_REMOUNT_IDENTITY_OUTPUT,
+        "{}",
+        stderr(&output)
     );
 }
 

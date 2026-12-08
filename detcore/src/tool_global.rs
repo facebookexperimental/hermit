@@ -1066,6 +1066,38 @@ impl InodePool {
         Some(new)
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-C): a superblock on a reused raw
+    // device starts with none of the files the pool knew there.
+    /// A guest call just created a superblock on raw device `raw_dev`
+    /// (`guest_mounts::DeviceNumbering::fresh`). Linux gives a new
+    /// superblock without a block device the lowest free anonymous device
+    /// number, so `raw_dev` may be one an earlier superblock freed, whose
+    /// files could not outlive it: no descriptor, mapping or directory
+    /// stream holds a file of a superblock that is gone. Forget every file
+    /// the pool knew on `raw_dev`, so that the new superblock's, whose inode
+    /// numbers restart (a tmpfs root is inode 1 again), are numbered as the
+    /// new files they are, never answered with an old file's number, mtime
+    /// or owner. Whether Linux reused the device follows host activity, so
+    /// without this two runs of one guest could number the same file
+    /// differently. Consumes no counter value.
+    fn forget_device(&mut self, raw_dev: u64) {
+        let on_device = |raw_inode: &RawInode| raw_inode.dev == raw_dev;
+        self.inodes.retain(|raw_inode, _| !on_device(raw_inode));
+        self.pending_mtimes
+            .retain(|raw_inode, _| !on_device(raw_inode));
+        self.pending_owners
+            .retain(|raw_inode, _| !on_device(raw_inode));
+        self.retired.retain(|raw_inode, _| !on_device(raw_inode));
+        self.retired_unnumbered
+            .retain(|raw_inode, _| !on_device(raw_inode));
+        self.retired_at.retain(|raw_inode, _| !on_device(raw_inode));
+        self.generations
+            .retain(|raw_inode, _| !on_device(raw_inode));
+        self.procfs_keys
+            .retain(|raw_inode, key| !on_device(raw_inode) && !on_device(key));
+    }
+
     /// `raw_inode` names a file that has a name, or that was just created
     /// (an `open` that found it linked, or `O_TMPFILE`), so a retired mapping
     /// of it described a file the host has freed: discard it. Consumes no
@@ -1342,6 +1374,25 @@ impl crate::guest_mounts::DeviceNumbering for DevicePool {
     fn fresh(&mut self, raw: u64) -> u64 {
         self.devices.remove(&raw);
         self.determinize(raw)
+    }
+}
+
+/// The run's device numbering as a mount commit uses it, listing each raw
+/// device it numbers afresh: a superblock the guest just created, whose raw
+/// device Linux may have reused (`InodePool::forget_device`).
+struct FreshDeviceLog<'a> {
+    devices: &'a mut DevicePool,
+    fresh: Vec<u64>,
+}
+
+impl crate::guest_mounts::DeviceNumbering for FreshDeviceLog<'_> {
+    fn number(&mut self, raw: u64) -> u64 {
+        self.devices.number(raw)
+    }
+
+    fn fresh(&mut self, raw: u64) -> u64 {
+        self.fresh.push(raw);
+        self.devices.fresh(raw)
     }
 }
 
@@ -8762,16 +8813,32 @@ impl GlobalState {
         let presentation = DetPresentation {
             memory: crate::machine::MachineDescription::of(&self.cfg).memory,
         };
-        let mut pool = self.mount_ids.lock().unwrap();
-        let mut devices = self.devices.lock().unwrap();
-        self.guest_mounts.lock().unwrap().handle(
-            dtid,
-            rpc,
-            &mut *pool,
-            &mut *devices,
-            &view,
-            &presentation,
-        )
+        let (reply, fresh) = {
+            let mut pool = self.mount_ids.lock().unwrap();
+            let mut devices = self.devices.lock().unwrap();
+            let mut devices = FreshDeviceLog {
+                devices: &mut devices,
+                fresh: Vec::new(),
+            };
+            let reply = self.guest_mounts.lock().unwrap().handle(
+                dtid,
+                rpc,
+                &mut *pool,
+                &mut devices,
+                &view,
+                &presentation,
+            );
+            (reply, devices.fresh)
+        };
+        // A new superblock's files are not the ones the pool knew on its raw
+        // device: forget those before anything numbers the new ones.
+        if !fresh.is_empty() {
+            let mut inodes = self.inodes.lock().unwrap();
+            for raw_dev in fresh {
+                inodes.forget_device(raw_dev);
+            }
+        }
+        reply
     }
 
     async fn recv_determinize_device(&self, from: Tid, raw_device: u64) -> u64 {
@@ -28666,6 +28733,33 @@ mod tests {
             ),
             "cleanup waited after cancelling a registered scheduler"
         );
+    }
+
+    /// A superblock the guest creates on a raw device Linux reused (a tmpfs
+    /// mounted where one was unmounted: same device, root inode 1 again)
+    /// starts with none of the old superblock's files: once the pool forgets
+    /// the device, the host inode the old root held is numbered afresh, with
+    /// no inherited mtime, while a file on another device keeps its number.
+    #[test]
+    fn a_reused_device_forgets_the_files_of_the_superblock_it_had() {
+        let mut pool = super::InodePool::new();
+        let epoch = LogicalTime::from_nanos(0);
+        let unobserved = super::ObservedMtime::Unobserved;
+        let old_root = crate::types::RawInode::new(97, 1);
+        let elsewhere = crate::types::RawInode::new(33, 1);
+        let (old, _) = pool.add_inode(old_root, unobserved, epoch);
+        let (kept, _) = pool.add_inode(elsewhere, unobserved, epoch);
+        pool.set_mtime(old_root, LogicalTime::from_nanos(5_000));
+        assert_eq!(
+            pool.add_inode(old_root, unobserved, epoch),
+            (old, LogicalTime::from_nanos(5_000)),
+            "before the device is reused, the root is the old one"
+        );
+        pool.forget_device(97);
+        let (new, mtime) = pool.add_inode(old_root, unobserved, epoch);
+        assert_ne!(new, old, "the new root is a new file");
+        assert_eq!(mtime, epoch, "the new root has none of the old one's mtime");
+        assert_eq!(pool.add_inode(elsewhere, unobserved, epoch).0, kept);
     }
 
     /// A deterministic inode must be minted from the monotonic counter, never
