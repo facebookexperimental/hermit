@@ -2740,18 +2740,20 @@ mod tests {
         ));
     }
 
-    /// A thread that sends more records than the socket buffer holds before its
-    /// next request (a single writev's records, say) is not blocked: the
-    /// receiver task takes them off the socket as they arrive, queued for their
-    /// thread, and they are written only at the points the order rule names
-    /// (here the end of the run), in the order they were sent.
     /// Run the test named `case` in an isolated child process, returning
     /// true when this invocation is the parent and the caller must return
     /// at once. The native-cut scenarios below drive a real receiver task
     /// and assert what it has observed by a deadline-free check; under
     /// plain `cargo test` hundreds of sibling threads can starve that
     /// task past the check. A child process has no sibling load, as under
-    /// nextest.
+    /// nextest. A test that registers the process-wide forwarding source
+    /// needs the child as well: global_source_test serializes only the
+    /// tests that take it, while every other test of this binary that
+    /// commits a scheduler turn or handles a global request writes its
+    /// thread's queued records through whatever source is registered
+    /// (`write_forwarded_for`, `drain_forwarded_at_request`), and can start
+    /// the source's receiver task on its own runtime, which ends with that
+    /// test.
     fn isolated_child(case: &str) -> bool {
         const CHILD: &str = "HERMIT_DETLOG_NATIVE_CUT_CHILD";
         if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(case)) {
@@ -3617,6 +3619,9 @@ mod tests {
     /// says fewer (records that were not the Tool's) or [`super::UNCOUNTED`].
     #[test]
     fn a_counted_request_with_missing_records_is_a_loss() {
+        if isolated_child("detlog::tests::a_counted_request_with_missing_records_is_a_loss") {
+            return;
+        }
         use std::os::fd::FromRawFd;
         use std::os::fd::OwnedFd;
         use std::sync::Arc;
@@ -3717,15 +3722,21 @@ mod tests {
         unsafe { libc::close(fds[1]) };
     }
 
+    /// A thread that sends more records than the socket buffer holds before its
+    /// next request (a single writev's records, say) is not blocked: the
+    /// receiver task takes them off the socket as they arrive, queued for their
+    /// thread, and they are written only at the points the order rule names
+    /// (here the end of the run), in the order they were sent.
     #[test]
     fn a_full_socket_buffer_does_not_wait_for_a_request() {
+        if isolated_child("detlog::tests::a_full_socket_buffer_does_not_wait_for_a_request") {
+            return;
+        }
         let _source = global_source_test();
         use std::os::fd::FromRawFd;
         use std::os::fd::OwnedFd;
         use std::sync::Arc;
         use std::sync::Mutex;
-        use std::time::Duration;
-        use std::time::Instant;
 
         const RECORDS: usize = 2000;
         let mut fds = [0; 2];
@@ -3762,7 +3773,6 @@ mod tests {
             .unwrap();
         runtime.block_on(async { super::drain_forwarded_at_request(1) });
         let sender = fds[1];
-        let started = Instant::now();
         let sending = std::thread::spawn(move || {
             for index in 0..RECORDS {
                 let message = super::tagged_forwarded_message(
@@ -3781,31 +3791,19 @@ mod tests {
                 assert_eq!(sent, message.len() as isize);
             }
         });
-        while !sending.is_finished() {
-            assert!(
-                started.elapsed() < Duration::from_secs(20),
-                "the sender stayed blocked on a full socket buffer"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // The sender finishing is the evidence: its records overflow the
+        // 4 KiB buffers many times over and no request of thread 7 comes, so
+        // only the receiver task can have taken them off the socket. A sender
+        // that stayed blocked leaves the test running until the test runner's
+        // deadlock backstop ends it; no wall-clock window decides it here.
         sending.join().unwrap();
-        // This test's records only: another test may write a global loss
-        // notice into the registered sink meanwhile.
-        let own = |written: &Arc<Mutex<Vec<Vec<u8>>>>| -> Vec<Vec<u8>> {
-            written
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|record| record.starts_with(b"record "))
-                .cloned()
-                .collect()
-        };
+        // Alone in its process, nothing but this test writes to the sink.
         assert!(
-            own(&written).is_empty(),
+            written.lock().unwrap().is_empty(),
             "records were written before their point"
         );
         super::clear_forwarded_source();
-        let written = own(&written);
+        let written = std::mem::take(&mut *written.lock().unwrap());
         assert_eq!(written.len(), RECORDS);
         for (index, record) in written.iter().enumerate() {
             assert_eq!(record, format!("record {index:04}\n").as_bytes());

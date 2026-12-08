@@ -14509,7 +14509,16 @@ impl<T: RecordOrReplay> Detcore<T> {
                 self.fill_random_device_iovecs(guest, stream, &iovecs, offset)
             })?
         };
-        if written > 0 && self.cfg.detlog_io_buffers && crate::detlog_observed!() {
+        // Kept whether or not this module's INFO records are observed: the
+        // observer decides for itself, by its own target, whether it runs
+        // (`io_buffers::observed`). Asking here as well made two decisions
+        // that a per-module filter, or tracing's per-callsite interest cache,
+        // can answer differently; an observer that then ran without this
+        // geometry re-read an iovec array the output may have overwritten,
+        // and returned a failed read to the guest as its errno after the
+        // bytes and the cursor were committed. Computing it reads no guest
+        // memory.
+        if written > 0 && self.cfg.detlog_io_buffers {
             *rng_output = Some(crate::io_buffers::rng_readv_extents(&iovecs, written)?);
         }
         Ok(written as i64)
