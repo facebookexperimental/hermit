@@ -9379,8 +9379,9 @@ pub enum SignalScope {
 /// reader or an `rt_sigtimedwait` waiter at the send that queues one of its
 /// signals. 78 adds `UnshareTaskCheck`, the schedule's answer to Linux's
 /// check_unshare_flags. 79 adds `DeclareInitialSignals`, the signal state the guest's first
-/// image starts with. 79 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 79;
+/// image starts with. 80 adds `MountReply::ConfirmRefusal`, a refusal for a
+/// lock the model infers, which the kernel confirms. 80 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 80;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a

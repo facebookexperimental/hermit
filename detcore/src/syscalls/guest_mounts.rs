@@ -1259,6 +1259,29 @@ impl<T: RecordOrReplay> Detcore<T> {
                     Transition::Guest(Err(Errno::new(errno).into()))
                 };
             }
+            MountReply::ConfirmRefusal { errno, reason } => {
+                // The model's errno rests on a lock it infers: the kernel's
+                // answer to the guest's own call decides. A refusing kernel
+                // changes nothing; any other answer is a stop by name.
+                let answer = guest.inject_with_retry(call).await;
+                if answer == Err(Errno::new(errno)) {
+                    crate::detlog!(
+                        "[mounts] {} refused by the model: {} (errno {}), as the kernel answers",
+                        op.describe(),
+                        reason,
+                        errno
+                    );
+                    return Transition::Guest(Err(Errno::new(errno).into()));
+                }
+                return Transition::Diverged(
+                    "decide",
+                    format!(
+                        "the model refused {} for a lock it infers ({reason}, errno {errno}), but \
+                         the kernel answered {answer:?}",
+                        op.describe()
+                    ),
+                );
+            }
             MountReply::Diverged { detail } => return Transition::Diverged("decide", detail),
             other => return Transition::Diverged("decide", format!("{other:?}")),
         }

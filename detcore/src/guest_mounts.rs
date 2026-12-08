@@ -622,6 +622,18 @@ pub enum MountReply {
     /// guest overlay, its superblock, its `work` directory's identity, and
     /// that directory's path from the caller's root (`None`: outside it).
     OverlaysToPresent(Vec<(u64, DirIdentity, Option<Vec<u8>>)>),
+    /// Appended last. [`MountRpc::Decide`]: the model refuses the call with
+    /// Linux's errno for a lock (`MNT_LOCKED` and the `MNT_LOCK_*` flags).
+    /// No kernel interface reports lock state, and the model infers the
+    /// locks of the mounts it seeded from the order of their IDs, so the
+    /// performer makes the call: the guest receives `errno` if the kernel
+    /// answers it, and any other answer stops the run by name.
+    ConfirmRefusal {
+        /// The errno the model predicts, which the guest receives.
+        errno: i32,
+        /// The model's reason, by name.
+        reason: String,
+    },
 }
 
 /// An overlay a guest `mount` created that has a work directory, from the
@@ -1706,31 +1718,48 @@ impl GuestMountState {
         if detached.is_empty() {
             return MountReply::Seeded;
         }
-        // The host detached mounts outside the guest's calls. That is host
-        // input, as a host file change is: the model follows it, and marks
-        // what it changed. It stops the run by name only where a result
-        // depends on it now: a mount the guest is shown (its mountinfo row
-        // vanished), or one an operand of the call about to be decided
-        // resolved on (identified before this reading). A later call that
-        // depends on the change stops then (`depends_on_host_change`).
+        // The host detached mounts outside the guest's calls. The model
+        // follows such a detach only where no guest result can observe it,
+        // and stops the run by name everywhere else:
+        // - a mount the guest is shown: its mountinfo row vanished;
+        // - a mount an operand of the call about to be decided resolved on
+        //   (identified before this reading);
+        // - a mount whose location a guest path lookup reaches: a lookup
+        //   through it answers differently once it is gone (ENOENT where it
+        //   found a file, another filesystem's contents), whoever made the
+        //   mount and whether or not it is shown.
+        // What is followed is a subtree no guest root reaches, because a
+        // mount covers its location (`location_reachable`): Hermit's own /run
+        // covering the host's /run/user/<uid>, say. Its parent is marked as
+        // host-changed, and a later call that reads that parent's children
+        // stops then (`depends_on_host_change`).
         let operand_mounts: std::collections::BTreeSet<nsm::MountId> = operands
             .iter()
             .filter_map(|k| self.model.mount_by_kernel(*k))
             .collect();
-        if let Some(decisive) = detached
-            .iter()
-            .find(|id| self.presented.contains_key(id) || operand_mounts.contains(id))
-        {
+        let gone: std::collections::BTreeSet<nsm::MountId> = detached.iter().copied().collect();
+        let decisive = detached.iter().copied().find_map(|id| {
+            if self.presented.contains_key(&id) {
+                Some((id, "the guest is shown it, so its mount table changed"))
+            } else if operand_mounts.contains(&id) {
+                Some((id, "an operand of the guest's call resolved on it"))
+            } else {
+                // A subtree root: its location decides for the whole subtree.
+                let parent = self.model.mount(id).map_or(id, |m| m.parent);
+                let root = parent == id || !gone.contains(&parent);
+                (root && self.location_reachable(ns, id)).then_some((
+                    id,
+                    "a guest path lookup reaches its location, and answers differently once it is \
+                     gone",
+                ))
+            }
+        });
+        if let Some((decisive, why)) = decisive {
             let path = self
                 .model
-                .visible_path(*decisive)
+                .visible_path(decisive)
                 .map(|p| String::from_utf8_lossy(&p).into_owned())
                 .unwrap_or_default();
-            let why = if self.presented.contains_key(decisive) {
-                "the guest is shown it, so its mount table changed"
-            } else {
-                "an operand of the guest's call resolved on it"
-            };
             return MountReply::Diverged {
                 detail: format!(
                     "a mount at {} vanished outside any of the guest's mount calls (a removed \
@@ -1746,21 +1775,75 @@ impl GuestMountState {
         // Host facts only, and never a compared line: which host mounts
         // vanished depends on the host.
         tracing::warn!(
-            "[mounts] the host detached {} hidden mount(s) from model namespace {} (a removed \
-             mount point detaches its mounts in every namespace); calls that depend on them stop \
-             by name",
+            "[mounts] the host detached {} hidden mount(s) that no guest root reaches from model \
+             namespace {} (a removed mount point detaches its mounts in every namespace); calls \
+             that depend on them stop by name",
             detached.len(),
             ns.0
         );
         MountReply::Seeded
     }
 
+    /// Whether a guest path lookup can reach the location of `mount` in
+    /// `ns`: walking up from it to the namespace's root, no step's location
+    /// is covered by another mount (`lookup_mnt` resolves a path to the
+    /// topmost mount there). A sibling mounted on a directory at or above
+    /// the step's mount point covers it, as a mount stacked on the parent's
+    /// root does; a sibling at the same place covers it only if it was
+    /// mounted later (it is on top). A task whose root `chroot` moved can
+    /// start a lookup inside a covered place, so with one in `ns` every
+    /// location counts as reachable. Lookups from a working directory or an
+    /// open directory inside a place covered after the fact are not
+    /// followed.
+    fn location_reachable(&self, ns: nsm::NsId, mount: nsm::MountId) -> bool {
+        let chrooted_here = self
+            .roots
+            .values()
+            .any(|root| self.model.mount(root.mount).is_some_and(|m| m.ns == ns))
+            || self
+                .chrooted
+                .iter()
+                .any(|task| self.model.task_mount_ns(*task).or(self.default_ns) == Some(ns));
+        if chrooted_here {
+            return true;
+        }
+        let covers = |above: &[u8], below: &[u8]| {
+            above.is_empty()
+                || below == above
+                || below
+                    .strip_prefix(above)
+                    .is_some_and(|rest| rest.first() == Some(&b'/'))
+        };
+        let mut at = mount;
+        for _ in 0..=self.model.mounts_in(ns).len() {
+            let Some(m) = self.model.mount(at) else {
+                return true;
+            };
+            if m.parent == at {
+                return true;
+            }
+            let covered = self.model.children(m.parent).into_iter().any(|sibling| {
+                sibling != at
+                    && self.model.mount(sibling).is_some_and(|s| {
+                        covers(&s.mountpoint_in_parent, &m.mountpoint_in_parent)
+                            && (s.mountpoint_in_parent != m.mountpoint_in_parent || s.seq > m.seq)
+                    })
+            });
+            if covered {
+                return false;
+            }
+            at = m.parent;
+        }
+        true
+    }
+
     /// Hidden mounts the host detached while the call was performed, between
     /// the reading before it and the reading back after it (review W36),
     /// followed as `reconcile` follows them between calls: a vanished
-    /// subtree that the call did not consult and that holds no mount the
-    /// guest is shown is detached in the model, and its parent marked as
-    /// host-changed, before the call is committed. Any other vanished mount,
+    /// subtree that the call did not consult, that holds no mount the guest
+    /// is shown, and whose location no guest root reaches
+    /// (`location_reachable`) is detached in the model, and its parent
+    /// marked as host-changed, before the call is committed. Any other vanished mount,
     /// the call's own victims among them, is left to the commit's check
     /// against the reading back, which stops the run by name if the call
     /// cannot explain it.
@@ -1798,7 +1881,8 @@ impl GuestMountState {
             }
             if subtree.iter().all(|m| {
                 vanished.contains(m) && !consulted.contains(m) && !self.presented.contains_key(m)
-            }) {
+            }) && !self.location_reachable(ns, *id)
+            {
                 roots.push(*id);
             }
         }
@@ -1914,12 +1998,19 @@ impl GuestMountState {
     ///   `do_move_mount` refuses a tree holding an unbindable mount under a
     ///   shared parent (`tree_contains_unbindable`).
     ///
+    /// - an umount (lazy or not) or a move of a mount that covers a place
+    ///   holding a host-changed mount: the host's detach was followed only
+    ///   because no guest lookup reached that place (`location_reachable`),
+    ///   and the call makes it reachable.
+    ///
     /// Calls that do not stop, with the kernel rule that makes their answer
     /// the same either way:
     /// - a non-lazy umount of a locked mount: `can_umount` returns EINVAL for
     ///   MNT_LOCKED before `do_umount` looks at children (mounts copied into
     ///   the container, which has its own user namespace, are locked, and so
-    ///   are their copies; only a bind's root is not);
+    ///   are their copies; only a bind's root is not). The model infers the
+    ///   locks of the mounts it seeded, so its EINVAL is the kernel's to
+    ///   confirm (`MountReply::ConfirmRefusal`): a wrong lock is a stop;
     /// - a lazy umount: MNT_DETACH skips the busy check, and the mounts it
     ///   removes beyond the guest's shown ones are hidden (never rendered;
     ///   the compared summary counts shown mounts only);
@@ -1953,6 +2044,40 @@ impl GuestMountState {
             }
             stack.into_iter().find(|m| self.host_changed.contains(m))
         };
+        // The mount an umount removes (the topmost stacked at its operand)
+        // or a move takes away: what it covered becomes reachable.
+        let removed = match op {
+            MountOp::Umount { .. } => facts.first().and_then(|fact| {
+                let fact = fact.as_ref().ok()?;
+                let mut mount = self.model.mount_by_kernel(fact.kernel_mount_id)?;
+                while let Some(above) = self.model.children(mount).into_iter().find(|c| {
+                    self.model
+                        .mount(*c)
+                        .is_some_and(|m| m.mountpoint_in_parent.is_empty())
+                }) {
+                    mount = above;
+                }
+                Some(mount)
+            }),
+            MountOp::Mount { flags, .. } if flags & nsm::MS_MOVE != 0 => facts
+                .first()
+                .and_then(|fact| fact.as_ref().ok())
+                .and_then(|fact| self.model.mount_by_kernel(fact.kernel_mount_id)),
+            _ => None,
+        };
+        if let Some(uncovered) = removed.and_then(|mount| self.covered_host_change(mount)) {
+            let path = self
+                .model
+                .visible_path(uncovered)
+                .map(|p| String::from_utf8_lossy(&p).into_owned())
+                .unwrap_or_default();
+            return Some(format!(
+                "the host detached a mount below {} outside any of the guest's mount calls, where \
+                 no guest lookup reached, and the call uncovers that place: lookups there answer \
+                 differently once it is gone",
+                String::from_utf8_lossy(&self.presented_mount_point(path.as_bytes()))
+            ));
+        }
         let (mount, what) = match op {
             MountOp::Umount { flags, .. } if flags & nsm::MNT_DETACH == 0 => {
                 let mount = changed(facts.first())?;
@@ -2005,6 +2130,47 @@ impl GuestMountState {
              call depends on it: {what}; results could differ between runs",
             String::from_utf8_lossy(&self.presented_mount_point(path.as_bytes()))
         ))
+    }
+
+    /// A host-changed mount (`host_changed`) in the place `mount` covers: its
+    /// parent when it is stacked on the parent's root (it covers the whole
+    /// parent) or the parent itself (conservatively, for the parent's own
+    /// directories under the mount point), or a mount below the parent whose
+    /// path from the parent lies under `mount`'s mount point.
+    fn covered_host_change(&self, mount: nsm::MountId) -> Option<nsm::MountId> {
+        let m = self.model.mount(mount)?;
+        let parent = m.parent;
+        if parent == mount {
+            return None;
+        }
+        let covers = |above: &[u8], below: &[u8]| {
+            above.is_empty()
+                || below == above
+                || below
+                    .strip_prefix(above)
+                    .is_some_and(|rest| rest.first() == Some(&b'/'))
+        };
+        self.host_changed.iter().copied().find(|changed| {
+            if *changed == parent {
+                return true;
+            }
+            // The child of `parent` on the way up from the changed mount.
+            let mut at = *changed;
+            for _ in 0..=self.model.mounts_in(m.ns).len() {
+                let Some(up) = self.model.mount(at) else {
+                    return false;
+                };
+                if up.parent == at {
+                    return false;
+                }
+                if up.parent == parent {
+                    return at != mount
+                        && covers(&m.mountpoint_in_parent, &up.mountpoint_in_parent);
+                }
+                at = up.parent;
+            }
+            false
+        })
     }
 
     /// Why a bind is refused by name when its source lies on a mount the
@@ -2213,6 +2379,22 @@ impl GuestMountState {
             Err(divergence) => MountReply::Diverged {
                 detail: divergence.detail,
             },
+            // A refusal for a lock rests on lock state the model infers for
+            // the mounts it seeded (`seed`, from the order of mount IDs): the
+            // kernel's own answer confirms it (third review seat, C2).
+            Ok(nsm::Decision::Refuse(refusal))
+                if matches!(
+                    refusal.reason,
+                    nsm::RefuseReason::LockedMount
+                        | nsm::RefuseReason::LockedFlags
+                        | nsm::RefuseReason::LockedChildren
+                ) =>
+            {
+                MountReply::ConfirmRefusal {
+                    errno: refusal.errno.code(),
+                    reason: refusal.reason.name().to_owned(),
+                }
+            }
             Ok(nsm::Decision::Refuse(refusal)) => MountReply::Refuse {
                 errno: refusal.errno.code(),
                 reason: refusal.reason.name().to_owned(),
@@ -4109,17 +4291,20 @@ mod tests {
         assert_eq!(text.lines().count(), 2, "{text}");
     }
 
-    /// The A4 rule as reworked (third review seat, finding 3): a host detach
-    /// is host input. A hidden mount that vanished is followed, with no stop
-    /// and nothing the guest sees changing, whatever its parent; its parent
-    /// is marked host-changed. A later umount of that parent, a host copy
-    /// and so locked, is refused with EINVAL before Linux looks at children
-    /// (`can_umount`), so its answer is the same either way and the run goes
-    /// on. A mount the guest is shown that vanished, or one the call's own
-    /// operand resolved on (identified before the reading), stops the run by
-    /// name.
+    /// The A4 rule (third review seat, round 2, C1): a host detach stops the
+    /// run by name wherever a guest result can observe it, at detection:
+    /// a hidden original whose location a path lookup reaches, a hidden
+    /// child of a shown mount, a mount the guest is shown, and the call's own
+    /// operand. Only a detach no guest root reaches, because a mount covers
+    /// its location (Hermit's /run over the host's /run/user/<uid>), is
+    /// followed; an umount that removes the cover then stops, since it makes
+    /// the changed place reachable. A locked mount's umount is refused with
+    /// EINVAL for its lock, which the model infers and the kernel confirms
+    /// (C2).
     #[test]
-    fn a_host_detach_is_followed_and_stops_only_what_depends_on_it() {
+    fn a_host_detach_stops_wherever_a_guest_result_can_observe_it() {
+        // 101 is the host's /run, 102 a user's runtime directory under it,
+        // and 107 Hermit's /run stacked on 101's root, covering both.
         let table = |without: &[u64]| KernelTable {
             ns_id: 77,
             mounts: [
@@ -4128,12 +4313,15 @@ mod tests {
                 km(102, 101, 12, "/run/user/7", 3),
                 km(103, 100, 13, "/data", 4),
                 km(104, 103, 14, "/data/x", 5),
+                km(105, 100, 15, "/srv", 6),
+                km(106, 105, 16, "/srv/x", 7),
+                km(107, 101, 17, "/run", 8),
             ]
             .into_iter()
             .filter(|m| !without.contains(&m.unique_id))
             .collect(),
         };
-        let view = shown_view(&[10, 11]);
+        let view = shown_view(&[10, 15, 17]);
         let presentation = DetPresentation { memory: 1 << 30 };
         let task = DetTid::from_raw(3);
         let handle = |state: &mut GuestMountState, rpc: MountRpc| {
@@ -4176,10 +4364,17 @@ mod tests {
                 },
             )
         };
-        let umount = |kernel: u64, target: &str| MountRpc::Decide {
+        let stopped = |reply: MountReply, path: &str, why: &str| match reply {
+            MountReply::Diverged { detail } => {
+                assert!(detail.contains(path), "{detail}");
+                assert!(detail.contains(why), "{detail}");
+            }
+            other => panic!("{path}: not stopped: {other:?}"),
+        };
+        let umount = |kernel: u64, target: &str, flags: u64| MountRpc::Decide {
             op: MountOp::Umount {
                 target: target.as_bytes().to_vec(),
-                flags: 0,
+                flags,
             },
             facts: vec![Ok(WireFact {
                 kernel_mount_id: kernel,
@@ -4189,64 +4384,87 @@ mod tests {
                 final_is_symlink: false,
             })],
         };
-        // (a) Unrelated hidden detaches, under a hidden and under a shown
-        // parent: followed, no stop; the model no longer holds them.
+        // A hidden original a path lookup reaches: a stop at detection.
         let mut state = seeded();
-        assert_eq!(
+        stopped(
             reconcile(&mut state, &[104], Vec::new()),
-            MountReply::Seeded
+            "/data/x",
+            "path lookup",
         );
+        // A hidden child of a shown mount: the same.
+        let mut state = seeded();
+        stopped(
+            reconcile(&mut state, &[106], Vec::new()),
+            "/srv/x",
+            "path lookup",
+        );
+        // A mount the guest is shown: a stop.
+        let mut state = seeded();
+        stopped(
+            reconcile(&mut state, &[105, 106], Vec::new()),
+            "/srv",
+            "shown",
+        );
+        // The call's own operand, even where no lookup reaches: a stop.
+        let mut state = seeded();
+        stopped(
+            reconcile(&mut state, &[102], vec![102]),
+            "/run/user/7",
+            "operand",
+        );
+        // A covered place no guest root reaches: followed, no stop.
+        let mut state = seeded();
         assert_eq!(
-            reconcile(&mut state, &[102, 104], Vec::new()),
+            reconcile(&mut state, &[102], Vec::new()),
             MountReply::Seeded
         );
-        let gone = state.model.mount_by_kernel(104).expect("held");
+        let gone = state.model.mount_by_kernel(102).expect("held");
         assert!(state.model.visible_path(gone).is_none());
-        // The guest then unmounts the hidden parent: EINVAL (locked), the
-        // same answer as with the child there; no stop.
-        match handle(&mut state, umount(103, "/data")) {
-            MountReply::Refuse {
+        // Removing the cover makes the changed place reachable: lazy or not,
+        // the umount stops by name.
+        for flags in [0, nsm::MNT_DETACH] {
+            stopped(
+                handle(&mut state, umount(107, "/run", flags)),
+                "/run",
+                "uncovers",
+            );
+        }
+        // A locked hidden mount's umount: EINVAL for its lock, confirmed by
+        // the kernel, and no stop.
+        match handle(&mut state, umount(103, "/data", 0)) {
+            MountReply::ConfirmRefusal {
                 errno: libc::EINVAL,
-                unsupported: false,
-                ..
-            } => {}
-            other => panic!("expected Linux's EINVAL for a locked mount, got {other:?}"),
-        }
-        // (c) The call's own operand vanished between its identification and
-        // the reading: a stop by name.
-        let mut state = seeded();
-        match reconcile(&mut state, &[104], vec![104]) {
-            MountReply::Diverged { detail } => {
-                assert!(detail.contains("/data/x"), "{detail}");
-                assert!(detail.contains("operand"), "{detail}");
-            }
-            other => panic!("not stopped: {other:?}"),
-        }
-        // A mount the guest is shown vanished: a stop by name.
-        let mut state = seeded();
-        match reconcile(&mut state, &[101, 102], Vec::new()) {
-            MountReply::Diverged { detail } => {
-                assert!(detail.contains("shown"), "{detail}");
-            }
-            other => panic!("not stopped: {other:?}"),
+                reason,
+            } => assert_eq!(reason, "locked-mount"),
+            other => panic!("expected the kernel-confirmed EINVAL of a lock, got {other:?}"),
         }
     }
 
-    /// The A4 rule's stop (third review seat, finding 3, case b): a guest's
-    /// recursive bind of `/sys` holds an unlocked root (only a bind's root is
-    /// unlocked) over a copy of a hidden host submount. The host detaches the
-    /// submount (in every namespace, so the copy too). A non-lazy umount of
-    /// the bind's root is then busy in one run and not in another: a stop by
-    /// name. The same umount of the locked original is EINVAL either way,
-    /// and a lazy umount does not look at children: neither stops.
+    /// The A4 rule's later-call stops (third review seat, finding 3, case b,
+    /// with an unlocked parent): a guest's recursive bind of `/sys` holds an
+    /// unlocked root (only a bind's root is unlocked) over a copy of a hidden
+    /// host submount, and the guest covers that copy with a bind of its own.
+    /// The host detaches the copy; no lookup reaches it, so it is followed.
+    /// A non-lazy umount of the bind's root is then busy in one run and not
+    /// in another; an umount of the cover uncovers the changed place; a
+    /// non-recursive bind and a move of the root read what it holds: each
+    /// stops by name. A lazy umount of the root neither reads its children
+    /// nor uncovers anything, and the locked original's umount is EINVAL for
+    /// its lock, confirmed by the kernel: neither stops.
     #[test]
     fn an_umount_that_a_host_detach_decides_stops_the_run_by_name() {
         let mut sys = km(101, 100, 11, "/sys", 2);
         sys.fs_type = b"sysfs".to_vec();
         let mut security = km(102, 101, 12, "/sys/kernel/security", 3);
         security.fs_type = b"securityfs".to_vec();
-        let before = vec![km(100, 99, 10, "/", 1), sys.clone(), security.clone()];
-        let view = shown_view(&[10, 11]);
+        let work = km(105, 100, 15, "/tmp/w", 5);
+        let before = vec![
+            km(100, 99, 10, "/", 1),
+            sys.clone(),
+            security.clone(),
+            work.clone(),
+        ];
+        let view = shown_view(&[10, 11, 15]);
         let presentation = DetPresentation { memory: 1 << 30 };
         let task = DetTid::from_raw(3);
         let handle = |state: &mut GuestMountState, rpc: MountRpc| {
@@ -4258,6 +4476,24 @@ mod tests {
                 &view,
                 &presentation,
             )
+        };
+        let root_fact = |kernel: u64| {
+            Ok(WireFact {
+                kernel_mount_id: kernel,
+                path: b"/".to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: true,
+                final_is_symlink: false,
+            })
+        };
+        let dir_fact = |kernel: u64, path: &str| {
+            Ok(WireFact {
+                kernel_mount_id: kernel,
+                path: path.as_bytes().to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: false,
+                final_is_symlink: false,
+            })
         };
         let mut state = GuestMountState::default();
         assert_eq!(
@@ -4280,56 +4516,69 @@ mod tests {
                 cap_sys_admin: true,
             },
         );
+        let commit = |state: &mut GuestMountState,
+                      source: &str,
+                      target: &str,
+                      flags: u64,
+                      facts: Vec<Result<WireFact, i32>>,
+                      mounts: Vec<KernelMount>| {
+            let reply = handle(
+                state,
+                MountRpc::Commit {
+                    op: MountOp::Mount {
+                        source: Some(source.as_bytes().to_vec()),
+                        target: target.as_bytes().to_vec(),
+                        fstype: None,
+                        flags,
+                        data: None,
+                    },
+                    facts,
+                    outcome: Outcome {
+                        result: Ok(0),
+                        table: KernelTable { ns_id: 77, mounts },
+                    },
+                    now: (0, 0),
+                },
+            );
+            assert!(
+                matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+                "{reply:?}"
+            );
+        };
+        // mount --rbind /sys /mnt/sys: the root copy (unlocked) and a copy of
+        // the hidden submount (locked).
         let mut sys_copy = km(103, 100, 13, "/mnt/sys", 2);
         sys_copy.fs_type = b"sysfs".to_vec();
         let mut security_copy = km(104, 103, 14, "/mnt/sys/kernel/security", 3);
         security_copy.fs_type = b"securityfs".to_vec();
-        let mut after = before.clone();
-        after.extend([sys_copy.clone(), security_copy]);
-        let reply = handle(
+        let mut after_rbind = before.clone();
+        after_rbind.extend([sys_copy.clone(), security_copy]);
+        commit(
             &mut state,
-            MountRpc::Commit {
-                op: MountOp::Mount {
-                    source: Some(b"/sys".to_vec()),
-                    target: b"/mnt/sys".to_vec(),
-                    fstype: None,
-                    flags: nsm::MS_BIND | nsm::MS_REC,
-                    data: None,
-                },
-                facts: vec![
-                    Ok(WireFact {
-                        kernel_mount_id: 101,
-                        path: b"/".to_vec(),
-                        file_type: WireFileType::Directory,
-                        is_mount_root: true,
-                        final_is_symlink: false,
-                    }),
-                    Ok(WireFact {
-                        kernel_mount_id: 100,
-                        path: b"/mnt/sys".to_vec(),
-                        file_type: WireFileType::Directory,
-                        is_mount_root: false,
-                        final_is_symlink: false,
-                    }),
-                ],
-                outcome: Outcome {
-                    result: Ok(0),
-                    table: KernelTable {
-                        ns_id: 77,
-                        mounts: after,
-                    },
-                },
-                now: (0, 0),
-            },
+            "/sys",
+            "/mnt/sys",
+            nsm::MS_BIND | nsm::MS_REC,
+            vec![root_fact(101), dir_fact(100, "/mnt/sys")],
+            after_rbind.clone(),
         );
-        assert!(
-            matches!(reply, MountReply::Committed { result: Ok(0), .. }),
-            "{reply:?}"
+        // mount --bind /tmp/w /mnt/sys/kernel: a cover over the copy.
+        let mut cover = km(106, 103, 16, "/mnt/sys/kernel", 5);
+        cover.fs_type = work.fs_type.clone();
+        let mut after_cover = after_rbind;
+        after_cover.push(cover.clone());
+        commit(
+            &mut state,
+            "/tmp/w",
+            "/mnt/sys/kernel",
+            nsm::MS_BIND,
+            vec![root_fact(105), dir_fact(103, "/mnt/sys/kernel")],
+            after_cover.clone(),
         );
-        // The host removes the submount's mount point: both copies vanish.
-        let mut without = before;
-        without.retain(|m| m.unique_id != 102);
-        without.push(sys_copy);
+        // The host detaches the covered copy: followed.
+        let without: Vec<KernelMount> = after_cover
+            .into_iter()
+            .filter(|m| m.unique_id != 104)
+            .collect();
         assert_eq!(
             handle(
                 &mut state,
@@ -4348,51 +4597,17 @@ mod tests {
                 target: target.as_bytes().to_vec(),
                 flags,
             },
-            facts: vec![Ok(WireFact {
-                kernel_mount_id: kernel,
-                path: b"/".to_vec(),
-                file_type: WireFileType::Directory,
-                is_mount_root: true,
-                final_is_symlink: false,
-            })],
+            facts: vec![root_fact(kernel)],
         };
-        match handle(&mut state, umount(103, "/mnt/sys", 0)) {
-            MountReply::Diverged { detail } => {
-                assert!(detail.contains("/mnt/sys"), "{detail}");
-                assert!(detail.contains("busy"), "{detail}");
-            }
-            other => panic!("not stopped: {other:?}"),
-        }
-        match handle(&mut state, umount(101, "/sys", 0)) {
-            MountReply::Refuse {
-                errno: libc::EINVAL,
-                ..
-            } => {}
-            other => panic!("expected EINVAL for the locked original, got {other:?}"),
-        }
-        match handle(&mut state, umount(103, "/mnt/sys", nsm::MNT_DETACH)) {
-            MountReply::Admit { .. } => {}
-            other => panic!("a lazy umount should be admitted, got {other:?}"),
-        }
-        // A non-recursive bind of a host-changed mount reads its locked
-        // children, and a move of the tree holding one reads that tree for
-        // unbindable mounts: both stop by name.
-        let root_fact = |kernel: u64| {
-            Ok(WireFact {
-                kernel_mount_id: kernel,
-                path: b"/".to_vec(),
-                file_type: WireFileType::Directory,
-                is_mount_root: true,
-                final_is_symlink: false,
-            })
+        let stopped = |reply: MountReply, why: &str| match reply {
+            MountReply::Diverged { detail } => assert!(detail.contains(why), "{detail}"),
+            other => panic!("{why}: not stopped: {other:?}"),
         };
-        let target_fact = Ok(WireFact {
-            kernel_mount_id: 100,
-            path: b"/mnt/b".to_vec(),
-            file_type: WireFileType::Directory,
-            is_mount_root: false,
-            final_is_symlink: false,
-        });
+        stopped(handle(&mut state, umount(103, "/mnt/sys", 0)), "busy");
+        stopped(
+            handle(&mut state, umount(106, "/mnt/sys/kernel", 0)),
+            "uncovers",
+        );
         for (flags, what) in [
             (nsm::MS_BIND, "locked children"),
             (nsm::MS_MOVE, "unbindable"),
@@ -4405,12 +4620,20 @@ mod tests {
                     flags,
                     data: None,
                 },
-                facts: vec![root_fact(103), target_fact.clone()],
+                facts: vec![root_fact(103), dir_fact(100, "/mnt/b")],
             };
-            match handle(&mut state, call) {
-                MountReply::Diverged { detail } => assert!(detail.contains(what), "{detail}"),
-                other => panic!("flags {flags:#x}: not stopped: {other:?}"),
-            }
+            stopped(handle(&mut state, call), what);
+        }
+        match handle(&mut state, umount(103, "/mnt/sys", nsm::MNT_DETACH)) {
+            MountReply::Admit { .. } => {}
+            other => panic!("a lazy umount should be admitted, got {other:?}"),
+        }
+        match handle(&mut state, umount(101, "/sys", 0)) {
+            MountReply::ConfirmRefusal {
+                errno: libc::EINVAL,
+                ..
+            } => {}
+            other => panic!("expected the kernel-confirmed EINVAL of a lock, got {other:?}"),
         }
     }
 
