@@ -277,6 +277,88 @@ mod tests {
         assert!(!scheduler.hand_off_turn(ACTOR));
     }
 
+    /// A signal queued for a process readies, at the send, every backed-off
+    /// thread of that process whose polling request a signal of that number
+    /// can complete (`Resources::signal_wake_mask`: a signalfd it reads or
+    /// polls, or rt_sigtimedwait's set), whichever thread the send names, as
+    /// Linux's `signalfd_notify` wakes every signalfd reader of the process.
+    /// A poller of another process, one waiting for other signals, and every
+    /// poller of a thread-directed send but its target are left backed off.
+    #[test]
+    fn a_queued_signal_readies_the_signal_waiting_pollers_of_its_process() {
+        const LEADER: DetTid = DetTid::from_raw(10);
+        const READER: DetTid = DetTid::from_raw(11);
+        const OTHER_SET: DetTid = DetTid::from_raw(12);
+        const STRANGER: DetTid = DetTid::from_raw(20);
+        let sigchld = crate::scheduler::kernel_signal_bit(libc::SIGCHLD);
+        let sigusr1 = crate::scheduler::kernel_signal_bit(libc::SIGUSR1);
+        let backed_off = |scheduler: &mut Scheduler, tid: DetTid, mask: u64| {
+            let mut request = Resources::new(tid);
+            request.insert(ResourceID::InternalIOPolling, Permission::W);
+            request.poll_attempt = 3;
+            request.signal_wake_mask = mask;
+            scheduler.next_turns[&tid].req.put(Ok(request));
+            scheduler.run_queue.push_poller(tid, DEFAULT_PRIORITY, 3);
+        };
+        let fresh = || {
+            let mut scheduler = Scheduler::new(&Config::default());
+            scheduler.thread_tree.add_child(ACTOR, ACTOR, true);
+            register_known_thread_for(&mut scheduler, ACTOR);
+            scheduler.thread_tree.add_child(ACTOR, LEADER, true);
+            scheduler.thread_tree.add_child(LEADER, READER, false);
+            scheduler.thread_tree.add_child(LEADER, OTHER_SET, false);
+            scheduler.thread_tree.add_child(ACTOR, STRANGER, true);
+            for tid in [LEADER, READER, OTHER_SET, STRANGER] {
+                register_known_thread_for(&mut scheduler, tid);
+            }
+            scheduler.runqueue_push_back(LEADER);
+            backed_off(&mut scheduler, READER, sigchld);
+            backed_off(&mut scheduler, OTHER_SET, sigusr1);
+            backed_off(&mut scheduler, STRANGER, sigchld);
+            scheduler
+        };
+        let attempt = |scheduler: &Scheduler, tid: DetTid| {
+            scheduler.next_turns[&tid]
+                .req
+                .try_read()
+                .unwrap()
+                .clone()
+                .unwrap()
+                .poll_attempt
+        };
+
+        // A process-directed SIGCHLD that names the leader readies its
+        // sibling reader only.
+        let mut scheduler = fresh();
+        scheduler.ready_signal_pollers(LEADER, None, libc::SIGCHLD);
+        assert_eq!(
+            scheduler.run_queue.queued_priority(READER),
+            Some(DEFAULT_PRIORITY)
+        );
+        assert_eq!(attempt(&scheduler, READER), 0);
+        for untouched in [OTHER_SET, STRANGER] {
+            assert_ne!(
+                scheduler.run_queue.queued_priority(untouched),
+                Some(DEFAULT_PRIORITY),
+                "{untouched}"
+            );
+            assert_eq!(attempt(&scheduler, untouched), 3, "{untouched}");
+        }
+
+        // A thread-directed send readies its target alone.
+        let mut scheduler = fresh();
+        scheduler.ready_signal_pollers(LEADER, Some(OTHER_SET), libc::SIGUSR1);
+        assert_eq!(attempt(&scheduler, OTHER_SET), 0);
+        assert_eq!(attempt(&scheduler, READER), 3);
+
+        // Under record and replay nothing is readied: recordings keep their
+        // schedule.
+        let mut scheduler = fresh();
+        scheduler.recordreplay_modes = true;
+        scheduler.ready_signal_pollers(LEADER, None, libc::SIGCHLD);
+        assert_eq!(attempt(&scheduler, READER), 3);
+    }
+
     /// A readied poller is still in its polling wait after its retry is made
     /// runnable, so a due guest-handled SIGALRM takes the ledger's path for a
     /// wait that phase 1 cannot interrupt, as after step 4's deferral (Claude

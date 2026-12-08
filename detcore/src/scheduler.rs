@@ -15911,6 +15911,15 @@ impl Scheduler {
             );
         }
         self.guest_send_landed = Some(true);
+        // Linux queues the signal and wakes every signalfd reader of the
+        // process (`signalfd_notify`), and a sigtimedwait of it, whichever
+        // thread the send picks; a discarded signal is never queued.
+        if !discarded {
+            let thread_only =
+                matches!(queue, discarded_at_send::QueueId::Thread(_)).then_some(dettid);
+            let process = self.sigchld_process(dettid);
+            self.ready_signal_pollers(process, thread_only, signal as libc::c_int);
+        }
         if !self.send_wakes(dettid) {
             return;
         }
@@ -16042,6 +16051,91 @@ impl Scheduler {
         if signal.raw() == libc::SIGCHLD {
             self.blocked.sigchld_ready.insert(dettid);
         }
+    }
+
+    /// A signal was queued for `process` (or, with `thread_only`, for that one
+    /// thread) at this committed point: ready every queued thread of it whose
+    /// polling request a signal of that number can complete without
+    /// interrupting it (`Resources::signal_wake_mask`: a signalfd it reads or
+    /// polls, or the set an `rt_sigtimedwait` waits for). Linux's
+    /// `signalfd_notify` wakes every signalfd reader of the process at each
+    /// queued signal, whichever thread the signal picks, and a sigtimedwait
+    /// waiter is woken by a signal of its set. Here the waiter's retry runs at
+    /// its next selection, at its normal priority, instead of after its
+    /// backoff, so a read a child's SIGCHLD completes returns at the virtual
+    /// time the signal was sent. A thread the send itself woke
+    /// (`wake_signaled_guest_as`) has left the run queue and is not found.
+    ///
+    /// Deterministic: it reads only the committed requests, the thread tree
+    /// and the run queue, at the commit point of the send. A readied retry
+    /// that finds nothing (a signal another reader took, or an
+    /// over-approximated mask) costs one attempt and backs off again. Nothing
+    /// is readied under a schedule replayer, whose trace sets the run queue,
+    /// under record and replay, whose recordings must keep replaying, or once
+    /// a SIGKILL's victim could not be named (as for `ready_channel`).
+    pub(crate) fn ready_signal_pollers(
+        &mut self,
+        process: DetPid,
+        thread_only: Option<DetTid>,
+        signal: libc::c_int,
+    ) {
+        if self.unresolved_sigkill || self.has_schedule_replay() || self.recordreplay_modes {
+            return;
+        }
+        let bit = kernel_signal_bit(signal);
+        let queued: Vec<DetTid> = self.run_queue.tids().copied().collect();
+        for tid in queued {
+            let addressed = match thread_only {
+                Some(only) => only == tid,
+                None => self.thread_tree.thread_to_leader.get(&tid) == Some(&process),
+            };
+            if !addressed || self.thread_is_doomed(tid) {
+                continue;
+            }
+            let request = self
+                .next_turns
+                .get(&tid)
+                .and_then(|turn| turn.req.try_read())
+                .and_then(|request| request.as_ref().ok().cloned());
+            let Some(request) = request.filter(|rs| {
+                rs.signal_wake_mask & bit != 0
+                    && rs.resources.contains_key(&ResourceID::InternalIOPolling)
+            }) else {
+                continue;
+            };
+            match self.run_queue.restore_poller_priority(tid) {
+                PollerRestore::Restored | PollerRestore::NotBackedOff => {}
+                PollerRestore::NotQueued => continue,
+            }
+            if request.poll_attempt > 0 {
+                self.note_sigalrm_polling_wait(tid, &request);
+                self.upgrade_polled_to_runnable(tid, &request);
+            }
+            info!(
+                "[dtid {}] signal {} readies its wait on a signalfd or a signal set.",
+                tid, signal
+            );
+        }
+    }
+
+    /// [`Self::ready_signal_pollers`] at the commit point of a guest's send of
+    /// `signal` to `dettid` (`notify_signal_pending`): the target process's
+    /// waiters for a process-directed send, `dettid` alone for a
+    /// thread-directed one. A copy Linux discards as it is sent (unblocked and
+    /// ignored) is never queued and readies nothing.
+    pub(crate) fn ready_signal_pollers_for_guest_send(
+        &mut self,
+        dettid: DetTid,
+        signal: SigWrapper,
+        thread_directed: bool,
+        target_process: Option<DetPid>,
+    ) {
+        if self.discarded_when_sent(dettid, signal) {
+            return;
+        }
+        let process = target_process.unwrap_or_else(|| self.sigchld_process(dettid));
+        let thread_only = thread_directed.then_some(dettid);
+        self.ready_signal_pollers(process, thread_only, signal.raw());
     }
 
     /// Wake a scheduler-parked target after another guest has successfully

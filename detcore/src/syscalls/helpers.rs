@@ -1801,6 +1801,71 @@ pub(crate) fn refresh_guest_poll_state<G: Guest<Detcore<T>>, T: RecordOrReplay>(
     resources.polls_guest_state_only = held;
 }
 
+/// The signals whose queueing can complete an attempt of the polled `call`
+/// without interrupting it (`Resources::signal_wake_mask`): the mask of the
+/// signalfd a `read`, `readv` or `preadv2` reads; the masks of the signalfds a
+/// `poll` or `ppoll` polls; for an epoll or select wait, the masks of every
+/// signalfd in the caller's table, since Detcore does not follow an epoll
+/// set's or a select's members; and `consumed`, the set an `rt_sigtimedwait`
+/// takes. A signalfd whose mask the model does not hold counts as reading
+/// every signal. An over-approximation only readies a poller for one more
+/// attempt that finds nothing.
+pub(crate) fn signal_wake_mask<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+    guest: &mut G,
+    call: Syscall,
+    consumed: KernelSigset,
+) -> u64 {
+    let mask_of = |guest: &G, fd: i32| -> u64 {
+        guest
+            .thread_state()
+            .with_detfd(fd, |detfd| match (detfd.ty(), detfd.fdinfo_facts()) {
+                (FdType::Signalfd, Some(crate::fd::FdinfoFacts::Signalfd { mask })) => mask,
+                (FdType::Signalfd, _) => !0,
+                _ => 0,
+            })
+            .unwrap_or(0)
+    };
+    let polled = |guest: &mut G, fds: Option<usize>, nfds: usize| -> u64 {
+        let Some(address) = fds.and_then(Addr::<u8>::from_raw) else {
+            return 0;
+        };
+        if nfds == 0 || nfds > GUEST_HELD_POLL_MAX_FDS {
+            return guest.thread_state().signalfd_masks();
+        }
+        let mut bytes = vec![0u8; nfds * std::mem::size_of::<libc::pollfd>()];
+        if guest.memory().read_exact(address, &mut bytes).is_err() {
+            return guest.thread_state().signalfd_masks();
+        }
+        pollfd_descriptors(&bytes)
+            .into_iter()
+            .fold(0, |union, fd| union | mask_of(guest, fd))
+    };
+    let waits_on = match call {
+        Syscall::Read(call) => mask_of(guest, call.fd()),
+        Syscall::Readv(call) => mask_of(guest, call.fd()),
+        Syscall::Preadv2(call) => mask_of(guest, call.fd()),
+        #[cfg(target_arch = "x86_64")]
+        Syscall::Poll(call) => polled(
+            guest,
+            call.fds().map(|fds| fds.as_raw()),
+            call.nfds() as usize,
+        ),
+        Syscall::Ppoll(call) => polled(
+            guest,
+            call.fds().map(|fds| fds.as_raw()),
+            call.nfds() as usize,
+        ),
+        #[cfg(target_arch = "x86_64")]
+        Syscall::EpollWait(_) | Syscall::Select(_) => guest.thread_state().signalfd_masks(),
+        Syscall::EpollPwait(_) | Syscall::Pselect6(_) => guest.thread_state().signalfd_masks(),
+        Syscall::Other(sysno, _) if sysno == Sysno::epoll_pwait2 => {
+            guest.thread_state().signalfd_masks()
+        }
+        _ => 0,
+    };
+    waits_on | consumed
+}
+
 /// The descriptors Linux polls in a `pollfd` array's bytes: each entry's
 /// `fd` when it is not negative.
 fn pollfd_descriptors(bytes: &[u8]) -> Vec<i32> {
@@ -4253,6 +4318,10 @@ where
     let mut guest_held = GuestHeldPollProof::capture(guest, call0.into(), &mut rsrc);
     // The signals the wait takes from the queue (rt_sigtimedwait's set).
     let consumed = call0.signals_consumed_by_wait(&guest.memory());
+    // The signals whose queueing readies this wait at the send
+    // (`Scheduler::ready_signal_pollers`): a signalfd it reads or polls, or
+    // rt_sigtimedwait's set.
+    rsrc.signal_wake_mask = signal_wake_mask(guest, call0.into(), consumed);
     // The memory a vectored call copies when it begins (its iovec array, and
     // a message's header, address and control data), which every attempt
     // below sees as it was now, as the kernel's one copy would be
@@ -5985,6 +6054,11 @@ where
     // The restart code of this call, read at its entry
     // (`interrupt_errno_at_entry`).
     let restart_errno = interrupt_errno_at_entry(guest, &call0, call0.kernel_restart_errno());
+    // The signals whose queueing readies this wait at the send
+    // (`Scheduler::ready_signal_pollers`): a signalfd it reads or polls, or
+    // rt_sigtimedwait's set.
+    let consumed = call0.signals_consumed_by_wait(&guest.memory());
+    rsrc.signal_wake_mask = signal_wake_mask(guest, call0.into(), consumed);
     let mut signals = KernelSignalWait::new(
         guest,
         call0.signals_consumed_by_wait(&guest.memory()),

@@ -554,6 +554,12 @@ mod tests {
         // domain 15 (`GUEST_MOUNTS_WIRE`) covers. A build at 75 and this one
         // refuse each other. after(75); digest computed at this head.
         (76, "41e054ef1124e7c3", "878bf500cb907b38"),
+        // Adds `Resources::signal_wake_mask`: the scheduler readies a
+        // signalfd reader or an rt_sigtimedwait waiter at the send that
+        // queues a signal it waits for (nested-containers, the signalfd wake).
+        // A build at 76 and this one refuse each other. after(76); digest
+        // computed at this head.
+        (77, "41e054ef1124e7c3", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
