@@ -2162,6 +2162,59 @@ mod event_tests {
         }
     }
 
+    /// `unshare(CLONE_NEWUSER)` first waits, in the caller's turn, until the
+    /// kernel's thread group of its process counts it alone
+    /// (`Detcore::await_kernel_thread_group`, reading `Threads:` of the
+    /// process's `/proc/<pid>/status`), so that the kernel's own
+    /// `thread_group_empty` check follows the schedule's record and not the
+    /// host's timing. Where that count cannot be read, the call is refused by
+    /// name before anything is performed (this fixture allows unsupported
+    /// operations, so the refusal is `EPERM`), not performed on a guess that
+    /// the kernel counts the caller alone (seat finding N2). Here the
+    /// process's number names no host task: it is above Linux's largest
+    /// `pid_max` (`PID_MAX_LIMIT`, 4194304).
+    #[tokio::test(flavor = "current_thread")]
+    async fn unshare_newuser_refuses_by_name_where_the_kernels_thread_count_cannot_be_read() {
+        let (_tool, mut guest) = event_guest(FdType::Regular, None);
+        guest.unshare_injections = Some(Vec::new());
+        guest.config.in_hermit_container = true;
+        // Guest task IDs name host tasks, as under ptrace.
+        guest.config.backend.provides_process_signal_control = false;
+        guest.thread.detpid = Some(DetPid::from_raw(0x7fff_0000));
+        let output = InfoCapture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(output.clone())
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let tool = <Detcore as Tool>::new(guest.pid(), &guest.config);
+        let call = Syscall::from_raw(
+            Sysno::unshare,
+            SyscallArgs::new(libc::CLONE_NEWUSER as usize, 0, 0, 0, 0, 0),
+        );
+        let result = tool
+            .handle_syscall_event(&mut guest, call)
+            .await
+            .map_err(|error| error.into_errno().expect("an errno"));
+        let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(result, Err(Errno::EPERM), "{text}");
+        assert_eq!(
+            guest.unshare_injections.as_deref(),
+            Some(&[][..]),
+            "nothing is performed"
+        );
+        assert!(
+            text.contains(
+                "unshare(CLONE_NEWUSER): Detcore cannot read the kernel's thread count of the \
+                 caller's process (/proc/2147418112/status: "
+            ),
+            "{text}"
+        );
+        assert!(text.contains("named refusal"), "{text}");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn io_uring_refusal_never_reaches_guest_injection() {
         for passthru_opt in [false, true] {
