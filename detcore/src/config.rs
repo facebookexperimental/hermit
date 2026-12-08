@@ -525,6 +525,12 @@ mod tests {
         // 71 and this one refuse each other. after(71); digest computed at
         // this head.
         (72, "c71cd84b9073f559", "878bf500cb907b38"),
+        // Adds `RecordLockWait` and its response: the waiting POSIX record
+        // locks Detcore keeps for Linux's deadlock check
+        // (`record_lock_waits`), whose payload types the digest now covers
+        // (`RECORD_LOCK_WAIT_WIRE`). A build at 72 and this one refuse each
+        // other. after(72); digest computed at this head.
+        (73, "783df999430a801b", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
@@ -643,6 +649,15 @@ mod tests {
     /// `procfs_selector_opener` this revision adds.
     const OPEN_FILE_MODEL_WIRE: [&str; 1] = ["struct OpenFileDescription {"];
 
+    /// The types record_lock_waits.rs defines that
+    /// `GlobalRequest::RecordLockWait` and its response carry: the holder
+    /// `F_GETLK` named, the change, and the verdict.
+    const RECORD_LOCK_WAIT_WIRE: [&str; 3] = [
+        "pub enum RecordLockHolder {",
+        "pub enum RecordLockWaitOp {",
+        "pub enum Verdict {",
+    ];
+
     /// The lines of code of the item `source` declares, unindented, on the
     /// line `header`: the attributes just above it (its derives and serde
     /// attributes decide its encoding), the header, and its body through
@@ -726,6 +741,8 @@ mod tests {
         let procfs_locks = wire_items(include_str!("procfs/locks.rs"), &PROCFS_LOCKS_WIRE);
         let procfs_file = wire_items(include_str!("procfs.rs"), &PROCFS_FILE_WIRE);
         let open_file_model = wire_items(include_str!("fd.rs"), &OPEN_FILE_MODEL_WIRE);
+        let record_lock_waits =
+            wire_items(include_str!("record_lock_waits.rs"), &RECORD_LOCK_WAIT_WIRE);
         fnv_domains(&[
             (0, request.as_bytes()),
             (1, response.as_bytes()),
@@ -739,6 +756,7 @@ mod tests {
             (12, procfs_locks.as_bytes()),
             (13, procfs_file.as_bytes()),
             (14, open_file_model.as_bytes()),
+            (15, record_lock_waits.as_bytes()),
         ])
     }
 

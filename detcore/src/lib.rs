@@ -97,6 +97,7 @@ mod procfs_inode;
 mod procmaps;
 pub mod race_probe;
 pub mod random;
+mod record_lock_waits;
 mod record_or_replay;
 pub mod refused_signal_controls;
 mod reserved_input;
@@ -8157,7 +8158,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 SyscallClassification::Determinized if call.number() == Sysno::unshare => {
                     let (_, args) = call.into_parts();
                     let flags = args.arg0 as u64;
-                    match unshare_answer(flags) {
+                    let result = match unshare_answer(flags) {
                         UnshareAnswer::NoOp => Ok(0),
                         UnshareAnswer::Invalid => Err(Error::Errno(Errno::EINVAL)),
                         // TEMPORARY (nested-containers lane, d2): a mask
@@ -8177,7 +8178,14 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                         UnshareAnswer::Refused => {
                             self.refuse_namespace_operation(guest, call).await
                         }
+                    };
+                    // A private descriptor table drops the caller's reference
+                    // to the shared one, whose last reference releases the
+                    // caller's record locks (`unshare_fd`, kernel/fork.c).
+                    if result.is_ok() && flags & libc::CLONE_FILES as u64 != 0 {
+                        self.note_record_lock_activity(guest).await;
                     }
+                    result
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
                 // TODO-HUMAN-REVIEW(#724): Deterministic EPERM for privileged mount
@@ -8330,6 +8338,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // synchronization. The pinned Reverie exposes close_range as a raw
                 // call, so dispatch by Sysno before the typed match.
                 SyscallClassification::Determinized if call.number() == Sysno::close_range => {
+                    self.note_record_lock_activity(guest).await;
                     self.handle_close_range(guest, call).await
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
@@ -8393,7 +8402,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     Syscall::Open(o) => Box::pin(self.handle_openat(guest, o.into())).await,
                     #[cfg(target_arch = "x86_64")]
                     Syscall::Creat(o) => Box::pin(self.handle_openat(guest, o.into())).await,
-                    Syscall::Close(s) => self.handle_close(guest, s).await,
+                    Syscall::Close(s) => {
+                        self.note_record_lock_activity(guest).await;
+                        self.handle_close(guest, s).await
+                    }
                     Syscall::Read(s) if self.sock_diag_reply_fd(guest, s.fd()) => {
                         self.handle_sock_diag_read(guest, s).await
                     }
@@ -8536,7 +8548,23 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     Syscall::Readlink(s) => self.handle_readlink(guest, s).await,
                     // AUTONOMOUS-BOT-IMPLEMENTED
                     Syscall::Readlinkat(s) => self.handle_readlinkat(guest, s).await,
-                    Syscall::Fcntl(s) => self.handle_fcntl(guest, s).await,
+                    Syscall::Fcntl(s) => {
+                        let result = self.handle_fcntl(guest, s).await;
+                        // A record lock or unlock that succeeded can change the
+                        // caller's record locks (`record_lock_waits`).
+                        if result.is_ok()
+                            && matches!(
+                                s.cmd(),
+                                reverie::syscalls::FcntlCmd::F_SETLK(_)
+                                    | reverie::syscalls::FcntlCmd::F_SETLK64(_)
+                                    | reverie::syscalls::FcntlCmd::F_SETLKW(_)
+                                    | reverie::syscalls::FcntlCmd::F_SETLKW64(_)
+                            )
+                        {
+                            self.note_record_lock_activity(guest).await;
+                        }
+                        result
+                    }
                     // AUTONOMOUS-BOT-IMPLEMENTED
                     // TODO-HUMAN-REVIEW(PR-912)
                     Syscall::Ioctl(s)
@@ -8656,13 +8684,25 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     // TODO-HUMAN-REVIEW(#663)
                     Syscall::Setpriority(s) => self.handle_setpriority(guest, s).await,
                     Syscall::Uname(s) => self.handle_uname(guest, s).await,
-                    Syscall::ExitGroup(s) => self.handle_exit_group(guest, s).await,
-                    Syscall::Exit(s) => self.handle_exit(guest, s).await,
+                    Syscall::ExitGroup(s) => {
+                        self.note_record_lock_activity(guest).await;
+                        self.handle_exit_group(guest, s).await
+                    }
+                    Syscall::Exit(s) => {
+                        self.note_record_lock_activity(guest).await;
+                        self.handle_exit(guest, s).await
+                    }
 
                     Syscall::Dup(w) => self.handle_dup(guest, w).await.map_err(Into::into),
                     #[cfg(target_arch = "x86_64")]
-                    Syscall::Dup2(w) => self.handle_dup2(guest, w).await,
-                    Syscall::Dup3(w) => self.handle_dup3(guest, w).await,
+                    Syscall::Dup2(w) => {
+                        self.note_record_lock_activity(guest).await;
+                        self.handle_dup2(guest, w).await
+                    }
+                    Syscall::Dup3(w) => {
+                        self.note_record_lock_activity(guest).await;
+                        self.handle_dup3(guest, w).await
+                    }
                     #[cfg(target_arch = "x86_64")]
                     Syscall::Pipe(w) => self.handle_pipe2(guest, w.into()).await,
                     Syscall::Pipe2(w) => self.handle_pipe2(guest, w).await,
@@ -8999,8 +9039,14 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                             .await
                     }
 
-                    Syscall::Execve(s) => self.handle_execveat(guest, s.into()).await,
-                    Syscall::Execveat(s) => self.handle_execveat(guest, s).await,
+                    Syscall::Execve(s) => {
+                        self.note_record_lock_activity(guest).await;
+                        self.handle_execveat(guest, s.into()).await
+                    }
+                    Syscall::Execveat(s) => {
+                        self.note_record_lock_activity(guest).await;
+                        self.handle_execveat(guest, s).await
+                    }
 
                     Syscall::Getcpu(s) => self.handle_getcpu(guest, s).await,
 

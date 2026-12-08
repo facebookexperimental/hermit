@@ -16296,23 +16296,21 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// `poll` makes it: only the waiting thread's virtual time advances, by
     /// the backoff, and no clock is coarsened or reset.
     ///
+    /// A traditional POSIX request that would wait is checked for a cycle of
+    /// waiters as Linux checks it before it queues the request
+    /// (`posix_locks_deadlock`, fs/locks.c), from Detcore's own records of
+    /// the waiting requests ([`Self::record_lock_deadlock_check`],
+    /// `record_lock_waits`): the request whose wait would close the cycle
+    /// fails with `EDEADLK`. An OFD request is never checked, as in Linux, so
+    /// a cycle of OFD waiters waits until a signal ends a wait.
+    ///
     /// A signal ends the wait with `ERESTARTSYS`, as Linux's
     /// `wait_event_interruptible` in `do_lock_file_wait` ends it, so a handler
     /// makes the call fail with `EINTR`, or restart under `SA_RESTART`: after
     /// each try that would wait, the thread's own pending signals are read in
     /// its turn as an emulated `nanosleep` reads them before it parks
     /// (`signal::sleep_signal` with `SleepCheck::BeforePark`), and one that is
-    /// unblocked and caught or acted on by default ends the wait. A signal
-    /// that arrives during a backoff sleep therefore ends the wait at the next
-    /// try, at most 100 ms of virtual time later, where Linux wakes the waiter
-    /// at once. As for that `nanosleep`, `SIGCHLD` and the signals a
-    /// host-timed source can post are held, and do not end the wait.
-    ///
-    /// Not reproduced, named limitations: `EDEADLK` for a waiting POSIX lock
-    /// that would close a cycle of waiters (`posix_locks_deadlock` needs the
-    /// waiter queued in the kernel, and no try ever queues one), so such a
-    /// cycle waits forever, as Linux's undetected cycles do; and a lock held
-    /// by a process outside the run, whose release follows the host's timing.
+    /// unblocked and caught or acted on by default ends the wait.
     // TODO-HUMAN-REVIEW(nested-containers-s2): polling a waiting record lock
     // with virtual-clock backoff in place of a kernel wait.
     async fn wait_for_record_lock<G: Guest<Self>>(
@@ -16323,6 +16321,34 @@ impl<T: RecordOrReplay> Detcore<T> {
         let probe = call.with_cmd(crate::syscalls::helpers::record_lock_nonblocking(
             call.cmd(),
         ));
+        let posix = !matches!(call.cmd(), syscalls::FcntlCmd::F_OFD_SETLKW(_));
+        let result = self
+            .wait_for_record_lock_tries(guest, call, probe, posix)
+            .await;
+        if posix {
+            let waiter = guest.thread_state().dettid;
+            crate::tool_global::record_lock_wait(
+                guest,
+                crate::record_lock_waits::RecordLockWaitOp::Ended {
+                    waiter,
+                    took: result.is_ok(),
+                },
+            )
+            .await;
+        }
+        result
+    }
+
+    /// The tries of [`Self::wait_for_record_lock`], until one takes the lock,
+    /// fails, closes a cycle of waiters (`posix` requests only) or a signal
+    /// ends the wait.
+    async fn wait_for_record_lock_tries<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Fcntl,
+        probe: syscalls::Fcntl,
+        posix: bool,
+    ) -> Result<i64, Error> {
         let mut delay = std::time::Duration::from_millis(1);
         loop {
             let answer = self.record_lock_attempt(guest, probe).await;
@@ -16330,6 +16356,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                 Err(Error::Errno(errno))
                     if crate::syscalls::helpers::record_lock_would_wait(Err(*errno)) => {}
                 _ => return answer,
+            }
+            if posix {
+                Box::pin(self.record_lock_deadlock_check(guest, call)).await?;
             }
             if crate::syscalls::signal::sleep_signal(
                 guest,
@@ -16345,6 +16374,138 @@ impl<T: RecordOrReplay> Detcore<T> {
             crate::tool_global::resource_request(guest, request).await;
             delay = (delay * 2).min(std::time::Duration::from_millis(100));
         }
+    }
+
+    /// Linux's deadlock check (`posix_locks_deadlock`, fs/locks.c) for the
+    /// waiting POSIX record lock `call`, whose try just found a conflicting
+    /// lock: `F_GETLK` (or `F_GETLK64`) for the same lock names the process
+    /// that holds the conflicting lock Linux would queue the request behind
+    /// (`posix_test_lock` and `posix_lock_inode` take the first conflicting
+    /// lock of the same list, by the same test), made through the recorder
+    /// in guest scratch so the guest's own `struct flock` is untouched
+    /// ([`Self::record_lock_holder`]). The global state walks its records of
+    /// the waiting requests from that holder (`record_lock_waits`) and
+    /// queues this one unless it would close a cycle. `Err(EDEADLK)` when it
+    /// would, as Linux fails such a request; the run stops by name when the
+    /// walk cannot be decided as Linux decides it (a holder the caller's PID
+    /// namespace cannot name on a chain that may lead back to the caller, or
+    /// a stale record that stayed stale for `MAX_UNDECIDED_TRIES` tries).
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-s2): EDEADLK for a waiting POSIX
+    // record lock from Detcore's own records of the waiting requests.
+    async fn record_lock_deadlock_check<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Fcntl,
+    ) -> Result<(), Error> {
+        use crate::record_lock_waits::RecordLockWaitOp;
+        use crate::record_lock_waits::Verdict;
+        let holder = self.record_lock_holder(guest, call).await?;
+        let waiter = guest.thread_state().dettid;
+        let verdict = crate::tool_global::record_lock_wait(
+            guest,
+            RecordLockWaitOp::Blocked { waiter, holder },
+        )
+        .await;
+        let reason = match verdict {
+            Verdict::Waits | Verdict::Undecided | Verdict::Noted => return Ok(()),
+            Verdict::Deadlock => return Err(Errno::EDEADLK.into()),
+            Verdict::Undecidable => format!(
+                "a waiting record lock (fcntl {:?}) is blocked on a chain of waiting record locks \
+                 that reaches a holder whose pid the waiter's PID namespace cannot see (F_GETLK \
+                 answered {holder:?}): Detcore cannot decide, as Linux's posix_locks_deadlock \
+                 does, whether the wait closes a cycle of waiters (EDEADLK)",
+                call.cmd()
+            ),
+            Verdict::Unsettled => format!(
+                "a waiting record lock (fcntl {:?}) would close a cycle of waiting record locks \
+                 through a waiter whose blocking process changed its record locks at each of \
+                 {} tries: Detcore cannot decide, as Linux's posix_locks_deadlock does, whether \
+                 the wait closes the cycle (EDEADLK)",
+                call.cmd(),
+                crate::record_lock_waits::MAX_UNDECIDED_TRIES
+            ),
+        };
+        tracing::warn!("[dtid {waiter}] refused by name: {reason}");
+        self.refuse_unserviceable_operation_because(guest, Sysno::fcntl, Errno::EOPNOTSUPP, &reason)
+            .await
+            .map(|_| ())
+    }
+
+    /// The holder `F_GETLK` (or `F_GETLK64`, for `F_SETLKW64`) names for the
+    /// lock the waiting POSIX record lock `call` asks for, in the caller's
+    /// turn (`fcntl_getlk`): the first conflicting lock Linux finds, its
+    /// owner's thread-group id as the caller's PID namespace sees it
+    /// (`locks_translate_pid`), -1 for an OFD lock and 0 for an owner that
+    /// namespace cannot see. The query reads a copy of the guest's
+    /// `struct flock` in guest stack scratch, whose borrowed bytes are put
+    /// back, so the guest's own struct is untouched; it goes through the
+    /// recorder like the tries (`hermit_record_format::event::fcntl_output`
+    /// keeps what it writes), so a replay sees the same holder.
+    async fn record_lock_holder<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Fcntl,
+    ) -> Result<crate::record_lock_waits::RecordLockHolder, Error> {
+        use reverie::syscalls::FcntlCmd;
+
+        use crate::record_lock_waits::RecordLockHolder;
+        // `struct flock` and `struct flock64` are one layout on 64-bit Linux.
+        let (lock, wide) = match call.cmd() {
+            FcntlCmd::F_SETLKW(Some(lock)) => (lock, false),
+            FcntlCmd::F_SETLKW64(Some(lock)) => (lock.cast::<libc::flock>(), true),
+            _ => return Ok(RecordLockHolder::Free),
+        };
+        // The try just read the same struct, so this read succeeds.
+        let request: libc::flock = guest.memory().read_value(lock)?;
+        let mut stack = guest.stack().await;
+        let scratch: reverie::syscalls::AddrMut<libc::flock> = stack.reserve();
+        let mut saved = [0u8; std::mem::size_of::<libc::flock>()];
+        guest
+            .memory()
+            .read_exact(scratch.cast(), &mut saved)
+            .map_err(Error::from)?;
+        let guard = stack.commit().map_err(Error::from)?;
+        guest.memory().write_value(scratch, &request)?;
+        let query = reverie::syscalls::Addr::from(scratch);
+        let query = call.with_cmd(if wide {
+            FcntlCmd::F_GETLK64(Some(query.cast()))
+        } else {
+            FcntlCmd::F_GETLK(Some(query))
+        });
+        let result = self
+            .record_or_replay_preserving_tool_errors(guest, query)
+            .await;
+        let answer: Result<libc::flock, _> = guest.memory().read_value(scratch);
+        let _ = guest.memory().write_exact(scratch.cast(), &saved);
+        drop(guard);
+        result?;
+        let answer = answer?;
+        Ok(match (i32::from(answer.l_type), answer.l_pid) {
+            (libc::F_UNLCK, _) => RecordLockHolder::Free,
+            (_, -1) => RecordLockHolder::Ofd,
+            (_, 0) => RecordLockHolder::Unseen,
+            (_, pid) => RecordLockHolder::Pid(pid),
+        })
+    }
+
+    /// A call of the caller's process that can change its record locks (a
+    /// close, `close_range`, `dup2` or `dup3`, an exec, an exit, `unshare`,
+    /// or a record lock or unlock that succeeded): every waiting request
+    /// blocked by its process may have been woken in Linux, so the records
+    /// of them are stale until their next try (`record_lock_waits`). Only
+    /// where the guest's threads are sequentialized, the one place Detcore
+    /// keeps those records ([`Self::wait_for_record_lock`]).
+    pub(crate) async fn note_record_lock_activity<G: Guest<Self>>(&self, guest: &mut G) {
+        if !self.cfg.sequentialize_threads {
+            return;
+        }
+        let thread = guest.thread_state().dettid;
+        crate::tool_global::record_lock_wait(
+            guest,
+            crate::record_lock_waits::RecordLockWaitOp::Activity { thread },
+        )
+        .await;
     }
 
     /// One try of a waiting record lock ([`Self::wait_for_record_lock`]), in

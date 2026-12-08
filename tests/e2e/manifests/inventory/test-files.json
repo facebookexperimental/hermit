@@ -2480,6 +2480,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/record_lock_deadlock.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/record_lock_deadlock.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_cycle_of_waiting_record_locks_fails_with_edeadlk_as_on_linux compiles this guest, whose processes form cycles of waiting record locks (a two-process cycle and a three-process ring with F_SETLKW, where the request that closes the cycle fails with EDEADLK, and a two-process cycle of OFD locks, which Linux never checks, ended by a timer's SIGALRM), and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/record_lock_wait.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/record_lock_wait.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_signal compiles this guest, whose processes contend for one record lock with F_SETLKW (a child waiting on its parent's lock released after a sleep, a parent waiting on a lock its child releases by exiting, a child whose SIGALRM handler lacks SA_RESTART, and one with SA_RESTART), and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."

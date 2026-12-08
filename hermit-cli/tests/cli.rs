@@ -206,6 +206,7 @@ static SIGNAL_HERMIT_TASKS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PAUSE_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGCHLD_BUSY_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RECORD_LOCK_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static RECORD_LOCK_DEADLOCK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGKILL_ROBUST_PSHARED_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GUEST_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCESS_SIGNAL_TARGET_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -3578,6 +3579,11 @@ fn sigchld_busy_sibling_guest() -> &'static Path {
 /// `tests/c/record_lock_wait.c`, built once per test process.
 fn record_lock_wait_guest() -> &'static Path {
     RECORD_LOCK_WAIT_GUEST.get_or_init(|| compile_c_guest("record_lock_wait"))
+}
+
+/// `tests/c/record_lock_deadlock.c`, built once per test process.
+fn record_lock_deadlock_guest() -> &'static Path {
+    RECORD_LOCK_DEADLOCK_GUEST.get_or_init(|| compile_c_guest("record_lock_deadlock"))
 }
 
 /// `tests/c/sigkill_robust_pshared.c`, built once per test process.
@@ -28002,6 +28008,68 @@ fn run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_sig
          2 holder exits: parent took the lock, status 0x0\n\
          3 no SA_RESTART: child Interrupted system call, 1 alarm(s), status 0x0\n\
          4 SA_RESTART: child took the lock, 1 alarm(s), status 0x0\n\
+         done\n"
+    );
+}
+
+/// tests/c/record_lock_deadlock.c: cycles of waiting record locks where
+/// Detcore serializes the guest's threads, decided as Linux's
+/// `posix_locks_deadlock` decides them (`Detcore::record_lock_deadlock_check`,
+/// `record_lock_waits`): in a two-process cycle the second request fails with
+/// EDEADLK and the first waiter takes its lock once the second lets its byte
+/// go; in a three-process ring only the request that closes the ring fails;
+/// and an OFD cycle is never checked, so the parent's wait goes on until a
+/// timer's SIGALRM, whose handler lacks SA_RESTART, ends it with EINTR. A
+/// strict verify run must reach bitwise parity with INFO messages compared
+/// and print what Linux prints.
+#[test]
+fn run_ptrace_a_cycle_of_waiting_record_locks_fails_with_edeadlk_as_on_linux() {
+    let _guard = hermit_run_guard();
+    let guest = record_lock_deadlock_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let lock_directory = directory.path().join("locks");
+    fs::create_dir_all(&lock_directory).expect("failed to create the lock directory");
+    let lock_directory_arg = lock_directory
+        .to_str()
+        .expect("lock directory path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+        lock_directory_arg,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+    assert_eq!(
+        stdout(&output),
+        "1 two-process cycle: parent Resource deadlock avoided, child took the lock, \
+         status 0x0\n\
+         2 three-process cycle: parent Resource deadlock avoided, first child took the lock, \
+         second child took the lock, status 0x0 0x0\n\
+         3 OFD cycle: parent Interrupted system call, 1 alarm(s), child took the lock, \
+         status 0x0\n\
          done\n"
     );
 }

@@ -6800,6 +6800,47 @@ impl Scheduler {
         self.thread_tree.granted_exits.contains(&detpid)
     }
 
+    /// What blocks `caller`'s waiting POSIX record lock, from the holder
+    /// `F_GETLK` named for the same lock in `caller`'s turn
+    /// (`record_lock_waits`). `F_GETLK` reports the holder's thread-group id
+    /// in the caller's PID namespace (`locks_translate_pid`): a pid that
+    /// names no guest task there is a holder outside the guest, and so is an
+    /// unseen holder (0) of a caller in the container's own namespace, where
+    /// every guest process is visible. An unseen holder of a nested caller,
+    /// or a caller whose pids could not be recorded, may be a guest process
+    /// of an outer namespace.
+    pub(crate) fn record_lock_blocker(
+        &self,
+        caller: DetTid,
+        holder: crate::record_lock_waits::RecordLockHolder,
+    ) -> crate::record_lock_waits::Blocker {
+        use pid_namespaces::GuestPidAnswer;
+
+        use crate::record_lock_waits::Blocker;
+        use crate::record_lock_waits::RecordLockHolder;
+        let nested = self
+            .thread_tree
+            .pid_namespaces
+            .namespace_of(caller)
+            .is_some();
+        match holder {
+            RecordLockHolder::Ofd | RecordLockHolder::Free => Blocker::Outside,
+            RecordLockHolder::Unseen if nested => Blocker::Unknown,
+            RecordLockHolder::Unseen => Blocker::Outside,
+            RecordLockHolder::Pid(pid) if pid <= 0 => Blocker::Outside,
+            RecordLockHolder::Pid(pid) => {
+                match self.thread_tree.pid_namespaces.resolve_for(caller, pid) {
+                    GuestPidAnswer::Task { task, .. } => match self.thread_tree.process_of(task) {
+                        Some(process) => Blocker::Process(process),
+                        None => Blocker::Outside,
+                    },
+                    GuestPidAnswer::NoSuchPid => Blocker::Outside,
+                    GuestPidAnswer::Untranslatable(_) => Blocker::Unknown,
+                }
+            }
+        }
+    }
+
     /// Every process whose exit the scheduler granted and whose parent has
     /// not reaped it, in order: the exits the schedule has fixed whose host
     /// teardown may still be under way (a reaped one's is done, since Linux

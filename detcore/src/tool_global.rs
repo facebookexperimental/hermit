@@ -1500,6 +1500,9 @@ pub struct GlobalState {
     /// so that `/proc/locks` keeps exactly the guest's own rows
     /// (`procfs::locks::LockLedger`). Locked after `sched`, never before it.
     lock_ledger: Mutex<crate::procfs::locks::LockLedger>,
+    /// The guest's waiting POSIX record-lock requests, for Linux's deadlock
+    /// check (`record_lock_waits`). Locked after `sched`, never before it.
+    record_lock_waits: Mutex<crate::record_lock_waits::RecordLockWaits>,
     /// The descriptor table each guest thread holds, as the thread last named
     /// it (`GlobalRequest::HoldTable`, `Detcore::name_table_for_death`): at its
     /// start, and after an exec gave it a new one; forgotten when the thread
@@ -2237,6 +2240,7 @@ impl GlobalState {
             exec_images: process_exit_cleanup.exec_images,
             process_auxv: process_exit_cleanup.process_auxv,
             lock_ledger: Mutex::new(Default::default()),
+            record_lock_waits: Mutex::new(Default::default()),
             held_tables: Mutex::new(BTreeMap::new()),
             root_dettid: OnceLock::new(),
             root_image_marked: AtomicBool::new(false),
@@ -3961,6 +3965,37 @@ impl GlobalState {
     /// refused (`procfs::locks::LockLedger::refuse`), as it could show a lock
     /// Linux has released. Only where tables go at their last holder's exit
     /// (`scm_rights::releases_tables_at_exits`).
+    /// Apply a change to the guest's waiting POSIX record-lock requests
+    /// (`GlobalRequest::RecordLockWait`): resolve the threads to their
+    /// processes, the requests' owners, and the holder `F_GETLK` named to the
+    /// process it is (`Scheduler::record_lock_blocker`), then walk or update
+    /// the requests (`record_lock_waits::RecordLockWaits`). The scheduler is
+    /// locked before the requests.
+    fn record_lock_wait(
+        &self,
+        op: crate::record_lock_waits::RecordLockWaitOp,
+    ) -> crate::record_lock_waits::Verdict {
+        use crate::record_lock_waits::RecordLockWaitOp;
+        use crate::record_lock_waits::Verdict;
+        let sched = self.sched.lock().unwrap();
+        let process_of = |thread: DetTid| sched.thread_tree.process_of(thread).unwrap_or(thread);
+        let mut waits = self.record_lock_waits.lock().unwrap();
+        match op {
+            RecordLockWaitOp::Blocked { waiter, holder } => {
+                let blocker = sched.record_lock_blocker(waiter, holder);
+                waits.blocked(waiter, process_of(waiter), blocker)
+            }
+            RecordLockWaitOp::Ended { waiter, took } => {
+                waits.ended(waiter, process_of(waiter), took);
+                Verdict::Noted
+            }
+            RecordLockWaitOp::Activity { thread } => {
+                waits.note_activity(process_of(thread));
+                Verdict::Noted
+            }
+        }
+    }
+
     fn release_tables_at_death(&self, death: crate::scheduler::signal_control::SignalDeath) {
         use crate::syscalls::scm_rights;
         use crate::tool_local::TableAtDeath;
@@ -4513,6 +4548,15 @@ impl GlobalState {
                 .unwrap()
                 .flock_teardown_pending(&granted);
             return (None, R::ExitTeardownsPending(pending));
+        }
+        // A change to the waiting POSIX record-lock requests
+        // (`Detcore::wait_for_record_lock`, `record_lock_waits`): answered
+        // here for the same reason as the queries above. It changes only the
+        // requests, from facts of the sender's own turn, and its answer
+        // carries no time back. The scheduler is locked first, then the
+        // requests.
+        if let GlobalRequest::RecordLockWait(op) = request {
+            return (None, R::RecordLockWait(self.record_lock_wait(op)));
         }
         // A SIGALRM ledger control message: like the messages above, it
         // carries no logical time and its answer carries none back. It reads
@@ -5579,6 +5623,11 @@ impl GlobalState {
                     .lock()
                     .unwrap()
                     .remove(&deregistration.dettid);
+                // Nor any waiting record-lock request.
+                self.record_lock_waits
+                    .lock()
+                    .unwrap()
+                    .forget_thread(deregistration.dettid);
                 self.guest_mounts
                     .lock()
                     .unwrap()
@@ -6802,6 +6851,9 @@ impl GlobalState {
             }
             GlobalRequest::ExitTeardownsPending => {
                 unreachable!("an exit teardown query is answered before clock accounting")
+            }
+            GlobalRequest::RecordLockWait(_) => {
+                unreachable!("a record-lock wait change is answered before clock accounting")
             }
             GlobalRequest::FlockHeldBy(open_file) => {
                 let sched = self.lock_rpc_scheduler(false).await;
@@ -9281,8 +9333,9 @@ pub enum SignalScope {
 /// adds `RecordProcfsInstance` and `ProcfsInstanceTask`, the PID namespace a
 /// guest-mounted procfs instance numbers tasks in. 72 adds
 /// `ExitTeardownsPending`, which a waiting record lock's try asks before it
-/// is made. 72 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 72;
+/// is made. 73 adds `RecordLockWait`, the waiting POSIX record locks kept for
+/// Linux's deadlock check. 73 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 73;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10415,6 +10468,9 @@ pub enum GlobalRequest {
     /// waiting record lock's try (`Detcore::record_lock_attempt`). Appended
     /// last.
     ExitTeardownsPending,
+    /// A change to the guest's waiting POSIX record-lock requests, for
+    /// Linux's deadlock check (`record_lock_waits`). Appended last.
+    RecordLockWait(crate::record_lock_waits::RecordLockWaitOp),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10901,6 +10957,8 @@ pub enum GlobalResponse {
     ProcfsInstanceTask(Option<DetTid>),
     /// The answer to `GlobalRequest::ExitTeardownsPending`. Appended last.
     ExitTeardownsPending(bool),
+    /// The answer to `GlobalRequest::RecordLockWait`. Appended last.
+    RecordLockWait(crate::record_lock_waits::Verdict),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -15230,6 +15288,26 @@ where
         .1
     {
         GlobalResponse::ExitTeardownsPending(pending) => pending,
+        _ => unreachable!(),
+    }
+}
+
+/// Apply `op` to the guest's waiting POSIX record-lock requests
+/// (`GlobalRequest::RecordLockWait`, `record_lock_waits`). The change carries
+/// no logical time.
+pub(crate) async fn record_lock_wait<G, T>(
+    guest: &mut G,
+    op: crate::record_lock_waits::RecordLockWaitOp,
+) -> crate::record_lock_waits::Verdict
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::RecordLockWait(op))
+        .await
+        .1
+    {
+        GlobalResponse::RecordLockWait(verdict) => verdict,
         _ => unreachable!(),
     }
 }
