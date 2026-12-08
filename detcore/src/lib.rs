@@ -7963,6 +7963,30 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // state, and is identical across --verify and record/replay. These
                 // are untyped (Syscall::Other) in the pinned Reverie, so dispatch on
                 // the Sysno before the typed match below.
+                // Namespace, mount, root-change and UTS-name operations Detcore
+                // does not model yet are refused BY NAME (the call, its decoded
+                // flags and path operands): the run stops under the default
+                // fail-closed policy, and with --allow-unsupported-syscalls the
+                // name is logged and the guest receives EPERM
+                // (`syscalls::namespace_refusal`; docs/ARCHITECTURE.md
+                // principle 6). Ahead of the privileged-admin and
+                // mount-namespace arms below, which would answer a bare EPERM.
+                SyscallClassification::Determinized
+                    if crate::syscalls::namespace_refusal::is_named_namespace_refusal(
+                        call.number(),
+                    ) =>
+                {
+                    self.refuse_namespace_operation(guest, call).await
+                }
+                // The new mount API answers ENOSYS, what a kernel without it
+                // returns, so util-linux and crun fall back to mount(2), whose
+                // refusal is named above (the 2026-11-19 guest-mounts design,
+                // step M1).
+                SyscallClassification::Determinized
+                    if crate::syscalls::namespace_refusal::is_new_mount_api(call.number()) =>
+                {
+                    Err(Error::Errno(Errno::ENOSYS))
+                }
                 SyscallClassification::Determinized
                     if is_privileged_admin_refused_syscall(call.number()) =>
                 {
@@ -8018,9 +8042,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     match unshare_answer(args.arg0 as u64) {
                         UnshareAnswer::NoOp => Ok(0),
                         UnshareAnswer::Invalid => Err(Error::Errno(Errno::EINVAL)),
+                        // Refused by name (`syscalls::namespace_refusal`).
                         UnshareAnswer::Refused => {
-                            syscall_histogram::mark_refused::<T, _>(guest);
-                            Err(Error::Errno(Errno::EPERM))
+                            self.refuse_namespace_operation(guest, call).await
                         }
                     }
                 }
