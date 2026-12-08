@@ -55,6 +55,7 @@ use crate::guest_mounts::MountRpc;
 use crate::guest_mounts::Outcome;
 use crate::guest_mounts::WireFact;
 use crate::guest_mounts::WireFileType;
+use crate::procfs_inode;
 use crate::record_or_replay::RecordOrReplay;
 use crate::tool_local::Detcore;
 use crate::types::DetTid;
@@ -177,6 +178,124 @@ where
         Some(refusal) => Err(PerformerFailure::Declined(call, refusal.diagnostic)),
         None => Ok(Err(errno)),
     }
+}
+
+/// The operand an identification names that the Linux provider declined
+/// because its path reached procfs (`UnsupportedOperation::Procfs`), built
+/// from the object the provider names (`reverie::RefusedObject`). It is
+/// built only for the root of a mount of the run's own procfs (`run_procfs`,
+/// `procfs_inode::run_procfs_device`), which Detcore serves as `/proc`
+/// whatever mount it is reached through (`descriptor_directory`). A bind of
+/// it is then the run's procfs again, as on Linux, where the provider
+/// exposes none of its own. Such an operand needs no path: `identify` names
+/// every mount root "/", and the model finds it by its mount alone. Any other
+/// declined lookup, below a mount's root or on another procfs, is refused by
+/// name, as before.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-slice-A): a mount operand on the run's
+// own procfs, identified from the provider's refusal.
+fn served_procfs_root(
+    refusal: &reverie::UnsupportedRefusal,
+    run_procfs: Option<u64>,
+    follow: bool,
+) -> Option<WireFact> {
+    if refusal.operation != reverie::UnsupportedOperation::Procfs {
+        return None;
+    }
+    let object = refusal.object?;
+    if run_procfs != Some(object.device) || !object.mount_root {
+        return None;
+    }
+    let file_type = WireFileType::from_mode(object.mode);
+    Some(WireFact {
+        kernel_mount_id: object.mount_id?,
+        path: b"/".to_vec(),
+        file_type,
+        is_mount_root: true,
+        final_is_symlink: !follow && file_type == WireFileType::Symlink,
+    })
+}
+
+/// The operand at the absolute guest path `path`, followed where `follow`
+/// says so, as Detcore's own lookup finds it in the guest's mount namespace
+/// and root, which it shares (`rendered_procfs::GuestProcfs`): only where
+/// that is `object`, the object the provider named, on its device, of its
+/// type, and reached on its mount. The operand's path is the one the kernel
+/// names for that object there, from the root (`/proc/thread-self/fd`). A
+/// lookup that finds another object, which a change between the provider's
+/// lookup and this one or a root this view does not share would give,
+/// yields `None`.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-slice-A): a mount operand on the run's
+// own procfs, found again in the tool's view.
+fn procfs_object_in_tool_view(
+    path: &std::path::Path,
+    follow: bool,
+    object: &reverie::RefusedObject,
+) -> Option<WireFact> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let nofollow = if follow { 0 } else { libc::O_NOFOLLOW };
+    // SAFETY: a NUL-terminated path; the result is checked and owned below.
+    let fd = crate::util::raw_result(unsafe {
+        crate::util::raw_syscall(
+            libc::SYS_openat,
+            [
+                libc::AT_FDCWD as u64,
+                name.as_ptr() as u64,
+                (libc::O_PATH | libc::O_CLOEXEC | nofollow) as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    })
+    .ok()? as i32;
+    // SAFETY: a descriptor the open just made, owned from here on.
+    let held = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    let mut status = [0_u8; 256];
+    // SAFETY: statx of the descriptor itself into a buffer of a statx's size.
+    crate::util::raw_result(unsafe {
+        crate::util::raw_syscall(
+            libc::SYS_statx,
+            [
+                fd as u64,
+                c"".as_ptr() as u64,
+                libc::AT_EMPTY_PATH as u64,
+                u64::from(STATX_TYPE | STATX_MNT_ID_UNIQUE),
+                status.as_mut_ptr() as u64,
+                0,
+            ],
+        )
+    })
+    .ok()?;
+    let returned = le_u32(&status, 0);
+    let mode = u32::from(u16::from_le_bytes([status[28], status[29]]));
+    let device = libc::makedev(le_u32(&status, 136), le_u32(&status, 140));
+    let mount_id = le_u64(&status, 144);
+    let mount_root = le_u64(&status, 8) & STATX_ATTR_MOUNT_ROOT != 0;
+    if returned & STATX_MNT_ID_UNIQUE == 0
+        || object.mount_id != Some(mount_id)
+        || object.device != device
+        || object.mode & libc::S_IFMT != mode & libc::S_IFMT
+        || object.mount_root != mount_root
+    {
+        return None;
+    }
+    let link = crate::host_fs::read_link(format!("/proc/thread-self/fd/{fd}")).ok()?;
+    drop(held);
+    let file_type = WireFileType::from_mode(mode);
+    Some(WireFact {
+        kernel_mount_id: mount_id,
+        path: if mount_root {
+            b"/".to_vec()
+        } else {
+            link.as_os_str().as_bytes().to_vec()
+        },
+        file_type,
+        is_mount_root: mount_root,
+        final_is_symlink: !follow && file_type == WireFileType::Symlink,
+    })
 }
 
 /// The failure of injected call `call`: unimplemented on `ENOSYS`, else
@@ -599,7 +718,28 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             Ok(_) => {}
             Err(Errno::ENOSYS) => return Err(PerformerFailure::Unimplemented("statx")),
-            Err(errno) => return lookup_error(guest, "statx", errno),
+            Err(errno) => {
+                let refusal = guest
+                    .take_unsupported_refusal()
+                    .filter(|refusal| refusal.errno == errno);
+                return match refusal {
+                    Some(refusal) => {
+                        let served =
+                            served_procfs_root(&refusal, procfs_inode::run_procfs_device(), follow)
+                                .or_else(|| {
+                                    self.served_procfs_operand(guest, path, follow, &refusal)
+                                });
+                        match served {
+                            Some(fact) => {
+                                procfs_inode::note_procfs_bind_operand();
+                                Ok(Ok(fact))
+                            }
+                            None => Err(PerformerFailure::Declined("statx", refusal.diagnostic)),
+                        }
+                    }
+                    None => Ok(Err(errno)),
+                };
+            }
         }
         let mut stx = [0_u8; 256];
         guest
@@ -635,6 +775,43 @@ impl<T: RecordOrReplay> Detcore<T> {
             is_mount_root,
             final_is_symlink: !follow && file_type == WireFileType::Symlink,
         }))
+    }
+
+    /// The operand a declined identification names below the root of a
+    /// mount of the run's own procfs ([`served_procfs_root`] takes a mount's
+    /// root): the provider names the object (`reverie::RefusedObject`), and
+    /// Detcore finds it again in its own view of the guest's mount namespace
+    /// and root, which it shares (`rendered_procfs::GuestProcfs`), at the
+    /// guest's path made absolute (`Detcore::observed_path`). The object found
+    /// must be the named one, on its device and reached on its mount
+    /// ([`procfs_object_in_tool_view`]), and the path the kernel names for
+    /// it there is the operand's. `None`, so a refusal by name, for any
+    /// other refusal, an object on another procfs, a path Detcore cannot make
+    /// absolute, and a caller that changed its root with `chroot`.
+    fn served_procfs_operand<G: Guest<Self>>(
+        &self,
+        guest: &G,
+        path: usize,
+        follow: bool,
+        refusal: &reverie::UnsupportedRefusal,
+    ) -> Option<WireFact> {
+        if refusal.operation != reverie::UnsupportedOperation::Procfs || !self.renders_procfs(guest)
+        {
+            return None;
+        }
+        use reverie::syscalls::ReadAddr;
+        let object = refusal.object?;
+        if procfs_inode::run_procfs_device() != Some(object.device) {
+            return None;
+        }
+        let spelled: std::path::PathBuf =
+            reverie::syscalls::PathPtr::from_ptr(path as *const libc::c_char)?
+                .read(&guest.memory())
+                .ok()?;
+        let absolute = Self::observed_path(guest, libc::AT_FDCWD, &spelled)
+            .ok()
+            .filter(|absolute| absolute.is_absolute())?;
+        procfs_object_in_tool_view(&absolute, follow, &object)
     }
 
     /// The absolute path, from the caller's root, the kernel names for the
@@ -740,12 +917,25 @@ impl<T: RecordOrReplay> Detcore<T> {
         walked
     }
 
+    /// The path the kernel names for the caller's descriptor `fd`. Where
+    /// Detcore reads the caller's links from the backend's `link_path` fact
+    /// (`Detcore::own_descriptor_link_from_fact`, KVM), it comes from that
+    /// fact: an injected read of `/proc/self/fd/<fd>` would reach the
+    /// backend's own `/proc` there, not the guest's. Elsewhere it comes
+    /// from that injected read.
     async fn descriptor_link<G: Guest<Self>>(
         &self,
         guest: &mut G,
         scratch: &Scratch,
         fd: usize,
     ) -> Result<Vec<u8>, PerformerFailure> {
+        if let Some(fact) = Self::own_descriptor_link_from_fact(guest, fd as i32) {
+            return fact.ok_or_else(|| {
+                PerformerFailure::Other(
+                    "the backend names no path for an operand's descriptor".to_owned(),
+                )
+            });
+        }
         let name = CString::new(format!("/proc/self/fd/{fd}")).expect("no NUL");
         guest
             .memory()
@@ -3495,6 +3685,138 @@ mod tests {
         }
         fn take_unsupported_refusal(&mut self) -> Option<reverie::UnsupportedRefusal> {
             self.refusal.take()
+        }
+    }
+
+    /// An operand on procfs is found again in the tool's own view only as the
+    /// object the provider named. In this test's own view, `/proc/sys` is
+    /// found below the root of `/proc`'s mount with the path the kernel names
+    /// for it, and `/proc` as that mount's root. A different mount, device,
+    /// type or root flag in the named object finds nothing.
+    #[test]
+    fn a_procfs_operand_is_found_again_only_as_the_named_object() {
+        let named = |path: &std::ffi::CStr| {
+            let mut status = std::mem::MaybeUninit::<libc::statx>::zeroed();
+            // SAFETY: a NUL-terminated path and one writable statx, read only
+            // on success.
+            let result = unsafe {
+                libc::statx(
+                    libc::AT_FDCWD,
+                    path.as_ptr(),
+                    0,
+                    libc::STATX_TYPE | libc::STATX_MNT_ID_UNIQUE,
+                    status.as_mut_ptr(),
+                )
+            };
+            assert_eq!(result, 0);
+            // SAFETY: statx succeeded.
+            let status = unsafe { status.assume_init() };
+            reverie::RefusedObject::new(
+                libc::makedev(status.stx_dev_major, status.stx_dev_minor),
+                u32::from(status.stx_mode),
+                Some(status.stx_mnt_id),
+                status.stx_attributes & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0,
+            )
+        };
+        let sys = named(c"/proc/sys");
+        let fact = procfs_object_in_tool_view(std::path::Path::new("/proc/sys"), true, &sys)
+            .expect("/proc/sys is the named object");
+        assert_eq!(fact.kernel_mount_id, sys.mount_id.unwrap());
+        assert_eq!(fact.path, b"/proc/sys".to_vec());
+        assert_eq!(fact.file_type, WireFileType::Directory);
+        assert!(!fact.is_mount_root);
+        let proc_root = named(c"/proc");
+        let fact = procfs_object_in_tool_view(std::path::Path::new("/proc"), true, &proc_root)
+            .expect("/proc is the named object");
+        assert!(fact.is_mount_root);
+        assert_eq!(fact.path, b"/".to_vec());
+        let other = |device, mode, mount_id, mount_root| {
+            reverie::RefusedObject::new(device, mode, mount_id, mount_root)
+        };
+        for object in [
+            other(sys.device, sys.mode, Some(sys.mount_id.unwrap() + 1), false),
+            other(sys.device + 1, sys.mode, sys.mount_id, false),
+            other(sys.device, libc::S_IFREG | 0o444, sys.mount_id, false),
+            other(sys.device, sys.mode, sys.mount_id, true),
+            other(sys.device, sys.mode, None, false),
+        ] {
+            assert_eq!(
+                procfs_object_in_tool_view(std::path::Path::new("/proc/sys"), true, &object),
+                None,
+                "{object:?}"
+            );
+        }
+    }
+
+    /// A declined operand that is the root of a mount of the run's own
+    /// procfs is identified from the object the provider's refusal names:
+    /// its mount, its type, the root of that mount, and no path. Every
+    /// other declined operand is not, and is refused by name: one below a
+    /// mount's root, one on another procfs instance, one whose mount the
+    /// provider could not name, one with no object named, and a refusal of
+    /// another operation.
+    #[test]
+    fn a_declined_operand_at_the_root_of_the_runs_procfs_is_identified() {
+        const RUN_PROCFS: u64 = 0x16;
+        let declined = |operation, object| {
+            let refusal = reverie::UnsupportedRefusal::new(
+                operation,
+                Errno::EACCES,
+                "the provider's diagnostic",
+            );
+            match object {
+                Some(object) => refusal.with_object(object),
+                None => refusal,
+            }
+        };
+        let object = |device, mount_id, mount_root| {
+            Some(reverie::RefusedObject::new(
+                device,
+                libc::S_IFDIR | 0o555,
+                mount_id,
+                mount_root,
+            ))
+        };
+        let procfs = reverie::UnsupportedOperation::Procfs;
+        let fact = served_procfs_root(
+            &declined(procfs, object(RUN_PROCFS, Some(41), true)),
+            Some(RUN_PROCFS),
+            true,
+        )
+        .expect("the root of the run's procfs is identified");
+        assert_eq!(fact.kernel_mount_id, 41);
+        assert_eq!(fact.path, b"/".to_vec());
+        assert_eq!(fact.file_type, WireFileType::Directory);
+        assert!(fact.is_mount_root);
+        assert!(!fact.final_is_symlink);
+        for (refusal, run_procfs) in [
+            (
+                declined(procfs, object(RUN_PROCFS, Some(41), false)),
+                Some(RUN_PROCFS),
+            ),
+            (
+                declined(procfs, object(0x17, Some(41), true)),
+                Some(RUN_PROCFS),
+            ),
+            (declined(procfs, object(RUN_PROCFS, Some(41), true)), None),
+            (
+                declined(procfs, object(RUN_PROCFS, None, true)),
+                Some(RUN_PROCFS),
+            ),
+            (declined(procfs, None), Some(RUN_PROCFS)),
+            (
+                declined(
+                    reverie::UnsupportedOperation::ChangedRoot,
+                    object(RUN_PROCFS, Some(41), true),
+                ),
+                Some(RUN_PROCFS),
+            ),
+        ] {
+            assert_eq!(
+                served_procfs_root(&refusal, run_procfs, true),
+                None,
+                "{refusal:?} with the run's procfs {run_procfs:?}"
+            );
         }
     }
 

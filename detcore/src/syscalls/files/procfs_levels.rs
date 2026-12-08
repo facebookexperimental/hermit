@@ -1020,6 +1020,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         else {
             return Decision::default();
         };
+        // A path through a bind of the run's procfs the guest made is judged
+        // as its `/proc` spelling, and an omitted name there is dashed in that
+        // spelling, which the kernel answers as it answers at `/proc`.
+        let observed = match root {
+            None => crate::procfs_inode::respelled_below_procfs_bind(&observed).unwrap_or(observed),
+            Some(_) => observed,
+        };
         // The path Linux's walk reaches: through the caller's descriptor
         // links to the `/proc` directories Detcore serves on placeholders,
         // and back through `..` over the directories every procfs has, so

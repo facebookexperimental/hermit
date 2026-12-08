@@ -10074,7 +10074,7 @@ fn signal_ends_thread_group(status: &ExitStatus) -> bool {
 /// `/proc` that Detcore does not serve, each a known gap with its own issue
 /// (`chdir("/proc/sys")` is EACCES on KVM,
 /// <https://github.com/rrnewton/hermit/issues/5062>). A refusal that names
-/// no device keeps the backend's answer too, as Detcore cannot tell which
+/// no object keeps the backend's answer too, as Detcore cannot tell which
 /// procfs it reached.
 fn claims_backend_refusal(
     refusal: &reverie::UnsupportedRefusal,
@@ -10084,8 +10084,8 @@ fn claims_backend_refusal(
     let claimed = match refusal.operation {
         reverie::UnsupportedOperation::ChangedRoot => true,
         reverie::UnsupportedOperation::Procfs => refusal
-            .object_device
-            .is_some_and(|reached| run_procfs != Some(reached)),
+            .object
+            .is_some_and(|reached| run_procfs != Some(reached.device)),
         _ => false,
     };
     claimed && matches!(result, Err(Error::Errno(errno)) if *errno == refusal.errno)
@@ -10130,11 +10130,18 @@ mod backend_refusal_claim_tests {
     /// A procfs refusal is claimed only on another procfs instance than the
     /// run's own, and only when the call ended with its errno. On the run's
     /// own procfs (its binds and namespace copies have its device), or with
-    /// no device named, the backend's answer stands.
+    /// no object named, the backend's answer stands.
     #[test]
     fn a_procfs_refusal_is_claimed_only_on_another_instance() {
         let procfs = refusal(reverie::UnsupportedOperation::Procfs);
-        let on = |device| procfs.with_object_device(device);
+        let on = |device| {
+            procfs.with_object(reverie::RefusedObject::new(
+                device,
+                libc::S_IFDIR | 0o555,
+                Some(7),
+                false,
+            ))
+        };
         assert!(claims_backend_refusal(
             &on(0x9a),
             &eacces(),

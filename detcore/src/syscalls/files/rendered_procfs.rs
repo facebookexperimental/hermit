@@ -2777,6 +2777,10 @@ impl<T: RecordOrReplay> Detcore<T> {
         if !self.renders_procfs(guest) {
             return Ok(None);
         }
+        // A path through a bind of the run's procfs the guest made is the
+        // file its `/proc` spelling names.
+        let respelled = crate::procfs_inode::respelled_below_procfs_bind(path);
+        let path = respelled.as_deref().unwrap_or(path);
         let resolved;
         // A spelling that goes on past `/proc/locks` or an fdinfo, which
         // Linux's walk refuses once it has found the file.

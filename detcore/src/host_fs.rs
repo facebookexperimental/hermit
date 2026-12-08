@@ -519,6 +519,16 @@ mod tests {
             "a mount point as the calling thread resolves it",
         ),
         (
+            "procfs_inode.rs",
+            "kernel_stat_followed",
+            "GuestProcfs: a guest path in the guest's view",
+        ),
+        (
+            "syscalls/guest_mounts.rs",
+            "procfs_object_in_tool_view",
+            "GuestProcfs: a mount operand in the guest's view",
+        ),
+        (
             "secure_exec.rs",
             "set_id_image",
             "the image in the tool's view",

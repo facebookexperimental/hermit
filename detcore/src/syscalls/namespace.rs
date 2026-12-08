@@ -2636,6 +2636,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             return answer;
         }
+        // A link through a bind of the run's procfs the guest made reads as
+        // its `/proc` spelling.
+        let path = if self.renders_procfs(guest) {
+            crate::procfs_inode::respelled_below_procfs_bind(&path).unwrap_or(path)
+        } else {
+            path
+        };
         if let Some(result) = self
             .readlink_own_task_link(
                 guest,
@@ -2872,6 +2879,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
         let observed_path = if below_directory {
             self.procfs_spelling_at(guest, call.dirfd(), &path).await?
+        } else if self.renders_procfs(guest)
+            && let Some(respelled) = crate::procfs_inode::respelled_below_procfs_bind(&lexical)
+        {
+            // A link through a bind of the run's procfs the guest made reads
+            // as its `/proc` spelling.
+            respelled
         } else {
             lexical.clone()
         };

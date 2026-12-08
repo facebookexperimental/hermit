@@ -6818,7 +6818,15 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         }
         Self::prepare_guest_cwd(guest, dirfd, path).await;
-        Self::observed_path(guest, dirfd, path)
+        let observed = Self::observed_path(guest, dirfd, path)?;
+        // A path through a bind of the run's procfs the guest made is
+        // decided about as its `/proc` spelling.
+        if self.renders_procfs(guest)
+            && let Some(respelled) = crate::procfs_inode::respelled_below_procfs_bind(&observed)
+        {
+            return Ok(respelled);
+        }
+        Ok(observed)
     }
 
     /// The pid and tid, as `/proc` spells them, of the task a `self` or

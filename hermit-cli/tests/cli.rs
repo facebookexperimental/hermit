@@ -16785,22 +16785,111 @@ fn run_ptrace_guest_ipc_and_cgroup_namespaces() {
     run_guest_ipc_and_cgroup_namespaces("--backend=ptrace");
 }
 
-/// A bind of procfs (`mount --rbind /proc DIR`, as buildah binds `/proc`
-/// into a build container) on KVM, where the guest's `/proc` is synthesized
-/// and the Linux provider exposes no procfs file system, is refused by name:
-/// the provider's EACCES for the mount model's lookup of `/proc` is never
-/// handed to the guest as Linux's answer. On ptrace, the reference, the bind
-/// succeeds, as on Linux.
+/// A bind of `/proc` (`mount --rbind /proc DIR`, as buildah binds `/proc`
+/// into a build container) is `/proc`, on KVM as on Linux, and so is a
+/// read-only bind of a directory below it onto itself (buildah's read-only
+/// paths). On KVM the guest's `/proc` is synthesized and the Linux provider
+/// exposes no procfs file system. So the mount model identifies an operand
+/// on the run's own procfs from the object the provider's refusal names: a
+/// mount's root by that alone (`served_procfs_root`), and an object below
+/// one found again as that object in Detcore's view of the guest's
+/// namespace (`procfs_object_in_tool_view`). Through the bind the guest
+/// finds `/proc/sys`'s inode and lists its own descriptor directory.
+/// Linux's lines on each backend, at L2. Before this, KVM refused the bind
+/// by name (exit 122). The files Detcore renders read through the bind on
+/// KVM too ([`run_kvm_files_read_through_a_bind_of_procfs_as_at_proc`]).
+fn run_guest_bind_of_procfs(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        mkdir -p /tmp/pb/proc
+        unshare -m sh -c '
+            mount --make-rprivate /
+            mount --rbind /proc /tmp/pb/proc; echo "bind rc=$?"
+            mount --bind -o ro /tmp/pb/proc/sys /tmp/pb/proc/sys; echo "sys ro bind rc=$?"
+            [ "$(stat -c %i /proc/sys)" = "$(stat -c %i /tmp/pb/proc/sys)" ] && echo "sys: same inode"
+            ls /tmp/pb/proc/self/fd > /dev/null && echo "self/fd: listed"
+            echo "inner: done"
+        '
+        echo done
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        "bind rc=0\nsys ro bind rc=0\nsys: same inode\nself/fd: listed\ninner: done\ndone\n",
+        "{backend}"
+    );
+}
+
 #[test]
-fn run_kvm_a_bind_of_procfs_is_refused_by_name() {
-    if kvm_unavailable("run_kvm_a_bind_of_procfs_is_refused_by_name") {
+fn run_kvm_a_bind_of_procfs_reads_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_a_bind_of_procfs_reads_as_on_ptrace") {
         eprintln!("skipping the KVM procfs bind case: /dev/kvm is unavailable");
+        return;
+    }
+    run_guest_bind_of_procfs("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_a_bind_of_procfs() {
+    run_guest_bind_of_procfs("--backend=ptrace");
+}
+
+/// On KVM, the files Detcore renders read through a bind of `/proc` as they
+/// read at `/proc`: Detcore decides about every path through such a bind as
+/// its `/proc` spelling (`respelled_below_procfs_bind`). Through the bind the
+/// guest gets a served directory's listing equal to `/proc`'s, a rendered
+/// file (`uptime`), and its own `self/stat` (through the shell's own `read`,
+/// so `self` is the shell). KVM prints Linux's lines, at L2.
+///
+/// ptrace is not compared, for two known ptrace gaps that are not this
+/// change's:
+/// - its listing filter takes only a descriptor opened by a `/proc`
+///   spelling (`Detcore::modeled_directory_snapshot`), so through a bind it
+///   lists the kernel's whole directory;
+/// - it reads a procfs file reached by a spelling outside `/proc` raw, not
+///   sanitized, so this script's `self/stat` read diverges between runs
+///   (verify: the shell's 295-byte read differs).
+#[test]
+fn run_kvm_files_read_through_a_bind_of_procfs_as_at_proc() {
+    if kvm_unavailable("run_kvm_files_read_through_a_bind_of_procfs_as_at_proc") {
+        eprintln!("skipping the KVM procfs bind read case: /dev/kvm is unavailable");
         return;
     }
     let _guard = hermit_run_guard();
     let script = r#"
         mkdir -p /tmp/pb/proc
-        unshare -m sh -c 'mount --make-rprivate / && mount --rbind /proc /tmp/pb/proc; echo "rc=$?"'
+        unshare -m sh -c '
+            mount --make-rprivate /
+            mount --rbind /proc /tmp/pb/proc; echo "bind rc=$?"
+            [ "$(ls /proc/sys/kernel)" = "$(ls /tmp/pb/proc/sys/kernel)" ] && echo "sys/kernel: same listing"
+            head -c 4 /tmp/pb/proc/uptime > /dev/null && echo "uptime: read"
+            read -r pid rest < /tmp/pb/proc/self/stat; [ "$pid" = "$$" ] && echo "self/stat: own pid"
+            echo "inner: done"
+        '
+        echo done
+    "#;
+    assert_eq!(
+        run_l2_shell_script("--backend=kvm", script),
+        "bind rc=0\nsys/kernel: same listing\nuptime: read\nself/stat: own pid\ninner: done\ndone\n"
+    );
+}
+
+/// A bind of a procfs instance the guest mounted (`mount -t proc proc DIR`,
+/// then `mount --bind DIR DIR2`) on KVM is refused by name: the mount model
+/// identifies an operand on the run's own procfs only, and the new instance
+/// has a device of its own. The provider's EACCES for a lookup of DIR (the
+/// first is mount(8)'s own canonicalization of it) is named by Detcore and
+/// never handed to the guest as Linux's answer. On ptrace, the reference,
+/// the bind succeeds, as on Linux.
+#[test]
+fn run_kvm_a_bind_of_another_procfs_instance_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_a_bind_of_another_procfs_instance_is_refused_by_name") {
+        eprintln!("skipping the KVM procfs instance bind case: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let script = r#"
+        mkdir -p /tmp/np /tmp/pb
+        unshare -m sh -c 'mount --make-rprivate / && mount -t proc proc /tmp/np && mount --bind /tmp/np /tmp/pb; echo "rc=$?"'
         echo done
     "#;
     let args = |backend: &'static str| {
@@ -16828,11 +16917,13 @@ fn run_kvm_a_bind_of_procfs_is_refused_by_name() {
         "{args:?}: {}",
         stderr(&output)
     );
+    // Named at the first lookup that reaches the instance: mount(8)'s own
+    // canonicalization of DIR, before its mount call.
     assert!(
         stderr(&output).contains(
-            "the Linux provider declines statx: KVM: a lookup that reaches procfs is refused \
-             with EACCES: the guest's /proc is synthesized, and this provider exposes no procfs \
-             file system to identify, bind or mount from"
+            "refused by the backend: KVM: a lookup that reaches procfs is refused with EACCES: \
+             the guest's /proc is synthesized, and this provider exposes no procfs file system \
+             to identify, bind or mount from"
         ),
         "{}",
         stderr(&output)
