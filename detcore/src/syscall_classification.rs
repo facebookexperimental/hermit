@@ -1253,15 +1253,17 @@ pub(crate) const fn is_credential_identity_noop_syscall(sysno: Sysno) -> bool {
 /// to the host, and it is backend-independent and bitwise-identical across
 /// `--verify` and record/replay.
 ///
-/// **Semantic boundary, stated explicitly.** Detcore does not model per-file
-/// ownership, so a no-op success is not observable through a later `stat` the
-/// way a real `chown` would be. Under `--tmp=/tmp` this is invisible for the
-/// dominant case: every file the guest creates already reads back as `0:0`
-/// (the user namespace maps the caller to 0), so `chown(path, 0, 0)` agrees with
-/// the read-back exactly. It diverges only when a guest chowns to a *foreign*
-/// uid and then reads the owner back, which a single-uid container cannot
-/// represent in any case. That divergence is strictly smaller than the status
-/// quo, where the guest believes it is root and yet cannot chown at all.
+/// **The owner itself** (step M8 of the guest-mounts design): a single-uid
+/// container cannot store a foreign owner on the host filesystem, so with
+/// virtual metadata Detcore keeps the ids the call names in its own ownership
+/// table, keyed by the file's deterministic inode number, and `stat` and
+/// `statx` show them (`crate::file_owner`, `Detcore::handle_ownership_change`).
+/// The call is still never forwarded with its ids, so the host owner never
+/// changes. The predicate keeps its historical name because the generated
+/// syscall pages (`docs/syscalls/`) record the dispatch by it.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-M8): the family's ids now reach
+// Detcore's ownership table.
 pub(crate) const fn is_ownership_change_noop_syscall(sysno: Sysno) -> bool {
     match sysno {
         Sysno::fchown | Sysno::fchownat => true,

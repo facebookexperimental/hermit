@@ -494,6 +494,17 @@ mod tests {
         // and this one refuse each other. after(66); digest computed at this
         // head.
         (67, "0255b657194e77a5", "878bf500cb907b38"),
+        // Adds `ChangeFileOwner` and its response, the ownership table's
+        // change (`crate::file_owner`, step M8), and widens the
+        // `DeterminizeInode` answer with the file's owner entry. Bincode
+        // encodes both by position, so a build at 67 and this one refuse each
+        // other. after(67); digest computed at this head.
+        (68, "8a6c8fb723ef845a", "878bf500cb907b38"),
+        // GlobalRequest::UtsAuthority and UtsNames and their responses, and
+        // ProcfsKind::UtsName in the procfs open file model: the UTS
+        // namespace Detcore keeps on every backend, so a build at 68 and this
+        // one refuse each other. after(68); digest computed at this head.
+        (69, "750f6de29d923852", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
