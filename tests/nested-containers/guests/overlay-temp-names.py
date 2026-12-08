@@ -10,7 +10,10 @@
 #            (a whiteout), unmounted with umount2, then <workdir>/work listed. Overlay "b" has a
 #            work directory named "w,x y", given in the mount data with overlayfs's backslash
 #            escape, which the kernel shows octal-escaped (\134\054 and \040) in its options.
-#   live     the work directory listed while the overlay is mounted: the run stops by name.
+#   live     the work directory listed while the overlay is mounted and holds the whiteout:
+#            the run stops by name.
+#   empty    the work directory listed while the overlay is mounted, before anything made a
+#            temporary file there: the listing reveals no host name and is Linux's answer.
 #   several  a bind mount of the overlay, the overlay unmounted, then the bind: one rename, at
 #            the last unmount, when the kernel releases the superblock.
 #   detach   the overlay mounted on a tmpfs that a lazy unmount (MNT_DETACH) detaches with it.
@@ -63,6 +66,14 @@ elif case == "live":
     overlay(base)
     print("listing a mounted overlay's work directory", flush=True)
     show("a", base)
+elif case == "empty":
+    base = os.path.join(top, "a")
+    for d in ("lo", "up", "w", "m"):
+        os.makedirs(os.path.join(base, d), exist_ok=True)
+    data = f"lowerdir={base}/lo,upperdir={base}/up,workdir={base}/w"
+    check(libc.mount(b"overlay", f"{base}/m".encode(), b"overlay", ctypes.c_ulong(0), data.encode()), "mount empty")
+    show("a", base)
+    check(libc.umount2(f"{base}/m".encode(), 0), "umount empty")
 elif case == "several":
     base = os.path.join(top, "a")
     m = overlay(base)

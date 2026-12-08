@@ -209,6 +209,18 @@ impl OtherNsPlan {
 }
 
 /// The names of the kinds `flags` asks for, for a log line.
+/// The `Threads:` count of the `/proc/<pid>/status` file at `path`, or why
+/// it cannot be read.
+fn kernel_thread_count(path: &str) -> Result<u64, String> {
+    // A host path (`crate::host_fs`): the caller's own process in host procfs.
+    let status = crate::host_fs::read_to_string(path).map_err(|error| error.to_string())?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"))
+        .and_then(|count| count.trim().parse::<u64>().ok())
+        .ok_or_else(|| "it has no Threads: count".to_owned())
+}
+
 fn kinds_named(flags: u64) -> String {
     crate::scheduler::other_namespaces::NamespaceKind::of_flags(flags)
         .iter()
@@ -324,7 +336,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // namespace, which the schedule's record already passed: let it catch
         // up with every thread exit the schedule granted first.
         if new_user {
-            self.await_kernel_thread_group(guest).await;
+            self.await_kernel_thread_group(guest).await?;
         }
         let plan = OtherNsPlan {
             flags: flags & OTHER_NAMESPACE_FLAGS,
@@ -462,11 +474,11 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// process holds too is refused: each thread's record of its process's
     /// table (`ThreadState::process_files`) would go on naming the table those
     /// threads keep, while Linux's `/proc/<pid>/fd` shows the leader's copy.
-    /// The holders guest calls counted can still name threads that exited (a
-    /// thread's exit leaves the table only where the run pairs `AF_UNIX`
-    /// sockets, `Detcore::release_table_at_exit`), so a live other thread is
-    /// asked of the schedule (`Scheduler::unshare_task_check` with
-    /// `CLONE_THREAD`), as `check_unshare_flags` asks it.
+    /// The holders guest calls counted leave at every exit and exec Detcore
+    /// handles (`Detcore::release_table_at_exit`), but could still name a
+    /// thread that ended without one, so a live other thread is asked of the
+    /// schedule (`Scheduler::unshare_task_check` with `CLONE_THREAD`), as
+    /// `check_unshare_flags` asks it.
     pub(crate) async fn leader_table_unshare_refusal<G: Guest<Self>>(
         guest: &mut G,
     ) -> Option<String> {
@@ -504,32 +516,31 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// thread runs meanwhile, so the host decides only how long the turn
     /// lasts. Only where guest task IDs name host tasks the tool can read;
     /// for at most `flock_model::TEARDOWN_BACKSTOP`, then a determinism loss
-    /// by name.
-    async fn await_kernel_thread_group<G: Guest<Self>>(&self, guest: &mut G) {
+    /// by name. A count it cannot read is a named refusal of the call
+    /// (`EPERM` with `--allow-unsupported-syscalls`), never a guess that the
+    /// kernel counts the caller alone.
+    async fn await_kernel_thread_group<G: Guest<Self>>(&self, guest: &mut G) -> Result<(), Error> {
         let backend = &self.cfg.backend;
         if !crate::procfs_inode::guest_tids_name_host_tasks(backend, None) {
-            return;
+            return Ok(());
         }
         let in_guest = backend.tool_shares_guest_descriptor_table
             || backend.runs_guest_code_between_injections;
         let path = format!("/proc/{}/status", guest.pid().as_raw());
-        let threads = || {
-            crate::host_fs::read_to_string(&path)
-                .ok()
-                .and_then(|status| {
-                    status
-                        .lines()
-                        .find_map(|line| line.strip_prefix("Threads:"))
-                        .and_then(|count| count.trim().parse::<u64>().ok())
-                })
-        };
         let started = std::time::Instant::now();
         loop {
-            match threads() {
-                // Nothing to wait for where the count cannot be read.
-                None => return,
-                Some(count) if count <= 1 => return,
-                Some(_) => {}
+            match kernel_thread_count(&path) {
+                Ok(count) if count <= 1 => return Ok(()),
+                Ok(_) => {}
+                Err(why) => {
+                    let reason = format!(
+                        "unshare(CLONE_NEWUSER): Detcore cannot read the kernel's thread count of the caller's process ({path}: {why}), which it waits on so that the kernel's thread_group_empty check follows the schedule's record and not the host's timing (named refusal; with --allow-unsupported-syscalls the guest receives EPERM)"
+                    );
+                    detlog!("[dtid {}] {}", guest.thread_state().dettid, reason);
+                    return Err(self
+                        .refuse_unshare_because(guest, Errno::EPERM, &reason)
+                        .await);
+                }
             }
             if started.elapsed() >= crate::syscalls::files::flock_model::TEARDOWN_BACKSTOP {
                 crate::tool_global::report_determinism_loss(
@@ -538,7 +549,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                         .to_owned(),
                 )
                 .await;
-                return;
+                return Ok(());
             }
             if !in_guest && tokio::runtime::Handle::try_current().is_ok() {
                 tokio::time::sleep(crate::syscalls::files::flock_model::TEARDOWN_POLL).await;

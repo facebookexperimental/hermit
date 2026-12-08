@@ -1292,19 +1292,47 @@ impl<T: RecordOrReplay> Detcore<T> {
                     Transition::Guest(Err(Errno::new(errno).into()))
                 };
             }
+            MountReply::ConfirmRefusal { errno, reason } => {
+                // The model's errno rests on a lock it infers: the kernel's
+                // answer to the guest's own call decides. A refusing kernel
+                // changes nothing; any other answer is a stop by name.
+                let answer = guest.inject_with_retry(call).await;
+                if answer == Err(Errno::new(errno)) {
+                    crate::detlog!(
+                        "[mounts] {} refused by the model: {} (errno {}), as the kernel answers",
+                        op.describe(),
+                        reason,
+                        errno
+                    );
+                    return Transition::Guest(Err(Errno::new(errno).into()));
+                }
+                return Transition::Diverged(
+                    "decide",
+                    format!(
+                        "the model refused {} for a lock it infers ({reason}, errno {errno}), but \
+                         the kernel answered {answer:?}",
+                        op.describe()
+                    ),
+                );
+            }
             MountReply::Diverged { detail } => return Transition::Diverged("decide", detail),
             other => return Transition::Diverged("decide", format!("{other:?}")),
         }
         crate::detlog!("[mounts] {} admitted", op.describe());
-        // An unmount can release a guest overlay's superblock, after which
-        // its temporary names are presented (`present_released_overlays`):
-        // watch each guest overlay the caller reaches for the kernel's
-        // release, before the call.
-        let watch = match op {
-            MountOp::Umount { .. } => match self.watch_guest_overlays(guest, scratch).await {
-                Ok(watch) => watch,
-                Err(failure) => return failure.before_perform(),
-            },
+        // An unmount can release a guest overlay, after which its temporary
+        // names are presented (`present_released_overlays`): before the
+        // call, find which guest-overlay mounts a lazy unmount detaches that
+        // nothing holds (`probe_overlay_unmount`).
+        let probed = match (op, facts.first()) {
+            (MountOp::Umount { flags, .. }, Some(Ok(target))) => {
+                match self
+                    .probe_overlay_unmount(guest, scratch, *flags, target)
+                    .await
+                {
+                    Ok(probed) => probed,
+                    Err(transition) => return transition,
+                }
+            }
             _ => None,
         };
         // Perform: the guest's own call, as made.
@@ -1319,16 +1347,6 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .map(|refusal| refusal.diagnostic)
         } else {
             None
-        };
-        // The superblocks the call shut down: the kernel did so before the
-        // caller next returned to user space, which every injection does
-        // first (`cleanup_mnt` from `task_work`, fs/namespace.c).
-        let released = match watch {
-            Some(watch) => match self.released_overlays(guest, scratch, watch).await {
-                Ok(released) => released,
-                Err(failure) => return failure.after_perform("overlay temporary names"),
-            },
-            None => ReleasedOverlays::default(),
         };
         if result == Err(Errno::ENOSYS) {
             return match declined {
@@ -1376,9 +1394,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                     return failure.after_perform("overlay temporary names");
                 }
                 if result.is_ok()
-                    && let Err(failure) = self
-                        .present_released_overlays(guest, scratch, released)
-                        .await
+                    && let Some(freed) = probed
+                    && let Err(failure) =
+                        self.present_released_overlays(guest, scratch, freed).await
                 {
                     return failure.after_perform("overlay temporary names");
                 }
@@ -1400,12 +1418,12 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// mounter, whose root and working directory the kernel resolved the
     /// option from. A step that fails, or a mount that is not an overlay,
     /// is a failure by name.
-    async fn overlay_workdir<G: Guest<Self>>(
+    async fn overlay_options<G: Guest<Self>>(
         &self,
         guest: &mut G,
         scratch: &Scratch,
         kernel_mount_id: u64,
-    ) -> Result<Option<Vec<u8>>, PerformerFailure> {
+    ) -> Result<Vec<u8>, PerformerFailure> {
         let mut req = [0_u8; 24];
         req[0..4].copy_from_slice(&MNT_ID_REQ_SIZE_VER0.to_le_bytes());
         req[8..16].copy_from_slice(&kernel_mount_id.to_le_bytes());
@@ -1458,8 +1476,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 "statmount gave no options for the new overlay".to_owned(),
             ));
         }
-        overlay_workdir_option(&sm_string(strings, le_u32(&buf, 4)))
-            .map_err(PerformerFailure::Other)
+        Ok(sm_string(strings, le_u32(&buf, 4)))
     }
 
     /// The identity `statx` gives of the object `path` (a NUL-terminated
@@ -1556,12 +1573,33 @@ impl<T: RecordOrReplay> Detcore<T> {
                 )));
             }
         };
-        let Some(workdir) = self
-            .overlay_workdir(guest, scratch, kernel_mount_id)
-            .await?
+        let options = self
+            .overlay_options(guest, scratch, kernel_mount_id)
+            .await?;
+        let Some(workdir) = overlay_workdir_option(&options).map_err(PerformerFailure::Other)?
         else {
             return Ok(());
         };
+        // The mounts its layers lie on, resolved as the kernel resolved them
+        // a moment ago (following symlinks, from this task's root and
+        // working directory): a guest overlay among them is held by this
+        // one's private layer mount.
+        let mut layers = Vec::new();
+        for layer in overlay_layer_paths(&options).map_err(PerformerFailure::Other)? {
+            Self::stage_path(guest, scratch, DATA_OFFSET, DATA_LEN, &layer)?;
+            match self
+                .statx_identity(guest, scratch, libc::AT_FDCWD as usize, DATA_OFFSET, 0)
+                .await?
+            {
+                Ok((_, _, mount)) => layers.push(mount),
+                Err(errno) => {
+                    return Err(PerformerFailure::Other(format!(
+                        "a layer of the new overlay, {}, cannot be found: {errno}",
+                        String::from_utf8_lossy(&layer)
+                    )));
+                }
+            }
+        }
         let mut work = workdir;
         work.extend_from_slice(b"/work");
         let shown = String::from_utf8_lossy(&work).into_owned();
@@ -1612,6 +1650,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 kernel_mount_id,
                 work: identity,
                 path,
+                layers,
             },
         )
         .await
@@ -1624,73 +1663,82 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
     }
 
-    /// Before an unmount: watch, in one inotify instance, a mount of each
-    /// guest overlay the caller reaches (`MountRpc::OverlayWatches`), so the
-    /// kernel's own report (`IN_UNMOUNT`, sent when it shuts a superblock
-    /// down: `fsnotify_sb_delete` from `generic_shutdown_super`, fs/super.c)
-    /// says which superblocks the call released, whichever of their mounts
-    /// went last and however (the target, a submount a lazy unmount
-    /// detached with it, a copy propagation removed). A watch holds no
-    /// mount, so it keeps nothing alive. Each watched path is checked to
-    /// reach the very mount the model named before it is watched.
+    /// Before an admitted unmount of the mount `target` names (`flags`, the
+    /// guest's): whether it can remove a mount of a guest overlay, and, for a
+    /// lazy unmount, which guest-overlay mounts it detaches that nothing
+    /// holds. `Ok(None)`: it removes none, and nothing is done. `Ok(Some)`:
+    /// the kernel unique IDs of the detached mounts that held no reference,
+    /// which the kernel frees with the call, for the model's release
+    /// decision after it (`MountRpc::OverlaysUnmounted`).
     ///
-    /// The host first finishes every exit the schedule granted
-    /// (`Detcore::await_granted_exit_teardowns`): a task's exit releases
-    /// its mount namespace's mounts on the host's timing (`put_mnt_ns` from
-    /// `exit_task_namespaces`), so without that whether this call's mount
-    /// was the last would follow the host's timing. Where that cannot be
-    /// established the release seen is not trusted, and nothing is renamed.
-    async fn watch_guest_overlays<G: Guest<Self>>(
+    /// A plain unmount needs no probe: the kernel refuses one whose victims
+    /// are in use (`EBUSY`), so a committed one freed them. A lazy unmount
+    /// never refuses, and frees each detached mount when its last reference
+    /// goes, which may be later, at a moment Detcore does not see. So each
+    /// guest-overlay mount it detaches that the caller reaches from its root
+    /// is checked first, with the kernel's own busy check: `umount2(path,
+    /// MNT_EXPIRE)` answers `EBUSY` for a mount with a submount or any use
+    /// (count above the two of its attachment and this lookup), and
+    /// otherwise `EAGAIN`, unmounting nothing (`do_umount`, fs/namespace.c).
+    /// The `EAGAIN` path marks the mount expired, which matters only to a
+    /// second `MNT_EXPIRE`, which the guest's call removes the chance of
+    /// (the mount model refuses a guest's own `MNT_EXPIRE` by name). No guest
+    /// code runs between the probe and the call. Each probed path is first
+    /// checked to reach the very mount the model named.
+    ///
+    /// The host first finishes every exit the schedule granted, waited for
+    /// on the event itself (`Detcore::await_granted_exit_teardowns_or_livelock`):
+    /// a task's exit drops its working directory, files and mappings on the
+    /// host's timing (`exit_fs`, `exit_files`, `exit_mm`), so without that
+    /// the busy check, and a plain unmount's `EBUSY`, could follow the
+    /// host's timing. The wait lasts as long as the host takes; only a
+    /// teardown never reported within [`OVERLAY_TEARDOWN_LIVELOCK`] ends it,
+    /// by stopping the run by name, never by deciding a result.
+    async fn probe_overlay_unmount<G: Guest<Self>>(
         &self,
         guest: &mut G,
         scratch: &Scratch,
-    ) -> Result<Option<OverlayWatch>, PerformerFailure> {
-        const IN_DELETE_SELF: usize = 0x400;
-        const IN_ONLYDIR: usize = 0x0100_0000;
-        const IN_DONT_FOLLOW: usize = 0x0200_0000;
-        let candidates =
-            match crate::tool_global::guest_mounts(guest, MountRpc::OverlayWatches).await {
-                MountReply::OverlayWatches(candidates) => candidates,
-                other => {
-                    return Err(PerformerFailure::Other(format!(
-                        "the guest overlays to watch: {other:?}"
-                    )));
-                }
-            };
-        if candidates.is_empty() {
+        flags: u64,
+        target: &WireFact,
+    ) -> Result<Option<Vec<u64>>, Transition> {
+        const MNT_EXPIRE: usize = 4;
+        const UMOUNT_NOFOLLOW: usize = 8;
+        let detach = flags & linux_ns_model::MNT_DETACH != 0;
+        let (affected, probes) = match crate::tool_global::guest_mounts(
+            guest,
+            MountRpc::OverlayUnmountCandidates {
+                target: target.clone(),
+                detach,
+            },
+        )
+        .await
+        {
+            MountReply::OverlayUnmountCandidates { affected, probes } => (affected, probes),
+            other => {
+                return Err(PerformerFailure::Other(format!(
+                    "the guest overlays an unmount can release: {other:?}"
+                ))
+                .before_perform());
+            }
+        };
+        if !affected {
             return Ok(None);
         }
-        let trusted = self
-            .await_granted_exit_teardowns(
-                guest,
-                "an unmount of a mount namespace holding a guest overlay was made before the \
-                 host had torn down every process whose exit the schedule granted: the backend \
-                 did not report the teardown in time, so whether the unmount released the \
-                 overlay may follow the host's timing (its temporary names stay guarded)",
-            )
-            .await;
-        let fd = guest
-            .inject_with_retry(raw(
-                Sysno::inotify_init1,
-                [
-                    (libc::IN_NONBLOCK | libc::IN_CLOEXEC) as usize,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-            ))
+        if let Err(livelock) = self
+            .await_granted_exit_teardowns_or_livelock(guest, OVERLAY_TEARDOWN_LIVELOCK)
             .await
-            .map_err(|errno| failed("inotify_init1", "watching the guest overlays", errno))?
-            as usize;
-        let mut watch = OverlayWatch {
-            fd,
-            wds: Vec::new(),
-            trusted,
-        };
-        for (sb, path, kernel_mount_id) in candidates {
-            let added = async {
+        {
+            return Err(Transition::Diverged(
+                "overlay temporary names",
+                format!(
+                    "an unmount that can release a guest overlay waited for the host teardown \
+                     of the exits the schedule granted: {livelock}"
+                ),
+            ));
+        }
+        let mut freed = Vec::new();
+        for (path, kernel_mount_id) in probes {
+            let probed = async {
                 Self::stage_path(guest, scratch, PATH_OFFSET, PATH_LEN, &path)?;
                 match self
                     .statx_identity(
@@ -1703,158 +1751,75 @@ impl<T: RecordOrReplay> Detcore<T> {
                     .await?
                 {
                     Ok((_, _, reached)) if reached == kernel_mount_id => {}
-                    // Not reachable as the model holds it (covered, or gone):
-                    // no watch, so this call presents none of its names.
-                    _ => return Ok(None),
+                    // Not reached as the model holds it: not probed, so not
+                    // known to be free.
+                    _ => return Ok(false),
                 }
-                let wd = guest
+                match guest
                     .inject_with_retry(raw(
-                        Sysno::inotify_add_watch,
+                        Sysno::umount2,
                         [
-                            fd,
                             scratch.at(PATH_OFFSET),
-                            IN_DELETE_SELF | IN_ONLYDIR | IN_DONT_FOLLOW,
+                            MNT_EXPIRE | UMOUNT_NOFOLLOW,
+                            0,
                             0,
                             0,
                             0,
                         ],
                     ))
                     .await
-                    .map_err(|errno| {
-                        failed(
-                            "inotify_add_watch",
-                            &format!(
-                                "watching the guest overlay at {}",
-                                String::from_utf8_lossy(&path)
-                            ),
-                            errno,
-                        )
-                    })?;
-                Ok::<Option<i32>, PerformerFailure>(Some(wd as i32))
-            }
-            .await;
-            match added {
-                Ok(Some(wd)) => watch.wds.push((wd, sb)),
-                Ok(None) => {}
-                Err(failure) => {
-                    let _ = guest
-                        .inject_with_retry(raw(Sysno::close, [fd, 0, 0, 0, 0, 0]))
-                        .await;
-                    return Err(failure);
-                }
-            }
-        }
-        Ok(Some(watch))
-    }
-
-    /// After the unmount: the superblocks of `watch` the kernel shut down
-    /// (an `IN_UNMOUNT` for its watch), read without blocking; the inotify
-    /// instance is closed.
-    async fn released_overlays<G: Guest<Self>>(
-        &self,
-        guest: &mut G,
-        scratch: &Scratch,
-        watch: OverlayWatch,
-    ) -> Result<ReleasedOverlays, PerformerFailure> {
-        const EVENTS_LEN: usize = 32 * 1024;
-        let read = async {
-            let mut released = Vec::new();
-            loop {
-                let n = match guest
-                    .inject_with_retry(raw(
-                        Sysno::read,
-                        [watch.fd, scratch.at(STATMOUNT_OFFSET), EVENTS_LEN, 0, 0, 0],
-                    ))
-                    .await
                 {
-                    Ok(n) => n as usize,
-                    Err(Errno::EAGAIN) => break,
-                    Err(errno) => {
-                        return Err(failed(
-                            "read",
-                            "reading the guest overlays' inotify events",
-                            errno,
-                        ));
-                    }
-                };
-                if n == 0 {
-                    break;
-                }
-                let mut buf = vec![0_u8; n];
-                guest
-                    .memory()
-                    .read_exact(scratch.addr(STATMOUNT_OFFSET), &mut buf)
-                    .map_err(|e| {
-                        PerformerFailure::Other(format!("reading the inotify events: {e}"))
-                    })?;
-                for wd in unmounted_watches(&buf).map_err(PerformerFailure::Other)? {
-                    if let Some((_, sb)) = watch.wds.iter().find(|(w, _)| *w == wd)
-                        && !released.contains(sb)
-                    {
-                        released.push(*sb);
-                    }
+                    Err(Errno::EAGAIN) => Ok(true),
+                    Err(Errno::ENOSYS) => Err(PerformerFailure::Unimplemented("umount2")),
+                    // A second expiry: the probe itself unmounted it.
+                    Ok(_) => Err(PerformerFailure::Other(format!(
+                        "an expiry probe of the guest overlay mount at {} unmounted it",
+                        String::from_utf8_lossy(&path)
+                    ))),
+                    // In use, with a submount, locked, or the caller's root:
+                    // not known to be free.
+                    Err(_) => Ok(false),
                 }
             }
-            Ok(released)
-        }
-        .await;
-        let closed = guest
-            .inject_with_retry(raw(Sysno::close, [watch.fd, 0, 0, 0, 0, 0]))
             .await;
-        let released = read?;
-        closed.map_err(|errno| failed("close", "closing the inotify instance", errno))?;
-        Ok(ReleasedOverlays {
-            released,
-            trusted: watch.trusted,
-        })
+            match probed {
+                Ok(true) => freed.push(kernel_mount_id),
+                Ok(false) => {}
+                // The probe changed the guest's mounts (`Other`): the run
+                // stops by name.
+                Err(PerformerFailure::Other(detail)) => {
+                    return Err(Transition::Diverged("overlay temporary names", detail));
+                }
+                // A provider that does not carry the probe, or declines it:
+                // the guest's unmount, not yet performed, is refused by name.
+                Err(failure) => return Err(failure.before_perform()),
+            }
+        }
+        Ok(Some(freed))
     }
 
     /// Present the temporary names of each guest overlay a committed
-    /// unmount released (`released`, `released_overlays`), in its `work`
-    /// directory, found where the mounter identified it, from the caller's
-    /// root (`MountRpc::OverlaysReleased`), and checked to be that very
-    /// directory: never the `workdir=` option resolved again from the
-    /// unmounting task's root, which can name an unrelated directory. A
-    /// directory the caller cannot reach, or finds to be another, is not
-    /// touched: it stays guarded, with why (`MountRpc::OverlayPresentation`).
-    /// So does every overlay the kernel did not release (another mount of
-    /// it, or a file open in it, keeps it alive): overlayfs leaves changing
-    /// an overlay's work directory while it is mounted undefined
-    /// (Documentation/filesystems/overlayfs.rst, "Changes to underlying
-    /// filesystems"), and it would draw new names from the host's counter
-    /// again. A failed rename is a failure by name.
+    /// unmount released, as the model decides it (`freed`, from
+    /// `probe_overlay_unmount`; `MountRpc::OverlaysUnmounted`), in its
+    /// `work` directory, found where the mounter identified it, from the
+    /// caller's root, and checked to be that very directory: never the
+    /// `workdir=` option resolved again from the unmounting task's root,
+    /// which can name an unrelated directory. A directory the caller cannot
+    /// reach, or finds to be another, is not touched: it stays guarded, with
+    /// why (`MountRpc::OverlayPresentation`). So does every overlay that is
+    /// not released: overlayfs leaves changing an overlay's work directory
+    /// while it is mounted undefined (Documentation/filesystems/overlayfs.rst,
+    /// "Changes to underlying filesystems"), and it would draw new names
+    /// from the host's counter again. A failed rename is a failure by name.
     async fn present_released_overlays<G: Guest<Self>>(
         &self,
         guest: &mut G,
         scratch: &Scratch,
-        released: ReleasedOverlays,
+        freed: Vec<u64>,
     ) -> Result<(), PerformerFailure> {
-        if released.released.is_empty() {
-            return Ok(());
-        }
-        let outcomes: Vec<(u64, Result<(), String>)> = if !released.trusted {
-            released
-                .released
-                .iter()
-                .map(|sb| {
-                    (
-                        *sb,
-                        Err(
-                            "the host had not torn down every exit the schedule granted when it \
-                             was released, so the release may follow the host's timing"
-                                .to_owned(),
-                        ),
-                    )
-                })
-                .collect()
-        } else {
-            let found = match crate::tool_global::guest_mounts(
-                guest,
-                MountRpc::OverlaysReleased {
-                    released: released.released.clone(),
-                },
-            )
-            .await
+        let found =
+            match crate::tool_global::guest_mounts(guest, MountRpc::OverlaysUnmounted { freed })
+                .await
             {
                 MountReply::OverlaysToPresent(found) => found,
                 other => {
@@ -1863,22 +1828,16 @@ impl<T: RecordOrReplay> Detcore<T> {
                     )));
                 }
             };
-            let mut outcomes = Vec::with_capacity(found.len());
-            for (sb, identity, path) in found {
-                let outcome = match path {
-                    None => {
-                        Err("its work directory lies outside the unmounting task's root".to_owned())
-                    }
-                    Some(path) => {
-                        self.present_overlay_temp_names(guest, scratch, identity, &path)
-                            .await?
-                    }
-                };
-                outcomes.push((sb, outcome));
-            }
-            outcomes
-        };
-        for (sb, outcome) in outcomes {
+        for (sb, identity, path) in found {
+            let outcome = match path {
+                None => {
+                    Err("its work directory lies outside the unmounting task's root".to_owned())
+                }
+                Some(path) => {
+                    self.present_overlay_temp_names(guest, scratch, identity, &path)
+                        .await?
+                }
+            };
             crate::tool_global::guest_mounts(guest, MountRpc::OverlayPresentation { sb, outcome })
                 .await;
         }
@@ -2173,23 +2132,6 @@ enum Transition {
     Diverged(&'static str, String),
 }
 
-/// The inotify instance `watch_guest_overlays` watches guest overlays
-/// with, open in the calling thread for one unmount: each watch descriptor
-/// with the superblock it watches, and whether a release it reports can be
-/// trusted to follow the schedule.
-struct OverlayWatch {
-    fd: usize,
-    wds: Vec<(i32, u64)>,
-    trusted: bool,
-}
-
-/// The guest overlays an unmount released (`released_overlays`).
-#[derive(Default)]
-struct ReleasedOverlays {
-    released: Vec<u64>,
-    trusted: bool,
-}
-
 /// Whether `op` creates a new overlay: `mount(2)` of type `overlay`, not a
 /// bind, move, remount or propagation change.
 fn is_new_overlay(op: &MountOp) -> bool {
@@ -2224,33 +2166,11 @@ fn statx_dir_identity(stx: &[u8; 256]) -> (DirIdentity, u32, u64) {
     )
 }
 
-/// The watch descriptors of the `IN_UNMOUNT` events in an inotify `read`
-/// answer (`struct inotify_event`: `wd`, `mask`, `cookie`, `len`, then
-/// `len` bytes of name), or what is wrong with it.
-fn unmounted_watches(buf: &[u8]) -> Result<Vec<i32>, String> {
-    const IN_UNMOUNT: u32 = 0x2000;
-    let mut wds = Vec::new();
-    let mut at = 0;
-    while at < buf.len() {
-        let header = buf
-            .get(at..at + 16)
-            .ok_or_else(|| format!("an inotify event cut short at byte {at}"))?;
-        let wd = i32::from_le_bytes(header[0..4].try_into().expect("4 bytes"));
-        let mask = le_u32(header, 4);
-        let len = le_u32(header, 12) as usize;
-        if at + 16 + len > buf.len() {
-            return Err(format!(
-                "an inotify event of {len} name bytes at byte {at} of {}",
-                buf.len()
-            ));
-        }
-        if mask & IN_UNMOUNT != 0 && !wds.contains(&wd) {
-            wds.push(wd);
-        }
-        at += 16 + len;
-    }
-    Ok(wds)
-}
+/// The outer bound on the wait for the host teardown of granted exits
+/// before an unmount that can release a guest overlay: generous, since the
+/// host's load decides how long a teardown takes, and reached only by a
+/// teardown never reported (a livelock), which stops the run by name.
+const OVERLAY_TEARDOWN_LIVELOCK: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// `unshare(2)`'s mount-namespace flag.
 pub(crate) const CLONE_NEWNS: u64 = libc::CLONE_NEWNS as u64;
@@ -2315,6 +2235,63 @@ fn overlay_workdir_option(options: &[u8]) -> Result<Option<Vec<u8>>, String> {
         ));
     }
     Ok(Some(path))
+}
+
+/// The layers of an overlay from its options as the kernel shows them:
+/// each lower layer of `lowerdir=` (the mounter's colon-separated list, in
+/// which a backslash escapes the next character and an empty entry, "::",
+/// begins the data-only layers: `ovl_parse_param_split_lowerdirs`,
+/// fs/overlayfs/params.c), each `lowerdir+=` and `datadir+=`, and
+/// `upperdir=`, each unescaped as `overlay_workdir_option` unescapes its
+/// value. A value the kernel does not write is an error.
+fn overlay_layer_paths(options: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let mut layers = Vec::new();
+    for option in options.split(|b| *b == b',') {
+        let Some((key, shown)) = option
+            .iter()
+            .position(|b| *b == b'=')
+            .map(|at| (&option[..at], &option[at + 1..]))
+        else {
+            continue;
+        };
+        if !matches!(key, b"lowerdir" | b"lowerdir+" | b"datadir+" | b"upperdir") {
+            continue;
+        }
+        let spelled = seq_unescape(shown).ok_or_else(|| {
+            format!(
+                "the overlay's {} option {:?} is not escaped as the kernel writes it",
+                String::from_utf8_lossy(key),
+                String::from_utf8_lossy(shown)
+            )
+        })?;
+        if key != b"lowerdir" {
+            layers.push(overlay_unescape(&spelled));
+            continue;
+        }
+        let mut entry = Vec::new();
+        let mut bytes = spelled.iter();
+        while let Some(&byte) = bytes.next() {
+            match byte {
+                b'\\' => {
+                    entry.push(byte);
+                    if let Some(&next) = bytes.next() {
+                        entry.push(next);
+                    }
+                }
+                b':' => {
+                    if !entry.is_empty() {
+                        layers.push(overlay_unescape(&entry));
+                    }
+                    entry.clear();
+                }
+                _ => entry.push(byte),
+            }
+        }
+        if !entry.is_empty() {
+            layers.push(overlay_unescape(&entry));
+        }
+    }
+    Ok(layers)
 }
 
 /// `shown` with each `seq_escape` escape (a backslash and three octal
@@ -2510,6 +2487,9 @@ fn overlay_work_operand_slots(sysno: Sysno) -> &'static [(u8, Option<usize>, usi
         Sysno::symlinkat => &[(1, Some(1), 2)],
         Sysno::mount => &[(1, None, 0), (1, None, 1)],
         Sysno::inotify_add_watch => &[(2, None, 1)],
+        // fanotify_mark(fd, flags, mask, dirfd, pathname): its events can
+        // report entry names.
+        Sysno::fanotify_mark => &[(2, Some(3), 4)],
         _ => &[],
     }
 }
@@ -2569,15 +2549,19 @@ fn temp_name_parents(path: &[u8]) -> Vec<Vec<u8>> {
 }
 
 impl<T: RecordOrReplay> Detcore<T> {
-    /// Refuse by name a guest call that reads the `work` directory of an
-    /// overlay a guest mounted whose temporary names Detcore has not
-    /// presented (`MountRpc::GuardedWorkDirs`): a listing of it
-    /// (`getdents`), a lookup of a name that can be one of overlayfs's
-    /// temporary names in it (by any spelling of the directory: it is
-    /// identified by the kernel, by device, inode number and birth time),
-    /// or a watch on it, whose events name its entries. overlayfs names
-    /// those files from one counter for the whole host (`ovl_tempname`,
-    /// fs/overlayfs/dir.c), so they would differ between runs.
+    /// Refuse by name a guest call that could read an overlayfs temporary
+    /// name in the `work` directory of an overlay a guest mounted whose
+    /// names Detcore has not presented (`MountRpc::GuardedWorkDirs`): a
+    /// listing of it (`getdents`), or a lookup of a name of the temporary
+    /// form in it (by any spelling of the directory: it is identified by the
+    /// kernel, by device, inode number and birth time), while it holds such
+    /// a name; or a watch on it, whose events name the entries made later.
+    /// overlayfs names those files from one counter for the whole host
+    /// (`ovl_tempname`, fs/overlayfs/dir.c), so they would differ between
+    /// runs. A listing or a lookup of a directory that holds none reveals
+    /// no such name, and gets Linux's answer: which temporary files exist
+    /// follows from the guest's own calls (a whiteout made through the
+    /// overlay keeps one), and no other guest task runs meanwhile.
     ///
     /// Refused, not presented under other names: while an overlay is
     /// mounted its work directory is overlayfs's own scratch space (created
@@ -2587,37 +2571,41 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// (Documentation/filesystems/overlayfs.rst, "Changes to underlying
     /// filesystems"); a translation of every name in both directions would
     /// model overlayfs's private state for programs that depend on
-    /// undefined behaviour. Once the kernel released the overlay and
+    /// undefined behaviour. Once the model sees the overlay released and
     /// Detcore presented its names, the directory is the guest's ordinary
-    /// directory. `None`: the call reads no guarded directory.
+    /// directory. `None`: the call reads no guarded name.
     ///
-    /// A path whose final component is a symlink to a temporary name in a
-    /// guarded directory is not seen here: making one needs the name, which
-    /// only a refused listing or lookup gives.
+    /// Not seen here: a path whose final component is a symlink to a
+    /// temporary name in a guarded directory. `symlink(2)` does not resolve
+    /// its target, so a guest can make one to a guessed name and learn from
+    /// a lookup through it whether the host's counter made that name; seeing
+    /// it would take resolving every final symlink of every path call.
     pub(crate) async fn refuse_overlay_work_access<G: Guest<Self>>(
         &self,
         guest: &mut G,
         call: &Syscall,
     ) -> Option<Result<i64, Error>> {
-        // What to identify: (dirfd, path from it, flags).
-        let mut probes: Vec<(i32, Vec<u8>, i32)> = Vec::new();
+        // What to identify: (dirfd, path from it, flags, whether the call
+        // watches it).
+        let mut probes: Vec<(i32, Vec<u8>, i32, bool)> = Vec::new();
         for operand in overlay_work_operands(call) {
             match operand {
-                WorkOperand::Listed(fd) => probes.push((fd, Vec::new(), libc::AT_EMPTY_PATH)),
+                WorkOperand::Listed(fd) => {
+                    probes.push((fd, Vec::new(), libc::AT_EMPTY_PATH, false))
+                }
                 WorkOperand::Named { dirfd, path } => {
                     if let Ok(Some(path)) = Self::guest_string(guest, path) {
                         for parent in temp_name_parents(&path) {
-                            probes.push((dirfd, parent, 0));
+                            probes.push((dirfd, parent, 0, false));
                         }
                     }
                 }
-                WorkOperand::Watched { dirfd, path } => {
-                    if let Ok(Some(path)) = Self::guest_string(guest, path)
-                        && !path.is_empty()
-                    {
-                        probes.push((dirfd, path, 0));
-                    }
-                }
+                WorkOperand::Watched { dirfd, path } => match Self::guest_string(guest, path) {
+                    Ok(Some(path)) if !path.is_empty() => probes.push((dirfd, path, 0, true)),
+                    // fanotify_mark with no path marks `dirfd` itself.
+                    Ok(None) => probes.push((dirfd, Vec::new(), libc::AT_EMPTY_PATH, true)),
+                    _ => {}
+                },
             }
         }
         if probes.is_empty() {
@@ -2650,14 +2638,27 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         };
         let mut found = None;
-        for (dirfd, path, flags) in probes {
+        for (dirfd, path, flags, watched) in probes {
             let Some(identity) = self
                 .probe_identity(guest, &scratch, dirfd, &path, flags)
                 .await
             else {
                 continue;
             };
-            if let Some((_, why)) = guarded.iter().find(|(work, _)| *work == identity) {
+            let Some((_, why)) = guarded.iter().find(|(work, _)| *work == identity) else {
+                continue;
+            };
+            // A listing or a lookup now reveals a host name only if the
+            // directory holds one now: which of overlayfs's temporary files
+            // exist follows from the guest's own calls, and no other guest
+            // task runs meanwhile. A watch reports entries made later, while
+            // the overlay may still make them.
+            if watched
+                || self
+                    .holds_temp_names(guest, &scratch, dirfd, &path, flags)
+                    .await
+                    .unwrap_or(true)
+            {
                 found = Some(why.clone());
                 break;
             }
@@ -2688,6 +2689,81 @@ impl<T: RecordOrReplay> Detcore<T> {
             self.refuse_unserviceable_operation_because(guest, sysno, Errno::EPERM, &reason)
                 .await,
         )
+    }
+
+    /// Whether the directory `path` names from `dirfd` (itself, with
+    /// `AT_EMPTY_PATH` in `flags`) holds a name of overlayfs's temporary form
+    /// (`overlay_temp_number`), read with Detcore's own descriptor; `Err`
+    /// when it cannot be read, which the caller takes as holding one.
+    async fn holds_temp_names<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        dirfd: i32,
+        path: &[u8],
+        flags: i32,
+    ) -> Result<bool, ()> {
+        const DIRENT_LEN: usize = 32 * 1024;
+        let path: &[u8] = if flags & libc::AT_EMPTY_PATH != 0 {
+            b"."
+        } else {
+            path
+        };
+        Self::stage_path(guest, scratch, PATH_OFFSET, PATH_LEN, path).map_err(|_| ())?;
+        let fd = guest
+            .inject_with_retry(raw(
+                Sysno::openat,
+                [
+                    dirfd as usize,
+                    scratch.at(PATH_OFFSET),
+                    (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as usize,
+                    0,
+                    0,
+                    0,
+                ],
+            ))
+            .await
+            .map_err(|_| ())? as usize;
+        let mut holds = Ok(false);
+        loop {
+            let n = match guest
+                .inject_with_retry(raw(
+                    Sysno::getdents64,
+                    [fd, scratch.at(STATMOUNT_OFFSET), DIRENT_LEN, 0, 0, 0],
+                ))
+                .await
+            {
+                Ok(n) => n as usize,
+                Err(_) => {
+                    holds = Err(());
+                    break;
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            let mut buf = vec![0_u8; n];
+            let names = guest
+                .memory()
+                .read_exact(scratch.addr(STATMOUNT_OFFSET), &mut buf)
+                .map_err(|_| ())
+                .and_then(|()| dirent_names(&buf).map_err(|_| ()));
+            match names {
+                Ok(names) if names.iter().any(|name| overlay_temp_number(name).is_some()) => {
+                    holds = Ok(true);
+                    break;
+                }
+                Ok(_) => {}
+                Err(()) => {
+                    holds = Err(());
+                    break;
+                }
+            }
+        }
+        let _ = guest
+            .inject_with_retry(raw(Sysno::close, [fd, 0, 0, 0, 0, 0]))
+            .await;
+        holds
     }
 
     /// The identity of what `path` names from `dirfd` (with `flags`, for
@@ -3083,33 +3159,6 @@ mod tests {
     }
 
     #[test]
-    fn only_unmount_events_name_a_released_superblock() {
-        let event = |wd: i32, mask: u32, name: &[u8]| {
-            let len = name.len().next_multiple_of(16);
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&wd.to_le_bytes());
-            bytes.extend_from_slice(&mask.to_le_bytes());
-            bytes.extend_from_slice(&0_u32.to_le_bytes());
-            bytes.extend_from_slice(&(len as u32).to_le_bytes());
-            let mut padded = name.to_vec();
-            padded.resize(len, 0);
-            bytes.extend_from_slice(&padded);
-            bytes
-        };
-        const IN_DELETE_SELF: u32 = 0x400;
-        const IN_UNMOUNT: u32 = 0x2000;
-        const IN_IGNORED: u32 = 0x8000;
-        let mut buf = event(2, IN_DELETE_SELF, b"");
-        buf.extend(event(1, IN_UNMOUNT, b""));
-        buf.extend(event(1, IN_IGNORED, b""));
-        buf.extend(event(3, 0x100, b"#5"));
-        assert_eq!(unmounted_watches(&buf), Ok(vec![1]));
-        assert_eq!(unmounted_watches(&[]), Ok(vec![]));
-        assert!(unmounted_watches(&buf[..buf.len() - 1]).is_err());
-        assert!(unmounted_watches(&buf[..10]).is_err());
-    }
-
-    #[test]
     fn the_operands_that_can_read_a_work_directory() {
         let call = |sysno: Sysno, args: [usize; 6]| raw(sysno, args);
         assert_eq!(
@@ -3216,6 +3265,30 @@ mod tests {
         renames: std::sync::Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
         statx: Errno,
         refusal: Option<reverie::UnsupportedRefusal>,
+        /// The answers to `GlobalRequest::ExitTeardownsPending`, in turn
+        /// (`false` once they run out), and how many were asked.
+        teardowns: std::sync::Mutex<std::collections::VecDeque<bool>>,
+        teardown_queries: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RenameGuest {
+        fn new(config: crate::Config) -> Self {
+            let mut thread =
+                crate::ThreadState::new(detcore_model::pid::DetPid::from_raw(4343), &config, ());
+            thread.detpid = Some(detcore_model::pid::DetPid::from_raw(4343));
+            Self {
+                config,
+                thread,
+                listing: std::sync::Mutex::new(None),
+                numbers: Vec::new(),
+                rename: Errno::EIO,
+                renames: std::sync::Mutex::new(Vec::new()),
+                statx: Errno::EIO,
+                refusal: None,
+                teardowns: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                teardown_queries: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
     }
 
     #[reverie::tool]
@@ -3235,6 +3308,15 @@ mod tests {
                                 numbers: self.numbers.clone(),
                             },
                         )),
+                    )
+                }
+                crate::tool_global::GlobalRequest::ExitTeardownsPending => {
+                    self.teardown_queries
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let pending = self.teardowns.lock().unwrap().pop_front().unwrap_or(false);
+                    (
+                        None,
+                        crate::tool_global::GlobalResponse::ExitTeardownsPending(pending),
                     )
                 }
                 other => panic!("an unexpected RPC: {other:?}"),
@@ -3381,6 +3463,8 @@ mod tests {
                 renames: std::sync::Mutex::new(Vec::new()),
                 statx: Errno::EACCES,
                 refusal,
+                teardowns: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                teardown_queries: std::sync::atomic::AtomicUsize::new(0),
             };
             let memory = vec![0_u8; SCRATCH_LEN];
             let scratch = Scratch {
@@ -3411,23 +3495,16 @@ mod tests {
     #[test]
     fn a_failed_rename_stops_the_run_by_name() {
         let config = crate::Config::default();
-        let mut thread =
-            crate::ThreadState::new(detcore_model::pid::DetPid::from_raw(4343), &config, ());
-        thread.detpid = Some(detcore_model::pid::DetPid::from_raw(4343));
         let listing: Vec<u8> = [&b"."[..], b"..", b"#369"]
             .iter()
             .enumerate()
             .flat_map(|(ino, name)| dirent(ino as u64 + 100, name))
             .collect();
         let mut guest = RenameGuest {
-            config: config.clone(),
-            thread,
             listing: std::sync::Mutex::new(Some(listing)),
             numbers: vec![0x8000_0000],
             rename: Errno::EIO,
-            renames: std::sync::Mutex::new(Vec::new()),
-            statx: Errno::EIO,
-            refusal: None,
+            ..RenameGuest::new(config.clone())
         };
         let tool: Detcore<crate::record_or_replay::NoopTool> =
             <Detcore<crate::record_or_replay::NoopTool> as reverie::Tool>::new(
@@ -3463,5 +3540,72 @@ mod tests {
             }
             _ => panic!("a failed rename after the unmount must stop the run by name"),
         }
+    }
+
+    /// The wait before an unmount that can release a guest overlay lasts as
+    /// long as the host takes to report the teardown of the exits the
+    /// schedule granted; only a teardown never reported within the outer
+    /// bound ends it, and then as a named livelock (which the probe turns
+    /// into a stop by name), never as a result. A backend that reports no
+    /// teardown is not asked: its scheduler holds every turn until a
+    /// physical exit.
+    #[test]
+    fn the_teardown_wait_ends_only_on_the_event_or_a_named_livelock() {
+        let mut reporting = crate::Config::default();
+        reporting.backend.reports_child_exit_publication = true;
+        let tool: Detcore<crate::record_or_replay::NoopTool> =
+            <Detcore<crate::record_or_replay::NoopTool> as reverie::Tool>::new(
+                reverie::Pid::from_raw(4343),
+                &reporting,
+            );
+        // Reported after two polls: the wait ends there, however long.
+        let mut guest = RenameGuest::new(reporting.clone());
+        guest.teardowns.lock().unwrap().extend([true, true, false]);
+        assert_eq!(
+            futures::executor::block_on(tool.await_granted_exit_teardowns_or_livelock(
+                &mut guest,
+                std::time::Duration::from_secs(600),
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            guest
+                .teardown_queries
+                .load(std::sync::atomic::Ordering::SeqCst),
+            3
+        );
+        // Never reported: a named livelock at the outer bound.
+        let mut guest = RenameGuest::new(reporting.clone());
+        guest.teardowns.lock().unwrap().extend([true; 4]);
+        let livelock = futures::executor::block_on(
+            tool.await_granted_exit_teardowns_or_livelock(&mut guest, std::time::Duration::ZERO),
+        )
+        .expect_err("a teardown never reported is a livelock");
+        assert!(livelock.contains("a livelock"), "{livelock}");
+        // A backend that reports no teardown: nothing to wait for.
+        let mut silent = crate::Config::default();
+        silent.backend.reports_child_exit_publication = false;
+        silent.backend.process_exits_complete_asynchronously = false;
+        let tool: Detcore<crate::record_or_replay::NoopTool> =
+            <Detcore<crate::record_or_replay::NoopTool> as reverie::Tool>::new(
+                reverie::Pid::from_raw(4343),
+                &silent,
+            );
+        let mut guest = RenameGuest::new(silent);
+        assert_eq!(
+            futures::executor::block_on(
+                tool.await_granted_exit_teardowns_or_livelock(
+                    &mut guest,
+                    std::time::Duration::ZERO
+                )
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            guest
+                .teardown_queries
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 }

@@ -232,11 +232,12 @@ pub struct FileMetadata {
     mapped_open_files: BTreeSet<OpenFileId>,
 }
 
-/// The table an exec replaced, and the exec'ing process
-/// ([`FileMetadata::exec_replaced`]). A copy of the table that holds it
-/// starts with none: the exec's own table leaves the replaced one, once.
+/// The table an exec replaced, the exec'ing process, and whether the run
+/// lets the replaced table's descriptors go where that process was its last
+/// holder ([`FileMetadata::exec_replaced`]). A copy of the table that holds
+/// it starts with none: the exec's own table leaves the replaced one, once.
 #[derive(Default)]
-struct ReplacedTable(Option<(Arc<Mutex<FileMetadata>>, DetPid)>);
+struct ReplacedTable(Option<(Arc<Mutex<FileMetadata>>, DetPid, bool)>);
 
 impl Clone for ReplacedTable {
     fn clone(&self) -> Self {
@@ -1483,13 +1484,16 @@ impl FileMetadata {
     }
 
     /// Keep `replaced`, the table an exec of `process` replaces with this
-    /// one, until the new image's first callback ([`Self::exec_replaced`]).
+    /// one, until the new image's first callback ([`Self::exec_replaced`]),
+    /// where `process` leaves it, and where it was the last holder and
+    /// `release` is set, its descriptors go.
     pub(crate) fn keep_replaced_table(
         &mut self,
         replaced: Arc<Mutex<FileMetadata>>,
         process: DetPid,
+        release: bool,
     ) {
-        self.exec_replaced = ReplacedTable(Some((replaced, process)));
+        self.exec_replaced = ReplacedTable(Some((replaced, process, release)));
     }
 
     /// Read the live table incarnation for an independently owned exec cut.
@@ -3618,7 +3622,7 @@ mod file_metadata_tests {
             let replaced = Arc::new(Mutex::new(table));
             let mut new = replaced.lock().unwrap().for_exec(process);
             new.hold_alone(process);
-            new.keep_replaced_table(Arc::clone(&replaced), process);
+            new.keep_replaced_table(Arc::clone(&replaced), process, true);
             let state = ThreadState::new(process, &Config::default(), ());
             *state.file_metadata.lock().unwrap() = new;
             let released = state.release_exec_dropped_descriptors();
@@ -3650,6 +3654,78 @@ mod file_metadata_tests {
             1,
             "holders not known"
         );
+    }
+
+    /// A thread's exit, and an exec, leave the table's holders in every run,
+    /// also where the run does not let a table go with its last holder
+    /// (`release` unset: record and replay, or a run that does not pair
+    /// `AF_UNIX` sockets): there the descriptors stay, but the table no longer
+    /// counts the thread or the exec'ing process, so an unshare of the table
+    /// after it is Linux's (`may_be_shared`, `unshare_fd`'s
+    /// `files->count > 1`), not a copy of a table Linux keeps (seat finding
+    /// N1: in such a run, a process whose CLONE_FILES thread had exited still
+    /// copied its table at `close_range(CLOSE_RANGE_UNSHARE)`).
+    #[test]
+    fn exits_and_execs_leave_the_holders_in_every_run() {
+        let process = DetTid::from_raw(9070);
+        let sharer = DetTid::from_raw(9071);
+        for release in [true, false] {
+            // A thread of the process exits beside the one that stays.
+            let mut state = ThreadState::new(process, &Config::default(), ());
+            state.detpid = Some(process);
+            {
+                let mut table = state.file_metadata.lock().unwrap();
+                table.join_holder(process);
+                table
+                    .add_fd(process, 3, OFlag::empty(), FdType::Regular, None)
+                    .unwrap();
+                assert!(table.may_be_shared());
+            }
+            assert!(
+                !state.release_table_at_exit(false, release),
+                "one thread stays"
+            );
+            {
+                let table = state.file_metadata.lock().unwrap();
+                assert!(!table.may_be_shared(), "release={release}: the exit left");
+                assert_eq!(table.holding_threads_of(process), 1);
+                assert!(
+                    table.file_handles.contains_key(&3),
+                    "the table keeps its descriptors"
+                );
+            }
+            // The last holder's exit lets the descriptors go only with release.
+            assert_eq!(state.release_table_at_exit(false, release), release);
+            assert_eq!(
+                state.file_metadata.lock().unwrap().file_handles.is_empty(),
+                release,
+                "release={release}"
+            );
+
+            // An exec of a process that shares its table with another process.
+            let mut shared = FileMetadata::new(process);
+            shared.join_holder(sharer);
+            shared
+                .add_fd(process, 3, OFlag::O_CLOEXEC, FdType::Regular, None)
+                .unwrap();
+            let replaced = Arc::new(Mutex::new(shared));
+            let mut new = replaced.lock().unwrap().for_exec(process);
+            new.hold_alone(process);
+            new.keep_replaced_table(Arc::clone(&replaced), process, release);
+            let state = ThreadState::new(process, &Config::default(), ());
+            *state.file_metadata.lock().unwrap() = new;
+            assert!(!state.release_exec_dropped_descriptors());
+            let replaced = replaced.lock().unwrap();
+            assert_eq!(
+                replaced.holders,
+                BTreeMap::from([(sharer, 1)]),
+                "release={release}: the exec'ing process left"
+            );
+            assert!(
+                !replaced.may_be_shared(),
+                "the other process holds it alone"
+            );
+        }
     }
 
     /// The exec of a process whose table only it holds lets go of that
@@ -3709,7 +3785,7 @@ mod file_metadata_tests {
             new.file_handles.is_empty(),
             "the receiver was close-on-exec"
         );
-        new.keep_replaced_table(Arc::clone(&replaced), child_id);
+        new.keep_replaced_table(Arc::clone(&replaced), child_id, true);
         let state = ThreadState::new(child_id, &Config::default(), ());
         *state.file_metadata.lock().unwrap() = new;
 
@@ -9662,12 +9738,17 @@ impl<T> ThreadState<T> {
     /// receive queue. The descriptions themselves keep their ports, as an
     /// exiting process's sockets always have. Returns whether the table was
     /// let go; a table that another thread still holds is kept.
-    pub(crate) fn release_table_at_exit(&self, whole_process: bool) -> bool {
+    ///
+    /// The thread leaves the holders in every run, so that whether the table
+    /// is still shared (`FileMetadata::may_be_shared`, which an unshare of
+    /// the table asks) is Linux's answer after the exit; its descriptors go
+    /// only where `release` (`Detcore::release_table_at_exit`).
+    pub(crate) fn release_table_at_exit(&self, whole_process: bool, release: bool) -> bool {
         let Some(process) = self.detpid else {
             return false;
         };
         let mut metadata = self.metadata();
-        if !metadata.leave(process, whole_process) {
+        if !metadata.leave(process, whole_process) || !release {
             return false;
         }
         metadata.release_every_descriptor();
@@ -9696,12 +9777,15 @@ impl<T> ThreadState<T> {
     /// descriptions the exec closes before the exec runs, as before. Returns
     /// whether that left anything to release.
     pub(crate) fn release_exec_dropped_descriptors(&self) -> bool {
-        let Some((replaced, process)) = self.metadata().exec_replaced.0.take() else {
+        let Some((replaced, process, release)) = self.metadata().exec_replaced.0.take() else {
             return false;
         };
         let released = {
             let mut replaced = replaced.lock().expect("file metadata mutex poisoned");
-            if !replaced.leave(process, true) {
+            // The process leaves the holders in every run; the descriptors go
+            // only where the run lets a table go with its last holder
+            // (`Detcore::keep_table_for_exec`).
+            if !replaced.leave(process, true) || !release {
                 return false;
             }
             replaced.release_every_descriptor();
