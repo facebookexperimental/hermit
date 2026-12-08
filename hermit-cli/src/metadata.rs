@@ -1059,7 +1059,21 @@ impl RecordVersion {
 // (`Detcore::wait_for_record_lock`). A recording made before, in which a
 // record lock waited, replays a different event stream. It is refused
 // here.
-pub(crate) const RECORD_VERSION: RecordVersion = RecordVersion(0x1b7);
+// 0x1b7 -> 0x1b8 (reserved for the nested-containers lane's commit
+// 725a4c51 on minibeads dh-gxmvo, comment dh-gxmvo-cb41ed77dbb by the
+// reservation keeper claude-hermitrel449; land-time numbering applies):
+// every exit and exec now leaves its descriptor table's holders under
+// record too. Detcore's close_range passes a CLOSE_RANGE_UNSHARE call on
+// a table no other task holds to the recorder as it is, and the recorder
+// records Err(ENOSYS) for it (minibeads dh-1b5u0u); on a table another
+// task may hold, Detcore first splits the table by an unrecorded
+// injected unshare and passes the call without the flag, recorded as
+// Ok(0). So a close_range(..., CLOSE_RANGE_UNSHARE), with or without
+// CLOSE_RANGE_CLOEXEC, by a process whose other holders of the table had
+// all exited or exec'd now records Err(ENOSYS) where it recorded Ok(0).
+// A recording made before, with such a call, holds the other value. It
+// is refused here.
+pub(crate) const RECORD_VERSION: RecordVersion = RecordVersion(0x1b8);
 
 /// The last recording version whose `x86-64-v2` (named or absent)
 /// means the pre-psABI legacy table.
@@ -1088,7 +1102,7 @@ pub(crate) const LAST_PRE_PSABI_RECORD_VERSION: RecordVersion = RecordVersion(0x
 /// the version exists to prevent.
 ///
 /// RAISE THIS IN THE SAME COMMIT THAT RAISES RECORD_VERSION.
-const HIGHEST_SHIPPED_RECORD_VERSION: u32 = 0x1b7;
+const HIGHEST_SHIPPED_RECORD_VERSION: u32 = 0x1b8;
 
 const _: () = assert!(
     RECORD_VERSION.0 >= HIGHEST_SHIPPED_RECORD_VERSION,
