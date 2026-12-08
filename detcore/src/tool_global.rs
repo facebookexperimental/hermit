@@ -9539,8 +9539,10 @@ pub enum SignalScope {
 /// (a change numbers no file). 81 adds `RecordLockWait`, the waiting POSIX
 /// record locks kept for Linux's deadlock check. 82 adds
 /// `MountReply::ConfirmRefusal`, a refusal for a lock the model infers, which the
-/// kernel confirms. 82 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 82;
+/// kernel confirms. 83 retypes the guest overlays' lifetime record
+/// (`OverlayUnmountCandidates`, `OverlaysUnmounted`, `TrackOverlay`'s layers)
+/// for the model's release decision. 83 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 83;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a

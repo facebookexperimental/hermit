@@ -594,6 +594,17 @@ mod tests {
         // round 2, C2). A build at 81 and this one refuse each other.
         // after(81); digest computed at this head.
         (82, "8725f008562c4418", "5281b09240644c36"),
+        // Retypes the guest overlays' lifetime record: `MountRpc::TrackOverlay`
+        // carries its layers' mounts, `OverlayWatches` and `OverlaysReleased`
+        // (the inotify watch of the kernel's release) become
+        // `OverlayUnmountCandidates` and `OverlaysUnmounted` (the model's
+        // release decision, with an expiry probe of what a lazy unmount
+        // detaches), and their answers change with them (seat B's review of
+        // 5a89de11, finding on b402f48d; 78 on its own base, renumbered to 82
+        // at its merge onto 81, and to 83 at its merge onto the slot's 82).
+        // A build at 82 and this one refuse each other. after(82); digest
+        // computed at this head.
+        (83, "6ff7217334b9a3e7", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

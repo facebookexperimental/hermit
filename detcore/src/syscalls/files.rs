@@ -16935,14 +16935,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         probe: syscalls::Fcntl,
     ) -> Result<i64, Error> {
-        self.await_granted_exit_teardowns(
-            guest,
-            "a waiting record lock's try (fcntl F_SETLKW, F_SETLKW64 or F_OFD_SETLKW) was made \
-             before the host had torn down every process whose exit the schedule granted: the \
-             backend did not report the teardown in time, so the try's answer may follow the \
-             host's timing",
-        )
-        .await;
+        self.await_granted_exit_teardowns(guest).await;
         self.record_or_replay_preserving_tool_errors(guest, probe)
             .await
     }
@@ -16959,30 +16952,30 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// never which turn is next. A backend that reports no teardown (DBT,
     /// SaBRe, whose scheduler holds every turn until a physical exit itself)
     /// is not waited for: a named limitation. After
-    /// `flock_model::TEARDOWN_BACKSTOP` the wait ends with the determinism
-    /// loss `loss` by name, and the caller goes on anyway. Whether every
-    /// teardown was seen reported: `false` after the backstop, and on a
-    /// backend that reports none.
-    pub(crate) async fn await_granted_exit_teardowns<G: Guest<Self>>(
-        &self,
-        guest: &mut G,
-        loss: &str,
-    ) -> bool {
+    /// `flock_model::TEARDOWN_BACKSTOP` the wait ends with a determinism loss
+    /// by name, and the try is made anyway.
+    async fn await_granted_exit_teardowns<G: Guest<Self>>(&self, guest: &mut G) {
         let backend = &self.cfg.backend;
         let reported = crate::scheduler::child_exit_publication(backend).is_ok()
             || backend.process_exits_complete_asynchronously;
         if !reported {
-            return false;
+            return;
         }
         let in_guest = backend.tool_shares_guest_descriptor_table
             || backend.runs_guest_code_between_injections;
         let started = std::time::Instant::now();
         let mut polls: u64 = 0;
-        let mut reported_all = true;
         while crate::tool_global::exit_teardowns_pending(guest).await {
             if started.elapsed() >= flock_model::TEARDOWN_BACKSTOP {
-                crate::tool_global::report_determinism_loss(guest, loss.to_owned()).await;
-                reported_all = false;
+                crate::tool_global::report_determinism_loss(
+                    guest,
+                    "a waiting record lock's try (fcntl F_SETLKW, F_SETLKW64 or F_OFD_SETLKW) \
+                     was made before the host had torn down every process whose exit the \
+                     schedule granted: the backend did not report the teardown in time, so \
+                     the try's answer may follow the host's timing"
+                        .to_owned(),
+                )
+                .await;
                 break;
             }
             polls += 1;
@@ -16998,12 +16991,64 @@ impl<T: RecordOrReplay> Detcore<T> {
         if polls > 0 {
             // Host time, at debug level only: no INFO record may carry it.
             tracing::debug!(
+                "[detcore] a waiting record lock's try waited {:?} ({polls} poll(s)) for the host \
+                 teardown of granted exits",
+                started.elapsed()
+            );
+        }
+    }
+
+    /// Hold the caller's turn until the backend has reported the host
+    /// teardown of every process whose exit the scheduler granted, waiting
+    /// on that event itself, for a decision that must not follow the host's
+    /// timing (`Detcore::probe_overlay_unmount`): the report is polled every
+    /// `flock_model::TEARDOWN_POLL` for as long as it takes. No other guest
+    /// thread runs meanwhile, so the host's load decides only how long this
+    /// lasts, never what is decided. A backend that reports no teardown
+    /// (DBT, SaBRe) needs no wait: its scheduler holds every turn until a
+    /// physical exit itself. `livelock` is an outer bound that only a
+    /// teardown never reported reaches: `Err` then names it, and the caller
+    /// stops the run by name instead of deciding anything.
+    pub(crate) async fn await_granted_exit_teardowns_or_livelock<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        livelock: std::time::Duration,
+    ) -> Result<(), String> {
+        let backend = &self.cfg.backend;
+        let reported = crate::scheduler::child_exit_publication(backend).is_ok()
+            || backend.process_exits_complete_asynchronously;
+        if !reported {
+            return Ok(());
+        }
+        let in_guest = backend.tool_shares_guest_descriptor_table
+            || backend.runs_guest_code_between_injections;
+        let started = std::time::Instant::now();
+        let mut polls: u64 = 0;
+        while crate::tool_global::exit_teardowns_pending(guest).await {
+            if started.elapsed() >= livelock {
+                return Err(format!(
+                    "the backend did not report the host teardown of an exit the schedule \
+                     granted within {livelock:?} ({polls} poll(s)): a livelock"
+                ));
+            }
+            polls += 1;
+            // As `await_granted_exit_teardowns` waits: the ptrace tracer serves
+            // every guest task from one Tokio thread.
+            if !in_guest && tokio::runtime::Handle::try_current().is_ok() {
+                tokio::time::sleep(flock_model::TEARDOWN_POLL).await;
+            } else {
+                std::thread::sleep(flock_model::TEARDOWN_POLL);
+            }
+        }
+        if polls > 0 {
+            // Host time, at debug level only: no INFO record may carry it.
+            tracing::debug!(
                 "[detcore] a wait for the host teardown of granted exits took {:?} ({polls} \
                  poll(s))",
                 started.elapsed()
             );
         }
-        reported_all
+        Ok(())
     }
 
     /// The guest's own `F_SETLEASE` through `fd` succeeded, leaving its open
