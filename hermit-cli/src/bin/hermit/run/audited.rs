@@ -35,6 +35,7 @@ use crate::app::audit::capture::CaptureFailure;
 use crate::app::audit::capture::capture_writable_view;
 use crate::app::audit::listing::Walked;
 use crate::app::audit::listing::escape_bytes;
+use crate::app::audit::listing::is_under;
 use crate::app::audit::objects::ObjectDir;
 use crate::app::audit::record;
 use crate::app::audit::record::Blob;
@@ -354,6 +355,102 @@ impl RunOpts {
     }
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-M3): an audited run's listing covers
+// exactly what its guest could write.
+/// Hermit's own mounts in an image container, which hold none of the guest's
+/// output: its procfs (with Detcore's placeholder), the device nodes and
+/// devpts, and Hermit's runtime files. Never walked, whatever their flags.
+const HERMIT_OWN_SUBTREES: [&str; 3] = ["/proc", "/dev", "/run/hermit"];
+
+/// The guest paths an audited run's guest could write, which its listing
+/// covers, and the paths below them it could not, which the listing leaves
+/// out, from `mountinfo`: the container's mount table as the guest left it,
+/// read in the container after the guest exits.
+///
+/// A mount the guest could write through is one writable both as a mount and
+/// as a superblock (`rw` first in each of its option fields): the run's
+/// overlay root (with `--image-root=overlay`), its private `/tmp`, `/outbox`,
+/// each tmpfs `--mount`, and any writable mount the guest made itself. Each is
+/// a root of the listing (one under another is walked with it). A mount below
+/// a root that the guest could not write through (the read-only root of
+/// `--image-root=read-only` is below none) is pruned with everything under it,
+/// as are Hermit's own subtrees ([`HERMIT_OWN_SUBTREES`]); with
+/// `--image-root=read-only` the roots are only the writable mounts. Of
+/// several mounts at one mountpoint the last listed, the one on top, counts.
+/// A writable mount below a pruned one could not be reached by the walk, so it
+/// is refused by name rather than left out of the record.
+pub(crate) fn writable_view(mountinfo: &[u8]) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let malformed = |line: &[u8]| {
+        format!(
+            "the audited run's mount table has a row Hermit cannot read: {}",
+            escape_bytes(line)
+        )
+    };
+    let leads_with_rw = |options: &[u8]| options.split(|byte| *byte == b',').next() == Some(b"rw");
+    let mut top: Vec<(Vec<u8>, bool)> = Vec::new();
+    for line in mountinfo
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let fields: Vec<&[u8]> = line.split(|byte| *byte == b' ').collect();
+        let separator = fields
+            .iter()
+            .position(|field| *field == b"-")
+            .ok_or_else(|| malformed(line))?;
+        if separator < 6 || separator + 4 != fields.len() {
+            return Err(malformed(line));
+        }
+        let mountpoint = detcore_model::container_mounts::unescape_mountinfo_path(fields[4])
+            .ok_or_else(|| malformed(line))?;
+        let writable = leads_with_rw(fields[5]) && leads_with_rw(fields[separator + 3]);
+        top.retain(|(other, _)| *other != mountpoint);
+        top.push((mountpoint, writable));
+    }
+    let own = |path: &[u8]| {
+        HERMIT_OWN_SUBTREES
+            .iter()
+            .any(|subtree| is_under(path, subtree.as_bytes()))
+    };
+    let (writable, read_only): (Vec<_>, Vec<_>) = top
+        .into_iter()
+        .filter(|(mountpoint, _)| !own(mountpoint))
+        .partition(|(_, writable)| *writable);
+    let roots: Vec<Vec<u8>> = writable.into_iter().map(|(path, _)| path).collect();
+    let pruned: Vec<Vec<u8>> = read_only
+        .into_iter()
+        .map(|(path, _)| path)
+        .filter(|path| {
+            roots
+                .iter()
+                .any(|root| root != path && is_under(path, root))
+        })
+        .collect();
+    if let Some((hidden, below)) = roots.iter().find_map(|root| {
+        pruned
+            .iter()
+            .find(|prune| *prune != root && is_under(root, prune))
+            .map(|prune| (root, prune))
+    }) {
+        return Err(format!(
+            "--audit cannot list {}: the guest could write it, but it is a mount below {}, which \
+             the guest could not write, so the listing's walk cannot reach it",
+            escape_bytes(hidden),
+            escape_bytes(below)
+        ));
+    }
+    let path = |bytes: Vec<u8>| PathBuf::from(std::ffi::OsStr::from_bytes(&bytes));
+    Ok((
+        roots.into_iter().map(path).collect(),
+        pruned
+            .into_iter()
+            .map(path)
+            .chain(HERMIT_OWN_SUBTREES.iter().map(PathBuf::from))
+            .collect(),
+    ))
+}
+
 /// What the container child of an audited run sends back: the guest's
 /// status and output as a capturing run returns them, and the capture, its
 /// [`Walked`] as JSON text. The container result travels in a format that is
@@ -368,28 +465,6 @@ type AuditedOutcome = (
 );
 
 impl RunOpts {
-    // AUTONOMOUS-BOT-IMPLEMENTED
-    // TODO-HUMAN-REVIEW(nested-containers-M3): an audited run's writable view
-    // is its whole overlay root.
-    /// The guest paths an audited run can write, which its listing covers,
-    /// and the paths below them it cannot, which the listing leaves out. Its
-    /// root is the run's overlay over the image tree (`ImageOverlay`), so the
-    /// guest can write anywhere in `/` (the private `/tmp`, `/outbox` and each
-    /// tmpfs `--mount` included) but `/proc` and `/dev`, which hold Hermit's
-    /// own mounts. The listing therefore holds every file of the root as the
-    /// run left it: the image's files, those the guest wrote, and none it
-    /// removed. That is what "the upper layer is part of the whole output"
-    /// asks of the listing (step M3 of the guest-mounts design), in the
-    /// listing's own terms: an overlay's whiteouts and opaque directories,
-    /// which a listing of the upper layer alone would have to represent, are
-    /// already applied in the root the walk reads.
-    fn audit_roots(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
-        (
-            vec![PathBuf::from("/")],
-            vec![PathBuf::from("/proc"), PathBuf::from("/dev")],
-        )
-    }
-
     /// The step record's `inputs`: the options this run was given, as a run
     /// manifest records them (outputs left out, `--audit` among them), with
     /// what `--audit` implied written out (`strict`, and the epoch, given or
@@ -506,7 +581,6 @@ impl RunOpts {
             })
             .collect::<Vec<_>>();
         let objects = std::sync::Arc::new(ObjectDir::create(dir)?);
-        let (roots, pruned) = self.audit_roots();
 
         let mut options = self.clone();
         options.capture_launch_namespace_mounts();
@@ -541,7 +615,25 @@ impl RunOpts {
                     };
                     return Ok((status, output, None, Some(Err(failure))));
                 }
-                let captured = capture_writable_view(&roots, &pruned, Path::new(OUTBOX), objects)
+                // What the guest could write, from the container's mount
+                // table as the guest left it (`writable_view`).
+                let captured = std::fs::read("/proc/self/mountinfo")
+                    .map_err(|error| CaptureFailure {
+                        refusal: false,
+                        message: format!(
+                            "cannot read the audited run's mount table to find what its guest \
+                             could write: {error}"
+                        ),
+                    })
+                    .and_then(|mountinfo| {
+                        writable_view(&mountinfo).map_err(|message| CaptureFailure {
+                            refusal: true,
+                            message,
+                        })
+                    })
+                    .and_then(|(roots, pruned)| {
+                        capture_writable_view(&roots, &pruned, Path::new(OUTBOX), objects)
+                    })
                     .and_then(|walked| {
                         serde_json::to_string(&walked).map_err(|error| CaptureFailure {
                             refusal: false,
@@ -1092,5 +1184,78 @@ mod tests {
         plain
             .refuse_missing_audit_mount_target(rootfs.path(), Path::new("/data"))
             .unwrap();
+    }
+
+    /// An audited run's listing covers what its guest could write: every
+    /// mount writable as a mount and as a superblock is a root, a mount below
+    /// one that is not writable is pruned, and Hermit's own subtrees are
+    /// always pruned (review of 98cefe1d, section 4: the listing walked all
+    /// of `/` as writable).
+    #[test]
+    fn the_writable_view_is_the_writable_mounts() {
+        use super::writable_view;
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let own = ["/proc", "/dev", "/run/hermit"];
+        let common = "\
+2 1 0:2 /tmpvol/.hermit/tmp /tmp rw,noatime - btrfs /dev/md0 rw,ssd,subvol=/
+3 1 0:4095 / /proc rw,relatime - proc none rw
+4 1 0:3 /null /dev/null rw,nosuid - devtmpfs devtmpfs rw,mode=755
+5 1 0:4 / /dev/pts rw,nosuid,noexec,relatime - devpts none rw,mode=600
+6 1 0:50 / /outbox rw,relatime - tmpfs tmpfs rw
+7 3 0:51 / /proc/.hermit-placeholder rw - tmpfs tmpfs rw
+8 1 0:52 / /etc/ro ro,relatime - tmpfs tmpfs rw
+9 2 0:53 / /tmp/ro\\040dir ro - tmpfs tmpfs ro
+";
+
+        // The overlay root: all of `/`, less what the guest could not write.
+        let overlay = format!(
+            "1 10 0:1 / / rw,noatime - overlay overlay rw,lowerdir=/c/rootfs,upperdir=/c/u\n{common}"
+        );
+        let (roots, pruned) = writable_view(overlay.as_bytes()).unwrap();
+        assert_eq!(roots, paths(&["/", "/tmp", "/outbox"]));
+        let mut expected = vec!["/etc/ro", "/tmp/ro dir"];
+        expected.extend(own);
+        assert_eq!(pruned, paths(&expected));
+
+        // The read-only root: only the writable mounts are roots, and the
+        // root itself is pruned by nothing, since no walk starts above it.
+        let read_only = format!(
+            "1 10 0:2 /users/me/.cache/rootfs / ro,noatime - btrfs /dev/md0 rw,ssd\n{common}"
+        );
+        let (roots, pruned) = writable_view(read_only.as_bytes()).unwrap();
+        assert_eq!(roots, paths(&["/tmp", "/outbox"]));
+        let mut expected = vec!["/tmp/ro dir"];
+        expected.extend(own);
+        assert_eq!(pruned, paths(&expected));
+
+        // A superblock mounted read-only is not writable, whatever the mount.
+        let ro_superblock = "1 10 0:1 / / rw - overlay overlay ro,lowerdir=/c\n";
+        assert_eq!(
+            writable_view(ro_superblock.as_bytes()).unwrap().0,
+            paths(&[])
+        );
+
+        // Of two mounts at one mountpoint, the one on top counts.
+        let stacked = "\
+1 10 0:2 /c / ro - btrfs /dev/md0 rw
+11 1 0:1 / / rw - overlay overlay rw
+";
+        assert_eq!(writable_view(stacked.as_bytes()).unwrap().0, paths(&["/"]));
+
+        // A writable mount below one the guest could not write: refused by
+        // name, not left out of the record.
+        let hidden = "\
+1 10 0:1 / / rw - overlay overlay rw
+12 1 0:60 / /mnt ro - tmpfs tmpfs rw
+13 12 0:61 / /mnt/inner rw - tmpfs tmpfs rw
+";
+        let refused = writable_view(hidden.as_bytes()).unwrap_err();
+        assert!(
+            refused.contains("/mnt/inner") && refused.contains("/mnt"),
+            "{refused}"
+        );
+
+        // A row that is not mountinfo's is refused, not skipped.
+        assert!(writable_view(b"1 10 0:1 / /\n").is_err());
     }
 }

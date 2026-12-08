@@ -164,6 +164,30 @@ impl ContainerMount {
         self.super_options = IMAGE_OVERLAY_ROOT_SUPER_OPTIONS.to_vec();
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-M3): presented values for the
+    // image root's read-only row.
+    /// Show this row, an image run's read-only root (`--image-root=read-only`:
+    /// the cached tree bound read-only at `/`), without what names the host:
+    /// the root of its filesystem `/` instead of the cache's host path, the
+    /// source `none` instead of the host's device, and of the superblock
+    /// options only the leading `ro` or `rw` (the host filesystem's own
+    /// options name devices, subvolumes and paths). The filesystem type stays
+    /// the kernel's, which `statfs` reports for the root anyway (`f_type`).
+    /// The per-mount options are the flags Hermit mounted it with (`ro`).
+    pub fn present_as_image_read_only_root(&mut self) {
+        self.root = b"/".to_vec();
+        self.source = b"none".to_vec();
+        let first = self
+            .super_options
+            .split(|byte| *byte == b',')
+            .next()
+            .filter(|option| matches!(*option, b"ro" | b"rw"))
+            .unwrap_or(b"ro")
+            .to_vec();
+        self.super_options = first;
+    }
+
     /// Whether this row is an ephemeral host FUSE seed
     /// (`crate::procfs::is_ephemeral_host_seed_mount`), which the table never
     /// shows unless Hermit installed it.
@@ -1412,6 +1436,38 @@ mod tests {
                 .as_slice(),
         ] {
             assert_eq!(parse_container_mounts(malformed), None, "{malformed:?}");
+        }
+    }
+
+    /// An image run's read-only root (`--image-root=read-only`), the cached
+    /// tree bound read-only, is shown without the cache's host path, the host
+    /// device and the host filesystem's options; its type stays the kernel's.
+    #[test]
+    fn an_image_read_only_root_is_shown_without_host_paths() {
+        let mut rows = parse_container_mounts(
+            b"1 10 0:2 /users/u/.cache/hermit/oci-rootfs/c6/rootfs / ro,noatime,nodiratime - btrfs /dev/md0 rw,compress=zstd:3,ssd,discard=async,space_cache=v2,subvolid=5,subvol=/\n\
+              3 1 0:4095 / /proc rw,relatime - proc none rw\n",
+        )
+        .unwrap();
+        let untouched = rows[1..].to_vec();
+        for row in rows.iter_mut().filter(|row| row.mountpoint == b"/") {
+            row.present_as_image_read_only_root();
+        }
+        assert_eq!(&rows[1..], &untouched[..]);
+        let table = ContainerMountTable {
+            mounts: rows,
+            hidden_ancestors: Vec::new(),
+        };
+        let mountinfo = String::from_utf8(table.mountinfo()).unwrap();
+        assert_eq!(
+            mountinfo.lines().next(),
+            Some("1 10 0:2 / / ro,noatime,nodiratime - btrfs none rw")
+        );
+        let mounts = String::from_utf8(table.mounts(&[])).unwrap();
+        for text in [&mountinfo, &mounts] {
+            assert!(!text.contains("rootfs"), "{text}");
+            assert!(!text.contains("/dev/md0"), "{text}");
+            assert!(!text.contains("subvol"), "{text}");
         }
     }
 

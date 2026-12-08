@@ -20,6 +20,13 @@
 #[unsafe(link_section = ".preinit_array")]
 static CAPTURE_STARTUP_STDIN: unsafe extern "C" fn() = hermit::app::capture_startup_stdin;
 
+// The launcher's signal dispositions, recorded before Rust's runtime ignores
+// SIGPIPE and before any thread lets glibc install its SIGSETXID handler; every
+// guest starts with exactly these (`detcore::launcher_signals`).
+#[used]
+#[unsafe(link_section = ".preinit_array")]
+static CAPTURE_LAUNCHER_SIGNALS: unsafe extern "C" fn() = detcore::launcher_signals::capture;
+
 fn main() {
     if let Some(status) = hermit::app::executable_entry() {
         std::process::exit(status);
