@@ -82,6 +82,7 @@ pub mod netlink_audit;
 pub mod netlink_route;
 pub mod nonwaiting_write;
 mod page;
+mod parallel_profile;
 mod pidfd_self;
 #[cfg(test)]
 mod pidfd_self_tests;
@@ -3638,6 +3639,11 @@ impl<T: RecordOrReplay> Detcore<T> {
         token: &mut Option<preemptions::callback_history::Token>,
         site: preemptions::callback_history::Site,
     ) {
+        if self.cfg.logical_parallel_frontiers() {
+            // This policy settles fixed own-compute prefixes in the live
+            // controller. Syscall costs and causal joins do not move them.
+            return;
+        }
         if let Some(ends) = slice_boundary::replay_expiration(guest.thread_state())
             .unwrap_or_else(|error| crate::scheduler::exit_on_scheduler_refusal(&error))
         {
@@ -4022,7 +4028,14 @@ impl<T: RecordOrReplay> Detcore<T> {
         let dettid = guest.thread_state().dettid;
         let mut current_time = guest.thread_state().thread_logical_time.as_nanos();
 
-        if let Some(mut max_timeslice_end) = guest.thread_state().max_timeslice_end {
+        if self.cfg.logical_parallel_frontiers() {
+            // Ready owns the next imprecise physical poll. This posthook
+            // must neither manufacture a precise slice nor charge another
+            // logical checkpoint for a physically late report.
+            guest.thread_state_mut().last_rcb_timer = None;
+            guest.thread_state_mut().last_rcb_timer_is_max = false;
+            guest.thread_state_mut().armed_instruction_offset = None;
+        } else if let Some(mut max_timeslice_end) = guest.thread_state().max_timeslice_end {
             assert!(guest.config().max_timeslice.is_some());
             let mut replay_rcb_end = guest.thread_state().replay_rcb_end;
             // TODO: get rid of fractional NANOS_PER_RCB so it's clear that this does not lose precision:
@@ -5227,6 +5240,22 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         config.experimental_parallel_processes != 0
     }
 
+    fn compute_region_timer_policy(config: &Config) -> reverie::ComputeRegionTimerPolicy {
+        if config.logical_parallel_frontiers() {
+            reverie::ComputeRegionTimerPolicy::RetainedImprecisePolls
+        } else {
+            reverie::ComputeRegionTimerPolicy::OrdinaryCallbacks
+        }
+    }
+
+    async fn handle_compute_region_progress<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        progress: reverie::ComputeRegionProgress,
+    ) -> Result<reverie::ComputeRegionResume, Error> {
+        Box::pin(tool_global::parallel_compute_progress(guest, progress)).await
+    }
+
     async fn handle_compute_region_ready<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -5811,6 +5840,29 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         guest: &mut G,
         signal: Signal,
     ) -> Result<Option<Signal>, Errno> {
+        if self.cfg.logical_parallel_frontiers() {
+            if let Err(error) = Box::pin(parallel_profile::signal(guest, signal as i32)).await {
+                crate::scheduler::exit_on_scheduler_refusal(&error);
+            }
+            let info = guest.signal_info().unwrap_or_else(|| {
+                crate::scheduler::exit_on_scheduler_refusal(
+                    &"logical-child-signal-info-unavailable",
+                )
+            });
+            // Preserve the existing dequeue and duplicate-claim ledger first.
+            // Its boolean alone is not proof: the controller separately binds
+            // this notification to an ordered, physically published exit.
+            self.inbound_dequeued(guest, SigWrapper::from(signal))
+                .await?;
+            if let Err(error) = tool_global::logical_discard_child_signal(guest, &info).await {
+                crate::scheduler::exit_on_scheduler_refusal(&error);
+            }
+            guest.thread_state_mut().claimed_sigchld = false;
+            // A proved default-ignored notification invokes no guest handler
+            // and creates no scheduler turn. Wait already joined the child's
+            // committed exit; no work or continuous counter is removed here.
+            return Ok(None);
+        }
         self.catch_up_lone_slice_ends(guest).await;
         let delivered = self
             .handle_inbound_signal(guest, SigWrapper::from(signal))
@@ -5852,6 +5904,11 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         guest: &mut G,
         signal: i32,
     ) -> Result<Option<i32>, Errno> {
+        if self.cfg.logical_parallel_frontiers()
+            && let Err(error) = Box::pin(parallel_profile::signal(guest, signal)).await
+        {
+            crate::scheduler::exit_on_scheduler_refusal(&error);
+        }
         self.catch_up_lone_slice_ends(guest).await;
         let delivered = self
             .handle_inbound_signal(guest, SigWrapper(signal))
@@ -7233,6 +7290,11 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
 
     /// A timer fires to preempt the guest and give other threads a turn.
     async fn handle_timer_event<G: Guest<Self>>(&self, guest: &mut G) {
+        if self.cfg.logical_parallel_frontiers() {
+            crate::scheduler::exit_on_scheduler_refusal(
+                &"logical-frontier-unclassified-timer-callback",
+            );
+        }
         if guest.thread_state().lone_slice_end.is_some() {
             // While a thread runs alone the only timer armed is the backstop
             // (`arm_lone_backstop`): no slice ends here. Process the ends it
@@ -7259,6 +7321,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         guest: &mut G,
         call: Syscall,
     ) -> Result<i64, Error> {
+        if self.cfg.logical_parallel_frontiers() {
+            Box::pin(parallel_profile::syscall(guest, &call)).await?;
+        }
         // Before anything this callback changes: the slice ends a lone thread
         // ran past came first (`catch_up_lone_slice_ends`).
         self.catch_up_lone_slice_ends(guest).await;
@@ -9351,6 +9416,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         guest: &mut G,
         raw: reverie::syscalls::RawSyscall,
     ) -> Result<i64, Error> {
+        if self.cfg.logical_parallel_frontiers() {
+            return Err(anyhow::anyhow!("logical-frontier-unknown-syscall: {}", raw.nr,).into());
+        }
         // The slice ends a lone thread ran past came first, as at a named
         // syscall's entry.
         self.catch_up_lone_slice_ends(guest).await;

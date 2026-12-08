@@ -4,11 +4,10 @@
  */
 
 //! Experimental physical compute cohorts. A compute reply never grants Tool
-//! effects. All members stop before their callbacks are admitted in logical
-//! identity order. The backend keeps timer transport and precision alignment
-//! inside computation and reports only Tool-visible endpoints. Their clock
-//! samples are diagnostic here; ordinary RCB accounting still runs under the
-//! exclusive effect owner, once, in that same order.
+//! effects. Precise policy admits stopped callbacks in logical identity order.
+//! Logical-frontier policy instead retains independent compute owners and
+//! exposes fixed count prefixes before selecting an effect. Both require every
+//! physical owner stopped before the exclusive effect grant.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -24,6 +23,14 @@ use reverie::MemoryMap;
 use super::*;
 use crate::types::DetTime;
 use crate::types::MmId;
+
+#[path = "logical_progress.rs"]
+mod logical_progress;
+
+pub(crate) use logical_progress::LogicalComputeGrant;
+pub(crate) use logical_progress::LogicalEffectGrant;
+pub(crate) use logical_progress::LogicalReady;
+pub(crate) use logical_progress::LogicalSettlement;
 
 /// A coalescing wake permit for the single parallel controller. This never
 /// selects a guest: after a wake the controller rechecks scheduler custody.
@@ -99,6 +106,18 @@ struct SpawnBurst {
     fresh_spawn: bool,
 }
 
+/// A default-ignored notification proved at its child's ordered exit. Standard
+/// SIGCHLD may coalesce: an unconsumed witness is not a missing delivery and
+/// never causes a synthetic send. Keep it until the parent retires.
+#[derive(Debug)]
+struct LogicalIgnoredChild {
+    child: DetPid,
+    code: i32,
+    status: i32,
+    published: bool,
+    consumed: bool,
+}
+
 /// Owned by the same scheduler as all ordinary resource grants. Dropping an
 /// RPC future does not remove its member or release a compute/effect turn.
 #[derive(Debug)]
@@ -113,6 +132,8 @@ pub(crate) struct ParallelRuntime {
     parked_pollers: BTreeSet<DetTid>,
     final_clocks: BTreeMap<(DetTid, DetTid, u64), DetTime>,
     failed: Option<String>,
+    logical: Option<logical_progress::LogicalProgress>,
+    logical_ignored_children: BTreeMap<(DetPid, i32), LogicalIgnoredChild>,
     pub(super) changed: Arc<ControllerWake>,
 }
 
@@ -129,8 +150,81 @@ impl ParallelRuntime {
             parked_pollers: BTreeSet::new(),
             final_clocks: BTreeMap::new(),
             failed: None,
+            logical: None,
+            logical_ignored_children: BTreeMap::new(),
             changed: Arc::new(ControllerWake::default()),
         }
+    }
+
+    pub(super) fn from_config(cfg: &Config) -> Self {
+        let mut runtime = Self::new(
+            usize::from(cfg.experimental_parallel_processes),
+            cfg.experimental_parallel_spawn_burst,
+        );
+        if cfg.logical_parallel_frontiers() {
+            runtime.logical = Some(logical_progress::LogicalProgress::new(cfg));
+        }
+        runtime
+    }
+
+    pub(crate) fn logical_ready(
+        &mut self,
+        tid: DetTid,
+        ready: LogicalReady,
+    ) -> Result<Ivar<Result<LogicalComputeGrant, String>>, String> {
+        if let Some(reason) = &self.failed {
+            return Err(reason.clone());
+        }
+        let bootstrap = self.serial_owner == Some(tid);
+        let result = self
+            .logical
+            .as_mut()
+            .ok_or("logical-frontier-policy-not-enabled")?
+            .ready(tid, ready, bootstrap)?;
+        self.serial_owner = None;
+        // Only a completed ordered effect can make a failed internal poll
+        // worth retrying. Physical progress reports never clear this set.
+        self.parked_pollers.clear();
+        self.changed.notify_one();
+        Ok(result)
+    }
+
+    pub(crate) fn logical_progress(
+        &mut self,
+        tid: DetTid,
+        mm: MmId,
+        region: u64,
+        actual_counter: u64,
+    ) -> Result<Ivar<Result<LogicalComputeGrant, String>>, String> {
+        if let Some(reason) = &self.failed {
+            return Err(reason.clone());
+        }
+        let result = self
+            .logical
+            .as_mut()
+            .ok_or("logical-frontier-policy-not-enabled")?
+            .progress(tid, mm, region, actual_counter)?;
+        self.changed.notify_one();
+        Ok(result)
+    }
+
+    pub(crate) fn logical_arrived(
+        &mut self,
+        tid: DetTid,
+        mm: MmId,
+        region: u64,
+        actual_counter: u64,
+    ) -> Result<Ivar<Result<LogicalEffectGrant, String>>, String> {
+        if let Some(reason) = &self.failed {
+            return Err(reason.clone());
+        }
+        let result = self
+            .logical
+            .as_mut()
+            .ok_or("logical-frontier-policy-not-enabled")?
+            .arrived(tid, mm, region, actual_counter)?;
+        self.changed.notify_one();
+        Ok(result)
     }
 
     /// Called only for a newly registered, successful ordinary fork, from
@@ -223,6 +317,9 @@ impl ParallelRuntime {
         if self.failed.is_none() {
             self.failed = Some(reason.to_owned());
         }
+        if let Some(logical) = &self.logical {
+            logical.fail(reason);
+        }
         for ready in self.ready.values() {
             ready.reply.try_put(Err(reason.to_owned()));
         }
@@ -290,7 +387,10 @@ impl ParallelRuntime {
     /// a legacy resource request. A signal already sent to this task remains
     /// pending until the controller's existing resume; it grants no new turn.
     pub(super) fn holds_compute_stop(&self, tid: DetTid) -> bool {
-        self.ready.contains_key(&tid)
+        self.logical
+            .as_ref()
+            .is_some_and(|logical| logical.holds_stop(tid))
+            || self.ready.contains_key(&tid)
             || self.wave.as_ref().is_some_and(|wave| {
                 wave.members.iter().any(|member| {
                     member.tid == tid && matches!(member.stage, Stage::Waiting | Stage::Arrived(_))
@@ -299,23 +399,31 @@ impl ParallelRuntime {
     }
 
     fn effect_owner(&self) -> Option<DetTid> {
-        self.wave
+        self.logical
             .as_ref()
-            .and_then(|wave| {
-                wave.members
-                    .iter()
-                    .find(|m| matches!(m.stage, Stage::Effect))
-                    .map(|m| m.tid)
+            .and_then(|logical| logical.effect_owner())
+            .or_else(|| {
+                self.wave
+                    .as_ref()
+                    .and_then(|wave| {
+                        wave.members
+                            .iter()
+                            .find(|m| matches!(m.stage, Stage::Effect))
+                            .map(|m| m.tid)
+                    })
+                    .or(self.serial_owner)
             })
-            .or(self.serial_owner)
     }
 
     fn computing(&self) -> bool {
-        self.wave.as_ref().is_some_and(|wave| {
-            wave.members
-                .iter()
-                .any(|m| matches!(m.stage, Stage::Computing | Stage::Waiting))
-        })
+        self.logical
+            .as_ref()
+            .is_some_and(|logical| logical.computing())
+            || self.wave.as_ref().is_some_and(|wave| {
+                wave.members
+                    .iter()
+                    .any(|m| matches!(m.stage, Stage::Computing | Stage::Waiting))
+            })
     }
 
     pub(crate) fn ready(
@@ -466,6 +574,521 @@ enum Action {
 }
 
 impl Scheduler {
+    /// Extend the stable-mask classification only to backend stops actually
+    /// retained by this controller during the child's exclusive effect.
+    pub(super) fn logical_parent_held_for_child_exit(&self, parent: DetTid, child: DetTid) -> bool {
+        self.parallel_runtime.as_ref().is_some_and(|runtime| {
+            runtime.logical.is_some()
+                && runtime.holds_compute_stop(parent)
+                && self.logical_effect_is_exclusive(child).is_ok()
+        })
+    }
+
+    /// No new notification may interrupt speculative computation unless its
+    /// default-ignored meaning and publication barrier are established first.
+    /// A root with no live guest parent has no such notification obligation.
+    pub(super) fn logical_child_exit_admission(
+        &self,
+        thread: DetTid,
+        process: DetPid,
+    ) -> Result<(), String> {
+        if !self
+            .parallel_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.logical.is_some())
+        {
+            return Ok(());
+        }
+        self.logical_effect_is_exclusive(thread)?;
+        let Some(parent) = self.thread_tree.parent_process(&process) else {
+            return Ok(());
+        };
+        if !self.next_turns.contains_key(&parent) {
+            return Ok(());
+        }
+        if !self.backend.reports_child_exit_publication
+            || self.thread_tree.my_thread_group(&parent).len() != 1
+            || self.thread_tree.reaps_children_automatically(parent)
+            || self.classify_child_exit_notification(process, parent)
+                != ChildExitNotification::Discard
+        {
+            return Err("logical-frontier-child-exit-notification-unproven".into());
+        }
+        // Raw exit reports per-thread status; the existing Exit arm promotes
+        // it to the process ledger at settle_exit_grant before recording the
+        // witness. Group exit already populated the process entry.
+        if !self.child_exit_sigchld.exit_status.contains_key(&process)
+            && !self
+                .child_exit_sigchld
+                .raw_exit_status
+                .contains_key(&thread)
+        {
+            return Err("logical-frontier-child-exit-status-unproven".into());
+        }
+        Ok(())
+    }
+
+    /// Called from the existing Discard arm before its publication hold is
+    /// installed. Ownership feeds the ordinary duplicate-copy ledger; this
+    /// policy creates no ChildExit timer and sends no extra SIGCHLD.
+    pub(super) fn logical_remember_discarded_child(
+        &mut self,
+        parent: DetPid,
+        child: DetPid,
+    ) -> Result<(), String> {
+        if !self
+            .parallel_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.logical.is_some())
+        {
+            return Ok(());
+        }
+        let info = *self
+            .child_exit_sigchld
+            .exit_status
+            .get(&child)
+            .ok_or("logical-frontier-child-exit-status-unproven")?;
+        let visible = match self.thread_tree.pid_namespaces.namespace_of(parent) {
+            Some(namespace) => self
+                .thread_tree
+                .pid_namespaces
+                .localize(Some(namespace), child)
+                .ok_or("logical-frontier-child-pid-unproven")?,
+            None => child.as_raw(),
+        };
+        let key = (parent, visible);
+        if self
+            .parallel_runtime
+            .as_ref()
+            .unwrap()
+            .logical_ignored_children
+            .contains_key(&key)
+        {
+            return Err("logical-frontier-child-notification-reused".into());
+        }
+        if !self.child_exit_sigchld.own(parent, child) {
+            return Err("logical-frontier-child-exit-status-unproven".into());
+        }
+        let published = self.child_exit_publications_completed.contains(&child);
+        self.parallel_runtime
+            .as_mut()
+            .unwrap()
+            .logical_ignored_children
+            .insert(
+                key,
+                LogicalIgnoredChild {
+                    child,
+                    code: info.code,
+                    status: info.status,
+                    published,
+                    consumed: false,
+                },
+            );
+        Ok(())
+    }
+
+    pub(super) fn logical_note_child_publication(&mut self, child: DetPid) {
+        if let Some(runtime) = &mut self.parallel_runtime {
+            for notice in runtime
+                .logical_ignored_children
+                .values_mut()
+                .filter(|notice| notice.child == child)
+            {
+                notice.published = true;
+            }
+        }
+    }
+
+    /// The Tool already ran the ordinary dequeue/duplicate ledger. This
+    /// query authenticates its original kernel siginfo before suppressing a
+    /// default-ignored copy without creating an InboundSignal scheduler turn.
+    pub(crate) fn logical_discard_child_signal(
+        &mut self,
+        thread: DetTid,
+        code: i32,
+        child: i32,
+        status: i32,
+    ) -> Result<(), String> {
+        self.logical_effect_is_exclusive(thread)?;
+        let parent = self
+            .registered_process(thread)
+            .ok_or("logical-frontier-sigchld-parent-unregistered")?;
+        let bit = kernel_signal_bit(libc::SIGCHLD);
+        let blocked = self
+            .saved_guest_sigmasks
+            .get(&thread)
+            .copied()
+            .or_else(|| self.signal_mask_field(parent, Some(thread), "SigBlk"));
+        if self.thread_tree.my_thread_group(&parent).len() != 1
+            || self.thread_tree.reaps_children_automatically(parent)
+            || self
+                .signal_mask_field(parent, None, "SigIgn")
+                .is_none_or(|mask| mask & bit != 0)
+            || self
+                .signal_mask_field(parent, None, "SigCgt")
+                .is_none_or(|mask| mask & bit != 0)
+            || blocked.is_none_or(|mask| mask & bit != 0)
+        {
+            return Err("logical-frontier-sigchld-disposition-unproven".into());
+        }
+        let runtime = self.parallel_runtime.as_ref().unwrap();
+        let notice = runtime
+            .logical_ignored_children
+            .get(&(parent, child))
+            .ok_or("logical-frontier-sigchld-without-committed-exit")?;
+        if !crate::scheduler::child_exit_sigchld::is_child_exit_code(code)
+            || notice.code != code
+            || notice.status != status
+        {
+            return Err("logical-frontier-sigchld-siginfo-mismatch".into());
+        }
+        if !notice.published || self.child_exit_publications_pending.contains(&notice.child) {
+            return Err("logical-frontier-sigchld-before-publication".into());
+        }
+        if notice.consumed {
+            return Err("logical-frontier-sigchld-witness-already-consumed".into());
+        }
+        if !self.child_exit_sigchld.attributed.contains(&thread) {
+            return Err("logical-frontier-sigchld-dequeue-not-attributed".into());
+        }
+        self.parallel_runtime
+            .as_mut()
+            .unwrap()
+            .logical_ignored_children
+            .get_mut(&(parent, child))
+            .unwrap()
+            .consumed = true;
+        self.child_exit_sigchld.attributed.remove(&thread);
+        self.blocked.sigchld_fenced.remove(&parent);
+        self.blocked.sigchld_ready.remove(&thread);
+        Ok(())
+    }
+
+    /// Authenticate an effect prehook against the controller's actual custody.
+    /// Held peer callbacks remain allowed: they cannot resume until this owner
+    /// returns Ready or parks. Bootstrap uses the same exclusive serial grant.
+    pub(crate) fn logical_effect_is_exclusive(&self, tid: DetTid) -> Result<(), String> {
+        let runtime = self
+            .parallel_runtime
+            .as_ref()
+            .ok_or("logical-effect-controller-unavailable")?;
+        let logical = runtime
+            .logical
+            .as_ref()
+            .ok_or("logical-effect-policy-not-enabled")?;
+        if let Some(reason) = &runtime.failed {
+            return Err(reason.clone());
+        }
+        if runtime.effect_owner() != Some(tid) || !logical.rendezvous_complete() {
+            return Err("logical-effect-without-exclusive-custody".into());
+        }
+        Ok(())
+    }
+
+    /// Exclusive custody plus the complete registered/controller inventory.
+    /// A parked or held peer still counts. This is only the scheduler's half
+    /// of sole-task admission: the caller must also consult LiveTasks, which
+    /// retains unregistered clones and exits until their consuming boundaries.
+    pub(crate) fn logical_effect_has_sole_task(&self, tid: DetTid) -> Result<bool, String> {
+        self.logical_effect_is_exclusive(tid)?;
+        let process = self
+            .registered_process(tid)
+            .ok_or("logical-effect-owner-unregistered")?;
+        let logical = self
+            .parallel_runtime
+            .as_ref()
+            .unwrap()
+            .logical
+            .as_ref()
+            .unwrap();
+        Ok(self.next_turns.len() == 1
+            && self.next_turns.contains_key(&tid)
+            && self.thread_tree.my_thread_group(&process).len() == 1
+            && logical.live_tids().all(|owner| owner == tid))
+    }
+
+    /// Derive the first logical policy's exclusions from this scheduler's
+    /// actual inventory. A fresh Ready is not an assertion of eligibility.
+    fn logical_frontier_admission(
+        &self,
+        logical: &logical_progress::LogicalProgress,
+    ) -> Result<(), String> {
+        logical.private_inventory()?;
+        if !self.blocked.timed_waiters.holds_nothing()
+            || !self.poll_deadlines.is_empty()
+            || self.virtual_timeout.is_some()
+        {
+            return Err("logical-frontier-deadline-obligation".into());
+        }
+        for (present, reason) in [
+            (
+                !self.blocked.external_io_blockers.is_empty(),
+                "logical-frontier-external-io-obligation",
+            ),
+            (
+                !self.blocked.rt_sigsuspend_blockers.is_empty(),
+                "logical-frontier-sigsuspend-obligation",
+            ),
+            (
+                !self.blocked.physical_child_waiters.is_empty(),
+                "logical-frontier-physical-child-wait-obligation",
+            ),
+            (
+                !self.blocked.physical_child_ready.is_empty(),
+                "logical-frontier-physical-child-ready-obligation",
+            ),
+            (
+                !self.blocked.sigchld_deferred.is_empty(),
+                "logical-frontier-deferred-sigchld-obligation",
+            ),
+            (
+                self.host_timed_signals_everywhere != 0,
+                "logical-frontier-container-host-signal-obligation",
+            ),
+            (
+                self.host_timed_signals
+                    .values()
+                    .any(|signals| *signals != 0),
+                "logical-frontier-process-host-signal-obligation",
+            ),
+            (
+                self.happens_before.is_some(),
+                "logical-frontier-happens-before-obligation",
+            ),
+        ] {
+            if present {
+                return Err(reason.into());
+            }
+        }
+        if !self.blocked.futex_waiters.is_empty() || !self.blocked.pi_futex_owners.is_empty() {
+            return Err("logical-frontier-futex-obligation".into());
+        }
+        for tid in logical.live_tids() {
+            let process = self
+                .registered_process(tid)
+                .ok_or("logical-frontier-owner-unregistered")?;
+            if self.thread_tree.my_thread_group(&process).len() != 1 {
+                return Err("logical-frontier-process-not-single-threaded".into());
+            }
+            if !self.inbound_signals(tid).is_empty() {
+                return Err("logical-frontier-pending-signal".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn logical_parallel_action(
+        &mut self,
+        global_time: &Arc<Mutex<GlobalTime>>,
+        last: &Result<Resources, SkipTurn>,
+        prepared: &mut bool,
+    ) -> Action {
+        let mut detached = self.parallel_runtime.take();
+        let result = (|| {
+            let runtime = detached.as_mut().unwrap();
+            if let Some(reason) = &runtime.failed {
+                return Action::Failed(reason.clone());
+            }
+            let owner = runtime.effect_owner();
+            let logical = runtime.logical.as_ref().unwrap();
+            if logical
+                .live_tids()
+                .any(|tid| !self.next_turns.contains_key(&tid) && Some(tid) != owner)
+            {
+                return Action::Failed("logical-frontier-owner-disappeared".into());
+            }
+            if logical.computing() || !self.parallel_requests_quiesced(runtime) {
+                return Action::Wait(runtime.changed.clone());
+            }
+            // Refuse before maintenance can consume a due deadline and hide
+            // the obligation from the fresh pre-compute inventory below.
+            if !self.blocked.timed_waiters.holds_nothing()
+                || !self.poll_deadlines.is_empty()
+                || self.virtual_timeout.is_some()
+            {
+                return Action::Failed("logical-frontier-deadline-obligation".into());
+            }
+            if let Some(owner) = owner {
+                let retired = !self.next_turns.contains_key(&owner);
+                let parked = !self.run_queue.contains_tid(owner);
+                if retired || parked {
+                    if runtime.logical.as_ref().unwrap().has_owner(owner) {
+                        if let Err(reason) = runtime
+                            .logical
+                            .as_mut()
+                            .unwrap()
+                            .retire_or_park(owner, retired)
+                        {
+                            return Action::Failed(reason);
+                        }
+                    }
+                    runtime.serial_owner = None;
+                    if retired {
+                        runtime
+                            .logical_ignored_children
+                            .retain(|(parent, _), _| *parent != owner);
+                    }
+                    // Retirement or a committed blocking effect can change
+                    // an internal pipe/wait predicate. Physical polls cannot.
+                    runtime.parked_pollers.clear();
+                    if retired && *prepared {
+                        return Action::Skipped;
+                    }
+                } else if self.next_turns[&owner].req.is_empty() {
+                    return Action::Wait(runtime.changed.clone());
+                } else {
+                    let yielded_poll = self.next_turns[&owner]
+                        .req
+                        .try_read_with(|request| {
+                            request.as_ref().is_ok_and(|resources| {
+                                Self::is_polling_turn(resources)
+                                    && resources.poll_attempt > 0
+                                    && Self::waits_after_a_failed_attempt(resources)
+                            })
+                        })
+                        .unwrap_or(false);
+                    if yielded_poll && self.run_queue.tids().any(|tid| *tid != owner) {
+                        let internal = self.next_turns[&owner]
+                            .req
+                            .try_read_with(|request| {
+                                request.as_ref().is_ok_and(|resources| {
+                                    resources.polls_guest_state_only
+                                        && !resources.polls_a_named_fifo
+                                })
+                            })
+                            .unwrap_or(false);
+                        if !internal {
+                            return Action::Failed("logical-frontier-host-poll-obligation".into());
+                        }
+                        if runtime.logical.as_ref().unwrap().has_owner(owner)
+                            && let Err(reason) = runtime
+                                .logical
+                                .as_mut()
+                                .unwrap()
+                                .retire_or_park(owner, false)
+                        {
+                            return Action::Failed(reason);
+                        }
+                        runtime.serial_owner = None;
+                        runtime.parked_pollers.insert(owner);
+                    }
+                }
+            }
+
+            // The prior ordinary grant is charged once, independently of the
+            // number of physical Progress reports or logical prefix rounds.
+            // Reattach custody while lifecycle maintenance consults it.
+            self.parallel_runtime = detached.take();
+            let maintenance = if !*prepared {
+                self.bump_global_time(global_time, last);
+                *prepared = true;
+                if self.virtual_clock_ends_run() {
+                    Ok(())
+                } else {
+                    self.step2_process_blocked(global_time)
+                }
+            } else {
+                Ok(())
+            };
+            detached = self.parallel_runtime.take();
+            let runtime = detached.as_mut().unwrap();
+            if maintenance.is_err() {
+                return Action::Skipped;
+            }
+            if let Some(reason) = &runtime.failed {
+                return Action::Failed(reason.clone());
+            }
+            if self.virtual_clock_ends_run() {
+                return Action::Wait(runtime.changed.clone());
+            }
+            if !self.parallel_requests_quiesced(runtime) {
+                return Action::Wait(runtime.changed.clone());
+            }
+            if let Some(owner) = runtime.effect_owner() {
+                if let Some(turn) = self.next_turns.get(&owner).cloned()
+                    && !turn.req.is_empty()
+                    && self.run_queue.tentative_pop_tid(owner).is_some()
+                {
+                    return Action::Selected(owner, turn.req, turn.resp);
+                }
+                return Action::Wait(runtime.changed.clone());
+            }
+
+            // A child/root whose backend has not reached Ready cannot be
+            // omitted from the frontier. Drain its existing startup requests
+            // under serial custody before releasing any new compute round.
+            let mut queued: Vec<_> = self.run_queue.tids().copied().collect();
+            queued.sort();
+            if let Some(tid) = queued
+                .iter()
+                .find(|tid| {
+                    !runtime.logical.as_ref().unwrap().has_owner(**tid)
+                        && !runtime.parked_pollers.contains(tid)
+                })
+                .copied()
+            {
+                let Some(turn) = self.next_turns.get(&tid).cloned() else {
+                    return Action::Wait(runtime.changed.clone());
+                };
+                if turn.req.is_empty() {
+                    return Action::Wait(runtime.changed.clone());
+                }
+                runtime.serial_owner = Some(tid);
+                self.run_queue.tentative_pop_tid(tid).unwrap();
+                return Action::Selected(tid, turn.req, turn.resp);
+            }
+            // Prefix-drain work can arrive after an empty ordinary turn.
+            // Return a SkipTurn to run its next causal drain without charging
+            // the same old grant again. No timer obligation is admitted.
+            if self.pass_has_pending_work() {
+                return Action::Skipped;
+            }
+            if let Err(reason) = self.logical_frontier_admission(runtime.logical.as_ref().unwrap())
+            {
+                return Action::Failed(reason);
+            }
+            let runnable_parked = queued
+                .iter()
+                .copied()
+                .filter(|tid| {
+                    runtime.logical.as_ref().unwrap().is_parked(*tid)
+                        && !runtime.parked_pollers.contains(tid)
+                        && self
+                            .next_turns
+                            .get(tid)
+                            .is_some_and(|turn| !turn.req.is_empty())
+                })
+                .collect();
+            // One snapshot is used for every proposal and every bound.
+            let floor = global_time.lock().unwrap().as_nanos();
+            match runtime
+                .logical
+                .as_mut()
+                .unwrap()
+                .step(floor, &runnable_parked)
+            {
+                Err(reason) => Action::Failed(reason),
+                Ok(logical_progress::Step::Waiting) => Action::Wait(runtime.changed.clone()),
+                Ok(logical_progress::Step::Empty) if !runtime.parked_pollers.is_empty() => {
+                    Action::Failed("logical-frontier-internal-pollers-without-producer".into())
+                }
+                Ok(logical_progress::Step::Empty) => Action::Skipped,
+                Ok(logical_progress::Step::Effect(owner)) => {
+                    if let Some(turn) = self.next_turns.get(&owner).cloned()
+                        && !turn.req.is_empty()
+                        && self.run_queue.tentative_pop_tid(owner).is_some()
+                    {
+                        Action::Selected(owner, turn.req, turn.resp)
+                    } else {
+                        Action::Wait(runtime.changed.clone())
+                    }
+                }
+            }
+        })();
+        self.parallel_runtime = detached;
+        result
+    }
+
     /// Ordinary request quiescence, except for tasks stopped in a compute
     /// callback. Such tasks cannot file their next ordinary request until we
     /// release that callback. A newborn or an effect owner has no such hold:
@@ -486,6 +1109,13 @@ impl Scheduler {
         last: &Result<Resources, SkipTurn>,
         prepared: &mut bool,
     ) -> Action {
+        if self
+            .parallel_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.logical.is_some())
+        {
+            return self.logical_parallel_action(global_time, last, prepared);
+        }
         let mut detached = self.parallel_runtime.take();
         let result = (|| {
             let runtime = detached.as_mut().unwrap();
@@ -784,6 +1414,369 @@ mod tests {
         resources.insert(ResourceID::SleepUntil(deadline), Permission::RW);
         request.put(Ok(resources));
         scheduler.file_timed_wait(thread, deadline);
+    }
+
+    #[test]
+    fn logical_progress_keeps_one_turn_charge_and_checks_effect_custody() {
+        let config = Config {
+            experimental_parallel_processes: 2,
+            experimental_parallel_policy:
+                detcore_model::config::ExperimentalParallelPolicy::LogicalFrontiers,
+            max_timeslice: std::num::NonZeroU64::new(100),
+            scheduler_turn_cost: std::num::NonZeroU64::new(7),
+            ..Config::default()
+        };
+        let mut scheduler = Scheduler::new(&config);
+        let time = Arc::new(Mutex::new(GlobalTime::new(&config)));
+        let thread = tid(3);
+        register(&mut scheduler, thread, true);
+        scheduler.parallel_runtime.as_mut().unwrap().serial_owner = Some(thread);
+        assert!(
+            scheduler.logical_effect_is_exclusive(thread).is_ok(),
+            "bootstrap retains exclusive effect custody"
+        );
+        assert_eq!(scheduler.logical_effect_has_sole_task(thread), Ok(true));
+        let ready = scheduler
+            .parallel_runtime
+            .as_mut()
+            .unwrap()
+            .logical_ready(
+                thread,
+                LogicalReady {
+                    process: thread,
+                    mm: MmId::initial(thread),
+                    memory_map: Some(
+                        MemoryMap::from_maps(b"00001000-00002000 rw-p 00000000 00:00 0 \n")
+                            .unwrap(),
+                    ),
+                    time: DetTime::new(&config),
+                    accounted_counter: 0,
+                    actual_counter: 0,
+                },
+            )
+            .unwrap();
+        let last = Ok(Resources::new(thread));
+        let mut prepared = false;
+        assert!(matches!(
+            scheduler.parallel_action(&time, &last, &mut prepared),
+            Action::Wait(_)
+        ));
+        let charged = time.lock().unwrap().as_nanos();
+        let mut grant = ready.try_read().unwrap().unwrap();
+        assert_eq!(
+            scheduler.logical_effect_is_exclusive(thread).unwrap_err(),
+            "logical-effect-without-exclusive-custody"
+        );
+        assert_eq!(
+            scheduler.logical_effect_has_sole_task(thread).unwrap_err(),
+            "logical-effect-without-exclusive-custody"
+        );
+        let mut counter = 0;
+        for _ in 0..2 {
+            counter += grant.poll_after_rcbs + 1;
+            let progress = scheduler
+                .parallel_runtime
+                .as_mut()
+                .unwrap()
+                .logical_progress(thread, MmId::initial(thread), grant.region, counter)
+                .unwrap();
+            assert!(matches!(
+                scheduler.parallel_action(&time, &last, &mut prepared),
+                Action::Wait(_)
+            ));
+            assert_eq!(
+                time.lock().unwrap().as_nanos(),
+                charged,
+                "physical Progress must not charge another scheduler turn"
+            );
+            grant = progress.try_read().unwrap().unwrap();
+            assert!(
+                grant.settlement.is_none(),
+                "physical progress must not publish a local clock"
+            );
+        }
+        let effect = scheduler
+            .parallel_runtime
+            .as_mut()
+            .unwrap()
+            .logical_arrived(thread, MmId::initial(thread), grant.region, counter + 1)
+            .unwrap();
+        assert!(matches!(
+            scheduler.parallel_action(&time, &last, &mut prepared),
+            Action::Wait(_)
+        ));
+        assert!(effect.try_read().unwrap().is_ok());
+        assert_eq!(time.lock().unwrap().as_nanos(), charged);
+        assert!(scheduler.logical_effect_is_exclusive(thread).is_ok());
+        assert_eq!(scheduler.logical_effect_has_sole_task(thread), Ok(true));
+        assert_eq!(
+            scheduler.logical_effect_is_exclusive(tid(5)).unwrap_err(),
+            "logical-effect-without-exclusive-custody"
+        );
+    }
+
+    type LogicalChildFixture = (
+        Scheduler,
+        DetTid,
+        DetTid,
+        Ivar<Result<LogicalComputeGrant, String>>,
+    );
+
+    fn logical_child_exit_fixture() -> LogicalChildFixture {
+        let config = Config {
+            experimental_parallel_processes: 2,
+            experimental_parallel_policy:
+                detcore_model::config::ExperimentalParallelPolicy::LogicalFrontiers,
+            max_timeslice: std::num::NonZeroU64::new(100),
+            ..Config::default()
+        }
+        .with_backend(|backend| {
+            backend.reports_child_exit_publication = true;
+            backend.reports_kernel_child_exit_signals = true;
+        });
+        let mut scheduler = Scheduler::new(&config);
+        let (parent, child) = (tid(3), tid(5));
+        register(&mut scheduler, parent, true);
+        scheduler.thread_tree.add_child_with_wait_metadata(
+            parent,
+            child,
+            true,
+            false,
+            libc::SIGCHLD,
+        );
+        scheduler.next_turns.insert(
+            child,
+            ThreadNextTurn {
+                dettid: child,
+                child_tid_addr: 0,
+                req: Ivar::new(),
+                resp: Ivar::new(),
+                protocol: Default::default(),
+            },
+        );
+        for field in ["SigIgn", "SigCgt"] {
+            scheduler.test_signal_masks.insert((parent, None, field), 0);
+        }
+        scheduler
+            .test_signal_masks
+            .insert((parent, Some(parent), "SigBlk"), 0);
+        scheduler.child_exit_sigchld_control(
+            child,
+            child_exit_sigchld::ChildExitSigchldControl::ExitStatus {
+                code: libc::CLD_EXITED,
+                status: 17,
+                uid: 1000,
+            },
+        );
+        let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+        runtime.serial_owner = Some(parent);
+        let ready = runtime
+            .logical_ready(
+                parent,
+                LogicalReady {
+                    process: parent,
+                    mm: MmId::initial(parent),
+                    memory_map: Some(
+                        MemoryMap::from_maps(b"00001000-00002000 rw-p 00000000 00:00 0 \n")
+                            .unwrap(),
+                    ),
+                    time: DetTime::new(&config),
+                    accounted_counter: 0,
+                    actual_counter: 0,
+                },
+            )
+            .unwrap();
+        // A newborn's ordinary startup/exit is serialized while the parent's
+        // Ready reply remains held, exactly the controller's bootstrap.
+        runtime.serial_owner = Some(child);
+        (scheduler, parent, child, ready)
+    }
+
+    #[test]
+    fn sole_effect_inventory_counts_held_peers_and_incomplete_registration() {
+        let (mut scheduler, parent, child, _ready) = logical_child_exit_fixture();
+        assert!(scheduler.logical_effect_is_exclusive(child).is_ok());
+        assert_eq!(
+            scheduler.logical_effect_has_sole_task(child),
+            Ok(false),
+            "the held parent is a peer even though it cannot run"
+        );
+        // Fault-injection control: losing an ordinary slot cannot hide the
+        // peer which the compute controller still retains. This deliberately
+        // inconsistent census is not presented as a Linux lifecycle event.
+        scheduler.next_turns.remove(&parent);
+        assert_eq!(
+            scheduler.logical_effect_has_sole_task(child),
+            Ok(false),
+            "a retained controller owner counts without an ordinary slot"
+        );
+
+        let config = Config {
+            experimental_parallel_processes: 2,
+            experimental_parallel_policy:
+                detcore_model::config::ExperimentalParallelPolicy::LogicalFrontiers,
+            ..Config::default()
+        };
+        let mut scheduler = Scheduler::new(&config);
+        register(&mut scheduler, parent, true);
+        scheduler.parallel_runtime.as_mut().unwrap().serial_owner = Some(parent);
+        assert_eq!(scheduler.logical_effect_has_sole_task(parent), Ok(true));
+        register(&mut scheduler, child, false);
+        assert_eq!(
+            scheduler.logical_effect_has_sole_task(parent),
+            Ok(false),
+            "a registered owner outside the runnable queue still counts"
+        );
+        scheduler.next_turns.remove(&child);
+        scheduler.thread_tree.add_child(parent, tid(9), false);
+        assert_eq!(
+            scheduler.logical_effect_has_sole_task(parent),
+            Ok(false),
+            "an incompletely registered sibling cannot make a process single-threaded"
+        );
+    }
+
+    #[test]
+    fn ignored_child_notification_requires_publication_siginfo_and_ledger_attribution() {
+        let (mut scheduler, parent, child, ready) = logical_child_exit_fixture();
+        assert_eq!(
+            scheduler.classify_child_exit_notification(child, parent),
+            ChildExitNotification::Discard
+        );
+        scheduler
+            .logical_child_exit_admission(child, child)
+            .unwrap();
+        scheduler
+            .logical_remember_discarded_child(parent, child)
+            .unwrap();
+        scheduler.child_exit_publications_pending.insert(child);
+
+        // Return the child bootstrap grant and enter the parent's actual
+        // compute/Arrived protocol before asking to suppress its notification.
+        let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+        runtime.serial_owner = None;
+        runtime
+            .logical
+            .as_mut()
+            .unwrap()
+            .step(LogicalTime::ZERO, &BTreeSet::new())
+            .unwrap();
+        let grant = ready.try_read().unwrap().unwrap();
+        runtime
+            .logical_arrived(parent, MmId::initial(parent), grant.region, 1)
+            .unwrap();
+        runtime
+            .logical
+            .as_mut()
+            .unwrap()
+            .step(LogicalTime::ZERO, &BTreeSet::new())
+            .unwrap();
+        assert_eq!(
+            scheduler
+                .logical_discard_child_signal(parent, libc::CLD_EXITED, child.as_raw(), 17)
+                .unwrap_err(),
+            "logical-frontier-sigchld-before-publication"
+        );
+        assert!(scheduler.complete_child_exit_publication(child));
+        for (code, pid, status, refusal) in [
+            (
+                libc::SI_USER,
+                child.as_raw(),
+                17,
+                "logical-frontier-sigchld-siginfo-mismatch",
+            ),
+            (
+                libc::CLD_EXITED,
+                child.as_raw(),
+                18,
+                "logical-frontier-sigchld-siginfo-mismatch",
+            ),
+            (
+                libc::CLD_EXITED,
+                99,
+                17,
+                "logical-frontier-sigchld-without-committed-exit",
+            ),
+            (
+                libc::CLD_EXITED,
+                child.as_raw(),
+                17,
+                "logical-frontier-sigchld-dequeue-not-attributed",
+            ),
+        ] {
+            assert_eq!(
+                scheduler
+                    .logical_discard_child_signal(parent, code, pid, status)
+                    .unwrap_err(),
+                refusal
+            );
+        }
+        let answer = scheduler.child_exit_sigchld_control_for_receiver(
+            parent,
+            child_exit_sigchld::ChildExitSigchldControl::Taken {
+                code: libc::CLD_EXITED,
+                pid: child.as_raw(),
+                value: 0,
+                admits: true,
+            },
+        );
+        assert_eq!(
+            answer,
+            child_exit_sigchld::ChildExitSigchldAnswer::Claimed(false)
+        );
+        scheduler
+            .logical_discard_child_signal(parent, libc::CLD_EXITED, child.as_raw(), 17)
+            .unwrap();
+        assert!(scheduler.child_exit_sigchld.attributed.is_empty());
+        assert_eq!(
+            scheduler
+                .logical_discard_child_signal(parent, libc::CLD_EXITED, child.as_raw(), 17)
+                .unwrap_err(),
+            "logical-frontier-sigchld-witness-already-consumed"
+        );
+    }
+
+    #[test]
+    fn logical_child_exit_refuses_caught_blocked_unknown_or_autoreaping_parent() {
+        for field in ["SigCgt", "SigBlk", "unreadable", "autoreap"] {
+            let (mut scheduler, parent, child, _) = logical_child_exit_fixture();
+            match field {
+                "SigCgt" => {
+                    scheduler
+                        .test_signal_masks
+                        .insert((parent, None, "SigCgt"), kernel_signal_bit(libc::SIGCHLD));
+                }
+                "SigBlk" => {
+                    scheduler.test_signal_masks.insert(
+                        (parent, Some(parent), "SigBlk"),
+                        kernel_signal_bit(libc::SIGCHLD),
+                    );
+                }
+                "autoreap" => scheduler
+                    .thread_tree
+                    .set_sigchld_disposition(parent, false, true),
+                _ => {
+                    scheduler
+                        .test_signal_masks
+                        .remove(&(parent, None, "SigCgt"));
+                }
+            }
+            assert_eq!(
+                scheduler
+                    .logical_child_exit_admission(child, child)
+                    .unwrap_err(),
+                "logical-frontier-child-exit-notification-unproven",
+                "{field}"
+            );
+            assert!(
+                scheduler
+                    .parallel_runtime
+                    .as_ref()
+                    .unwrap()
+                    .logical_ignored_children
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

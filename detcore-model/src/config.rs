@@ -32,6 +32,26 @@ use crate::time::NANOS_PER_RCB;
 use crate::time::NANOS_PER_SCHED;
 use crate::time::RcbTimeMultiplier;
 
+/// Scheduling policy within the opt-in process-compute prototype.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum
+)]
+pub enum ExperimentalParallelPolicy {
+    /// Closed waves ending at actual precise timer or effect boundaries.
+    #[default]
+    Precise,
+    /// Retained physical polls, logical checkpoints and ordered causal clocks.
+    LogicalFrontiers,
+}
+
 const fn default_backend_capabilities() -> BackendCapabilities {
     DEFAULT_BACKEND_CAPABILITIES
 }
@@ -839,6 +859,14 @@ pub struct Config {
     #[serde(default)]
     #[clap(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=8))]
     pub experimental_parallel_processes: u16,
+
+    /// Choose the experimental process-compute policy. Logical frontiers retain
+    /// all branch progress across imprecise physical polls and join local clocks
+    /// only at ordered effects. This changes clock and slice semantics; uncertain
+    /// independence and unsupported asynchronous interactions refuse before effects.
+    #[serde(default)]
+    #[clap(long, value_enum, default_value = "precise")]
+    pub experimental_parallel_policy: ExperimentalParallelPolicy,
 
     /// In experimental process mode, let a creator finish a bounded burst of
     /// forks before releasing its children's compute regions. A non-fork
@@ -2251,6 +2279,11 @@ impl Config {
     /// This does not establish mapping independence or backend support.
     pub fn experimental_parallel_refusal(&self) -> Option<&'static str> {
         if self.experimental_parallel_processes == 0 {
+            if self.experimental_parallel_policy != ExperimentalParallelPolicy::Precise {
+                return Some(
+                    "parallel-policy-requires-process-mode: enable --experimental-parallel-processes",
+                );
+            }
             if self.experimental_parallel_spawn_burst {
                 return Some(
                     "--experimental-parallel-spawn-burst requires --experimental-parallel-processes",
@@ -2307,7 +2340,35 @@ impl Config {
                  remove --chaos, --passthru-opt and --untrap-passthrough-syscalls",
             );
         }
+        if self.logical_parallel_frontiers() && self.experimental_parallel_spawn_burst {
+            return Some(
+                "parallel-frontier-spawn-burst-unsupported: remove --experimental-parallel-spawn-burst; retained polls need logical activation of held children",
+            );
+        }
+        if self.logical_parallel_frontiers()
+            && (self.target_timeslice.is_some()
+                || self.chaos_per_thread_slowdown
+                || self.preemption_stacktrace
+                || self.stop_after_turn.is_some()
+                || self.stop_after_iter.is_some()
+                || self.signal_at.is_some()
+                || self.happens_before.is_some()
+                || !self.interrupt_at.is_empty()
+                || self.gdbserver
+                || self.virtual_timeout.is_some()
+                || self.cap_preemption_charge)
+        {
+            return Some(
+                "parallel-frontier-stop-dependent-policy-unsupported: logical progress requires fixed-rate compute checkpoints without scheduled signals, stops, timeouts, debugger or capped preemption charges",
+            );
+        }
         None
+    }
+
+    /// Whether physical compute polls use the new causal-clock policy.
+    pub fn logical_parallel_frontiers(&self) -> bool {
+        self.experimental_parallel_processes != 0
+            && self.experimental_parallel_policy == ExperimentalParallelPolicy::LogicalFrontiers
     }
 
     /// Check invariants that must hold at every execution boundary without mutating the config.
@@ -2485,6 +2546,7 @@ impl Config {
     /// preemption record may carry.
     pub fn replays_lone_preemptions(&self) -> bool {
         !self.eager_lone_preemptions
+            && !self.logical_parallel_frontiers()
             && self.use_preemption_timer()
             && self.use_rcb_time()
             && self.sequentialize_threads
@@ -2803,6 +2865,19 @@ impl fmt::Display for Config {
         }
         if self.untrap_passthrough_syscalls {
             write!(f, " --untrap-passthrough-syscalls")?;
+        }
+        if self.experimental_parallel_processes != 0 {
+            write!(
+                f,
+                " --experimental-parallel-processes={}",
+                self.experimental_parallel_processes
+            )?;
+            if self.logical_parallel_frontiers() {
+                write!(f, " --experimental-parallel-policy=logical-frontiers")?;
+            }
+            if self.experimental_parallel_spawn_burst {
+                write!(f, " --experimental-parallel-spawn-burst")?;
+            }
         }
         match self.runs_post_fork {
             RunsPostFork::Child => {}
@@ -4555,7 +4630,8 @@ mod legacy_backend_json {
     /// `allow_unresolved_restart_codes` came after it too: only the ptrace
     /// backend on aarch64 asks Detcore about restart codes, so it is never
     /// written and reads as false.
-    const FIELDS_WITHOUT_A_LEGACY_KEY: [&str; 68] = [
+    const FIELDS_WITHOUT_A_LEGACY_KEY: [&str; 69] = [
+        "experimental_parallel_policy",
         "backend",
         "strict_schedule_boundaries",
         "record_host_inputs",
@@ -4857,6 +4933,13 @@ mod legacy_backend_json {
                     .deserialize(serde_json::Value::Null)
                     .map(Some)
                     .map_err(<A::Error as de::Error>::custom),
+                Some("experimental_parallel_policy") => {
+                    let precise = serde_json::to_value(super::ExperimentalParallelPolicy::Precise)
+                        .map_err(<A::Error as de::Error>::custom)?;
+                    seed.deserialize(precise)
+                        .map(Some)
+                        .map_err(<A::Error as de::Error>::custom)
+                }
                 // Numbered by a PID namespace, as its serde default is.
                 Some("guest_ids") => {
                     let namespace = serde_json::to_value(crate::pid::GuestIds::Namespace)
@@ -5178,7 +5261,7 @@ mod legacy_backend_json {
                 | "chaos_instruction_offset"
                 | "untrap_passthrough_syscalls"
                 | "allow_unresolved_restart_codes" => Ok(()),
-                "replay_continue_fairly" => Ok(()),
+                "replay_continue_fairly" | "experimental_parallel_policy" => Ok(()),
                 _ => self.inner.serialize_field(key, value),
             }
         }
@@ -5201,6 +5284,81 @@ mod legacy_backend_json {
 #[cfg(test)]
 mod tests {
     use super::parse_post_crash_timeslice;
+
+    #[test]
+    fn logical_frontiers_require_process_mode_and_refuse_stop_dependent_options() {
+        use super::Config;
+        use super::ExperimentalParallelPolicy;
+        let mut cfg = Config {
+            experimental_parallel_policy: ExperimentalParallelPolicy::LogicalFrontiers,
+            ..Config::default()
+        };
+        assert!(!cfg.logical_parallel_frontiers());
+        assert!(
+            cfg.experimental_parallel_refusal()
+                .unwrap()
+                .starts_with("parallel-policy-requires-process-mode:")
+        );
+        cfg.experimental_parallel_processes = 2;
+        cfg.sequentialize_threads = true;
+        cfg.virtualize_time = true;
+        cfg.virtualize_cpuid = true;
+        cfg.max_timeslice = std::num::NonZeroU64::new(200_000_000);
+        cfg.panic_on_rcb_overshoot = true;
+        assert!(cfg.logical_parallel_frontiers());
+        assert_eq!(cfg.experimental_parallel_refusal(), None);
+        assert!(!cfg.replays_lone_preemptions());
+        let mutations: &[fn(&mut Config)] = &[
+            |c| c.target_timeslice = std::num::NonZeroU64::new(1_000_000),
+            |c| c.chaos_per_thread_slowdown = true,
+            |c| c.preemption_stacktrace = true,
+            |c| c.stop_after_turn = Some(1),
+            |c| c.stop_after_iter = Some(1),
+            |c| c.gdbserver = true,
+            |c| c.virtual_timeout = std::num::NonZeroU64::new(1_000_000),
+            |c| c.cap_preemption_charge = true,
+        ];
+        for mutate in mutations {
+            let mut changed = cfg.clone();
+            mutate(&mut changed);
+            assert!(
+                changed
+                    .experimental_parallel_refusal()
+                    .unwrap()
+                    .starts_with("parallel-frontier-stop-dependent-policy-unsupported:")
+            );
+            changed.experimental_parallel_policy = ExperimentalParallelPolicy::Precise;
+            assert_eq!(changed.experimental_parallel_refusal(), None);
+        }
+        cfg.experimental_parallel_spawn_burst = true;
+        assert!(
+            cfg.experimental_parallel_refusal()
+                .unwrap()
+                .starts_with("parallel-frontier-spawn-burst-unsupported:")
+        );
+    }
+
+    #[test]
+    fn logical_policy_round_trips_current_config_but_leaves_legacy_bytes_unchanged() {
+        let mut cfg = Config::default();
+        let legacy = to_legacy_backend_json(&cfg).unwrap();
+        cfg.experimental_parallel_policy = super::ExperimentalParallelPolicy::LogicalFrontiers;
+        assert_eq!(to_legacy_backend_json(&cfg).unwrap(), legacy);
+        let current = serde_json::to_string(&cfg).unwrap();
+        let round_trip: Config = serde_json::from_str(&current).unwrap();
+        assert_eq!(
+            round_trip.experimental_parallel_policy,
+            super::ExperimentalParallelPolicy::LogicalFrontiers
+        );
+        for old in [legacy.clone(), positional(&legacy)] {
+            let restored = from_legacy_backend_json(&old).unwrap();
+            assert_eq!(
+                restored.experimental_parallel_policy,
+                super::ExperimentalParallelPolicy::Precise
+            );
+            assert_eq!(to_legacy_backend_json(&restored).unwrap(), legacy);
+        }
+    }
 
     #[test]
     fn parallel_compute_refuses_imprecise_or_recorded_boundaries() {
@@ -6311,7 +6469,7 @@ mod tests {
                 | "chaos_instruction_offset"
                 | "untrap_passthrough_syscalls"
                 | "allow_unresolved_restart_codes" => {}
-                "replay_continue_fairly" => {}
+                "replay_continue_fairly" | "experimental_parallel_policy" => {}
                 other => expected.push(other.to_owned()),
             }
         }
@@ -6358,9 +6516,11 @@ mod tests {
         // them in dh-mvz7y, chaos_timed_wait_spread later, `autofs_roots` and
         // `notice_autofs_eloop` later still, then
         // `ephemeral_port_range_override`, then `startup_unmonitored`), so
-        // fifty-three keys fewer than fields.
+        // fifty-four keys fewer than fields, including the new ptrace-only
+        // experimental_parallel_policy. The encoded legacy key order stays
+        // identical; only the current Config field count grows.
         assert!(!fields.iter().any(|field| field == "shared_dequeue_timers"));
-        assert_eq!(fields.len(), keys.len() + 53);
+        assert_eq!(fields.len(), keys.len() + 54);
     }
 
     /// `record_host_inputs` never enters the legacy form, whatever its value:

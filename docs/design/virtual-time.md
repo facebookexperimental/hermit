@@ -480,3 +480,58 @@ order equal. Include multiple crossed checkpoints, repeated clock reads,
 fork/exec continuity, child reap, pre-effect file/signal/timer refusals and the
 infinite-counted-loop control. Preserve feature-off comparisons. Model tests
 or a retained-poll backend test alone do not establish this runtime capability.
+
+
+#### Initial implementation profile and changed assumptions
+
+The opt-in `--experimental-parallel-policy=logical-frontiers` implementation
+uses the existing process-parallelism controller and leaves `precise` as the
+default policy. It is still under validation. The first strict raw-static
+fork/join probe completed the children's arithmetic and clock reads but refused
+on the old deferred-SIGCHLD path; that failed probe is not a determinism result.
+
+The local compute quantum now counts only cumulative own RCB work. Syscall and
+instruction costs still advance the complete continuous clock, but do not
+consume that compute quantum. An accounted backend tail after an ordered
+effect preserves its phase: that effect's non-RCB costs precede the tail's
+checkpoint timestamps, and every crossed checkpoint is charged once. Physical
+polls never publish the global floor. An asynchronous startup or terminal RPC
+may report inherited/already committed time but must not raise that floor;
+only an exclusive effect owner may do that. A clock-neutral reply does not
+join its caller to a host-timed snapshot of later effects.
+
+A newborn can enter its startup callback before the parent's fork registration.
+Its full inherited clock stays in that pending RPC until its authenticated
+start grant. Publication then requires exclusive custody and a clock no later
+than the committed floor; it inserts the child's component without advancing
+that floor. Registration alone does not release the pending clock. At a real
+effect boundary, the backend forces the stopped thread off CPU before the
+callback reads the endpoint counter, including when the perf mapping cannot
+read the active hardware counter directly.
+
+The first pre-effect profile has a total syscall-number/argument/owned-state
+classifier. Unsupported operations refuse even if no peer happens to be running
+at that physical instant. File writes are restricted to the existing typed
+pipe model. Inherited stdout/stderr may also be written after the scheduler,
+controller and existing live-task ledger prove the caller is alone: no other
+owner, clone in flight, unreaped child, unknown membership or pending terminal
+writes. This check uses the inherited device resource, not fd numbers or the
+synthetic stdio stat. It does not permit such output while a peer's retained
+computation exists. Shared VM, timers, signal sends, new signal handlers,
+futexes, arbitrary prctl/ioctl and unknown syscalls refuse. Supported bootstrap
+operations manipulate only the task's own private memory and narrow TLS state.
+This deliberately excludes ordinary compiler startup and file output until the
+mapping/backing-object protocol supports them; the earlier compiler result
+belongs to the precise policy.
+
+Default-ignored SIGCHLD needs separate treatment from a guest signal handler.
+The implementation retains an exit witness while the child holds ordered
+effect custody, waits for actual kernel exit publication before any resume,
+and authenticates the resulting notification through the existing dequeue and
+duplicate ledger. Suppressing that proved ignored notification creates no
+additional scheduler turn. A missing witness, caught/blocked signal, unknown
+mask or unresolved publication must refuse. A held computing parent's mask is
+usable only when the controller proves its physical custody and fresh signal
+state; a caller declaration does not establish this fact. These lifecycle
+paths remain under runtime validation; the failed first probe supplies no
+evidence for them.

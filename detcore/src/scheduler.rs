@@ -30,7 +30,7 @@ pub(crate) mod guest_send_admission;
 #[cfg(test)]
 mod guest_send_admission_tests;
 pub(crate) mod itimer_coalesce;
-mod parallel_runtime;
+pub(crate) mod parallel_runtime;
 pub(crate) mod parked;
 #[cfg(test)]
 pub(crate) mod parked_tests;
@@ -6269,12 +6269,8 @@ impl Scheduler {
                 cfg.sched_sticky_random_param,
             ),
             turn: 0,
-            parallel_runtime: (cfg.experimental_parallel_processes != 0).then(|| {
-                parallel_runtime::ParallelRuntime::new(
-                    usize::from(cfg.experimental_parallel_processes),
-                    cfg.experimental_parallel_spawn_burst,
-                )
-            }),
+            parallel_runtime: (cfg.experimental_parallel_processes != 0)
+                .then(|| parallel_runtime::ParallelRuntime::from_config(cfg)),
             reserved_input_control: None,
             reserved_input_operations: None,
             reserved_input_tasks: BTreeMap::new(),
@@ -9955,6 +9951,7 @@ impl Scheduler {
     /// released.
     pub(crate) fn complete_child_exit_publication(&mut self, detpid: DetPid) -> bool {
         let released = self.child_exit_publications_pending.remove(&detpid);
+        self.logical_note_child_publication(detpid);
         self.note_sigkill_publication(detpid);
         if !released {
             // No hold yet: the process was consumed before its Exit request
@@ -10607,7 +10604,10 @@ impl Scheduler {
     /// thread Linux notifies (`wait_owner`); it must still belong to `parent`
     /// and be parked at the scheduler on an internal polling probe or a child
     /// wait, outside rt_sigsuspend and the temporary-mask syscalls (ppoll,
-    /// pselect6, epoll_pwait), so its mask is stable and the guest's own. The parent's SIGCHLD disposition comes from
+    /// pselect6, epoll_pwait). The logical-frontier policy also accepts a
+    /// parent held at a backend compute callback while this child has the
+    /// exclusive effect grant: every process is physically stopped there.
+    /// Thus its mask is stable and the guest's own. The parent's SIGCHLD disposition comes from
     /// /proc (ptrace guests are host processes whose dispositions Detcore
     /// passes through unchanged); the mask from the saved guest mask when
     /// Detcore holds a private one, else /proc. Anything unreadable is
@@ -10631,23 +10631,26 @@ impl Scheduler {
         // internal polling probe or a child wait, outside the temporary-mask
         // syscalls. Every other request (rt_sigsuspend, a signal in flight,
         // futexes, sleeps, external operations) and an unparked task stay
-        // Undecided, with the synthetic SIGCHLD path as before.
+        // Undecided, with the synthetic SIGCHLD path as before. The new
+        // logical policy's physically held parent is the one extra covered
+        // state; its controller, not the caller, proves that stop custody.
         let covered = !self.blocked.rt_sigsuspend_blockers.contains_key(&receiving)
-            && self
-                .next_turns
-                .get(&receiving)
-                .and_then(|turn| turn.req.try_read())
-                .and_then(Result::ok)
-                .is_some_and(|request| {
-                    !request.resources.is_empty()
-                        && request.resources.keys().all(|resource| {
-                            matches!(
-                                resource,
-                                ResourceID::InternalIOPolling | ResourceID::WaitChild { .. }
-                            )
-                        })
-                        && !matches!(request.fyi.as_str(), "ppoll" | "pselect6" | "epoll_pwait")
-                });
+            && (self.logical_parent_held_for_child_exit(receiving, child)
+                || self
+                    .next_turns
+                    .get(&receiving)
+                    .and_then(|turn| turn.req.try_read())
+                    .and_then(Result::ok)
+                    .is_some_and(|request| {
+                        !request.resources.is_empty()
+                            && request.resources.keys().all(|resource| {
+                                matches!(
+                                    resource,
+                                    ResourceID::InternalIOPolling | ResourceID::WaitChild { .. }
+                                )
+                            })
+                            && !matches!(request.fyi.as_str(), "ppoll" | "pselect6" | "epoll_pwait")
+                    }));
         if !covered {
             return ChildExitNotification::Undecided;
         }
@@ -20370,6 +20373,9 @@ impl Scheduler {
             // SI_TKILL for one child, so only the scheduler wait readiness is
             // synthesized on that path.
             ResourceID::Exit { group, process, mm } => {
+                if let Err(reason) = self.logical_child_exit_admission(dettid, *process) {
+                    exit_on_scheduler_refusal(&reason);
+                }
                 if self.group_exit_decider == Some(dettid) {
                     self.group_exit_decider = None;
                 }
@@ -20506,6 +20512,12 @@ impl Scheduler {
                         Some(ChildExitNotification::None | ChildExitNotification::Discard)
                             if controlled_parent.is_some() => {}
                         Some(ChildExitNotification::None | ChildExitNotification::Discard) => {
+                            if notification == Some(ChildExitNotification::Discard)
+                                && let Err(reason) =
+                                    self.logical_remember_discarded_child(parent, *process)
+                            {
+                                exit_on_scheduler_refusal(&reason);
+                            }
                             // A publication already reported (the process was
                             // consumed before this grant) needs no hold: the
                             // kernel has already notified the parent.

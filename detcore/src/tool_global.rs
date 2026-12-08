@@ -3602,6 +3602,136 @@ impl GlobalTool for GlobalState {
             (
                 _,
                 mm,
+                GlobalRequest::LogicalDiscardChildSignal {
+                    code,
+                    child,
+                    status,
+                },
+            ) => {
+                let mut sched = self.sched.lock().unwrap();
+                let tid = DetTid::from_raw(from.as_raw());
+                let result = if sched.backend_failed() || !sched.rpc_incarnation_matches(tid, mm) {
+                    Err("logical-child-signal-stale-incarnation".to_owned())
+                } else {
+                    sched.logical_discard_child_signal(tid, code, child, status)
+                };
+                return (None, GlobalResponse::LogicalDiscardChildSignal(result));
+            }
+            (_, mm, GlobalRequest::LogicalEffectCheck) => {
+                let sched = self.sched.lock().unwrap();
+                let tid = DetTid::from_raw(from.as_raw());
+                let result = if sched.backend_failed() || !sched.rpc_incarnation_matches(tid, mm) {
+                    Err("logical-effect-check-stale-incarnation".to_owned())
+                } else {
+                    sched.logical_effect_has_sole_task(tid)
+                };
+                return (None, GlobalResponse::LogicalEffectCheck(result));
+            }
+            (
+                time,
+                mm,
+                GlobalRequest::LogicalComputeReady {
+                    process,
+                    memory_map,
+                    accounted_counter,
+                    actual_counter,
+                },
+            ) => {
+                let wait = {
+                    let mut sched = self.sched.lock().unwrap();
+                    let tid = DetTid::from_raw(from.as_raw());
+                    if sched.backend_failed()
+                        || !sched.rpc_incarnation_matches(tid, mm)
+                        || sched.registered_process(tid) != Some(process)
+                    {
+                        Err("parallel-frontier-ready-stale-incarnation".to_owned())
+                    } else {
+                        sched
+                            .parallel_runtime
+                            .as_mut()
+                            .ok_or_else(|| "parallel-compute-not-enabled".to_owned())
+                            .and_then(|runtime| {
+                                runtime.logical_ready(
+                                    tid,
+                                    crate::scheduler::parallel_runtime::LogicalReady {
+                                        process,
+                                        mm,
+                                        memory_map,
+                                        time,
+                                        accounted_counter,
+                                        actual_counter,
+                                    },
+                                )
+                            })
+                    }
+                };
+                let result = match wait {
+                    Ok(wait) => wait.get().await,
+                    Err(error) => Err(error),
+                };
+                return (None, GlobalResponse::LogicalCompute(result));
+            }
+            (
+                _,
+                mm,
+                GlobalRequest::LogicalComputeProgress {
+                    region,
+                    actual_counter,
+                },
+            ) => {
+                let wait = {
+                    let mut sched = self.sched.lock().unwrap();
+                    let tid = DetTid::from_raw(from.as_raw());
+                    if sched.backend_failed() || !sched.rpc_incarnation_matches(tid, mm) {
+                        Err("parallel-frontier-progress-stale-incarnation".to_owned())
+                    } else {
+                        sched
+                            .parallel_runtime
+                            .as_mut()
+                            .ok_or_else(|| "parallel-compute-not-enabled".to_owned())
+                            .and_then(|runtime| {
+                                runtime.logical_progress(tid, mm, region, actual_counter)
+                            })
+                    }
+                };
+                let result = match wait {
+                    Ok(wait) => wait.get().await,
+                    Err(error) => Err(error),
+                };
+                return (None, GlobalResponse::LogicalCompute(result));
+            }
+            (
+                _,
+                mm,
+                GlobalRequest::LogicalComputeArrived {
+                    region,
+                    actual_counter,
+                },
+            ) => {
+                let wait = {
+                    let mut sched = self.sched.lock().unwrap();
+                    let tid = DetTid::from_raw(from.as_raw());
+                    if sched.backend_failed() || !sched.rpc_incarnation_matches(tid, mm) {
+                        Err("parallel-frontier-arrival-stale-incarnation".to_owned())
+                    } else {
+                        sched
+                            .parallel_runtime
+                            .as_mut()
+                            .ok_or_else(|| "parallel-compute-not-enabled".to_owned())
+                            .and_then(|runtime| {
+                                runtime.logical_arrived(tid, mm, region, actual_counter)
+                            })
+                    }
+                };
+                let result = match wait {
+                    Ok(wait) => wait.get().await,
+                    Err(error) => Err(error),
+                };
+                return (None, GlobalResponse::LogicalEffect(result));
+            }
+            (
+                _,
+                mm,
                 GlobalRequest::ComputeRegionReady {
                     process,
                     memory_map,
@@ -4642,6 +4772,7 @@ impl GlobalState {
         // the surviving leader separately. Hold admission through clock
         // accounting so logical teardown cannot linearize between the two.
         let mut tombstoned_deregistration = None;
+        let deferred_start_clock;
         {
             let mut sched = self.lock_rpc_scheduler(consuming_cleanup).await;
             if exec_reconnect.is_none()
@@ -4733,6 +4864,17 @@ impl GlobalState {
                 &request,
                 GlobalRequest::StartNewThread(child_dettid, ..) if *child_dettid == dtid
             ) && self.global_time.lock().unwrap().contains_thread(dtid);
+            // A new child's inherited header can arrive before its creator's
+            // registration publishes the fork's clock. Retain that full header
+            // in this RPC until the actual start grant; its host arrival must
+            // neither advance the causal floor nor decide whether we refuse.
+            // A reconnect keeps its existing component and existing skip rule.
+            deferred_start_clock = self.cfg.logical_parallel_frontiers()
+                && !is_thread_reconnect
+                && matches!(
+                    &request,
+                    GlobalRequest::StartNewThread(child_dettid, ..) if *child_dettid == dtid
+                );
 
             // A vfork child registers itself, so this message is its
             // registration and the first to carry its clock.
@@ -4746,15 +4888,33 @@ impl GlobalState {
             // TODO: eventually the vector clock should be in shared memory, and
             // the local clocks should update truly asynchrously.  Therefore it
             // SHOULD be safe to always push through this update on any rpc.
+            // Consuming cleanup after a failed logical run retains its full
+            // local history for terminal accounting, but cannot publish that
+            // history as another effect or replace the original failure with
+            // a missing-custody refusal. No clock is clamped or advanced here.
+            let failed_logical_cleanup = self.cfg.logical_parallel_frontiers()
+                && consuming_cleanup
+                && sched.backend_failed();
             if tombstoned_deregistration.is_none()
                 && exec_reconnect.is_none()
                 && !is_thread_reconnect
+                && !deferred_start_clock
+                && !failed_logical_cleanup
             {
-                self.global_time.lock().unwrap().update_global_time(
-                    dtid,
-                    time_from_guest,
-                    guest_time.inherited_nanos(),
-                );
+                let mut clock = self.global_time.lock().unwrap();
+                if self.cfg.logical_parallel_frontiers()
+                    && sched.logical_effect_is_exclusive(dtid).is_err()
+                    && time_from_guest > clock.as_nanos()
+                {
+                    crate::scheduler::exit_on_scheduler_refusal(&format!(
+                        "logical-frontier-clock-publication-without-effect: sender={dtid} own={time_from_guest} floor={} request={request:?}",
+                        clock.as_nanos(),
+                    ));
+                }
+                // Inherited startup and consumed terminal reports may arrive
+                // asynchronously, but may not raise this policy's committed
+                // effect floor. A private physical poll never reaches here.
+                clock.update_global_time(dtid, time_from_guest, guest_time.inherited_nanos());
             }
         }
         if let Some(deregistration) = tombstoned_deregistration {
@@ -4769,7 +4929,12 @@ impl GlobalState {
         #[allow(clippy::unit_arg)]
         let resp = match request {
             GlobalRequest::ComputeRegionReady { .. }
-            | GlobalRequest::ComputeRegionArrived { .. } => {
+            | GlobalRequest::ComputeRegionArrived { .. }
+            | GlobalRequest::LogicalComputeReady { .. }
+            | GlobalRequest::LogicalComputeProgress { .. }
+            | GlobalRequest::LogicalComputeArrived { .. }
+            | GlobalRequest::LogicalEffectCheck
+            | GlobalRequest::LogicalDiscardChildSignal { .. } => {
                 unreachable!("compute controls handled before ordinary publication")
             }
             GlobalRequest::PrepareNativeExec(_)
@@ -5471,6 +5636,35 @@ impl GlobalState {
                 {
                     SchedulerRpcResult::Continue((history, first_slice)) => {
                         let mut sched = self.lock_rpc_scheduler(false).await;
+                        if deferred_start_clock {
+                            if sched.thread_is_logically_killed(dtid)
+                                || !sched.rpc_incarnation_matches(dtid, request_mm)
+                            {
+                                return (None, R::ThreadExited);
+                            }
+                            if let Err(refusal) = sched.logical_effect_is_exclusive(dtid) {
+                                crate::scheduler::exit_on_scheduler_refusal(&format!(
+                                    "logical-frontier-start-clock-without-effect: {refusal}"
+                                ));
+                            }
+                            let mut clock = self.global_time.lock().unwrap();
+                            // Parent registration precedes this grant and has
+                            // already published the inherited clock. Inserting
+                            // the child's component must not raise the floor or
+                            // hide a scheduler charge behind a later max join.
+                            if time_from_guest > clock.as_nanos() {
+                                crate::scheduler::exit_on_scheduler_refusal(&format!(
+                                    "logical-frontier-start-clock-above-committed-floor: \
+                                     sender={dtid} own={time_from_guest} floor={}",
+                                    clock.as_nanos(),
+                                ));
+                            }
+                            clock.update_global_time(
+                                dtid,
+                                time_from_guest,
+                                guest_time.inherited_nanos(),
+                            );
+                        }
                         // A callback-annotated history replays from its
                         // first row only at the thread's birth.
                         if let Err(refusal) = sched.authenticate_priority_birth(dettid) {
@@ -6851,6 +7045,19 @@ impl GlobalState {
             return (None, R::ThreadExited);
         }
 
+        if self.cfg.logical_parallel_frontiers()
+            && self
+                .sched
+                .lock()
+                .unwrap()
+                .logical_effect_is_exclusive(dtid)
+                .is_err()
+        {
+            // A clock-neutral lifecycle reply cannot let host arrival order
+            // decide which later effect floor its caller inherits. Start and
+            // resume replies join only after the scheduler grants custody.
+            return (None, resp);
+        }
         let time_from_sched = self.global_time.lock().unwrap().threads_time(dtid);
         let time_update = match time_from_sched.cmp(&time_from_guest) {
             Ordering::Equal => None,
@@ -8938,8 +9145,10 @@ pub enum SignalScope {
 /// refuse each other. 65 adds `pipe_identity` to the shared open-file
 /// model's open file description: with metadata virtualization off, a
 /// scheduler-managed pipe end keeps its host identity for the reopen check.
-/// 65 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 65;
+/// 66 adds logical-frontiers compute/effect request and response variants,
+/// with their settlement, grant, continuous-clock and timeslice payloads
+/// covered by the wire digest. 66 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 66;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10025,6 +10234,43 @@ pub enum GlobalRequest {
         /// Diagnostic first-stop clock, not a precise PMU charge.
         backend_clock: u64,
     },
+    /// A stopped owner, with locally accounted history, entering logical computation.
+    LogicalComputeReady {
+        /// Registered process owning the stopped address space.
+        process: DetPid,
+        /// Complete Linux mapping observation, or absence that refuses admission.
+        memory_map: Option<reverie::MemoryMap>,
+        /// Backend counter already represented by the carried local clock.
+        accounted_counter: u64,
+        /// Full counter sampled at this actual retained backend stop.
+        actual_counter: u64,
+    },
+    /// An authentic physical poll; never publishes ordinary clock state.
+    LogicalComputeProgress {
+        /// Persistent compute permission returned by Ready.
+        region: u64,
+        /// Complete counter at the physical poll, including excess progress.
+        actual_counter: u64,
+    },
+    /// A real pre-effect observation in the logical-frontier policy.
+    LogicalComputeArrived {
+        /// Persistent compute permission ending at this observation.
+        region: u64,
+        /// Complete counter immediately before the intercepted effect.
+        actual_counter: u64,
+    },
+    /// Observe exclusive physical effect custody and sole scheduler ownership
+    /// without publishing a clock. The latter is not a complete live-task proof.
+    LogicalEffectCheck,
+    /// Consume an ignored notification of a previously committed child exit.
+    LogicalDiscardChildSignal {
+        /// Authentic backend siginfo's child-exit code.
+        code: i32,
+        /// Authentic backend siginfo's child PID.
+        child: i32,
+        /// Authentic backend siginfo's exit status.
+        status: i32,
+    },
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10483,6 +10729,15 @@ pub enum GlobalResponse {
     ComputeRegionReady(Result<u64, String>),
     /// Exclusive effect permission after the entire frozen cohort stopped.
     ComputeRegionArrived(Result<(), String>),
+    /// Initial or continued private computation with a retained progress history.
+    LogicalCompute(Result<crate::scheduler::parallel_runtime::LogicalComputeGrant, String>),
+    /// One ordered effect with its exact history and causal join.
+    LogicalEffect(Result<crate::scheduler::parallel_runtime::LogicalEffectGrant, String>),
+    /// Exclusive custody, with whether the scheduler/controller retain only
+    /// this registered task. Callers must also check the run's LiveTasks ledger.
+    LogicalEffectCheck(Result<bool, String>),
+    /// An authenticated discarded child notification, without another turn.
+    LogicalDiscardChildSignal(Result<(), String>),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -12270,6 +12525,62 @@ where
 
 /// Hold the backend's actual post-effect stop until its compute cohort runs.
 /// Map failure is conservative serialization, never guessed independence.
+pub(crate) async fn logical_discard_child_signal<G, T>(
+    guest: &mut G,
+    info: &[u8; reverie::SIGNAL_INFO_SIZE],
+) -> Result<(), reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let (code, child) = crate::scheduler::child_exit_sigchld::siginfo_code_and_pid(info);
+    let status = i32::from_ne_bytes(info[24..28].try_into().expect("siginfo status field"));
+    let state = guest.thread_state();
+    let response = guest
+        .send_rpc((
+            state.thread_logical_time.clone(),
+            state.mm_id,
+            GlobalRequest::LogicalDiscardChildSignal {
+                code,
+                child,
+                status,
+            },
+        ))
+        .await;
+    match response.1 {
+        GlobalResponse::LogicalDiscardChildSignal(result) => {
+            result.map_err(|error| anyhow::anyhow!(error).into())
+        }
+        other => Err(anyhow::anyhow!("logical-child-signal-wrong-response: {other:?}").into()),
+    }
+}
+
+/// Authenticate physical exclusive custody before an intercepted effect. The
+/// answer names sole scheduler/controller ownership, not unregistered tasks or
+/// unfinished kernel exits; admission must also consult the LiveTasks ledger.
+pub(crate) async fn logical_effect_check<G, T>(guest: &mut G) -> Result<bool, reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let state = guest.thread_state();
+    let response = guest
+        .send_rpc((
+            state.thread_logical_time.clone(),
+            state.mm_id,
+            GlobalRequest::LogicalEffectCheck,
+        ))
+        .await;
+    match response.1 {
+        GlobalResponse::LogicalEffectCheck(result) => {
+            result.map_err(|error| anyhow::anyhow!(error).into())
+        }
+        other => Err(anyhow::anyhow!("logical-effect-check-wrong-response: {other:?}").into()),
+    }
+}
+
+/// Hold the backend's actual post-effect stop until its compute cohort runs.
+/// Map failure is conservative serialization, never guessed independence.
 pub(crate) async fn parallel_compute_ready<G, T>(guest: &mut G) -> Result<(), reverie::Error>
 where
     G: Guest<Detcore<T>>,
@@ -12277,6 +12588,9 @@ where
 {
     if guest.thread_state().parallel_compute_wave.is_some() {
         return Err(anyhow::anyhow!("parallel-compute-ready-before-arrival").into());
+    }
+    if guest.config().logical_parallel_frontiers() {
+        return logical_compute_ready(guest).await;
     }
     let memory_map = guest.memory_map(guest.tid()).ok();
     let backend_clock = guest.read_clock().map_err(anyhow::Error::new)?;
@@ -12317,6 +12631,9 @@ where
         // it has not received a compute grant in this fresh thread state.
         return Ok(());
     };
+    if guest.config().logical_parallel_frontiers() {
+        return logical_compute_arrived(guest, wave).await;
+    }
     let backend_clock = guest.read_clock().map_err(anyhow::Error::new)?;
     let state = guest.thread_state();
     let response = guest
@@ -12337,6 +12654,171 @@ where
         GlobalResponse::ComputeRegionArrived(Err(error)) => Err(anyhow::anyhow!(error).into()),
         other => Err(anyhow::anyhow!("parallel-compute-wrong-arrival-response: {other:?}").into()),
     }
+}
+
+/// Apply an authenticated controller settlement. Physical polls never call
+/// this with a partial clock: extra physical progress stays in the controller
+/// until an effect or the next Ready settles the complete own history.
+fn settle_logical_progress<G, T>(
+    guest: &mut G,
+    settlement: crate::scheduler::parallel_runtime::LogicalSettlement,
+) -> Result<(), reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let thread = guest.thread_state_mut();
+    let counter_delta = settlement
+        .accounted_counter
+        .checked_sub(thread.committed_clock_value)
+        .ok_or_else(|| anyhow::anyhow!("logical-settlement-counter-regressed"))?;
+    let expected_rcbs = thread
+        .thread_logical_time
+        .rcbs()
+        .checked_add(counter_delta)
+        .ok_or_else(|| anyhow::anyhow!("logical-settlement-counter-exhausted"))?;
+    if settlement.time.rcbs() != expected_rcbs
+        || settlement.time.checked_as_nanos().is_none()
+        || settlement.time.as_nanos() < thread.thread_logical_time.as_nanos()
+        || settlement.timeslice_stats.count != settlement.checkpoint_count
+    {
+        return Err(anyhow::anyhow!("logical-settlement-history-mismatch").into());
+    }
+    let count = thread
+        .stats
+        .timeslice_count
+        .checked_add(settlement.checkpoint_count)
+        .ok_or_else(|| anyhow::anyhow!("logical-settlement-checkpoint-exhausted"))?;
+    thread
+        .stats
+        .timeslice_stats
+        .count
+        .checked_add(settlement.timeslice_stats.count)
+        .ok_or_else(|| anyhow::anyhow!("logical-settlement-statistics-exhausted"))?;
+    thread
+        .stats
+        .timeslice_stats
+        .sum_ns
+        .checked_add(settlement.timeslice_stats.sum_ns)
+        .ok_or_else(|| anyhow::anyhow!("logical-settlement-statistics-exhausted"))?;
+    thread.thread_logical_time = settlement.time;
+    thread.committed_clock_value = settlement.accounted_counter;
+    thread.stats.timeslice_count = count;
+    thread
+        .stats
+        .timeslice_stats
+        .merge(&settlement.timeslice_stats);
+    thread.last_rcb_timer = None;
+    thread.last_rcb_timer_is_max = false;
+    thread.armed_instruction_offset = None;
+    thread.account_process_cpu_time();
+    Ok(())
+}
+
+async fn logical_compute_ready<G, T>(guest: &mut G) -> Result<(), reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let memory_map = guest.memory_map(guest.tid()).ok();
+    let actual_counter = guest.read_clock().map_err(anyhow::Error::new)?;
+    let state = guest.thread_state();
+    let process = state
+        .detpid
+        .ok_or_else(|| anyhow::anyhow!("logical-ready-process-unregistered"))?;
+    let response = guest
+        .send_rpc((
+            state.thread_logical_time.clone(),
+            state.mm_id,
+            GlobalRequest::LogicalComputeReady {
+                process,
+                memory_map,
+                accounted_counter: state.committed_clock_value,
+                actual_counter,
+            },
+        ))
+        .await;
+    let grant = match response.1 {
+        GlobalResponse::LogicalCompute(result) => result.map_err(anyhow::Error::msg)?,
+        other => return Err(anyhow::anyhow!("logical-ready-wrong-response: {other:?}").into()),
+    };
+    let amount = std::num::NonZeroU64::new(grant.poll_after_rcbs)
+        .ok_or_else(|| anyhow::anyhow!("logical-ready-zero-poll"))?;
+    if let Some(settlement) = grant.settlement {
+        settle_logical_progress(guest, settlement)?;
+    }
+    guest.thread_state_mut().parallel_compute_wave = Some(grant.region);
+    guest.set_timer(reverie::TimerSchedule::Rcbs(amount.get()))?;
+    Ok(())
+}
+
+pub(crate) async fn parallel_compute_progress<G, T>(
+    guest: &mut G,
+    progress: reverie::ComputeRegionProgress,
+) -> Result<reverie::ComputeRegionResume, reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    if !guest.config().logical_parallel_frontiers() {
+        return Err(anyhow::anyhow!("logical-progress-policy-disabled").into());
+    }
+    let state = guest.thread_state();
+    let region = state
+        .parallel_compute_wave
+        .ok_or_else(|| anyhow::anyhow!("logical-progress-without-region"))?;
+    let response = guest
+        .send_rpc((
+            state.thread_logical_time.clone(),
+            state.mm_id,
+            GlobalRequest::LogicalComputeProgress {
+                region,
+                actual_counter: progress.clock(),
+            },
+        ))
+        .await;
+    let grant = match response.1 {
+        GlobalResponse::LogicalCompute(result) => result.map_err(anyhow::Error::msg)?,
+        other => return Err(anyhow::anyhow!("logical-progress-wrong-response: {other:?}").into()),
+    };
+    if grant.region != region || grant.settlement.is_some() {
+        return Err(anyhow::anyhow!("logical-progress-region-replaced-or-published").into());
+    }
+    let amount = std::num::NonZeroU64::new(grant.poll_after_rcbs)
+        .ok_or_else(|| anyhow::anyhow!("logical-progress-zero-poll"))?;
+    Ok(reverie::ComputeRegionResume::AfterRcbs(amount))
+}
+
+async fn logical_compute_arrived<G, T>(guest: &mut G, region: u64) -> Result<(), reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let actual_counter = guest.read_clock().map_err(anyhow::Error::new)?;
+    let state = guest.thread_state();
+    let response = guest
+        .send_rpc((
+            state.thread_logical_time.clone(),
+            state.mm_id,
+            GlobalRequest::LogicalComputeArrived {
+                region,
+                actual_counter,
+            },
+        ))
+        .await;
+    let grant = match response.1 {
+        GlobalResponse::LogicalEffect(result) => result.map_err(anyhow::Error::msg)?,
+        other => return Err(anyhow::anyhow!("logical-arrived-wrong-response: {other:?}").into()),
+    };
+    if grant.region != region || grant.settlement.accounted_counter != actual_counter {
+        return Err(anyhow::anyhow!("logical-arrived-wrong-region-or-counter").into());
+    }
+    settle_logical_progress(guest, grant.settlement)?;
+    let state = guest.thread_state_mut();
+    let joined = state.thread_logical_time.as_nanos().max(grant.join_floor);
+    state.thread_logical_time.advance_to(joined);
+    state.parallel_compute_wave = None;
+    Ok(())
 }
 
 /// Global method RPC to release all held resources.
@@ -17487,6 +17969,9 @@ mod tests {
     use crate::scheduler::ThreadNextTurn;
     use crate::tool_local::ExecFdBlockingOverrides;
     use crate::tool_local::ExecFdState;
+    use crate::types::ChildWaitExitClass;
+    use crate::types::ChildWaitSelector;
+    use crate::types::ChildWaitSpec;
     use crate::types::DetPid;
     use crate::types::DetTid;
     use crate::types::DetTime;
@@ -22544,6 +23029,97 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn failed_logical_deregistration_preserves_the_committed_clock() {
+        let config = Config {
+            sequentialize_threads: true,
+            experimental_parallel_processes: 2,
+            experimental_parallel_policy:
+                detcore_model::config::ExperimentalParallelPolicy::LogicalFrontiers,
+            ..Config::default()
+        };
+        let (config, state, tid, process) = cancellation_test_state_with_config(config);
+        install_test_registration(&state, tid, Ivar::new());
+        let mm = MmId::initial(process);
+        state.sched.lock().unwrap().record_thread_mm(tid, mm);
+        let published = DetTime::new(&config);
+        state.global_time.lock().unwrap().update_global_time(
+            tid,
+            published.as_nanos(),
+            published.inherited_nanos(),
+        );
+        let before = serde_json::to_value(&*state.global_time.lock().unwrap()).unwrap();
+        state.report_backend_failure(reverie::BackendFailure {
+            pid: Tid::from_raw(process.as_raw()),
+            tid: Tid::from_raw(tid.as_raw()),
+            phase: "original syscall callback failure",
+        });
+        let mut final_time = published.clone();
+        final_time.add_syscall_with_cost(37);
+        assert!(final_time.as_nanos() > published.as_nanos());
+        let final_history = serde_json::to_value(&final_time).unwrap();
+        let deregistration = ThreadDeregistration {
+            dettid: tid,
+            detpid: process,
+            mm,
+            thread_start_entered: true,
+            vfork_origin: None,
+            timeslice_stats: TimesliceStats {
+                count: 1,
+                sum_ns: 37,
+                min_ns: 37,
+                max_ns: 37,
+            },
+            slice_ran_past_bound: false,
+            syscall_count: 1,
+            syscall_histogram: Default::default(),
+            chaos_epochs: Vec::new(),
+            killed_by_group_signal: true,
+            passed_descriptors_out: false,
+            wait_status: libc::SIGKILL,
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                state
+                    .receive_rpc(
+                        Tid::from_raw(tid.as_raw()),
+                        (
+                            final_time.clone(),
+                            mm,
+                            GlobalRequest::DeregisterThread(deregistration.clone()),
+                        ),
+                    )
+                    .await,
+                (None, GlobalResponse::DeregisterThread(())),
+                "failed consuming cleanup returns no clock join"
+            );
+            assert_eq!(
+                serde_json::to_value(&*state.global_time.lock().unwrap()).unwrap(),
+                before,
+                "failed cleanup must neither publish nor clamp its higher local clock"
+            );
+        }
+        assert_eq!(serde_json::to_value(&final_time).unwrap(), final_history);
+        let mut sched = state.sched.lock().unwrap();
+        assert!(
+            sched.backend_failed(),
+            "cleanup must not clear the original failure"
+        );
+        assert!(!sched.next_turns.contains_key(&tid));
+        assert_eq!(
+            sched.timeslice_stats_for_test(tid).map(|stats| stats.count),
+            Some(1),
+            "ordinary terminal accounting must still consume the receipt once"
+        );
+        let retained = sched.parallel_runtime.as_mut().unwrap().take_final_clocks();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&retained[&(tid, mm.creator(), mm.generation())]).unwrap(),
+            final_history,
+            "terminal accounting must retain the full higher history, not clamp it"
+        );
+    }
+
     /// A5 step 2b: an ordinary request first publishes the caller's process's
     /// copied dispositions, through the real global RPC, when they differ
     /// from what the scheduler holds, and not otherwise; the publication
@@ -23933,6 +24509,216 @@ mod tests {
                 child_start_clock_trajectory(false, child_first).await,
             );
         }
+    }
+
+    async fn logical_child_start_clock_trajectory(
+        start_before_registration: bool,
+    ) -> (
+        Vec<(DetTid, LogicalTime)>,
+        serde_json::Value,
+        Option<LogicalTime>,
+    ) {
+        let config = Config {
+            sequentialize_threads: true,
+            experimental_parallel_processes: 2,
+            experimental_parallel_policy:
+                detcore_model::config::ExperimentalParallelPolicy::LogicalFrontiers,
+            scheduler_turn_cost: std::num::NonZeroU64::new(7),
+            runs_post_fork: RunsPostFork::Parent,
+            ..Config::default()
+        };
+        let (config, state, parent, parent_pid) = cancellation_test_state_with_config(config);
+        install_test_registration(&state, parent, Ivar::new());
+        let parent_mm = MmId::initial(parent_pid);
+        let mut parent_clock = DetTime::new(&config);
+        let epoch = parent_clock.as_nanos();
+
+        // Obtain bootstrap custody through the same RPC and committed start
+        // turn as a real task. No response ivar or controller grant is forged.
+        let mut parent_start = Box::pin(state.receive_rpc(
+            Tid::from_raw(parent.as_raw()),
+            (
+                parent_clock.clone(),
+                parent_mm,
+                GlobalRequest::StartNewThread(parent, parent_pid, None, None),
+            ),
+        ));
+        assert!(futures::poll!(&mut parent_start).is_pending());
+        assert!(futures::poll!(&mut parent_start).is_pending());
+        let first = crate::scheduler::do_a_turn_blocking(
+            state.sched.clone(),
+            state.global_time.clone(),
+            &Err(crate::scheduler::SkipTurn),
+        )
+        .await
+        .expect("parent's actual start turn must commit");
+        assert_eq!(first.tid, parent);
+        let (join, response) = parent_start.await;
+        assert_eq!(
+            response,
+            granted(GlobalResponse::StartNewThread(None, None))
+        );
+        if let Some(join) = join {
+            parent_clock.advance_to(join);
+        }
+        let mut turns = vec![(first.tid, state.sched.lock().unwrap().committed_time)];
+
+        // The fork prehook has charged local work which the parent's
+        // registration has not published yet. The child inherits that exact
+        // full header, just as init_thread_state's clone_for_child does.
+        let before_fork = state.global_time.lock().unwrap().as_nanos();
+        parent_clock.advance_to(before_fork + LogicalTime::from_nanos(1_001));
+        let child = DetTid::from_raw(parent.as_raw() + 1);
+        let child_mm = MmId::for_clone(parent_mm, child, false);
+        let child_clock = parent_clock.clone_for_child();
+        assert!(child_clock.as_nanos() > before_fork);
+        let mut startup = Box::pin(state.receive_rpc(
+            Tid::from_raw(child.as_raw()),
+            (
+                child_clock.clone(),
+                child_mm,
+                GlobalRequest::StartNewThread(child, child, None, None),
+            ),
+        ));
+        if start_before_registration {
+            assert!(futures::poll!(&mut startup).is_pending());
+            assert!(futures::poll!(&mut startup).is_pending());
+            let clock = state.global_time.lock().unwrap();
+            assert_eq!(
+                clock.as_nanos(),
+                before_fork,
+                "an early child's header must not advance the committed floor"
+            );
+            assert!(
+                !clock.contains_thread(child),
+                "an early child's clock stays in its pending RPC"
+            );
+        }
+
+        let mut registration = Box::pin(state.receive_rpc(
+            Tid::from_raw(parent.as_raw()),
+            (
+                parent_clock.clone(),
+                parent_mm,
+                fork_registration(child, parent_pid),
+            ),
+        ));
+        assert!(futures::poll!(&mut registration).is_pending());
+        let registered_floor = state.global_time.lock().unwrap().as_nanos();
+        assert_eq!(registered_floor, parent_clock.as_nanos());
+        assert!(futures::poll!(&mut startup).is_pending());
+        assert!(futures::poll!(&mut startup).is_pending());
+        assert!(
+            state.sched.lock().unwrap().next_turns[&child]
+                .req
+                .try_read()
+                .is_some()
+        );
+        {
+            let clock = state.global_time.lock().unwrap();
+            assert_eq!(clock.as_nanos(), registered_floor);
+            assert!(
+                !clock.contains_thread(child),
+                "registration alone must not publish the child's retained header"
+            );
+        }
+
+        let continuation = crate::scheduler::do_a_turn_blocking(
+            state.sched.clone(),
+            state.global_time.clone(),
+            &Ok(first),
+        )
+        .await
+        .expect("the creator keeps custody through ParentContinue");
+        assert_eq!(continuation.tid, parent);
+        assert_eq!(
+            continuation
+                .resources
+                .get(&ResourceID::ParentContinue { parent, child }),
+            Some(&Permission::W)
+        );
+        turns.push((continuation.tid, state.sched.lock().unwrap().committed_time));
+        let (join, response) = registration.await;
+        assert_eq!(response, granted(GlobalResponse::CreateChildThread(None)));
+        if let Some(join) = join {
+            parent_clock.advance_to(join);
+        }
+
+        // An ordinary fork-then-wait parks the parent and releases its real
+        // bootstrap custody. The child can then receive its actual start
+        // grant without a test-only compute permit or invented mapping facts.
+        let mut resources = Resources::new(parent);
+        resources.insert(
+            ResourceID::WaitChild {
+                parent: parent_pid,
+                spec: ChildWaitSpec {
+                    selector: ChildWaitSelector::Exact(child),
+                    owner: None,
+                    exit_class: ChildWaitExitClass::Sigchld,
+                },
+            },
+            Permission::R,
+        );
+        let mut waiting = Box::pin(state.receive_rpc(
+            Tid::from_raw(parent.as_raw()),
+            (
+                parent_clock,
+                parent_mm,
+                GlobalRequest::RequestResources(resources, parent_pid),
+            ),
+        ));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let blocked = crate::scheduler::do_a_turn_blocking(
+            state.sched.clone(),
+            state.global_time.clone(),
+            &Ok(continuation),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "the live child makes the parent's wait block"
+        );
+        let started = crate::scheduler::do_a_turn_blocking(
+            state.sched.clone(),
+            state.global_time.clone(),
+            &blocked,
+        )
+        .await
+        .expect("the child's actual start turn must commit");
+        assert_eq!(started.tid, child);
+        assert_eq!(
+            started.resources.get(&ResourceID::MemAddrSpace(child)),
+            Some(&Permission::RW)
+        );
+        turns.push((started.tid, state.sched.lock().unwrap().committed_time));
+        let before_publication = state.global_time.lock().unwrap().as_nanos();
+        let (join, response) = startup.await;
+        assert_eq!(
+            response,
+            granted(GlobalResponse::StartNewThread(None, None))
+        );
+        assert_eq!(join, Some(before_publication));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let clock = state.global_time.lock().unwrap();
+        assert_eq!(
+            clock.as_nanos(),
+            before_publication,
+            "the authenticated child publication must not increase the floor"
+        );
+        assert_eq!(
+            clock.threads_duration(child),
+            child_clock.as_nanos() - epoch
+        );
+        assert_eq!(clock.threads_inherited_time(child), child_clock.as_nanos());
+        (turns, serde_json::to_value(&*clock).unwrap(), join)
+    }
+
+    #[tokio::test]
+    async fn logical_child_start_publishes_only_after_its_grant_independent_of_arrival() {
+        assert_eq!(
+            logical_child_start_clock_trajectory(true).await,
+            logical_child_start_clock_trajectory(false).await,
+        );
     }
 
     #[tokio::test]

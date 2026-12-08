@@ -390,6 +390,20 @@ pub const SCHEDULE_RS_SOURCE: &str = include_str!("schedule.rs");
 #[doc(hidden)]
 pub const HOST_INPUT_RS_SOURCE: &str = include_str!("host_input.rs");
 
+/// Source text of `time.rs`, for Detcore's global-RPC revision digest test.
+///
+/// The test hashes the full `DetTime` payload carried by logical settlements.
+/// Exporting the source keeps the check independent of sibling source paths.
+#[doc(hidden)]
+pub const TIME_RS_SOURCE: &str = include_str!("time.rs");
+
+/// Source text of `summary.rs`, for Detcore's global-RPC revision digest test.
+///
+/// The test hashes the `TimesliceStats` fields carried by logical settlements.
+/// Exporting the source keeps the check independent of sibling source paths.
+#[doc(hidden)]
+pub const SUMMARY_RS_SOURCE: &str = include_str!("summary.rs");
+
 pub mod summary;
 pub mod syscall_histogram;
 pub mod time;

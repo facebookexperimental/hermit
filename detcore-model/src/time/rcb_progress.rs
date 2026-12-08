@@ -80,7 +80,7 @@ impl Eq for RcbAdvance {}
 impl DetTime {
     /// Exact history equality for staged clocks. Ordinary `DetTime` equality
     /// deliberately compares only its projected scalar and remains unchanged.
-    pub(crate) fn same_history(&self, other: &Self) -> bool {
+    pub fn same_history(&self, other: &Self) -> bool {
         self.syscalls == other.syscalls
             && self.syscall_nanos == other.syscall_nanos
             && self.rcbs == other.rcbs

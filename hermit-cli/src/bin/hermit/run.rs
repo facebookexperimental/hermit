@@ -16570,10 +16570,17 @@ impl RunOpts {
                      no clock or preemption fallback is allowed"
                 );
             }
-            crate::app::tracing::diagnostic_eprintln!(
-                "hermit: warning: parallel-preempted-regions-unvalidated: experimental \
-                 preemption is under validation; overshoot is refused, never repaired"
-            );
+            if config.logical_parallel_frontiers() {
+                crate::app::tracing::diagnostic_eprintln!(
+                    "hermit: warning: parallel-logical-frontiers-unvalidated: experimental \
+                     causal clocks and retained physical polls; unsupported interactions refuse"
+                );
+            } else {
+                crate::app::tracing::diagnostic_eprintln!(
+                    "hermit: warning: parallel-preempted-regions-unvalidated: experimental \
+                     preemption is under validation; overshoot is refused, never repaired"
+                );
+            }
         }
 
         // Deterministic RCB counts requires thread pinning.  But this only matters if

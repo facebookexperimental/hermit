@@ -483,6 +483,10 @@ mod tests {
         // in a `SharedOpenFile` model, so a build at 64 and this one refuse
         // each other. after(64); digest computed at this head.
         (65, "00de14fceff36d40", "878bf500cb907b38"),
+        // Adds the logical-frontiers request/response variants and binds
+        // their settlement/grant payloads, including the continuous clock
+        // and timeslice counters they carry. Digests measured at this head.
+        (66, "20598ef90c44b17c", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
@@ -601,6 +605,20 @@ mod tests {
     /// `procfs_selector_opener` this revision adds.
     const OPEN_FILE_MODEL_WIRE: [&str; 1] = ["struct OpenFileDescription {"];
 
+    /// The encoded logical computation replies and their settlement, in
+    /// scheduler/logical_progress.rs, plus the settlement's known nested
+    /// clock and statistics fields in detcore-model. `LogicalReady` is not
+    /// itself encoded: the dispatcher constructs it from the request and
+    /// authenticated envelope. This is not a recursive payload inventory;
+    /// MemoryMap and other transitive layouts remain part of dh-uxyyj.
+    const LOGICAL_PROGRESS_WIRE: [&str; 3] = [
+        "pub struct LogicalSettlement {",
+        "pub struct LogicalComputeGrant {",
+        "pub struct LogicalEffectGrant {",
+    ];
+    const DET_TIME_WIRE: [&str; 1] = ["pub struct DetTime {"];
+    const TIMESLICE_STATS_WIRE: [&str; 1] = ["pub struct TimesliceStats {"];
+
     /// The lines of code of the item `source` declares, unindented, on the
     /// line `header`: the attributes just above it (its derives and serde
     /// attributes decide its encoding), the header, and its body through
@@ -640,6 +658,15 @@ mod tests {
             .join("\n")
     }
 
+    fn logical_progress_wire(progress: &str, time: &str, summary: &str) -> String {
+        [
+            wire_items(progress, &LOGICAL_PROGRESS_WIRE),
+            wire_items(time, &DET_TIME_WIRE),
+            wire_items(summary, &TIMESLICE_STATS_WIRE),
+        ]
+        .join("\n")
+    }
+
     /// A digest of the code of `GlobalRequest` and `GlobalResponse` in
     /// `source`, of the StoreExclusive payload's types in `payload`, of the
     /// scheduled event's wire items in `schedule`, of the trace reply's
@@ -649,9 +676,11 @@ mod tests {
     /// control in `source` (`SIGALRM_CONTROL_WIRE`), of the lock types in
     /// procfs/locks.rs (`PROCFS_LOCKS_WIRE`), of the procfs open file model
     /// in procfs.rs (`PROCFS_FILE_WIRE`), and of the open file description
-    /// the shared open-file model encodes, in fd.rs (`OPEN_FILE_MODEL_WIRE`):
-    /// their variants, fields, payload types, order and attributes, not
-    /// their documentation.
+    /// the shared open-file model encodes, in fd.rs (`OPEN_FILE_MODEL_WIRE`),
+    /// and of the logical computation replies and their clock/statistics
+    /// payloads (`LOGICAL_PROGRESS_WIRE`, `DET_TIME_WIRE`, `TIMESLICE_STATS_WIRE`):
+    /// their variants, fields, payload types, order and attributes, not their
+    /// documentation.
     fn definition_digest(
         source: &str,
         payload: &str,
@@ -659,6 +688,25 @@ mod tests {
         replayer: &str,
         host_input: &str,
         task_stat: &str,
+    ) -> String {
+        let logical = logical_progress_wire(
+            include_str!("scheduler/logical_progress.rs"),
+            detcore_model::TIME_RS_SOURCE,
+            detcore_model::SUMMARY_RS_SOURCE,
+        );
+        definition_digest_with_logical_wire(
+            source, payload, schedule, replayer, host_input, task_stat, &logical,
+        )
+    }
+
+    fn definition_digest_with_logical_wire(
+        source: &str,
+        payload: &str,
+        schedule: &str,
+        replayer: &str,
+        host_input: &str,
+        task_stat: &str,
+        logical: &str,
     ) -> String {
         let request = definition(source, "pub enum GlobalRequest {").join("\n");
         let response = definition(source, "pub enum GlobalResponse {").join("\n");
@@ -697,6 +745,7 @@ mod tests {
             (12, procfs_locks.as_bytes()),
             (13, procfs_file.as_bytes()),
             (14, open_file_model.as_bytes()),
+            (15, logical.as_bytes()),
         ])
     }
 
@@ -1187,6 +1236,60 @@ mod tests {
             resources.replacen("priority_row: Option<u64>", "priority_row: Option<u32>", 1);
         assert_ne!(retyped, resources);
         assert_ne!(resources_definition_digest(&retyped), resources_digest);
+    }
+
+    #[test]
+    fn logical_reply_payload_fields_change_the_global_rpc_digest() {
+        let source = include_str!("tool_global.rs");
+        let payload = include_str!("store_exclusive.rs");
+        let schedule = detcore_model::SCHEDULE_RS_SOURCE;
+        let replayer = include_str!("scheduler/replayer.rs");
+        let host_input = detcore_model::HOST_INPUT_RS_SOURCE;
+        let task_stat = include_str!("procfs/task_stat.rs");
+        let inputs = [
+            include_str!("scheduler/logical_progress.rs"),
+            detcore_model::TIME_RS_SOURCE,
+            detcore_model::SUMMARY_RS_SOURCE,
+        ];
+        let digest = |inputs: [&str; 3]| {
+            let logical = logical_progress_wire(inputs[0], inputs[1], inputs[2]);
+            definition_digest_with_logical_wire(
+                source, payload, schedule, replayer, host_input, task_stat, &logical,
+            )
+        };
+        let original = digest(inputs);
+        assert_eq!(
+            original,
+            definition_digest(source, payload, schedule, replayer, host_input, task_stat),
+            "the production digest uses these logical payload sources"
+        );
+        for (index, header) in [
+            (0, "pub struct LogicalSettlement {"),
+            (0, "pub struct LogicalComputeGrant {"),
+            (0, "pub struct LogicalEffectGrant {"),
+            (1, "pub struct DetTime {"),
+            (2, "pub struct TimesliceStats {"),
+        ] {
+            let added =
+                inputs[index].replacen(header, &format!("{header}\n    pub added: u64,"), 1);
+            assert_ne!(added, inputs[index], "{header} mutation is exercised");
+            let mut changed = inputs;
+            changed[index] = &added;
+            assert_ne!(digest(changed), original, "{header} fields are covered");
+
+            let documented = inputs[index].replacen(
+                header,
+                &format!("{header}\n    /// Documentation only."),
+                1,
+            );
+            assert_ne!(documented, inputs[index]);
+            changed[index] = &documented;
+            assert_eq!(
+                digest(changed),
+                original,
+                "{header} docs are not wire fields"
+            );
+        }
     }
 
     /// The published fingerprint is the configuration's extended with the

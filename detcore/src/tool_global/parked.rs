@@ -120,11 +120,16 @@ impl GlobalState {
             .validate_effect(pid, tid, mm, identity, dequeue.process);
         let result = validation.and_then(|live| {
             if live && !sched.backend_failed() {
-                self.global_time.lock().unwrap().update_global_time(
-                    tid,
-                    guest_time.as_nanos(),
-                    guest_time.inherited_nanos(),
-                );
+                let mut clock = self.global_time.lock().unwrap();
+                if self.cfg.logical_parallel_frontiers()
+                    && sched.logical_effect_is_exclusive(tid).is_err()
+                    && guest_time.as_nanos() > clock.as_nanos()
+                {
+                    crate::scheduler::exit_on_scheduler_refusal(
+                        &"logical-frontier-signal-clock-without-effect",
+                    );
+                }
+                clock.update_global_time(tid, guest_time.as_nanos(), guest_time.inherited_nanos());
             }
             sched.apply_signal_dequeue(pid, tid, dequeue)
         });

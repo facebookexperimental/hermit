@@ -1424,6 +1424,7 @@ fn record_or_replay_config_with_timer_support(
         panic_on_rcb_overshoot: false,
         sequentialize_threads: true,
         experimental_parallel_processes: 0,
+        experimental_parallel_policy: default_config.experimental_parallel_policy,
         experimental_parallel_spawn_burst: false,
         runs_post_fork: default_config.runs_post_fork,
         // Record/replay keeps a partial Detcore subscription. Complete coverage

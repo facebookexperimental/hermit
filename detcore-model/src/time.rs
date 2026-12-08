@@ -633,6 +633,21 @@ impl DetTime {
         self.rcbs += count;
     }
 
+    /// Add retained progress with checked accumulation, leaving the clock
+    /// untouched on exhaustion. The ordinary update path is unchanged.
+    pub fn checked_add_rcbs(&mut self, count: u64) -> Option<()> {
+        let rcbs = self.rcbs.checked_add(count)?;
+        let weighted = match self.weighted_rcbs {
+            Some(old) => Some(old.checked_add(
+                u128::from(count).checked_mul(u128::from(RCB_TIME_MULTIPLIER_SCALE))?,
+            )?),
+            None => None,
+        };
+        self.rcbs = rcbs;
+        self.weighted_rcbs = weighted;
+        Some(())
+    }
+
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(PR-1151)
     /// Add RCB progress using a deterministic per-thread virtual-time multiplier.
@@ -677,6 +692,28 @@ impl DetTime {
                 + ((rcb_nanos * self.multiplier) as u64)
                 + ((self.nondet_instrs as f64 * NANOS_PER_NONDET_INSTR * self.multiplier) as u64),
         )
+    }
+
+    /// The same cumulative projection and casts as [`Self::as_nanos`], with
+    /// checked integer accumulation for frontier-boundary searches. This does
+    /// not change the rounding or the ordinary clock's hot path.
+    pub fn checked_as_nanos(&self) -> Option<LogicalTime> {
+        let syscall_nanos = self
+            .syscall_nanos
+            .unwrap_or((self.syscalls as f64 * NANOS_PER_SYSCALL) as u64);
+        let rcb_nanos = self.weighted_rcbs.map_or_else(
+            || self.rcbs as f64 * NANOS_PER_RCB,
+            |weighted| weighted as f64 * NANOS_PER_RCB / RCB_TIME_MULTIPLIER_SCALE as f64,
+        );
+        self.starting_micros
+            .checked_mul(1000)?
+            .checked_add(self.extra_nanos)?
+            .checked_add((syscall_nanos as f64 * self.multiplier) as u64)?
+            .checked_add((rcb_nanos * self.multiplier) as u64)?
+            .checked_add(
+                (self.nondet_instrs as f64 * NANOS_PER_NONDET_INSTR * self.multiplier) as u64,
+            )
+            .map(LogicalTime)
     }
 
     /// Same as as_nanos but without the starting time.
@@ -727,6 +764,49 @@ impl DetTime {
 #[cfg(test)]
 mod rcb_multiplier_tests {
     use super::*;
+
+    #[test]
+    fn checked_projection_keeps_the_existing_cumulative_fractional_clock() {
+        for multiplier in [1e-9, 0.1, 0.75, 1.0, 2.5, 1e6] {
+            let mut time = DetTime::zero();
+            time.multiplier = multiplier;
+            time.add_syscall_with_cost(83);
+            time.add_cpuid();
+            time.advance_to(time.as_nanos() + LogicalTime::from_nanos(79));
+            for count in [1, 2, 13, 1_000, 1_000_003] {
+                time.checked_add_rcbs(count).unwrap();
+                assert_eq!(time.checked_as_nanos(), Some(time.as_nanos()));
+            }
+            time.add_rcbs_with_multiplier(31, RcbTimeMultiplier::from_f64(0.3));
+            assert_eq!(time.checked_as_nanos(), Some(time.as_nanos()));
+        }
+        let mut exhausted = DetTime::zero();
+        exhausted.starting_micros = u64::MAX;
+        assert_eq!(exhausted.checked_as_nanos(), None);
+        exhausted.starting_micros = 0;
+        exhausted.extra_nanos = u64::MAX;
+        exhausted.add_rcbs(1);
+        assert_eq!(exhausted.checked_as_nanos(), None);
+    }
+
+    #[test]
+    fn retained_clock_history_distinguishes_equal_projections_and_fails_atomically() {
+        let mut work = DetTime::zero();
+        work.add_rcbs(1);
+        let mut joined = DetTime::zero();
+        joined.advance_to(work.as_nanos());
+        assert_eq!(work, joined, "ordinary scalar ordering remains unchanged");
+        assert!(
+            !work.same_history(&joined),
+            "retained history includes its origin"
+        );
+        assert!(work.same_history(&work.clone()));
+        let mut exhausted = work.clone();
+        exhausted.rcbs = u64::MAX;
+        let before = exhausted.clone();
+        assert_eq!(exhausted.checked_add_rcbs(1), None);
+        assert!(exhausted.same_history(&before));
+    }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(PR-1151)
@@ -792,6 +872,11 @@ pub struct GlobalTime {
     /// existed, means the default charge for `multiplier`.
     #[serde(default)]
     scheduler_turn_charge: Option<u64>,
+
+    /// Only the logical-frontier prototype uses max publication at ordered
+    /// effects. Physical progress reports must never call this clock.
+    #[serde(default)]
+    causal_effects: bool,
 }
 
 /// A scheduler turn whose configured charge would pass the end of
@@ -835,6 +920,7 @@ impl GlobalTime {
                 cfg.scheduler_turn_charge()
                     .unwrap_or_else(|error| panic!("invalid scheduler turn cost: {error}"))
             }),
+            causal_effects: cfg.logical_parallel_frontiers(),
         }
     }
 
@@ -871,7 +957,9 @@ impl GlobalTime {
             // Exec may reload fresh local state. Its first response restores
             // the absolute clock, while this existing component retains the
             // original inherited baseline rather than charging that work again.
-            self.bump_total(Duration::from_nanos(diff));
+            if !self.causal_effects {
+                self.bump_total(Duration::from_nanos(diff));
+            }
         } else {
             assert!(
                 inherited <= newtime,
@@ -882,12 +970,27 @@ impl GlobalTime {
             // A child's first startup RPC reports its inherited clock before
             // it has executed guest work. Its arrival must contribute zero,
             // whether it precedes or follows the scheduler's time snapshot.
-            self.bump_total(Duration::from_nanos((newtime - inherited).0));
+            if !self.causal_effects {
+                self.bump_total(Duration::from_nanos((newtime - inherited).0));
+            }
+        }
+        if self.causal_effects {
+            self.total = self.total.max(self.starting_nanos + newtime);
+            self.sanity();
         }
     }
 
     fn sanity(&self) {
-        debug_assert_eq!(self.sum_up(), self.total);
+        if self.causal_effects {
+            debug_assert!(self.total >= self.starting_nanos);
+            debug_assert!(
+                self.time_vector
+                    .values()
+                    .all(|time| { self.starting_nanos + *time <= self.total })
+            );
+        } else {
+            debug_assert_eq!(self.sum_up(), self.total);
+        }
     }
 
     fn bump_total(&mut self, delta: Duration) {
@@ -932,7 +1035,9 @@ impl GlobalTime {
             .scheduler_turn_charge
             .unwrap_or((NANOS_PER_SCHED * self.multiplier) as u64);
         let charge = full.min(cap.max(1));
-        if self.scheduler_turn_charge.is_some() && self.total.0.checked_add(charge).is_none() {
+        if (self.scheduler_turn_charge.is_some() || self.causal_effects)
+            && self.total.0.checked_add(charge).is_none()
+        {
             return Err(ClockExhausted {
                 charge,
                 total: self.total,
@@ -957,7 +1062,12 @@ impl GlobalTime {
     /// Project a thread's absolute local clock, including its inherited history
     /// and the epoch. Exec recovery and scheduler replay use this projection.
     pub fn threads_time(&self, dtid: DetTid) -> LogicalTime {
-        self.starting_nanos + self.threads_duration(dtid)
+        let own = self.starting_nanos + self.threads_duration(dtid);
+        if self.causal_effects {
+            own.max(self.total)
+        } else {
+            own
+        }
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
@@ -997,7 +1107,9 @@ impl GlobalTime {
     /// instead of continuing the old thread's clock.
     pub fn retire_thread(&mut self, dtid: DetTid) {
         let inherited = self.inherited_time.remove(&dtid).unwrap_or_default();
-        if let Some(time) = self.time_vector.remove(&dtid) {
+        if let Some(time) = self.time_vector.remove(&dtid)
+            && !self.causal_effects
+        {
             self.extra_time = self.extra_time + (time - inherited);
         }
         self.sanity();
@@ -1055,6 +1167,69 @@ mod global_time_tests {
 
     fn publish(time: &mut GlobalTime, tid: DetTid, clock: &DetTime) {
         time.update_global_time(tid, clock.as_nanos(), clock.inherited_nanos());
+    }
+
+    #[test]
+    fn causal_effect_clock_preserves_private_progress_and_charges_each_join_once() {
+        let cfg = Config {
+            experimental_parallel_processes: 2,
+            experimental_parallel_policy:
+                crate::config::ExperimentalParallelPolicy::LogicalFrontiers,
+            scheduler_turn_cost: std::num::NonZeroU64::new(17),
+            ..Config::default()
+        };
+        let mut global = GlobalTime::new(&cfg);
+        let epoch = global.as_nanos();
+        let a = DetTid::from_raw(3);
+        let b = DetTid::from_raw(4);
+        let mut ca = DetTime::new(&cfg);
+        let mut cb = ca.clone_for_child();
+        ca.add_rcbs(11);
+        cb.add_rcbs(23);
+        // Neither owner's private progress changes the other or the floor.
+        assert_eq!(global.as_nanos(), epoch);
+        assert_eq!(ca.as_nanos(), epoch + LogicalTime::from_nanos(110));
+        assert_eq!(cb.as_nanos(), epoch + LogicalTime::from_nanos(230));
+        publish(&mut global, a, &ca);
+        publish(&mut global, b, &cb);
+        assert_eq!(global.as_nanos(), epoch + LogicalTime::from_nanos(230));
+        assert_eq!(global.threads_time(a), global.as_nanos());
+        assert_eq!(ca.rcbs(), 11);
+        global.add_scheduler_time().unwrap();
+        assert_eq!(global.as_nanos(), epoch + LogicalTime::from_nanos(247));
+        ca.advance_to(global.threads_time(a));
+        publish(&mut global, a, &ca);
+        publish(&mut global, a, &ca);
+        assert_eq!(global.as_nanos(), epoch + LogicalTime::from_nanos(247));
+        assert_eq!(ca.user_cpu_time(), LogicalTime::from_nanos(110));
+        ca.add_rcbs(1);
+        publish(&mut global, a, &ca);
+        assert_eq!(global.as_nanos(), epoch + LogicalTime::from_nanos(257));
+        global.retire_thread(b);
+        assert_eq!(global.as_nanos(), epoch + LogicalTime::from_nanos(257));
+        let mut child = ca.clone_for_child();
+        publish(&mut global, b, &child);
+        assert_eq!(global.as_nanos(), epoch + LogicalTime::from_nanos(257));
+        child.add_rcbs(2);
+        publish(&mut global, b, &child);
+        global.reassign_thread(b, a);
+        assert_eq!(global.threads_time(a), epoch + LogicalTime::from_nanos(277));
+    }
+
+    #[test]
+    fn selecting_logical_policy_without_process_mode_does_not_change_sum_clock() {
+        let cfg = Config {
+            experimental_parallel_policy:
+                crate::config::ExperimentalParallelPolicy::LogicalFrontiers,
+            ..Config::default()
+        };
+        let mut global = GlobalTime::new(&cfg);
+        let epoch = global.as_nanos();
+        let mut own = DetTime::new(&cfg);
+        own.add_rcbs(11);
+        publish(&mut global, DetTid::from_raw(3), &own);
+        publish(&mut global, DetTid::from_raw(4), &own);
+        assert_eq!(global.as_nanos(), epoch + LogicalTime::from_nanos(220));
     }
 
     #[test]
