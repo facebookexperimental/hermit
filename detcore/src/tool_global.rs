@@ -91,6 +91,7 @@ use crate::config::Config;
 use crate::consts::ROOT_DETPID;
 use crate::fd::SharedOpenFileError;
 use crate::file_owner::FileOwner;
+use crate::file_owner::KnownOwner;
 use crate::file_owner::OwnerChange;
 use crate::file_owner::OwnerRequest;
 use crate::ivar::Ivar;
@@ -763,7 +764,8 @@ impl InodePool {
     /// Apply a guest's ownership change `request` to the file at host inode
     /// `raw_inode`, whose owner the kernel reports as `kernel` and whose link
     /// count is nonzero with `linked`, and return the change, or `None` when
-    /// the file needs no entry (`file_owner::entry_after`).
+    /// the file needs no entry (`file_owner::entry_after`). Every id is in
+    /// the container's namespace's ids (`crate::file_owner`).
     ///
     /// The file is the one a numbering request with the matching sighting
     /// finds ([`Self::add_sighted_inode`]): a linked file is never one that a
@@ -784,17 +786,11 @@ impl InodePool {
         &mut self,
         raw_inode: RawInode,
         linked: bool,
-        kernel: FileOwner,
+        kernel: KnownOwner,
         request: OwnerRequest,
         epoch: LogicalTime,
     ) -> Option<OwnerChange> {
-        let key = self.key(raw_inode);
-        let number = if linked {
-            self.inodes.get(&key)
-        } else {
-            self.inodes.get(&key).or_else(|| self.retired.get(&key))
-        };
-        let entry = number.and_then(|number| self.owner(*number));
+        let entry = self.owner_entry(raw_inode, linked);
         let after = crate::file_owner::entry_after(entry, kernel, request)?;
         let sighting = if linked {
             InodeSighting::Name
@@ -809,9 +805,23 @@ impl InodePool {
             .owner = Some(after);
         Some(OwnerChange {
             inode,
-            before: entry.unwrap_or(kernel),
+            before: entry.map_or(kernel, KnownOwner::known),
             after,
         })
+    }
+
+    /// The entry Detcore's ownership table holds for the file at host inode
+    /// `raw_inode`, whose link count is nonzero with `linked`: the file a
+    /// numbering request with the matching sighting finds
+    /// ([`Self::change_owner`]). Consumes no counter value.
+    fn owner_entry(&self, raw_inode: RawInode, linked: bool) -> Option<FileOwner> {
+        let key = self.key(raw_inode);
+        let number = if linked {
+            self.inodes.get(&key)
+        } else {
+            self.inodes.get(&key).or_else(|| self.retired.get(&key))
+        };
+        number.and_then(|number| self.owner(*number))
     }
 
     // Set a file's virtual mtime, replacing whatever the first-seen policy
@@ -5835,6 +5845,10 @@ impl GlobalState {
                 self.recv_change_file_owner(from, ino, linked, kernel, request)
                     .await,
             ),
+            GlobalRequest::FileOwnerEntry(ino, linked) => {
+                let _sched = self.lock_rpc_scheduler(false).await;
+                R::FileOwnerEntry(self.inodes.lock().unwrap().owner_entry(ino, linked))
+            }
             GlobalRequest::GlobalTimeLowerBound => {
                 let ns = self.global_time.lock().unwrap().as_nanos();
                 R::GlobalTimeLowerBound(ns)
@@ -8397,7 +8411,7 @@ impl GlobalState {
         from: Tid,
         ino: RawInode,
         linked: bool,
-        kernel: FileOwner,
+        kernel: KnownOwner,
         request: OwnerRequest,
     ) -> Option<OwnerChange> {
         let _sched = self.lock_rpc_scheduler(false).await;
@@ -9281,8 +9295,11 @@ pub enum SignalScope {
 /// adds `RecordProcfsInstance` and `ProcfsInstanceTask`, the PID namespace a
 /// guest-mounted procfs instance numbers tasks in. 72 adds
 /// `ExitTeardownsPending`, which a waiting record lock's try asks before it
-/// is made. 72 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 72;
+/// is made. 73 makes `ChangeFileOwner` carry the kernel's owner as a
+/// `KnownOwner`, in the container's namespace's ids, and adds
+/// `FileOwnerEntry`, which a chown from a guest-made user namespace asks
+/// before it changes anything. 73 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 73;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -9649,9 +9666,18 @@ pub enum GlobalRequest {
     // TODO-HUMAN-REVIEW(nested-containers-M8): the ownership-table change RPC.
     /// A guest's `chown`-family call changed the owner of the file at this
     /// host inode: whether its link count is nonzero, the owner the kernel
-    /// reports for it, and the ids the call names (see
-    /// `InodePool::change_owner`).
-    ChangeFileOwner(RawInode, bool, FileOwner, OwnerRequest),
+    /// reports for it and the ids the call names, in the container's
+    /// namespace's ids (see `InodePool::change_owner`).
+    ChangeFileOwner(RawInode, bool, KnownOwner, OwnerRequest),
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-M8): the ownership table's entry,
+    // read for a caller in a guest-made user namespace.
+    /// The entry the ownership table holds for the file at this host inode,
+    /// whether its link count is nonzero (see `InodePool::owner_entry`),
+    /// which a `chown`-family call from a guest-made user namespace checks
+    /// before it changes anything. Consumes no counter value.
+    FileOwnerEntry(RawInode, bool),
 
     /// Retrieve global time.
     GlobalTimeLowerBound,
@@ -10523,6 +10549,8 @@ pub enum GlobalResponse {
     /// The change to the ownership table, or `None` when the file needs no
     /// entry.
     ChangeFileOwner(Option<OwnerChange>),
+    /// The file's entry in the ownership table, if it has one.
+    FileOwnerEntry(Option<FileOwner>),
     GlobalTimeLowerBound(LogicalTime),
     TraceSchedEvent(TraceSchedEventResponse),
     // AUTONOMOUS-BOT-IMPLEMENTED
@@ -13596,14 +13624,14 @@ where
 // TODO-HUMAN-REVIEW(nested-containers-M8): the ownership-table change RPC.
 /// A guest's `chown`-family call `request` succeeded on the file at host
 /// inode `inode`, whose owner the kernel reports as `kernel` and whose link
-/// count is nonzero with `linked`: apply it to Detcore's ownership table, and
-/// return the change, `None` when the file needs no entry (see
-/// `InodePool::change_owner`).
+/// count is nonzero with `linked`, in the container's namespace's ids: apply
+/// it to Detcore's ownership table, and return the change, `None` when the
+/// file needs no entry (see `InodePool::change_owner`).
 pub async fn change_file_owner<G, T>(
     guest: &mut G,
     inode: RawInode,
     linked: bool,
-    kernel: FileOwner,
+    kernel: KnownOwner,
     request: OwnerRequest,
 ) -> Option<OwnerChange>
 where
@@ -13617,6 +13645,28 @@ where
     .await;
     match resp.1 {
         GlobalResponse::ChangeFileOwner(change) => change,
+        _ => unreachable!(),
+    }
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-M8): the ownership table's entry, read
+// for a caller in a guest-made user namespace.
+/// The entry Detcore's ownership table holds for the file at host inode
+/// `inode`, whose link count is nonzero with `linked`, in the container's
+/// namespace's ids (see `InodePool::owner_entry`). Changes nothing.
+pub async fn file_owner_entry<G, T>(
+    guest: &mut G,
+    inode: RawInode,
+    linked: bool,
+) -> Option<FileOwner>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let resp = send_and_update_time(guest, GlobalRequest::FileOwnerEntry(inode, linked)).await;
+    match resp.1 {
+        GlobalResponse::FileOwnerEntry(entry) => entry,
         _ => unreachable!(),
     }
 }
@@ -28382,11 +28432,15 @@ mod tests {
         use super::InodeSighting::Descriptor;
         use super::InodeSighting::Name;
         use crate::file_owner::FileOwner;
+        use crate::file_owner::KnownOwner;
         use crate::file_owner::OwnerChange;
         use crate::file_owner::OwnerRequest;
         use crate::types::RawInode;
 
-        const ROOT: FileOwner = FileOwner { uid: 0, gid: 0 };
+        const ROOT: KnownOwner = KnownOwner {
+            uid: Some(0),
+            gid: Some(0),
+        };
         let t = LogicalTime::from_nanos(0);
         let seen = super::ObservedMtime::Unobserved;
         let raw = RawInode::new(2049, 12);
@@ -28408,7 +28462,7 @@ mod tests {
         assert_eq!(
             change.map(|change| (change.before, change.after)),
             Some((
-                FileOwner { uid: 42, gid: 42 },
+                KnownOwner::known(FileOwner { uid: 42, gid: 42 }),
                 FileOwner { uid: 42, gid: 7 }
             ))
         );
@@ -28448,10 +28502,14 @@ mod tests {
     fn only_a_stored_owner_takes_a_number() {
         use super::InodeSighting::Name;
         use crate::file_owner::FileOwner;
+        use crate::file_owner::KnownOwner;
         use crate::file_owner::OwnerRequest;
         use crate::types::RawInode;
 
-        const ROOT: FileOwner = FileOwner { uid: 0, gid: 0 };
+        const ROOT: KnownOwner = KnownOwner {
+            uid: Some(0),
+            gid: Some(0),
+        };
         let t = LogicalTime::from_nanos(0);
         let seen = super::ObservedMtime::Unobserved;
         let file = RawInode::new(2049, 12);
@@ -28505,10 +28563,14 @@ mod tests {
         use super::InodeSighting::Descriptor;
         use super::InodeSighting::Name;
         use crate::file_owner::FileOwner;
+        use crate::file_owner::KnownOwner;
         use crate::file_owner::OwnerRequest;
         use crate::types::RawInode;
 
-        const ROOT: FileOwner = FileOwner { uid: 0, gid: 0 };
+        const ROOT: KnownOwner = KnownOwner {
+            uid: Some(0),
+            gid: Some(0),
+        };
         let t = LogicalTime::from_nanos(0);
         let seen = super::ObservedMtime::Unobserved;
         let raw = RawInode::new(2049, 12);

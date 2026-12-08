@@ -248,6 +248,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/chown_user_namespace.c",
+      "runner": "hermit-cli/tests/chown_virtual_root_identity.rs",
+      "why": "tests/c/chown_user_namespace.c is owned by hermit-cli/tests/chown_virtual_root_identity.rs: chown_from_a_guest_made_user_namespace_maps_ids_as_linux_does runs it under hermit --strict with metadata virtualization on and checks that a caller in a user namespace the guest makes names and is shown owners through that namespace's maps, as Linux does: with no map chown is EINVAL and owners read as 65534; with 5 0 1 chown within the map works and stat shows the ids through it inside and the container's ids outside, an unmapped id is EINVAL, and a file whose owner the namespace does not map is EPERM despite CAP_CHOWN in the namespace. Driven only by its own integration test, so it is a test-owned guest fixture rather than a manifest-discovered CI program."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/chown_virtual_root_identity.c",
       "runner": "hermit-cli/tests/chown_virtual_root_identity.rs",
       "why": "tests/c/chown_virtual_root_identity.c is owned by hermit-cli/tests/chown_virtual_root_identity.rs: Guest asserting all three parts of the determinized chown-family contract -- a virtual root's ownership change succeeds for any uid, errors unrelated to identity (ENOENT, ordinary and O_PATH EBADF, ENOTDIR, and the fchownat flag EINVAL) still reach the guest, and validation does not mutate ownership, mode bits, or raw ctime. It is the behavioural bracket the syscall_classification unit tests cannot be: those pin set membership, and stay green when the dispatch arm's result regresses. The Rust integration test disables metadata virtualization and runs the guest under hermit in both namespace configurations. Driven only by its own integration test, so it is a test-owned guest fixture rather than a manifest-discovered CI program."

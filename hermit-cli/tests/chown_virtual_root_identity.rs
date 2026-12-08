@@ -285,3 +285,84 @@ fn chown_family_owners_reach_stat_through_detcores_table() {
         output.status,
     );
 }
+
+const NAMESPACE_SUCCESS_MARKER: &str = "chown-user-namespace-ok";
+
+static NAMESPACE_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// The guest for the ownership table seen from a user namespace the guest
+/// makes, `tests/c/chown_user_namespace.c`.
+fn namespace_guest() -> &'static Path {
+    NAMESPACE_GUEST
+        .get_or_init(|| {
+            let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("hermit-cli should be inside the repository");
+            let build_root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("chown-user-namespace-{}", std::process::id()));
+            fs::create_dir_all(&build_root).expect("failed to create build directory");
+            let output = build_root.join("chown_user_namespace");
+            let mut command = Command::new("cc");
+            command
+                .args([
+                    "-std=c11",
+                    "-O2",
+                    "-g",
+                    "-D_GNU_SOURCE",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                ])
+                .arg(repository.join("tests/c/chown_user_namespace.c"))
+                .arg("-o")
+                .arg(&output);
+            let status = command
+                .status()
+                .expect("failed to run cc to build chown_user_namespace guest");
+            assert!(status.success(), "guest compilation failed: {command:?}");
+            output
+        })
+        .as_path()
+}
+
+/// Detcore's ownership table keeps ids in the container's namespace, and a
+/// caller in a user namespace the guest makes names and is shown them through
+/// that namespace's maps, as Linux does (kernel/user_namespace.c): with no
+/// map, `chown` to any id is `EINVAL` (`chown_common`) and every owner reads
+/// as the overflow id 65534 (`from_kuid_munged`); with `5 0 1`, `chown`
+/// within the map works and `stat` shows the ids through it inside and the
+/// container's ids outside, an id outside the map is `EINVAL`, and a file
+/// whose owner the namespace does not map is `EPERM` even with `CAP_CHOWN`
+/// in the namespace (`chown_ok`, `capable_wrt_inode_uidgid`). The guest's
+/// expectations are Linux's, measured natively in a namespace mapping a full
+/// id range (podman's).
+#[test]
+fn chown_from_a_guest_made_user_namespace_maps_ids_as_linux_does() {
+    let mut command = Command::new("timeout");
+    command
+        .arg("--kill-after=2s")
+        .arg(format!("{TIMEOUT_SECONDS}s"))
+        .arg(hermit_test::hermit_binary())
+        .args([
+            "run",
+            "--base-env=minimal",
+            // As in `run_guest`: the one CPU profile admitted without CPUID
+            // virtualization.
+            "--no-virtualize-cpuid",
+            "--cpu-profile=x86-64-v2",
+            "--strict",
+            "--",
+        ])
+        .arg(namespace_guest())
+        .current_dir(scratch("namespace"));
+    hermit_test::configure_guest_execution(&mut command);
+    let rendered = format!("{command:?}");
+    let output = hermit_test::hermit_output(&rendered, &mut command);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success() && stdout.contains(NAMESPACE_SUCCESS_MARKER),
+        "user-namespace ownership contract violated: {rendered}\nstatus: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status,
+    );
+}
