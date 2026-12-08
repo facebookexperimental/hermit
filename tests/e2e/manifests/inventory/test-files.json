@@ -340,7 +340,7 @@
       "disposition": "guest-fixture",
       "path": "tests/c/clone_newpid.c",
       "runner": "hermit-cli/tests/cli.rs",
-      "why": "tests/c/clone_newpid.c is owned by hermit-cli/tests/cli.rs: run_a_clone_newpid_childs_pids_are_the_same_on_kvm_and_ptrace runs a clone(CLONE_NEWPID) init that forks and waits, and requires the pids every task names (getpid, gettid, getppid, fork and wait results) to be the same on KVM and ptrace, each at L2. It stays a fixture because a generic manifest cannot assert this cross-backend output, and natively it needs a user namespace."
+      "why": "tests/c/clone_newpid.c is owned by hermit-cli/tests/cli.rs: run_a_clone_newpid_childs_pids_are_the_same_on_kvm_and_ptrace runs a new PID namespace's init, made by clone(CLONE_NEWPID) or (mode unshare) by unshare(CLONE_NEWPID) and a plain fork, that forks and waits, and requires the pids every task names (getpid, gettid, getppid, fork and wait results) to be the same on KVM and ptrace, each at L2; run_in_guest_a_nested_pid_namespace_child_is_refused_by_name requires both forms to end on Detcore's named refusal on the in-guest backends. It stays a fixture because a generic manifest cannot assert these outputs, and natively it needs a user namespace."
     },
     {
       "disposition": "guest-fixture",
