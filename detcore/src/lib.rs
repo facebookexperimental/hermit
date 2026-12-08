@@ -1515,14 +1515,29 @@ impl<T: RecordOrReplay> Detcore<T> {
             .await {}
     }
 
+    /// The start of every stop in guest code whose hooks may end a timeslice
+    /// (a trapped CPUID or RDTSC, or a timer event), before the stop's
+    /// pre-hook: first the slice ends a lone thread ran past
+    /// ([`Self::catch_up_lone_slice_ends`]), then, in a process whose SIGALRM
+    /// handler this thread has published as handled
+    /// (`ThreadState::sigalrm_handled`), its SIGALRM eligibility
+    /// ([`Self::sync_sigalrm_eligibility`]), so the scheduler's blocked bit
+    /// is current before the pre-hook can file a request or end the slice.
+    async fn begin_guest_code_stop<G: Guest<Self>>(&self, guest: &mut G) {
+        self.catch_up_lone_slice_ends(guest).await;
+        if guest.thread_state().sigalrm_handled {
+            self.sync_sigalrm_eligibility(guest).await;
+        }
+    }
+
     /// Signal phase 1: before a callback can file a scheduler request, make
     /// the scheduler's SIGALRM-blocked bit match the runtime's virtual mask. A
     /// handler's start and return change that mask with no syscall, so the bit
-    /// may be stale at any callback (a syscall, or a trapped instruction whose
-    /// hooks may end a timeslice). Reads the runtime's virtual bit (one query
-    /// it answers from its virtual state) and publishes it when it differs from
-    /// the bit this thread last published, inside the thread's turn (no
-    /// firing commits while it holds it). Returns the bit.
+    /// may be stale at any callback (a syscall, or a trapped instruction or
+    /// timer event whose hooks may end a timeslice). Reads the runtime's
+    /// virtual bit (one query it answers from its virtual state) and publishes
+    /// it when it differs from the bit this thread last published, inside the
+    /// thread's turn (no firing commits while it holds it). Returns the bit.
     async fn sync_sigalrm_eligibility<G: Guest<Self>>(&self, guest: &mut G) -> bool {
         let Ok(blocked) = crate::syscalls::virtual_sigalrm_blocked(guest).await else {
             self.stop_after_sigalrm_loss(guest).await
@@ -5642,13 +5657,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         eax: u32,
         ecx: u32,
     ) -> Result<CpuIdResult, Errno> {
-        self.catch_up_lone_slice_ends(guest).await;
+        self.begin_guest_code_stop(guest).await;
         trace!("handle_cpuid_event: eax: {}, ecx: {}", eax, ecx);
         // A trapped instruction stops the guest in user code (A5 step 3.2).
         guest.thread_state_mut().delivery_interruption = Some(reverie::Interruption::NotInSyscall);
-        if self.cfg.backend.virtualizes_guest_sigalrm && guest.thread_state().sigalrm_handled {
-            self.sync_sigalrm_eligibility(guest).await;
-        }
         let boundary_entry = slice_boundary::callbacks::Callback::Cpuid;
         let boundary_token = self
             .pre_handler_hook_observed(guest, false, CheckIn::InstructionTrap, Some(boundary_entry))
@@ -5718,13 +5730,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         guest: &mut G,
         request: Rdtsc,
     ) -> Result<RdtscResult, Errno> {
-        self.catch_up_lone_slice_ends(guest).await;
+        self.begin_guest_code_stop(guest).await;
         trace!("handle_rdtsc_event: {:?}", request);
         // A trapped instruction stops the guest in user code (A5 step 3.2).
         guest.thread_state_mut().delivery_interruption = Some(reverie::Interruption::NotInSyscall);
-        if self.cfg.backend.virtualizes_guest_sigalrm && guest.thread_state().sigalrm_handled {
-            self.sync_sigalrm_eligibility(guest).await;
-        }
         let boundary_entry = slice_boundary::callbacks::Callback::Rdtsc;
         let boundary_token = self
             .pre_handler_hook_observed(guest, false, CheckIn::InstructionTrap, Some(boundary_entry))
@@ -7224,13 +7233,16 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 "[detcore, dtid {}] lone backstop timer event",
                 guest.thread_state().dettid
             );
-            self.catch_up_lone_slice_ends(guest).await;
+            self.begin_guest_code_stop(guest).await;
             if let Some(end) = guest.thread_state().lone_slice_end {
                 let now = guest.read_clock().expect("Couldn't read clock");
                 arm_lone_backstop(guest, end.saturating_sub(now));
             }
             return;
         }
+        // No lone ends are pending here; the SIGALRM eligibility comes before
+        // the pre-hook that ends this slice (`take_timer_event`).
+        self.begin_guest_code_stop(guest).await;
         self.take_timer_event(guest).await;
     }
 
