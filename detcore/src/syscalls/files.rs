@@ -12672,6 +12672,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Read,
     ) -> Result<i64, Error> {
+        // A read of a FUSE or CUSE device serves its connection: refused by
+        // name (`exit_dependencies`, `Detcore::refuse_device_connection_read`).
+        if let Some(refused) =
+            Box::pin(self.refuse_device_connection_read(guest, Sysno::read, call.fd())).await
+        {
+            return refused;
+        }
         if Self::refuses_unknown_record_sequence(guest, call.fd(), false) {
             return self
                 .refuse_unknown_record_sequence(guest, Sysno::read, call.fd())
@@ -13165,6 +13172,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Pread64,
     ) -> Result<i64, Error> {
+        // A read of a FUSE or CUSE device serves its connection: refused by
+        // name (`exit_dependencies`, `Detcore::refuse_device_connection_read`).
+        if let Some(refused) =
+            Box::pin(self.refuse_device_connection_read(guest, Sysno::pread64, call.fd())).await
+        {
+            return refused;
+        }
         if Self::refuses_unknown_record_sequence(guest, call.fd(), false) {
             return self
                 .refuse_unknown_record_sequence(guest, Sysno::pread64, call.fd())
@@ -14696,6 +14710,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: syscalls::Readv,
         rng_output: &mut Option<Vec<crate::io_buffers::BufferExtent>>,
     ) -> Result<i64, Error> {
+        // A read of a FUSE or CUSE device serves its connection: refused by
+        // name (`exit_dependencies`, `Detcore::refuse_device_connection_read`).
+        if let Some(refused) =
+            Box::pin(self.refuse_device_connection_read(guest, Sysno::readv, call.fd())).await
+        {
+            return refused;
+        }
         if Self::refuses_unknown_record_sequence(guest, call.fd(), false) {
             return self
                 .refuse_unknown_record_sequence(guest, Sysno::readv, call.fd())
@@ -14830,6 +14851,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: syscalls::Preadv,
         rng_output: &mut Option<Vec<crate::io_buffers::BufferExtent>>,
     ) -> Result<i64, Error> {
+        // A read of a FUSE or CUSE device serves its connection: refused by
+        // name (`exit_dependencies`, `Detcore::refuse_device_connection_read`).
+        if let Some(refused) =
+            Box::pin(self.refuse_device_connection_read(guest, Sysno::preadv, call.fd())).await
+        {
+            return refused;
+        }
         // Linux rejects negative offsets before descriptor lookup or import.
         let offset = vectored_offset(call.pos_l(), call.pos_h());
         if offset < 0 {
@@ -14912,6 +14940,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: syscalls::Preadv2,
         rng_output: &mut Option<Vec<crate::io_buffers::BufferExtent>>,
     ) -> Result<i64, Error> {
+        // A read of a FUSE or CUSE device serves its connection: refused by
+        // name (`exit_dependencies`, `Detcore::refuse_device_connection_read`).
+        if let Some(refused) =
+            Box::pin(self.refuse_device_connection_read(guest, Sysno::preadv2, call.fd())).await
+        {
+            return refused;
+        }
         let offset = vectored_offset(call.pos_l(), call.pos_h());
         if offset < -1 {
             return Err(Errno::EINVAL.into());

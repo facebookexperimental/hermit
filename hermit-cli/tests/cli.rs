@@ -261,6 +261,7 @@ static FUSE_DIRECTORY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static UTS_NAME_PROCFS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCFS_ALIAS_OPATH_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static NAMESPACE_KIND_CALLS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static FUSE_SERVE_STDIN_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static LAST_BAND_BACKGROUND_CALL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_POLLER_BESIDE_SLEEPERS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static TIMED_WAIT_POLLERS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -30339,6 +30340,84 @@ fn run_ptrace_runs_a_guest_that_opens_dev_fuse() {
         "{}",
         stderr(&output)
     );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-N2)
+/// A guest that serves a FUSE file system mounted outside the run, through
+/// the mounted `/dev/fuse` it inherits as its standard input
+/// (tests/c/fuse_serve_stdin.c), stops by name at its first read of the
+/// device, where it stalled the run without a name before (seat A, round 2,
+/// N2): exit 122 with the reason, after the guest's "serving"; under
+/// `--allow-unsupported-syscalls` the read gets `EPERM` and the guest goes
+/// on. The mount is made in a user and mount namespace of the test's own.
+/// Without a usable /dev/fuse or user namespaces, a named skip.
+#[test]
+fn run_ptrace_a_guest_serving_an_outside_fuse_mount_is_refused_by_name_at_its_first_read() {
+    let test =
+        "run_ptrace_a_guest_serving_an_outside_fuse_mount_is_refused_by_name_at_its_first_read";
+    if let Err(error) = fs::File::open("/dev/fuse") {
+        record_test_skip(
+            test,
+            &format!("/dev/fuse cannot be opened on this host ({error})"),
+        );
+        return;
+    }
+    if own_pid_namespace_unavailable(test) {
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let guest = futex_c_guest(&FUSE_SERVE_STDIN_GUEST, "fuse_serve_stdin")
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let reason = "read(fd=0): Hermit does not serve a device connection from inside the guest \
+                  yet: descriptor 0 is a FUSE device (/dev/fuse), whose requests come from \
+                  outside the run at moments the host chooses";
+    for allow in [false, true] {
+        let mount_point = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let policy = if allow {
+            "--allow-unsupported-syscalls"
+        } else {
+            "--strict"
+        };
+        let mut command = Command::new("unshare");
+        command
+            .args(["--user", "--map-root-user", "--mount", "--"])
+            .arg(guest)
+            .arg("mount-exec")
+            .arg(mount_point.path())
+            .arg(env!("CARGO_BIN_EXE_hermit"))
+            .args([
+                "--backend=ptrace",
+                "run",
+                policy,
+                "--base-env=minimal",
+                "--epoch=2026-01-01T00:00:00Z",
+                "--",
+                guest,
+                "serve",
+            ]);
+        let output =
+            hermit_test::hermit_output(&format!("fuse_serve_stdin {policy}"), &mut command);
+        let text = stderr(&output);
+        if allow {
+            assert_success(&output, &[policy]);
+            assert_eq!(
+                stdout(&output),
+                "serving\nread: Operation not permitted\n",
+                "{text}"
+            );
+        } else {
+            assert_eq!(
+                output.status.code(),
+                Some(HERMIT_POLICY_REFUSAL_EXIT),
+                "stdout:\n{}\nstderr:\n{text}",
+                stdout(&output)
+            );
+            assert_eq!(stdout(&output), "serving\n", "{text}");
+        }
+        assert!(text.contains(reason), "{policy}: no named refusal:\n{text}");
+    }
 }
 
 /// A guest's own FUSE mount is refused by name on ptrace: the mount model

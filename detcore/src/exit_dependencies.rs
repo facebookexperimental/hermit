@@ -44,9 +44,11 @@
 //! child's exit grant until the kernel publishes the exit
 //! (`Scheduler::child_exit_publications_pending`), but no guest serves FUSE
 //! there today, so no exit's flush can wait for one: the mount model refuses a
-//! guest's FUSE mount by name, and a guest given a mounted FUSE device on its
-//! standard input stalls the schedule at its first read of it (both measured
-//! at 98cefe1d, the cold review's base). A seccomp user-notification filter's
+//! guest's FUSE mount by name, and a guest's read of a FUSE or CUSE device,
+//! such as a mounted one it was given on its standard input, is refused by
+//! name at the read ([`Detcore::refuse_device_connection_read`]; before, it
+//! stalled the schedule without a name, measured at 98cefe1d, the cold
+//! review's base). A seccomp user-notification filter's
 //! calls do not reach the tracer at all (its action takes precedence over the
 //! tracer's), and the kernel's exit makes no system calls. A teardown that
 //! blocks anyway ends at the hold's backstops
@@ -59,6 +61,8 @@ use std::os::fd::RawFd;
 use std::path::Path;
 
 use detcore_model::HERMIT_POLICY_REFUSAL_EXIT;
+use reverie::Errno;
+use reverie::Error;
 use reverie::Guest;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
@@ -231,6 +235,61 @@ pub(crate) fn arrived_descriptors<M: reverie::syscalls::MemoryAccess>(
 }
 
 impl<T: RecordOrReplay> Detcore<T> {
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-N2): a guest that reads a FUSE or
+    // CUSE device stops by name.
+    /// Refuse, by name, a read (`sysno`: `read`, `pread64`, `readv`, `preadv`
+    /// or `preadv2`) of guest descriptor `fd` when it is open on a FUSE or
+    /// CUSE device ([`device_exit_dependency`], by the device number Detcore
+    /// recorded for the descriptor). Such a read takes the next request of
+    /// the connection the device serves: the guest would serve a file system
+    /// or device whose requests come from tasks outside the schedule, at
+    /// moments the host chooses, and a read with no request pending blocks
+    /// the schedule (seat A, round 2, N2: a guest given an outside-mounted
+    /// `/dev/fuse` on its standard input stalled the run at its first read,
+    /// without a name). Refused at the first read on every backend, whether
+    /// or not a mount connected the descriptor, which Detcore cannot tell:
+    /// Linux answers a read of an unconnected one with `EPERM`, which a run
+    /// with `--allow-unsupported-syscalls` gets. A guest that only opens the
+    /// device, or writes it, is not refused. `None` for any other descriptor,
+    /// or one Detcore recorded no device number for.
+    pub(crate) async fn refuse_device_connection_read<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        fd: RawFd,
+    ) -> Option<Result<i64, Error>> {
+        let stat = guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.stat())
+            .ok()
+            .flatten()?;
+        if stat.mode & libc::S_IFMT != libc::S_IFCHR {
+            return None;
+        }
+        let device = device_exit_dependency(stat.rdev)?;
+        let reason = format!(
+            "{sysno}(fd={fd}): Hermit does not serve a device connection from inside the guest \
+             yet: descriptor {fd} is {device}, whose requests come from outside the run at \
+             moments the host chooses (named refusal; with --allow-unsupported-syscalls the \
+             guest receives EPERM)"
+        );
+        let dettid = guest.thread_state().dettid;
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!("[dtid {dettid}] {reason}"),
+        );
+        Some(
+            match self
+                .refuse_unserviceable_operation_because(guest, sysno, Errno::EPERM, &reason)
+                .await
+            {
+                Ok(_) => Err(Errno::EPERM.into()),
+                Err(error) => Err(error),
+            },
+        )
+    }
+
     /// The checks of a descriptor where it arrives
     /// ([`arrived_descriptors`]): [`Self::refuse_exit_dependencies`], and
     /// `--strict`'s refusal of a binder descriptor

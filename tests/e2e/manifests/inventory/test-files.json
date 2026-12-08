@@ -878,6 +878,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/fuse_serve_stdin.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/fuse_serve_stdin.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_guest_serving_an_outside_fuse_mount_is_refused_by_name_at_its_first_read runs it on the ptrace backend under run --strict and under --allow-unsupported-syscalls. Outside the run it mounts a FUSE file system in a user and mount namespace of the test's own and execs Hermit with the mounted /dev/fuse as standard input; inside, it serves that file system from its standard input, whose first read Detcore refuses by name (EPERM under the opt-out). It needs a FUSE mount outside the run and exact output, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/futex_handler_turn.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/futex_handler_turn.c is owned by hermit-cli/tests/cli.rs: the CLI test a_grant_inside_a_handler_ends_its_delivery_continuation_under_record records it in its wait, fork and nowait modes, and run_kvm_a_grant_inside_a_handler_ends_its_delivery_continuation runs its sleep, alarm and nowait modes on KVM; both require the second handler's publication to be 1 when the first handler blocked (FUTEX_WAIT, nanosleep) or forked (a scheduler grant ends the delivery continuation) and 0 when it made no syscall (https://github.com/rrnewton/hermit/pull/4510). It stays a fixture because the expected values are Hermit's scheduling policy under record, not a native comparison."
