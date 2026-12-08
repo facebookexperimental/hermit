@@ -178,3 +178,137 @@ fork, exec, communication, timed waits, and signal delivery. Varying host load
 or physical width must not change the trajectory for a fixed logical policy.
 Exact endpoint accounting and observed physical overlap are separate claims;
 neither alone establishes deterministic parallel execution.
+
+### Proposed comparison of partially ordered observations
+
+This proposal is **unimplemented**. It does not replace or weaken the current
+`BitwiseInfoV1` gate. A linear INFO comparison remains appropriate for the
+restricted wave policy: ordinary Tool callbacks and effects execute in a total
+order, and independent compute execution emits no semantic INFO event stream
+of its own. Host-dependent ordering in that policy is a defect to fix, including
+raw timer notifications incorrectly creating new logical waves. A future
+partial-order comparator must not be used to excuse a failed current trace.
+
+If independent threads later publish semantic events without an all-member
+barrier, their physical log interleaving need not be a semantic total order.
+The proposed record for every such event is:
+
+```text
+(logical thread identity, incarnation, per-thread sequence,
+ event kind, exact local clock, complete payload)
+```
+
+Identity must be stable across equivalent runs and distinguish reused thread
+IDs and exec incarnations; host PIDs, CPU placement and heap addresses cannot
+choose it. Sequence numbers are contiguous within the identified stream.
+Fork and exec explicitly connect the old and new histories, preserving their
+clock inheritance and continuity. Exact local clock means the existing
+fine-grained accumulated history and its exact projection, not a rounded,
+renormalized or rescaled timestamp. A coordinator event with no thread owner
+needs an explicit stable stream and semantic identity; it cannot be dropped
+because it does not fit a thread record.
+
+Comparison would require complete equality of each identified stream: event
+count, sequence, kind, clock and payload. It would also require equality of the
+explicit, labeled cross-thread dependencies between those events. Initial
+dependency classes include:
+
+- creator spawn to child start, exec identity transfer, and child completion
+  to the particular wait that consumes it;
+- signal enqueue to the delivery or consuming wait for that signal instance;
+- futex wake or requeue to the exact waiters it releases;
+- committed accesses to shared state, including channel data, EOF/close,
+  filesystem effects and any other resource interaction in scope.
+
+Each edge identifies both endpoint events, its cause and the relevant stable
+resource or operation identity. Missing, extra, duplicate or conflicting
+records and edges fail the comparison. There is no filter that discards
+inconvenient INFO records, and no numerical clock normalization. Physical
+thread scheduling, mutex acquisition order and timer transport notifications
+are not semantic edges; adding edges for them would encode the host schedule
+instead of checking reproducibility. They remain separate diagnostics. Until
+resource identities and independence coverage justify relaxing an ordering,
+retain the existing total committed effect order as edges too.
+
+Current global-sum clock observations need special care. A `clock_gettime` or
+RDTSC observation that uses `thread_observe_time` is **not** a local event merely
+because one thread asks for it. Its value depends on the exact committed
+component versions included by `GlobalTime`, the central scheduler/idle-time
+version, inheritance/retirement accounting, and the shared `GuestClock` floor.
+The proposed record must identify that exact dependency cut and compare it,
+as well as the returned value. The implementation would have to derive these
+versions at the actual observation boundary; equal totals alone cannot prove
+equal dependencies. Letting whichever check-ins arrived first contribute to
+the observed sum would remain nondeterministic even under a partial-order
+comparison. Moving to causal local clock reads requires an explicit clock-API
+semantics change, not relabeling today's global reads.
+
+Build this dependency representation on the **one existing work/span
+component**, using its typed scheduler observations rather than adding a
+second parallelism model inferred from log text. Today `WorkSpanState` stores
+incremental longest-path summaries, not a complete graph. Its conservative
+waiting/signal edges, resource-floor compaction and `Unmodelled` list lose
+information needed for this comparison. `WorkSpanReport` therefore remains a
+measurement, not an equality or admission oracle. Extending it requires
+complete event identities and committed edges, explicit coverage failures, and
+tests showing that a missing interaction is detected; the current lower and
+upper span estimates cannot certify those properties.
+
+### Proposed reentrant slice check-ins
+
+This is the next runtime experiment **after the default preempted matrix**;
+it is also unimplemented. First keep the existing precise timer endpoints and
+complete linear comparison passing. Then allow a timer-only endpoint to check
+in and renew its independent computation without waiting for every other wave
+member to stop. The long-term purpose is to remove a global barrier from
+private progress, not to reduce the clock's resolution.
+
+The proposed path is:
+
+1. At an authenticated precise endpoint, retain the stopped task's incarnation
+   and exact counter history. Raw early, cancelled, staged or halved PMU
+   notifications continue toward that endpoint inside the same region. A
+   late endpoint remains a named refusal; it cannot be reconstructed by
+   clipping the measured progress.
+2. Take the global scheduler mutex briefly to validate the endpoint against
+   that task's prior endpoint and current compute authority. Account its own
+   exact RCB/instruction progress once, update its local progress frontier,
+   and, when independence still holds, issue its next compute permission.
+   Duplicate or stale check-ins must refuse. Release the mutex before any
+   ptrace operation, callback, wait, procfs read or guest continuation.
+3. Keep actual effects on the ordered commit path. A deterministic selection
+   policy and trustworthy progress frontier must prove that an outstanding
+   participant cannot produce an earlier conflicting effect. Neither the
+   first host arrival nor the first mutex acquisition selects the next
+   effect, runnable membership, signal recipient or deadline expiration.
+   Initially all effects keep their total order; individual resource orders
+   are a later extension requiring complete independence evidence.
+
+The current [`ComputeRegionReady`/`ComputeRegionArrived` RPC
+handling](../../detcore/src/tool_global.rs) deliberately bypasses ordinary
+time publication, while
+[`ParallelRuntime::admit_effect`](../../detcore/src/scheduler/parallel_runtime.rs)
+requires a stopped cohort. Neither already implements this check-in path.
+It needs a distinct typed transition and endpoint provenance, not an ordinary
+scheduler turn disguised as a timer retry. In particular,
+`bump_global_time` and deadline/signal maintenance cannot run once per
+host-timed notification or mutex wakeup. Any retained scheduler cost must be
+charged once at a specified deterministic logical event.
+
+Updating a private progress component under the mutex does not, by itself,
+authorize publishing that component into a guest-visible global clock read.
+The current sum-clock API needs a deterministic visibility cut as described
+above, possibly waiting for the required frontiers. A local-clock extension
+instead needs consistent semantics across clock syscalls, RDTSC, timeouts,
+signals and fork/exec. In either case, accounting retains progress between
+check-ins and across effects; no clock is frozen while its publication waits.
+
+Open constraints include authentic continuous custody and native completion,
+mapping or membership changes, asynchronous writers and raw observation
+routes, interrupted alignment, signal delivery, blocking I/O, shared-memory
+threads, exec/exit, and liveness when an earlier participant cannot advance.
+A short mutex protects bookkeeping; it proves none of those facts. Validation
+must retain every observation, exercise those boundaries, compare exact clock
+trajectories and committed dependencies, and vary physical width and host
+load. The existing restricted-mode canonical gate remains mandatory while
+this proposed representation and runtime transition are developed.
