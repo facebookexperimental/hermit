@@ -3469,6 +3469,12 @@
       "why": "tests/c/splice_enosys.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/start_dispositions.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/start_dispositions.c is owned by hermit-cli/tests/cli.rs: run_ptrace_the_guest_starts_with_its_launchers_signal_dispositions_on_a_first_run_too compiles this guest, which prints the dispositions of signals 1..64 it started with through the raw rt_sigaction call (glibc's reserved 32 and 33 included), and requires a first run with empty host-qualification caches and a second run reusing their verdict to print exactly what it prints natively under the same launcher; it remains a guest fixture because its CLI test compares the guest's output under a launcher the test sets up."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/startup_surface_identity.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/system-utils.yaml",
