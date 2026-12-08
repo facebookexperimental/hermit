@@ -254,11 +254,11 @@ complete event identities and committed edges, explicit coverage failures, and
 tests showing that a missing interaction is detected; the current lower and
 upper span estimates cannot certify those properties.
 
-### Proposed reentrant slice check-ins
+### Earlier proposal: precise reentrant slice check-ins
 
-This is the next runtime experiment **after the default preempted matrix**;
-it is also unimplemented. First keep the existing precise timer endpoints and
-complete linear comparison passing. Then allow a timer-only endpoint to check
+This unimplemented proposal retains precise timer endpoints. The logical-progress
+policy below is the next experiment; it does not qualify a failing precise-mode
+matrix. The precise proposal would allow a timer-only endpoint to check
 in and renew its independent computation without waiting for every other wave
 member to stop. The long-term purpose is to remove a global barrier from
 private progress, not to reduce the clock's resolution.
@@ -312,3 +312,171 @@ must retain every observation, exercise those boundaries, compare exact clock
 trajectories and committed dependencies, and vary physical width and host
 load. The existing restricted-mode canonical gate remains mandatory while
 this proposed representation and runtime transition are developed.
+
+### Logical progress with imprecise physical polls
+
+This is a **proposed, unimplemented policy within the existing parallel
+feature**. It separates physical polling from logical slice boundaries. It
+does not change the precise policy's timer target, overshoot refusal, or
+verification contract. The two policies need separate evidence.
+
+A private process may execute beyond a logical checkpoint before a physical
+notification arrives. That is harmless only if no interaction could observe or
+change the intervening instructions. Retain every measured RCB and fractional
+clock remainder. A poll reports progress; it does not itself end a logical
+slice, charge a scheduler turn, publish a guest clock, or choose an effect.
+
+There is a narrower existing precedent:
+[`arm_lone_backstop` and `catch_up_lone_slice_ends`](../../detcore/src/lib.rs)
+use imprecise physical stops while processing a lone thread's logical ends at
+their exact branch counts. Their singleton proof does not extend automatically
+to several processes. In particular, the general timer callback performs
+signal, replay, post-crash and scheduler work; it cannot be replayed concurrently
+as if it were just clock arithmetic. Factor its count-only calculation. A
+logical checkpoint has no sampled instruction pointer or stack to invent.
+
+#### Retained progress and deterministic publication
+
+Initially keep the global scheduler mutex and stop every participant before
+executing an effect. A physical rendezvous may end at an imprecise poll or a
+real intercepted observation. It does not require every participant to reach
+its next syscall.
+
+Retain each owner's authenticated incarnation, mapping inventory, complete
+local-clock origin, accounted backend counter, actual observed counter, next
+logical-checkpoint identity and next effect sequence. A real observation is
+held before its effect, with its exact counter-derived local time. A poll
+supplies only a monotonic lower bound on the next possible observation.
+Future instructions need not retire another conditional branch, so equality
+at a lower bound requires the stable identity/sequence tie rule too.
+
+Freeze the next per-owner logical prefix before dispatch. Each owner must
+prove that prefix or reveal its earlier real observation. Expose only that
+prefix in this logical round. Preserve all actual progress beyond it: a late
+poll may satisfy later rounds without another resume, but cannot enlarge this
+round's semantic cut. Emit checkpoint records in `(round, logical task ID,
+checkpoint sequence)` order, with immutable owner-history timestamps.
+
+For effects use keys `(prospective clock, logical task ID, effect sequence)`.
+Join **both** pending proposals and future-effect lower bounds with the same
+committed effect-clock floor before comparison. An effect is eligible only
+after its preceding checkpoints are settled and every other owner has either
+a later held proposal or a sufficiently later bound. Otherwise give physical
+slots to the owners that need more progress, in fair deterministic order.
+Execution width changes slot availability, not logical selection.
+
+Commit one effect exclusively, refresh the facts it changes, and permit its
+owner to compute again. Do not make that owner wait for every other member to
+finish a syscall: an infinite computing peer would then starve it after its
+first effect. Membership changes occur at ordered lifecycle events; a newborn
+joins the inventory before any subsequent frontier commits.
+
+The backend needs a distinct retained-progress callback. It keeps the compute
+region open and holds the actual stopped task while awaiting permission to
+resume. Accepted imprecise notifications use it; precise callbacks, syscalls,
+signals and intercepted instructions retain their distinct classifications.
+No lock survives a ptrace operation, procfs read, callback or await. Progress
+RPCs bypass ordinary time publication, work/span arrival, `bump_global_time`
+and `step2_process_blocked`.
+
+#### Continuous clocks and one charge per logical event
+
+In this policy, `DetTime` continues to carry each owner's complete progress.
+The proposed `GlobalTime` mode is an ordered-effect Lamport floor, instead of
+the current sum of all components. At a committed interaction it joins the
+owner's full local clock with that floor. Its reply advances that caller only;
+unrelated computing owners do not synchronize on physical check-ins. Initially
+the entire ordered effect chain is a conservative causal predecessor. Finer
+resource-specific joins can follow within the same work/span feature.
+
+This keeps clock syscalls, RDTSC and file timestamps on the existing committed
+observation path, with an explicit change in its semantics. The existing
+monotonic guest-clock guard is safe only while its observations remain ordered
+effects; polls must never update it. Fork inherits history, exec preserves it,
+and reap joins the committed child's exit clock. CPU accounting still measures
+own work and excludes causal offsets. Aggregate CPU work is not parallel
+elapsed time.
+
+The first policy defines a compute-only logical quantum. Syscall and intercepted
+instruction costs still advance the full clock, but do not consume this compute
+quantum. That is an explicit scheduling change. Preserve its RCB phase across
+syscalls and exec; inherited progress must not be charged again after fork.
+For the default rate, 200,000,000 ns corresponds to 20,000,000 RCBs.
+
+For other fixed rates, derive cumulative boundaries from the existing complete
+`DetTime` projection. With frozen origin and rate, let `W(r)` be the projection
+after adding exactly `r` RCBs while holding non-RCB terms constant. Boundary
+`n` is the least count reaching `W(0) + n * quantum`; use checked arithmetic
+and verify the count and its predecessor. The clock there is **`W(r_n)`**, not
+the target substituted for it. Reject unrepresentable configurations before
+compute. Never add rounded per-slice durations or discard the excess count.
+
+Each logical checkpoint has a stable identity and exactly one scheduler charge.
+Charge it into its owner's local scheduling-cost component, excluding CPU work.
+Ordinary effect grants retain their defined actual charge, cap and exemptions;
+a syscall can contain several such grants. Global max publication and causal
+joins must not add either charge again. A physical poll, callback wake, waiting
+iteration or change in width creates no charge. Keep one authoritative charge
+ledger and test both the complete history and its projection.
+
+#### Obligation: other deadlines, signals and memory observers
+
+Derive run-wide eligibility before release. Start with the exclusions in
+[`runs_alone_until_it_enters_detcore`](../../detcore/src/scheduler.rs), lifting
+only the singleton condition: `timed_waiters.holds_nothing()`, poll deadlines,
+external I/O, pending signal/lifecycle work and physical-exit publication.
+An empty due-deadline queue is insufficient; an inactive periodic timer can
+still hold an obligation. The current parallel `no_background` check alone
+does not establish this condition. Replay, changing clock rates, debugger,
+watchpoints, stacktrace and scheduled stop/signal modes need their own support.
+
+Initially refuse an operation that creates a timed obligation or sends a signal
+into an open computation, **before** that effect. The refusal depends on the
+logical lease, not this run's overshoot or physical stopped state. Unexpected
+external delivery must refuse instead of executing a handler at a host-timed
+poll. Exact delivery into already advanced private execution needs rollback,
+a future precise boundary, or separately specified semantics; this design
+provides none of them. SIGKILL is not exempt: its victim's final history would
+otherwise depend on physical delivery. Infrastructure cancellation remains an
+incomplete or failed run.
+
+Fork/join initially permits child exit with its parent logically parked in the
+ordered child-wait path. Other SIGCHLD cases require derived dispositions,
+masks and publication custody. SIG_DFL, explicit SIG_IGN and SA_NOCLDWAIT have
+different reaping behavior; finding no user handler is not enough.
+
+No shared writable mapping is necessary but insufficient. A write or truncate
+can change another owner's read-only or MAP_PRIVATE file mapping. Hold an
+immutability lease over every open region's backing objects. Before a mutation,
+authenticate its target and refuse a conflict or unknown identity. Path names
+are insufficient, and procfs mapping devices cannot blindly be equated with
+`fstat` devices on btrfs. O_TRUNC needs its check before truncation, not from the
+returned descriptor. Until that bridge exists, the first profile can refuse
+all file mutations with another region open; an authenticated pipe is a
+different resource. Disjoint-file builds require the actual identity check.
+
+Shared VM, asynchronous writers, process-memory writes and raw observation
+routes remain explicit coverage obligations. Existing vvar, CPU-identity and
+untraced-stub gaps are not closed by this clock design. Stable outside inputs
+remain an environmental premise, as in ordinary Hermit.
+
+#### Obligation: a finite peer beside infinite computation
+
+An infinite loop retiring the counted conditional branches eventually supplies
+a lower bound beyond a finite peer's pending effect. Fair slot rotation and
+rearmed backstops therefore let that effect commit without waiting for the
+infinite task's next syscall. Width one follows the same logical protocol as
+width two. Validate this with a real finite child's output while its sibling
+continues computing; test cleanup is separate from guest signal semantics.
+
+An infinite zero-RCB instruction loop is a separate existing clock-progress
+limitation. This proposal does not establish liveness for it. A host timeout
+cannot invent logical progress; supporting it requires another authenticated
+progress measure or additional scheduling semantics.
+
+Validation must vary physical poll partitions, latency and width while keeping
+the whole canonical logical trace, clock histories, exact residuals and effect
+order equal. Include multiple crossed checkpoints, repeated clock reads,
+fork/exec continuity, child reap, pre-effect file/signal/timer refusals and the
+infinite-counted-loop control. Preserve feature-off comparisons. Model tests
+or a retained-poll backend test alone do not establish this runtime capability.
