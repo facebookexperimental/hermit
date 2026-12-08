@@ -16012,6 +16012,144 @@ fn a_host_detach_under_a_locked_hidden_mount_answers_as_linux() {
     );
 }
 
+/// Ruling (B) evidence outside the compared output. The host remounts a
+/// mount the guest covered while the second run of a verify pair waits at a
+/// point the guest has passed (a FIFO), as a login manager remounts
+/// `/run/user/<uid>` under Hermit's `/run`. Removing the mount point (umount,
+/// then rmdir) detaches the run's copy in every namespace, and the guest's
+/// next mount call follows the detach (`covered`); the new mount stays in the
+/// host's private namespace. The pair still verifies the same, because the
+/// follow lines are outside what `--verify` compares. Run 2 names the follow
+/// on Hermit's stderr, both JSON reports count it (`runtime.run2` of
+/// `--verify-json`, and `--summary-json`, which holds run 2's summary),
+/// verify's report states each run's count, and the nested-containers
+/// harness makes no L2 claim (tests/nested-containers/scripts/l2-claim.sh).
+/// Before, the INFO run report carried the follow line, so this pair diverged.
+#[test]
+fn a_host_remount_of_a_covered_mount_during_a_verify_pair_is_followed_outside_the_comparison() {
+    let _guard = hermit_run_guard();
+    let scratch = tempfile::Builder::new()
+        .prefix("covered-remount-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the scratch directory");
+    let claim = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("hermit-cli should be inside the repository")
+        .join("tests/nested-containers/scripts/l2-claim.sh");
+    let host = r#"
+        set -eu
+        D=$1; HERMIT=$2; CLAIM=$3
+        guest='mount -t tmpfs cover "$1/p/d"; echo ready > "$1/ready"; read -r go < "$1/go"; mount -t tmpfs after "$1/after"; umount "$1/after"; echo done'
+        mkdir -p "$D/p" "$D/after"
+        mount -t tmpfs p "$D/p"
+        mkdir -p "$D/p/d/c"
+        mount -t tmpfs c "$D/p/d/c"
+        mkfifo "$D/ready" "$D/go"
+        # handshake ACTION: wait until a run's guest covered C's place, do
+        # ACTION, and let the guest go on.
+        handshake() {
+            timeout 300 cat "$D/ready" > /dev/null
+            "$@"
+            timeout 300 sh -c 'echo go > "$1"' sh "$D/go"
+        }
+        remount() {
+            umount "$D/p/d/c"
+            rmdir "$D/p/d/c"
+            mkdir "$D/p/d/c"
+            mount -t tmpfs c "$D/p/d/c"
+        }
+        "$HERMIT" run --strict --epoch=2026-01-01T00:00:00Z --base-env=minimal \
+            --verify --verify-strict --verify-json "$D/verify.json" \
+            --summary-json "$D/summary.json" \
+            -- /bin/sh -c "$guest" sh "$D" > "$D/hermit.out" 2> "$D/hermit.err" &
+        holder=$!
+        handshake true
+        handshake remount
+        status=0
+        wait "$holder" || status=$?
+        echo "exit $status" >> "$D/hermit.out"
+        "$CLAIM" "$D/verify.json" > "$D/claim.out"
+        umount "$D/p/d/c"
+        umount "$D/p"
+    "#;
+    let output = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "/bin/sh",
+            "-c",
+            host,
+            "sh",
+        ])
+        .arg(scratch.path())
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .arg(&claim)
+        .output()
+        .expect("failed to run the host half under unshare");
+    let read = |name: &str| {
+        fs::read_to_string(scratch.path().join(name))
+            .unwrap_or_else(|error| panic!("failed to read {name}: {error}"))
+    };
+    let hermit_err = fs::read_to_string(scratch.path().join("hermit.err")).unwrap_or_default();
+    assert!(
+        output.status.success(),
+        "host half failed: {output:?}\nhermit stderr:\n{hermit_err}"
+    );
+    // Verify says the same, at bitwise parity.
+    assert_eq!(
+        read("hermit.out"),
+        "done\nexit 0\n",
+        "hermit stderr:\n{hermit_err}"
+    );
+    let verify: serde_json::Value =
+        serde_json::from_str(&read("verify.json")).expect("the verify report is JSON");
+    assert_eq!(verify["verdict"], "matched", "{verify}");
+    assert_eq!(verify["bitwise_parity"], true, "{verify}");
+    // Both JSON reports count the follow, which run 2 alone saw.
+    let count = |followed: &serde_json::Value| followed.as_array().map_or(0, Vec::len);
+    let runtime = &verify["runtime"];
+    assert!(runtime["run1"].is_object(), "{verify}");
+    assert_eq!(
+        count(&runtime["run1"]["host_mounts_followed"]),
+        0,
+        "{verify}"
+    );
+    let run2 = &runtime["run2"]["host_mounts_followed"];
+    assert_eq!(count(run2), 1, "{verify}");
+    assert_eq!(run2[0]["reason"], "covered", "{verify}");
+    assert!(
+        run2[0]["mount_point"]
+            .as_str()
+            .is_some_and(|point| point.ends_with("/p/d/c")),
+        "{verify}"
+    );
+    let summary: serde_json::Value =
+        serde_json::from_str(&read("summary.json")).expect("the summary is JSON");
+    assert_eq!(count(&summary["host_mounts_followed"]), 1, "{summary}");
+    // Hermit's stderr names the follow once, and verify's report counts it
+    // per run: visible, though outside the comparison.
+    assert_eq!(
+        hermit_err
+            .matches("HERMIT_HOST_MOUNT_FOLLOWED count=1 ")
+            .count(),
+        1,
+        "hermit stderr:\n{hermit_err}"
+    );
+    assert!(
+        hermit_err.contains(
+            ":: host mounts followed as host input (HERMIT_HOST_MOUNT_FOLLOWED), outside the \
+             comparison: run 1: 0, run 2: 1;"
+        ),
+        "hermit stderr:\n{hermit_err}"
+    );
+    // And the harness makes no L2 claim, naming the relaxation.
+    assert_eq!(
+        read("claim.out"),
+        "L2: not claimed: relaxations=host-mounts-followed(run1=0,run2=1)\n"
+    );
+}
+
 /// unshare(CLONE_NEWCGROUP|CLONE_NEWNS) in one call, against Linux on this
 /// host's kernel: Linux names a cgroup mount's root from the reader's cgroup
 /// namespace root (`cgroup_show_path`). The guest owns a cgroup namespace (so

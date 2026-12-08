@@ -47,6 +47,12 @@ isolation report. It is prototype evidence, not a CI suite.
 - `scripts/guest-l2.sh BIN OUTDIR GUEST [ARGS...]`: one guest, as one
   `run --strict --verify --verify-strict --verify-json` run and one
   `--log info` run, each with a fresh work tmpfs at the guest's `/tmp/w`.
+- `scripts/l2-claim.sh VERIFY_JSON`: whether one `--verify-json` report
+  supports an L2 claim, printed as one line: bitwise parity with nonzero
+  compared counts, and no host mount followed as host input in either run;
+  otherwise the reasons, with follows named as the relaxation
+  `host-mounts-followed(run1=N,run2=M)`. `accept.sh` and `guest-l2.sh` call
+  it.
 - `scripts/unshare-mutants.sh [--list] [NAME...]`: the mutants of Detcore's
   descriptor-table unshare, close_range(CLOSE_RANGE_UNSHARE), the holders an
   exit leaves, a vfork's shared address space and the unshare checks, each

@@ -49,8 +49,8 @@
 //!   2026-12-08, (B); owner informed, may overrule). For those, L2
 //!   determinism is relative to an unchanging host filesystem, like every
 //!   other host-file input; each is named in a `HERMIT_HOST_MOUNT_FOLLOWED`
-//!   WARN line and in the run summary's `host_mounts_followed`
-//!   (docs/DIVERGENCE_CLASSES.md).
+//!   line on Hermit's stderr and in the run summary's `host_mounts_followed`,
+//!   both outside what `--verify` compares (docs/DIVERGENCE_CLASSES.md).
 //!
 //! Nothing here runs for a guest that never makes a mount-family call: the
 //! state is created lazily by the first seed.
@@ -2206,9 +2206,13 @@ impl GuestMountState {
 
     /// Record, for the run's evidence, the host detaches followed as host
     /// input (each subtree root and why no guest result can observe it), and
-    /// say so in one machine-readable WARN line with a stable prefix. Host
-    /// facts only, and never a compared line: which host mounts vanished
-    /// depends on the host.
+    /// say so in one machine-readable line with a stable prefix on Hermit's
+    /// own stderr. Host facts only, and never a compared line: which host
+    /// mounts vanished, and their kernel IDs, depend on the host. So it is
+    /// not a log record, since `--verify` compares each run's log (its INFO
+    /// records, or every record under the full-trace comparison) while
+    /// Hermit's stderr is outside every comparison; nor is it filtered by the
+    /// log level, so it is never silent.
     fn record_followed(&mut self, ns: nsm::NsId, followed: &[(nsm::MountId, &'static str)]) {
         if followed.is_empty() {
             return;
@@ -2234,7 +2238,9 @@ impl GuestMountState {
             ));
             self.followed.push(entry);
         }
-        tracing::warn!(
+        use std::io::Write;
+        let _ = writeln!(
+            crate::util::RetryingStderr,
             "HERMIT_HOST_MOUNT_FOLLOWED count={} namespace={} mounts=[{}] (host mounts the host \
              detached, followed as host input: L2 holds relative to an unchanging host \
              filesystem for them)",

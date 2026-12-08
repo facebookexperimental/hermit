@@ -5684,6 +5684,12 @@
     },
     {
       "disposition": "special-driver",
+      "path": "tests/nested-containers/scripts/l2-claim.sh",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/scripts/l2-claim.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It decides from one --verify-json report whether the run supports an L2 claim (bitwise parity, nonzero compared counts, and no host mount followed in either run) and prints that decision; accept.sh and guest-l2.sh call it, and hermit-cli/tests/cli.rs runs it on a verify pair in which the host remounts a covered mount; orchestration, not a guest."
+    },
+    {
+      "disposition": "special-driver",
       "path": "tests/nested-containers/scripts/s0-make-base.sh",
       "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
       "why": "tests/nested-containers/scripts/s0-make-base.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It builds the harness's pinned base image from host binaries on the host, outside Hermit; input preparation, not a guest."
