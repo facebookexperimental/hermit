@@ -1821,9 +1821,12 @@ mod event_tests {
     /// Of the valid flags, the ones whose unshare is not performed meet a
     /// refusal, `EPERM`, before anything reaches the host: the time
     /// namespace's (refused by name; this fixture allows unsupported
-    /// operations, so the refusal is the errno), and the flags that unshare
-    /// no namespace. This fixture panics on an injected `unshare`, so none of
-    /// these is performed. The mount namespace's unshare is performed by the
+    /// operations, so the refusal is the errno). This fixture panics on an
+    /// injected `unshare`, so none of these is performed. The flags that
+    /// unshare no namespace (`CLONE_FILES`, `CLONE_FS`, ...) are performed
+    /// with Linux's semantics, which this event guest cannot do; hermit-cli's
+    /// run_ptrace_unshare_of_task_sharing_flags_follows_linux covers them at
+    /// L2 against Linux's output. The mount namespace's unshare is performed by the
     /// mount model (`syscalls::guest_mounts`), and the user, UTS, IPC, PID,
     /// cgroup and network namespaces' by `syscalls::unshare_namespaces`;
     /// neither is asked here, except with an invalid bit, which is refused
@@ -1852,8 +1855,8 @@ mod event_tests {
             // cannot; the network-namespace L2 test covers it.)
             (0x4000_0001, Err(Errno::EINVAL)),
             (0x0000_0080, Err(Errno::EPERM)), // CLONE_NEWTIME
-            (0x0000_0400, Err(Errno::EPERM)), // CLONE_FILES
-            (0x0400_0400, Err(Errno::EPERM)), // CLONE_NEWUTS with CLONE_FILES
+            // CLONE_FILES with bit 0: validated before anything is injected.
+            (0x0000_0401, Err(Errno::EINVAL)),
         ] {
             let (_tool, mut guest) = event_guest(FdType::Regular, None);
             let tool = <Detcore as Tool>::new(guest.pid(), &guest.config);

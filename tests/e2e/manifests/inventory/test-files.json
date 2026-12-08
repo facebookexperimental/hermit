@@ -3800,6 +3800,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/unshare_task_rows.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/unshare_task_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_unshare_of_task_sharing_flags_follows_linux compiles this guest, whose threads unshare CLONE_FILES and CLONE_FS and keep their copies, and which asks CLONE_SYSVSEM, CLONE_THREAD, CLONE_SIGHAND and CLONE_VM beside another thread and alone, and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/untraced_clone.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/untraced_clone.c is owned by hermit-cli/tests/cli.rs: Guest that makes children with CLONE_UNTRACED in the shapes programs use, LeakSanitizer's exit-time helper (sharing memory, files and fs, no exit signal, waited for with __WALL), a fork-like child, a thread joined through CLONE_CHILD_CLEARTID and a clone3 child, and prints what it saw, so the integration test can compare a hermit run with a native one. Driven only by its own integration test, so it is a test-owned guest fixture rather than a manifest-discovered CI program."

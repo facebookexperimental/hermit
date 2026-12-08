@@ -6490,6 +6490,17 @@ impl GlobalState {
                 let mut sched = self.lock_rpc_scheduler(false).await;
                 R::EnterNamespace(sched.thread_tree.other_namespaces.enter(dtid, kind, id))
             }
+            GlobalRequest::PrivateTable => {
+                // The ledger is locked after `sched`, never before it.
+                let sched = self.lock_rpc_scheduler(false).await;
+                let process = sched.thread_tree.process_of(dtid).unwrap_or(dtid);
+                self.lock_ledger
+                    .lock()
+                    .unwrap()
+                    .mark_private_tables(process);
+                drop(sched);
+                R::PrivateTable(())
+            }
             GlobalRequest::UtsNames(task) => {
                 let sched = self.lock_rpc_scheduler(false).await;
                 let (hostname, domainname) = sched.thread_tree.other_namespaces.uts_names(task);
@@ -9290,8 +9301,9 @@ pub enum SignalScope {
 /// guest-mounted procfs instance numbers tasks in. 72 adds
 /// `ExitTeardownsPending`, which a waiting record lock's try asks before it
 /// is made. 73 adds `UtsAuthorityOver` and `EnterNamespace`, the records a
-/// `setns` through an nsfs file asks and changes. 73 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 73;
+/// `setns` through an nsfs file asks and changes. 74 adds `PrivateTable`, a
+/// task's unshare of its descriptor table. 74 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 74;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10431,6 +10443,10 @@ pub enum GlobalRequest {
     /// The sender's `setns` entered the existing namespace of this kind with
     /// this number (`OtherNamespaces::enter`). Appended last.
     EnterNamespace(crate::scheduler::other_namespaces::NamespaceKind, u32),
+    /// The sender unshared its descriptor table, so its process has a thread
+    /// with a table of its own (`procfs::locks::LockLedger::mark_private_tables`,
+    /// `Detcore::unshare_descriptor_table`). Appended last.
+    PrivateTable,
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10922,6 +10938,8 @@ pub enum GlobalResponse {
     /// The answer to `GlobalRequest::EnterNamespace`: whether the record
     /// changed. Appended last.
     EnterNamespace(bool),
+    /// The answer to `GlobalRequest::PrivateTable`. Appended last.
+    PrivateTable(()),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -11809,6 +11827,21 @@ where
         GlobalResponse::SetUtsName(namespace) => Some(namespace),
         GlobalResponse::ThreadExited => None,
         other => panic!("unexpected response to SetUtsName: {other:?}"),
+    }
+}
+
+/// The sender unshared its descriptor table (`GlobalRequest::PrivateTable`).
+pub(crate) async fn mark_private_table<G, T>(guest: &mut G)
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::PrivateTable)
+        .await
+        .1
+    {
+        GlobalResponse::PrivateTable(()) | GlobalResponse::ThreadExited => {}
+        other => panic!("unexpected response to PrivateTable: {other:?}"),
     }
 }
 

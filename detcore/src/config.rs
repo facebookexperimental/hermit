@@ -530,6 +530,12 @@ mod tests {
         // (nested-containers). A build at 72 and this one refuse each
         // other. after(72); digest computed at this head.
         (73, "2ec2c8122ad93977", "878bf500cb907b38"),
+        // Adds `PrivateTable` and its response: a task's unshare of its
+        // descriptor table (unshare(CLONE_FILES), close_range with
+        // CLOSE_RANGE_UNSHARE) marks its process's tables private in the lock
+        // ledger. A build at 73 and this one refuse each other. after(73);
+        // digest computed at this head.
+        (74, "46f2d20580ad9d9d", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

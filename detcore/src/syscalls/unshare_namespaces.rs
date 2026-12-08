@@ -66,11 +66,20 @@
 //!
 //! **Refused by name**, as every namespace operation Detcore does not model
 //! (`syscalls::namespace_refusal`): `CLONE_NEWTIME` (Detcore's virtual clock
-//! is one for the run), and any flag of the mask no handler names. A mask
-//! naming any of the flags that unshare no namespace
-//! (`CLONE_THREAD`, `CLONE_FS`, `CLONE_SIGHAND`, `CLONE_VM`, `CLONE_FILES`,
-//! `CLONE_SYSVSEM`) keeps the answer Detcore gave before, `EPERM`
-//! (`unshare_answer`'s named residual).
+//! is one for the run), and any flag of the mask no handler names.
+//!
+//! **The flags that unshare no namespace** are performed with the rest, as
+//! `ksys_unshare` applies them (kernel/fork.c): `CLONE_FILES` gives the
+//! caller a copy of its descriptor table if another task shares it
+//! (`unshare_fd`), which Detcore's record follows once the call succeeded
+//! ([`Detcore::unshare_descriptor_table`]); `CLONE_FS` gives it a copy of
+//! its root, working directory and umask (`unshare_fs`), which the
+//! filesystem-sharing records follow, as for `CLONE_NEWNS`; `CLONE_SYSVSEM`
+//! detaches it from its System V semaphore undo list (`exit_sem`), which
+//! Detcore never fills (it refuses System V IPC), so nothing it keeps
+//! changes; and `CLONE_THREAD`, `CLONE_SIGHAND` and `CLONE_VM` unshare
+//! nothing in Linux, which answers 0 where there is nothing to unshare and
+//! `EINVAL` otherwise (`check_unshare_flags`), the performed call's answer.
 //!
 //! **Errors the kernel decides.** Linux checks `CAP_SYS_ADMIN` over the
 //! caller's user namespace (`unshare_nsproxy_namespaces`) before it refuses a
@@ -95,7 +104,6 @@ use reverie::syscalls::Sysno;
 use crate::detlog;
 use crate::record_or_replay::RecordOrReplay;
 use crate::syscall_classification::UNSHARE_FLAGS;
-use crate::syscall_histogram;
 use crate::tool_local::Detcore;
 
 /// The namespace flags this module records once an `unshare` performs them.
@@ -140,7 +148,8 @@ const REFUSED_NAMESPACE_FLAGS: [(u64, &str); 1] = [(
     "unshare(CLONE_NEWTIME): time namespaces are not supported; Detcore's virtual clock is one for the whole run",
 )];
 
-/// The `unshare` flags that unshare no namespace.
+/// The `unshare` flags that unshare no namespace, performed with the rest
+/// (module documentation).
 const TASK_SHARING_FLAGS: u64 = (libc::CLONE_THREAD
     | libc::CLONE_FS
     | libc::CLONE_SIGHAND
@@ -162,6 +171,10 @@ pub(crate) struct OtherNsPlan {
     /// which `CLONE_NEWUSER` and `CLONE_NEWNS` imply, `ksys_unshare`): a
     /// task sharing it with another then has a copy of its own.
     unshares_fs: bool,
+    /// The call unshares the caller's descriptor table (`CLONE_FILES`,
+    /// `unshare_fd`): a task sharing it with another then has a copy of its
+    /// own ([`Detcore::unshare_descriptor_table`]).
+    unshares_files: bool,
     /// The caller's children PID namespace already differed from its own
     /// before the call, so Linux refuses `CLONE_NEWPID` (`copy_pid_ns`).
     children_differed: bool,
@@ -208,15 +221,6 @@ impl<T: RecordOrReplay> Detcore<T> {
         if flags & !UNSHARE_FLAGS != 0 {
             return Err(Errno::EINVAL.into());
         }
-        if flags & TASK_SHARING_FLAGS != 0 {
-            detlog!(
-                "[dtid {}] unshare({:#x}) names a flag that unshares no namespace: EPERM, as before",
-                dettid,
-                flags
-            );
-            syscall_histogram::mark_refused::<T, _>(guest);
-            return Err(Errno::EPERM.into());
-        }
         for (flag, reason) in REFUSED_NAMESPACE_FLAGS {
             if flags & flag != 0 {
                 detlog!(
@@ -228,11 +232,11 @@ impl<T: RecordOrReplay> Detcore<T> {
                 return Err(self.refuse_unshare_by_name(guest, flags).await);
             }
         }
-        // A flag inside `UNSHARE_FLAGS` that names nothing this module, the
-        // mount model or the residual above handles (none at Linux 7.1; a
-        // newer kernel's) is refused by name, never performed: the injected
-        // unshare carries the guest's whole mask.
-        if flags & !(OTHER_NAMESPACE_FLAGS | MOUNT_NAMESPACE_FLAGS) != 0 {
+        // A flag inside `UNSHARE_FLAGS` that names nothing this module or the
+        // mount model handles (none at Linux 7.1; a newer kernel's) is refused
+        // by name, never performed: the injected unshare carries the guest's
+        // whole mask.
+        if flags & !(OTHER_NAMESPACE_FLAGS | MOUNT_NAMESPACE_FLAGS | TASK_SHARING_FLAGS) != 0 {
             return Err(self.refuse_unshare_by_name(guest, flags).await);
         }
         let new_user = flags & libc::CLONE_NEWUSER as u64 != 0;
@@ -261,7 +265,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         let plan = OtherNsPlan {
             flags: flags & OTHER_NAMESPACE_FLAGS,
             performed: flags & !VIRTUAL_NAMESPACE_FLAGS,
-            unshares_fs: flags & (libc::CLONE_NEWUSER | libc::CLONE_NEWNS) as u64 != 0,
+            unshares_fs: flags & (libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_FS) as u64
+                != 0,
+            unshares_files: flags & libc::CLONE_FILES as u64 != 0,
             children_differed: guest.thread_state().pid_for_children_unshared,
             owner_may_differ: new_user
                 && !self.cfg.recordreplay_modes
@@ -298,6 +304,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             let state = guest.thread_state_mut();
             let changed = state.changed_root.load(std::sync::atomic::Ordering::SeqCst);
             state.changed_root = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(changed));
+        }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        if result.is_ok() && plan.unshares_files {
+            self.unshare_descriptor_table(guest).await;
         }
         if plan.flags == 0 && !plan.unshares_fs {
             return Ok(());
@@ -371,6 +381,55 @@ impl<T: RecordOrReplay> Detcore<T> {
             );
         }
         Ok(())
+    }
+
+    /// The calling task's descriptor table was just unshared by the kernel
+    /// (`unshare(CLONE_FILES)`'s `unshare_fd`, or `close_range` with
+    /// `CLOSE_RANGE_UNSHARE`): where another task may share it
+    /// (`FileMetadata::may_be_shared`, Linux's `files->count > 1`), the
+    /// kernel gave the caller a copy (`dup_fd`), and so does Detcore's
+    /// record, as for a `clone` without `CLONE_FILES`: a copy of the table
+    /// (`FileMetadata::fork_for`) that the caller alone holds, which its
+    /// process's table becomes if the caller leads it, while the shared one
+    /// counts one holder fewer. The lock ledger then can no longer tell its
+    /// process's tables apart (`LockLedger::mark_private_tables`, as for a
+    /// thread made without `CLONE_FILES`). A table no other task shares is
+    /// kept, as Linux keeps it. Returns whether a copy was made; it is a
+    /// detlog INFO event.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-unshare-files): the caller's
+    // descriptor table, copied as the kernel's unshare_fd copies it.
+    pub(crate) async fn unshare_descriptor_table<G: Guest<Self>>(&self, guest: &mut G) -> bool {
+        let dettid = guest.thread_state().dettid;
+        let process = guest.thread_state().detpid.unwrap_or(dettid);
+        let shared = {
+            let state = guest.thread_state();
+            std::sync::Arc::strong_count(&state.file_metadata) > 1
+                || state.file_metadata.lock().unwrap().may_be_shared()
+        };
+        if !shared {
+            return false;
+        }
+        let state = guest.thread_state_mut();
+        let copy = {
+            let mut table = state.file_metadata.lock().unwrap();
+            let mut copy = table.fork_for(dettid);
+            copy.hold_alone(process);
+            table.leave(process, false);
+            copy
+        };
+        let files = copy.files_id;
+        state.file_metadata = std::sync::Arc::new(std::sync::Mutex::new(copy));
+        if dettid == process {
+            state.process_files = Some(files);
+        }
+        crate::tool_global::mark_private_table(guest).await;
+        self.name_table_for_death(guest).await;
+        detlog!(
+            "[dtid {}] unshared its descriptor table: a copy of its own",
+            dettid
+        );
+        true
     }
 
     /// Linux's `CAP_SYS_ADMIN` check over the caller's own user namespace, for

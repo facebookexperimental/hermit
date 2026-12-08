@@ -207,6 +207,7 @@ static PAUSE_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGCHLD_BUSY_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RECORD_LOCK_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SETNS_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static UNSHARE_TASK_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGKILL_ROBUST_PSHARED_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GUEST_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCESS_SIGNAL_TARGET_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -3574,6 +3575,11 @@ fn pause_sigchld_guest() -> &'static Path {
 /// `tests/c/sigchld_busy_sibling.c`, built once per test process.
 fn sigchld_busy_sibling_guest() -> &'static Path {
     SIGCHLD_BUSY_SIBLING_GUEST.get_or_init(|| compile_c_guest("sigchld_busy_sibling"))
+}
+
+/// `tests/c/unshare_task_rows.c`, built once per test process.
+fn unshare_task_rows_guest() -> &'static Path {
+    UNSHARE_TASK_ROWS_GUEST.get_or_init(|| compile_c_guest("unshare_task_rows"))
 }
 
 /// `tests/c/setns_rows.c`, built once per test process.
@@ -27950,6 +27956,77 @@ fn run_ptrace_a_child_exit_settles_before_its_sigchld() {
     }
     expected.push_str("done\n");
     assert_eq!(stdout(&output), expected);
+}
+
+/// A strict verify run of `guest`, at bitwise parity with INFO messages
+/// compared: its standard output.
+fn strict_verified_stdout(guest: &Path) -> String {
+    let guest = guest.to_str().expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+    stdout(&output)
+}
+
+/// tests/c/unshare_task_rows.c: unshare(2) of the flags that unshare no
+/// namespace, performed with Linux's semantics (`ksys_unshare`): a thread's
+/// `CLONE_FILES` copy of the descriptor table and `CLONE_FS` copy of its
+/// working directory are its own (`Detcore::unshare_descriptor_table`),
+/// `CLONE_SYSVSEM` succeeds, and `CLONE_THREAD`, `CLONE_SIGHAND` and
+/// `CLONE_VM` are EINVAL beside another thread and 0 alone. Strict verify at
+/// bitwise parity, printing what Linux prints.
+#[test]
+fn run_ptrace_unshare_of_task_sharing_flags_follows_linux() {
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        strict_verified_stdout(unshare_task_rows_guest()),
+        "thread unshare(CLONE_FILES): 0\n\
+         thread close(shared): 0\n\
+         thread fcntl(shared, F_GETFD): -1 Bad file descriptor\n\
+         thread open: ok\n\
+         main fcntl(shared, F_GETFD): 0\n\
+         main fcntl(thread's descriptor, F_GETFD): 0\n\
+         thread unshare(CLONE_FS): 0\n\
+         thread chdir(/): 0\n\
+         thread cwd: /, main cwd: /tmp\n\
+         unshare(CLONE_THREAD) beside a thread: -1 Invalid argument\n\
+         unshare(CLONE_SIGHAND) beside a thread: -1 Invalid argument\n\
+         unshare(CLONE_VM) beside a thread: -1 Invalid argument\n\
+         unshare(CLONE_SYSVSEM) beside a thread: 0\n\
+         alone unshare(CLONE_THREAD): 0\n\
+         alone unshare(CLONE_SIGHAND): 0\n\
+         alone unshare(CLONE_VM): 0\n\
+         alone unshare(CLONE_FILES): 0\n\
+         alone unshare(CLONE_FS): 0\n\
+         alone fcntl(shared, F_GETFD): 0\n\
+         child status: 0\n\
+         done\n"
+    );
 }
 
 /// tests/c/setns_rows.c: setns(2) through the nsfs files of namespace links
