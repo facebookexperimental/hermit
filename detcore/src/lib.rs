@@ -8054,7 +8054,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // handler's future).
                 //
                 // Only where the guest runs in hermit-cli's container
-                // (`DetConfig::container_procfs`), whose user and mount
+                // (`DetConfig::in_hermit_container`), whose user and mount
                 // namespaces Hermit created and the model assumes (the guest
                 // is root in its user namespace, and the launch namespace is
                 // the container's). Without it (`--no-namespace`, a library
@@ -8062,7 +8062,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // performed call would change the host's mount table: these
                 // calls then keep the named refusal of the arms below.
                 SyscallClassification::Determinized
-                    if self.cfg.container_procfs
+                    if self.cfg.in_hermit_container
                         && (crate::syscalls::guest_mounts::is_guest_mount_call(call.number())
                             || (call.number() == Sysno::unshare
                                 && call.into_parts().1.arg0 as u64
@@ -8170,6 +8170,25 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     match unshare_answer(flags) {
                         UnshareAnswer::NoOp => Ok(0),
                         UnshareAnswer::Invalid => Err(Error::Errno(Errno::EINVAL)),
+                        // A namespace-making mask outside hermit-cli's
+                        // container (`DetConfig::in_hermit_container`:
+                        // `--no-namespace`, a library caller) is refused by
+                        // name: the call would run in the launcher's
+                        // namespaces, while Detcore's records of the guest's
+                        // namespaces (user, PID, UTS, IPC, cgroup, network
+                        // and mount) assume that container. The mount kinds
+                        // already reached the refusal below; this covers the
+                        // others (cold review of 98cefe1d, item 8 finding 1).
+                        // A mask of the task-sharing flags alone makes no
+                        // namespace and keeps its answer.
+                        UnshareAnswer::Refused
+                            if !self.cfg.in_hermit_container
+                                && flags
+                                    & crate::syscalls::unshare_namespaces::NAMESPACE_MAKING_FLAGS
+                                    != 0 =>
+                        {
+                            self.refuse_namespace_operation(guest, call).await
+                        }
                         // TEMPORARY (nested-containers lane, d2): a mask
                         // without CLONE_NEWNS is decided, performed and
                         // committed by `syscalls::unshare_namespaces` until

@@ -17347,21 +17347,30 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
         "seccomp: {}",
         stderr(&output)
     );
-    // "nested": unshare(CLONE_NEWPID) is performed (the guest here is root
-    // in this test's user namespace), and Linux then refuses a clone3 with
-    // CLONE_NEWPID from a task whose children namespace is not its own
-    // (`copy_pid_ns`), EINVAL, before it looks at the set_tid array. The
-    // set_tid refusal this case reached before 163fe384 is reached by
-    // `clone3_set_tid_in_a_guest_made_pid_namespace_is_refused_by_name`.
+    // "nested": under --no-namespace the guest runs in its launcher's
+    // namespaces, so its unshare(CLONE_NEWPID) is refused by name, as every
+    // namespace-making unshare there is: Detcore's records of the guest's
+    // namespaces assume Hermit's container. (Before, the unshare was
+    // performed in this test's namespace and the clone3 got Linux's EINVAL,
+    // which `clone3_set_tid_in_a_guest_made_pid_namespace_is_refused_by_name`
+    // asserts in Hermit's own namespaces, beside the set_tid refusal this
+    // case reached before 163fe384.)
     let output =
         no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], &["nested"]);
-    assert_eq!(output.status.code(), Some(0), "nested: {}", stderr(&output));
     assert_eq!(
-        stdout(&output),
-        "clone3 nested: Invalid argument\n",
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
         "nested: {}",
         stderr(&output)
     );
+    assert!(
+        stderr(&output).contains(
+            "unshare(flags=CLONE_NEWPID): Hermit does not model this namespace operation yet"
+        ),
+        "nested: {}",
+        stderr(&output)
+    );
+    assert_eq!(stdout(&output), "", "nested: {}", stderr(&output));
 }
 
 /// A clone3 whose set_tid array names pids in a PID namespace the guest made
@@ -28028,6 +28037,77 @@ fn run_ptrace_container_runtime_calls_read_as_determinized() {
          stime=0\n\
          sigchld: waitpid status=0x700\n"
     );
+}
+
+/// `--no-namespace` runs the guest in its launcher's own namespaces, not in
+/// hermit-cli's container, and Detcore's records of the guest's own
+/// namespaces assume that container: every namespace-making unshare is then
+/// refused by name, as the mount family already was. Before, only an
+/// unshare with CLONE_NEWNS was; a guest's unshare of a user, PID, UTS,
+/// IPC, network or cgroup namespace ran in the launcher's namespaces while
+/// the records assumed Hermit's (cold review of 98cefe1d, item 8 finding 1).
+/// By default the run stops by name; with `--allow-unsupported-syscalls`
+/// the guest gets EPERM, which unshare(1) reports, with the same name. A
+/// user namespace, which an unprivileged launcher may make, shows the
+/// refusal is not the kernel's own EPERM.
+#[test]
+fn run_no_namespace_unshare_is_refused_by_name() {
+    let _guard = hermit_run_guard();
+    for (option, flag) in [
+        ("--user", "CLONE_NEWUSER"),
+        ("--pid", "CLONE_NEWPID"),
+        ("--uts", "CLONE_NEWUTS"),
+        ("--ipc", "CLONE_NEWIPC"),
+        ("--net", "CLONE_NEWNET"),
+        ("--cgroup", "CLONE_NEWCGROUP"),
+    ] {
+        let reason =
+            format!("unshare(flags={flag}): Hermit does not model this namespace operation yet");
+        let args = [
+            "--backend=ptrace",
+            "run",
+            "--no-namespace",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--",
+            "/usr/bin/unshare",
+            option,
+            "true",
+        ];
+        let output = hermit(&args);
+        let text = stderr(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{args:?}:\n{text}"
+        );
+        assert!(
+            text.contains(&reason),
+            "{args:?}: no named refusal:\n{text}"
+        );
+
+        let args = [
+            "--backend=ptrace",
+            "run",
+            "--no-namespace",
+            "--allow-unsupported-syscalls",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--",
+            "/usr/bin/unshare",
+            option,
+            "true",
+        ];
+        let output = hermit(&args);
+        let text = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{args:?}:\n{text}");
+        assert!(
+            text.contains("unshare: unshare failed: Operation not permitted"),
+            "{args:?}: the guest did not get EPERM:\n{text}"
+        );
+        assert!(
+            text.contains(&reason),
+            "{args:?}: no named refusal:\n{text}"
+        );
+    }
 }
 
 /// `--no-namespace` runs the guest in its launcher's own namespaces, not in

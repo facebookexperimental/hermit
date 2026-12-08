@@ -134,6 +134,14 @@ const NEW_UTS_LEN: i32 = 64;
 /// by the mount model, never by this module.
 pub(crate) const MOUNT_NAMESPACE_FLAGS: u64 = libc::CLONE_NEWNS as u64 | 0x0010_0000;
 
+/// Every `unshare` flag that makes a namespace: this module's kinds, the
+/// mount namespace's and `CLONE_NEWTIME`. Outside hermit-cli's container
+/// (`DetConfig::in_hermit_container`) a mask with any of them is refused by
+/// name before it is decided, since the records of the guest's namespaces
+/// assume that container.
+pub(crate) const NAMESPACE_MAKING_FLAGS: u64 =
+    OTHER_NAMESPACE_FLAGS | MOUNT_NAMESPACE_FLAGS | CLONE_NEWTIME;
+
 /// The namespace flags refused by name, with the reason each names.
 const REFUSED_NAMESPACE_FLAGS: [(u64, &str); 1] = [(
     CLONE_NEWTIME,

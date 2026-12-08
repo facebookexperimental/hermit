@@ -163,7 +163,7 @@ pub static BOTTOM_CFG: LazyLock<Config> = LazyLock::new(|| {
         // root; no placeholder directory is mounted where the guest's procfs
         // is the kernel's.
         directory_placeholder: None,
-        container_procfs: true,
+        in_hermit_container: true,
         sequentialize_threads: false,
         runs_post_fork: DEFAULT_CFG.runs_post_fork,
         passthru_opt: false,
@@ -321,7 +321,7 @@ pub static MIDDLE_CFG: LazyLock<Config> = LazyLock::new(|| {
         // root; no placeholder directory is mounted where the guest's procfs
         // is the kernel's.
         directory_placeholder: None,
-        container_procfs: true,
+        in_hermit_container: true,
         sequentialize_threads: false,
         runs_post_fork: DEFAULT_CFG.runs_post_fork,
         passthru_opt: false,
@@ -479,7 +479,7 @@ pub static TOP_CFG: LazyLock<Config> = LazyLock::new(|| {
         // root; no placeholder directory is mounted where the guest's procfs
         // is the kernel's.
         directory_placeholder: None,
-        container_procfs: true,
+        in_hermit_container: true,
         sequentialize_threads: true,
         runs_post_fork: DEFAULT_CFG.runs_post_fork,
         passthru_opt: false,
