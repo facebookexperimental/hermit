@@ -83,11 +83,16 @@ lookup when no required attempt remains. An atomic pending flag still adds a
 load and branch, and the session accessor clones an Arc; feature-off host cost
 must be measured separately from guest observation parity.
 
-The exact required-tail synthetic `ProvedNotRun` restart path remains
-unvalidated. It writes `-ERESTARTSYS`; if a Tool defers the interrupting signal
-and resumes without a pending signal, Linux may leave that internal restart
-code visible as errno 512. This opt-in path must not authorize runtime overlap
-until restart processing is proved or the case is refused before user resume.
+The exact required tail refuses a synthetic `ProvedNotRun` result with
+`native-completion-tail-not-run-restart-unproven` before publishing a return
+value or resuming user code. It retains the original attempt's first settlement
+kind, so nested work and lifecycle completion cannot substitute a native result.
+The refusal avoids relying on a synthesized `-ERESTARTSYS`: if a Tool defers the
+interrupting signal and resumes without a pending signal, Linux may leave that
+internal restart code visible as errno 512. Actual native restart results retain
+their existing behavior. The decision is unit-tested; an actual kernel execution
+reaching this synthetic branch remains unvalidated. Restart ownership for that
+case is an exclusion, not implemented support.
 Generic ptrace tests now cover a required nonleader exec and a sibling's group
 exit during a blocked required read. They require the exact attempt's
 `EffectsComplete` before the replacement-image or target-exit callback, with
