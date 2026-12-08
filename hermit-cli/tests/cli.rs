@@ -367,6 +367,7 @@ static EXEC_WITH_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHROOT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static NAMESPACE_MOUNT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGCHLD_EPOLL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_READ_SIGNAL_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static ALARM_RECEIVER_REACH_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4082,6 +4083,32 @@ fn chroot_rows_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "chroot-rows guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn namespace_mount_rows_guest() -> &'static Path {
+    NAMESPACE_MOUNT_ROWS_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("namespace-mount-rows");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the namespace-mount-rows guest directory");
+        let guest = build_root.join("namespace_mount_rows");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/namespace_mount_rows.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the namespace-mount-rows guest");
+        assert!(
+            output.status.success(),
+            "namespace-mount-rows guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -27808,6 +27835,123 @@ fn run_kvm_chroot_rows_read_as_on_ptrace() {
             outputs.push(text);
         }
         assert_eq!(outputs[1], outputs[0], "{mode}: KVM differs from ptrace");
+    }
+}
+
+/// tests/c/namespace_mount_rows.c: a guest's own mount and user namespaces
+/// through the calls container tools make, each mode's whole output exactly
+/// what Linux prints in a rootless fixture (`unshare -Ur`, measured with this
+/// guest; nothing host-dependent is printed), and each run at bitwise parity
+/// with INFO messages compared:
+///
+/// - `mountns`: unshare(CLONE_NEWNS), `/` made recursively private, a bind
+///   of a directory and a tmpfs mounted below the guest's scratch directory
+///   and read through, their two rows in /proc/self/mountinfo (the bind on
+///   its source's device, the tmpfs, both private), and both unmounted;
+/// - `userns`: unshare(CLONE_NEWUSER), the overflow id (65534) for every id
+///   before a map is written and an empty uid_map, then 0 after the guest
+///   writes `deny` to setgroups and "0 0 1" maps for its own ids;
+/// - `pivot`: crun's pivot_root(".", ".") into a bind-mounted directory, the
+///   old root made a slave and detached, a file read through the new root,
+///   and the old tree gone.
+///
+/// Before the mount model (4a600a44) each mode stopped at its first
+/// unshare with EPERM. No other CI test makes a guest call unshare with
+/// CLONE_NEWNS or CLONE_NEWUSER, mount or pivot_root and reach a successful
+/// mount-model commit (review of the io_buffers unshare event rows).
+#[test]
+fn guest_mount_and_user_namespaces_read_as_on_linux() {
+    let _guard = hermit_run_guard();
+    let guest = namespace_mount_rows_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let expected: [(&str, &[&str]); 3] = [
+        (
+            "mountns",
+            &[
+                "mountns: unshare=0",
+                "mountns: rprivate=0",
+                "mountns: bind=0",
+                "mountns: bind-read=from-source",
+                "mountns: tmpfs=0",
+                "mountns: tmpfs-write=0",
+                "mountns: tmpfs-read=on-tmpfs",
+                "mountns: tmpfs-file-in-source=ENOENT",
+                "row: bind bind rw private",
+                "row: tmpfs tmpfs rw private",
+                "mountns: rows=2",
+                "mountns: umount-tmpfs=0",
+                "mountns: umount-bind=0",
+                "mountns: bind-after=ENOENT",
+                "mountns: rows-after=0",
+            ],
+        ),
+        (
+            "userns",
+            &[
+                "userns: outer uid=0 gid=0",
+                "userns: unshare=0",
+                "userns: before-map uid=65534 euid=65534 gid=65534 egid=65534",
+                "userns: before-map uid_map=[]",
+                "userns: setgroups-deny=0",
+                "userns: uid_map=0",
+                "userns: gid_map=0",
+                "userns: after-map uid=0 euid=0 gid=0 egid=0",
+                "userns: after-map uid_map=0 0 1",
+            ],
+        ),
+        (
+            "pivot",
+            &[
+                "pivot: unshare=0",
+                "pivot: rprivate=0",
+                "pivot: bind-self=0",
+                "pivot: fchdir-new=0",
+                "pivot: pivot_root=0",
+                "pivot: fchdir-old=0",
+                "pivot: old-root-rslave=0",
+                "pivot: old-root-detach=0",
+                "pivot: chdir-root=0",
+                "pivot: getcwd=/",
+                "pivot: file=through-the-new-root",
+                "pivot: old-tree=ENOENT",
+            ],
+        ),
+    ];
+    for (mode, lines) in expected {
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let report = directory.path().join("verify.json");
+        let report_arg = report.to_str().expect("report path should be UTF-8");
+        let args = [
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            report_arg,
+            "--",
+            guest,
+            mode,
+            "/tmp/namespace-mount-rows",
+        ];
+        let output = hermit(&args);
+        assert_success(&output, &args);
+        let verdict: serde_json::Value = serde_json::from_slice(
+            &fs::read(&report).expect("strict verification wrote no verdict"),
+        )
+        .expect("strict verification verdict is valid JSON");
+        assert_eq!(verdict["bitwise_parity"], true, "{mode}: {verdict}");
+        for side in ["left", "right"] {
+            assert!(
+                verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+                "{mode}: no INFO messages compared: {verdict}"
+            );
+        }
+        let mut want = lines.join("\n");
+        want.push('\n');
+        assert_eq!(stdout(&output), want, "{mode}: output differs from Linux's");
     }
 }
 

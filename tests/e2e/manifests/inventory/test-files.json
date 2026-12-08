@@ -1627,6 +1627,12 @@
       "why": "tests/c/name_to_handle_regular_eopnotsupp.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/namespace_mount_rows.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/namespace_mount_rows.c is owned by hermit-cli/tests/cli.rs: guest_mount_and_user_namespaces_read_as_on_linux runs its mountns, userns and pivot modes: unshare(CLONE_NEWNS) with / made recursively private, a bind and a tmpfs mounted, read through, listed in /proc/self/mountinfo and unmounted; unshare(CLONE_NEWUSER) with the overflow id before a map and 0 after the guest writes its own maps; and crun's pivot_root sequence into a bind-mounted directory with the old root detached. Each mode's exact output is what Linux prints in a rootless fixture, and each requires run --strict --verify --verify-strict at bitwise parity, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/nanosleep-par.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
