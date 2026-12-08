@@ -571,29 +571,24 @@ impl<T: RecordOrReplay> Detcore<T> {
         .await
     }
 
-    /// A refusal by name (step M1): one line naming the call, its filesystem
-    /// type and flags, then the unsupported-operation policy: the run stops,
-    /// or with `--allow-unsupported-syscalls` the guest gets `EPERM`.
+    /// A refusal by name (step M1) of a call the model does not cover, or
+    /// that Detcore cannot perform here: the reason is logged, then the call
+    /// is refused through the one named-refusal path
+    /// (`Detcore::refuse_namespace_operation`: the call, its decoded flags
+    /// and operands; the run stops, or with `--allow-unsupported-syscalls`
+    /// the guest gets `EPERM`).
     pub(crate) async fn refuse_mount_by_name<G: Guest<Self>>(
         &self,
         guest: &mut G,
-        sysno: Sysno,
-        what: &str,
+        call: Syscall,
         reason: &str,
     ) -> Result<i64, Error> {
-        let reason = format!("{what} is not supported in a deterministic guest: {reason}");
-        crate::syscalls::helpers::report_refusal_reason(
-            self.cfg.panic_on_unsupported_syscalls,
-            &format!(
-                "[dtid {}] {sysno} refused: {reason}",
-                guest.thread_state().dettid
-            ),
+        tracing::warn!(
+            "[dtid {}] {}: refused by name: {reason}",
+            guest.thread_state().dettid,
+            call.number()
         );
-        if !self.cfg.panic_on_unsupported_syscalls {
-            crate::tool_global::report_unsupported_syscall(guest, sysno).await;
-        }
-        self.refuse_unserviceable_operation_because(guest, sysno, Errno::EPERM, &reason)
-            .await
+        self.refuse_namespace_operation(guest, call).await
     }
 
     /// Model-driven handling of one mount-family call (step E): `mount`,
@@ -617,8 +612,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             return self
                 .refuse_mount_by_name(
                     guest,
-                    sysno,
-                    &op.describe(),
+                    call,
                     "the caller changed its root with chroot, which the mount model does not track yet",
                 )
                 .await;
@@ -626,9 +620,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let scratch = match self.map_scratch(guest).await {
             Ok(scratch) => scratch,
             Err(PerformerFailure(detail)) => {
-                return self
-                    .refuse_mount_by_name(guest, sysno, &op.describe(), &detail)
-                    .await;
+                return self.refuse_mount_by_name(guest, call, &detail).await;
             }
         };
         let outcome = self
@@ -637,10 +629,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         self.unmap_scratch(guest, scratch).await;
         match outcome {
             Transition::Guest(result) => result,
-            Transition::Refused(reason) => {
-                self.refuse_mount_by_name(guest, sysno, &op.describe(), &reason)
-                    .await
-            }
+            Transition::Refused(reason) => self.refuse_mount_by_name(guest, call, &reason).await,
             Transition::Diverged(what, detail) => {
                 self.mount_divergence(guest, sysno, what, &detail).await
             }
@@ -816,23 +805,10 @@ const MS_MGC_MSK: u64 = 0xffff_0000;
 const MS_MGC_VAL: u64 = 0xc0ed_0000;
 
 /// Whether the guest-mount handling owns `sysno`: the mount family Detcore
-/// models, and the new mount API, which answers `ENOSYS` (what a kernel
-/// without it returns, so util-linux falls back to `mount(2)`).
+/// models through the mount model. (The new mount API answers `ENOSYS` in
+/// `syscalls::namespace_refusal`.)
 pub(crate) const fn is_guest_mount_call(sysno: Sysno) -> bool {
-    matches!(
-        sysno,
-        Sysno::mount
-            | Sysno::umount2
-            | Sysno::pivot_root
-            | Sysno::mount_setattr
-            | Sysno::move_mount
-            | Sysno::open_tree
-            | Sysno::open_tree_attr
-            | Sysno::fsopen
-            | Sysno::fsmount
-            | Sysno::fsconfig
-            | Sysno::fspick
-    )
+    matches!(sysno, Sysno::mount | Sysno::umount2 | Sysno::pivot_root)
 }
 
 impl<T: RecordOrReplay> Detcore<T> {
@@ -931,47 +907,26 @@ impl<T: RecordOrReplay> Detcore<T> {
         if crate::syscall_classification::unshare_answer(flags) == UnshareAnswer::Invalid {
             return Err(Errno::EINVAL.into());
         }
-        let other = flags & OTHER_NAMESPACE_FLAGS;
         let rest = flags & !(CLONE_NEWNS | OTHER_NAMESPACE_FLAGS | NEWNS_COMPANION_FLAGS);
         if rest != 0 {
             return self
                 .refuse_mount_by_name(
                     guest,
-                    Sysno::unshare,
-                    &format!("unshare(flags={flags:#x})"),
+                    call,
                     "unsharing CLONE_NEWNS together with CLONE_FILES, CLONE_THREAD, \
                      CLONE_SIGHAND or CLONE_VM is not modeled",
                 )
                 .await;
         }
-        let plan = match crate::syscalls::unshare_namespaces::decide_other_namespaces(guest, other)
-            .await
-        {
-            Ok(plan) => plan,
-            Err(crate::syscalls::unshare_namespaces::OtherNsRefusal::Linux(errno)) => {
-                return Err(errno.into());
-            }
-            Err(crate::syscalls::unshare_namespaces::OtherNsRefusal::Unsupported(reason)) => {
-                return self
-                    .refuse_mount_by_name(
-                        guest,
-                        Sysno::unshare,
-                        &format!("unshare(flags={flags:#x})"),
-                        &reason,
-                    )
-                    .await;
-            }
-        };
+        // The other namespace flags (CLONE_FS is implied by CLONE_NEWNS, so it
+        // is not theirs to refuse).
+        let plan = self
+            .decide_other_namespaces(guest, flags & !NEWNS_COMPANION_FLAGS)
+            .await?;
         let result = self
             .guest_mount_transition(guest, call, MountOp::UnshareMountNs { flags }, &[])
             .await;
-        let kernel_result = match &result {
-            Ok(value) => Ok(*value),
-            Err(Error::Errno(errno)) => Err(*errno),
-            Err(_) => Err(Errno::EPERM),
-        };
-        crate::syscalls::unshare_namespaces::commit_other_namespaces(guest, plan, kernel_result)
-            .await;
+        self.commit_other_namespaces(guest, plan, &result).await?;
         result
     }
 }
