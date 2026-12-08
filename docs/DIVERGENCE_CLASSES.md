@@ -248,13 +248,37 @@ detach at its next reading of the namespace, and decides:
 For the mounts it follows, L2 determinism holds relative to an unchanging
 host filesystem, as for every other host-file input: a lookup the guest
 makes there sees the host's change. Each one is named in the run's
-evidence, so a later divergence can be attributed to host churn:
+evidence, so a host change is visible and can be attributed, and none of it
+is in what `--verify` compares:
 
-- a WARN line with the stable prefix `HERMIT_HOST_MOUNT_FOLLOWED`, with the
-  count, the model namespace and, for each mount, its kernel mount ID, why it
-  was followed (`covered` or `untouched-host-original`) and its mount point;
-- the run summary's `host_mounts_followed` (`--summary-json`), and each run's
-  `runtime.runN.host_mounts_followed` in a `--verify-json` report.
+- a line on Hermit's own stderr with the stable prefix
+  `HERMIT_HOST_MOUNT_FOLLOWED`, with the count, the model namespace and, for
+  each mount, its kernel mount ID, why it was followed (`covered` or
+  `untouched-host-original`) and its mount point. It is not a log record,
+  and no log level hides it;
+- the run summary's `host_mounts_followed` (`--summary-json`), and the
+  full `--summary` report's line "The host detached N host mount(s) ...",
+  report metadata outside the INFO view;
+- each run's `runtime.runN.host_mounts_followed` in a `--verify-json`
+  report, and a line of the `--verify` report with each run's count
+  (`:: host mounts followed as host input (HERMIT_HOST_MOUNT_FOLLOWED) ...`)
+  whenever either run followed one.
+
+Keeping these out of the compared output hides nothing the guest can
+observe. They state host events, with host identities (kernel mount IDs)
+that differ from one run to the next; whatever the guest does observe of
+the change, a lookup's result or what it prints, stays in the compared
+syscall records and guest output. Measured case: during the second run of
+a verify pair of a podman build, the host unmounted and remounted another
+user's `/run/user/<uid>`, hidden under Hermit's `/run`. When the run
+report's INFO view still carried the follow line, that line was the pair's
+only difference.
+
+So a verification with follows can match, and `--verify` says so, but an L2
+claim needs zero follows in both runs. The nested-containers harness
+(`tests/nested-containers/scripts/l2-claim.sh`, which `accept.sh` and
+`guest-l2.sh` call) claims L2 only then, and otherwise reports the counts
+as the named relaxation `host-mounts-followed(run1=N,run2=M)`.
 
 ### Between separate runs
 

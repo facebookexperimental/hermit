@@ -102,6 +102,7 @@ pub(crate) mod flock_model;
 pub(crate) mod other_process_procfs;
 #[cfg(test)]
 mod prefilter_tests;
+mod procfs_alias;
 pub(crate) mod procfs_levels;
 pub(crate) mod procfs_numbers;
 mod rendered_fdinfo;
@@ -2382,6 +2383,52 @@ fn reopens_scheduler_managed_pipe(
 /// unavailable), in which case the lexical result stands unchanged. Also
 /// `None` under KVM, where `/proc/<pid>` does not name the guest (see
 /// [`crate::procfs_inode::tool_can_name_guest_descriptors`]).
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-statx-mnt-id): whether a hidden mount
+// the container mount table recorded is still attached.
+/// Whether the mount the kernel numbers `unique` (a 64-bit unique mount ID,
+/// which the kernel never reuses) is still attached in the mount namespace
+/// it numbers `namespace`: one `statmount(2)` of its basic facts from the
+/// tool's own thread, which names both, so it answers whatever namespace or
+/// root the tool's thread is in. `Ok(false)` where the kernel finds no such
+/// mount (`ENOENT`: detached since); an error where it cannot answer.
+fn launch_mount_alive(namespace: u64, unique: u64) -> Result<bool, String> {
+    // `struct mnt_id_req`, its second size (with the namespace), and the
+    // basic mount facts, of `struct statmount`'s fixed head.
+    const MNT_ID_REQ_SIZE_VER1: u32 = 32;
+    const STATMOUNT_MNT_BASIC: u64 = 0x2;
+    let mut request = [0_u8; 32];
+    request[0..4].copy_from_slice(&MNT_ID_REQ_SIZE_VER1.to_le_bytes());
+    request[8..16].copy_from_slice(&unique.to_le_bytes());
+    request[16..24].copy_from_slice(&STATMOUNT_MNT_BASIC.to_le_bytes());
+    request[24..32].copy_from_slice(&namespace.to_le_bytes());
+    let mut answer = [0_u8; 512];
+    // SAFETY: statmount reads `request` and writes at most `answer.len()`
+    // bytes of `answer`, both live for the call.
+    let result = unsafe {
+        crate::util::raw_syscall(
+            Sysno::statmount as libc::c_long,
+            [
+                request.as_ptr() as u64,
+                answer.as_mut_ptr() as u64,
+                answer.len() as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    };
+    match crate::util::raw_zero_result(result) {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+        Err(error) => Err(format!(
+            "statmount of mount {unique} in mount namespace {namespace}, whose classic ID the \
+             container's table hid, failed: {}",
+            crate::util::describe_io_error(&error)
+        )),
+    }
+}
+
 fn resolved_open_path(
     backend: &reverie::BackendCapabilities,
     pid: i32,
@@ -9135,10 +9182,38 @@ impl<T: RecordOrReplay> Detcore<T> {
                         Self::procfs_entry(guest, &DetStat::from(stat), StatTarget::Descriptor(fd))
                             .await
                 {
-                    procfs = ProcfsFile::from_path(
-                        &Path::new("/proc").join(within.strip_prefix("/").unwrap_or(&within)),
-                    )
-                    .filter(ProcfsFile::may_be_named_by_provenance);
+                    let named =
+                        Path::new("/proc").join(within.strip_prefix("/").unwrap_or(&within));
+                    procfs = ProcfsFile::from_path(&named)
+                        .filter(ProcfsFile::may_be_named_by_provenance);
+                    // A file Detcore renders or sanitizes through `/proc`
+                    // that this open reached through another procfs mount
+                    // (`mount -t proc proc DIR`, a bind of `/proc`) would
+                    // pass from the kernel as the host has it: refused by
+                    // name, the descriptor never handed to the guest
+                    // (`procfs_alias`). Not an `O_PATH` open, which reads
+                    // and writes nothing (crun opens the files it masks
+                    // under the container's procfs so, before `pivot_root`);
+                    // a reopen of one through its descriptor link is an
+                    // open of its own, decided here.
+                    if procfs.is_none()
+                        && (opens_readable(call.flags()) || opens_to_change(call.flags()))
+                        && ProcfsFile::of_kernel_open(&named, cpus).is_some()
+                        && let Some(reason) = Box::pin(self.procfs_alias_open_refusal(
+                            guest,
+                            fd,
+                            &DetStat::from(stat),
+                            &observed_path,
+                            &named,
+                        ))
+                        .await
+                    {
+                        guest.thread_state().remove_fd(fd);
+                        let _ = guest.inject(syscalls::Close::new().with_fd(fd)).await;
+                        resource_release_all(guest).await;
+                        return Box::pin(self.refuse_procfs_alias(guest, Sysno::openat, &reason))
+                            .await;
+                    }
                 }
                 if guest.runtime_private_memory_regions().is_some()
                     && procfs
@@ -11830,7 +11905,14 @@ impl<T: RecordOrReplay> Detcore<T> {
             } else {
                 // A file on a mount the container mount table hides reports
                 // its nearest shown ancestor (`ContainerMountTable::select`).
-                let raw_mount_id = self.shown_mount_id(guest, raw_mount_id);
+                let raw_mount_id = match self.shown_mount_id(guest, raw_mount_id) {
+                    Ok(shown) => shown,
+                    Err(reason) => {
+                        return Err(self
+                            .refuse_undecided_mount_id(guest, Sysno::read, &reason)
+                            .await);
+                    }
+                };
                 determinize_mount_id(guest, raw_mount_id, None)
                     .await
                     .ok_or_else(|| {
@@ -12368,15 +12450,22 @@ impl<T: RecordOrReplay> Detcore<T> {
         &self,
         guest: &mut G,
         raw_mount_id: Option<u64>,
-    ) -> u64 {
+    ) -> Result<u64, Error> {
         match raw_mount_id {
             Some(raw_mount_id)
                 if raw_mount_id != 0 && guest.config().mountinfo_mount_ids_captured =>
             {
-                let shown = self.shown_mount_id(guest, raw_mount_id);
-                determinize_mount_id(guest, shown, None).await.unwrap_or(0)
+                let shown = match self.shown_mount_id(guest, raw_mount_id) {
+                    Ok(shown) => shown,
+                    Err(reason) => {
+                        return Err(self
+                            .refuse_undecided_mount_id(guest, Sysno::read, &reason)
+                            .await);
+                    }
+                };
+                Ok(determinize_mount_id(guest, shown, None).await.unwrap_or(0))
             }
-            _ => 0,
+            _ => Ok(0),
         }
     }
 
@@ -12529,7 +12618,11 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// with a container mount table, and until the process changes its root,
     /// a hidden mount's nearest shown ancestor
     /// (`ContainerMountTable::shown_mount_id`); otherwise the mount itself.
-    pub(crate) fn shown_mount_id<G: Guest<Self>>(&self, guest: &G, raw_mount_id: u64) -> u64 {
+    pub(crate) fn shown_mount_id<G: Guest<Self>>(
+        &self,
+        guest: &G,
+        raw_mount_id: u64,
+    ) -> Result<u64, String> {
         match guest.config().container_mount_table.as_ref() {
             Some(table)
                 if !guest
@@ -12537,9 +12630,49 @@ impl<T: RecordOrReplay> Detcore<T> {
                     .changed_root
                     .load(std::sync::atomic::Ordering::SeqCst) =>
             {
-                table.shown_mount_id(raw_mount_id)
+                // A hidden mount's classic ID that a later mount took names
+                // that mount (`ContainerMountTable::shown_mount_id_checked`),
+                // asked of the kernel's live namespace. Not under record and
+                // replay: a replay runs in another namespace than the one the
+                // recording's table was read in, so the kernel could not
+                // answer it alike; both keep the table's static mapping.
+                if self.cfg.recordreplay_modes {
+                    Ok(table.shown_mount_id(raw_mount_id))
+                } else {
+                    table.shown_mount_id_checked(raw_mount_id, |unique| {
+                        launch_mount_alive(table.mount_namespace_id, unique)
+                    })
+                }
             }
-            _ => raw_mount_id,
+            _ => Ok(raw_mount_id),
+        }
+    }
+
+    /// Refuse, by name, the call `sysno` whose answer shows a mount ID
+    /// Detcore cannot decide: `reason` says why
+    /// (`ContainerMountTable::shown_mount_id_checked`). A fail-closed run
+    /// stops; one that allows unsupported operations gets `EIO`.
+    pub(crate) async fn refuse_undecided_mount_id<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        reason: &str,
+    ) -> Error {
+        let reason = format!(
+            "{sysno}: Hermit cannot decide the mount ID a file reports: {reason} (named \
+             refusal; with --allow-unsupported-syscalls the guest receives EIO)"
+        );
+        let dettid = guest.thread_state().dettid;
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!("[dtid {dettid}] {reason}"),
+        );
+        match self
+            .refuse_unserviceable_operation_because(guest, sysno, Errno::EIO, &reason)
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => Errno::EIO.into(),
         }
     }
 
@@ -12556,7 +12689,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let raw_mount_id = rendered_procfs::guest_procfs_mount_id().ok();
         let unique = statx_requested_mask(call) & STATX_MNT_ID_UNIQUE != 0;
         self.fill_statx_mount_id(guest, &mut statx, raw_mount_id, unique)
-            .await;
+            .await?;
         guest.memory().write_value(statptr.0, &statx)?;
         Ok(0)
     }
@@ -12589,10 +12722,17 @@ impl<T: RecordOrReplay> Detcore<T> {
         statx: &mut reverie::syscalls::linux_abi::Statx,
         raw_mount_id: Option<u64>,
         unique: bool,
-    ) {
+    ) -> Result<(), Error> {
         let guest_mount_id = match raw_mount_id {
             Some(raw_mount_id) if guest.config().mountinfo_mount_ids_captured => {
-                let raw_mount_id = self.shown_mount_id(guest, raw_mount_id);
+                let raw_mount_id = match self.shown_mount_id(guest, raw_mount_id) {
+                    Ok(shown) => shown,
+                    Err(reason) => {
+                        return Err(self
+                            .refuse_undecided_mount_id(guest, Sysno::statx, &reason)
+                            .await);
+                    }
+                };
                 determinize_mount_id(guest, raw_mount_id, None).await
             }
             _ => None,
@@ -12612,6 +12752,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             None => statx.stx_mnt_id = 0,
         }
+        Ok(())
     }
 
     /// SYS_read system call (MAYHANG), of a per-process file whose record
@@ -12640,6 +12781,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Read,
     ) -> Result<i64, Error> {
+        // A read of a FUSE or CUSE device serves its connection: refused by
+        // name (`exit_dependencies`, `Detcore::refuse_device_connection_read`).
+        if let Some(refused) =
+            Box::pin(self.refuse_device_connection_read(guest, Sysno::read, call.fd())).await
+        {
+            return refused;
+        }
         if Self::refuses_unknown_record_sequence(guest, call.fd(), false) {
             return self
                 .refuse_unknown_record_sequence(guest, Sysno::read, call.fd())
@@ -13133,6 +13281,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Pread64,
     ) -> Result<i64, Error> {
+        // A read of a FUSE or CUSE device serves its connection: refused by
+        // name (`exit_dependencies`, `Detcore::refuse_device_connection_read`).
+        if let Some(refused) =
+            Box::pin(self.refuse_device_connection_read(guest, Sysno::pread64, call.fd())).await
+        {
+            return refused;
+        }
         if Self::refuses_unknown_record_sequence(guest, call.fd(), false) {
             return self
                 .refuse_unknown_record_sequence(guest, Sysno::pread64, call.fd())
@@ -14665,6 +14820,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: syscalls::Readv,
         rng_output: &mut Option<Vec<crate::io_buffers::BufferExtent>>,
     ) -> Result<i64, Error> {
+        // A read of a FUSE or CUSE device serves its connection: refused by
+        // name (`exit_dependencies`, `Detcore::refuse_device_connection_read`).
+        if let Some(refused) =
+            Box::pin(self.refuse_device_connection_read(guest, Sysno::readv, call.fd())).await
+        {
+            return refused;
+        }
         if Self::refuses_unknown_record_sequence(guest, call.fd(), false) {
             return self
                 .refuse_unknown_record_sequence(guest, Sysno::readv, call.fd())
@@ -14799,6 +14961,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: syscalls::Preadv,
         rng_output: &mut Option<Vec<crate::io_buffers::BufferExtent>>,
     ) -> Result<i64, Error> {
+        // A read of a FUSE or CUSE device serves its connection: refused by
+        // name (`exit_dependencies`, `Detcore::refuse_device_connection_read`).
+        if let Some(refused) =
+            Box::pin(self.refuse_device_connection_read(guest, Sysno::preadv, call.fd())).await
+        {
+            return refused;
+        }
         // Linux rejects negative offsets before descriptor lookup or import.
         let offset = vectored_offset(call.pos_l(), call.pos_h());
         if offset < 0 {
@@ -14881,6 +15050,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: syscalls::Preadv2,
         rng_output: &mut Option<Vec<crate::io_buffers::BufferExtent>>,
     ) -> Result<i64, Error> {
+        // A read of a FUSE or CUSE device serves its connection: refused by
+        // name (`exit_dependencies`, `Detcore::refuse_device_connection_read`).
+        if let Some(refused) =
+            Box::pin(self.refuse_device_connection_read(guest, Sysno::preadv2, call.fd())).await
+        {
+            return refused;
+        }
         let offset = vectored_offset(call.pos_l(), call.pos_h());
         if offset < -1 {
             return Err(Errno::EINVAL.into());
@@ -16200,7 +16376,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             let stat = Self::with_procfs_maps_size(guest, target, stat);
             let mut statx: reverie::syscalls::linux_abi::Statx = stat.into();
             self.fill_statx_mount_id(guest, &mut statx, raw_mount_id, unique)
-                .await;
+                .await?;
             memory.write_value(statptr.0, &statx)?;
             Ok(0)
         } else {

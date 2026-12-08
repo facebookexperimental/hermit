@@ -2625,6 +2625,19 @@ impl<T: RecordOrReplay> Detcore<T> {
         // Linux refuses a size that is not positive before it reads the path.
         readlink_size(call.bufsize())?;
         let path: PathBuf = call.path().ok_or(Errno::EFAULT)?.read(&guest.memory())?;
+        // A task's link read through a procfs mounted elsewhere than `/proc`
+        // is refused by name (`syscalls::files::procfs_alias`).
+        if let Some(refused) = Box::pin(self.refuse_procfs_alias_link(
+            guest,
+            reverie::syscalls::Sysno::readlink,
+            libc::AT_FDCWD,
+            call.path(),
+            &path,
+        ))
+        .await
+        {
+            return refused;
+        }
         if let Some(answer) = Box::pin(self.answer_placeholder_link_at(
             guest,
             libc::AT_FDCWD,
@@ -2787,6 +2800,18 @@ impl<T: RecordOrReplay> Detcore<T> {
         // Linux refuses a size that is not positive before it reads the path.
         readlink_size(call.buf_len())?;
         let path: PathBuf = call.path().ok_or(Errno::EFAULT)?.read(&guest.memory())?;
+        // As for `readlink` (`syscalls::files::procfs_alias`).
+        if let Some(refused) = Box::pin(self.refuse_procfs_alias_link(
+            guest,
+            reverie::syscalls::Sysno::readlinkat,
+            call.dirfd(),
+            call.path(),
+            &path,
+        ))
+        .await
+        {
+            return refused;
+        }
         if let Some(answer) = Box::pin(self.answer_placeholder_link_at(
             guest,
             call.dirfd(),

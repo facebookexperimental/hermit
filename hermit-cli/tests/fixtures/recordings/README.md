@@ -52,18 +52,18 @@ point gdb at that snapshot for symbols. The test
 scans every file here for host paths, host names, and internal
 names, and fails if a future re-record leaks them.
 
-`8c53eceeefc64fd8ba9172e538b86d91/` is the same guest recorded
-again at RECORD_VERSION 0x1b7, on 2026-12-08, with a hermit binary
-built from the change that introduced 0x1b7 (binary sha256
-22dac1b7fb67874991a01d5c85ea19fa921790435abd55c00c1955723a3e04af),
+`5f8c3ff5d5464effae05f17076e5c145/` is the same guest recorded
+again at RECORD_VERSION 0x1b8, on 2026-12-08, with a hermit binary
+built from the change that introduced 0x1b8 (binary sha256
+3a697893c3ad1d046eb86fe5d5c030091f00974c79bee95009793c680c9fde7c),
 so that a genuine recording at the current version is replayed bit
 for bit (`a_genuine_current_version_recording_replays_bit_for_bit`).
-It replaces the 0x1aa re-record `8c7a2e4565e34dd8af7eaf087de353bc/`
-(2026-11-22), which 0x1b7 refuses by its version; its guest output
+It replaces the 0x1b7 re-record `8c53eceeefc64fd8ba9172e538b86d91/`
+(2026-12-08), which 0x1b8 refuses by its version; its guest output
 is byte for byte the same. The recipe is the one above, made exact;
 any neutral scratch directory visible inside Hermit's container
-serves (this one was recorded under `/scratch/v2record`, the 0x1aa
-one under `/tmp/v2record`):
+serves (this one and the 0x1b7 one were recorded under
+`/scratch/v2record`, the 0x1aa one under `/tmp/v2record`):
 
 1. Copy the guest out of the pre-split fixture's `exec_files/`
    snapshot (sha256 4587db6d...2479c, the static leak-reporting
