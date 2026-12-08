@@ -266,6 +266,7 @@ static TMPFS_REMOUNT_IDENTITY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OVERLAY_LAYERS_TWO_FS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SETNS_PID_NAMESPACE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SETNS_PIDFD_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static PID_NAMESPACE_INIT_KILL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static FUSE_SERVE_STDIN_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static LAST_BAND_BACKGROUND_CALL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_POLLER_BESIDE_SLEEPERS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -31595,6 +31596,79 @@ fn run_ptrace_an_overlay_spanning_file_systems_without_xino_stops_by_name() {
         "{}",
         stderr(&output)
     );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-3994)
+/// tests/c/pid_namespace_init_kill.c, each mode natively (in a user and PID
+/// namespace of its own) and at L2 (ptrace backend), with the same output:
+/// a SIGKILL from the namespace above kills the init and its exit takes its
+/// two members with it (`send_signal_locked` forces it; `zap_pid_ns_processes`);
+/// a member's SIGKILL to the init, pid 1 to it, is discarded and returns 0
+/// (`sig_task_ignored`); and an init that exits on its own takes its members
+/// with it. Before, each run ended with a determinism-loss refusal: the
+/// victims' deaths were left to host timing
+/// (https://github.com/rrnewton/hermit/issues/3994,
+/// https://github.com/rrnewton/hermit/issues/4155).
+#[test]
+fn run_ptrace_a_pid_namespace_inits_death_takes_its_namespace_as_on_linux() {
+    let _guard = hermit_run_guard();
+    let guest = futex_c_guest(&PID_NAMESPACE_INIT_KILL_GUEST, "pid_namespace_init_kill")
+        .to_str()
+        .expect("guest path should be UTF-8");
+    for (mode, expected) in [
+        (
+            "outside",
+            "kill(init, SIGKILL): 0\ninit: killed by signal 9\nmember 0 gone: yes\n\
+             member 1 gone: yes\n",
+        ),
+        (
+            "inside",
+            "member's kill(1, SIGKILL): 0 \ninit alive after it: yes\nkill(init, SIGKILL): 0\n\
+             init: killed by signal 9\nmember 0 gone: yes\nmember 1 gone: yes\n",
+        ),
+        (
+            "exits",
+            "init: exited 7\nmember 0 gone: yes\nmember 1 gone: yes\n",
+        ),
+    ] {
+        let native = Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--pid",
+                "--fork",
+                "--mount-proc",
+                "--",
+            ])
+            .arg(guest)
+            .arg(mode)
+            .output()
+            .expect("run pid_namespace_init_kill natively");
+        assert!(native.status.success(), "{mode} natively: {native:?}");
+        assert_eq!(stdout(&native), expected, "{mode} natively");
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let report = directory.path().join("verify.json");
+        let report_arg = report.to_str().expect("report path should be UTF-8");
+        let args = [
+            "--backend=ptrace",
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            report_arg,
+            "--",
+            guest,
+            mode,
+        ];
+        let output = hermit(&args);
+        assert_success(&output, &args);
+        assert_bitwise_parity(report_arg, mode);
+        assert_eq!(stdout(&output), expected, "{mode}: {}", stderr(&output));
+    }
 }
 
 /// Runs the guest `name` natively in a user and PID namespace of its own

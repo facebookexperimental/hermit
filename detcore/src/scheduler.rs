@@ -9180,12 +9180,14 @@ impl Scheduler {
     }
 
     /// `exiting`'s exit was just granted. If it is a PID namespace's init, its
-    /// namespace ends with it: Linux's `zap_pid_namespace` sends SIGKILL to
-    /// every live process left in it, which then die at host-timed moments
-    /// Detcore does not order, so that is a determinism loss, named here
-    /// (https://github.com/rrnewton/hermit/issues/4155). Every other thread is
-    /// stopped at a request or parked at this grant, so which members are
-    /// live is fixed by the schedule. A zombie is already dead.
+    /// namespace ends with it: Linux's `zap_pid_ns_processes` sends SIGKILL
+    /// to every live process left in it. They are retired at this grant as
+    /// committed SIGKILL victims (`retire_namespace_zap_victims`,
+    /// https://github.com/rrnewton/hermit/issues/4155); where one cannot be,
+    /// they die at host-timed moments Detcore does not order, a determinism
+    /// loss named here. Every other thread is stopped at a request or parked
+    /// at this grant, so which members are live is fixed by the schedule. A
+    /// zombie is already dead.
     fn note_pid_namespace_end(&mut self, exiting: DetPid) {
         if self.thread_tree.pid_namespaces.namespace_of(exiting) != Some(exiting) {
             return;
@@ -9202,6 +9204,12 @@ impl Scheduler {
         live.sort();
         live.dedup();
         if !live.is_empty() {
+            // Retired at this grant where every member can be
+            // (`retire_namespace_zap_victims`); otherwise they die at
+            // host-timed moments, a loss named here.
+            if self.retire_namespace_zap_victims(exiting) {
+                return;
+            }
             self.namespace_zap_victims.extend(live.iter().copied());
             self.note_determinism_loss(format!(
                 "PID namespace init {exiting} exited while its namespace still held live processes {live:?}; Linux kills them at host-timed moments (https://github.com/rrnewton/hermit/issues/4155)"
