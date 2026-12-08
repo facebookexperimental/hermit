@@ -5491,6 +5491,12 @@
       "why": "tests/nested-containers/README.md is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It documents the prototype harness, its declared input pins and the results measured at the prototype head; it is documentation, not an executable workload."
     },
     {
+      "disposition": "special-driver",
+      "path": "tests/nested-containers/guests/overlay-temp-names.py",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/guests/overlay-temp-names.py is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): A root guest script that mounts, whiteouts through, unmounts and lists three overlays in turn, run by hand through scripts/guest-l2.sh at L2; it needs root in Hermit's container and the kernel's overlayfs, so it is orchestration over mount(2) rather than one manifest guest."
+    },
+    {
       "disposition": "support-data",
       "path": "tests/nested-containers/inputs/base.sha256",
       "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
@@ -5549,6 +5555,12 @@
       "path": "tests/nested-containers/scripts/fresh-tally.sh",
       "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
       "why": "tests/nested-containers/scripts/fresh-tally.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It runs N fresh strict runs of the S1 or S2 guest and tallies their digests; orchestration, not a guest."
+    },
+    {
+      "disposition": "special-driver",
+      "path": "tests/nested-containers/scripts/guest-l2.sh",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/scripts/guest-l2.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It runs one guest through safehermit as one strict verify run and one info-level run and prints the guest's output and the verify verdict; orchestration, not a guest."
     },
     {
       "disposition": "special-driver",
