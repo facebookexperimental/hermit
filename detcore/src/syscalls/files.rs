@@ -19794,21 +19794,25 @@ impl<T: RecordOrReplay> Detcore<T> {
         if request.names_no_id() {
             return Ok(());
         }
+        crate::race_probe::delay(crate::race_probe::OWNERSHIP_TARGET_LOOKUP).await;
         let stat = match self.ownership_target_stat(guest, call).await {
             Ok(stat) => stat,
             // The call changed its target, and no guest thread ran since, but
             // the target is gone: something outside the container removed or
-            // replaced it. The table cannot name the file, so the change is
-            // lost, loudly.
+            // replaced it. The table cannot name the file, so it cannot keep
+            // the owner the guest is about to be told it set: the run stops
+            // by name rather than report a change it lost.
             Err(error) => {
-                warn!(
-                    "[dtid {}] {:?} succeeded, but its target could not be found again \
-                     ({:?}); the ownership table does not record the change",
-                    guest.thread_state().dettid,
+                self.ownership_table_divergence(
+                    guest,
                     call.number(),
-                    error
-                );
-                return Ok(());
+                    &format!(
+                        "the call took effect, but its target could not be found again \
+                         ({error:?}), so the ownership table cannot record the owner it set: \
+                         something outside the container removed or replaced the file"
+                    ),
+                )
+                .await
             }
         };
         // The kernel's answer, read back into the container's namespace's

@@ -242,6 +242,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/chown_once.c",
+      "runner": "hermit-cli/tests/chown_virtual_root_identity.rs",
+      "why": "tests/c/chown_once.c is owned by hermit-cli/tests/chown_virtual_root_identity.rs: a_chown_whose_target_vanishes_before_it_is_recorded_stops_by_name runs it under hermit --strict with the ownership_target_lookup race probe holding its one chown(PATH, 42, 42) after the kernel took the call's effect and before Detcore records the owner, removes the file from the host meanwhile, and requires the run to stop by name (ownership table divergence) rather than tell the guest it set an owner the table could not keep. Driven only by its own integration test, so it is a test-owned guest fixture rather than a manifest-discovered CI program."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/chown_ownership_table.c",
       "runner": "hermit-cli/tests/chown_virtual_root_identity.rs",
       "why": "tests/c/chown_ownership_table.c is owned by hermit-cli/tests/chown_virtual_root_identity.rs: chown_family_owners_reach_stat_through_detcores_table runs it under hermit with metadata virtualization on and checks that owners set by chown, fchown, fchownat and lchown reach stat through Detcore's ownership table (hard links share an owner, lchown and AT_SYMLINK_NOFOLLOW act on the link, set-id bits clear as Linux clears them). Driven only by its own integration test, so it is a test-owned guest fixture rather than a manifest-discovered CI program."

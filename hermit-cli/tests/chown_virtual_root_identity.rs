@@ -366,3 +366,122 @@ fn chown_from_a_guest_made_user_namespace_maps_ids_as_linux_does() {
         output.status,
     );
 }
+
+static ONCE_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// The guest that makes one `chown(PATH, 42, 42)`, `tests/c/chown_once.c`.
+fn once_guest() -> &'static Path {
+    ONCE_GUEST
+        .get_or_init(|| {
+            let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("hermit-cli should be inside the repository");
+            let build_root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("chown-once-{}", std::process::id()));
+            fs::create_dir_all(&build_root).expect("failed to create build directory");
+            let output = build_root.join("chown_once");
+            let mut command = Command::new("cc");
+            command
+                .args([
+                    "-std=c11",
+                    "-O2",
+                    "-g",
+                    "-D_GNU_SOURCE",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                ])
+                .arg(repository.join("tests/c/chown_once.c"))
+                .arg("-o")
+                .arg(&output);
+            let status = command
+                .status()
+                .expect("failed to run cc to build chown_once guest");
+            assert!(status.success(), "guest compilation failed: {command:?}");
+            output
+        })
+        .as_path()
+}
+
+/// A `chown` whose target something outside the container removes after the
+/// kernel took the call's effect and before Detcore records the owner stops
+/// the run by name: the ownership table cannot keep the owner the guest would
+/// be told it set, and a change that is lost must not read as a success. The
+/// `ownership_target_lookup` race probe holds the call at exactly that point
+/// while the test removes the file from the host, as the host's own timing
+/// can (docs/RACE_PROBES.md).
+#[test]
+fn a_chown_whose_target_vanishes_before_it_is_recorded_stops_by_name() {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    const POINT: &str = "ownership_target_lookup";
+    let dir = scratch("vanishing-target");
+    let victim = dir.join("victim");
+    fs::write(&victim, b"").expect("failed to create the target");
+    let hold_dir = dir.join("hold");
+    let _ = fs::remove_dir_all(&hold_dir);
+    fs::create_dir_all(&hold_dir).expect("failed to create the hold directory");
+    // The log goes to a file: a pipe nobody reads while the test waits
+    // would fill and stop Hermit.
+    let log_path = dir.join("hermit.log");
+    let mut command = Command::new("timeout");
+    command
+        .arg("--kill-after=2s")
+        .arg(format!("{TIMEOUT_SECONDS}s"))
+        .arg(hermit_test::hermit_binary())
+        .args([
+            "run",
+            "--base-env=minimal",
+            // As in `run_guest`: the one CPU profile admitted without CPUID
+            // virtualization.
+            "--no-virtualize-cpuid",
+            "--cpu-profile=x86-64-v2",
+            "--strict",
+            "--",
+        ])
+        .arg(once_guest())
+        .arg("victim")
+        .current_dir(&dir)
+        .env("HERMIT_RACE_PROBE", format!("{POINT}=hold"))
+        .env("HERMIT_RACE_PROBE_HOLD_DIR", &hold_dir);
+    hermit_test::configure_guest_execution(&mut command);
+    let rendered = format!("{command:?}");
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(&log_path).expect("failed to create the log"))
+        .spawn()
+        .expect("failed to start hermit");
+    let held = format!("race_probe: {POINT} holding until");
+    let deadline = Instant::now() + Duration::from_secs(TIMEOUT_SECONDS);
+    while !fs::read_to_string(&log_path).is_ok_and(|log| log.contains(&held)) {
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            child.try_wait().expect("failed to poll hermit").is_none(),
+            "hermit ended before the chown reached {POINT}: {rendered}\n{log}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the chown never reached {POINT}: {rendered}\n{log}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fs::remove_file(&victim).expect("failed to remove the target from the host");
+    fs::write(hold_dir.join(POINT), b"").expect("failed to release the hold");
+    let output = child.wait_with_output().expect("failed to wait for hermit");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let log = fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        !output.status.success()
+            && log.contains("ownership table divergence")
+            && log.contains("could not be found again"),
+        "a chown whose target vanished did not stop the run by name: {rendered}\nstatus: {}\nstdout:\n{stdout}\nlog:\n{log}",
+        output.status,
+    );
+    assert!(
+        !stdout.contains("chown: success"),
+        "the guest was told the lost change succeeded: {rendered}\nstdout:\n{stdout}\nlog:\n{log}"
+    );
+}

@@ -107,9 +107,15 @@ pub(crate) const RECEIPT_DECISION: &str = "receipt_decision";
 /// as the host's own timing can, and the record then finds it gone. Waits
 /// through [`delay_in_launcher`].
 pub const SETUP_MOUNTS_MADE: &str = "setup_mounts_made";
+/// A wait in a `chown`-family call after the kernel took its effect (the
+/// `(-1, -1)` call) and before Detcore looks its target up again to record
+/// the owner (`Detcore::record_ownership_change`): a host process that
+/// removes or replaces the file meanwhile leaves the lookup nothing, as the
+/// host's own timing can.
+pub(crate) const OWNERSHIP_TARGET_LOOKUP: &str = "ownership_target_lookup";
 
 /// Every probe point, for validating a configuration.
-const POINTS: [&str; 9] = [
+const POINTS: [&str; 10] = [
     BG_PRE_CALL,
     BG_POST_CALL,
     BG_HARVEST_SKIP,
@@ -119,6 +125,7 @@ const POINTS: [&str; 9] = [
     EXIT_HOOK_TAIL,
     RECEIPT_DECISION,
     SETUP_MOUNTS_MADE,
+    OWNERSHIP_TARGET_LOOKUP,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
