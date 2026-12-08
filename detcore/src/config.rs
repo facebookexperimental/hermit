@@ -560,6 +560,13 @@ mod tests {
         // A build at 76 and this one refuse each other. after(76); digest
         // computed at this head.
         (77, "41e054ef1124e7c3", "5281b09240644c36"),
+        // Adds `UnshareTaskCheck` and its response: Linux's
+        // check_unshare_flags for CLONE_THREAD, CLONE_SIGHAND and CLONE_VM,
+        // decided from the schedule's records (nested-containers, d2; 75 on
+        // its own base, renumbered to 78 at its merge onto 77). A build at 77
+        // and this one refuse each other. after(77); digest computed at this
+        // head.
+        (78, "1bead8c58518b17c", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

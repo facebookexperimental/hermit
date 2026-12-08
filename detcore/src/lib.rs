@@ -8292,6 +8292,26 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     Err(Error::Errno(Errno::ENOSYS))
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
+                // In a user namespace the guest made, the identity queries are
+                // the kernel's answers there (`ThreadState::in_guest_user_namespace`),
+                // so `setfsuid` and `setfsgid`, still no-ops, return the
+                // kernel's current fs-id there, as their previous one: an
+                // injected setfsuid(-1) or setfsgid(-1) reports it and changes
+                // nothing (`__sys_setfsuid`: an id the namespace does not map
+                // returns the old fs-id). Elsewhere the virtual root's 0, below.
+                SyscallClassification::Determinized
+                    if matches!(call.number(), Sysno::setfsuid | Sysno::setfsgid)
+                        && guest.thread_state().in_guest_user_namespace =>
+                {
+                    self.reset_parent_death_on_credential_change(guest, &call)
+                        .await;
+                    let query = Syscall::from_raw(
+                        call.number(),
+                        reverie::syscalls::SyscallArgs::new(u32::MAX as usize, 0, 0, 0, 0, 0),
+                    );
+                    guest.inject(query).await.map_err(Error::from)
+                }
+                // AUTONOMOUS-BOT-IMPLEMENTED
                 // TODO-HUMAN-REVIEW(#787): BATCH 38. The credential-setting family
                 // (setuid/setgid and their re-/res-/fs- variants, and setgroups) is
                 // untyped (Syscall::Other) in the pinned Reverie. Detcore presents a

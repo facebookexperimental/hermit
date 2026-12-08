@@ -6510,6 +6510,10 @@ impl GlobalState {
                 let mut sched = self.lock_rpc_scheduler(false).await;
                 R::EnterNamespace(sched.thread_tree.other_namespaces.enter(dtid, kind, id))
             }
+            GlobalRequest::UnshareTaskCheck(flags) => {
+                let sched = self.lock_rpc_scheduler(false).await;
+                R::UnshareTaskCheck(sched.unshare_task_check(dtid, flags))
+            }
             GlobalRequest::PrivateTable => {
                 // The ledger is locked after `sched`, never before it.
                 let sched = self.lock_rpc_scheduler(false).await;
@@ -7692,6 +7696,16 @@ impl GlobalState {
                         child_dettid,
                         flags.is_some_and(|flags| flags.contains(CloneFlags::CLONE_FILES)),
                     );
+                    // A process made with CLONE_VM or CLONE_SIGHAND may share
+                    // its address space or signal-handler table with its
+                    // creator (`Scheduler::unshare_task_check`).
+                    if let Some(flags) = flags {
+                        sched.thread_tree.note_process_sharing(
+                            parent_detpid,
+                            child_dettid,
+                            flags.bits(),
+                        );
+                    }
                 }
                 // A thread with a table of its own: the ledger counts its
                 // calls as its process's, so that process's tables can no
@@ -9330,8 +9344,9 @@ pub enum SignalScope {
 /// `MountOp::CloneMountNs` and the operands of `MountRpc::Reconcile`. 77 adds
 /// `Resources::signal_wake_mask`, by which the scheduler readies a signalfd
 /// reader or an `rt_sigtimedwait` waiter at the send that queues one of its
-/// signals. 77 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 77;
+/// signals. 78 adds `UnshareTaskCheck`, the schedule's answer to Linux's
+/// check_unshare_flags. 78 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 78;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10475,6 +10490,10 @@ pub enum GlobalRequest {
     /// with a table of its own (`procfs::locks::LockLedger::mark_private_tables`,
     /// `Detcore::unshare_descriptor_table`). Appended last.
     PrivateTable,
+    /// The schedule's answer to Linux's `check_unshare_flags` for the
+    /// sender's `unshare` of this mask (`Scheduler::unshare_task_check`).
+    /// Appended last.
+    UnshareTaskCheck(u64),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10968,6 +10987,8 @@ pub enum GlobalResponse {
     EnterNamespace(bool),
     /// The answer to `GlobalRequest::PrivateTable`. Appended last.
     PrivateTable(()),
+    /// The answer to `GlobalRequest::UnshareTaskCheck`. Appended last.
+    UnshareTaskCheck(crate::scheduler::other_namespaces::UnshareTaskCheck),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -11855,6 +11876,27 @@ where
         GlobalResponse::SetUtsName(namespace) => Some(namespace),
         GlobalResponse::ThreadExited => None,
         other => panic!("unexpected response to SetUtsName: {other:?}"),
+    }
+}
+
+/// The schedule's answer to Linux's `check_unshare_flags` for the sender's
+/// `unshare(flags)` (`GlobalRequest::UnshareTaskCheck`), or `None` for a
+/// sender the scheduler no longer knows.
+pub(crate) async fn unshare_task_check<G, T>(
+    guest: &mut G,
+    flags: u64,
+) -> Option<crate::scheduler::other_namespaces::UnshareTaskCheck>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::UnshareTaskCheck(flags))
+        .await
+        .1
+    {
+        GlobalResponse::UnshareTaskCheck(answer) => Some(answer),
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to UnshareTaskCheck: {other:?}"),
     }
 }
 
