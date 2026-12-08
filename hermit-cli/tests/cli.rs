@@ -15866,12 +15866,17 @@ fn the_guest_mount_table_ignores_a_host_mount_made_before_the_run() {
 /// the guest then unmounts the copy, Linux answers EINVAL from `can_umount`
 /// before any busy check: the same answer as with the child there. The
 /// native leg makes the locked copy with `unshare -Urm`, the Hermit leg with
-/// Hermit's own container; both answer alike, and Hermit follows the host's
-/// detach without stopping the run (the guest's umount does not depend on
-/// it). The unlocked case, which must stop, is
-/// `an_umount_that_a_host_detach_decides_stops_the_run_by_name` in
-/// detcore's guest_mounts tests. Both legs run inside a rootless user and
-/// mount namespace of the test's own, which plays the host.
+/// Hermit's own container; both answer alike. The holder covers the child's
+/// place with a mount of its own first (the child is at `p/d/c`, the cover
+/// at `p/d`), so no lookup of the holder's reaches the child: Hermit follows
+/// the host's detach without stopping the run, since neither a lookup nor
+/// the umount (EINVAL for the lock, which the kernel confirms) can observe
+/// it. A child a lookup can reach stops the run by name at detection, and
+/// an unlocked parent's umount stops too: detcore's guest_mounts tests
+/// `a_host_detach_stops_wherever_a_guest_result_can_observe_it` and
+/// `an_umount_that_a_host_detach_decides_stops_the_run_by_name`. Both legs
+/// run inside a rootless user and mount namespace of the test's own, which
+/// plays the host.
 #[test]
 fn a_host_detach_under_a_locked_hidden_mount_answers_as_linux() {
     let _guard = hermit_run_guard();
@@ -15882,23 +15887,24 @@ fn a_host_detach_under_a_locked_hidden_mount_answers_as_linux() {
     let host = r#"
         set -eu
         D=$1; HERMIT=$2
-        guest='mount -t tmpfs seed "$1/seed"; echo ready > "$1/ready"; cat "$1/go" > /dev/null; umount "$1/p" 2>&1 || echo "umount status $?"'
+        guest='mount -t tmpfs seed "$1/seed"; mount -t tmpfs cover "$1/p/d"; echo ready > "$1/ready"; cat "$1/go" > /dev/null; umount "$1/p" 2>&1 || echo "umount status $?"'
         # leg NAME COMMAND...: the host mounts P and its child C, COMMAND makes
-        # its copy of them and says so, the host detaches C (umount, then
-        # rmdir of its mount point), and COMMAND unmounts its copy of P.
+        # its copy of them, covers C's place with a mount of its own and says
+        # so, the host detaches C (umount, then rmdir of its mount point), and
+        # COMMAND unmounts its copy of P.
         leg() {
             name=$1; shift
             mkdir -p "$D/p" "$D/seed"
             mount -t tmpfs p "$D/p"
-            mkdir "$D/p/c"
-            mount -t tmpfs c "$D/p/c"
+            mkdir -p "$D/p/d/c"
+            mount -t tmpfs c "$D/p/d/c"
             rm -f "$D/ready" "$D/go"
             mkfifo "$D/ready" "$D/go"
             "$@" > "$D/$name.out" 2> "$D/$name.err" &
             holder=$!
             cat "$D/ready" > /dev/null
-            umount "$D/p/c"
-            rmdir "$D/p/c"
+            umount "$D/p/d/c"
+            rmdir "$D/p/d/c"
             echo go > "$D/go"
             status=0
             wait "$holder" || status=$?
