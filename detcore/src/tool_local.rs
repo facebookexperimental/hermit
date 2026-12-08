@@ -6947,6 +6947,12 @@ pub struct ThreadState<T> {
     #[serde(skip)]
     pub(crate) guest_seccomp_cache: crate::guest_seccomp::FilterCache,
 
+    /// Every guest process's `oom_score_adj` and minimum, which Detcore
+    /// keeps itself (`oom_score_adj`), shared by every task of the run.
+    /// Never serialized: a thread state read back knows none.
+    #[serde(skip)]
+    pub(crate) oom: Arc<crate::oom_score_adj::OomRecord>,
+
     /// Parent process accounting notified when this process leader exits.
     pub(crate) parent_process_cpu_time: Option<Arc<Mutex<ProcessCpuTime>>>,
 
@@ -8432,6 +8438,7 @@ impl<T> ThreadState<T> {
             live_tasks: LiveTasks::of_first_task(pid, pid),
             guest_seccomp: crate::guest_seccomp::GuestSeccomp::of_first_task(pid, pid),
             guest_seccomp_cache: Default::default(),
+            oom: crate::oom_score_adj::OomRecord::of_first_process(pid, MmId::initial(pid)),
             parent_process_cpu_time: None,
             child_cpu_owners: Default::default(),
             parent_cpu_publication: None,
