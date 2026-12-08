@@ -71,6 +71,14 @@ Every Hermit run goes through `$SAFEHERMIT` (default `safehermit` on PATH).
   pipe the guest's output through `cat` into the result file, and take the exit
   status from `PIPESTATUS[0]`. This holds an input fixed; it relaxes nothing in
   Hermit.
+- safehermit's resource options: `fresh-tally.sh` uses the same ones as
+  `accept.sh` (`--sh-cpu-cores 8` and the memory, task and CPU-time bounds). A
+  cgroup2 filesystem the guest mounts shows the launcher's cgroup limits, and
+  every Go runtime start in S2 reads `/sys/fs/cgroup/cpu.max`: `max 100000`
+  under a plain launch against `800000 100000` under `--sh-cpu-cores 8`, which
+  moved S2's output times. Equal options hold that input fixed across the
+  scripts. Hermit itself should not show the launcher's cgroup to the guest;
+  that is an open defect, not a pin it can rely on.
 
 ## Results measured at hermit 7224039f, reverie d2010d5 (devbig449)
 

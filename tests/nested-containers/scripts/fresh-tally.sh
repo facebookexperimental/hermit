@@ -11,7 +11,7 @@ S2_ENV=()
 case $WHICH in s1) SCRIPT=$TOP/scripts/h1-podman-build.sh ;; s2) SCRIPT=$TOP/scripts/h2-podman-run.sh; S2_ENV=(--env NC_SECCOMP=unconfined --env "NC_STORAGE_DRIVER=${NC_STORAGE_DRIVER:-vfs}") ;; esac
 mkdir -p "$OUT"; { sha256sum "$BIN"; (cd $TOP && sha256sum -c inputs/nss/SHA256SUMS); echo "start=$(TZ=America/New_York date)"; uptime; } > "$OUT/meta.txt"
 for i in $(seq 1 "$N"); do
-  ( "$SAFE" --sh-deadline 3600 "$BIN" run --strict --epoch=2026-11-04T21:23:39Z --base-env=minimal \
+  ( "$SAFE" --sh-deadline 5400 --sh-resource-report "$OUT/run$i.resources" --sh-memory-max-bytes 68719476736 --sh-tasks-max 8192 --sh-cpu-cores 8 --sh-cpu-timeout 18000 "$BIN" run --strict --epoch=2026-11-04T21:23:39Z --base-env=minimal \
       --bind $TOP/inputs/nss/nsswitch.conf:/etc/nsswitch.conf:ro \
       --mount type=tmpfs,target=/run --mount type=tmpfs,target=/tmp/w ${EXTRA_HERMIT_ARGS:-} "${S2_ENV[@]}" \
       -- "$SCRIPT" /tmp/w/work ${S2_IMAGE:-} < /dev/null 2>&1 | cat > "$OUT/run$i.out"; echo "run$i rc=${PIPESTATUS[0]}" >> "$OUT/meta.txt" ) &
