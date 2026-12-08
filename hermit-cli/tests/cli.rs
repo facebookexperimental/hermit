@@ -17678,21 +17678,30 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
         assert_eq!(output.status.code(), Some(1), "{call}: {}", stderr(&output));
         assert_eq!(stdout(&output), expected, "{call}: {}", stderr(&output));
     }
-    // "nested": unshare(CLONE_NEWPID) is performed (the guest here is root
-    // in this test's user namespace), and Linux then refuses a clone3 with
-    // CLONE_NEWPID from a task whose children namespace is not its own
-    // (`copy_pid_ns`), EINVAL, before it looks at the set_tid array. The
-    // set_tid refusal this case reached before 163fe384 is reached by
-    // `clone3_set_tid_in_a_guest_made_pid_namespace_is_refused_by_name`.
+    // "nested": under --no-namespace the guest runs in its launcher's
+    // namespaces, so its unshare(CLONE_NEWPID) is refused by name, as every
+    // namespace-making unshare there is: Detcore's records of the guest's
+    // namespaces assume Hermit's container. (Before, the unshare was
+    // performed in this test's namespace and the clone3 got Linux's EINVAL,
+    // which `clone3_set_tid_in_a_guest_made_pid_namespace_is_refused_by_name`
+    // asserts in Hermit's own namespaces, beside the set_tid refusal this
+    // case reached before 163fe384.)
     let output =
         no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], &["nested"]);
-    assert_eq!(output.status.code(), Some(0), "nested: {}", stderr(&output));
     assert_eq!(
-        stdout(&output),
-        "clone3 nested: Invalid argument\n",
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
         "nested: {}",
         stderr(&output)
     );
+    assert!(
+        stderr(&output).contains(
+            "unshare(flags=CLONE_NEWPID): Hermit does not model this namespace operation yet"
+        ),
+        "nested: {}",
+        stderr(&output)
+    );
+    assert_eq!(stdout(&output), "", "nested: {}", stderr(&output));
 }
 
 /// A clone3 whose set_tid array names pids in a PID namespace the guest made
@@ -28362,6 +28371,77 @@ fn run_ptrace_container_runtime_calls_read_as_determinized() {
 }
 
 /// `--no-namespace` runs the guest in its launcher's own namespaces, not in
+/// hermit-cli's container, and Detcore's records of the guest's own
+/// namespaces assume that container: every namespace-making unshare is then
+/// refused by name, as the mount family already was. Before, only an
+/// unshare with CLONE_NEWNS was; a guest's unshare of a user, PID, UTS,
+/// IPC, network or cgroup namespace ran in the launcher's namespaces while
+/// the records assumed Hermit's (cold review of 98cefe1d, item 8 finding 1).
+/// By default the run stops by name; with `--allow-unsupported-syscalls`
+/// the guest gets EPERM, which unshare(1) reports, with the same name. A
+/// user namespace, which an unprivileged launcher may make, shows the
+/// refusal is not the kernel's own EPERM.
+#[test]
+fn run_no_namespace_unshare_is_refused_by_name() {
+    let _guard = hermit_run_guard();
+    for (option, flag) in [
+        ("--user", "CLONE_NEWUSER"),
+        ("--pid", "CLONE_NEWPID"),
+        ("--uts", "CLONE_NEWUTS"),
+        ("--ipc", "CLONE_NEWIPC"),
+        ("--net", "CLONE_NEWNET"),
+        ("--cgroup", "CLONE_NEWCGROUP"),
+    ] {
+        let reason =
+            format!("unshare(flags={flag}): Hermit does not model this namespace operation yet");
+        let args = [
+            "--backend=ptrace",
+            "run",
+            "--no-namespace",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--",
+            "/usr/bin/unshare",
+            option,
+            "true",
+        ];
+        let output = hermit(&args);
+        let text = stderr(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{args:?}:\n{text}"
+        );
+        assert!(
+            text.contains(&reason),
+            "{args:?}: no named refusal:\n{text}"
+        );
+
+        let args = [
+            "--backend=ptrace",
+            "run",
+            "--no-namespace",
+            "--allow-unsupported-syscalls",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--",
+            "/usr/bin/unshare",
+            option,
+            "true",
+        ];
+        let output = hermit(&args);
+        let text = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{args:?}:\n{text}");
+        assert!(
+            text.contains("unshare: unshare failed: Operation not permitted"),
+            "{args:?}: the guest did not get EPERM:\n{text}"
+        );
+        assert!(
+            text.contains(&reason),
+            "{args:?}: no named refusal:\n{text}"
+        );
+    }
+}
+
+/// `--no-namespace` runs the guest in its launcher's own namespaces, not in
 /// hermit-cli's container, so Detcore's mount model, which assumes the
 /// container's user and mount namespaces, must not take a guest mount: the
 /// call keeps the named refusal and never reaches the launcher's mount
@@ -28948,6 +29028,113 @@ fn run_ptrace_refuses_a_guest_that_opens_dev_fuse_by_name() {
     assert!(
         stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal"),
         "{stderr}"
+    );
+}
+
+/// `unshare --mount --uts` does what Linux does for the guest: the inner
+/// shell names itself `x` and reads it back, and once it exits the outer
+/// shell still has the container's name. The UTS namespace is Detcore's
+/// alone on every backend, so the kernel's is never changed by a guest
+/// (`syscalls::unshare_namespaces`); before, an unshare that also had
+/// CLONE_NEWNS performed the guest's whole mask, CLONE_NEWUTS included, so
+/// the kernel gave the inner shell a UTS namespace of its own (cold review
+/// of 98cefe1d, item 4 finding 1). The guest cannot see that difference,
+/// since Detcore answers for its UTS namespace, so this test reads the
+/// kernel's namespaces from the host while the inner shell waits: the inner
+/// shell's UTS namespace is the outer's, and its mount namespace is new.
+/// Measured on the binary before the change, the UTS namespaces differed.
+#[test]
+fn run_ptrace_an_unshare_with_newns_leaves_the_kernels_uts_namespace_alone() {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let shared = directory.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    let bind = format!("{}:/tmp/probe", shared.display());
+    let inner = "hostname x; hostname; while [ ! -e /tmp/probe/go ]; do sleep 0.01; done";
+    let outer = format!("hostname; unshare --mount --uts sh -c '{inner}'; echo inner $?; hostname");
+    let stdout_path = directory.path().join("stdout");
+    let stderr_path = directory.path().join("stderr");
+    let mut command = hermit_command(&[
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--bind",
+        &bind,
+        "--",
+        "/bin/sh",
+        "-c",
+        &outer,
+    ]);
+    command
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(&stdout_path).unwrap())
+        .stderr(fs::File::create(&stderr_path).unwrap());
+    let mut child = command.spawn().expect("failed to spawn hermit");
+    // The inner shell, found by its exact command line, once it waits.
+    let mut wanted = b"sh\0-c\0".to_vec();
+    wanted.extend_from_slice(inner.as_bytes());
+    wanted.push(0);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let found = loop {
+        let found = fs::read_dir("/proc").unwrap().flatten().find_map(|entry| {
+            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+            (fs::read(format!("/proc/{pid}/cmdline")).ok()? == wanted).then_some(pid)
+        });
+        if found.is_some() || Instant::now() >= deadline {
+            break found;
+        }
+        if child.try_wait().unwrap().is_some() {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let namespaces = |pid: u32| {
+        let link = |kind: &str| {
+            fs::read_link(format!("/proc/{pid}/ns/{kind}"))
+                .unwrap_or_else(|error| panic!("reading {pid}'s {kind} namespace: {error}"))
+        };
+        (link("uts"), link("mnt"))
+    };
+    let observed = found.map(|inner_pid| {
+        let stat = fs::read_to_string(format!("/proc/{inner_pid}/stat")).unwrap();
+        let after_name = &stat[stat.rfind(')').unwrap() + 2..];
+        let parent: u32 = after_name.split(' ').nth(1).unwrap().parse().unwrap();
+        (namespaces(inner_pid), namespaces(parent))
+    });
+    fs::write(shared.join("go"), b"").unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline + Duration::from_secs(60) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let stdout = fs::read_to_string(&stdout_path).unwrap();
+    let stderr = fs::read_to_string(&stderr_path).unwrap();
+    let ((inner_uts, inner_mnt), (outer_uts, outer_mnt)) = observed
+        .unwrap_or_else(|| panic!("the inner shell was never seen waiting:\n{stdout}\n{stderr}"));
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        stdout, "hermetic-container.local\nx\ninner 0\nhermetic-container.local\n",
+        "{stderr}"
+    );
+    assert_eq!(
+        inner_uts, outer_uts,
+        "the kernel gave the inner shell a UTS namespace of its own"
+    );
+    assert_ne!(
+        inner_mnt, outer_mnt,
+        "the inner shell did not get the mount namespace it asked for"
     );
 }
 

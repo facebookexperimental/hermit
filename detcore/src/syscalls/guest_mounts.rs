@@ -846,6 +846,22 @@ impl<T: RecordOrReplay> Detcore<T> {
         op: MountOp,
         paths: &[(usize, bool)],
     ) -> Result<i64, Error> {
+        self.guest_mount_transition_performing(guest, call, call, op, paths)
+            .await
+    }
+
+    /// [`Self::guest_mount_transition`] of the guest's `call`, performing
+    /// `performed` in its place: an `unshare`'s mask less the bits Detcore
+    /// performs itself (`handle_unshare_mount_ns`). Refusals and
+    /// divergences name the guest's call.
+    async fn guest_mount_transition_performing<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+        performed: Syscall,
+        op: MountOp,
+        paths: &[(usize, bool)],
+    ) -> Result<i64, Error> {
         let scratch = match self.map_scratch(guest).await {
             Ok(scratch) => scratch,
             Err(failure) => {
@@ -855,7 +871,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         };
         let outcome = self
-            .transition_with_scratch(guest, &scratch, call, &op, paths)
+            .transition_with_scratch(guest, &scratch, performed, &op, paths)
             .await;
         self.unmap_scratch(guest, scratch).await;
         self.finish_transition(guest, call, outcome).await
@@ -2786,8 +2802,10 @@ impl<T: RecordOrReplay> Detcore<T> {
 
     /// `unshare(2)` with `CLONE_NEWNS` (step E): the mount namespace through
     /// the model, the other namespace flags through their own handling
-    /// (`unshare_namespaces`), and one real `unshare` with all the flags,
-    /// as Linux applies them together.
+    /// (`unshare_namespaces`), and one real `unshare` of every flag the
+    /// kernel performs, as Linux applies them together
+    /// ([`newns_performed_flags`]): the guest's mask less the UTS bit, which
+    /// Detcore keeps alone on every backend.
     async fn handle_unshare_mount_ns<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -2814,17 +2832,80 @@ impl<T: RecordOrReplay> Detcore<T> {
         let plan = self
             .decide_other_namespaces(guest, flags & !NEWNS_COMPANION_FLAGS)
             .await?;
+        let performed_flags = newns_performed_flags(plan.performed_flags(), flags);
+        let performed = if performed_flags == flags {
+            call
+        } else {
+            Syscall::from_raw(
+                Sysno::unshare,
+                SyscallArgs::new(performed_flags as usize, 0, 0, 0, 0, 0),
+            )
+        };
         let result = self
-            .guest_mount_transition(guest, call, MountOp::UnshareMountNs { flags }, &[])
+            .guest_mount_transition_performing(
+                guest,
+                call,
+                performed,
+                MountOp::UnshareMountNs { flags },
+                &[],
+            )
             .await;
         self.commit_other_namespaces(guest, plan, &result).await?;
         result
     }
 }
 
+/// The mask the one real `unshare` of an `unshare(flags)` with `CLONE_NEWNS`
+/// performs: the other-namespace plan's (`OtherNsPlan::performed_flags`,
+/// the guest's mask less the bits Detcore performs itself, the UTS bit), with
+/// `CLONE_NEWNS` and the companion bits the guest asked for. The model is
+/// still told the guest's whole mask (`MountOp::UnshareMountNs`). Before,
+/// the guest's whole mask was performed, so `CLONE_NEWUTS` reached the
+/// kernel, against the rule that a guest never changes the kernel's UTS
+/// namespace (cold review of 98cefe1d, item 4 finding 1).
+fn newns_performed_flags(plan_performed: u64, flags: u64) -> u64 {
+    plan_performed | CLONE_NEWNS | (flags & NEWNS_COMPANION_FLAGS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The real `unshare` of a mask with `CLONE_NEWNS` performs the mount
+    /// namespace, the kinds the kernel holds and the companion bits, and
+    /// never `CLONE_NEWUTS`, which Detcore keeps alone on every backend.
+    /// The input is what the other-namespace plan performs for the mask
+    /// (the guest's, less the companions, less the virtual bits). crun's
+    /// combined unshare is the case the review named; before, the guest's
+    /// whole mask was performed.
+    #[test]
+    fn an_unshare_with_clone_newns_never_performs_the_uts_bit() {
+        use crate::syscalls::unshare_namespaces::VIRTUAL_NAMESPACE_FLAGS;
+        let ns = |flags: libc::c_int| flags as u64;
+        let crun = ns(libc::CLONE_NEWNS
+            | libc::CLONE_NEWUTS
+            | libc::CLONE_NEWIPC
+            | libc::CLONE_NEWPID
+            | libc::CLONE_NEWNET
+            | libc::CLONE_NEWCGROUP);
+        for flags in [
+            crun,
+            crun | ns(libc::CLONE_NEWUSER),
+            ns(libc::CLONE_NEWNS | libc::CLONE_NEWUTS),
+            ns(libc::CLONE_NEWNS | libc::CLONE_NEWUTS | libc::CLONE_FS | libc::CLONE_SYSVSEM),
+            ns(libc::CLONE_NEWNS),
+            ns(libc::CLONE_NEWNS | libc::CLONE_NEWPID),
+        ] {
+            let plan_performed = (flags & !NEWNS_COMPANION_FLAGS) & !VIRTUAL_NAMESPACE_FLAGS;
+            let performed = newns_performed_flags(plan_performed, flags);
+            assert_eq!(performed & ns(libc::CLONE_NEWUTS), 0, "{flags:#x}");
+            assert_eq!(
+                performed,
+                flags & !ns(libc::CLONE_NEWUTS),
+                "{flags:#x}: everything else is the guest's own mask"
+            );
+        }
+    }
 
     #[test]
     fn an_overlay_work_directory_is_read_as_the_kernel_writes_it() {

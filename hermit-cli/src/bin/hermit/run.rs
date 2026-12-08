@@ -23104,7 +23104,7 @@ pub(super) fn complete_container_config(
     config.directory_placeholder = identity_sources
         .and_then(IdentityGuard::directory_placeholder)
         .map(Path::to_path_buf);
-    config.container_procfs = identity_sources.is_some();
+    config.in_hermit_container = identity_sources.is_some();
     config.host_input_snapshots = identity_sources
         .map(IdentityGuard::host_input_snapshots)
         .unwrap_or_default();
