@@ -453,6 +453,35 @@ pub struct OtherNamespaces {
     /// The cookie of each network namespace guests made, by its number
     /// (module documentation).
     net_cookies: BTreeMap<u32, u64>,
+    /// The root of each cgroup namespace guests made, by its number, where
+    /// Detcore learned it: the cgroup the namespace is rooted at, as a path
+    /// from the container's cgroup namespace root (empty for that root). A
+    /// cgroup namespace is rooted at the cgroup its creator was in when it
+    /// made it (`copy_cgroup_ns`), which [`Self::prepare_cgroup_root`] takes
+    /// before the unshare or clone. Linux names a cgroup mount's root, and
+    /// a task's cgroup, from the reader's namespace root
+    /// (`cgroup_show_path`), so the guest-mount model needs it to read and to
+    /// render cgroup mounts.
+    cgroup_roots: BTreeMap<u32, Vec<u8>>,
+    /// Each task about to make a cgroup namespace, with that namespace's
+    /// root ([`Self::prepare_cgroup_root`]); the unshare or clone that makes
+    /// it takes it.
+    pending_cgroup_roots: BTreeMap<DetTid, Vec<u8>>,
+}
+
+/// `base` (a cgroup path from the container's cgroup namespace root, empty
+/// for that root) joined with `path` (absolute within `base`'s namespace,
+/// as `/proc/self/cgroup` names it).
+fn join_cgroup(base: &[u8], path: &[u8]) -> Vec<u8> {
+    let mut out = base.to_vec();
+    let rest = path.strip_suffix(b"/").unwrap_or(path);
+    if !rest.is_empty() && rest != b"/" {
+        if !rest.starts_with(b"/") {
+            out.push(b'/');
+        }
+        out.extend_from_slice(rest);
+    }
+    out
 }
 
 impl OtherNamespaces {
@@ -508,7 +537,12 @@ impl OtherNamespaces {
                     namespaces.uts = id;
                 }
                 NamespaceKind::Ipc => namespaces.ipc = id,
-                NamespaceKind::Cgroup => namespaces.cgroup = id,
+                NamespaceKind::Cgroup => {
+                    namespaces.cgroup = id;
+                    if let Some(root) = creator.and_then(|c| self.pending_cgroup_roots.remove(&c)) {
+                        self.cgroup_roots.insert(id, root);
+                    }
+                }
                 NamespaceKind::Net => namespaces.net = self.new_net_namespace(id),
                 NamespaceKind::Pid => {
                     self.pid_namespaces.insert(child, id);
@@ -559,7 +593,12 @@ impl OtherNamespaces {
                     namespaces.uts = id;
                 }
                 NamespaceKind::Ipc => namespaces.ipc = id,
-                NamespaceKind::Cgroup => namespaces.cgroup = id,
+                NamespaceKind::Cgroup => {
+                    namespaces.cgroup = id;
+                    if let Some(root) = self.pending_cgroup_roots.remove(&task) {
+                        self.cgroup_roots.insert(id, root);
+                    }
+                }
                 NamespaceKind::Net => namespaces.net = self.new_net_namespace(id),
                 NamespaceKind::Pid => {
                     namespaces.pid_for_children = Some(ChildrenPidNamespace { id, init: None })
@@ -570,6 +609,46 @@ impl OtherNamespaces {
         }
         self.set(task, namespaces);
         made
+    }
+
+    /// `task` is about to make a cgroup namespace (an unshare or clone with
+    /// CLONE_NEWCGROUP) from the cgroup it is in, `path` as its
+    /// `/proc/self/cgroup` names it (from `task`'s own namespace root): the
+    /// namespace the call makes is rooted there. Left unknown where `task`'s
+    /// own namespace root is.
+    pub fn prepare_cgroup_root(&mut self, task: DetTid, path: &[u8]) {
+        match self.cgroup_root_of(task) {
+            Some(base) => {
+                self.pending_cgroup_roots
+                    .insert(task, join_cgroup(&base, path));
+            }
+            None => {
+                self.pending_cgroup_roots.remove(&task);
+            }
+        }
+    }
+
+    /// The root of the cgroup namespace numbered `id`, as a path from the
+    /// container's (empty for the container's own, 0), or `None` where
+    /// Detcore did not learn it.
+    pub fn cgroup_root(&self, id: u32) -> Option<Vec<u8>> {
+        if id == 0 {
+            Some(Vec::new())
+        } else {
+            self.cgroup_roots.get(&id).cloned()
+        }
+    }
+
+    /// The root of the cgroup namespace `task` lives in
+    /// ([`Self::cgroup_root`]).
+    pub fn cgroup_root_of(&self, task: DetTid) -> Option<Vec<u8>> {
+        self.cgroup_root(self.of(task).cgroup)
+    }
+
+    /// The root of the cgroup namespace `task` is about to make
+    /// ([`Self::prepare_cgroup_root`]), if it prepared one.
+    pub fn pending_cgroup_root(&self, task: DetTid) -> Option<Vec<u8>> {
+        self.pending_cgroup_roots.get(&task).cloned()
     }
 
     /// Number `id`, just handed out, names a new network namespace: give it
@@ -751,6 +830,39 @@ mod tests {
         | libc::CLONE_FILES
         | libc::CLONE_SIGHAND
         | libc::CLONE_THREAD) as u64;
+
+    /// A cgroup namespace is rooted at the cgroup its creator was in
+    /// (`copy_cgroup_ns`): the root a task prepared before its unshare or
+    /// clone, from its own namespace's root, is the new namespace's, nested
+    /// namespaces compose, children inherit, and a namespace made without a
+    /// prepared root is unknown.
+    #[test]
+    fn a_cgroup_namespace_is_rooted_at_its_creators_cgroup() {
+        let mut record = OtherNamespaces::default();
+        let cgroup = libc::CLONE_NEWCGROUP as u64;
+        record.inherit(t(3), None, 0);
+        assert_eq!(record.cgroup_root_of(t(3)), Some(Vec::new()));
+        // unshare from /sub of the container's namespace.
+        record.prepare_cgroup_root(t(3), b"/sub");
+        record.unshare(t(3), cgroup);
+        assert_eq!(record.cgroup_root_of(t(3)), Some(b"/sub".to_vec()));
+        assert_eq!(record.pending_cgroup_root(t(3)), None);
+        // A child inherits; a clone that makes one from /x of /sub nests it.
+        record.inherit(t(4), Some(t(3)), FORK);
+        assert_eq!(record.cgroup_root_of(t(4)), Some(b"/sub".to_vec()));
+        record.prepare_cgroup_root(t(4), b"/x");
+        record.inherit(t(5), Some(t(4)), FORK | cgroup);
+        assert_eq!(record.cgroup_root_of(t(5)), Some(b"/sub/x".to_vec()));
+        // At its own root: the same cgroup.
+        record.prepare_cgroup_root(t(5), b"/");
+        record.unshare(t(5), cgroup);
+        assert_eq!(record.cgroup_root_of(t(5)), Some(b"/sub/x".to_vec()));
+        // Made without a prepared root: unknown, and so is what it makes.
+        record.unshare(t(4), cgroup);
+        assert_eq!(record.cgroup_root_of(t(4)), None);
+        record.prepare_cgroup_root(t(4), b"/y");
+        assert_eq!(record.pending_cgroup_root(t(4)), None);
+    }
 
     #[test]
     fn a_task_that_makes_no_namespace_shows_the_containers() {

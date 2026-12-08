@@ -6520,8 +6520,25 @@ impl GlobalState {
                 R::MarkPivotedRoot(())
             }
             GlobalRequest::GuestMounts(rpc) => {
-                let _sched = self.lock_rpc_scheduler(false).await;
-                R::GuestMounts(Box::new(self.guest_mounts_request(dtid, *rpc)))
+                let mut sched = self.lock_rpc_scheduler(false).await;
+                // A task about to make a cgroup namespace: Detcore's record of
+                // namespaces takes its root, which the guest-mount model reads
+                // back (`ReaderCgroupRoots`).
+                if let crate::guest_mounts::MountRpc::PrepareCgroupRoot { path } = &*rpc {
+                    sched
+                        .thread_tree
+                        .other_namespaces
+                        .prepare_cgroup_root(dtid, path);
+                    R::GuestMounts(Box::new(crate::guest_mounts::MountReply::Seeded))
+                } else {
+                    let namespaces = &sched.thread_tree.other_namespaces;
+                    let roots = crate::guest_mounts::ReaderCgroupRoots {
+                        current: namespaces.cgroup_root_of(dtid),
+                        pending: namespaces.pending_cgroup_root(dtid),
+                    };
+                    self.guest_mounts.lock().unwrap().set_reader_cgroup(roots);
+                    R::GuestMounts(Box::new(self.guest_mounts_request(dtid, *rpc)))
+                }
             }
             GlobalRequest::RootChanged(task) => {
                 // The task the path names: a process's number names its
@@ -9539,8 +9556,9 @@ pub enum SignalScope {
 /// (a change numbers no file). 81 adds `RecordLockWait`, the waiting POSIX
 /// record locks kept for Linux's deadlock check. 82 adds
 /// `MountReply::ConfirmRefusal`, a refusal for a lock the model infers, which the
-/// kernel confirms. 82 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 82;
+/// kernel confirms. 83 adds `MountRpc::PrepareCgroupRoot`, the root of the
+/// cgroup namespace a task is about to make. 83 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 83;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a

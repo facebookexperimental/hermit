@@ -1070,6 +1070,78 @@ impl<T: RecordOrReplay> Detcore<T> {
         Ok(u64::from_le_bytes(id))
     }
 
+    /// Before an unshare or clone that makes a cgroup namespace: tell
+    /// Detcore's record of namespaces where the new namespace is rooted, the
+    /// cgroup the caller is in now (`copy_cgroup_ns`), as its
+    /// `/proc/self/cgroup` names it from its own namespace's root. Linux names
+    /// a cgroup mount's root from the reader's cgroup namespace root
+    /// (`cgroup_show_path`), so the guest-mount model reads and renders cgroup
+    /// mounts from it. Where the cgroup cannot be read, nothing is sent: the
+    /// new namespace's root stays unknown, and a cgroup mount read or shown
+    /// from it is a stop or a refusal by name.
+    pub(crate) async fn prepare_cgroup_root<G: Guest<Self>>(&self, guest: &mut G) {
+        let Ok(scratch) = self.map_scratch(guest).await else {
+            return;
+        };
+        let path = self.current_cgroup_path(guest, &scratch).await;
+        self.unmap_scratch(guest, scratch).await;
+        match path {
+            Some(path) => {
+                crate::tool_global::guest_mounts(guest, MountRpc::PrepareCgroupRoot { path }).await;
+            }
+            None => tracing::warn!(
+                "[mounts] the caller's cgroup could not be read before it made a cgroup \
+                 namespace: that namespace's root is not known"
+            ),
+        }
+    }
+
+    /// The caller's cgroup in the unified (v2) hierarchy, as its
+    /// `/proc/self/cgroup` names it (the `0::` line), read through injected
+    /// calls; `None` where it cannot be read.
+    async fn current_cgroup_path<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+    ) -> Option<Vec<u8>> {
+        guest
+            .memory()
+            .write_exact(scratch.addr_mut(NAME_OFFSET), b"/proc/self/cgroup\0")
+            .ok()?;
+        let fd = guest
+            .inject_with_retry(raw(
+                Sysno::openat,
+                [
+                    libc::AT_FDCWD as usize,
+                    scratch.at(NAME_OFFSET),
+                    (libc::O_RDONLY | libc::O_CLOEXEC) as usize,
+                    0,
+                    0,
+                    0,
+                ],
+            ))
+            .await
+            .ok()? as usize;
+        let read = guest
+            .inject_with_retry(raw(
+                Sysno::read,
+                [fd, scratch.at(PATH_OFFSET), PATH_LEN, 0, 0, 0],
+            ))
+            .await;
+        let _ = guest
+            .inject_with_retry(raw(Sysno::close, [fd, 0, 0, 0, 0, 0]))
+            .await;
+        let len = read.ok()? as usize;
+        let mut text = vec![0_u8; len];
+        guest
+            .memory()
+            .read_exact(scratch.addr(PATH_OFFSET), &mut text)
+            .ok()?;
+        text.split(|b| *b == b'\n')
+            .find_map(|line| line.strip_prefix(b"0::"))
+            .map(<[u8]>::to_vec)
+    }
+
     /// The root a `chroot` of the guest's `path` gives, identified as an
     /// operand is, from the caller's root before the call, for the mount
     /// model (`MountRpc::Chroot`); `None` when it cannot be identified, and

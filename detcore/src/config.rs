@@ -594,6 +594,12 @@ mod tests {
         // round 2, C2). A build at 81 and this one refuse each other.
         // after(81); digest computed at this head.
         (82, "8725f008562c4418", "5281b09240644c36"),
+        // Adds `MountRpc::PrepareCgroupRoot` (domain 15, `GUEST_MOUNTS_WIRE`):
+        // the root of the cgroup namespace a task is about to make, which the
+        // record of namespaces keeps and the guest-mount model reads and
+        // renders cgroup mounts from (`cgroup_show_path`). A build at 82 and
+        // this one refuse each other. after(82); digest computed at this head.
+        (83, "f59a3f2b0975e7f7", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
