@@ -17437,6 +17437,85 @@ fn run_kvm_a_file_served_only_at_proc_is_refused_by_name_through_a_bind() {
     assert_eq!(stdout(&output), "maps at /proc: read\n");
 }
 
+/// The shell script of [`run_kvm_a_procfs_read_after_a_chroot_is_refused_by_name`]
+/// and its ptrace control: an rbind of `/` in a new mount namespace, then a
+/// `chroot` into it whose `cat` reads `/proc/sys/kernel/cap_last_cap`, a file
+/// on the run's procfs through the rbind, as buildah's chroot child does.
+const PROCFS_READ_AFTER_CHROOT: &str = r#"
+    mkdir -p /tmp/r
+    unshare -m sh -c '
+        mount --make-rprivate / && mount --rbind / /tmp/r && echo bound
+        chroot /tmp/r cat /proc/sys/kernel/cap_last_cap; echo "rc=$?"
+    '
+    echo done
+"#;
+
+/// On KVM, a task that changed its root with `chroot` and then reads a file on
+/// the run's procfs (here through an rbind of `/`) is refused by name: Detcore
+/// renders no procfs file under a changed root, and the Linux provider exposes
+/// no procfs file system, so nothing serves the read
+/// (`claims_backend_refusal`'s `renders_procfs`). Before, the provider's
+/// EACCES reached the guest silently (`cat: ...: Permission denied`, rc=1),
+/// where Linux reads the file, and buildah's chroot child exited 1 on it.
+/// With `--allow-unsupported-syscalls` the guest still gets that EACCES.
+#[test]
+fn run_kvm_a_procfs_read_after_a_chroot_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_a_procfs_read_after_a_chroot_is_refused_by_name") {
+        return;
+    }
+    let _guard = hermit_run_guard();
+    for (policy, status, out) in [
+        ("--strict", Some(HERMIT_POLICY_REFUSAL_EXIT), "bound\n"),
+        (
+            "--allow-unsupported-syscalls",
+            Some(0),
+            "bound\nrc=1\ndone\n",
+        ),
+    ] {
+        let args = [
+            "--backend=kvm",
+            "run",
+            policy,
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--",
+            "/bin/sh",
+            "-c",
+            PROCFS_READ_AFTER_CHROOT,
+        ];
+        let output = hermit(&args);
+        assert_eq!(
+            output.status.code(),
+            status,
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(
+                "the task changed its root with chroot, and Detcore renders no procfs file under \
+                 a changed root, so nothing serves this lookup"
+            ),
+            "{policy}: {}",
+            stderr(&output)
+        );
+        assert_eq!(stdout(&output), out, "{policy}");
+    }
+}
+
+/// The ptrace control of `run_kvm_a_procfs_read_after_a_chroot_is_refused_by_name`:
+/// the kernel serves the file through the rbind after the `chroot`, so `cat`
+/// prints the host's `cap_last_cap`, as Linux does, at L2.
+#[test]
+fn run_ptrace_a_procfs_read_after_a_chroot_reads_the_file() {
+    let host =
+        fs::read_to_string("/proc/sys/kernel/cap_last_cap").expect("read the host's cap_last_cap");
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        run_l2_shell_script("--backend=ptrace", PROCFS_READ_AFTER_CHROOT),
+        format!("bound\n{host}rc=0\ndone\n")
+    );
+}
+
 /// A bind of a procfs instance the guest mounted (`mount -t proc proc DIR`,
 /// then `mount --bind DIR DIR2`) on KVM is refused by name: the mount model
 /// identifies an operand on the run's own procfs only, and the new instance
