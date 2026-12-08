@@ -1078,8 +1078,10 @@ pub(crate) const fn is_futex2_enosys_syscall(sysno: Sysno) -> bool {
 // TODO-HUMAN-REVIEW(#722): Deterministic EPERM refusal set.
 /// Privileged system-administration syscalls that mutate global kernel or host
 /// state (loading/unloading kernel modules, kexec, reboot, enabling/disabling
-/// swap, raw I/O port access, pivoting the root mount, setting the host or
-/// domain name, tty hangup, and disk quotas). A deterministic guest must never
+/// swap, raw I/O port access, pivoting the root mount, tty hangup, and disk
+/// quotas). Setting the host or domain name is not among them: it changes
+/// only the caller's UTS namespace, which the guest's container owns
+/// (`syscalls::unshare_namespaces`). A deterministic guest must never
 /// perturb this global state, and it does not hold the capabilities these
 /// operations require against the host kernel, so Detcore refuses them with a
 /// fixed `EPERM`. That is the same errno an unprivileged process receives, it
@@ -1098,8 +1100,6 @@ pub(crate) const fn is_privileged_admin_refused_syscall(sysno: Sysno) -> bool {
         | Sysno::swapon
         | Sysno::swapoff
         | Sysno::pivot_root
-        | Sysno::sethostname
-        | Sysno::setdomainname
         | Sysno::vhangup
         | Sysno::quotactl
         | Sysno::quotactl_fd => true,
@@ -3009,8 +3009,6 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             Sysno::iopl,
             Sysno::pivot_root,
-            Sysno::sethostname,
-            Sysno::setdomainname,
             Sysno::vhangup,
             Sysno::quotactl,
             Sysno::quotactl_fd,

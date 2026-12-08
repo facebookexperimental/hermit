@@ -6623,11 +6623,29 @@ pub struct ThreadState<T> {
     pub(crate) default_timer_slack_ns: u64,
 
     /// This thread lives below the container's PID namespace: it, or an
-    /// ancestor, was created with `CLONE_NEWPID`. Its pids are those of its
-    /// own namespace, which Detcore translates
-    /// (`scheduler::pid_namespaces`); at depth 0 nothing is asked.
+    /// ancestor, was created with `CLONE_NEWPID`, or after its creator's
+    /// `unshare(CLONE_NEWPID)`. Its pids are those of its own namespace,
+    /// which Detcore translates (`scheduler::pid_namespaces`); at depth 0
+    /// nothing is asked.
     #[serde(default)]
     pub(crate) nested_pid_namespace: bool,
+
+    /// This task's `unshare(CLONE_NEWPID)` made a PID namespace for its
+    /// children that is not its own (`pid_for_children`): a process it
+    /// creates lives there, nested, and Linux refuses it a thread or a
+    /// `CLONE_NEWPID` clone with `EINVAL` (`copy_process`, `copy_pid_ns`).
+    /// Per task, as Linux keeps it in the task's `nsproxy`; a new task
+    /// starts without it (`scheduler::other_namespaces`).
+    #[serde(default)]
+    pub(crate) pid_for_children_unshared: bool,
+
+    /// Some namespace link of this task may not show the container's
+    /// namespace: it, or a task it was created by, made or entered a
+    /// namespace Detcore records (`scheduler::other_namespaces`), so its own
+    /// links are asked of the record. Without it they are the container's,
+    /// as Detcore always showed them.
+    #[serde(default)]
+    pub(crate) namespaces_differ: bool,
 
     /// This task's root directory may not be the container's: a task it shares
     /// its root with (`CLONE_FS`), or one it inherited the root from, changed
@@ -8157,6 +8175,8 @@ impl<T> ThreadState<T> {
             timer_slack_ns: DEFAULT_TIMER_SLACK_NS,
             default_timer_slack_ns: DEFAULT_TIMER_SLACK_NS,
             nested_pid_namespace: false,
+            pid_for_children_unshared: false,
+            namespaces_differ: false,
             changed_root: Default::default(),
             fs_apart_from_leader: false,
             exe: None,
