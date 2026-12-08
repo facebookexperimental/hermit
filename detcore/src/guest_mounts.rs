@@ -851,7 +851,22 @@ impl GuestMountState {
                 outcome,
                 now,
             } => self.commit(task, &op, &facts, outcome, now, numbering, devices, presentation),
-            MountRpc::Render { task, mounts } => MountReply::Rendered(self.render(task, mounts)),
+            MountRpc::Render { task, mounts } => {
+                let rendered = self.render(task, mounts);
+                // DEBUG(d1): dump each rendering when asked, for triage.
+                if let (Some(dir), Some(bytes)) =
+                    (std::env::var_os("HERMIT_D1_DUMP_TABLES"), rendered.as_ref())
+                {
+                    static COUNT: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = std::fs::write(
+                        std::path::Path::new(&dir).join(format!("render-{n:03}.txt")),
+                        bytes,
+                    );
+                }
+                MountReply::Rendered(rendered)
+            }
         }
     }
 
@@ -1050,10 +1065,11 @@ impl GuestMountState {
         } else {
             self.model.register_task(Self::task_key(task), ns);
         }
+        // Only presented facts: how many host mounts the namespace holds is
+        // the host's business and changes between runs.
         crate::detlog!(
-            "[mounts] seeded mount namespace {} with {} mounts ({} shown)",
+            "[mounts] seeded mount namespace {} ({} mounts shown)",
             ns.0,
-            table.mounts.len(),
             shown_count
         );
         Ok(())
@@ -1311,7 +1327,11 @@ impl GuestMountState {
                 self.model.register_task(Self::task_key(task), new_ns);
             }
         }
+        let mut removed_shown = 0usize;
         for removed in &committed.removed {
+            if self.presented.contains_key(removed) {
+                removed_shown += 1;
+            }
             if self
                 .model
                 .mount(*removed)
@@ -1320,17 +1340,18 @@ impl GuestMountState {
                 self.presented.remove(removed);
             }
         }
+        // Only presented facts (shown mounts, model namespaces): the copies
+        // of hidden host mounts an unshare or a recursive bind makes depend
+        // on the host's mount table.
         let summary = format!(
-            "{} -> {}; created {} ({} shown); removed {}; changed {}{}",
+            "{} -> {}; created {} shown; removed {} shown{}",
             op.describe(),
             match committed.guest {
                 Ok(()) => "0".to_owned(),
                 Err(errno) => format!("-{}", errno.code()),
             },
-            committed.created.len(),
             shown_created,
-            committed.removed.len(),
-            committed.changed.len(),
+            removed_shown,
             committed
                 .new_mount_ns
                 .map_or_else(String::new, |ns| format!("; new mount namespace {}", ns.0)),
