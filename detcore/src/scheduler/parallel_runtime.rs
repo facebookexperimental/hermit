@@ -433,11 +433,25 @@ enum Action {
 }
 
 impl Scheduler {
+    /// Ordinary request quiescence, except for tasks stopped in a compute
+    /// callback. Such tasks cannot file their next ordinary request until we
+    /// release that callback. A newborn or an effect owner has no such hold:
+    /// its clock contribution must be published before the turn is charged.
+    fn parallel_requests_quiesced(&self, runtime: &ParallelRuntime) -> bool {
+        self.run_queue
+            .tids()
+            // As in are_all_quiesced, these are the old physical queue slots;
+            // step2 must drain them before waiting on any replacement owner.
+            .filter(|tid| !self.pending_run_queue_removals.contains_key(tid))
+            .filter(|tid| !runtime.holds_compute_stop(**tid))
+            .all(|tid| self.check_request(tid).is_none())
+    }
+
     fn parallel_action(
         &mut self,
         global_time: &Arc<Mutex<GlobalTime>>,
         last: &Result<Resources, SkipTurn>,
-        charged: &mut bool,
+        prepared: &mut bool,
     ) -> Action {
         let mut detached = self.parallel_runtime.take();
         let result = (|| {
@@ -468,9 +482,24 @@ impl Scheduler {
             {
                 return Action::Failed("parallel-compute-ready-owner-disappeared".into());
             }
+            if !self.parallel_requests_quiesced(runtime) {
+                // request_put and retirement notify under the scheduler lock.
+                // Notify retains a permit if either runs before we await it;
+                // recheck custody rather than wait forever on a retired Ivar.
+                return Action::Wait(runtime.changed.clone());
+            }
             if let Some(owner) = runtime.effect_owner() {
-                if !self.next_turns.contains_key(&owner) || !self.run_queue.contains_tid(owner) {
+                let retired = !self.next_turns.contains_key(&owner);
+                if retired || !self.run_queue.contains_tid(owner) {
                     runtime.retire_or_park_effect(owner);
+                    if retired && *prepared {
+                        // A terminal callback can deregister without filing a
+                        // resource request. It ends this empty turn; the next
+                        // pass drains its old queue slot. Repeating maintenance
+                        // here would pop another timer in the prepared turn,
+                        // while waiting on that retired slot would never wake.
+                        return Action::Skipped;
+                    }
                 } else if self.next_turns[&owner].req.is_empty() {
                     return Action::Wait(runtime.changed.clone());
                 } else {
@@ -506,18 +535,22 @@ impl Scheduler {
             // actual controller attached while those scheduler paths inspect
             // custody; an empty legacy request is not proof a task is running.
             self.parallel_runtime = detached.take();
-            if !*charged {
+            let maintenance = if !*prepared {
                 self.bump_global_time(global_time, last);
-                *charged = true;
-            }
-            let ended = self.virtual_clock_ends_run();
-            let maintenance = if ended {
-                Ok(())
+                // Both operations belong to this ordinary turn, not each
+                // host-timed callback wake. In particular step2 pops one due
+                // timed event; repeating it could let another sleeper overtake
+                // the effect whose callback is still filing its request.
+                *prepared = true;
+                if self.virtual_clock_ends_run() {
+                    Ok(())
+                } else {
+                    self.step2_process_blocked(global_time)
+                }
             } else {
-                // Preserve legacy blocked/lifecycle maintenance while all
-                // compute members are stopped. Background calls inhibit width>1.
-                self.step2_process_blocked(global_time)
+                Ok(())
             };
+            let ended = self.virtual_clock_ends_run();
             detached = self.parallel_runtime.take();
             let runtime = detached.as_mut().unwrap();
             if ended {
@@ -528,6 +561,11 @@ impl Scheduler {
             }
             if let Some(error) = &runtime.failed {
                 return Action::Failed(error.clone());
+            }
+            // The drain can have admitted a fresh registration. Wait for its
+            // request without repeating this turn's time charge or maintenance.
+            if !self.parallel_requests_quiesced(runtime) {
+                return Action::Wait(runtime.changed.clone());
             }
             runtime.admit_effect();
             if let Some(owner) = runtime.effect_owner() {
@@ -597,14 +635,14 @@ pub(super) async fn do_parallel_turn(
     global_time: Arc<Mutex<GlobalTime>>,
     last: &Result<Resources, SkipTurn>,
 ) -> Result<Resources, SkipTurn> {
-    let mut charged = false;
+    let mut prepared = false;
     loop {
         let action = {
             let mut state = sched.lock().unwrap();
             if state.backend_failed() {
                 return Err(SkipTurn);
             }
-            let action = state.parallel_action(&global_time, last, &mut charged);
+            let action = state.parallel_action(&global_time, last, &mut prepared);
             if state.virtual_clock_ends_run() {
                 return Err(SkipTurn);
             }
@@ -625,10 +663,258 @@ pub(super) async fn do_parallel_turn(
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt;
+
     use super::*;
 
     fn tid(value: i32) -> DetTid {
         DetTid::from_raw(value)
+    }
+
+    fn scheduler() -> (Scheduler, Arc<Mutex<GlobalTime>>) {
+        let config = Config {
+            experimental_parallel_processes: 2,
+            scheduler_turn_cost: std::num::NonZeroU64::new(100),
+            ..Config::default()
+        };
+        (
+            Scheduler::new(&config),
+            Arc::new(Mutex::new(GlobalTime::new(&config))),
+        )
+    }
+
+    fn register(scheduler: &mut Scheduler, thread: DetTid, queued: bool) -> Ivar<SchedRequest> {
+        let request = Ivar::new();
+        scheduler.thread_tree.add_child(thread, thread, true);
+        scheduler.priorities.insert(thread, DEFAULT_PRIORITY);
+        scheduler.next_turns.insert(
+            thread,
+            ThreadNextTurn {
+                dettid: thread,
+                child_tid_addr: 0,
+                req: request.clone(),
+                resp: Ivar::new(),
+                protocol: Default::default(),
+            },
+        );
+        if queued {
+            scheduler.runqueue_push_back(thread);
+        }
+        request
+    }
+
+    fn sleep(scheduler: &mut Scheduler, thread: DetTid, deadline: LogicalTime) {
+        let request = register(scheduler, thread, false);
+        let mut resources = Resources::new(thread);
+        resources.insert(ResourceID::SleepUntil(deadline), Permission::RW);
+        request.put(Ok(resources));
+        scheduler.file_timed_wait(thread, deadline);
+    }
+
+    #[test]
+    fn an_unfiled_newborn_holds_time_and_timers_until_its_request_is_published() {
+        let (mut scheduler, time) = scheduler();
+        register(&mut scheduler, tid(3), true).put(Ok(Resources::new(tid(3))));
+        let newborn = register(&mut scheduler, tid(5), true);
+        let before = time.lock().unwrap().as_nanos();
+        sleep(&mut scheduler, tid(31), before);
+        let committed_before = scheduler.committed_time;
+        let last = Ok(Resources::new(tid(3)));
+        let mut prepared = false;
+        let Action::Wait(changed) = scheduler.parallel_action(&time, &last, &mut prepared) else {
+            panic!("a newborn without a request must hold the turn");
+        };
+        assert_eq!(time.lock().unwrap().as_nanos(), before);
+        assert_eq!(scheduler.committed_time, committed_before);
+        assert_eq!(scheduler.blocked.timed_waiters.len(), 1);
+        assert!(!prepared);
+        assert!(changed.notified().now_or_never().is_none());
+
+        // Publish between deciding to wait and registering the waiter. The
+        // stored Notify permit must wake that later wait without another event.
+        scheduler.request_put(&newborn, Resources::new(tid(5)), &time);
+        assert!(changed.notified().now_or_never().is_some());
+        assert!(matches!(
+            scheduler.parallel_action(&time, &last, &mut prepared),
+            Action::Selected(_, _, _)
+        ));
+        assert!(time.lock().unwrap().as_nanos() > before);
+        assert_eq!(scheduler.blocked.timed_waiters.len(), 0);
+    }
+
+    #[test]
+    fn an_arrived_effect_round_trip_pops_only_one_due_timer_in_its_turn() {
+        let (mut scheduler, time) = scheduler();
+        let owner = tid(3);
+        let request = register(&mut scheduler, owner, true);
+        let now = time.lock().unwrap().as_nanos();
+        for thread in [tid(31), tid(33)] {
+            sleep(&mut scheduler, thread, now);
+        }
+        let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+        let mm = MmId::initial(owner);
+        let compute = runtime.ready(owner, owner, mm, None, 0).unwrap();
+        runtime.start(&[owner], false).unwrap();
+        let wave = compute.try_read().unwrap().unwrap();
+        let effect = runtime.arrived(owner, mm, wave, 10).unwrap();
+        let last = Ok(Resources::new(owner));
+        let mut prepared = false;
+
+        // Arrived holds the real compute stop even though its ordinary request
+        // is empty. Maintenance may run, then let the effect file that request.
+        assert!(matches!(
+            scheduler.parallel_action(&time, &last, &mut prepared),
+            Action::Wait(_)
+        ));
+        assert_eq!(effect.try_read(), Some(Ok(())));
+        assert!(prepared);
+        assert_eq!(scheduler.blocked.timed_waiters.len(), 1);
+        let charged_time = time.lock().unwrap().as_nanos();
+
+        scheduler.request_put(&request, Resources::new(owner), &time);
+        assert!(matches!(
+            scheduler.parallel_action(&time, &last, &mut prepared),
+            Action::Selected(selected, _, _) if selected == owner
+        ));
+        assert_eq!(time.lock().unwrap().as_nanos(), charged_time);
+        assert_eq!(
+            scheduler.blocked.timed_waiters.len(),
+            1,
+            "a callback wake must not pop a second due timer in the same turn"
+        );
+        assert!(scheduler.run_queue.contains_tid(tid(31)));
+        assert!(!scheduler.run_queue.contains_tid(tid(33)));
+    }
+
+    #[test]
+    fn retired_queue_slots_do_not_hold_ready_callbacks_behind_missing_requests() {
+        let (mut scheduler, time) = scheduler();
+        let owner = tid(3);
+        register(&mut scheduler, owner, true);
+        let retired = tid(5);
+        let old_request = register(&mut scheduler, retired, true);
+        old_request.put(Err(ThreadExited));
+        scheduler.next_turns.remove(&retired);
+        scheduler.deschedule_or_defer(retired);
+        let ready = scheduler
+            .parallel_runtime
+            .as_mut()
+            .unwrap()
+            .ready(owner, owner, MmId::initial(owner), None, 0)
+            .unwrap();
+        let mut prepared = false;
+
+        assert!(matches!(
+            scheduler.parallel_action(&time, &Err(SkipTurn), &mut prepared),
+            Action::Wait(_)
+        ));
+        assert!(prepared);
+        assert!(matches!(ready.try_read(), Some(Ok(_))));
+        assert!(!scheduler.run_queue.contains_tid(retired));
+        assert!(scheduler.pending_run_queue_removals.is_empty());
+    }
+
+    #[test]
+    fn terminal_effect_without_a_request_ends_its_prepared_turn_before_the_retirement_drain() {
+        let (mut scheduler, time) = scheduler();
+        let owner = tid(3);
+        let survivor = tid(5);
+        let request = register(&mut scheduler, owner, true);
+        register(&mut scheduler, survivor, true);
+        let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+        let mm = MmId::initial(owner);
+        let compute = runtime.ready(owner, owner, mm, None, 0).unwrap();
+        let next_compute = runtime
+            .ready(survivor, survivor, MmId::initial(survivor), None, 0)
+            .unwrap();
+        runtime.start(&[owner], false).unwrap();
+        let wave = compute.try_read().unwrap().unwrap();
+        let effect = runtime.arrived(owner, mm, wave, 10).unwrap();
+        let mut prepared = false;
+        assert!(matches!(
+            scheduler.parallel_action(&time, &Ok(Resources::new(owner)), &mut prepared),
+            Action::Wait(_)
+        ));
+        assert_eq!(effect.try_read(), Some(Ok(())));
+        let charged_time = time.lock().unwrap().as_nanos();
+
+        // The terminal hook retires its registration and resolves the old
+        // request, but there will be no new request or Ready from this owner.
+        request.put(Err(ThreadExited));
+        scheduler.next_turns.remove(&owner);
+        scheduler.deschedule_or_defer(owner);
+        assert!(matches!(
+            scheduler.parallel_action(&time, &Ok(Resources::new(owner)), &mut prepared),
+            Action::Skipped
+        ));
+        assert_eq!(time.lock().unwrap().as_nanos(), charged_time);
+        assert!(scheduler.pending_run_queue_removals.contains_key(&owner));
+
+        // As in the ordinary scheduler, the skipped terminal turn charges no
+        // extra scheduler time. Its next pass drains death and releases work.
+        let mut next_prepared = false;
+        assert!(matches!(
+            scheduler.parallel_action(&time, &Err(SkipTurn), &mut next_prepared),
+            Action::Wait(_)
+        ));
+        assert_eq!(time.lock().unwrap().as_nanos(), charged_time);
+        assert!(!scheduler.run_queue.contains_tid(owner));
+        assert!(matches!(next_compute.try_read(), Some(Ok(_))));
+    }
+
+    #[test]
+    fn a_direct_futex_park_wakes_the_effect_observer_and_releases_its_peer() {
+        for pi in [false, true] {
+            let (mut scheduler, time) = scheduler();
+            let owner = tid(3);
+            let peer = tid(5);
+            let request = register(&mut scheduler, owner, true);
+            register(&mut scheduler, peer, true);
+            let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+            let mm = MmId::initial(owner);
+            let compute = runtime.ready(owner, owner, mm, None, 0).unwrap();
+            let next_compute = runtime
+                .ready(peer, peer, MmId::initial(peer), None, 0)
+                .unwrap();
+            runtime.start(&[owner], false).unwrap();
+            let wave = compute.try_read().unwrap().unwrap();
+            let effect = runtime.arrived(owner, mm, wave, 10).unwrap();
+            let changed = runtime.changed.clone();
+            // Consume the arrival's wake as the daemon does before it admits
+            // the effect. Its next wait must be woken by the direct park.
+            assert!(changed.notified().now_or_never().is_some());
+            let last = Ok(Resources::new(owner));
+            let mut prepared = false;
+            assert!(matches!(
+                scheduler.parallel_action(&time, &last, &mut prepared),
+                Action::Wait(_)
+            ));
+            assert_eq!(effect.try_read(), Some(Ok(())));
+            assert!(changed.notified().now_or_never().is_none());
+            let charged_time = time.lock().unwrap().as_nanos();
+
+            let futex = FutexID::private(mm, 0x1000);
+            if pi {
+                scheduler.sleep_pi_futex_waiter(owner, futex, None, None, peer);
+            } else {
+                scheduler.sleep_futex_waiter(&owner, futex, None, u32::MAX, None);
+            }
+            // recv_futex_action removes the queue entry in this same locked
+            // section, after registering the wait, before awaiting its answer.
+            assert!(scheduler.run_queue.remove_tid(owner));
+            assert!(!request.is_empty());
+            assert!(
+                changed.notified().now_or_never().is_some(),
+                "the direct futex park must wake the parallel observer (PI={pi})"
+            );
+            assert!(matches!(
+                scheduler.parallel_action(&time, &last, &mut prepared),
+                Action::Wait(_)
+            ));
+            assert!(matches!(next_compute.try_read(), Some(Ok(_))));
+            assert_eq!(time.lock().unwrap().as_nanos(), charged_time);
+            assert!(scheduler.blocked.futex_waiters.contains_key(&futex));
+        }
     }
 
     #[test]

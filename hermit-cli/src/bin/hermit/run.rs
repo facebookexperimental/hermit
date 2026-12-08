@@ -2105,8 +2105,9 @@ pub struct RunOpts {
     /// Pin all guest threads to one or more cores, so that they do not migrate
     /// during execution. This is off by default, but it is implied by setting
     /// `max_timeslice` which requires stable RCB counters, unless
-    /// `--no-pin-threads`. RCB counters are not maintained consistently when
-    /// Linux migrates a thread between cores.
+    /// `--no-pin-threads`. Experimental process mode instead pins each process
+    /// to its own fixed allowed CPU. RCB counters are not maintained consistently
+    /// when Linux migrates a thread between cores.
     #[clap(long)]
     pin_threads: bool,
 
@@ -11797,6 +11798,42 @@ fn no_pin_threads_keeps_a_timesliced_run_unpinned() {
     assert_eq!(format!("{pinned}"), format!("{unpinned}"));
 }
 
+#[test]
+fn parallel_compute_uses_process_placement_not_the_serial_pin_policy() {
+    let parse = |extra: &[&str]| {
+        let mut args = vec![
+            "fakehermit",
+            "--experimental-parallel-processes=2",
+            "--panic-on-rcb-overshoot",
+        ];
+        args.extend_from_slice(extra);
+        args.push("fakeprog");
+        RunOpts::parse_from(args)
+    };
+    let mut admitted = parse(&[]);
+    admitted.validate_args_with_perf_support(true).unwrap();
+    assert!(!admitted.pin_threads, "do not collapse the allowed CPU set");
+    assert!(!admitted.no_pin_threads, "backend pins each process");
+    for flag in ["--no-pin-threads", "--pin-threads"] {
+        let error = parse(&[flag])
+            .validate_args_with_perf_support(true)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("parallel-fixed-affinity-required")
+        );
+    }
+    let error = parse(&["--pinned-cpu=refuse"])
+        .validate_args_with_perf_support(true)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("parallel-cpu-reservation-unsupported")
+    );
+}
+
 /// `--no-pin-threads` refuses the flags that would pin the run anyway, and
 /// names the remedy.
 #[test]
@@ -16511,10 +16548,20 @@ impl RunOpts {
                     "--experimental-parallel-processes is currently supported only by ptrace"
                 );
             }
-            if !self.no_pin_threads {
+            if self.no_pin_threads || self.pin_threads {
                 anyhow::bail!(
-                    "--experimental-parallel-processes requires --no-pin-threads so the \
-                     closed-wave experiment can use more than one allowed host CPU"
+                    "parallel-fixed-affinity-required: experimental process mode pins each \
+                     process separately; remove --no-pin-threads and --pin-threads"
+                );
+            }
+            if self.pinned_cpu != super::pinned_cpu::PinnedCpuPolicy::Share
+                || self.pinned_cpu_placement.pinned_cpu_dir.is_some()
+                || self.pinned_cpu_placement.pinned_cpu_notice.is_some()
+            {
+                anyhow::bail!(
+                    "parallel-cpu-reservation-unsupported: experimental process mode uses \
+                     per-process affinity without the serial CPU reservation protocol; \
+                     remove --pinned-cpu, --pinned-cpu-dir and --pinned-cpu-notice"
                 );
             }
             if !config.use_rcb_time() {
@@ -16523,12 +16570,20 @@ impl RunOpts {
                      no clock or preemption fallback is allowed"
                 );
             }
+            crate::app::tracing::diagnostic_eprintln!(
+                "hermit: warning: parallel-preempted-regions-unvalidated: experimental \
+                 preemption is under validation; overshoot is refused, never repaired"
+            );
         }
 
         // Deterministic RCB counts requires thread pinning.  But this only matters if
         // we're expecting full determinstic execution (sequentialize_threads).
         // `--no-pin-threads` opts out, to measure whether that holds.
-        if config.max_timeslice.is_some() && config.sequentialize_threads && !self.no_pin_threads {
+        if config.max_timeslice.is_some()
+            && config.sequentialize_threads
+            && !self.no_pin_threads
+            && config.experimental_parallel_processes == 0
+        {
             self.pin_threads = true;
         }
 

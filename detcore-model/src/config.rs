@@ -834,7 +834,8 @@ pub struct Config {
     /// Experimental ptrace process-compute width: 0 disables the prototype,
     /// 1 runs its closed waves serially, and 2 through 8 allow that many independent
     /// processes to compute concurrently. System-call effects remain ordered. Requires
-    /// --no-pin-threads; shared writable or uncertain mappings stay serialized.
+    /// precise PMU timers with --panic-on-rcb-overshoot. Each process is pinned
+    /// to a fixed allowed CPU; shared writable or uncertain mappings stay serialized.
     #[serde(default)]
     #[clap(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=8))]
     pub experimental_parallel_processes: u16,
@@ -2270,6 +2271,34 @@ impl Config {
             return Some(
                 "experimental parallel processes require precise PMU-backed RCB time; \
                  enable --max-timeslice and remove --no-rcb-time and --imprecise-timers",
+            );
+        }
+        if !self.panic_on_rcb_overshoot {
+            return Some(
+                "parallel-rcb-overshoot-refusal-required: add --panic-on-rcb-overshoot; \
+                 an imprecise boundary cannot be committed",
+            );
+        }
+        if self.record_preemptions
+            || self.record_preemptions_to.is_some()
+            || self.replay_preemptions_from.is_some()
+            || self.replay_schedule_from.is_some()
+            || self.strict_schedule_boundaries
+            || self.lenient_replay
+            || self.replay_edited_preemptions
+            || self.replay_continue_fairly
+            || !self.stacktrace_event.is_empty()
+            || self.stacktrace_at_schedule_positions
+        {
+            return Some(
+                "parallel-schedule-record-replay-unsupported: remove preemption recording, \
+                 schedule replay and schedule-indexed stacktrace options",
+            );
+        }
+        if self.cpu_profile == crate::cpu_profile::CpuProfile::HostNoRdrand {
+            return Some(
+                "parallel-host-cpu-profile-unsupported: host-no-rdrand is qualified on one \
+                 source CPU; choose a virtual CPU profile for per-process placement",
             );
         }
         if self.chaos || self.passthru_opt || self.untrap_passthrough_syscalls {
@@ -5172,6 +5201,54 @@ mod legacy_backend_json {
 #[cfg(test)]
 mod tests {
     use super::parse_post_crash_timeslice;
+
+    #[test]
+    fn parallel_compute_refuses_imprecise_or_recorded_boundaries() {
+        use super::Config;
+        let admitted = Config {
+            sequentialize_threads: true,
+            virtualize_time: true,
+            virtualize_cpuid: true,
+            max_timeslice: std::num::NonZeroU64::new(200_000_000),
+            experimental_parallel_processes: 2,
+            panic_on_rcb_overshoot: true,
+            ..Config::default()
+        };
+        assert_eq!(admitted.experimental_parallel_refusal(), None);
+        let mut late = admitted.clone();
+        late.panic_on_rcb_overshoot = false;
+        assert!(
+            late.experimental_parallel_refusal()
+                .unwrap()
+                .starts_with("parallel-rcb-overshoot-refusal-required:")
+        );
+        let mutations: &[fn(&mut Config)] = &[
+            |c| c.record_preemptions = true,
+            |c| c.record_preemptions_to = Some("preempts.json".into()),
+            |c| c.replay_preemptions_from = Some("preempts.json".into()),
+            |c| c.replay_schedule_from = Some("schedule.json".into()),
+            |c| c.strict_schedule_boundaries = true,
+            |c| c.lenient_replay = true,
+            |c| c.replay_edited_preemptions = true,
+            |c| c.replay_continue_fairly = true,
+            |c| c.stacktrace_event = vec![(1, None)],
+            |c| c.stacktrace_at_schedule_positions = true,
+        ];
+        for mutate in mutations {
+            let mut config = admitted.clone();
+            mutate(&mut config);
+            assert!(
+                config
+                    .experimental_parallel_refusal()
+                    .unwrap()
+                    .starts_with("parallel-schedule-record-replay-unsupported:")
+            );
+            config.experimental_parallel_processes = 0;
+            assert_eq!(config.experimental_parallel_refusal(), None, "feature off");
+        }
+        late.experimental_parallel_processes = 0;
+        assert_eq!(late.experimental_parallel_refusal(), None);
+    }
 
     /// A set bound is refused, with the reason, wherever it would not be in
     /// effect: not above the run's bound, no bound, unsequentialized threads.

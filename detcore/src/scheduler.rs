@@ -10966,6 +10966,13 @@ impl Scheduler {
         if let Some(target_time) = maybe_timeout {
             self.file_timed_wait(*dettid, target_time);
         }
+        if let Some(runtime) = &self.parallel_runtime {
+            // Precise and PI futex waits publish directly to the Ivar, rather
+            // than through request_put. The compute effect owner can park here
+            // while the parallel scheduler awaits its next request. Wake that
+            // observer too; its mutex recheck sees the caller's queue removal.
+            runtime.changed.notify_one();
+        }
     }
 
     /// Queue a thread's timed wait (a sleep's `SleepUntil` or a futex wait's

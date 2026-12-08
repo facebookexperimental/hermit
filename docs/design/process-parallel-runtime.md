@@ -2,7 +2,7 @@
 
 The experimental ptrace mode separates permission to execute ordinary guest
 instructions from permission to perform effects. It is disabled by default.
-`--experimental-parallel-processes=N --no-pin-threads` selects physical width
+`--experimental-parallel-processes=N --panic-on-rcb-overshoot` selects physical width
 one through eight. Width one exercises the same cohort policy without physical
 compute concurrency; zero retains the existing scheduler path. This is a rapid
 prototype, not a general non-interference guarantee.
@@ -23,16 +23,21 @@ Reverie's `Tool::handle_compute_region_ready` callback holds a real backend stop
 after the previous operation. Detcore gathers complete Linux mapping facts and
 queues the task in its existing scheduler. The controller freezes a cohort in
 deterministic task order, releases up to the selected number of members, and
-waits for every released member to stop. The first backend stop calls
-`handle_compute_region_arrived` before ordinary Tool event handling. Only after
+waits for every released member to reach a Tool-visible endpoint. The endpoint
+calls `handle_compute_region_arrived` before ordinary Tool event handling. Only after
 the complete cohort has stopped does the controller admit effects, one task
 at a time in deterministic task order.
 
-A first PMU stop can precede exact timer alignment. Its raw counter closes
-physical compute; it is not published as an exact logical endpoint. Alignment
-and ordinary RCB accounting run under the exclusive effect turn. Current
-clocks still follow the serial accounting model; the interaction-based clock
-extension is specified separately in [virtual-time.md](virtual-time.md).
+A raw PMU notification is transport, not a logical boundary. Staging, halving,
+spurious wakeups and precision steps retain the original compute permission.
+Only the precisely delivered timer callback, or another observable event
+interrupting alignment, closes the region. An overshoot refuses the run; it
+cannot silently choose a later endpoint. Ordinary requests from every queued
+non-held task must be published before charging the next scheduler turn.
+Charging and blocked-task maintenance run at most once in that turn, even if
+admitting an effect requires another callback round trip. Current clocks still
+follow the serial accounting model; the interaction-based extension is specified
+separately in [virtual-time.md](virtual-time.md).
 
 The conservative mapping check permits physical width greater than one only
 for distinct, single-threaded processes with distinct address spaces, complete
@@ -53,9 +58,12 @@ may execute a mapping-changing syscall while another member computes.
 3. Memory independence initially comes from retained Linux mapping information.
    `ResourceID::MemAddrSpace` alone is insufficient: its alias graph is unfinished.
    The mapping check does not exclude every kernel or external writer.
-4. Ordinary execution can use multiple allowed host CPUs. Precise PMU time
-   remains enabled. No timer disabling, clock rounding, reset, or discarded
-   progress is used to obtain agreement.
+4. Each process keeps a fixed allowed host CPU, assigned before its first
+   guest continuation. Threads inherit their process's CPU; new processes cycle
+   through the launcher's original allowed set. CPU identities never choose
+   effects or enter virtual clocks. This mode does not use the serial CPU
+   reservation policy. Precise PMU time remains enabled. No timer disabling,
+   clock rounding, reset, or discarded progress is used to obtain agreement.
 5. Native application tails settle before a new compute grant. The optional
    path retains their exact attempts and refuses an unproved synthetic not-run
    result instead of returning a fabricated Linux restart result. Bootstrap
@@ -69,8 +77,12 @@ may execute a mapping-changing syscall while another member computes.
    backend-private syscall stubs, or uncontrolled outside signals/writers.
    These are explicit workload restrictions, not fully enforced admission.
 8. The mode requires ptrace, ordered scheduling, virtual time and CPUID,
-   precise RCB time, full syscall interception, and no chaos. GDB and the
-   rewritten-trap sigreturn route are refused.
+   precise RCB time with overshoot refusal, full syscall interception, and no
+   chaos. Recording or replaying preemptions/schedules and schedule-indexed
+   stacktraces are refused. GDB and the rewritten-trap sigreturn route are
+   refused. The Tool withdraws Reverie's serialized-execution contract; this
+   also disables Reverie's SIGTRAP action/mask repair, which assumes no peer
+   runs during the repair. General SIGTRAP handling remains unqualified.
 9. The existing model's unresolved obligations remain unresolved. No synthetic
    model permit or caller assertion is used as execution evidence.
 
@@ -99,3 +111,10 @@ An earlier trial at the default quantum failed strict repeat verification with
 PMU skid overshoot and different event order. Deterministic preempted parallel
 compute therefore remains unvalidated; the arithmetic profile does not close
 that gap or establish arbitrary-program determinism.
+
+The next validation target uses the default 200 ms quantum, repeated guest
+clock reads, both timer-stage policies, zero/default skid-latency budgets and
+physical widths one and N. It requires identical canonical INFO events,
+outputs and final clocks across settings. Until that matrix succeeds the CLI
+prints `parallel-preempted-regions-unvalidated`; the source fixes are not
+validation evidence. The earlier 64-second profile remains a restricted result.
