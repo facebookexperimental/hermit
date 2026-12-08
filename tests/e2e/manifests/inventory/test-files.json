@@ -3253,6 +3253,12 @@
       "why": "tests/c/signalfd_threads.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml: a signalfd created while a second thread exists, with a third thread started while it is open, must answer each thread from its own pending signals and its process's: a tgkill to one thread is readable by that thread only (poll, select and read), a timer's SIGALRM and a child's SIGCHLD by every thread and read once, a read takes the thread's own signal before the process's, and a ppoll ends for a signal sent to the waiting thread and not for one sent to another (https://github.com/rrnewton/hermit/issues/4797)"
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/signalfd_wake_sources.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/signalfd_wake_sources.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration tests a_signalfd_read_wakes_for_a_childs_stop_and_continue_as_on_linux, a_signalfd_read_wakes_for_sigio_from_a_guest_pipe_as_on_linux, arming_sigio_on_a_descriptor_the_outside_feeds_is_refused_by_name, a_strict_verify_run_under_the_envelopes_cpu_bound_stays_at_bitwise_parity, a_signalfd_read_of_the_kernels_sigxcpu_ends_the_run_by_name, the_kernels_sigxcpu_delivered_to_a_guest_ends_the_run_by_name, hermits_own_sigxcpu_ends_the_run_by_name and a_guests_death_by_a_hard_cpu_limit_ends_the_run_by_name compile this guest, whose modes wake a blocking signalfd read with a child's stop, continue and exit, or with SIGIO from a guest pipe, take or are killed by the kernel's SIGXCPU or SIGKILL for an RLIMIT_CPU, make many system calls, or arm SIGIO on a descriptor the outside feeds; they require the native lines under strict verify, or the named refusal."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/sigpipe_siginfo.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",

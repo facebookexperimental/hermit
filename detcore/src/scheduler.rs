@@ -17570,6 +17570,32 @@ impl Scheduler {
             | self.host_timed_signals.get(&process).copied().unwrap_or(0)
     }
 
+    /// Whether a SIGKILL that ended `process`, reported on the ordinary path
+    /// (no guest's send reserved its threads, `route_sigkill_receipt`), has a
+    /// sender Hermit accounts for: a guest's committed SIGKILL of it
+    /// (`sigkilled_processes`) or one whose victim could not be named
+    /// (`unresolved_sigkill`), the end of a PID namespace it belonged to
+    /// (`namespace_zap_victims`), a fatal signal's delivery to one of its
+    /// threads (`signal_death_victims`), a parent-death SIGKILL a guest armed
+    /// (`host_timed_signals`), or an end of the run the scheduler already
+    /// decided (`terminal_deadlock`, `terminal_virtual_timeout`). One without
+    /// such a sender came from the kernel for a limit (a hard `RLIMIT_CPU`) or
+    /// from the host (milestone seat A, item D1). Read before the death
+    /// retires the process, which clears the victim sets.
+    pub(crate) fn sigkill_has_an_accounted_sender(&self, process: DetPid) -> bool {
+        let sigkill = kernel_signal_bit(libc::SIGKILL);
+        self.sigkilled_processes.contains(&process)
+            || self.unresolved_sigkill
+            || self.namespace_zap_victims.contains(&process)
+            || self.signal_death_victims.contains(&process)
+            || (self.host_timed_signals_everywhere
+                | self.host_timed_signals.get(&process).copied().unwrap_or(0))
+                & sigkill
+                != 0
+            || self.terminal_deadlock.is_some()
+            || self.terminal_virtual_timeout.is_some()
+    }
+
     /// `thread`'s host-timed signals (`host_timed_signals`) and the `SIGCHLD`
     /// a guest sent it that the schedule recorded in its private queue
     /// (`private_sigchld`), answered together, so that a gated wait's turn

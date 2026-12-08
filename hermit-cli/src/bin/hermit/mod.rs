@@ -38,6 +38,7 @@ mod gdb_watch_helper;
 mod global_opts;
 mod guest_ids;
 mod host_capabilities;
+mod host_cpu_limit;
 mod host_seccomp;
 mod image;
 mod image_source;
@@ -859,6 +860,7 @@ impl Subcommand {
         // guest or reads its stdin.
         if self.starts_guest() {
             admit_host(global.unsafe_ignore_host_seccomp)?;
+            host_cpu_limit::prepare(global.backend.unwrap_or_default())?;
         }
         match self {
             Subcommand::HostCapabilities(x) => x.main(),

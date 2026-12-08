@@ -1477,6 +1477,24 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
     }
 
+    /// Declares the finite CPU-time limits the guest starts under, inherited
+    /// from whatever launched hermit (`host_timed_producers::inherited_cpu_limits`),
+    /// as read before the guest runs an instruction: an input of the run, in
+    /// the compared log, as `ulimit -t` sets it for a CPU-primary test bound.
+    /// A run that never reaches one is untouched by it; a SIGXCPU the kernel
+    /// sends for one ends the run by name (`Tool::handle_signal_event`).
+    /// Nothing is declared under unlimited ones (milestone seat A, item D1).
+    fn declare_inherited_cpu_limits<G: Guest<Self>>(guest: &G) {
+        if let Some(limits) = crate::host_timed_producers::inherited_cpu_limits() {
+            detlog!(
+                "[detcore, dtid {}] the guest starts under the CPU-time limits {} (a declared \
+                 input): a SIGXCPU the kernel sends for one ends the run by name",
+                guest.thread_state().dettid,
+                limits
+            );
+        }
+    }
+
     /// Give this image's descriptor table the session's answer to whether it
     /// renders `/proc/cpuinfo` ([`Self::rendered_files`]), at the image's
     /// first guest callback and before guest code runs, so that a placeholder
@@ -2039,6 +2057,29 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// (`settle_woken_wait_at_return`, `check_woken_wait_delivery`), printed
     /// as it is, with the policy refusal's status, as `Detcore::network_refuse`
     /// ends one.
+    /// Ends the run, by name and with determinism lost, for a SIGXCPU the
+    /// kernel sent the calling guest thread's process (`si_code` `SI_KERNEL`):
+    /// its CPU time reached a CPU-time limit inherited from whatever launched
+    /// hermit (`Self::declare_inherited_cpu_limits`), at a moment host CPU
+    /// time decided, so the run cannot reproduce (milestone seat A, item D1).
+    /// Called where the guest would take the signal: its delivery
+    /// (`Tool::handle_signal_event`), a signalfd read
+    /// (`Self::reconcile_signalfd_extents`), and `rt_sigtimedwait`. Hermit ends
+    /// the run the same way for its own SIGXCPU (`host_cpu_limit`). Returns,
+    /// and the guest takes the signal as on Linux, only in a run that does not
+    /// sequentialize threads, which claims no determinism.
+    pub(crate) async fn end_run_for_kernel_sigxcpu<G: Guest<Self>>(&self, guest: &mut G) {
+        if !self.cfg.sequentialize_threads {
+            return;
+        }
+        let dettid = guest.thread_state().dettid;
+        let refusal = crate::host_timed_producers::guest_sigxcpu_refusal(dettid.as_raw());
+        crate::detlog::record_determinism_loss(&refusal);
+        tracing::error!("[dtid {dettid}] {refusal}");
+        eprintln!("{refusal}");
+        unrecoverable_shutdown(guest, detcore_model::HERMIT_POLICY_REFUSAL_EXIT).await
+    }
+
     async fn refuse_at_woken_return<G: Guest<Self>>(guest: &mut G, refusal: &str) -> ! {
         tracing::error!("[dtid {}] {}", guest.thread_state().dettid, refusal);
         eprintln!("{refusal}");
@@ -5979,6 +6020,17 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         guest: &mut G,
         signal: Signal,
     ) -> Result<Option<Signal>, Errno> {
+        // A SIGXCPU the kernel sent for a CPU-time limit the guest inherited,
+        // delivered to a handler, to its default action, or ignored (a traced
+        // process still reports an ignored signal), ends the run by name
+        // (`Self::end_run_for_kernel_sigxcpu`).
+        if signal == Signal::SIGXCPU
+            && guest
+                .signal_info()
+                .is_some_and(|info| crate::host_timed_producers::sent_by_the_kernel(&info))
+        {
+            self.end_run_for_kernel_sigxcpu(guest).await;
+        }
         self.catch_up_lone_slice_ends(guest).await;
         let delivered = self
             .handle_inbound_signal(guest, SigWrapper::from(signal))
@@ -7161,6 +7213,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         // before the guest runs an instruction (`Self::declare_initial_signals`).
         if !guest.thread_state().past_global_first_execve {
             self.declare_initial_signals(guest).await;
+            Self::declare_inherited_cpu_limits(guest);
         }
         // The guest's first image is entered by an execve. A backend that traces
         // the guest from before it (ptrace) intercepts that execve and counts it
