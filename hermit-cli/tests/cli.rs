@@ -50025,10 +50025,12 @@ fn run_with_post_publication_stall(stall_ms: u64, budget_ms: Option<&str>) -> (O
 }
 
 /// https://github.com/rrnewton/hermit/issues/3414: after the container child
-/// publishes its result, the parent waits a bounded time for it to exit. That
-/// teardown was measured at up to 1.52 s on a saturated 316-CPU host, and the
-/// old 2 s bound cancelled completed runs under a parallel Buck run. The
-/// default is now 20 s, so a 3 s post-publication stall completes normally.
+/// publishes its result, the parent waits for it to exit. That teardown was
+/// measured at up to 1.52 s on a saturated 316-CPU host, the old 2 s bound
+/// cancelled completed runs under a parallel Buck run, and a 20 s bound
+/// cancelled a run whose container init waited in the kernel's teardown
+/// (dh-0bspvp). A stall that consumes no CPU is now waited for up to the
+/// generous wall backstop, so a 3 s post-publication stall completes normally.
 #[test]
 fn a_teardown_stall_after_publication_completes_within_the_default_budget() {
     let _lock = HERMIT_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -50068,9 +50070,55 @@ fn a_child_that_outlives_the_finalize_budget_is_cancelled_with_the_budget_named(
         "cancellation waited for the stall instead of the budget: {elapsed:?}"
     );
 
+    // The wall backstop reports what the child's threads were doing, so a
+    // stall in the kernel's teardown names its wait (dh-0bspvp). This child
+    // sleeps in user code.
+    assert!(
+        stderr.contains("child threads before the cancellation: thread "),
+        "{stderr}"
+    );
+    assert!(stderr.contains(" not in exit"), "{stderr}");
+
     // Within the overridden budget, the same kind of stall completes.
     let (output, _) = run_with_post_publication_stall(200, Some("5000"));
     assert!(output.status.success(), "{}", self::stderr(&output));
+}
+
+/// dh-0bspvp: the inner tier of the finalize wait is CPU time, which load
+/// does not stretch. A child that keeps executing after publishing its result
+/// is cancelled once it has consumed the CPU budget, long before the wall
+/// backstop, and the error names the CPU budget. The child here would spin for
+/// 20 CPU-seconds and then exit normally, so a run that succeeds means the
+/// inner tier did not fire. No assertion here depends on wall time.
+#[test]
+fn a_child_that_spins_after_publication_is_cancelled_by_the_cpu_budget() {
+    let _lock = HERMIT_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let args = [
+        "run",
+        "--base-env=minimal",
+        "--max-timeslice=disabled",
+        "--",
+        "/bin/true",
+    ];
+    let mut command = hermit_command(&args);
+    command
+        .env("HERMIT_INTERNAL_SPIN_AFTER_PUBLICATION_MS", "20000")
+        .env("HERMIT_FINALIZE_CPU_BUDGET_MS", "300")
+        .env_remove("HERMIT_INTERNAL_STALL_AFTER_PUBLICATION_MS")
+        .env_remove("HERMIT_FINALIZE_BUDGET_MS")
+        .stdin(Stdio::null());
+    let output = hermit_test::hermit_output(&format!("{command:?}"), &mut command);
+    let stderr = stderr(&output);
+    // EXIT-CLASS: hermit
+    assert_eq!(output.status.code(), Some(125), "{stderr}");
+    assert!(
+        stderr.contains("more than the 300ms finalize CPU budget"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("this error reports a teardown livelock"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -50083,6 +50131,20 @@ fn a_malformed_finalize_budget_is_refused() {
         assert!(
             stderr.contains(&format!(
                 "HERMIT_FINALIZE_BUDGET_MS={budget} is not a positive number of milliseconds"
+            )),
+            "{budget}: {stderr}"
+        );
+        let mut command = hermit_command(&["run", "--base-env=minimal", "--", "/bin/true"]);
+        command
+            .env("HERMIT_FINALIZE_CPU_BUDGET_MS", budget)
+            .env_remove("HERMIT_FINALIZE_BUDGET_MS")
+            .stdin(Stdio::null());
+        let output = hermit_test::hermit_output(&format!("{command:?}"), &mut command);
+        let stderr = self::stderr(&output);
+        assert!(!output.status.success(), "{budget}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "HERMIT_FINALIZE_CPU_BUDGET_MS={budget} is not a positive number of milliseconds"
             )),
             "{budget}: {stderr}"
         );
