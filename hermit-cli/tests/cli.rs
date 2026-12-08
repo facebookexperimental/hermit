@@ -16438,9 +16438,57 @@ fn run_kvm_the_first_process_unshare_of_its_mount_namespace_is_refused_by_name()
     );
     assert!(
         stderr(&output).contains(
-            "unshare(flags=CLONE_NEWNS): the Linux provider declines unshare: KVM: the run's \
-             first process runs on the thread that drives the run, whose mount namespace the \
-             supervisor uses, so it cannot unshare(CLONE_NEWNS); a process it starts can"
+            "unshare(flags=CLONE_NEWNS): the Linux provider declines unshare: KVM: \
+             unshare(CLONE_NEWNS) on a thread the supervisor also uses (the run's first process \
+             runs on the thread that drives the run) is refused: the namespace would be the \
+             supervisor's too; a process it starts can unshare"
+        ),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// On KVM a mount in Hermit's container namespace, which the supervisor's
+/// threads share, is refused by name (a task's own namespace may mount,
+/// `run_kvm_guest_mount_namespace_steps_read_as_on_ptrace`); on ptrace, the
+/// reference, the guest's tmpfs mount succeeds.
+#[test]
+fn run_kvm_a_mount_in_the_first_namespace_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_a_mount_in_the_first_namespace_is_refused_by_name") {
+        eprintln!("skipping the KVM first-namespace mount case: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let args = |backend: &'static str| {
+        [
+            backend,
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--",
+            "/bin/sh",
+            "-c",
+            "mkdir -p /tmp/m && mount -t tmpfs none /tmp/m && echo mounted",
+        ]
+    };
+    let ptrace = args("--backend=ptrace");
+    let output = hermit(&ptrace);
+    assert_success(&output, &ptrace);
+    assert_eq!(stdout(&output), "mounted\n");
+    let args = args("--backend=kvm");
+    let output = hermit(&args);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{args:?}: {}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains(
+            "the Linux provider declines mount: KVM: mount in the run's first mount namespace, \
+             which the supervisor uses, is refused; a task's own namespace \
+             (unshare(CLONE_NEWNS)) can mount"
         ),
         "{}",
         stderr(&output)
