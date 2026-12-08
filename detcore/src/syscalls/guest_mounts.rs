@@ -1,0 +1,977 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+//! The guest half of guest-controlled mounts (plan
+//! `2026-11-19-hermit-guest-mounts`, steps M1 and M4b): the mount-family
+//! handlers and the performer.
+//!
+//! Each call is one transition of the model (`crate::guest_mounts`), in four
+//! steps: identify the operands, decide, perform, commit.
+//!
+//! - **Identify**: one injected `statx` per operand, in the calling thread,
+//!   on the guest's own path pointer and with the call's own follow rule
+//!   (`STATX_TYPE | STATX_MNT_ID_UNIQUE`), plus, for an operand that is not a
+//!   mount root, the path the kernel names for it. A resolution error is
+//!   Linux's and goes to the guest unchanged.
+//! - **Decide**: the model admits or refuses the call. A Linux-rule refusal
+//!   (`EINVAL`, `ENOTDIR`, ...) is the guest's ordinary result; a refusal by
+//!   name (a request Linux would accept that the model does not cover) goes
+//!   through the unsupported-operation policy (step M1).
+//! - **Perform**: the guest's call, injected exactly as made.
+//! - **Commit**: the caller's whole namespace read back through `listmount`
+//!   and `statmount`, checked against the model's prediction. A disagreement
+//!   stops the run by name; an unmodeled result never reaches the guest.
+//!
+//! The performer is generic over [`Guest`]: every host operation and read
+//! back is a `Guest::inject`. On a backend whose kernel beneath does not
+//! implement these calls the injection fails, and that failure is reported
+//! by name, never passed to the guest as Linux's answer. Nothing here names
+//! a backend.
+
+use std::ffi::CString;
+
+use reverie::Errno;
+use reverie::Error;
+use reverie::Guest;
+use reverie::syscalls::Addr;
+use reverie::syscalls::AddrMut;
+use reverie::syscalls::MemoryAccess;
+use reverie::syscalls::Syscall;
+use reverie::syscalls::SyscallArgs;
+use reverie::syscalls::SyscallInfo;
+use reverie::syscalls::Sysno;
+
+use crate::guest_mounts::KernelMount;
+use crate::guest_mounts::KernelTable;
+use crate::guest_mounts::MountOp;
+use crate::guest_mounts::MountReply;
+use crate::guest_mounts::MountRpc;
+use crate::guest_mounts::Outcome;
+use crate::guest_mounts::WireFact;
+use crate::guest_mounts::WireFileType;
+use crate::record_or_replay::RecordOrReplay;
+use crate::tool_local::Detcore;
+
+/// `listmount(2)`: list from the root of the caller's namespace.
+const LSMT_ROOT: u64 = u64::MAX;
+/// `struct mnt_id_req`, first version (no namespace ID: the caller's).
+const MNT_ID_REQ_SIZE_VER0: u32 = 24;
+/// `statmount(2)` request mask: superblock and mount basics, propagation
+/// source, root, mount point, filesystem type, namespace ID, filesystem
+/// options and source.
+const STATMOUNT_MASK: u64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200;
+const STATMOUNT_MNT_ROOT: u64 = 0x8;
+const STATMOUNT_MNT_POINT: u64 = 0x10;
+const STATMOUNT_FS_TYPE: u64 = 0x20;
+const STATMOUNT_MNT_NS_ID: u64 = 0x40;
+const STATMOUNT_MNT_OPTS: u64 = 0x80;
+const STATMOUNT_SB_SOURCE: u64 = 0x200;
+/// The fixed part of `struct statmount`; strings follow.
+const STATMOUNT_HEADER: usize = 512;
+
+/// `statx(2)` mask and attribute bits.
+const STATX_TYPE: u32 = 0x1;
+const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
+
+/// The transient scratch area one transition uses: mount ID lists, the
+/// `statmount` buffer, a `statx` buffer and short strings. Mapped in the
+/// calling guest thread's address space for the transition and unmapped
+/// before the guest resumes; its address never reaches the guest.
+const SCRATCH_LEN: usize = 160 * 1024;
+const IDS_OFFSET: usize = 0;
+const IDS_CAPACITY: usize = 4096;
+const STATMOUNT_OFFSET: usize = 32 * 1024;
+const STATMOUNT_LEN: usize = 96 * 1024;
+const REQ_OFFSET: usize = 128 * 1024;
+const STATX_OFFSET: usize = REQ_OFFSET + 64;
+const NAME_OFFSET: usize = REQ_OFFSET + 512;
+const PATH_OFFSET: usize = 136 * 1024;
+const PATH_LEN: usize = 4096;
+
+/// A transient private mapping in the calling thread.
+struct Scratch {
+    base: usize,
+}
+
+impl Scratch {
+    fn at(&self, offset: usize) -> usize {
+        self.base + offset
+    }
+
+    fn addr_mut(&self, offset: usize) -> AddrMut<'static, u8> {
+        AddrMut::from_raw(self.at(offset)).expect("scratch is mapped at a nonzero address")
+    }
+
+    fn addr(&self, offset: usize) -> Addr<'static, u8> {
+        Addr::from_raw(self.at(offset)).expect("scratch is mapped at a nonzero address")
+    }
+}
+
+/// Why the performer could not do its part: a failure of Detcore's own
+/// injected calls, never a guest result.
+struct PerformerFailure(String);
+
+fn raw(sysno: Sysno, args: [usize; 6]) -> Syscall {
+    Syscall::from_raw(
+        sysno,
+        SyscallArgs::new(args[0], args[1], args[2], args[3], args[4], args[5]),
+    )
+}
+
+fn le_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+}
+
+fn le_u64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
+}
+
+/// The NUL-terminated string at `offset` in a `statmount` string area.
+fn sm_string(strings: &[u8], offset: u32) -> Vec<u8> {
+    let start = offset as usize;
+    if start >= strings.len() {
+        return Vec::new();
+    }
+    let end = strings[start..]
+        .iter()
+        .position(|b| *b == 0)
+        .map_or(strings.len(), |n| start + n);
+    strings[start..end].to_vec()
+}
+
+impl<T: RecordOrReplay> Detcore<T> {
+    async fn map_scratch<G: Guest<Self>>(&self, guest: &mut G) -> Result<Scratch, PerformerFailure> {
+        let mapped = guest
+            .inject_with_retry(raw(
+                Sysno::mmap,
+                [
+                    0,
+                    SCRATCH_LEN,
+                    (libc::PROT_READ | libc::PROT_WRITE) as usize,
+                    (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as usize,
+                    usize::MAX,
+                    0,
+                ],
+            ))
+            .await
+            .map_err(|errno| PerformerFailure(format!("mapping the performer's scratch: {errno}")))?;
+        Ok(Scratch {
+            base: mapped as usize,
+        })
+    }
+
+    async fn unmap_scratch<G: Guest<Self>>(&self, guest: &mut G, scratch: Scratch) {
+        if let Err(errno) = guest
+            .inject_with_retry(raw(Sysno::munmap, [scratch.base, SCRATCH_LEN, 0, 0, 0, 0]))
+            .await
+        {
+            tracing::warn!("[mounts] could not unmap the performer's scratch: {errno}");
+        }
+    }
+
+    /// The caller's whole mount namespace, read back by unique mount ID
+    /// (`listmount(2)` from the caller's root, then `statmount(2)` per mount).
+    async fn read_table<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+    ) -> Result<KernelTable, PerformerFailure> {
+        let mut ids: Vec<u64> = Vec::new();
+        let mut last = 0_u64;
+        loop {
+            let mut req = [0_u8; 24];
+            req[0..4].copy_from_slice(&MNT_ID_REQ_SIZE_VER0.to_le_bytes());
+            req[8..16].copy_from_slice(&LSMT_ROOT.to_le_bytes());
+            req[16..24].copy_from_slice(&last.to_le_bytes());
+            guest
+                .memory()
+                .write_exact(scratch.addr_mut(REQ_OFFSET), &req)
+                .map_err(|e| PerformerFailure(format!("staging listmount: {e}")))?;
+            let n = guest
+                .inject_with_retry(raw(
+                    Sysno::listmount,
+                    [
+                        scratch.at(REQ_OFFSET),
+                        scratch.at(IDS_OFFSET),
+                        IDS_CAPACITY,
+                        0,
+                        0,
+                        0,
+                    ],
+                ))
+                .await
+                .map_err(|e| PerformerFailure(format!("listmount: {e}")))?
+                as usize;
+            let mut bytes = vec![0_u8; n * 8];
+            guest
+                .memory()
+                .read_exact(scratch.addr(IDS_OFFSET), &mut bytes)
+                .map_err(|e| PerformerFailure(format!("reading listmount's answer: {e}")))?;
+            ids.extend(bytes.chunks_exact(8).map(|c| le_u64(c, 0)));
+            if n < IDS_CAPACITY {
+                break;
+            }
+            last = *ids.last().expect("a full page of ids");
+        }
+        let mut mounts = Vec::with_capacity(ids.len());
+        let mut ns_id = 0;
+        for id in ids {
+            let mut req = [0_u8; 24];
+            req[0..4].copy_from_slice(&MNT_ID_REQ_SIZE_VER0.to_le_bytes());
+            req[8..16].copy_from_slice(&id.to_le_bytes());
+            req[16..24].copy_from_slice(&STATMOUNT_MASK.to_le_bytes());
+            guest
+                .memory()
+                .write_exact(scratch.addr_mut(REQ_OFFSET), &req)
+                .map_err(|e| PerformerFailure(format!("staging statmount: {e}")))?;
+            guest
+                .inject_with_retry(raw(
+                    Sysno::statmount,
+                    [
+                        scratch.at(REQ_OFFSET),
+                        scratch.at(STATMOUNT_OFFSET),
+                        STATMOUNT_LEN,
+                        0,
+                        0,
+                        0,
+                    ],
+                ))
+                .await
+                .map_err(|e| PerformerFailure(format!("statmount of a listed mount: {e}")))?;
+            let mut head = [0_u8; 4];
+            guest
+                .memory()
+                .read_exact(scratch.addr(STATMOUNT_OFFSET), &mut head)
+                .map_err(|e| PerformerFailure(format!("reading statmount's answer: {e}")))?;
+            let size = (u32::from_le_bytes(head) as usize).clamp(STATMOUNT_HEADER, STATMOUNT_LEN);
+            let mut buf = vec![0_u8; size];
+            guest
+                .memory()
+                .read_exact(scratch.addr(STATMOUNT_OFFSET), &mut buf)
+                .map_err(|e| PerformerFailure(format!("reading statmount's answer: {e}")))?;
+            let mask = le_u64(&buf, 8);
+            let strings = &buf[STATMOUNT_HEADER..];
+            let string = |bit: u64, at: usize| {
+                if mask & bit != 0 {
+                    sm_string(strings, le_u32(&buf, at))
+                } else {
+                    Vec::new()
+                }
+            };
+            if mask & STATMOUNT_MNT_NS_ID != 0 {
+                ns_id = le_u64(&buf, 112);
+            }
+            mounts.push(KernelMount {
+                unique_id: le_u64(&buf, 40),
+                parent_unique_id: le_u64(&buf, 48),
+                classic_id: le_u32(&buf, 56),
+                dev_major: le_u32(&buf, 16),
+                dev_minor: le_u32(&buf, 20),
+                magic: le_u64(&buf, 24),
+                sb_flags: le_u32(&buf, 32),
+                mnt_attr: le_u64(&buf, 64),
+                propagation: le_u64(&buf, 72),
+                peer_group: le_u64(&buf, 80),
+                master: le_u64(&buf, 88),
+                fs_type: string(STATMOUNT_FS_TYPE, 36),
+                root: string(STATMOUNT_MNT_ROOT, 104),
+                mount_point: string(STATMOUNT_MNT_POINT, 108),
+                fs_options: string(STATMOUNT_MNT_OPTS, 4),
+                source: string(STATMOUNT_SB_SOURCE, 124),
+            });
+        }
+        if ns_id == 0 {
+            return Err(PerformerFailure(
+                "statmount reported no mount namespace ID".to_owned(),
+            ));
+        }
+        Ok(KernelTable { ns_id, mounts })
+    }
+
+    /// The kernel's ID of the caller's mount namespace: one `listmount` and
+    /// one `statmount` of its first mount.
+    async fn kernel_ns_id<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+    ) -> Result<u64, PerformerFailure> {
+        let mut req = [0_u8; 24];
+        req[0..4].copy_from_slice(&MNT_ID_REQ_SIZE_VER0.to_le_bytes());
+        req[8..16].copy_from_slice(&LSMT_ROOT.to_le_bytes());
+        guest
+            .memory()
+            .write_exact(scratch.addr_mut(REQ_OFFSET), &req)
+            .map_err(|e| PerformerFailure(format!("staging listmount: {e}")))?;
+        let n = guest
+            .inject_with_retry(raw(
+                Sysno::listmount,
+                [scratch.at(REQ_OFFSET), scratch.at(IDS_OFFSET), 1, 0, 0, 0],
+            ))
+            .await
+            .map_err(|e| PerformerFailure(format!("listmount: {e}")))?;
+        if n != 1 {
+            return Err(PerformerFailure(
+                "listmount listed no mount in the caller's namespace".to_owned(),
+            ));
+        }
+        let mut first = [0_u8; 8];
+        guest
+            .memory()
+            .read_exact(scratch.addr(IDS_OFFSET), &mut first)
+            .map_err(|e| PerformerFailure(format!("reading listmount's answer: {e}")))?;
+        req[8..16].copy_from_slice(&first);
+        req[16..24].copy_from_slice(&STATMOUNT_MNT_NS_ID.to_le_bytes());
+        guest
+            .memory()
+            .write_exact(scratch.addr_mut(REQ_OFFSET), &req)
+            .map_err(|e| PerformerFailure(format!("staging statmount: {e}")))?;
+        guest
+            .inject_with_retry(raw(
+                Sysno::statmount,
+                [
+                    scratch.at(REQ_OFFSET),
+                    scratch.at(STATMOUNT_OFFSET),
+                    STATMOUNT_HEADER,
+                    0,
+                    0,
+                    0,
+                ],
+            ))
+            .await
+            .map_err(|e| PerformerFailure(format!("statmount: {e}")))?;
+        let mut buf = [0_u8; 120];
+        guest
+            .memory()
+            .read_exact(scratch.addr(STATMOUNT_OFFSET), &mut buf)
+            .map_err(|e| PerformerFailure(format!("reading statmount's answer: {e}")))?;
+        Ok(le_u64(&buf, 112))
+    }
+
+    /// Identify one path operand (step D of the brief): `Ok(Err(errno))` is
+    /// Linux's resolution error, which the guest receives.
+    async fn identify<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        path: usize,
+        follow: bool,
+    ) -> Result<Result<WireFact, Errno>, PerformerFailure> {
+        let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+        let mask = STATX_TYPE | STATX_MNT_ID_UNIQUE;
+        match guest
+            .inject_with_retry(raw(
+                Sysno::statx,
+                [
+                    libc::AT_FDCWD as usize,
+                    path,
+                    flags as usize,
+                    mask as usize,
+                    scratch.at(STATX_OFFSET),
+                    0,
+                ],
+            ))
+            .await
+        {
+            Ok(_) => {}
+            Err(errno) => return Ok(Err(errno)),
+        }
+        let mut stx = [0_u8; 256];
+        guest
+            .memory()
+            .read_exact(scratch.addr(STATX_OFFSET), &mut stx)
+            .map_err(|e| PerformerFailure(format!("reading statx's answer: {e}")))?;
+        let returned = le_u32(&stx, 0);
+        if returned & STATX_MNT_ID_UNIQUE == 0 {
+            return Err(PerformerFailure(
+                "the kernel beneath reports no unique mount ID in statx".to_owned(),
+            ));
+        }
+        let attributes = le_u64(&stx, 8);
+        let mode = u32::from(u16::from_le_bytes([stx[28], stx[29]]));
+        let kernel_mount_id = le_u64(&stx, 144);
+        let file_type = WireFileType::from_mode(mode);
+        let is_mount_root = attributes & STATX_ATTR_MOUNT_ROOT != 0;
+        let path_bytes = if is_mount_root {
+            b"/".to_vec()
+        } else {
+            match self.kernel_path(guest, scratch, path, follow, file_type).await? {
+                Ok(bytes) => bytes,
+                Err(errno) => return Ok(Err(errno)),
+            }
+        };
+        Ok(Ok(WireFact {
+            kernel_mount_id,
+            path: path_bytes,
+            file_type,
+            is_mount_root,
+            final_is_symlink: !follow && file_type == WireFileType::Symlink,
+        }))
+    }
+
+    /// The absolute path, from the caller's root, the kernel names for the
+    /// object `path` resolves to: through an `O_PATH` descriptor, by
+    /// `getcwd` after `fchdir` for a directory (no procfs needed; the
+    /// working directory is put back), else by reading its
+    /// `/proc/self/fd` link.
+    async fn kernel_path<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        path: usize,
+        follow: bool,
+        file_type: WireFileType,
+    ) -> Result<Result<Vec<u8>, Errno>, PerformerFailure> {
+        let nofollow = if follow { 0 } else { libc::O_NOFOLLOW };
+        let fd = match guest
+            .inject_with_retry(raw(
+                Sysno::openat,
+                [
+                    libc::AT_FDCWD as usize,
+                    path,
+                    (libc::O_PATH | libc::O_CLOEXEC | nofollow) as usize,
+                    0,
+                    0,
+                    0,
+                ],
+            ))
+            .await
+        {
+            Ok(fd) => fd as usize,
+            Err(errno) => return Ok(Err(errno)),
+        };
+        let result = if file_type == WireFileType::Directory {
+            self.directory_path(guest, scratch, fd).await
+        } else {
+            self.descriptor_link(guest, scratch, fd).await
+        };
+        let _ = guest
+            .inject_with_retry(raw(Sysno::close, [fd, 0, 0, 0, 0, 0]))
+            .await;
+        result.map(Ok)
+    }
+
+    async fn directory_path<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        fd: usize,
+    ) -> Result<Vec<u8>, PerformerFailure> {
+        guest
+            .memory()
+            .write_exact(scratch.addr_mut(NAME_OFFSET), b".\0")
+            .map_err(|e| PerformerFailure(format!("staging a path: {e}")))?;
+        let saved = guest
+            .inject_with_retry(raw(
+                Sysno::openat,
+                [
+                    libc::AT_FDCWD as usize,
+                    scratch.at(NAME_OFFSET),
+                    (libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY) as usize,
+                    0,
+                    0,
+                    0,
+                ],
+            ))
+            .await
+            .map_err(|e| PerformerFailure(format!("saving the working directory: {e}")))?
+            as usize;
+        let walked = async {
+            guest
+                .inject_with_retry(raw(Sysno::fchdir, [fd, 0, 0, 0, 0, 0]))
+                .await
+                .map_err(|e| format!("fchdir to an operand: {e}"))?;
+            let n = guest
+                .inject_with_retry(raw(
+                    Sysno::getcwd,
+                    [scratch.at(PATH_OFFSET), PATH_LEN, 0, 0, 0, 0],
+                ))
+                .await
+                .map_err(|e| format!("getcwd of an operand: {e}"))? as usize;
+            let mut bytes = vec![0_u8; n.saturating_sub(1)];
+            guest
+                .memory()
+                .read_exact(scratch.addr(PATH_OFFSET), &mut bytes)
+                .map_err(|e| format!("reading getcwd's answer: {e}"))?;
+            Ok::<Vec<u8>, String>(bytes)
+        }
+        .await;
+        let restored = guest
+            .inject_with_retry(raw(Sysno::fchdir, [saved, 0, 0, 0, 0, 0]))
+            .await;
+        let _ = guest
+            .inject_with_retry(raw(Sysno::close, [saved, 0, 0, 0, 0, 0]))
+            .await;
+        if let Err(errno) = restored {
+            return Err(PerformerFailure(format!(
+                "could not put the guest's working directory back: {errno}"
+            )));
+        }
+        walked.map_err(PerformerFailure)
+    }
+
+    async fn descriptor_link<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        fd: usize,
+    ) -> Result<Vec<u8>, PerformerFailure> {
+        let name = CString::new(format!("/proc/self/fd/{fd}")).expect("no NUL");
+        guest
+            .memory()
+            .write_exact(scratch.addr_mut(NAME_OFFSET), name.as_bytes_with_nul())
+            .map_err(|e| PerformerFailure(format!("staging a path: {e}")))?;
+        let n = guest
+            .inject_with_retry(raw(
+                Sysno::readlinkat,
+                [
+                    libc::AT_FDCWD as usize,
+                    scratch.at(NAME_OFFSET),
+                    scratch.at(PATH_OFFSET),
+                    PATH_LEN,
+                    0,
+                    0,
+                ],
+            ))
+            .await
+            .map_err(|e| PerformerFailure(format!("reading an operand's descriptor link: {e}")))?
+            as usize;
+        let mut bytes = vec![0_u8; n];
+        guest
+            .memory()
+            .read_exact(scratch.addr(PATH_OFFSET), &mut bytes)
+            .map_err(|e| PerformerFailure(format!("reading readlink's answer: {e}")))?;
+        Ok(bytes)
+    }
+
+    /// Stop the run by name: the model and the kernel disagree, or Detcore's
+    /// own performer failed (step G). Never a guest result.
+    async fn mount_divergence<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        what: &str,
+        detail: &str,
+    ) -> Result<i64, Error> {
+        let message = format!(
+            "[dtid {}] {sysno}: guest-mount model divergence ({what}): {detail}",
+            guest.thread_state().dettid
+        );
+        crate::syscalls::helpers::report_refusal_reason(true, &message);
+        crate::tool_global::report_policy_refusal(guest, message).await;
+        crate::tool_global::unrecoverable_shutdown(
+            guest,
+            detcore_model::HERMIT_POLICY_REFUSAL_EXIT,
+        )
+        .await
+    }
+
+    /// A refusal by name (step M1): one line naming the call, its filesystem
+    /// type and flags, then the unsupported-operation policy: the run stops,
+    /// or with `--allow-unsupported-syscalls` the guest gets `EPERM`.
+    pub(crate) async fn refuse_mount_by_name<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        what: &str,
+        reason: &str,
+    ) -> Result<i64, Error> {
+        let reason = format!("{what} is not supported in a deterministic guest: {reason}");
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!(
+                "[dtid {}] {sysno} refused: {reason}",
+                guest.thread_state().dettid
+            ),
+        );
+        if !self.cfg.panic_on_unsupported_syscalls {
+            crate::tool_global::report_unsupported_syscall(guest, sysno).await;
+        }
+        self.refuse_unserviceable_operation_because(guest, sysno, Errno::EPERM, &reason)
+            .await
+    }
+
+    /// Model-driven handling of one mount-family call (step E): `mount`,
+    /// `umount2`, `pivot_root` and the mount-namespace part of `unshare`.
+    /// `op` carries the guest's arguments; `paths` are the guest's own path
+    /// pointers to identify, each with its follow rule, in the model's
+    /// operand order.
+    pub(crate) async fn guest_mount_transition<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+        op: MountOp,
+        paths: &[(usize, bool)],
+    ) -> Result<i64, Error> {
+        let sysno = call.number();
+        if guest
+            .thread_state()
+            .changed_root
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return self
+                .refuse_mount_by_name(
+                    guest,
+                    sysno,
+                    &op.describe(),
+                    "the caller changed its root with chroot, which the mount model does not track yet",
+                )
+                .await;
+        }
+        let scratch = match self.map_scratch(guest).await {
+            Ok(scratch) => scratch,
+            Err(PerformerFailure(detail)) => {
+                return self
+                    .refuse_mount_by_name(guest, sysno, &op.describe(), &detail)
+                    .await;
+            }
+        };
+        let outcome = self
+            .transition_with_scratch(guest, &scratch, call, &op, paths)
+            .await;
+        self.unmap_scratch(guest, scratch).await;
+        match outcome {
+            Transition::Guest(result) => result,
+            Transition::Refused(reason) => {
+                self.refuse_mount_by_name(guest, sysno, &op.describe(), &reason)
+                    .await
+            }
+            Transition::Diverged(what, detail) => {
+                self.mount_divergence(guest, sysno, what, &detail).await
+            }
+        }
+    }
+
+    async fn transition_with_scratch<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        call: Syscall,
+        op: &MountOp,
+        paths: &[(usize, bool)],
+    ) -> Transition {
+        // Identify first: Linux resolves the operands before it looks at
+        // what the call asks, so a resolution error is the guest's answer
+        // even for a request the model would refuse by name.
+        let mut facts = Vec::with_capacity(paths.len());
+        for (path, follow) in paths {
+            match self.identify(guest, scratch, *path, *follow).await {
+                Ok(Ok(fact)) => facts.push(fact),
+                Ok(Err(errno)) => return Transition::Guest(Err(errno.into())),
+                Err(PerformerFailure(detail)) => return Transition::Refused(detail),
+            }
+        }
+        // Seed the caller's namespace from the kernel at its first
+        // transition (step C).
+        let kernel_ns = match self.kernel_ns_id(guest, scratch).await {
+            Ok(id) => id,
+            Err(PerformerFailure(detail)) => return Transition::Refused(detail),
+        };
+        match crate::tool_global::guest_mounts(guest, MountRpc::Prepare { kernel_ns }).await {
+            MountReply::Prepared { needs_seed: false } => {}
+            MountReply::Prepared { needs_seed: true } => {
+                let table = match self.read_table(guest, scratch).await {
+                    Ok(table) => table,
+                    Err(PerformerFailure(detail)) => return Transition::Refused(detail),
+                };
+                let now = self.mount_clock(guest);
+                match crate::tool_global::guest_mounts(guest, MountRpc::Seed { table, now }).await {
+                    MountReply::Seeded => {}
+                    MountReply::Diverged { detail } => {
+                        return Transition::Diverged("seed", detail);
+                    }
+                    other => return Transition::Diverged("seed", format!("{other:?}")),
+                }
+            }
+            other => return Transition::Diverged("prepare", format!("{other:?}")),
+        }
+        let decision = crate::tool_global::guest_mounts(
+            guest,
+            MountRpc::Decide {
+                op: op.clone(),
+                facts: facts.clone(),
+            },
+        )
+        .await;
+        match decision {
+            MountReply::Admit { effective_data: _ } => {}
+            MountReply::Refuse {
+                errno,
+                reason,
+                unsupported,
+            } => {
+                crate::detlog!(
+                    "[mounts] {} refused by the model: {} (errno {})",
+                    op.describe(),
+                    reason,
+                    errno
+                );
+                return if unsupported {
+                    Transition::Refused(format!("the mount model does not cover it ({reason})"))
+                } else {
+                    Transition::Guest(Err(Errno::new(errno).into()))
+                };
+            }
+            MountReply::Diverged { detail } => return Transition::Diverged("decide", detail),
+            other => return Transition::Diverged("decide", format!("{other:?}")),
+        }
+        crate::detlog!("[mounts] {} admitted", op.describe());
+        // Perform: the guest's own call, as made.
+        let result = guest.inject_with_retry(call).await;
+        let table = match self.read_table(guest, scratch).await {
+            Ok(table) => table,
+            Err(PerformerFailure(detail)) => {
+                return Transition::Diverged("read-back", detail);
+            }
+        };
+        let now = self.mount_clock(guest);
+        let reply = crate::tool_global::guest_mounts(
+            guest,
+            MountRpc::Commit {
+                op: op.clone(),
+                facts,
+                outcome: Outcome {
+                    result: result.map_err(|errno| errno.into_raw()),
+                    table,
+                },
+                now,
+            },
+        )
+        .await;
+        match reply {
+            MountReply::Committed { result, summary } => {
+                crate::detlog!("[mounts] committed {}", summary);
+                Transition::Guest(result.map_err(|errno| Errno::new(errno).into()))
+            }
+            MountReply::Diverged { detail } => Transition::Diverged("commit", detail),
+            other => Transition::Diverged("commit", format!("{other:?}")),
+        }
+    }
+
+    /// The caller's virtual time as a realtime timestamp: the run's epoch
+    /// plus the thread's logical time (the model's `Clock`).
+    fn mount_clock<G: Guest<Self>>(&self, guest: &G) -> (i64, i32) {
+        let logical = guest.thread_state().thread_logical_time.as_nanos();
+        let epoch = self.cfg.epoch.timestamp_nanos_opt().unwrap_or(0);
+        let total = i128::from(epoch) + logical.as_nanos() as i128;
+        let sec = total.div_euclid(1_000_000_000) as i64;
+        let nsec = total.rem_euclid(1_000_000_000) as i32;
+        (sec, nsec)
+    }
+
+    /// The model's rendering of `/proc/<task>/mountinfo` (or `mounts`), when
+    /// the task's mount namespace is modeled (step H).
+    pub(crate) async fn modeled_mount_table<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        task: detcore_model::pid::DetTid,
+        mounts: bool,
+    ) -> Option<Vec<u8>> {
+        match crate::tool_global::guest_mounts(guest, MountRpc::Render { task, mounts }).await {
+            MountReply::Rendered(bytes) => bytes,
+            _ => None,
+        }
+    }
+}
+
+/// How one transition ended.
+enum Transition {
+    /// The guest's result: a Linux errno or the call's value.
+    Guest(Result<i64, Error>),
+    /// A refusal by name.
+    Refused(String),
+    /// A divergence or a performer failure after the call was performed:
+    /// the run stops.
+    Diverged(&'static str, String),
+}
+
+/// `unshare(2)`'s mount-namespace flag.
+pub(crate) const CLONE_NEWNS: u64 = libc::CLONE_NEWNS as u64;
+
+/// Every namespace flag `unshare(2)` takes except `CLONE_NEWNS`: the part
+/// the other-namespace handling decides
+/// (`crate::syscalls::unshare_namespaces`).
+pub(crate) const OTHER_NAMESPACE_FLAGS: u64 = (libc::CLONE_NEWUTS
+    | libc::CLONE_NEWIPC
+    | libc::CLONE_NEWPID
+    | libc::CLONE_NEWNET
+    | libc::CLONE_NEWUSER
+    | libc::CLONE_NEWCGROUP
+    | libc::CLONE_NEWTIME) as u64;
+
+/// The flags an `unshare(CLONE_NEWNS)` may carry beside it here:
+/// `CLONE_FS`, which `CLONE_NEWNS` implies anyway (`ksys_unshare`), and
+/// `CLONE_SYSVSEM`, whose undo list Detcore never fills (System V semaphores
+/// are refused), so unsharing it changes nothing the guest can see.
+const NEWNS_COMPANION_FLAGS: u64 = (libc::CLONE_FS | libc::CLONE_SYSVSEM) as u64;
+
+/// `mount(2)`'s magic in the upper half of old flags (`MS_MGC_VAL`), which
+/// Linux strips (`path_mount`).
+const MS_MGC_MSK: u64 = 0xffff_0000;
+const MS_MGC_VAL: u64 = 0xc0ed_0000;
+
+/// Whether the guest-mount handling owns `sysno`: the mount family Detcore
+/// models, and the new mount API, which answers `ENOSYS` (what a kernel
+/// without it returns, so util-linux falls back to `mount(2)`).
+pub(crate) const fn is_guest_mount_call(sysno: Sysno) -> bool {
+    matches!(
+        sysno,
+        Sysno::mount
+            | Sysno::umount2
+            | Sysno::pivot_root
+            | Sysno::mount_setattr
+            | Sysno::move_mount
+            | Sysno::open_tree
+            | Sysno::open_tree_attr
+            | Sysno::fsopen
+            | Sysno::fsmount
+            | Sysno::fsconfig
+            | Sysno::fspick
+    )
+}
+
+impl<T: RecordOrReplay> Detcore<T> {
+    fn guest_string<G: Guest<Self>>(guest: &G, ptr: usize) -> Result<Option<Vec<u8>>, Errno> {
+        if ptr == 0 {
+            return Ok(None);
+        }
+        let addr = Addr::from_raw(ptr).ok_or(Errno::EFAULT)?;
+        Ok(Some(guest.memory().read_cstring(addr)?.into_bytes()))
+    }
+
+    /// Handle one call [`is_guest_mount_call`] owns, or an `unshare` with
+    /// `CLONE_NEWNS`.
+    pub(crate) async fn handle_guest_mount_call<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+    ) -> Result<i64, Error> {
+        let (sysno, args) = call.into_parts();
+        match sysno {
+            Sysno::mount => {
+                let target = match Self::guest_string(guest, args.arg1) {
+                    Ok(Some(target)) => target,
+                    Ok(None) | Err(_) => return Err(Errno::EFAULT.into()),
+                };
+                let source = Self::guest_string(guest, args.arg0)?;
+                let fstype = Self::guest_string(guest, args.arg2)?;
+                let mut flags = args.arg3 as u64;
+                if flags & MS_MGC_MSK == MS_MGC_VAL {
+                    flags &= !MS_MGC_MSK;
+                }
+                let bind = flags & linux_ns_model::MS_BIND != 0
+                    && flags & linux_ns_model::MS_REMOUNT == 0;
+                let op = MountOp::Mount {
+                    source: source.clone(),
+                    target,
+                    fstype,
+                    flags,
+                };
+                if bind {
+                    // Linux resolves the target first (`path_mount`'s
+                    // caller), then refuses an empty bind source with
+                    // EINVAL (`do_loopback`).
+                    if source.as_deref().is_none_or(<[u8]>::is_empty) {
+                        return Err(Errno::EINVAL.into());
+                    }
+                    self.guest_mount_transition(guest, call, op, &[(args.arg0, true), (args.arg1, true)])
+                        .await
+                } else {
+                    self.guest_mount_transition(guest, call, op, &[(args.arg1, true)])
+                        .await
+                }
+            }
+            Sysno::umount2 => {
+                let target = match Self::guest_string(guest, args.arg0) {
+                    Ok(Some(target)) => target,
+                    Ok(None) | Err(_) => return Err(Errno::EFAULT.into()),
+                };
+                let flags = args.arg1 as u64;
+                let follow = flags & linux_ns_model::UMOUNT_NOFOLLOW == 0;
+                let op = MountOp::Umount { target, flags };
+                self.guest_mount_transition(guest, call, op, &[(args.arg0, follow)])
+                    .await
+            }
+            Sysno::pivot_root => {
+                let new_root = match Self::guest_string(guest, args.arg0) {
+                    Ok(Some(path)) => path,
+                    Ok(None) | Err(_) => return Err(Errno::EFAULT.into()),
+                };
+                let put_old = match Self::guest_string(guest, args.arg1) {
+                    Ok(Some(path)) => path,
+                    Ok(None) | Err(_) => return Err(Errno::EFAULT.into()),
+                };
+                let op = MountOp::PivotRoot { new_root, put_old };
+                self.guest_mount_transition(guest, call, op, &[(args.arg0, true), (args.arg1, true)])
+                    .await
+            }
+            Sysno::unshare => self.handle_unshare_mount_ns(guest, call, args.arg0 as u64).await,
+            // The new mount API: ENOSYS, as a kernel built without it answers
+            // (plan section 2.2), so util-linux falls back to `mount(2)`.
+            _ => Err(Errno::ENOSYS.into()),
+        }
+    }
+
+    /// `unshare(2)` with `CLONE_NEWNS` (step E): the mount namespace through
+    /// the model, the other namespace flags through their own handling
+    /// (`unshare_namespaces`), and one real `unshare` with all the flags,
+    /// as Linux applies them together.
+    async fn handle_unshare_mount_ns<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+        flags: u64,
+    ) -> Result<i64, Error> {
+        use crate::syscall_classification::UnshareAnswer;
+        if crate::syscall_classification::unshare_answer(flags) == UnshareAnswer::Invalid {
+            return Err(Errno::EINVAL.into());
+        }
+        let other = flags & OTHER_NAMESPACE_FLAGS;
+        let rest = flags & !(CLONE_NEWNS | OTHER_NAMESPACE_FLAGS | NEWNS_COMPANION_FLAGS);
+        if rest != 0 {
+            return self
+                .refuse_mount_by_name(
+                    guest,
+                    Sysno::unshare,
+                    &format!("unshare(flags={flags:#x})"),
+                    "unsharing CLONE_NEWNS together with CLONE_FILES, CLONE_THREAD, \
+                     CLONE_SIGHAND or CLONE_VM is not modeled",
+                )
+                .await;
+        }
+        let plan = match crate::syscalls::unshare_namespaces::decide_other_namespaces(guest, other)
+            .await
+        {
+            Ok(plan) => plan,
+            Err(crate::syscalls::unshare_namespaces::OtherNsRefusal::Linux(errno)) => {
+                return Err(errno.into());
+            }
+            Err(crate::syscalls::unshare_namespaces::OtherNsRefusal::Unsupported(reason)) => {
+                return self
+                    .refuse_mount_by_name(
+                        guest,
+                        Sysno::unshare,
+                        &format!("unshare(flags={flags:#x})"),
+                        &reason,
+                    )
+                    .await;
+            }
+        };
+        let result = self
+            .guest_mount_transition(guest, call, MountOp::UnshareMountNs { flags }, &[])
+            .await;
+        let kernel_result = match &result {
+            Ok(value) => Ok(*value),
+            Err(Error::Errno(errno)) => Err(*errno),
+            Err(_) => Err(Errno::EPERM),
+        };
+        crate::syscalls::unshare_namespaces::commit_other_namespaces(guest, plan, kernel_result)
+            .await;
+        result
+    }
+}

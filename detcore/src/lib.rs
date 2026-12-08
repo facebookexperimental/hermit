@@ -62,6 +62,7 @@ mod fd;
 mod fifo_peer;
 mod finalization;
 pub mod guest_log;
+mod guest_mounts;
 mod host_inputs;
 pub mod host_timed_producers;
 mod ignored_signals;
@@ -7963,6 +7964,22 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // state, and is identical across --verify and record/replay. These
                 // are untyped (Syscall::Other) in the pinned Reverie, so dispatch on
                 // the Sysno before the typed match below.
+                // Guest-controlled mounts (plan 2026-11-19-hermit-guest-mounts,
+                // steps M1 and M4b): mount, umount2, pivot_root and an
+                // unshare with CLONE_NEWNS go through the mount model, which
+                // admits, refuses with Linux's errno, or refuses by name; the
+                // new mount API answers ENOSYS. In its own box, allocated only
+                // for these calls (`syscall_hot_path_tests` bounds this
+                // handler's future).
+                SyscallClassification::Determinized
+                    if crate::syscalls::guest_mounts::is_guest_mount_call(call.number())
+                        || (call.number() == Sysno::unshare
+                            && call.into_parts().1.arg0 as u64
+                                & crate::syscalls::guest_mounts::CLONE_NEWNS
+                                != 0) =>
+                {
+                    Box::pin(self.handle_guest_mount_call(guest, call)).await
+                }
                 SyscallClassification::Determinized
                     if is_privileged_admin_refused_syscall(call.number()) =>
                 {
