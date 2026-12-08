@@ -46,6 +46,13 @@
 //! re-enters the blocked hash. Every record a walk decides on is therefore
 //! the request Linux would hold queued, and the waiter whose wait closes the
 //! cycle is the one that gets `EDEADLK`, as in Linux.
+//!
+//! A waiter whose process a committed turn doomed (a granted exit, a
+//! committed SIGKILL, a delivered fatal signal, an exec tearing down its
+//! other threads) is forgotten before each walk
+//! ([`RecordLockWaits::forget_gone`]): Linux's fatal signal wakes it out of
+//! the wait, while Detcore learns its death at a deregistration the host
+//! times.
 
 use std::collections::BTreeMap;
 
@@ -203,6 +210,21 @@ impl RecordLockWaits {
     /// `thread` is gone: its request with it.
     pub fn forget_thread(&mut self, thread: DetTid) {
         if self.waiters.remove(&thread).is_some() {
+            self.forget_unused_stamps();
+        }
+    }
+
+    /// Drop the request of every waiting thread `gone` names other than
+    /// `except`: a thread whose process a committed turn doomed (a granted
+    /// exit, a committed SIGKILL, a delivered fatal signal, an exec's
+    /// teardown of its other threads) is no longer queued in Linux, whose
+    /// fatal signal wakes it out of `wait_event_interruptible`, and its
+    /// deregistration comes at a moment the host chooses.
+    pub fn forget_gone(&mut self, except: DetTid, gone: impl Fn(DetTid) -> bool) {
+        let before = self.waiters.len();
+        self.waiters
+            .retain(|waiter, _| *waiter == except || !gone(*waiter));
+        if self.waiters.len() != before {
             self.forget_unused_stamps();
         }
     }
@@ -468,6 +490,21 @@ mod tests {
         assert_eq!(blocked(&mut waits, 1, 2), Verdict::Waits);
         waits.forget_thread(t(1));
         assert_eq!(blocked(&mut waits, 2, 1), Verdict::Waits);
+    }
+
+    /// A waiter whose process a committed turn doomed is forgotten before a
+    /// walk: a chain through it ends, as Linux's ends at a woken request.
+    #[test]
+    fn a_doomed_waiter_ends_the_chain() {
+        let mut waits = RecordLockWaits::default();
+        assert_eq!(blocked(&mut waits, 1, 2), Verdict::Waits);
+        waits.forget_gone(t(2), |waiter| waiter == t(1));
+        assert_eq!(blocked(&mut waits, 2, 1), Verdict::Waits);
+        // The caller itself is never forgotten.
+        let mut waits = RecordLockWaits::default();
+        assert_eq!(blocked(&mut waits, 1, 2), Verdict::Waits);
+        waits.forget_gone(t(1), |_| true);
+        assert_eq!(blocked(&mut waits, 2, 1), Verdict::Deadlock);
     }
 
     /// Two threads of one process waiting: the walk takes the more recently

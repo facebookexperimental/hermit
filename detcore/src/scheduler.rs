@@ -6800,6 +6800,13 @@ impl Scheduler {
         self.thread_tree.granted_exits.contains(&detpid)
     }
 
+    /// Whether `tid`'s process is doomed by a committed turn
+    /// (`thread_is_doomed`): its waiting record-lock request, if any, is no
+    /// longer one Linux keeps queued (`record_lock_waits`).
+    pub(crate) fn record_lock_waiter_gone(&self, tid: DetTid) -> bool {
+        self.thread_is_doomed(tid)
+    }
+
     /// What blocks `caller`'s waiting POSIX record lock, from the holder
     /// `F_GETLK` named for the same lock in `caller`'s turn
     /// (`record_lock_waits`). `F_GETLK` reports the holder's thread-group id

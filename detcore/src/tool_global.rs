@@ -3983,6 +3983,7 @@ impl GlobalState {
         match op {
             RecordLockWaitOp::Blocked { waiter, holder } => {
                 let blocker = sched.record_lock_blocker(waiter, holder);
+                waits.forget_gone(waiter, |other| sched.record_lock_waiter_gone(other));
                 waits.blocked(waiter, process_of(waiter), blocker)
             }
             RecordLockWaitOp::Ended { waiter, took } => {
