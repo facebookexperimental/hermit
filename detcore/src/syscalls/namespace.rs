@@ -100,6 +100,44 @@ fn canonical_namespace_target(path: &Path) -> Option<&'static [u8]> {
     canonical_namespace_name(namespace)
 }
 
+/// Whose namespace link a `/proc` spelling names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamespaceLinkSubject {
+    /// `/proc/self/ns/<name>`: the calling thread's process, as its
+    /// thread-group leader's links (`/proc/self` names `/proc/<tgid>`).
+    OwnProcess,
+    /// `/proc/thread-self/ns/<name>`: the calling thread's own.
+    OwnThread,
+    /// `/proc/<pid>/ns/<name>` or `/proc/<pid>/task/<tid>/ns/<name>`: the task
+    /// with that number in the container's procfs, Detcore's.
+    Task(i32),
+}
+
+/// The task and the link name of a namespace link spelled `path` (an
+/// absolute path that [`canonical_namespace_target`] recognizes), or `None`
+/// for any other spelling. With a `task/<tid>` component the link is that
+/// task's, whatever the process component says.
+fn namespace_link_subject(path: &Path) -> Option<(NamespaceLinkSubject, &str)> {
+    canonical_namespace_target(path)?;
+    let parts: Vec<&OsStr> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    let subject = |part: &OsStr| match part.to_str()? {
+        "self" => Some(NamespaceLinkSubject::OwnProcess),
+        "thread-self" => Some(NamespaceLinkSubject::OwnThread),
+        number => number.parse().ok().map(NamespaceLinkSubject::Task),
+    };
+    match parts.as_slice() {
+        [_, process, _, name] => Some((subject(process)?, name.to_str()?)),
+        [_, _, _, tid, _, name] => Some((subject(tid)?, name.to_str()?)),
+        _ => None,
+    }
+}
+
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-972): Review proc-fd path alias coverage.
 fn normalized_absolute_parts(path: &Path) -> Option<Vec<&OsStr>> {
@@ -932,6 +970,46 @@ impl<T: RecordOrReplay> Detcore<T> {
             .unwrap_or(result))
     }
 
+    /// The target Detcore shows for the namespace link spelled `path`, or
+    /// `None` for a spelling that names no namespace link. The kinds Detcore
+    /// records (user, UTS, IPC, PID, PID for children, cgroup;
+    /// `scheduler::other_namespaces`) show the subject task's namespace by
+    /// Detcore's number; a children PID namespace without its init yet has
+    /// no target (`ENOENT`, as `pidns_for_children_get` gives none). The
+    /// others (mount, network, time) and every link of a task whose links
+    /// cannot differ from the container's keep the fixed names Detcore always
+    /// showed, so a run that makes no namespace sees exactly those names.
+    async fn namespace_link_target<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        path: &Path,
+    ) -> Option<Result<Vec<u8>, Errno>> {
+        let fixed = canonical_namespace_target(path)?;
+        let Some((subject, name)) = namespace_link_subject(path) else {
+            return Some(Ok(fixed.to_vec()));
+        };
+        let own_thread = guest.thread_state().dettid;
+        let task = match subject {
+            NamespaceLinkSubject::OwnProcess => self.own_detpid(guest),
+            NamespaceLinkSubject::OwnThread => own_thread,
+            NamespaceLinkSubject::Task(number) => crate::types::DetTid::from_raw(number),
+        };
+        // The calling thread's own links can differ from the container's
+        // only once it, or a task it descends from, made or entered a
+        // namespace; another task's are asked of the record.
+        if task == own_thread && !guest.thread_state().namespaces_differ {
+            return Some(Ok(fixed.to_vec()));
+        }
+        let Some(links) = crate::tool_global::namespace_links(guest, task).await else {
+            return Some(Ok(fixed.to_vec()));
+        };
+        match links.target(name) {
+            Some(Some(target)) => Some(Ok(target)),
+            Some(None) => Some(Err(Errno::ENOENT)),
+            None => Some(Ok(fixed.to_vec())),
+        }
+    }
+
     async fn canonicalize_namespace_readlink_result<G>(
         &self,
         guest: &mut G,
@@ -947,8 +1025,11 @@ impl<T: RecordOrReplay> Detcore<T> {
             return Ok(result);
         }
 
-        let target = if let Some(target) = canonical_namespace_target(&path) {
-            target.to_vec()
+        let target = if let Some(target) = self.namespace_link_target(guest, &path).await {
+            match target {
+                Ok(target) => target,
+                Err(errno) => return Err(errno.into()),
+            }
         } else if let Some((subject, fd)) = proc_fd_target(&path) {
             if let Some(subject) = subject {
                 let current_pid = self.guest_visible_own_pid(guest).await?;
@@ -2172,6 +2253,10 @@ impl<T: RecordOrReplay> Detcore<T> {
         if state.nested_pid_namespace
             || state.changed_root.load(std::sync::atomic::Ordering::SeqCst)
             || spelled.as_os_str().len() >= libc::PATH_MAX as usize
+            // A namespace link of a task whose links may differ from the
+            // container's: the kernel's lookup, then the record's target
+            // (`Detcore::namespace_link_target`).
+            || (state.namespaces_differ && canonical_namespace_target(path).is_some())
         {
             return Ok(None);
         }
@@ -2963,6 +3048,34 @@ mod tests {
         assert_eq!(
             canonical_namespace_target(Path::new("/proc/thread-self/ns/pid_for_children")),
             Some(b"pid:[4026531836]".as_slice())
+        );
+    }
+
+    #[test]
+    fn a_namespace_link_names_its_subject_task() {
+        use NamespaceLinkSubject::*;
+        assert_eq!(
+            namespace_link_subject(Path::new("/proc/self/ns/uts")),
+            Some((OwnProcess, "uts"))
+        );
+        assert_eq!(
+            namespace_link_subject(Path::new("/proc/thread-self/ns/pid_for_children")),
+            Some((OwnThread, "pid_for_children"))
+        );
+        assert_eq!(
+            namespace_link_subject(Path::new("/proc/12/ns/ipc")),
+            Some((Task(12), "ipc"))
+        );
+        // A thread's own directory names that thread, whatever the process
+        // component says.
+        assert_eq!(
+            namespace_link_subject(Path::new("/proc/self/task/14/ns/cgroup")),
+            Some((Task(14), "cgroup"))
+        );
+        assert_eq!(namespace_link_subject(Path::new("/proc/self/exe")), None);
+        assert_eq!(
+            namespace_link_subject(Path::new("/proc/self/ns/bogus")),
+            None
         );
     }
 
