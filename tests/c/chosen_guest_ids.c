@@ -60,6 +60,12 @@
  *   the same with CLONE_UNTRACED instead of CLONE_VFORK;
  * - `nested`: `own-tid 1` after unshare(CLONE_NEWPID), so that the array is
  *   two levels short of the guest's own namespace;
+ * - `unshare-set-tid`: after unshare(CLONE_NEWPID), a clone3 without
+ *   CLONE_NEWPID whose set_tid is [1]: the child is the new namespace's init,
+ *   and entry 0 is its ID there;
+ * - `unshare-init-set-tid`: after unshare(CLONE_NEWPID), a fork, whose child
+ *   (the new namespace's init, ID 1 there) makes a clone3 without
+ *   CLONE_NEWPID whose set_tid is [2], an ID in that nested namespace;
  * - `no-caps`: `own-tid 1` with CLONE_NEWUSER too, after the guest gives up
  *   every capability: Linux lets it make the user namespace and choose the
  *   ID inside it;
@@ -308,10 +314,60 @@ static int guest_chosen_lifecycle(int argc, char** argv) {
   return 0;
 }
 
+/* A clone3 without CLONE_NEWPID (a fork) whose set_tid names `id` in the
+ * new task's own namespace, and its outcome after LABEL. */
+static int clone3_with_own_tid(pid_t id, const char* label) {
+  struct clone_args args;
+  memset(&args, 0, sizeof args);
+  args.exit_signal = SIGCHLD;
+  args.set_tid = (uint64_t)(uintptr_t)&id;
+  args.set_tid_size = 1;
+  long child = syscall(SYS_clone3, &args, sizeof args);
+  if (child == 0) {
+    _exit(getpid() == id ? 0 : 1);
+  }
+  if (child < 0) {
+    printf("%s: %s\n", label, strerror(errno));
+    return 0;
+  }
+  int status = 0;
+  waitpid((pid_t)child, &status, 0);
+  printf("%s: created, exit %d\n", label,
+         WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+  return 0;
+}
+
+/* `unshare-set-tid` and `unshare-init-set-tid`, as the usage says. */
+static int unshare_then_set_tid(const char* what) {
+  if (unshare(CLONE_NEWPID) != 0) {
+    printf("unshare: %s\n", strerror(errno));
+    return 1;
+  }
+  if (strcmp(what, "unshare-set-tid") == 0) {
+    return clone3_with_own_tid(1, "clone3 unshare-set-tid");
+  }
+  pid_t init = fork();
+  if (init < 0) {
+    printf("fork: %s\n", strerror(errno));
+    return 1;
+  }
+  if (init == 0) {
+    _exit(clone3_with_own_tid(2, "init's clone3"));
+  }
+  int status = 0;
+  waitpid(init, &status, 0);
+  printf("init: exit %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+  return 0;
+}
+
 /* One call, as the arguments `sighand`, `own-tid N`, `bad-tid` and
  * `bad-size` ask, and its outcome. */
 static int one_call(int argc, char** argv) {
   const char* what = argv[1];
+  if (strcmp(what, "unshare-set-tid") == 0 ||
+      strcmp(what, "unshare-init-set-tid") == 0) {
+    return unshare_then_set_tid(what);
+  }
   if (strcmp(what, "guest-chosen-lifecycle") == 0) {
     return guest_chosen_lifecycle(argc, argv);
   }

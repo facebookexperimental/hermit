@@ -293,7 +293,16 @@ CUSE device (`/dev/fuse`, `/dev/cuse`) or a seccomp user-notification
 listener, whether it opens one, starts with one, or receives one through
 `SCM_RIGHTS` or `pidfd_getfd`: such a guest could be the server another
 guest's exit waits for. Reading plain files on a FUSE filesystem is not
-affected, and `userfaultfd` is supported.
+affected, and `userfaultfd` is supported. The ptrace backend refuses a
+guest that opens or receives such a descriptor too, for its own reason: it
+selects no other guest's turn from a child process's exit until the kernel
+publishes that exit to the parent, which Linux does only after the exit has
+closed the child's descriptors.
+For that reason ptrace also refuses, by name, the exit of a PID namespace's
+init while its namespace still holds a process whose parent, outside the
+namespace, has yet to reap it, since Linux finishes that exit only after
+the reap. A publication that does not arrive within 30 seconds stops the
+run with a `HERMIT_DEADLOCK` report that names the processes.
 
 In-guest LiteInst needs Linux 6.5 or later (`SO_PEERPIDFD`) and refuses to
 start on an older kernel.
