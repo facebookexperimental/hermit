@@ -1,0 +1,6 @@
+b210ef49a7488d8df12c1dfb59236723b1c8efe7c72b82cc1833c2e17c23cda4  base-rootfs.tar
+3caa7abbef0fa30565931031a527418240719601901f39f6944b183f8cad9d38  base.oci.tar
+image-id  38c9eff63920c21fd37ccbae16d529f9c2f37ea8581fc6071236f03828c47c1e
+manifest  sha256:9968375c50e9f7fe21dce9cc95b9cc268a9ebbfb251a6b36edc27e26672244ac
+layer     sha256:b210ef49a7488d8df12c1dfb59236723b1c8efe7c72b82cc1833c2e17c23cda4
+sources   bash-5.1.8-9.el9.x86_64 coreutils-8.32-43.el9.x86_64 glibc-2.34-290.el9.x86_64 ncurses-libs-6.2-12.20210508.el9.x86_64 libselinux-3.6-5.el9.x86_64 libcap-2.48-10.el9.x86_64 pcre2-10.40-7.el9.x86_64 

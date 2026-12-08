@@ -1,0 +1,22 @@
+#!/bin/bash
+# fresh-tally.sh BIN s1|s2 OUTDIR N  -- N fresh, separate `hermit run --strict` runs of the
+# acceptance script (same inputs as accept.sh: --base-env=minimal, pinned NSS altfiles,
+# fresh /run and work tmpfs), in parallel; tallies the RESULT lines.
+set -u
+BIN=$1; WHICH=$2; OUT=$3; N=$4
+TOP=${NC_TOP:-$(cd "$(dirname "$0")/.." && pwd)}
+SAFE=${SAFEHERMIT:-safehermit}
+export TMPDIR=${TMPDIR:-$TOP/tmp}; mkdir -p "$TMPDIR"
+S2_ENV=()
+case $WHICH in s1) SCRIPT=$TOP/scripts/h1-podman-build.sh ;; s2) SCRIPT=$TOP/scripts/h2-podman-run.sh; S2_ENV=(--env NC_SECCOMP=unconfined --env "NC_STORAGE_DRIVER=${NC_STORAGE_DRIVER:-vfs}") ;; esac
+mkdir -p "$OUT"; { sha256sum "$BIN"; (cd $TOP && sha256sum -c inputs/nss/SHA256SUMS); echo "start=$(TZ=America/New_York date)"; uptime; } > "$OUT/meta.txt"
+for i in $(seq 1 "$N"); do
+  ( "$SAFE" --sh-deadline 3600 "$BIN" run --strict --epoch=2026-11-04T21:23:39Z --base-env=minimal \
+      --bind $TOP/inputs/nss/nsswitch.conf:/etc/nsswitch.conf:ro \
+      --mount type=tmpfs,target=/run --mount type=tmpfs,target=/tmp/w ${EXTRA_HERMIT_ARGS:-} "${S2_ENV[@]}" \
+      -- "$SCRIPT" /tmp/w/work ${S2_IMAGE:-} < /dev/null > "$OUT/run$i.out" 2>&1; echo "run$i rc=$?" >> "$OUT/meta.txt" ) &
+done
+wait
+echo "end=$(TZ=America/New_York date)" >> "$OUT/meta.txt"; uptime >> "$OUT/meta.txt"
+echo "rc: $(grep -c 'rc=0' "$OUT/meta.txt")/$N zero"
+grep -h "RESULT" "$OUT"/run*.out | sort | uniq -c

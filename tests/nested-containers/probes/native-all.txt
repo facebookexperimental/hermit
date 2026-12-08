@@ -1,0 +1,20 @@
+STEP uts-unshare rc=0 nested
+STEP uts-outer rc=0 devbig449.atn5.facebook.com
+STEP pid-unshare rc=0 pid=1
+STEP ipc-unshare rc=0 
+STEP cgroup-unshare rc=0 0::/
+STEP mnt-unshare rc=0 
+STEP mnt-rprivate rc=0 ok
+STEP mnt-rslave rc=0 ok
+STEP bind rc=0 hello
+STEP rbind-self rc=0 ok
+STEP bind-ro rc=0 sh: line 1: /tmp/probe/b/new: Read-only file system|readonly
+STEP tmpfs rc=0 t|1
+STEP proc-new rc=0 procok
+STEP umount-busy rc=32 umount: /tmp/probe/c: target is busy.
+STEP umount-detach rc=0 detached
+STEP chroot rc=0 
+STEP pivot-root rc=0 hello
+STEP mountinfo-hostpaths rc=0 75
+STEP ns-links rc=0 mnt:[N] uts:[N] pid:[N] 
+PROBE-DONE

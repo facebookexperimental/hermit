@@ -1,0 +1,71 @@
+# Nested containers under Hermit: prototype acceptance harness
+
+The harness for the 2026-12-08 overnight prototype (branch
+`hermit-bot3/nested-containers-r1`): Hermit (ptrace backend, `--strict`) as the
+root process of `podman build` (stage S1) and `podman run` through conmon and
+crun (stage S2), in the rootful-inside-the-guest form of the 2026-12-04
+isolation report. It is prototype evidence, not a CI suite.
+
+## Layout
+
+- `scripts/s0-make-base.sh`: builds the offline base image inputs from host
+  binaries (bash, a few coreutils, their libraries; all 0:0, fixed mtime) into
+  `inputs/base-rootfs.tar` and `inputs/base.oci.tar`. Re-running it on a host
+  with the same RPM versions reproduces bit-identical files; `inputs/base.sha256`
+  records the digests and RPM versions measured on devbig449.
+- `scripts/h1-podman-build.sh WORKDIR`: S1. Imports the pinned base image into
+  empty private storage and runs `podman build` of a one-step Containerfile
+  (`FROM` + `RUN echo hermit-nested-build > /built.txt`) with vfs storage,
+  `--isolation chroot`, `--network host`, `--security-opt seccomp=unconfined`,
+  the cgroupfs manager and file locks. Prints `s1: RESULT image_id=...`,
+  `manifest_digest=...` and the sha256 of a `podman save` oci-archive.
+- `scripts/h2-podman-run.sh WORKDIR [IMAGE.oci.tar]`: S2. `podman run --rm`
+  through conmon and crun (`--network host --cgroups=disabled`, a devpts mount
+  without gid=5, an output bind), of the given image (the image S1 built) or
+  the base image. It runs inside one guest `unshare --cgroup` and mounts
+  cgroup2 at /sys/fs/cgroup itself (crun requires a cgroup2 there). Storage
+  driver from `NC_STORAGE_DRIVER` (overlay or vfs). Prints
+  `s2: RESULT output_sha256=...`.
+- `scripts/accept.sh BIN s1|s2 OUTDIR [BACKEND]`: one
+  `run --strict --verify --verify-strict --verify-json` run plus two fresh
+  `run --strict` runs, each with a fresh private `/run` and a fresh work tmpfs
+  under the guest's `/tmp`, `--base-env=minimal`, and NSS pinned by a
+  files-only `inputs/nss/nsswitch.conf` bound into Hermit's private `/etc`.
+  `S2_IMAGE` passes an image archive to `h2`.
+- `scripts/fresh-tally.sh BIN s1|s2 OUTDIR N`: N more fresh runs, tallied.
+- `probes/probe-ns.sh`, `probes/run-probe.sh BIN ptrace|kvm OUTDIR`: one
+  namespace/mount operation per Hermit run (so one named refusal does not hide
+  the rest); `probes/native-all.txt` is the native oracle from a rootless
+  fixture.
+- `repro/sigchld_epoll.c`: the minimal reproduction of
+  https://github.com/facebookexperimental/hermit/issues/579.
+
+Every Hermit run goes through `$SAFEHERMIT` (default `safehermit` on PATH).
+
+## Declared input pins
+
+- The guest's environment: `--base-env=minimal` (the scripts also re-exec
+  under `env -i`).
+- NSS: the host's `nsswitch.conf` names nss_altfiles, whose
+  `/usr/lib/passwd` and `/usr/lib/group` the host rewrites in place, by
+  rename, about every 15 minutes. That changes an input mid-run, and a rename
+  over a bind target detaches the bind in every namespace, so the harness pins
+  NSS by binding a files-only `nsswitch.conf` into Hermit's private `/etc`.
+  This holds an input fixed; it relaxes nothing in Hermit.
+- The base image and, for S2, the S1-built image are files pinned by sha256.
+
+## Results measured at hermit 7224039f, reverie d2010d5 (devbig449)
+
+ptrace backend, default log level, no relaxations:
+
+- S1: verify run `bitwise_parity: true`, 504123/504123 INFO records; 15 of 15
+  invocations give image `c0741cbdb7f92964da33fcab142875a22c4ab33b62d254b15571fe08ffe53694`,
+  manifest `sha256:ae6db6af77e934bca1c330ebbe0005f86a91305165282f49ee6468770c24eb24`.
+- S2 of the S1-built image (an S1 run that also exports its archive,
+  sha256 `b160ea52dfda8e6e23b045ac3b616192ce1cb9d400d0b98a9e55a3767a332f81`),
+  overlay storage: verify `bitwise_parity: true`, 205927/205927; 15 of 15 give
+  output sha256 `be1fbd86ae55cd63300e3b8beeca96205d6134ae3f282581a521b8deb6c132d3`,
+  the native fixture's value.
+
+The digests depend on the host's binaries in the base image and on its RPM
+versions; on another host, compare runs with each other, not with these.
