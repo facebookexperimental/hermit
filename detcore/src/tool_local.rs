@@ -7421,9 +7421,20 @@ impl<T> ThreadState<T> {
         use crate::native_exec::NativeExecCutError;
         use crate::native_exec::try_native_exec_lock;
 
-        if self.dettid != binding.dettid
-            || self.detpid != Some(binding.detpid)
-            || self.physical_tid != Some(binding.physical_tid)
+        // The physical thread that runs the exec: where guest thread IDs name
+        // host tasks (`guest_tids_name_host_tasks`: ptrace, in-guest LiteInst),
+        // the guest's own ID is that task's, and no backend ID stands beside
+        // it; otherwise only the backend's own `physical_tid` names it, and a
+        // thread without one binds no physical task.
+        let physical_matches = if crate::procfs_inode::guest_tids_name_host_tasks(
+            &config.backend,
+            self.physical_tid,
+        ) {
+            binding.physical_tid == self.dettid.as_raw()
+        } else {
+            self.physical_tid == Some(binding.physical_tid)
+        };
+        if self.dettid != binding.dettid || self.detpid != Some(binding.detpid) || !physical_matches
         {
             return Err(NativeExecCutError::Identity("ThreadState IDs"));
         }

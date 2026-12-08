@@ -616,6 +616,57 @@ pub(crate) mod tests {
         &mut snapshot.thread
     }
 
+    // Where guest thread IDs name host tasks (ptrace, in-guest LiteInst), a
+    // thread carries no backend physical_tid: its own ID names the task that
+    // runs the exec, and only that task binds.
+    #[test]
+    fn native_exec_direct_id_thread_binds_its_own_id_as_the_physical_task() {
+        let (tool, mut thread, mut binding) = fixture();
+        thread.physical_tid = None;
+        binding.physical_tid = binding.dettid.as_raw();
+        validate_old_native_exec_cut(&tool, &thread, &binding).unwrap();
+        binding.physical_tid = binding.dettid.as_raw() + 1;
+        assert_eq!(
+            validate_old_native_exec_cut(&tool, &thread, &binding).unwrap_err(),
+            NativeExecCutError::Identity("ThreadState IDs")
+        );
+        // A thread whose backend supplies its own physical ID (DBT) binds only
+        // that task, never the one its guest ID would name.
+        thread.physical_tid = Some(4242);
+        binding.physical_tid = binding.dettid.as_raw();
+        assert_ne!(binding.physical_tid, 4242);
+        assert_eq!(
+            validate_old_native_exec_cut(&tool, &thread, &binding).unwrap_err(),
+            NativeExecCutError::Identity("ThreadState IDs")
+        );
+        binding.physical_tid = 4242;
+        validate_old_native_exec_cut(&tool, &thread, &binding).unwrap();
+    }
+
+    // Under a backend that owns process signal control (KVM), guest threads
+    // are not host tasks: a thread without a backend physical_tid binds no
+    // physical task, even one numbered like its guest ID.
+    #[test]
+    fn native_exec_without_direct_ids_binds_only_the_backend_physical_tid() {
+        let (mut tool, mut thread, mut binding) = fixture();
+        tool.cfg.backend.provides_process_signal_control = true;
+        binding.config_digest = native_exec_config_digest(&tool.cfg).unwrap();
+        validate_old_native_exec_cut(&tool, &thread, &binding).unwrap();
+        thread.physical_tid = None;
+        binding.physical_tid = binding.dettid.as_raw();
+        assert_eq!(
+            validate_old_native_exec_cut(&tool, &thread, &binding).unwrap_err(),
+            NativeExecCutError::Identity("ThreadState IDs")
+        );
+        // A backend physical_tid binds only itself.
+        thread.physical_tid = Some(4242);
+        binding.physical_tid = 4243;
+        assert_eq!(
+            validate_old_native_exec_cut(&tool, &thread, &binding).unwrap_err(),
+            NativeExecCutError::Identity("ThreadState IDs")
+        );
+    }
+
     #[test]
     fn native_exec_v2_refuses_v1_before_returning_owned_state() {
         let (tool, mut thread, binding) = fixture();
