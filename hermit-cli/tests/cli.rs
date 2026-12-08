@@ -375,6 +375,7 @@ static PARKED_WAIT_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXEC_WITH_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PIVOT_ROOT_WITHOUT_PROC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXIT_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static CLOSE_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static MEMFD_SEALS_FEXECVE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -3606,6 +3607,11 @@ fn user_ns_fsid_rows_guest() -> &'static Path {
 /// `tests/c/close_range_unshare_rows.c`, built once per test process.
 fn close_range_unshare_rows_guest() -> &'static Path {
     CLOSE_RANGE_UNSHARE_ROWS_GUEST.get_or_init(|| compile_c_guest("close_range_unshare_rows"))
+}
+
+/// `tests/c/close_release_order.c`, built once per test process.
+fn close_release_order_guest() -> &'static Path {
+    CLOSE_RELEASE_ORDER_GUEST.get_or_init(|| compile_c_guest("close_release_order"))
 }
 
 /// `tests/c/setns_rows.c`, built once per test process.
@@ -16470,6 +16476,57 @@ fn run_kvm_an_exit_releases_descriptors_in_linux_order() {
 #[test]
 fn run_ptrace_an_exit_releases_descriptors_in_linux_order() {
     run_exit_release_order("--backend=ptrace");
+}
+
+/// tests/c/close_release_order.c: a child holds the only write ends of three
+/// pipes, whose read ends the parent's epoll watches, and closes them all
+/// with one call: its exit, a close_range(2) (also one from descriptor 0,
+/// holding pipe 0's write end there), or an exec closing them as
+/// close-on-exec (also with pipe 0's write end at descriptor 0). Linux closes
+/// the descriptors upwards but runs each final fput as task work, last in,
+/// first out, so the epoll lists the highest descriptor's pipe first, and
+/// descriptor 0's last: `2 1 0` in every mode. The parent closes its own
+/// write ends before the child acts, so the order is the call's, whatever
+/// the schedule (the reproducer this replaces raced the parent's closes
+/// against the child's, and under Hermit's schedule the parent's single
+/// closes came last, which natively prints `0 1 2` too once the parent's
+/// return from fork is delayed). The guest's native output is checked first;
+/// then each backend's at L2. KVM's Linux provider released close_range's
+/// and exec's descriptors upwards (`0 1 2`) until Reverie 0756fd3.
+fn run_close_release_order(backend: &str) {
+    let guest = close_release_order_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let expected = "exit: ready 2 1 0\n\
+                    close_range: ready 2 1 0\n\
+                    close_range from 0: ready 2 1 0\n\
+                    exec: ready 2 1 0\n\
+                    exec closing 0: ready 2 1 0\n";
+    let native = Command::new(guest)
+        .output()
+        .expect("run close-release-order natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(String::from_utf8_lossy(&native.stdout), expected, "native");
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        run_l2_shell_script(backend, &format!("{guest}; echo rc=$?")),
+        format!("{expected}rc=0\n"),
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_one_calls_closes_release_descriptors_in_linux_order() {
+    if kvm_unavailable("run_kvm_one_calls_closes_release_descriptors_in_linux_order") {
+        eprintln!("skipping the KVM close release order case: /dev/kvm is unavailable");
+        return;
+    }
+    run_close_release_order("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_one_calls_closes_release_descriptors_in_linux_order() {
+    run_close_release_order("--backend=ptrace");
 }
 
 /// tests/c/memfd_seals_fexecve.c: memfd seals (F_ADD_SEALS, F_GET_SEALS,
