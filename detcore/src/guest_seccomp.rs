@@ -49,11 +49,14 @@
 //!
 //! What is not modelled here, and how the guest learns it:
 //! - `SECCOMP_SET_MODE_STRICT` is refused by name; so is a filter that asks
-//!   for a user-notification listener (`SECCOMP_FILTER_FLAG_NEW_LISTENER`);
+//!   for a user-notification listener (`SECCOMP_FILTER_FLAG_NEW_LISTENER`),
+//!   though `SECCOMP_GET_NOTIF_SIZES` answers as Linux does;
 //! - the `SECCOMP_RET_TRAP`, `SECCOMP_RET_KILL_THREAD` and
 //!   `SECCOMP_RET_KILL_PROCESS` verdicts are refused by name when a filter
 //!   returns them for a call (Detcore does not yet raise seccomp's SIGSYS),
-//!   and `SECCOMP_GET_ACTION_AVAIL` does not offer them;
+//!   and `SECCOMP_GET_ACTION_AVAIL` does not offer them, nor
+//!   `SECCOMP_RET_USER_NOTIF`, where Linux offers all four: a named
+//!   divergence, which changes the fallback libseccomp takes;
 //! - an `rt_sigreturn` never reaches the syscall callback on any backend, so
 //!   a filter must allow it: one whose verdict for it is not `ALLOW` or
 //!   `LOG`, or depends on its arguments, is refused by name at installation
@@ -73,6 +76,7 @@ use reverie::Error;
 use reverie::Guest;
 use reverie::syscalls;
 use reverie::syscalls::Addr;
+use reverie::syscalls::AddrMut;
 use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::Sysno;
 use serde::Deserialize;
@@ -136,6 +140,10 @@ const MAX_INSNS_PER_PATH: usize = (1 << 18) / 8;
 const BPF_MEMWORDS: u32 = 16;
 /// `sizeof(struct seccomp_data)`.
 const SECCOMP_DATA_SIZE: u32 = 64;
+/// `sizeof(struct seccomp_notif)`: id, pid, flags and a `seccomp_data`.
+const SECCOMP_NOTIF_SIZE: u16 = 80;
+/// `sizeof(struct seccomp_notif_resp)`: id, val, error and flags.
+const SECCOMP_NOTIF_RESP_SIZE: u16 = 24;
 
 /// The architecture a syscall of this build's guests is made under
 /// (`syscall_get_arch`): `AUDIT_ARCH_X86_64` or `AUDIT_ARCH_AARCH64`.
@@ -1090,9 +1098,24 @@ impl<T: RecordOrReplay> Detcore<T> {
                     Err(Errno::EOPNOTSUPP.into())
                 }
             }
-            // No listener can exist (`SECCOMP_FILTER_FLAG_NEW_LISTENER` is
-            // refused), so the notification sizes are not offered either.
-            _ => Err(Errno::EOPNOTSUPP.into()),
+            // seccomp_get_notif_sizes (seccomp.c:2049) answers whether or not
+            // a listener could exist: the sizes of struct seccomp_notif,
+            // seccomp_notif_resp and seccomp_data, as three u16s.
+            _ => {
+                let mut sizes = [0_u8; 6];
+                sizes[0..2].copy_from_slice(&SECCOMP_NOTIF_SIZE.to_ne_bytes());
+                sizes[2..4].copy_from_slice(&SECCOMP_NOTIF_RESP_SIZE.to_ne_bytes());
+                sizes[4..6].copy_from_slice(&(SECCOMP_DATA_SIZE as u16).to_ne_bytes());
+                let address = usize::try_from(args.unwrap_or(0))
+                    .ok()
+                    .and_then(AddrMut::<u8>::from_raw)
+                    .ok_or(Errno::EFAULT)?;
+                guest
+                    .memory()
+                    .write_exact(address, &sizes)
+                    .map_err(|_| Errno::EFAULT)?;
+                Ok(0)
+            }
         }
     }
 
@@ -1285,7 +1308,28 @@ impl<T: RecordOrReplay> Detcore<T> {
                 Ok(0)
             }
             Err(InstallError::Errno(errno)) => Err(errno.into()),
-            Err(InstallError::Unsynchronizable(tid)) => Ok(i64::from(tid.as_raw())),
+            // task_pid_vnr: the thread's ID in the caller's PID namespace,
+            // which its own gettid returns there; a thread the namespace
+            // cannot see is ESRCH, as `seccomp_can_sync_threads` falls back
+            // when that ID is 0.
+            Err(InstallError::Unsynchronizable(tid)) => {
+                match crate::tool_global::local_pid(guest, tid).await {
+                    Ok(Some(pid)) => Ok(i64::from(pid)),
+                    Ok(None) => Err(Errno::ESRCH.into()),
+                    Err(reason) => {
+                        self.refuse_guest_seccomp(
+                            guest,
+                            sysno,
+                            Errno::ESRCH,
+                            &format!(
+                                "a failed SECCOMP_FILTER_FLAG_TSYNC names thread {tid}, whose ID \
+                                 in the caller's PID namespace Detcore cannot tell: {reason}"
+                            ),
+                        )
+                        .await
+                    }
+                }
+            }
         }
     }
 
@@ -1909,6 +1953,23 @@ mod tests {
             Err(Errno::EFAULT)
         );
         assert_eq!(seccomp_precheck(4, 0, true), Err(Errno::EINVAL));
+    }
+
+    /// The sizes `SECCOMP_GET_NOTIF_SIZES` reports are the UAPI structures'.
+    #[test]
+    fn notification_sizes_are_the_uapi_structures() {
+        assert_eq!(
+            usize::from(SECCOMP_NOTIF_SIZE),
+            std::mem::size_of::<libc::seccomp_notif>()
+        );
+        assert_eq!(
+            usize::from(SECCOMP_NOTIF_RESP_SIZE),
+            std::mem::size_of::<libc::seccomp_notif_resp>()
+        );
+        assert_eq!(
+            SECCOMP_DATA_SIZE as usize,
+            std::mem::size_of::<libc::seccomp_data>()
+        );
     }
 
     #[test]
