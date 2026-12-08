@@ -77964,6 +77964,82 @@ fn a_blocking_fifo_open_waits_for_its_peer_without_holding_the_turn() {
     );
 }
 
+static FIFO_RDWR_READ_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// The guest of [`a_fifo_read_beside_its_writer_thread_returns_its_bytes`].
+fn fifo_rdwr_read_guest() -> &'static Path {
+    FIFO_RDWR_READ_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("fifo-rdwr-read");
+        fs::create_dir_all(&build_root).expect("failed to create fifo-rdwr-read directory");
+        let guest = build_root.join("fifo_rdwr_read");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(repository.join("tests/c/fifo_rdwr_read.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile fifo-rdwr-read guest");
+        assert!(
+            output.status.success(),
+            "fifo-rdwr-read guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+/// A thread's blocking read of a FIFO its process opened `O_RDWR` returns the
+/// four bytes another thread writes 100 ms later, natively and under
+/// `hermit run --strict` (https://github.com/facebookexperimental/hermit/issues/585).
+/// On Linux an `O_RDWR` open of a FIFO never waits for a peer (fs/pipe.c
+/// `fifo_open`), and the read waits on the pipe until the write fills it
+/// (`pipe_read`, `pipe_write`). Under Hermit the reader enters `read` while the
+/// writer is still stopped in `clone3`, which never runs again: the run makes
+/// no progress until a wall bound ends it. The FIFO is made in a directory
+/// private to this test. The Hermit run has a CPU-time budget for its work and
+/// a wall backstop only for a hang that burns no CPU. Ignored until #585 is
+/// fixed; the fix removes the ignore in the same change.
+#[test]
+#[ignore = "hermit#585: a thread's blocking read of a FIFO its process opened O_RDWR holds the turn, so the writer thread never runs and the run hangs until the wall backstop (https://github.com/facebookexperimental/hermit/issues/585)"]
+fn a_fifo_read_beside_its_writer_thread_returns_its_bytes() {
+    let guest = fifo_rdwr_read_guest();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let native = Command::new(guest)
+        .arg(directory.path().join("native.fifo"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run the fifo-rdwr-read guest natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), "read 4\n", "native");
+    let fifo = directory.path().join("hermit.fifo");
+    let mut command = hermit_command(&[
+        "run",
+        "--strict",
+        "--",
+        guest.to_str().expect("guest path is UTF-8"),
+        fifo.to_str().expect("FIFO path is UTF-8"),
+    ]);
+    let evidence = directory.path().join("hermit");
+    let status = kvm_cancellation::bounded_command_with_budgets(
+        &mut command,
+        &evidence,
+        Duration::from_secs(30),
+        Duration::from_secs(120),
+        "fifo-rdwr-read CPU budget",
+    );
+    let out = fs::read_to_string(evidence.join("stdout")).unwrap_or_default();
+    let err = fs::read_to_string(evidence.join("stderr")).unwrap_or_default();
+    assert!(
+        status.success(),
+        "{status:?}\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    assert_eq!(out, "read 4\n", "stderr:\n{err}");
+}
+
 /// The waiting opens of `a_blocking_fifo_open_waits_for_its_peer_without_holding_the_turn`
 /// whose number is not yet published, the exclusive open and the open beside
 /// a sleeping writer, split from it so that each test fits nextest's

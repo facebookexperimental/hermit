@@ -775,6 +775,12 @@
       "why": "tests/c/fifo_peer.c is owned by hermit-cli/tests/cli.rs: The Rust CLI integration test runs this guest with a FIFO shared by two guest threads or processes, under strict verification and chaos seeds, and with a FIFO whose other end the test process itself holds as the host peer, and runs its wake-* modes for --pipe-wake-latency (hermit-cli/tests/sabre_examples.rs runs the exec'd ones on SaBRe too); it remains a guest fixture because a generic manifest cannot provide that host-side FIFO end or assert from the log that a host-peer FIFO is not polled."
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/fifo_rdwr_read.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/fifo_rdwr_read.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration test a_fifo_read_beside_its_writer_thread_returns_its_bytes compiles this guest, whose thread reads a FIFO its process opened O_RDWR while another thread writes it 100 ms later, and requires the native line \"read 4\" natively and under hermit run --strict; it is ignored until https://github.com/facebookexperimental/hermit/issues/585 is fixed."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/file_backed_mmap.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
