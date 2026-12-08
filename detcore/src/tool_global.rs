@@ -4500,6 +4500,20 @@ impl GlobalState {
                 .flock_teardown_pending(&processes);
             return (None, R::FlockTeardownPending(pending));
         }
+        // Whether the host teardown of any exit the scheduler granted is still
+        // to be reported, asked by a waiting record lock's try
+        // (`Detcore::record_lock_attempt`): answered here for the same reason
+        // as the flock query above. The two locks are taken one after the
+        // other, never together.
+        if let GlobalRequest::ExitTeardownsPending = request {
+            let granted = self.sched.lock().unwrap().granted_exit_processes();
+            let pending = self
+                .lock_ledger
+                .lock()
+                .unwrap()
+                .flock_teardown_pending(&granted);
+            return (None, R::ExitTeardownsPending(pending));
+        }
         // A SIGALRM ledger control message: like the messages above, it
         // carries no logical time and its answer carries none back. It reads
         // or records ledger state, which changes only at scheduler commits,
@@ -6784,6 +6798,9 @@ impl GlobalState {
             }
             GlobalRequest::FlockTeardownPending(_) => {
                 unreachable!("a flock teardown query is answered before clock accounting")
+            }
+            GlobalRequest::ExitTeardownsPending => {
+                unreachable!("an exit teardown query is answered before clock accounting")
             }
             GlobalRequest::FlockHeldBy(open_file) => {
                 let sched = self.lock_rpc_scheduler(false).await;
@@ -9261,8 +9278,10 @@ pub enum SignalScope {
 /// (`RequestNamespacePort`, `AddNamespaceUsedPort`, `OwnNetNamespace`) and
 /// `net_namespace` on the shared open-file model's open file description. 71
 /// adds `RecordProcfsInstance` and `ProcfsInstanceTask`, the PID namespace a
-/// guest-mounted procfs instance numbers tasks in. 71 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 71;
+/// guest-mounted procfs instance numbers tasks in. 72 adds
+/// `ExitTeardownsPending`, which a waiting record lock's try asks before it
+/// is made. 72 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 72;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10389,6 +10408,12 @@ pub enum GlobalRequest {
     /// The task the procfs instance on this raw device shows as this pid
     /// (`PidNamespaces::resolve_in_procfs`). Appended last.
     ProcfsInstanceTask(u64, i32),
+    /// Whether the host teardown of a process whose exit the scheduler
+    /// granted is still to be reported (`Scheduler::granted_exit_processes`,
+    /// `procfs::locks::LockLedger::flock_teardown_pending`), asked by a
+    /// waiting record lock's try (`Detcore::record_lock_attempt`). Appended
+    /// last.
+    ExitTeardownsPending,
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10873,6 +10898,8 @@ pub enum GlobalResponse {
     /// The answer to `GlobalRequest::ProcfsInstanceTask`: `None` when the
     /// instance's namespace has no task with that pid. Appended last.
     ProcfsInstanceTask(Option<DetTid>),
+    /// The answer to `GlobalRequest::ExitTeardownsPending`. Appended last.
+    ExitTeardownsPending(bool),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -15184,6 +15211,24 @@ where
         .1
     {
         GlobalResponse::FlockTeardownPending(pending) => pending,
+        _ => unreachable!(),
+    }
+}
+
+/// Whether the host teardown of a process whose exit the scheduler granted
+/// is still to be reported (`GlobalRequest::ExitTeardownsPending`). The query
+/// carries no logical time, so how often host timing makes a waiter ask
+/// changes no guest time.
+pub(crate) async fn exit_teardowns_pending<G, T>(guest: &mut G) -> bool
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::ExitTeardownsPending)
+        .await
+        .1
+    {
+        GlobalResponse::ExitTeardownsPending(pending) => pending,
         _ => unreachable!(),
     }
 }

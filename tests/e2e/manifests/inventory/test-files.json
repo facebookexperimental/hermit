@@ -2480,6 +2480,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/record_lock_wait.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/record_lock_wait.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_signal compiles this guest, whose processes contend for one record lock with F_SETLKW (a child waiting on its parent's lock released after a sleep, a parent waiting on a lock its child releases by exiting, a child whose SIGALRM handler lacks SA_RESTART, and one with SA_RESTART), and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/record_replay_accept_copyout.c",
       "runner": "hermit-cli/tests/record_replay.rs",
       "why": "tests/c/record_replay_accept_copyout.c is owned by hermit-cli/tests/record_replay.rs: The record/replay integration suite compiles this workload and checks that accept4 copies the peer address and its length out as Linux does, under record and under replay, for sixteen buffer placements next to unmapped, read-only, write-only and inaccessible pages or on a guest stack with little room below it, and for an address capacity another thread sets while the accept waits; each expected line is what the guest prints natively."
@@ -5491,6 +5497,12 @@
       "why": "tests/nested-containers/README.md is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It documents the prototype harness, its declared input pins and the results measured at the prototype head; it is documentation, not an executable workload."
     },
     {
+      "disposition": "special-driver",
+      "path": "tests/nested-containers/guests/overlay-temp-names.py",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/guests/overlay-temp-names.py is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): A root guest script that mounts, whiteouts through, unmounts and lists three overlays in turn, run by hand through scripts/guest-l2.sh at L2; it needs root in Hermit's container and the kernel's overlayfs, so it is orchestration over mount(2) rather than one manifest guest."
+    },
+    {
       "disposition": "support-data",
       "path": "tests/nested-containers/inputs/base.sha256",
       "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
@@ -5549,6 +5561,12 @@
       "path": "tests/nested-containers/scripts/fresh-tally.sh",
       "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
       "why": "tests/nested-containers/scripts/fresh-tally.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It runs N fresh strict runs of the S1 or S2 guest and tallies their digests; orchestration, not a guest."
+    },
+    {
+      "disposition": "special-driver",
+      "path": "tests/nested-containers/scripts/guest-l2.sh",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/scripts/guest-l2.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It runs one guest through safehermit as one strict verify run and one info-level run and prints the guest's output and the verify verdict; orchestration, not a guest."
     },
     {
       "disposition": "special-driver",

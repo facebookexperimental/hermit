@@ -2637,6 +2637,26 @@ impl TimeoutableSyscall for reverie::syscalls::RtSigtimedwait {
     }
 }
 
+/// The nonblocking form of a waiting record-lock command: the same lock,
+/// without the wait. Any other command is returned as it is.
+pub(crate) fn record_lock_nonblocking(
+    cmd: reverie::syscalls::FcntlCmd<'_>,
+) -> reverie::syscalls::FcntlCmd<'_> {
+    use reverie::syscalls::FcntlCmd;
+    match cmd {
+        FcntlCmd::F_SETLKW(lock) => FcntlCmd::F_SETLK(lock),
+        FcntlCmd::F_SETLKW64(lock) => FcntlCmd::F_SETLK64(lock),
+        FcntlCmd::F_OFD_SETLKW(lock) => FcntlCmd::F_OFD_SETLK(lock),
+        other => other,
+    }
+}
+
+/// Whether a nonblocking record-lock try's answer means the waiting form
+/// would wait: a conflicting lock, `EAGAIN` or `EACCES` (`fcntl_setlk`).
+pub(crate) fn record_lock_would_wait(res: Result<i64, Errno>) -> bool {
+    matches!(res, Err(Errno::EAGAIN) | Err(Errno::EACCES))
+}
+
 /// While the read syscall is quite general, this nonblocking capacity is used
 /// ONLY for sockets and pipes.
 #[async_trait]
@@ -8260,6 +8280,41 @@ pub(crate) fn fd_at_or_above_nofile(fd: i32, limit: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A waiting record lock's try is the same lock without the wait, and it
+    /// waits on just the answers `fcntl_setlk` gives for a conflicting lock.
+    #[test]
+    fn a_waiting_record_lock_tries_the_same_lock_without_the_wait() {
+        use reverie::syscalls::FcntlCmd;
+        let lock = Addr::<libc::flock>::from_raw(0x1000);
+        let lock64 = Addr::<libc::flock64>::from_raw(0x2000);
+        assert_eq!(
+            record_lock_nonblocking(FcntlCmd::F_SETLKW(lock)),
+            FcntlCmd::F_SETLK(lock)
+        );
+        assert_eq!(
+            record_lock_nonblocking(FcntlCmd::F_SETLKW64(lock64)),
+            FcntlCmd::F_SETLK64(lock64)
+        );
+        assert_eq!(
+            record_lock_nonblocking(FcntlCmd::F_OFD_SETLKW(lock)),
+            FcntlCmd::F_OFD_SETLK(lock)
+        );
+        assert_eq!(
+            record_lock_nonblocking(FcntlCmd::F_SETLK(lock)),
+            FcntlCmd::F_SETLK(lock)
+        );
+        assert_eq!(
+            record_lock_nonblocking(FcntlCmd::F_GETFL),
+            FcntlCmd::F_GETFL
+        );
+        assert!(record_lock_would_wait(Err(Errno::EAGAIN)));
+        assert!(record_lock_would_wait(Err(Errno::EACCES)));
+        assert!(!record_lock_would_wait(Ok(0)));
+        assert!(!record_lock_would_wait(Err(Errno::EDEADLK)));
+        assert!(!record_lock_would_wait(Err(Errno::EBADF)));
+        assert!(!record_lock_would_wait(Err(Errno::ERESTARTSYS)));
+    }
 
     /// The backend drops a handler when its thread dies during a wait, and
     /// the shield with it: that must not panic, though the mask was never put

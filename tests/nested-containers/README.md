@@ -39,6 +39,16 @@ isolation report. It is prototype evidence, not a CI suite.
   fixture.
 - `repro/sigchld_epoll.c`: the minimal reproduction of
   https://github.com/facebookexperimental/hermit/issues/579.
+- `scripts/guest-l2.sh BIN OUTDIR GUEST [ARGS...]`: one guest, as one
+  `run --strict --verify --verify-strict --verify-json` run and one
+  `--log info` run, each with a fresh work tmpfs at the guest's `/tmp/w`.
+- `guests/overlay-temp-names.py /tmp/w`: three overlays in turn, each
+  mounted, a lower file removed through it (a whiteout), unmounted with
+  umount2, and its `<workdir>/work` listed; the second overlay's work
+  directory is named `w,x y`, which the kernel shows octal-escaped in the
+  mount's options. Under Hermit the listings show `#80000000`, `#80000001`
+  and `#80000002` (the run's one sequence of overlay temporary names);
+  natively they show the host counter's names.
 
 Every Hermit run goes through `$SAFEHERMIT` (default `safehermit` on PATH).
 
@@ -66,6 +76,11 @@ ptrace backend, default log level, no relaxations:
   overlay storage: verify `bitwise_parity: true`, 205927/205927; 15 of 15 give
   output sha256 `be1fbd86ae55cd63300e3b8beeca96205d6134ae3f282581a521b8deb6c132d3`,
   the native fixture's value.
+
+At hermit 1679601f (same host, ptrace backend, default log level, no
+relaxations), `scripts/guest-l2.sh BIN OUT guests/overlay-temp-names.py /tmp/w`
+gives verify `bitwise_parity: true`, 2374/2374 INFO records, and the listings
+above.
 
 The digests depend on the host's binaries in the base image and on its RPM
 versions; on another host, compare runs with each other, not with these.

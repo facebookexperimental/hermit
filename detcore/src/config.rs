@@ -519,6 +519,12 @@ mod tests {
         // namespace numbers tasks in (step X1c). A build at 70 and this one
         // refuse each other. after(70); digest computed at this head.
         (71, "02d04233f754a086", "878bf500cb907b38"),
+        // Adds `ExitTeardownsPending` and its response: a waiting record
+        // lock's try lets the host finish every exit the schedule granted
+        // (nested-containers, the review of the F_SETLKW polling). A build at
+        // 71 and this one refuse each other. after(71); digest computed at
+        // this head.
+        (72, "c71cd84b9073f559", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
