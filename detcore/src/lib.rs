@@ -7771,6 +7771,11 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 }
                 _ if rendered_procfs_answer.is_some() => rendered_procfs_answer.expect("checked"),
                 SyscallClassification::PassThrough if call.number() == Sysno::chroot => {
+                    // The new root, identified from the old one before the
+                    // call, so the mount model can resolve the task's later
+                    // mount-family calls from it.
+                    let (_, args) = call.into_parts();
+                    let root = Box::pin(self.identify_chroot_root(guest, args.arg0 as usize)).await;
                     let result = self.passthrough(guest, call).await;
                     if result.is_ok() {
                         guest
@@ -7780,6 +7785,11 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                         // Another process's view of this one's mount table
                         // follows its root (`Detcore::rendered_procfs_at`).
                         crate::tool_global::mark_changed_root(guest).await;
+                        crate::tool_global::guest_mounts(
+                            guest,
+                            crate::guest_mounts::MountRpc::Chroot { root },
+                        )
+                        .await;
                     }
                     result
                 }

@@ -449,6 +449,15 @@ pub enum MountRpc {
         /// The reading.
         table: KernelTable,
     },
+    /// Appended last, so the earlier variants keep their wire tags. The
+    /// sender's `chroot` succeeded: its new root, identified before the call
+    /// (from its old root), or `None` when that could not be done; a root
+    /// the model cannot place keeps the task's mount-family calls refused by
+    /// name.
+    Chroot {
+        /// The new root, as the performer identifies an operand.
+        root: Option<WireFact>,
+    },
 }
 
 /// Answers to [`MountRpc`].
@@ -458,6 +467,11 @@ pub enum MountReply {
     Prepared {
         /// Whether a seed is needed first.
         needs_seed: bool,
+        /// The kernel's ID of the mount to list the namespace from, for a
+        /// caller whose root `chroot` moved below its namespace's root:
+        /// `listmount` from that caller's own root sees only the mounts
+        /// below it. `None`: from the caller's root (`LSMT_ROOT`).
+        list_from: Option<u64>,
     },
     /// [`MountRpc::Seed`] succeeded; nothing to report.
     Seeded,
@@ -768,9 +782,14 @@ pub(crate) struct GuestMountState {
     root_parent: BTreeMap<nsm::NsId, u64>,
     /// The device shown for each superblock, from the run's device pool.
     presented_dev: BTreeMap<nsm::SbId, (u32, u32)>,
-    /// Tasks whose root `chroot` changed: their root is not tracked as a
-    /// model location yet, so their mount-family calls are refused by name.
+    /// Tasks whose root `chroot` changed to a place the model could not
+    /// locate (identified before the model held the namespace, or not at
+    /// all): their mount-family calls are refused by name.
     chrooted: std::collections::BTreeSet<nsm::TaskKey>,
+    /// The root of each task whose root `chroot` moved, as a model location
+    /// (the call's operand, identified from the task's old root). Every
+    /// other task's root is its namespace's root.
+    roots: BTreeMap<nsm::TaskKey, nsm::PathInNs>,
     /// The static view's mount-point prefix rewrites
     /// (`StaticView::mountpoint_rewrites`), kept from the first seed.
     mountpoint_rewrites: Vec<(Vec<u8>, Vec<u8>)>,
@@ -819,15 +838,41 @@ impl GuestMountState {
             .or(self.default_ns)
     }
 
-    /// The caller's context, in model terms. Its root and working directory
-    /// are its namespace's root: a root changed by `chroot` is not tracked
-    /// yet, and a caller with a changed root is refused by name before it
-    /// gets here.
+    /// The root `chroot` gave `task`, when it is not its namespace's root
+    /// (a root the model places on a mount of another namespace, as after an
+    /// unshare, is not followed and counts as unplaced: `None`, and the
+    /// caller is refused by name in `prepare`).
+    fn moved_root(&self, task: DetTid, ns: nsm::NsId) -> Option<&nsm::PathInNs> {
+        let root = self.roots.get(&Self::task_key(task))?;
+        let at_namespace_root =
+            Some(root.mount) == self.model.namespace_root(ns) && root.below_root.is_empty();
+        (!at_namespace_root).then_some(root)
+    }
+
+    /// Whether `task`'s root is a model location in `ns`: its namespace's
+    /// root, or a root `chroot` gave it on a mount of `ns`.
+    fn root_placed(&self, task: DetTid, ns: nsm::NsId) -> bool {
+        let key = Self::task_key(task);
+        if self.chrooted.contains(&key) {
+            return false;
+        }
+        match self.roots.get(&key) {
+            None => true,
+            Some(root) => self.model.mount(root.mount).is_some_and(|m| m.ns == ns),
+        }
+    }
+
+    /// The caller's context, in model terms. Its root is its namespace's
+    /// root, or the one `chroot` gave it (`roots`); its working directory,
+    /// which the performer's operands never need (they arrive identified
+    /// from the root), is taken to be its root.
     fn caller(&self, task: DetTid, ns: nsm::NsId) -> Option<nsm::CallerContext> {
-        let root_mount = self.model.namespace_root(ns)?;
-        let root = nsm::PathInNs {
-            mount: root_mount,
-            below_root: Vec::new(),
+        let root = match self.moved_root(task, ns) {
+            Some(root) => root.clone(),
+            None => nsm::PathInNs {
+                mount: self.model.namespace_root(ns)?,
+                below_root: Vec::new(),
+            },
         };
         Some(nsm::CallerContext {
             task: Self::task_key(task),
@@ -852,16 +897,7 @@ impl GuestMountState {
         presentation: &DetPresentation,
     ) -> MountReply {
         match rpc {
-            MountRpc::Prepare { kernel_ns } => match self.ns_by_kernel.get(&kernel_ns) {
-                Some(ns) => {
-                    let key = Self::task_key(task);
-                    if self.ns_of(task) != Some(*ns) {
-                        self.model.register_task(key, *ns);
-                    }
-                    MountReply::Prepared { needs_seed: false }
-                }
-                None => MountReply::Prepared { needs_seed: true },
-            },
+            MountRpc::Prepare { kernel_ns } => self.prepare(task, kernel_ns),
             MountRpc::Seed { table, now } => {
                 match self.seed(task, &table, now, numbering, devices, view) {
                     Ok(()) => MountReply::Seeded,
@@ -886,6 +922,93 @@ impl GuestMountState {
                 presentation,
             ),
             MountRpc::Render { task, mounts } => MountReply::Rendered(self.render(task, mounts)),
+            MountRpc::Chroot { root } => {
+                self.chroot(task, root.as_ref());
+                MountReply::Seeded
+            }
+        }
+    }
+
+    /// Place the caller in the namespace the kernel numbers `kernel_ns`
+    /// (its first call there needs a seed), and say where to list it from.
+    /// A caller whose root `chroot` moved somewhere the model cannot place
+    /// is refused by name here, before any reading: a seed or a check
+    /// against the model needs the namespace listed from its root.
+    fn prepare(&mut self, task: DetTid, kernel_ns: u64) -> MountReply {
+        let refuse_unplaced = || MountReply::Refuse {
+            errno: libc::EPERM,
+            reason: "the caller changed its root with chroot to a place the mount model does \
+                     not hold"
+                .to_owned(),
+            unsupported: true,
+        };
+        let Some(ns) = self.ns_by_kernel.get(&kernel_ns).copied() else {
+            let key = Self::task_key(task);
+            if self.chrooted.contains(&key) || self.roots.contains_key(&key) {
+                return refuse_unplaced();
+            }
+            return MountReply::Prepared {
+                needs_seed: true,
+                list_from: None,
+            };
+        };
+        if self.ns_of(task) != Some(ns) {
+            self.model.register_task(Self::task_key(task), ns);
+        }
+        if !self.root_placed(task, ns) {
+            return refuse_unplaced();
+        }
+        let list_from = match self.moved_root(task, ns) {
+            None => None,
+            Some(_) => {
+                let top = self
+                    .model
+                    .namespace_root(ns)
+                    .and_then(|root| self.model.mount(root))
+                    .and_then(|root| root.kernel_id);
+                match top {
+                    Some(top) => Some(top),
+                    None => return refuse_unplaced(),
+                }
+            }
+        };
+        MountReply::Prepared {
+            needs_seed: false,
+            list_from,
+        }
+    }
+
+    /// The sender's `chroot` succeeded, to `root` (identified from its old
+    /// root before the call): record it as a model location, or, when the
+    /// model cannot place it, mark the task so its mount-family calls are
+    /// refused by name.
+    fn chroot(&mut self, task: DetTid, root: Option<&WireFact>) {
+        let key = Self::task_key(task);
+        let placed = root.zip(self.ns_of(task)).and_then(|(fact, ns)| {
+            if !self.root_placed(task, ns) {
+                return None;
+            }
+            let caller = self.caller(task, ns)?;
+            let identified = self
+                .lookups(&caller, std::slice::from_ref(&Ok(fact.clone())))
+                .ok()?
+                .pop()?
+                .ok()?;
+            let mount = self.model.mount_by_kernel(identified.kernel_mount_id)?;
+            Some(nsm::PathInNs {
+                mount,
+                below_root: identified.below_mount_root,
+            })
+        });
+        match placed {
+            Some(root) => {
+                self.chrooted.remove(&key);
+                self.roots.insert(key, root);
+            }
+            None => {
+                self.roots.remove(&key);
+                self.chrooted.insert(key);
+            }
         }
     }
 
@@ -899,6 +1022,11 @@ impl GuestMountState {
         if self.chrooted.contains(&Self::task_key(parent)) {
             self.chrooted.insert(Self::task_key(child));
         }
+        // A child starts with its parent's root (shared under CLONE_FS, a
+        // copy otherwise; a later chroot by either is the sender's own).
+        if let Some(root) = self.roots.get(&Self::task_key(parent)).cloned() {
+            self.roots.insert(Self::task_key(child), root);
+        }
         if let Some(ns) = self.ns_of(parent)
             && !new_mount_ns
             && self.default_ns != Some(ns)
@@ -911,12 +1039,7 @@ impl GuestMountState {
     pub(crate) fn forget(&mut self, task: DetTid) {
         self.model.forget_task(Self::task_key(task));
         self.chrooted.remove(&Self::task_key(task));
-    }
-
-    /// `task` changed its root with `chroot` (from the chroot arm's
-    /// bookkeeping).
-    pub(crate) fn note_chroot(&mut self, task: DetTid) {
-        self.chrooted.insert(Self::task_key(task));
+        self.roots.remove(&Self::task_key(task));
     }
 
     /// Seed the caller's namespace (step C of the brief): every mount of the
@@ -1123,6 +1246,11 @@ impl GuestMountState {
                 detail: "the caller's mount namespace is not modeled".to_owned(),
             };
         };
+        let table = match self.from_namespace_root(task, ns, table) {
+            Ok(table) => table,
+            Err(detail) => return MountReply::Diverged { detail },
+        };
+        let table = &*table;
         if self.ns_by_kernel.get(&table.ns_id) != Some(&ns) {
             return MountReply::Diverged {
                 detail: "the reading is of another mount namespace than the caller's".to_owned(),
@@ -1225,6 +1353,49 @@ impl GuestMountState {
 
     /// Convert the guest half's lookups into the model's, relative to the
     /// model's view of the caller's namespace.
+    /// `table` with every mount point absolute from its namespace's root,
+    /// the form seeding and every observation share
+    /// (`nsm::KernelMount::mount_point`). Unchanged for a caller at its
+    /// namespace's root; for one whose root `chroot` moved, the performer
+    /// listed from the namespace's root mount (`MountReply::Prepared`) and
+    /// `statmount` named each mount point from the caller's root, or none
+    /// for a mount outside it: that one's is where the model holds it, and
+    /// a mount outside it the model does not hold stops the run by name.
+    fn from_namespace_root<'t>(
+        &self,
+        task: DetTid,
+        ns: nsm::NsId,
+        table: &'t KernelTable,
+    ) -> Result<std::borrow::Cow<'t, KernelTable>, String> {
+        let Some(root) = self.moved_root(task, ns) else {
+            return Ok(std::borrow::Cow::Borrowed(table));
+        };
+        let root_visible = self
+            .model
+            .path_visible(root)
+            .ok_or("the caller's root is not visible in its namespace")?;
+        let mut table = table.clone();
+        for row in &mut table.mounts {
+            row.mount_point = if row.mount_point.is_empty() {
+                self.model
+                    .mount_by_kernel(row.unique_id)
+                    .and_then(|id| self.model.visible_path(id))
+                    .ok_or_else(|| {
+                        format!(
+                            "mount {} lies outside the caller's root, and the model does not \
+                             hold it",
+                            row.unique_id
+                        )
+                    })?
+            } else {
+                let rel = below(&row.mount_point, b"/")
+                    .ok_or("a mount point the kernel named is not absolute")?;
+                nsm_join(&root_visible, &rel)
+            };
+        }
+        Ok(std::borrow::Cow::Owned(table))
+    }
+
     fn lookups(
         &self,
         caller: &nsm::CallerContext,
@@ -1286,20 +1457,37 @@ impl GuestMountState {
         facts: &[Result<WireFact, i32>],
         presentation: &DetPresentation,
     ) -> MountReply {
-        if self.chrooted.contains(&Self::task_key(task)) {
-            return MountReply::Refuse {
-                errno: libc::EPERM,
-                reason: "the caller changed its root with chroot, which the mount model does not \
-                         track yet"
-                    .to_owned(),
-                unsupported: true,
-            };
-        }
         let (Some(ns), Some(user_ns)) = (self.ns_of(task), self.user_ns) else {
             return MountReply::Diverged {
                 detail: "the caller's mount namespace is not modeled".to_owned(),
             };
         };
+        let refuse = |reason: &str| MountReply::Refuse {
+            errno: libc::EPERM,
+            reason: reason.to_owned(),
+            unsupported: true,
+        };
+        if !self.root_placed(task, ns) {
+            return refuse(
+                "the caller changed its root with chroot to a place the mount model does not hold",
+            );
+        }
+        // Below a moved root the performer lists the namespace from its
+        // root mount (`MountReply::Prepared::list_from`); a call that moves
+        // that mount (pivot_root) or leaves the namespace (unshare) would
+        // leave the read-back after it listed from a mount of the old
+        // arrangement.
+        if self.moved_root(task, ns).is_some()
+            && matches!(
+                op,
+                MountOp::PivotRoot { .. } | MountOp::UnshareMountNs { .. }
+            )
+        {
+            return refuse(
+                "pivot_root or unshare(CLONE_NEWNS) from a caller whose root chroot moved is not \
+                 modeled yet",
+            );
+        }
         let Some(caller) = self.caller(task, ns) else {
             return MountReply::Diverged {
                 detail: "the caller's mount namespace has no root".to_owned(),
@@ -1348,6 +1536,14 @@ impl GuestMountState {
             return diverged("the caller's mount namespace is not modeled".to_owned());
         };
         let new_ns = matches!(op, MountOp::UnshareMountNs { .. });
+        let outcome = match self.from_namespace_root(task, ns, &outcome.table) {
+            Ok(std::borrow::Cow::Borrowed(_)) => outcome,
+            Ok(std::borrow::Cow::Owned(table)) => Outcome {
+                result: outcome.result,
+                table,
+            },
+            Err(detail) => return diverged(detail),
+        };
         if outcome.result.is_ok() {
             match self.ns_by_kernel.get(&outcome.table.ns_id) {
                 Some(observed_ns) if *observed_ns == ns && !new_ns => {}
@@ -1840,6 +2036,116 @@ mod tests {
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(!text.contains("host-secret"), "{text}");
         assert!(!text.contains("/dev/host"), "{text}");
+    }
+
+    /// A caller whose root `chroot` moved is listed from its namespace's
+    /// root mount, and its reading, whose mount points `statmount` names
+    /// from the caller's root (none for a mount outside it), is checked as
+    /// one from the namespace's root; a root the model cannot place refuses
+    /// the caller by name before any reading (rr's `unshare` test mounts
+    /// from inside a chroot).
+    #[test]
+    fn a_chrooted_caller_is_listed_and_checked_from_its_namespace_root() {
+        let mut shown = BTreeMap::new();
+        shown.insert(
+            10,
+            ShownRow {
+                root: b"/".to_vec(),
+                fstype: b"btrfs".to_vec(),
+                source: b"none".to_vec(),
+                super_options: b"rw".to_vec(),
+            },
+        );
+        let view = StaticView {
+            shown: Some(shown),
+            device_rewrites: BTreeMap::new(),
+            mountpoint_rewrites: Vec::new(),
+        };
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let task = DetTid::from_raw(3);
+        let mut handle = |state: &mut GuestMountState, rpc: MountRpc| {
+            state.handle(task, rpc, &mut Pool(0), &mut Devs(0), &view, &presentation)
+        };
+        let jail = WireFact {
+            kernel_mount_id: 103,
+            path: b"/".to_vec(),
+            file_type: WireFileType::Directory,
+            is_mount_root: true,
+            final_is_symlink: false,
+        };
+        let mut state = GuestMountState::default();
+        let seed = KernelTable {
+            ns_id: 77,
+            mounts: vec![
+                km(100, 99, 10, "/", 1),
+                km(103, 100, 13, "/data", 4),
+                km(104, 103, 14, "/data/x", 5),
+            ],
+        };
+        assert_eq!(
+            handle(
+                &mut state,
+                MountRpc::Seed {
+                    table: seed,
+                    now: (0, 0)
+                }
+            ),
+            MountReply::Seeded
+        );
+        assert_eq!(
+            handle(
+                &mut state,
+                MountRpc::Chroot {
+                    root: Some(jail.clone())
+                }
+            ),
+            MountReply::Seeded
+        );
+        assert_eq!(
+            handle(&mut state, MountRpc::Prepare { kernel_ns: 77 }),
+            MountReply::Prepared {
+                needs_seed: false,
+                list_from: Some(100),
+            }
+        );
+        let below_jail = KernelTable {
+            ns_id: 77,
+            mounts: vec![
+                km(100, 99, 10, "", 1),
+                km(103, 100, 13, "/", 4),
+                km(104, 103, 14, "/x", 5),
+            ],
+        };
+        let ns = state.ns_of(task).expect("seeded");
+        let points: Vec<Vec<u8>> = state
+            .from_namespace_root(task, ns, &below_jail)
+            .expect("every mount placed")
+            .mounts
+            .iter()
+            .map(|m| m.mount_point.clone())
+            .collect();
+        assert_eq!(
+            points,
+            [b"/".to_vec(), b"/data".to_vec(), b"/data/x".to_vec()]
+        );
+        assert_eq!(
+            handle(&mut state, MountRpc::Reconcile { table: below_jail }),
+            MountReply::Seeded
+        );
+        // A root taken before the model held the namespace is unplaced.
+        let mut early = GuestMountState::default();
+        assert_eq!(
+            handle(&mut early, MountRpc::Chroot { root: Some(jail) }),
+            MountReply::Seeded
+        );
+        match handle(&mut early, MountRpc::Prepare { kernel_ns: 77 }) {
+            MountReply::Refuse {
+                errno: libc::EPERM,
+                unsupported: true,
+                ..
+            } => {}
+            other => panic!("expected a refusal by name, got {other:?}"),
+        }
     }
 
     /// A hidden mount the host detached is left to a warning only when it is

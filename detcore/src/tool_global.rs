@@ -6290,8 +6290,9 @@ impl GlobalState {
                 // The sending task's own filesystem group: a thread created
                 // without CLONE_FS has its own root.
                 let _sched = self.lock_rpc_scheduler(false).await;
+                // The mount model learns the new root from the chroot arm's
+                // own `MountRpc::Chroot`, which identifies it.
                 self.process_auxv.lock().unwrap().mark_changed_root(dtid);
-                self.guest_mounts.lock().unwrap().note_chroot(dtid);
                 R::MarkChangedRoot(())
             }
             GlobalRequest::MarkPivotedRoot => {
