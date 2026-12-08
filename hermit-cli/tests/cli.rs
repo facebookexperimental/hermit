@@ -84853,9 +84853,9 @@ fn proc_fdinfo_lines_refused_on_kvm(guest_args: &[&str], reasons: &[&str]) -> St
 /// What KVM shows of the fdinfo-lines guest's native transcript, line by
 /// line, under the named differences between KVM and Linux, each the
 /// provider's, none Detcore's rendering:
-/// - it has no memfd seals (`F_ADD_SEALS` and `F_GET_SEALS` fail with
-///   ENOSYS) and no leases (`F_SETLEASE` fails with ENOSYS), so no lease
-///   line, and no `FASYNC` status flag, which Linux sets with a lease;
+/// - it has no leases (`F_SETLEASE` fails with ENOSYS), so no lease line,
+///   and no `FASYNC` status flag, which Linux sets with a lease (its memfd
+///   seals, `F_ADD_SEALS` and `F_GET_SEALS`, read as Linux's);
 /// - it refuses `flock(2)` by stopping the run, so the guest runs with
 ///   `--skip-flock` on both sides;
 /// - it refuses a signalfd update that passes flags (EINVAL), which Linux
@@ -84872,11 +84872,9 @@ fn with_kvm_fdinfo_differences(native: &str) -> String {
     let mut leased = false;
     for line in native.lines() {
         let line = match line {
-            "F_ADD_SEALS: ok" => "F_ADD_SEALS: -1 ENOSYS".to_owned(),
             "signalfd update with SFD_NONBLOCK: ok" => {
                 "signalfd update with SFD_NONBLOCK: EINVAL".to_owned()
             }
-            "seals: 6" => "seals: -1".to_owned(),
             "F_SETLEASE F_RDLCK: ok" => {
                 leased = true;
                 "F_SETLEASE F_RDLCK: -1 ENOSYS".to_owned()
