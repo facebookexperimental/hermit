@@ -785,6 +785,28 @@ impl<T: RecordOrReplay> Detcore<T> {
         // `flags` is an int.
         let nstype = args.arg1 as i32 as u32 as u64;
         let dettid = guest.thread_state().dettid;
+        // `setns` takes its descriptor with `fdget`, which refuses an
+        // `O_PATH` file as it refuses no file at all: EBADF, before anything
+        // else. The descriptor's own status flags say which it is.
+        let status = guest
+            .inject(
+                reverie::syscalls::Fcntl::new()
+                    .with_fd(fd)
+                    .with_cmd(reverie::syscalls::FcntlCmd::F_GETFL),
+            )
+            .await;
+        match status {
+            Err(Errno::EBADF) => return Err(Errno::EBADF.into()),
+            Ok(flags) if flags & libc::O_PATH as i64 != 0 => {
+                detlog!(
+                    "[dtid {}] setns: fd {} is an O_PATH descriptor: EBADF",
+                    dettid,
+                    fd
+                );
+                return Err(Errno::EBADF.into());
+            }
+            _ => {}
+        }
         let target = match guest
             .thread_state()
             .with_detfd(fd, |detfd| detfd.nsfs_target())
