@@ -1,0 +1,12 @@
+L ns/net: self=NS1 thread-self=NS1
+L lo after up: up=1 loopback=1 running=1
+T ns/net: self=NS1 thread-self=NS2
+T lo as found: up=0 loopback=1 running=0
+T inet port-0 bind: ok cookie C1
+T unix autobind: ok cookie C1
+T /proc/thread-self/net/unix rows: 1
+T /proc/self/net/dev rows: 2, /proc/thread-self/net/dev rows: 2
+L ns/net after: self=NS1 thread-self=NS1
+L inet port-0 bind: ok cookie C2
+L /proc/self/net/dev rows: 2
+labels: namespaces=2 cookies=2

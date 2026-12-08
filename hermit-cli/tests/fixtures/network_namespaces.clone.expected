@@ -1,0 +1,11 @@
+parent ns/net: NS1
+parent socket cookie: C1
+child ns/net: NS2
+child interfaces include lo: 1
+child lo as found: up=0 loopback=1 running=0
+child rtnetlink lo: index=1 up=0 lower_up=0
+child rtnetlink links up: 0, lo links: 1
+child socket cookie: C2
+child exited: 0
+parent socket cookie after: C1
+labels: namespaces=1 cookies=1

@@ -368,16 +368,26 @@ type AuditedOutcome = (
 );
 
 impl RunOpts {
-    /// The guest paths an audited run can write, which its listing covers:
-    /// the private `/tmp`, `/outbox` and each tmpfs `--mount`.
-    fn audit_roots(&self) -> Vec<PathBuf> {
-        let mut roots = vec![PathBuf::from(TMP_DIR), PathBuf::from(OUTBOX)];
-        for mount in &self.mount {
-            if matches!(image_mount_kind(mount), Ok(ImageMountKind::Tmpfs)) {
-                roots.push(mount.get_target().to_path_buf());
-            }
-        }
-        roots
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-M3): an audited run's writable view
+    // is its whole overlay root.
+    /// The guest paths an audited run can write, which its listing covers,
+    /// and the paths below them it cannot, which the listing leaves out. Its
+    /// root is the run's overlay over the image tree (`ImageOverlay`), so the
+    /// guest can write anywhere in `/` (the private `/tmp`, `/outbox` and each
+    /// tmpfs `--mount` included) but `/proc` and `/dev`, which hold Hermit's
+    /// own mounts. The listing therefore holds every file of the root as the
+    /// run left it: the image's files, those the guest wrote, and none it
+    /// removed. That is what "the upper layer is part of the whole output"
+    /// asks of the listing (step M3 of the guest-mounts design), in the
+    /// listing's own terms: an overlay's whiteouts and opaque directories,
+    /// which a listing of the upper layer alone would have to represent, are
+    /// already applied in the root the walk reads.
+    fn audit_roots(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        (
+            vec![PathBuf::from("/")],
+            vec![PathBuf::from("/proc"), PathBuf::from("/dev")],
+        )
     }
 
     /// The step record's `inputs`: the options this run was given, as a run
@@ -496,7 +506,7 @@ impl RunOpts {
             })
             .collect::<Vec<_>>();
         let objects = std::sync::Arc::new(ObjectDir::create(dir)?);
-        let roots = self.audit_roots();
+        let (roots, pruned) = self.audit_roots();
 
         let mut options = self.clone();
         options.capture_launch_namespace_mounts();
@@ -531,8 +541,8 @@ impl RunOpts {
                     };
                     return Ok((status, output, None, Some(Err(failure))));
                 }
-                let captured =
-                    capture_writable_view(&roots, Path::new(OUTBOX), objects).and_then(|walked| {
+                let captured = capture_writable_view(&roots, &pruned, Path::new(OUTBOX), objects)
+                    .and_then(|walked| {
                         serde_json::to_string(&walked).map_err(|error| CaptureFailure {
                             refusal: false,
                             message: format!("cannot encode the audited run's capture: {error}"),

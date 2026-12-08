@@ -279,9 +279,16 @@ impl<R: Read> Read for Counted<R> {
 /// Every regular file is digested. One whose guest path `keep` accepts is
 /// read through `store` instead, which writes it out and returns its digest
 /// and size; `store` reads the file to its end.
+///
+/// A path below a root that `pruned` accepts is left out, with everything
+/// under it: no entry, and nothing read. An image run's root is writable
+/// everywhere but its `/proc` and `/dev`, which hold Hermit's own mounts
+/// (procfs, the host's device nodes), so its listing walks `/` and prunes
+/// those two.
 pub(crate) fn walk(
     base: &Path,
     roots: &[PathBuf],
+    pruned: &dyn Fn(&[u8]) -> bool,
     keep: &dyn Fn(&[u8]) -> bool,
     store: &mut dyn FnMut(File) -> Result<(Digest, u64), Error>,
 ) -> Result<Walked, Error> {
@@ -350,6 +357,9 @@ pub(crate) fn walk(
                         guest.push(b'/');
                     }
                     guest.extend_from_slice(name.as_bytes());
+                    if pruned(&guest) {
+                        continue;
+                    }
                     let host = entry.path();
                     let meta = std::fs::symlink_metadata(&host).map_err(|e| {
                         anyhow::anyhow!("cannot inspect {}: {e}", escape_bytes(&guest))
@@ -559,7 +569,7 @@ mod tests {
 
     fn walk_all(base: &Path, roots: &[&str]) -> Walked {
         let roots: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
-        walk(base, &roots, &|_| false, &mut digest_only).unwrap()
+        walk(base, &roots, &|_| false, &|_| false, &mut digest_only).unwrap()
     }
 
     fn paths(listing: &Listing) -> Vec<&str> {
@@ -770,6 +780,7 @@ mod tests {
         let walked = walk(
             base,
             &roots,
+            &|_| false,
             &|path| is_under(path, b"/outbox"),
             &mut |file| {
                 let (digest, size) = digest_only(file)?;
@@ -807,6 +818,40 @@ mod tests {
         assert_eq!(stored.len(), 2);
     }
 
+    /// An image run's listing walks `/` and prunes `/proc` and `/dev`: no
+    /// entry for them or anything under them, and nothing under them is read,
+    /// so their device nodes refuse nothing; a path that merely begins with
+    /// a pruned name (`/devices`) is listed.
+    #[test]
+    fn a_pruned_path_is_left_out_with_everything_under_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path();
+        for directory in ["proc/1", "dev", "devices", "etc"] {
+            std::fs::create_dir_all(base.join(directory)).unwrap();
+        }
+        std::fs::write(base.join("proc/1/status"), b"x").unwrap();
+        std::fs::write(base.join("etc/x"), b"guest").unwrap();
+        std::fs::write(base.join("devices/y"), b"kept apart").unwrap();
+        // A FIFO stands in for a device node, which would refuse the listing:
+        // pruned, it is not listed.
+        let fifo = std::ffi::CString::new(base.join("dev/null").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let pruned = |path: &[u8]| is_under(path, b"/proc") || is_under(path, b"/dev");
+        let walked = walk(
+            base,
+            &[PathBuf::from("/")],
+            &pruned,
+            &|_| false,
+            &mut digest_only,
+        )
+        .unwrap();
+        assert_eq!(
+            paths(&walked.listing),
+            ["/", "/devices", "/devices/y", "/etc", "/etc/x"]
+        );
+    }
+
     #[test]
     fn a_root_must_be_a_directory_and_absolute() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -815,6 +860,7 @@ mod tests {
             tmp.path(),
             &[PathBuf::from("/tmp")],
             &|_| false,
+            &|_| false,
             &mut digest_only,
         )
         .unwrap_err();
@@ -822,6 +868,7 @@ mod tests {
         let error = walk(
             tmp.path(),
             &[PathBuf::from("tmp")],
+            &|_| false,
             &|_| false,
             &mut digest_only,
         )
@@ -912,6 +959,7 @@ mod tests {
             base,
             &[PathBuf::from("/outbox/../tmp")],
             &|_| false,
+            &|_| false,
             &mut digest_only,
         )
         .unwrap_err();
@@ -935,6 +983,7 @@ mod tests {
         let error = walk(
             base,
             &[PathBuf::from("/tmp")],
+            &|_| false,
             &|path| path == b"/tmp/a",
             &mut |file| {
                 let mut appending = std::fs::OpenOptions::new().append(true).open(&grown)?;
