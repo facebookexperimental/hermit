@@ -484,6 +484,26 @@ fn join_cgroup(base: &[u8], path: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Whether cgroup path `path` (from the container's cgroup namespace root)
+/// climbs above that root: a `..` past its start, as `/proc/self/cgroup`
+/// names a cgroup outside the reader's namespace (a task moved there from
+/// outside the container). Detcore holds no names above the container's
+/// root, so it cannot say how a namespace rooted there names a cgroup mount.
+fn climbs_above_container_root(path: &[u8]) -> bool {
+    let mut depth: usize = 0;
+    for part in path.split(|b| *b == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." => match depth.checked_sub(1) {
+                Some(up) => depth = up,
+                None => return true,
+            },
+            _ => depth += 1,
+        }
+    }
+    false
+}
+
 impl OtherNamespaces {
     fn next_id(&mut self) -> u32 {
         self.created += 1;
@@ -615,12 +635,17 @@ impl OtherNamespaces {
     /// CLONE_NEWCGROUP) from the cgroup it is in, `path` as its
     /// `/proc/self/cgroup` names it (from `task`'s own namespace root): the
     /// namespace the call makes is rooted there. Left unknown where `task`'s
-    /// own namespace root is.
+    /// own namespace root is, and where that cgroup lies above the
+    /// container's namespace root ([`climbs_above_container_root`]): a cgroup
+    /// mount read in a namespace of unknown root stops the run by name.
     pub fn prepare_cgroup_root(&mut self, task: DetTid, path: &[u8]) {
-        match self.cgroup_root_of(task) {
-            Some(base) => {
-                self.pending_cgroup_roots
-                    .insert(task, join_cgroup(&base, path));
+        let root = self
+            .cgroup_root_of(task)
+            .map(|base| join_cgroup(&base, path))
+            .filter(|root| !climbs_above_container_root(root));
+        match root {
+            Some(root) => {
+                self.pending_cgroup_roots.insert(task, root);
             }
             None => {
                 self.pending_cgroup_roots.remove(&task);
@@ -861,6 +886,28 @@ mod tests {
         record.unshare(t(4), cgroup);
         assert_eq!(record.cgroup_root_of(t(4)), None);
         record.prepare_cgroup_root(t(4), b"/y");
+        assert_eq!(record.pending_cgroup_root(t(4)), None);
+    }
+
+    #[test]
+    fn a_cgroup_root_above_the_containers_is_left_unknown() {
+        let mut record = OtherNamespaces::default();
+        let cgroup = libc::CLONE_NEWCGROUP as u64;
+        record.inherit(t(3), None, 0);
+        // A task moved above the container's namespace root (from outside
+        // the container) names its cgroup with a leading /..: Detcore holds
+        // no names there, so the namespace it makes has no known root.
+        record.prepare_cgroup_root(t(3), b"/../x");
+        assert_eq!(record.pending_cgroup_root(t(3)), None);
+        record.unshare(t(3), cgroup);
+        assert_eq!(record.cgroup_root_of(t(3)), None);
+        // Climbing within the names Detcore holds is placed.
+        record.inherit(t(4), None, 0);
+        record.prepare_cgroup_root(t(4), b"/a");
+        record.unshare(t(4), cgroup);
+        record.prepare_cgroup_root(t(4), b"/../b");
+        assert_eq!(record.pending_cgroup_root(t(4)), Some(b"/a/../b".to_vec()));
+        record.prepare_cgroup_root(t(4), b"/../../b");
         assert_eq!(record.pending_cgroup_root(t(4)), None);
     }
 
