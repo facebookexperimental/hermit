@@ -281,6 +281,20 @@ evidence `d1-cover-proof-dfbbafdb`):
 | 5. crun's `pivot_root(".", ".")` and lazy detach of the old root, with a working directory kept inside it | the cover was disconnected and the host's mounts reached | allowed, and the cover stays attached (`disconnect_mount` keeps locked mounts) |
 | 6. the end of a namespace, with a descriptor kept on its root | the cover was disconnected, same | the cover stays attached (`umount_tree` from `put_mnt_ns`) |
 
+One mount the guest sees is made after the lock, and so is not locked:
+`/sys`. The container's network namespace is made anew in the guest's user
+namespace, which then owns it, as a rootless runtime owns its container's
+(lead-449's decision (b)), and a fresh sysfs of it is mounted at `/sys`,
+read-only for that mount (`NetworkSysfs` in reverie-process). It covers
+only the container's own sysfs, which is locked and covers the host's
+`/sys` and its submounts (cgroup2, bpf, debugfs, tracefs, securityfs,
+pstore, configfs, fusectl, efivarfs). A guest that removes the unlocked
+`/sys` finds that locked sysfs, a fresh instance of a namespace Hermit
+made, and nothing of the host; and none of those host submounts comes and
+goes in normal operation. The PID and IPC namespaces stay owned by the
+container's user namespace, so a guest `proc` or `mqueue` instance of them
+answers EPERM, as Linux answers it.
+
 Already closed before the lock: `/proc/<pid>/mountinfo` and `mounts` are
 presented, from the static table or the model, and show no hidden mount
 (the measurement: none of the 9 host rows below `/run` that Linux lists);
