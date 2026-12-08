@@ -14,7 +14,7 @@ for i in $(seq 1 "$N"); do
   ( "$SAFE" --sh-deadline 3600 "$BIN" run --strict --epoch=2026-11-04T21:23:39Z --base-env=minimal \
       --bind $TOP/inputs/nss/nsswitch.conf:/etc/nsswitch.conf:ro \
       --mount type=tmpfs,target=/run --mount type=tmpfs,target=/tmp/w ${EXTRA_HERMIT_ARGS:-} "${S2_ENV[@]}" \
-      -- "$SCRIPT" /tmp/w/work ${S2_IMAGE:-} < /dev/null > "$OUT/run$i.out" 2>&1; echo "run$i rc=$?" >> "$OUT/meta.txt" ) &
+      -- "$SCRIPT" /tmp/w/work ${S2_IMAGE:-} < /dev/null 2>&1 | cat > "$OUT/run$i.out"; echo "run$i rc=${PIPESTATUS[0]}" >> "$OUT/meta.txt" ) &
 done
 wait
 echo "end=$(TZ=America/New_York date)" >> "$OUT/meta.txt"; uptime >> "$OUT/meta.txt"

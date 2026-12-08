@@ -13,11 +13,11 @@ mkdir -p "$OUT"
 COMMON=(run --strict --epoch=2026-11-04T21:23:39Z --base-env=minimal --mount type=tmpfs,target=/tmp/w)
 SH=(--sh-deadline 900 --sh-memory-max-bytes 17179869184 --sh-tasks-max 2048 --sh-cpu-cores 4 --sh-cpu-timeout 1800)
 ( "$SAFE" "${SH[@]}" --sh-resource-report "$OUT/verify.resources" "$BIN" "${COMMON[@]}" \
-    --verify --verify-strict --verify-json "$OUT/verify.json" -- "$@" < /dev/null > "$OUT/verify.out" 2>&1
-  echo "verify rc=$?" > "$OUT/rc-verify.txt" ) &
+    --verify --verify-strict --verify-json "$OUT/verify.json" -- "$@" < /dev/null 2>&1 | cat > "$OUT/verify.out"
+  echo "verify rc=${PIPESTATUS[0]}" > "$OUT/rc-verify.txt" ) &
 ( "$SAFE" "${SH[@]}" --sh-resource-report "$OUT/info.resources" "$BIN" --log info "${COMMON[@]}" \
-    -- "$@" < /dev/null > "$OUT/info.out" 2>&1
-  echo "info rc=$?" > "$OUT/rc-info.txt" ) &
+    -- "$@" < /dev/null 2>&1 | cat > "$OUT/info.out"
+  echo "info rc=${PIPESTATUS[0]}" > "$OUT/rc-info.txt" ) &
 wait
 cat "$OUT/rc-verify.txt" "$OUT/rc-info.txt"
 echo "== guest output (info run):"

@@ -63,6 +63,14 @@ Every Hermit run goes through `$SAFEHERMIT` (default `safehermit` on PATH).
   NSS by binding a files-only `nsswitch.conf` into Hermit's private `/etc`.
   This holds an input fixed; it relaxes nothing in Hermit.
 - The base image and, for S2, the S1-built image are files pinned by sha256.
+- The guest's stdout and stderr: a pipe, never a host file. Hermit hands the
+  guest the inherited descriptors, and `fstat` of a regular file shows its
+  size. When the output file also held safehermit's own preamble (run ids and
+  CPU probe values, whose length varies per run), that size reached the guest:
+  podman read 2595 bytes in one run and 2596 in another. The scripts therefore
+  pipe the guest's output through `cat` into the result file, and take the exit
+  status from `PIPESTATUS[0]`. This holds an input fixed; it relaxes nothing in
+  Hermit.
 
 ## Results measured at hermit 7224039f, reverie d2010d5 (devbig449)
 

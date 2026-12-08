@@ -31,8 +31,8 @@ run() { # run NAME EXTRA...
   local name=$1; shift
   local t0=$(date +%s)
   "$SAFE" --sh-deadline 5400 --sh-resource-report "$OUT/$name.resources" --sh-memory-max-bytes 68719476736 --sh-tasks-max 8192 --sh-cpu-cores 8 --sh-cpu-timeout 18000 "$BIN" "${BACKEND_ARGS[@]}" "${COMMON[@]}" "${S2_ENV[@]}" "$@" \
-    -- "$SCRIPT" /tmp/w/work ${S2_IMAGE:-} < /dev/null > "$OUT/$name.out" 2>&1
-  local rc=$?
+    -- "$SCRIPT" /tmp/w/work ${S2_IMAGE:-} < /dev/null 2>&1 | cat > "$OUT/$name.out"
+  local rc=${PIPESTATUS[0]}
   echo "$name rc=$rc wall_s=$(( $(date +%s) - t0 )) $(uptime | sed 's/.*load/load/')" >> "$OUT/meta.txt"
   return $rc
 }
