@@ -28374,6 +28374,128 @@ echo "exit=$?"
     );
 }
 
+/// The host-`/etc` fixture of the two tests below, run inside an
+/// `unshare -Urm` that stands in for the host: its `/etc` is a directory
+/// this test owns, holding every entry of the real `/etc` as a symbolic
+/// link into an rbind of it, except two regular files (`hosts`, `shells`)
+/// and one directory (`hermit-test.d`, holding `inner`). The guest copies
+/// its mount namespace (`unshare -m`, as podman and buildah do), reads the
+/// three files, and waits; the outside then changes them as `mode` says; the
+/// guest copies its mount namespace again and reads them again. Returns the
+/// fixture's own output (`exit=<hermit's status>`), the guest's stdout and
+/// hermit's stderr.
+fn host_etc_changed_mid_run(mode: &str) -> (Output, String, String) {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let fixture = r#"
+hermit=$1; dir=$2; mode=$3; real=$dir/real; etc=$dir/etc
+mkdir "$real" "$etc" && mount --rbind /etc "$real" || { echo setup-failed; exit 0; }
+for entry in /etc/* /etc/.[!.]*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    ln -s "$real/${entry#/etc/}" "$etc/${entry#/etc/}" || { echo setup-failed; exit 0; }
+done
+rm -f "$etc/hosts" "$etc/shells"
+echo launch-hosts > "$etc/hosts" && echo launch-shells > "$etc/shells" \
+    && mkdir "$etc/hermit-test.d" && echo launch-inner > "$etc/hermit-test.d/inner" \
+    && mount --bind "$etc" /etc && mkfifo "$dir/ready" "$dir/release" \
+    || { echo setup-failed; exit 0; }
+timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z -- /bin/sh -c '
+    unshare -m true && cat /etc/hosts /etc/shells /etc/hermit-test.d/inner && echo seeded > "$1" \
+        && cat "$2" > /dev/null && unshare -m true && cat /etc/hosts /etc/shells \
+        && cat /etc/hermit-test.d/inner 2> /dev/null; echo guest-done
+' guest "$dir/ready" "$dir/release" > "$dir/out" 2> "$dir/err" &
+run=$!
+if ! timeout 120 cat "$dir/ready" > /dev/null; then
+    kill "$run"; wait "$run"; echo "never-seeded exit=$?"; exit 0
+fi
+case $mode in
+files)
+    echo rewritten-hosts > "$etc/hosts.new" && mv "$etc/hosts.new" "$etc/hosts" \
+        && echo rewritten-shells > "$etc/shells" \
+        && echo rewritten-inner > "$etc/hermit-test.d/inner.new" \
+        && mv "$etc/hermit-test.d/inner.new" "$etc/hermit-test.d/inner" || echo change-failed ;;
+directory)
+    rm "$etc/hermit-test.d/inner" && mkdir "$etc/hermit-test.d.new" \
+        && mv -T "$etc/hermit-test.d.new" "$etc/hermit-test.d" || echo change-failed ;;
+esac
+timeout 120 sh -c 'echo released > "$1"' sh "$dir/release" || echo release-timed-out
+wait "$run"
+echo "exit=$?"
+"#;
+    let output = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--",
+            "/bin/sh",
+            "-c",
+        ])
+        .arg(fixture)
+        .arg("fixture")
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .arg(directory.path())
+        .arg(mode)
+        .output()
+        .expect("run the host /etc fixture");
+    let guest_stdout = fs::read_to_string(directory.path().join("out")).unwrap_or_default();
+    let guest_stderr = fs::read_to_string(directory.path().join("err")).unwrap_or_default();
+    (output, guest_stdout, guest_stderr)
+}
+
+/// A host that rewrites its `/etc` files during a run reaches neither the
+/// guest nor the run: the guest reads `hosts` (replaced by rename, as
+/// ldconfig, configuration management and a coredump daemon's state file
+/// are) and `shells` (rewritten in place) as they were at launch, from the
+/// frozen copies the staged `/etc` holds, and the run finishes. Before, the
+/// mirror bound each host file: the rewrite in place reached the guest, and
+/// the rename left the bind on the unlinked old file, whose copy in the
+/// guest's next mount namespace no longer matched the mount model, so the
+/// run stopped by name ("model mount at .../etc/hosts has no counterpart in
+/// the kernel table"; S1's acceptance stopped so on /etc/coredumper.state).
+/// A directory the mirror binds as a unit is not affected by a file
+/// replaced inside it: the run goes on, and the guest reads the directory's
+/// new file, as it reads any host directory's.
+#[test]
+fn a_host_etc_rewritten_mid_run_reads_as_at_launch() {
+    let (output, guest_stdout, guest_stderr) = host_etc_changed_mid_run("files");
+    assert_eq!(
+        stdout(&output),
+        "exit=0\n",
+        "fixture: {output:?}\nguest stdout:\n{guest_stdout}\nhermit stderr:\n{guest_stderr}"
+    );
+    assert_eq!(
+        guest_stdout,
+        "launch-hosts\nlaunch-shells\nlaunch-inner\n\
+         launch-hosts\nlaunch-shells\nrewritten-inner\nguest-done\n",
+        "hermit stderr:\n{guest_stderr}"
+    );
+}
+
+/// What still stops: a host change that the guest's reads and mount calls
+/// can still meet. Replacing by rename a directory the staged `/etc` binds
+/// from the host as a unit leaves that bind on the removed directory, so the
+/// guest's next copy of its mount namespace no longer matches the mount
+/// model, and the run stops by name before the guest reads the directory
+/// again.
+#[test]
+fn a_host_etc_directory_replaced_mid_run_still_stops() {
+    let (output, guest_stdout, guest_stderr) = host_etc_changed_mid_run("directory");
+    assert_eq!(
+        stdout(&output),
+        format!("exit={HERMIT_POLICY_REFUSAL_EXIT}\n"),
+        "fixture: {output:?}\nguest stdout:\n{guest_stdout}\nhermit stderr:\n{guest_stderr}"
+    );
+    assert_eq!(
+        guest_stdout, "launch-hosts\nlaunch-shells\nlaunch-inner\n",
+        "hermit stderr:\n{guest_stderr}"
+    );
+    assert!(
+        guest_stderr.contains("/etc/hermit-test.d has no counterpart in the kernel table"),
+        "the stop names the replaced directory; hermit stderr:\n{guest_stderr}"
+    );
+}
+
 /// tests/c/open_own_exe.c: open("/proc/self/exe") for reading opens the
 /// program the process runs (fs/proc/base.c `proc_exe_link`), as crun and
 /// runc open it to copy themselves before they run a container. KVM's Linux

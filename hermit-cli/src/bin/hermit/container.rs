@@ -1489,17 +1489,23 @@ fn require_guest_etc_stage(etc: &Path) -> Result<(), Error> {
 }
 
 /// Stage a mirror of the host `etc` directory at `stage`, appending the
-/// backend bind mounts that fill it to `mounts`. Each entry is bound as
-/// one unit, except along paths that hold host submounts, which are
-/// mirrored entry by entry (a bind of a tree holding locked submounts
-/// fails `EINVAL` in a user namespace). Symbolic links are recreated as
-/// links. Entries named in `skip` (the frozen files, already staged as
-/// regular files) get no mirror entry. Entry order is sorted, so the
-/// staged entry set -- and the mount plan -- is a deterministic function
-/// of the host directory at setup: a host entry created mid-run does not
-/// appear, which is the setup snapshot the frozen files already are.
-/// Staging failures refuse by name: this mirror is the only `/etc` the
-/// guest may be given, and there is no fallback to host dentries.
+/// backend mounts that fill it to `mounts`. A regular file Hermit can read
+/// is a frozen copy of the host file at launch ([`freeze_etc_file`]), bound
+/// read-only onto itself; any other entry is bound from the host as one
+/// unit and stays live: a directory (a rename inside it neither detaches nor
+/// moves the bind, and its files are host inputs like those of `/usr`), a
+/// file Hermit cannot read (whose content the guest cannot read either) and
+/// a FIFO, socket or device (which a copy would not be). Paths that hold
+/// host submounts are mirrored entry by entry instead (a bind of a tree
+/// holding locked submounts fails `EINVAL` in a user namespace). Symbolic
+/// links are recreated as links. Entries named in `skip` (the frozen
+/// identity files, already staged as regular files) get no mirror entry.
+/// Entry order is sorted, so the staged entry set -- and the mount plan --
+/// is a deterministic function of the host directory at setup: a host entry
+/// created mid-run does not appear, which is the setup snapshot the frozen
+/// files already are. Staging failures refuse by name: this mirror is the
+/// only `/etc` the guest may be given, and there is no fallback to host
+/// dentries.
 fn mirror_etc_stage(
     etc: &Path,
     stage: &Path,
@@ -1530,6 +1536,154 @@ fn etc_has_submount(path: &Path, mountpoints: &std::collections::BTreeSet<PathBu
     mountpoints
         .iter()
         .any(|mountpoint| mountpoint != path && mountpoint.starts_with(path))
+}
+
+/// What [`freeze_etc_file`] made of one host `/etc` regular file.
+#[derive(Debug, PartialEq, Eq)]
+enum FrozenEtcFile {
+    /// Staged as a copy of its bytes, mode and times at launch.
+    Frozen,
+    /// Hermit cannot read it, so it cannot copy it: it stays a live bind
+    /// of the host file, whose content the guest cannot read either.
+    Unreadable,
+    /// It vanished after the listing: absent from the snapshot, as an
+    /// optional bind whose source vanished is.
+    Vanished,
+    /// The name is a regular file's, but what it reaches is not one (a
+    /// FIFO, socket or device the host mounted over it): it stays a live
+    /// bind, as such entries are, since a copy would not be that object.
+    NotRegular,
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-etc-freeze): review the frozen copies
+// of the host's /etc files.
+/// Stage the host `/etc` file `source` at `target` as a copy of its bytes,
+/// with its mode and its access and modification times, taken at launch:
+/// what every readable regular file of the staged `/etc` is, as
+/// `/etc/group` and `/etc/ld.so.cache` already were ([`frozen_etc_stage`]).
+///
+/// Why not bind the host file, as the mirror did: hosts rewrite `/etc` files
+/// all through a run (a coredump daemon's state file, configuration
+/// management, `motd`, ldconfig), mostly by writing a new file and renaming
+/// it over the old one. Through a bind, a rewrite in place reaches the guest
+/// mid-run, and a replacement by rename leaves the bind on the unlinked old
+/// file, whose mountinfo root the kernel then shows with `//deleted`
+/// appended: the next mount namespace a guest call copies (podman's and
+/// buildah's `unshare`) holds a copy whose root no longer matches the one the
+/// mount model recorded, and the run stopped by name ("model mount at
+/// .../etc/coredumper.state has no counterpart in the kernel table", S1
+/// acceptance at 08ac3163). A copy is the guest's own file: nothing the host
+/// does to its `/etc` reaches the guest after launch.
+///
+/// The bytes are read through one descriptor, checked unchanged around the
+/// read (device, inode, size, change and modification time) and retried;
+/// still changing after a few reads, the setup is typed
+/// [`hermit::SetupDetached`], which the launcher retries with a fresh
+/// stage. A file Hermit may not read ([`FrozenEtcFile::Unreadable`]), one
+/// that vanished after the listing ([`FrozenEtcFile::Vanished`]) and a name
+/// that reaches no regular file ([`FrozenEtcFile::NotRegular`]) are not
+/// copied; any other failure refuses by name, as the mirror does.
+fn freeze_etc_file(source: &Path, target: &Path) -> Result<FrozenEtcFile, Error> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const ATTEMPTS: u32 = 3;
+    let refuse = |what: String| {
+        Error::new(PolicyRefusal).context(format!(
+            "refusing the staged guest /etc: cannot freeze host /etc file {} ({what}); \
+             the staged mirror is the only /etc the guest may be given \
+             (https://github.com/rrnewton/hermit/issues/4799)",
+            source.display()
+        ))
+    };
+    // Never open what a regular file's name reaches before knowing it is a
+    // regular file: opening a device can act on it.
+    match fs::metadata(source) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return Ok(FrozenEtcFile::NotRegular),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(FrozenEtcFile::Vanished);
+        }
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
+            return Ok(FrozenEtcFile::Unreadable);
+        }
+        Err(error) => return Err(refuse(format!("it cannot be inspected: {error}"))),
+    }
+    for _ in 0..ATTEMPTS {
+        let mut file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(source)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(FrozenEtcFile::Vanished);
+            }
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
+                return Ok(FrozenEtcFile::Unreadable);
+            }
+            // Replaced by a symbolic link after the listing.
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => break,
+            Err(error) => return Err(refuse(format!("it cannot be opened: {error}"))),
+        };
+        let before = nix::sys::stat::fstat(&file)
+            .map_err(|errno| refuse(format!("it cannot be inspected: {errno}")))?;
+        if before.st_mode & libc::S_IFMT != libc::S_IFREG {
+            break;
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| refuse(format!("it cannot be read: {error}")))?;
+        let after = nix::sys::stat::fstat(&file)
+            .map_err(|errno| refuse(format!("it cannot be inspected: {errno}")))?;
+        let unchanged = |stat: &libc::stat| {
+            (
+                stat.st_dev,
+                stat.st_ino,
+                stat.st_size,
+                stat.st_ctime,
+                stat.st_ctime_nsec,
+                stat.st_mtime,
+                stat.st_mtime_nsec,
+            )
+        };
+        if unchanged(&before) != unchanged(&after)
+            || u64::try_from(before.st_size).ok() != Some(bytes.len() as u64)
+        {
+            continue;
+        }
+        let mut copy = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(target)
+            .map_err(|error| refuse(format!("its frozen copy cannot be created: {error}")))?;
+        copy.write_all(&bytes)
+            .map_err(|error| refuse(format!("its frozen copy cannot be written: {error}")))?;
+        copy.set_permissions(fs::Permissions::from_mode(before.st_mode & 0o7777))
+            .map_err(|error| refuse(format!("its frozen copy's mode cannot be set: {error}")))?;
+        let times = [
+            libc::timespec {
+                tv_sec: before.st_atime,
+                tv_nsec: before.st_atime_nsec,
+            },
+            libc::timespec {
+                tv_sec: before.st_mtime,
+                tv_nsec: before.st_mtime_nsec,
+            },
+        ];
+        // SAFETY: `copy` is a live descriptor and `times` holds two timespecs.
+        if unsafe { libc::futimens(copy.as_raw_fd(), times.as_ptr()) } != 0 {
+            return Err(refuse(format!(
+                "its frozen copy's times cannot be set: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        return Ok(FrozenEtcFile::Frozen);
+    }
+    Err(Error::new(hermit::SetupDetached).context(format!(
+        "the host replaced or rewrote /etc file {} while Hermit froze it",
+        source.display()
+    )))
 }
 
 /// One directory of [`mirror_etc_stage`]: `stage` already exists with the
@@ -1594,12 +1748,27 @@ fn mirror_etc_dir(
                     Mount::bind(&source, &target).optional(),
                 ));
             }
-        } else if file_type.is_file()
-            || file_type.is_fifo()
+        } else if file_type.is_file() {
+            match freeze_etc_file(&source, &target)? {
+                // Read-only, as the frozen identity files are: no write of
+                // the guest's reaches the copy or the host.
+                FrozenEtcFile::Frozen => mounts.push(PlannedMount::backend(
+                    Mount::bind(&target, &target).readonly(),
+                )),
+                FrozenEtcFile::Unreadable | FrozenEtcFile::NotRegular => {
+                    File::create(&target).map_err(|_| refuse(&source, "its mirror file"))?;
+                    mounts.push(PlannedMount::backend(
+                        Mount::bind(&source, &target).optional(),
+                    ));
+                }
+                FrozenEtcFile::Vanished => {}
+            }
+        } else if file_type.is_fifo()
             || file_type.is_char_device()
             || file_type.is_block_device()
             || file_type.is_socket()
         {
+            // Live: a copy would not be the same object.
             File::create(&target).map_err(|_| refuse(&source, "its mirror file"))?;
             mounts.push(PlannedMount::backend(
                 Mount::bind(&source, &target).optional(),
@@ -1615,11 +1784,12 @@ fn mirror_etc_dir(
 }
 
 /// The guest's `etc` as private mounts no host rename can detach: a staged
-/// mirror of the host directory (backend binds, hidden from the guest's
-/// mount table) bound recursively over `etc`, with Hermit's frozen
-/// identity files staged as regular files in the mirror and then each
-/// bind-mounted read-only over its guest path, as the frozen binds were
-/// read-only before. `None` when there is nothing to freeze. Returns the
+/// mirror of the host directory ([`mirror_etc_stage`]: its readable regular
+/// files frozen copies, its other entries binds of the host's, all backend
+/// mounts hidden from the guest's mount table) bound recursively over
+/// `etc`, with Hermit's frozen identity files staged as regular files in
+/// the mirror and then each bind-mounted read-only over its guest path, as
+/// the frozen binds were read-only before. `None` when there is nothing to freeze. Returns the
 /// mounts in install order, the stage to keep alive, and the mountinfo
 /// provenance of the cover bind and each frozen bind. Each frozen input
 /// pairs its bytes with the deterministic mountinfo root its bind shows.
@@ -7269,6 +7439,98 @@ mod tests {
         for target in ["/tmp", "/proc/sys", "/procfs", "/proc/fs/nfsd/x"] {
             assert!(!later_mount_covers(&plan(target), 1), "{target}");
         }
+    }
+
+    /// The staged `/etc` freezes every regular file Hermit can read as a copy
+    /// of its bytes, mode and times, bound read-only onto itself, so a host
+    /// that later replaces or rewrites the file changes nothing the guest
+    /// reads; a directory, a FIFO and a file Hermit cannot read stay live
+    /// binds of the host's, and a symbolic link is recreated.
+    #[test]
+    fn the_staged_etc_freezes_readable_files_and_binds_the_rest() {
+        let scratch = tempfile::tempdir().unwrap();
+        let host = scratch.path().join("host");
+        let stage = scratch.path().join("stage");
+        fs::create_dir(&host).unwrap();
+        fs::create_dir(&stage).unwrap();
+        fs::write(host.join("hosts"), b"launch").unwrap();
+        fs::set_permissions(host.join("hosts"), fs::Permissions::from_mode(0o640)).unwrap();
+        let mtime = libc::timespec {
+            tv_sec: 1_700_000_000,
+            tv_nsec: 123_456_789,
+        };
+        let times = [mtime, mtime];
+        let hosts = File::open(host.join("hosts")).unwrap();
+        // SAFETY: `hosts` is a live descriptor and `times` holds two timespecs.
+        assert_eq!(
+            unsafe { libc::futimens(hosts.as_raw_fd(), times.as_ptr()) },
+            0
+        );
+        drop(hosts);
+        fs::write(host.join("shadow"), b"secret").unwrap();
+        fs::set_permissions(host.join("shadow"), fs::Permissions::from_mode(0o000)).unwrap();
+        // A process that may read anything (root) freezes it like any file.
+        let shadow_readable = File::open(host.join("shadow")).is_ok();
+        fs::create_dir(host.join("containers")).unwrap();
+        std::os::unix::fs::symlink("../usr/share/zoneinfo/UTC", host.join("localtime")).unwrap();
+        nix::unistd::mkfifo(&host.join("initctl"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+        let mut mounts = Vec::new();
+        mirror_etc_dir(
+            &host,
+            &stage,
+            &std::collections::BTreeSet::new(),
+            &[],
+            &mut mounts,
+        )
+        .unwrap();
+        let backend_mount = |mount: Mount| {
+            mounts
+                .iter()
+                .any(|planned| planned.backend && planned.mount == mount)
+        };
+
+        let frozen = stage.join("hosts");
+        assert_eq!(fs::read(&frozen).unwrap(), b"launch");
+        let metadata = fs::symlink_metadata(&frozen).unwrap();
+        assert!(metadata.file_type().is_file());
+        assert_eq!(metadata.mode() & 0o7777, 0o640);
+        assert_eq!(
+            (metadata.mtime(), metadata.mtime_nsec()),
+            (1_700_000_000, 123_456_789)
+        );
+        assert!(backend_mount(Mount::bind(&frozen, &frozen).readonly()));
+        assert!(
+            !mounts
+                .iter()
+                .any(|planned| planned.mount.get_source() == Some(host.join("hosts").as_path())),
+            "a frozen file is no bind of the host's"
+        );
+
+        if shadow_readable {
+            assert_eq!(fs::read(stage.join("shadow")).unwrap(), b"secret");
+        } else {
+            assert_eq!(fs::read(stage.join("shadow")).unwrap(), b"");
+            assert!(backend_mount(
+                Mount::bind(host.join("shadow"), stage.join("shadow")).optional()
+            ));
+        }
+        assert!(stage.join("containers").is_dir());
+        assert!(backend_mount(
+            Mount::bind(host.join("containers"), stage.join("containers")).optional()
+        ));
+        assert_eq!(
+            fs::read_link(stage.join("localtime")).unwrap(),
+            Path::new("../usr/share/zoneinfo/UTC")
+        );
+        assert!(backend_mount(
+            Mount::bind(host.join("initctl"), stage.join("initctl")).optional()
+        ));
+
+        // The host replaces the file by rename after launch: the copy stays.
+        fs::write(host.join("hosts.new"), b"rewritten").unwrap();
+        fs::rename(host.join("hosts.new"), host.join("hosts")).unwrap();
+        assert_eq!(fs::read(&frozen).unwrap(), b"launch");
     }
 
     /// A host mount a caller's own mount covers at its mountpoint is never
