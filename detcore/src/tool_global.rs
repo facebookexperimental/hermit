@@ -9561,8 +9561,10 @@ pub enum SignalScope {
 /// kernel confirms. 83 retypes the guest overlays' lifetime record
 /// (`OverlayUnmountCandidates`, `OverlaysUnmounted`, `TrackOverlay`'s layers)
 /// for the model's release decision. 84 adds `MountRpc::PrepareCgroupRoot`, the
-/// root of the cgroup namespace a task is about to make. 84 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 84;
+/// root of the cgroup namespace a task is about to make. 85 adds
+/// `MountRpc::CanEnterMountNs` and `MountRpc::EnteredMountNs`, with which the
+/// guest-mount model follows a setns into a mount namespace. 85 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 85;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a

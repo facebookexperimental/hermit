@@ -584,6 +584,23 @@ pub enum MountRpc {
         /// The sender's cgroup, from its own cgroup namespace's root.
         path: Vec<u8>,
     },
+    /// Appended last. Before the sender's `setns` into the mount namespace
+    /// the kernel numbers `kernel_ns` (`NS_GET_MNTNS_ID` of its
+    /// descriptor): whether the model holds that namespace, so that it can
+    /// follow the move. `Seeded` when it does, a refusal by name when it
+    /// does not.
+    CanEnterMountNs {
+        /// The namespace's kernel ID.
+        kernel_ns: u64,
+    },
+    /// Appended last. The sender's `setns` into the mount namespace the
+    /// kernel numbers `kernel_ns` succeeded: Linux moved it there and set
+    /// its root and working directory to that namespace's root
+    /// (`mntns_install`).
+    EnteredMountNs {
+        /// The namespace's kernel ID.
+        kernel_ns: u64,
+    },
 }
 
 /// The cgroup-namespace roots of the task a guest-mount request comes from,
@@ -1350,6 +1367,8 @@ impl GuestMountState {
             }
             // Detcore's record of namespaces takes it (`tool_global`).
             MountRpc::PrepareCgroupRoot { .. } => MountReply::Seeded,
+            MountRpc::CanEnterMountNs { kernel_ns } => self.can_enter_mount_ns(kernel_ns),
+            MountRpc::EnteredMountNs { kernel_ns } => self.entered_mount_ns(task, kernel_ns),
             MountRpc::TrackOverlay {
                 kernel_mount_id,
                 work,
@@ -1690,6 +1709,42 @@ impl GuestMountState {
     /// A caller whose root `chroot` moved somewhere the model cannot place
     /// is refused by name here, before any reading: a seed or a check
     /// against the model needs the namespace listed from its root.
+    /// Whether the model holds the mount namespace the kernel numbers
+    /// `kernel_ns`, which a `setns` is about to enter: it holds the
+    /// namespace the run started in and every one a guest call it followed
+    /// made. A namespace it does not hold is refused by name before the
+    /// call is made, since the model could not follow the move.
+    fn can_enter_mount_ns(&self, kernel_ns: u64) -> MountReply {
+        if self.ns_by_kernel.contains_key(&kernel_ns) {
+            MountReply::Seeded
+        } else {
+            MountReply::Refuse {
+                errno: libc::EPERM,
+                reason: "the mount model does not hold the namespace the descriptor names"
+                    .to_owned(),
+                unsupported: true,
+            }
+        }
+    }
+
+    /// The sender's `setns` into the mount namespace the kernel numbers
+    /// `kernel_ns` succeeded (`mntns_install`): Linux moved it there and
+    /// set its root and working directory to that namespace's root (the
+    /// topmost mount on its root), so the model places it there, its root
+    /// no longer moved by any `chroot` it made before.
+    fn entered_mount_ns(&mut self, task: DetTid, kernel_ns: u64) -> MountReply {
+        let Some(ns) = self.ns_by_kernel.get(&kernel_ns).copied() else {
+            return MountReply::Diverged {
+                detail: "a setns entered a mount namespace the model does not hold".to_owned(),
+            };
+        };
+        let key = Self::task_key(task);
+        self.model.register_task(key, ns);
+        self.roots.remove(&key);
+        self.chrooted.remove(&key);
+        MountReply::Seeded
+    }
+
     fn prepare(&mut self, task: DetTid, kernel_ns: u64) -> MountReply {
         if self.pending_clones.contains(&Self::task_key(task)) {
             return MountReply::Refuse {
@@ -5799,6 +5854,159 @@ mod tests {
             ),
             "named or consulted",
         );
+    }
+
+    /// setns into a mount namespace (`mntns_install`): the model holds the
+    /// launch namespace and every one a call it followed made. A setns into
+    /// one it holds is followed: the task is placed there, at its root, and
+    /// its mountinfo is that namespace's. One into a namespace it does not
+    /// hold is refused by name before the call is made.
+    #[test]
+    fn a_setns_into_a_mount_namespace_the_model_holds_moves_the_task_there() {
+        let base = vec![km(100, 99, 10, "/", 1), km(105, 100, 15, "/srv", 6)];
+        let copies = vec![km(200, 199, 20, "/", 1), km(205, 200, 25, "/srv", 6)];
+        let view = shown_view(&[10, 15]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let (maker, joiner) = (DetTid::from_raw(3), DetTid::from_raw(4));
+        let handle = |state: &mut GuestMountState, task: DetTid, rpc: MountRpc| {
+            state.handle(
+                task,
+                rpc,
+                &mut Pool(100),
+                &mut Devs(100),
+                &view,
+                &presentation,
+            )
+        };
+        let mut state = GuestMountState::default();
+        assert_eq!(
+            handle(
+                &mut state,
+                maker,
+                MountRpc::Seed {
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: base.clone(),
+                    },
+                    now: (0, 0),
+                }
+            ),
+            MountReply::Seeded
+        );
+        for task in [maker, joiner] {
+            handle(
+                &mut state,
+                task,
+                MountRpc::Prepare {
+                    kernel_ns: 77,
+                    cap_sys_admin: true,
+                },
+            );
+        }
+        // The maker makes namespace 88 and unmounts its copy of /srv there.
+        let reply = handle(
+            &mut state,
+            maker,
+            MountRpc::Commit {
+                op: MountOp::UnshareMountNs {
+                    flags: libc::CLONE_NEWNS as u64,
+                },
+                facts: Vec::new(),
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: KernelTable {
+                        ns_id: 88,
+                        mounts: copies.clone(),
+                    },
+                },
+                now: (0, 0),
+            },
+        );
+        assert!(
+            matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+            "{reply:?}"
+        );
+        let umount = MountOp::Umount {
+            target: b"/srv".to_vec(),
+            flags: 0,
+        };
+        let srv_copy = || {
+            vec![Ok(WireFact {
+                kernel_mount_id: 205,
+                path: b"/".to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: true,
+                final_is_symlink: false,
+            })]
+        };
+        let reply = handle(
+            &mut state,
+            maker,
+            MountRpc::Decide {
+                op: umount.clone(),
+                facts: srv_copy(),
+            },
+        );
+        assert!(matches!(reply, MountReply::Admit { .. }), "{reply:?}");
+        let reply = handle(
+            &mut state,
+            maker,
+            MountRpc::Commit {
+                op: umount,
+                facts: srv_copy(),
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: KernelTable {
+                        ns_id: 88,
+                        mounts: vec![copies[0].clone()],
+                    },
+                },
+                now: (0, 0),
+            },
+        );
+        assert!(
+            matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+            "{reply:?}"
+        );
+        let shows_srv = |state: &mut GuestMountState| {
+            let text = state
+                .render(joiner, false)
+                .expect("rendered")
+                .expect("a namespace");
+            String::from_utf8(text).unwrap().contains(" /srv ")
+        };
+        assert!(shows_srv(&mut state), "the joiner starts in 77");
+        // A namespace the model does not hold: refused by name.
+        match handle(
+            &mut state,
+            joiner,
+            MountRpc::CanEnterMountNs { kernel_ns: 999 },
+        ) {
+            MountReply::Refuse {
+                unsupported: true,
+                reason,
+                ..
+            } => assert!(reason.contains("does not hold"), "{reason}"),
+            other => panic!("not refused: {other:?}"),
+        }
+        // Namespace 88, which the model holds: followed.
+        assert_eq!(
+            handle(
+                &mut state,
+                joiner,
+                MountRpc::CanEnterMountNs { kernel_ns: 88 }
+            ),
+            MountReply::Seeded
+        );
+        assert_eq!(
+            handle(
+                &mut state,
+                joiner,
+                MountRpc::EnteredMountNs { kernel_ns: 88 }
+            ),
+            MountReply::Seeded
+        );
+        assert!(!shows_srv(&mut state), "the joiner now reads 88's table");
     }
 
     /// The A4 rule's later-call stops (third review seat, finding 3, case b,

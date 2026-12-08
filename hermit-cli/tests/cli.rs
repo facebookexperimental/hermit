@@ -16280,6 +16280,73 @@ fn a_namespace_copy_of_a_hidden_host_mount_is_followed_until_the_guest_names_it(
     );
 }
 
+/// setns into a mount namespace (`mntns_install`), against Linux on this
+/// host's kernel. A child makes a mount namespace (`unshare --mount`),
+/// mounts a tmpfs there and waits; its parent does not see that tmpfs, and
+/// enters the child's namespace (`nsenter --mount=/proc/<child>/ns/mnt`,
+/// a `setns` with `CLONE_NEWNS`) to list it from there. Hermit's mount
+/// model follows the move, so the entered shell's mountinfo is that
+/// namespace's, as on Linux.
+#[test]
+fn a_setns_into_a_mount_namespace_shows_that_namespaces_mounts() {
+    let _guard = hermit_run_guard();
+    let scratch = tempfile::Builder::new()
+        .prefix("setns-mount-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the scratch directory");
+    let guest = r#"
+        set -eu
+        D=$1
+        mkdir -p "$D/m"
+        rm -f "$D/ready" "$D/done" "$D/pid"
+        mkfifo "$D/ready" "$D/done"
+        unshare --mount /bin/sh -c 'mount -t tmpfs nsx "$1/m"; echo $$ > "$1/pid"; echo ready > "$1/ready"; read -r x < "$1/done"' sh "$D" &
+        read -r x < "$D/ready"
+        child=$(cat "$D/pid")
+        grep -c " $D/m " /proc/self/mountinfo || true
+        nsenter --mount=/proc/$child/ns/mnt /bin/sh -c 'grep " $1/m " /proc/self/mountinfo | sed "s/.* - //" | cut -d" " -f1,2' sh "$D"
+        echo done > "$D/done"
+        wait
+    "#;
+    let leg = |name: &str| {
+        let dir = scratch.path().join(name);
+        fs::create_dir_all(&dir).expect("failed to create the leg's directory");
+        dir
+    };
+    let native_dir = leg("native");
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "/bin/sh",
+            "-c",
+            guest,
+        ])
+        .arg(guest)
+        .arg(&native_dir)
+        .output()
+        .expect("failed to run the native leg");
+    assert!(native.status.success(), "native leg failed: {native:?}");
+    assert_eq!(stdout(&native), "0\ntmpfs nsx\n", "native Linux");
+    let hermit_dir = leg("hermit");
+    let hermit_dir = hermit_dir.to_str().expect("scratch path is UTF-8");
+    let args = [
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--",
+        "/bin/sh",
+        "-c",
+        guest,
+        guest,
+        hermit_dir,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), stdout(&native), "Hermit answers as Linux");
+}
+
 /// unshare(CLONE_NEWCGROUP|CLONE_NEWNS) in one call, against Linux on this
 /// host's kernel: Linux names a cgroup mount's root from the reader's cgroup
 /// namespace root (`cgroup_show_path`). The guest owns a cgroup namespace (so
@@ -29939,8 +30006,10 @@ fn run_kvm_unshare_of_a_shared_descriptor_table_is_refused_by_name() {
 }
 
 /// tests/c/setns_refusal_rows.c: the setns(2) calls Detcore refuses by name
-/// (`Detcore::handle_setns`): into a user, PID, mount or time namespace
-/// through the nsfs file of its namespace link, through a pidfd, and through
+/// (`Detcore::handle_setns`): into a user, PID or time namespace through the
+/// nsfs file of its namespace link, into a mount namespace the mount model
+/// does not hold (here the run's own, before any mount-family call seeded
+/// the model; one it holds is followed), through a pidfd, and through
 /// an nsfs file Detcore did not see opened by a namespace link, which it
 /// cannot name (`Detcore::setns_unrecorded`): one reopened through
 /// `/proc/self/fd`, and one opened through a symlink to the link (natively,
@@ -29992,7 +30061,7 @@ fn run_ptrace_setns_refuses_by_name_what_it_does_not_model() {
     for reason in [
         "setns into a user namespace: Detcore does not follow a task's move between user namespaces",
         "setns into a PID namespace",
-        "setns into a mount namespace: the mount model does not follow",
+        "setns into a mount namespace: the mount model does not hold the namespace the descriptor names",
         "setns into a time namespace: Detcore's virtual clock is one for the run",
         "setns through a pidfd",
     ] {
