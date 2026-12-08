@@ -124,15 +124,20 @@ interlock remains held across suspension. Ready grants authorize one classified
 continuation on that same generation. Arrived precedes syscall dispatch. The
 terminal owner retains separate recovery authority; callback cancellation
 publishes a named failure before cleanup revokes the grant and releases the
-interlock. The skipped-syscall transport checks its kernel-return signature and
-registers before a new Ready boundary. Observed queued siginfo refuses Ready and
-user continuation. Empty lists do not prove empty pending-signal bitmaps
-(Linux can retain pending bits without siginfo), and do not exclude later
+interlock. On x86-64, the skipped-syscall transport checks its kernel-return
+signature and registers before a new Ready boundary. Observed queued siginfo
+refuses Ready and user continuation. Empty lists do not prove empty pending-signal
+bitmaps (Linux can retain pending bits without siginfo), and do not exclude later
 signal arrival; signal delivery remains an unclassified stop.
 
-This first backend contract supports emulated intercepted syscalls. Native
-injection, deferred tails, signal/timer stops, exec/fork, unknown-syscall handling
-and other unclassified continuations refuse when opted in. Other backends and
+The read-only callback interface supplies no register or memory write capability;
+it does not sandbox Tool code. A callback can use separate raw host capabilities
+to write registers or memory. The interlock guards execution requests, not those
+writes, so a consumer's admission rules must account for them.
+
+This first backend contract supports emulated intercepted syscalls on x86-64.
+Native injection, deferred tails, signal/timer stops, exec/fork, unknown-syscall
+handling and other unclassified continuations refuse when opted in. Other backends and
 `IntoGuest` projection report unsupported installation; `NativeOperationGuest`
 forwards it. The backend clock sample is in `Guest::read_clock` units, not an
 exact timer endpoint or authenticated Detcore clock history. No Detcore runtime
