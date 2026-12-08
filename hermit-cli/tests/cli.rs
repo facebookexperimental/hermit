@@ -383,6 +383,7 @@ static EXIT_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLOSE_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static MEMFD_SEALS_FEXECVE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_NEWPID_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static CLONE_CRUN_NAMESPACES_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHROOT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4408,6 +4409,32 @@ fn memfd_seals_fexecve_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "memfd-seals-fexecve guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn clone_crun_namespaces_guest() -> &'static Path {
+    CLONE_CRUN_NAMESPACES_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("clone-crun-namespaces");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the clone-crun-namespaces guest directory");
+        let guest = build_root.join("clone_crun_namespaces");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/clone_crun_namespaces.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the clone-crun-namespaces guest");
+        assert!(
+            output.status.success(),
+            "clone-crun-namespaces guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -17529,6 +17556,34 @@ fn run_kvm_outputs_after_a_first_process_unshare_covers_their_directory() {
 #[test]
 fn run_ptrace_outputs_after_a_first_process_unshare_covers_their_directory() {
     run_outputs_after_a_first_process_unshare_covers_their_directory("--backend=ptrace");
+}
+
+/// tests/c/clone_crun_namespaces.c: crun's container-init clone,
+/// clone(CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID): the child is pid 1 in
+/// new UTS, IPC and PID namespaces, and its host name change does not reach
+/// its parent. On KVM Detcore keeps the UTS namespace (every backend), the
+/// Linux provider the PID namespace (`pid_ns`) and the child's host thread
+/// makes the IPC one before its first call. Each backend at L2, with the same
+/// output.
+#[test]
+fn run_crun_s_namespace_clone_reads_the_same_on_kvm_and_ptrace() {
+    let guest = clone_crun_namespaces_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let _guard = hermit_run_guard();
+    let script = format!("{guest}; echo rc=$?");
+    let ptrace = run_l2_shell_script("--backend=ptrace", &script);
+    assert_eq!(
+        ptrace,
+        "child: getpid=1\nchild: uts new\nchild: ipc new\nchild: pid new\n\
+         child: nodename=inner\nparent: clone=7 waited=7 status=0 nodename unchanged\nrc=0\n",
+        "ptrace"
+    );
+    if kvm_unavailable("run_crun_s_namespace_clone_reads_the_same_on_kvm_and_ptrace") {
+        eprintln!("skipping the KVM half of the crun namespace clone: /dev/kvm is unavailable");
+        return;
+    }
+    assert_eq!(run_l2_shell_script("--backend=kvm", &script), ptrace, "kvm");
 }
 
 /// tests/c/clone_newpid.c: clone(CLONE_NEWPID) makes the init of a new PID
