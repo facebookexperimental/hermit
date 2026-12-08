@@ -16544,8 +16544,8 @@ fn run_guest_pivot_root_into_a_root_without_proc(backend: &str) {
         .to_str()
         .expect("guest path should be UTF-8");
     let _guard = hermit_run_guard();
-    // Run as a child of the shell: KVM refuses the first process its own
-    // mount namespace by name.
+    // Run as a child of the shell: KVM refuses pivot_root by the first
+    // process, on the thread that drives the run, by name.
     let script = format!("mkdir -p /tmp/prw; {guest} /tmp/prw; echo rc=$?");
     assert_eq!(
         run_l2_shell_script(backend, &script),
@@ -16688,56 +16688,45 @@ fn run_ptrace_memfd_seals_and_fexecve() {
     run_memfd_seals_fexecve("--backend=ptrace");
 }
 
-/// On KVM the run's first process runs on the thread that drives the run,
-/// whose namespaces the supervisor uses, so its own unshare of a mount or
-/// IPC namespace is refused by name (a process it starts may unshare,
-/// `run_kvm_guest_mount_namespace_steps_read_as_on_ptrace` and
-/// `run_kvm_guest_ipc_and_cgroup_namespaces_read_as_on_ptrace`); on ptrace,
-/// the reference, it succeeds as on Linux.
+/// The run's first process unshares its mount and IPC namespaces (`exec`
+/// keeps it the first process) and mounts a tmpfs in its new mount
+/// namespace. On KVM it runs on the thread that drives the run, which may
+/// take new namespaces because Hermit's container made the run's own for the
+/// run alone (reverie-kvm's `set_private_mount_namespace`); its pivot_root
+/// stays refused by name. As on ptrace, the reference, at L2.
+fn run_first_process_unshare(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        ipc=$(readlink /proc/self/ns/ipc)
+        exec unshare -m --ipc sh -c '
+            set -e
+            test "$(readlink /proc/self/ns/ipc)" = "$1" && echo "ipc: same" || echo "ipc: new"
+            mkdir -p /tmp/u
+            mount -t tmpfs none /tmp/u
+            echo hi > /tmp/u/f
+            echo "read: $(cat /tmp/u/f)"
+            echo "row: $(grep " /tmp/u " /proc/self/mountinfo | cut -d" " -f5,8,9)"
+        ' sh "$ipc"
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        "ipc: new\nread: hi\nrow: /tmp/u tmpfs none\n",
+        "{backend}"
+    );
+}
+
 #[test]
-fn run_kvm_the_first_process_unshare_of_a_namespace_is_refused_by_name() {
-    if kvm_unavailable("run_kvm_the_first_process_unshare_of_a_namespace_is_refused_by_name") {
+fn run_kvm_the_first_process_unshare_of_a_namespace_reads_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_the_first_process_unshare_of_a_namespace_reads_as_on_ptrace") {
         eprintln!("skipping the KVM first-process unshare case: /dev/kvm is unavailable");
         return;
     }
-    let _guard = hermit_run_guard();
-    // The mount namespace goes through Detcore's mount model, the IPC one
-    // through its other namespaces; both name the provider's refusal.
-    for (option, flags) in [("-m", "CLONE_NEWNS"), ("--ipc", "CLONE_NEWIPC")] {
-        let args = |backend: &'static str| {
-            [
-                backend,
-                "run",
-                "--strict",
-                "--base-env=minimal",
-                "--epoch=2026-01-01T00:00:00Z",
-                "--",
-                "/usr/bin/unshare",
-                option,
-                "/bin/true",
-            ]
-        };
-        let ptrace = args("--backend=ptrace");
-        assert_success(&hermit(&ptrace), &ptrace);
-        let args = args("--backend=kvm");
-        let output = hermit(&args);
-        assert_eq!(
-            output.status.code(),
-            Some(HERMIT_POLICY_REFUSAL_EXIT),
-            "{args:?}: {}",
-            stderr(&output)
-        );
-        assert!(
-            stderr(&output).contains(&format!(
-                "unshare(flags={flags}): the Linux provider declines unshare: KVM: unshare of a \
-                 namespace on a thread the supervisor also uses (the run's first process runs on \
-                 the thread that drives the run) is refused: the namespace would be the \
-                 supervisor's too; a process it starts can unshare"
-            )),
-            "{args:?}: {}",
-            stderr(&output)
-        );
-    }
+    run_first_process_unshare("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_the_first_process_unshare_of_a_namespace() {
+    run_first_process_unshare("--backend=ptrace");
 }
 
 /// The IPC and cgroup namespaces of `unshare`, made by a shell's child: both
@@ -16897,51 +16886,43 @@ fn run_kvm_a_read_below_a_procfs_mounted_elsewhere_is_refused_by_name() {
     assert!(!stdout(&output).contains("rc="), "{}", stdout(&output));
 }
 
-/// On KVM a mount in Hermit's container namespace, which the supervisor's
-/// threads share, is refused by name (a task's own namespace may mount,
-/// `run_kvm_guest_mount_namespace_steps_read_as_on_ptrace`); on ptrace, the
-/// reference, the guest's tmpfs mount succeeds.
+/// A mount in Hermit's container namespace, the run's first, with no
+/// unshare: a tmpfs mounted, written, read back and unmounted. On KVM the
+/// supervisor's threads share that namespace, as a ptrace tracer does, and
+/// Hermit's container made it for the run alone (reverie-kvm's
+/// `set_private_mount_namespace`), so the guest mounts there as on ptrace,
+/// the reference, at L2.
+fn run_first_namespace_mount(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        set -e
+        mkdir -p /tmp/m
+        mount -t tmpfs none /tmp/m
+        echo hi > /tmp/m/f
+        echo "read: $(cat /tmp/m/f)"
+        echo "row: $(grep " /tmp/m " /proc/self/mountinfo | cut -d" " -f5,8,9)"
+        umount /tmp/m
+        echo "after: $(grep -c " /tmp/m " /proc/self/mountinfo || true)"
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        "read: hi\nrow: /tmp/m tmpfs none\nafter: 0\n",
+        "{backend}"
+    );
+}
+
 #[test]
-fn run_kvm_a_mount_in_the_first_namespace_is_refused_by_name() {
-    if kvm_unavailable("run_kvm_a_mount_in_the_first_namespace_is_refused_by_name") {
+fn run_kvm_a_mount_in_the_first_namespace_reads_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_a_mount_in_the_first_namespace_reads_as_on_ptrace") {
         eprintln!("skipping the KVM first-namespace mount case: /dev/kvm is unavailable");
         return;
     }
-    let _guard = hermit_run_guard();
-    let args = |backend: &'static str| {
-        [
-            backend,
-            "run",
-            "--strict",
-            "--base-env=minimal",
-            "--epoch=2026-01-01T00:00:00Z",
-            "--",
-            "/bin/sh",
-            "-c",
-            "mkdir -p /tmp/m && mount -t tmpfs none /tmp/m && echo mounted",
-        ]
-    };
-    let ptrace = args("--backend=ptrace");
-    let output = hermit(&ptrace);
-    assert_success(&output, &ptrace);
-    assert_eq!(stdout(&output), "mounted\n");
-    let args = args("--backend=kvm");
-    let output = hermit(&args);
-    assert_eq!(
-        output.status.code(),
-        Some(HERMIT_POLICY_REFUSAL_EXIT),
-        "{args:?}: {}",
-        stderr(&output)
-    );
-    assert!(
-        stderr(&output).contains(
-            "the Linux provider declines mount: KVM: mount in the run's first mount namespace, \
-             which the supervisor uses, is refused; a task's own namespace \
-             (unshare(CLONE_NEWNS)) can mount"
-        ),
-        "{}",
-        stderr(&output)
-    );
+    run_first_namespace_mount("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_a_mount_in_the_first_namespace() {
+    run_first_namespace_mount("--backend=ptrace");
 }
 
 /// Signal 33's bit in a signal set (`SigIgn`, `InitialSignals::ignored`).

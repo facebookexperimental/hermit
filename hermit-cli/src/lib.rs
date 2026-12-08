@@ -3679,6 +3679,19 @@ async fn run_kvm(
             .set_host_metadata_timestamps(true)
             .map_err(|error| anyhow!("failed to configure KVM metadata timestamps: {error}"))?;
     }
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-kvm-mntns): In hermit-cli's
+    // container this thread is the container's first, and the container's
+    // mount namespace was made at its clone, before any thread of it, for
+    // this run alone; it ends with the container. Declared so, the guest
+    // mounts, unmounts and unshares there as a ptrace guest does in the same
+    // container, whose tracer shares that namespace too. A library caller and
+    // `--no-namespace` run in a namespace others use, and keep the refusals.
+    if config.in_hermit_container {
+        backend.set_private_mount_namespace(true).map_err(|error| {
+            anyhow!("failed to declare the container's mount namespace to KVM: {error}")
+        })?;
+    }
 
     let execution_started = Instant::now();
     let completion = hermit_run_kvm::run_detcore(&mut backend, config, capture_output)
