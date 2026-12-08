@@ -8239,6 +8239,17 @@ impl GlobalState {
                 })
                 .collect()
         });
+        let mut mountpoint_rewrites: Vec<(Vec<u8>, Vec<u8>)> = rewrites
+            .iter()
+            .filter_map(|rewrite| {
+                Some((
+                    rewrite.raw_mountpoint_prefix.clone()?,
+                    rewrite.deterministic_mountpoint_prefix.clone()?,
+                ))
+            })
+            .collect();
+        mountpoint_rewrites.sort_by_key(|(raw, _)| std::cmp::Reverse(raw.len()));
+        mountpoint_rewrites.dedup();
         let view = StaticView {
             shown,
             device_rewrites: self
@@ -8247,6 +8258,7 @@ impl GlobalState {
                 .iter()
                 .copied()
                 .collect(),
+            mountpoint_rewrites,
         };
         let presentation = DetPresentation {
             memory: crate::machine::MachineDescription::of(&self.cfg).memory,

@@ -717,6 +717,11 @@ pub(crate) struct StaticView {
     pub shown: Option<BTreeMap<u64, ShownRow>>,
     /// Proven `mountinfo` device to `stat` device rewrites.
     pub device_rewrites: BTreeMap<u64, u64>,
+    /// Mount-point prefix rewrites (raw, as the guest is shown it), as the
+    /// static renderer applies them to Hermit's internal staging prefixes
+    /// (`MountInfoRootRewrite::raw_mountpoint_prefix`), in `mountinfo`'s
+    /// escaped form, longest raw prefix first.
+    pub mountpoint_rewrites: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl StaticView {
@@ -758,6 +763,9 @@ pub(crate) struct GuestMountState {
     /// Tasks whose root `chroot` changed: their root is not tracked as a
     /// model location yet, so their mount-family calls are refused by name.
     chrooted: std::collections::BTreeSet<nsm::TaskKey>,
+    /// The static view's mount-point prefix rewrites
+    /// (`StaticView::mountpoint_rewrites`), kept from the first seed.
+    mountpoint_rewrites: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 fn timespec((sec, nsec): (i64, i32)) -> nsm::Timespec {
@@ -950,9 +958,22 @@ impl GuestMountState {
         // strings take precedence over the kernel's.
         let mut sb_facts: BTreeMap<u64, nsm::FsFacts> = BTreeMap::new();
         let mut sb_owned: BTreeMap<u64, bool> = BTreeMap::new();
+        if self.mountpoint_rewrites.is_empty() {
+            self.mountpoint_rewrites = view.mountpoint_rewrites.clone();
+        }
+        // The first shown row of a superblock decides its presented strings
+        // (an installation's own row, which hermit-cli strips of host-owner
+        // options, comes before the copies propagation made of it).
+        let mut sb_from_shown: std::collections::BTreeSet<u64> = Default::default();
         for m in &table.mounts {
             let raw_dev = m.raw_device();
             let row = shown_row(m);
+            if sb_from_shown.contains(&raw_dev) {
+                continue;
+            }
+            if row.is_some() {
+                sb_from_shown.insert(raw_dev);
+            }
             if !sb_facts.contains_key(&raw_dev) || row.is_some() {
                 sb_facts.insert(
                     raw_dev,
@@ -1365,6 +1386,39 @@ impl GuestMountState {
         }
     }
 
+    /// A rendered (escaped) mount point as the guest is shown it: a raw
+    /// staging prefix of Hermit's, at the start or below a component (a
+    /// pivot puts the old root's mounts below the put-old directory), is
+    /// replaced by the path the static view shows it as. Hermit's staging
+    /// directories have random names, so the raw path would differ between
+    /// runs, and it is a host path.
+    fn presented_mount_point(&self, point: &[u8]) -> Vec<u8> {
+        for (raw, shown) in &self.mountpoint_rewrites {
+            if raw.is_empty() {
+                continue;
+            }
+            let found = point
+                .windows(raw.len())
+                .enumerate()
+                .find(|(at, window)| {
+                    *window == raw.as_slice()
+                        && (*at == 0 || point[*at - 1] == b'/')
+                        && matches!(point.get(at + raw.len()), None | Some(b'/'))
+                })
+                .map(|(at, _)| at);
+            if let Some(at) = found {
+                let mut out = point[..at].to_vec();
+                if at > 0 && out.ends_with(b"/") && shown.starts_with(b"/") {
+                    out.pop();
+                }
+                out.extend_from_slice(shown);
+                out.extend_from_slice(&point[at + raw.len()..]);
+                return out;
+            }
+        }
+        point.to_vec()
+    }
+
     /// The nearest mount above `id` the guest is shown.
     fn shown_ancestor(&self, mut id: nsm::MountId) -> Option<u64> {
         for _ in 0..1_000_000 {
@@ -1411,7 +1465,17 @@ impl GuestMountState {
                 continue;
             };
             if mounts {
-                out.extend_from_slice(listing_lines.get(index)?);
+                // `source mountpoint ...`: the mount point is field 2.
+                let line = listing_lines.get(index)?;
+                let mut parts = line.splitn(3, |b| *b == b' ');
+                let source = parts.next()?;
+                let point = parts.next()?;
+                let tail = parts.next()?;
+                out.extend_from_slice(source);
+                out.push(b' ');
+                out.extend_from_slice(&self.presented_mount_point(point));
+                out.push(b' ');
+                out.extend_from_slice(tail);
                 continue;
             }
             let parent_number = if id == root_mount || parent == id {
@@ -1428,7 +1492,17 @@ impl GuestMountState {
                 None => self.model.device_of(id)?,
             };
             out.extend_from_slice(format!("{number} {parent_number} {major}:{minor} ").as_bytes());
-            out.extend_from_slice(rest);
+            // `root mountpoint ...`: the mount point shown where the static
+            // view shows it (Hermit's staging prefixes rewritten).
+            let mut parts = rest.splitn(3, |b| *b == b' ');
+            let root = parts.next()?;
+            let point = parts.next()?;
+            let tail = parts.next()?;
+            out.extend_from_slice(root);
+            out.push(b' ');
+            out.extend_from_slice(&self.presented_mount_point(point));
+            out.push(b' ');
+            out.extend_from_slice(tail);
         }
         Some(out)
     }
@@ -1520,6 +1594,7 @@ mod tests {
         let view = StaticView {
             shown: Some(shown),
             device_rewrites: BTreeMap::new(),
+            mountpoint_rewrites: Vec::new(),
         };
         let presentation = DetPresentation { memory: 1 << 30 };
         let task = DetTid::from_raw(3);
