@@ -238,12 +238,25 @@ detach at its next reading of the namespace, and decides:
   namespace has its root moved by `chroot`, and a later call that reads the
   changed place (an umount of its unlocked parent, a non-recursive bind or a
   move of it, an umount or move of a mount that covered it).
-- It follows the detach as host input, without stopping, in two cases: a
+- It follows the detach as host input, without stopping, in three cases: a
   mount whose location no guest root reaches, because another mount covers
-  it (Hermit's own `/run` over the host's `/run/user/<uid>`), and a hidden
+  it (Hermit's own `/run` over the host's `/run/user/<uid>`); a hidden
   host mount that no guest call made, copied, touched or was shown, whose
   change comes only through the host filesystem (lead-449 ruling on seat C
-  finding 1, 2026-12-08, (B); the owner may overrule).
+  finding 1, 2026-12-08, (B); the owner may overrule); and the copy that a
+  namespace copy (an `unshare` or a `clone` with `CLONE_NEWNS`) made of such
+  a hidden host mount, as long as no later guest call shows, names or
+  consults that copy (the lead's extension of (B), 2026-12-08). A namespace
+  copy copies the whole table without naming any mount, so the copy is
+  exactly as invisible as its original, and the copying observes nothing of
+  the original, which stays as followable as before. A copy of a mount the
+  guest is shown is shown too, and a copy that a later guest call names (its
+  operand resolves on the copy, or the call consults it) stops as any
+  touched mount does. Reading `/proc/self/mountinfo` does not show such a
+  copy: Detcore presents no hidden mount there. Measured case: crun's
+  `unshare` copied another agent's worktree mount, hidden under `/data`,
+  into the container's namespace; when the host removed that mount during
+  an S2 run, the run stopped by name until this extension.
 
 For the mounts it follows, L2 determinism holds relative to an unchanging
 host filesystem, as for every other host-file input: a lookup the guest
@@ -253,8 +266,8 @@ is in what `--verify` compares:
 
 - a line on Hermit's own stderr with the stable prefix
   `HERMIT_HOST_MOUNT_FOLLOWED`, with the count, the model namespace and, for
-  each mount, its kernel mount ID, why it was followed (`covered` or
-  `untouched-host-original`) and its mount point. It is not a log record,
+  each mount, its kernel mount ID, why it was followed (`covered`,
+  `untouched-host-original` or `untouched-host-copy`) and its mount point. It is not a log record,
   and no log level hides it;
 - the run summary's `host_mounts_followed` (`--summary-json`), and the
   full `--summary` report's line "The host detached N host mount(s) ...",

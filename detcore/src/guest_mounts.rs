@@ -43,10 +43,13 @@
 //!   observe such a detach (a shown mount, the call's operand, a mount a
 //!   guest call made, copied, named or consulted, any mount under a moved
 //!   chroot root, and later calls that read or uncover the changed place).
-//!   It follows two classes as host input: a mount no guest root reaches,
-//!   because another mount covers it, and a hidden host mount no guest call
+//!   It follows three classes as host input: a mount no guest root reaches,
+//!   because another mount covers it; a hidden host mount no guest call
 //!   made, copied, touched or was shown (lead-449 ruling on seat C finding 1,
-//!   2026-12-08, (B); owner informed, may overrule). For those, L2
+//!   2026-12-08, (B); owner informed, may overrule); and a copy a namespace
+//!   copy (an unshare or a clone with CLONE_NEWNS) made of such a hidden host
+//!   mount, while no later guest call shows, names or consults the copy (the
+//!   lead's extension of (B), 2026-12-08). For those, L2
 //!   determinism is relative to an unchanging host filesystem, like every
 //!   other host-file input; each is named in a `HERMIT_HOST_MOUNT_FOLLOWED`
 //!   line on Hermit's stderr and in the run summary's `host_mounts_followed`,
@@ -581,6 +584,23 @@ pub enum MountRpc {
         /// The sender's cgroup, from its own cgroup namespace's root.
         path: Vec<u8>,
     },
+    /// Appended last. Before the sender's `setns` into the mount namespace
+    /// the kernel numbers `kernel_ns` (`NS_GET_MNTNS_ID` of its
+    /// descriptor): whether the model holds that namespace, so that it can
+    /// follow the move. `Seeded` when it does, a refusal by name when it
+    /// does not.
+    CanEnterMountNs {
+        /// The namespace's kernel ID.
+        kernel_ns: u64,
+    },
+    /// Appended last. The sender's `setns` into the mount namespace the
+    /// kernel numbers `kernel_ns` succeeded: Linux moved it there and set
+    /// its root and working directory to that namespace's root
+    /// (`mntns_install`).
+    EnteredMountNs {
+        /// The namespace's kernel ID.
+        kernel_ns: u64,
+    },
 }
 
 /// The cgroup-namespace roots of the task a guest-mount request comes from,
@@ -1050,11 +1070,20 @@ pub(crate) struct GuestMountState {
     /// bind of one checks the locked children it had. A call whose result
     /// depends on one stops the run by name (`depends_on_host_change`).
     host_changed: std::collections::BTreeSet<nsm::MountId>,
-    /// The mounts a guest call copied (an unshare's or clone's whole table,
-    /// a bind's source, a recursive bind's submounts): a host detach of one
-    /// that a guest lookup reaches stops the run by name (lead-449 ruling on
-    /// seat C finding 1).
+    /// The mounts a guest call copied by naming them (a bind's source, a
+    /// recursive bind's submounts): a host detach of one that a guest lookup
+    /// reaches stops the run by name (lead-449 ruling on seat C finding 1).
+    /// A namespace copy names no mount: it leaves its originals out of this
+    /// set (`host_copies`).
     copied: std::collections::BTreeSet<nsm::MountId>,
+    /// The copies a namespace copy (an unshare or a clone with
+    /// `CLONE_NEWNS`) made of hidden mounts that came from the host: seeded
+    /// originals, or such copies themselves. Each is exactly as invisible
+    /// as its original, so a host detach of one is followed as for an
+    /// untouched host original, while no guest call shows, names or
+    /// consults it (`untouched-host-copy`; lead-449's extension of ruling
+    /// (B), 2026-12-08).
+    host_copies: std::collections::BTreeSet<nsm::MountId>,
     /// The host mounts the host detached that the model followed as host
     /// input, for the run's summary (`RunSummary::host_mounts_followed`).
     followed: Vec<detcore_model::summary::FollowedHostMount>,
@@ -1338,6 +1367,8 @@ impl GuestMountState {
             }
             // Detcore's record of namespaces takes it (`tool_global`).
             MountRpc::PrepareCgroupRoot { .. } => MountReply::Seeded,
+            MountRpc::CanEnterMountNs { kernel_ns } => self.can_enter_mount_ns(kernel_ns),
+            MountRpc::EnteredMountNs { kernel_ns } => self.entered_mount_ns(task, kernel_ns),
             MountRpc::TrackOverlay {
                 kernel_mount_id,
                 work,
@@ -1678,6 +1709,42 @@ impl GuestMountState {
     /// A caller whose root `chroot` moved somewhere the model cannot place
     /// is refused by name here, before any reading: a seed or a check
     /// against the model needs the namespace listed from its root.
+    /// Whether the model holds the mount namespace the kernel numbers
+    /// `kernel_ns`, which a `setns` is about to enter: it holds the
+    /// namespace the run started in and every one a guest call it followed
+    /// made. A namespace it does not hold is refused by name before the
+    /// call is made, since the model could not follow the move.
+    fn can_enter_mount_ns(&self, kernel_ns: u64) -> MountReply {
+        if self.ns_by_kernel.contains_key(&kernel_ns) {
+            MountReply::Seeded
+        } else {
+            MountReply::Refuse {
+                errno: libc::EPERM,
+                reason: "the mount model does not hold the namespace the descriptor names"
+                    .to_owned(),
+                unsupported: true,
+            }
+        }
+    }
+
+    /// The sender's `setns` into the mount namespace the kernel numbers
+    /// `kernel_ns` succeeded (`mntns_install`): Linux moved it there and
+    /// set its root and working directory to that namespace's root (the
+    /// topmost mount on its root), so the model places it there, its root
+    /// no longer moved by any `chroot` it made before.
+    fn entered_mount_ns(&mut self, task: DetTid, kernel_ns: u64) -> MountReply {
+        let Some(ns) = self.ns_by_kernel.get(&kernel_ns).copied() else {
+            return MountReply::Diverged {
+                detail: "a setns entered a mount namespace the model does not hold".to_owned(),
+            };
+        };
+        let key = Self::task_key(task);
+        self.model.register_task(key, ns);
+        self.roots.remove(&key);
+        self.chrooted.remove(&key);
+        MountReply::Seeded
+    }
+
     fn prepare(&mut self, task: DetTid, kernel_ns: u64) -> MountReply {
         if self.pending_clones.contains(&Self::task_key(task)) {
             return MountReply::Refuse {
@@ -2153,6 +2220,10 @@ impl GuestMountState {
     /// its change comes only through the host filesystem, which Hermit's
     /// stated scope leaves out, so L2 determinism is relative to an
     /// unchanging host filesystem for it, as for every other host-file input.
+    /// By the lead's extension of (B) (2026-12-08), the same holds where the
+    /// subtree holds copies a namespace copy made of such hidden host mounts
+    /// (`host_copies`) that no later guest call showed, named or consulted
+    /// (`untouched-host-copy`): each is exactly as invisible as its original.
     fn why_a_detach_stops(
         &self,
         ns: nsm::NsId,
@@ -2180,8 +2251,11 @@ impl GuestMountState {
         if !self.location_reachable(ns, root) {
             return Ok("covered");
         }
+        let mut reason = "untouched-host-original";
         for mount in subtree {
-            if !self.seeded.contains(mount) {
+            if self.host_copies.contains(mount) {
+                reason = "untouched-host-copy";
+            } else if !self.seeded.contains(mount) {
                 return Err((
                     *mount,
                     "a guest call made it, and a guest path lookup reaches its location",
@@ -2201,7 +2275,7 @@ impl GuestMountState {
                 ));
             }
         }
-        Ok("untouched-host-original")
+        Ok(reason)
     }
 
     /// Record, for the run's evidence, the host detaches followed as host
@@ -3152,10 +3226,22 @@ impl GuestMountState {
             if original.is_some_and(|o| self.host_changed.contains(&o)) {
                 self.host_changed.insert(*created);
             }
-            // A host detach of a mount a guest call copied stops the run by
-            // name (`why_a_detach_stops`).
+            // A host detach of a mount a guest call copied by naming it (a
+            // bind's source, a recursive bind's submounts) stops the run by
+            // name (`why_a_detach_stops`). A namespace copy (an unshare or a
+            // clone with CLONE_NEWNS) copies the whole table and names no
+            // mount: it observes nothing of the original, which stays as
+            // followable as it was, and its copy of a hidden mount that came
+            // from the host is exactly as invisible as that original
+            // (`host_copies`; lead-449's extension of ruling (B)).
             if let Some(original) = original {
-                self.copied.insert(original);
+                if committed.new_mount_ns.is_none() {
+                    self.copied.insert(original);
+                } else if !self.presented.contains_key(&original)
+                    && (self.seeded.contains(&original) || self.host_copies.contains(&original))
+                {
+                    self.host_copies.insert(*created);
+                }
             }
             let hidden = original.is_some_and(|o| !self.presented.contains_key(&o));
             if hidden {
@@ -5570,6 +5656,357 @@ mod tests {
                 reason: "untouched-host-original".to_owned(),
             }]
         );
+    }
+
+    /// The lead's extension of ruling (B) (2026-12-08): an unshare with
+    /// CLONE_NEWNS copies the whole table, hidden host mounts included, and
+    /// names none of them. (a) A host detach of the copy of a hidden host
+    /// mount that no later guest call showed, named or consulted is followed
+    /// (`untouched-host-copy`), and so is one of its original, of which the
+    /// copy observed nothing (`untouched-host-original`). (b) Every other
+    /// stop stays: the copy of a mount the guest is shown stops, and so does
+    /// a hidden copy that a later guest call named.
+    #[test]
+    fn a_namespace_copy_of_a_hidden_host_mount_is_followed_until_a_guest_call_sees_it() {
+        let base = vec![
+            km(100, 99, 10, "/", 1),
+            km(103, 100, 13, "/data", 4),
+            km(104, 103, 14, "/data/x", 5),
+            km(105, 100, 15, "/srv", 6),
+        ];
+        // The unshare's copies, in the caller's new namespace.
+        let copies = vec![
+            km(200, 199, 20, "/", 1),
+            km(203, 200, 23, "/data", 4),
+            km(204, 203, 24, "/data/x", 5),
+            km(205, 200, 25, "/srv", 6),
+        ];
+        let view = shown_view(&[10, 15]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let (caller, stayer) = (DetTid::from_raw(3), DetTid::from_raw(4));
+        let handle = |state: &mut GuestMountState, task: DetTid, rpc: MountRpc| {
+            state.handle(
+                task,
+                rpc,
+                &mut Pool(100),
+                &mut Devs(100),
+                &view,
+                &presentation,
+            )
+        };
+        let launch = |mounts: Vec<KernelMount>| KernelTable { ns_id: 77, mounts };
+        let copied = |mounts: Vec<KernelMount>| KernelTable { ns_id: 88, mounts };
+        let without = |rows: &[KernelMount], gone: u64| -> Vec<KernelMount> {
+            rows.iter()
+                .filter(|m| m.unique_id != gone)
+                .cloned()
+                .collect()
+        };
+        let unshared = || {
+            let mut state = GuestMountState::default();
+            assert_eq!(
+                handle(
+                    &mut state,
+                    caller,
+                    MountRpc::Seed {
+                        table: launch(base.clone()),
+                        now: (0, 0),
+                    }
+                ),
+                MountReply::Seeded
+            );
+            for task in [caller, stayer] {
+                handle(
+                    &mut state,
+                    task,
+                    MountRpc::Prepare {
+                        kernel_ns: 77,
+                        cap_sys_admin: true,
+                    },
+                );
+            }
+            let reply = handle(
+                &mut state,
+                caller,
+                MountRpc::Commit {
+                    op: MountOp::UnshareMountNs {
+                        flags: libc::CLONE_NEWNS as u64,
+                    },
+                    facts: Vec::new(),
+                    outcome: Outcome {
+                        result: Ok(0),
+                        table: copied(copies.clone()),
+                    },
+                    now: (0, 0),
+                },
+            );
+            assert!(
+                matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+                "{reply:?}"
+            );
+            state
+        };
+        let stopped = |reply: MountReply, why: &str| match reply {
+            MountReply::Diverged { detail } => assert!(detail.contains(why), "{detail}"),
+            other => panic!("{why}: not stopped: {other:?}"),
+        };
+        let followed = |state: &GuestMountState, kernel_id: u64, reason: &str| {
+            assert_eq!(
+                state.followed_host_mounts(),
+                vec![detcore_model::summary::FollowedHostMount {
+                    kernel_id,
+                    mount_point: "/data/x".to_owned(),
+                    reason: reason.to_owned(),
+                }]
+            );
+        };
+        // (a) The hidden copy, which no later call showed, named or
+        // consulted: followed.
+        let mut state = unshared();
+        let reply = handle(
+            &mut state,
+            caller,
+            MountRpc::Reconcile {
+                table: copied(without(&copies, 204)),
+                operands: Vec::new(),
+            },
+        );
+        assert_eq!(reply, MountReply::Seeded);
+        followed(&state, 204, "untouched-host-copy");
+        // (a) Its original, seen from the namespace the copy was made from:
+        // the copy observed nothing of it, so it is followed as before.
+        let mut state = unshared();
+        let reply = handle(
+            &mut state,
+            stayer,
+            MountRpc::Reconcile {
+                table: launch(without(&base, 104)),
+                operands: Vec::new(),
+            },
+        );
+        assert_eq!(reply, MountReply::Seeded);
+        followed(&state, 104, "untouched-host-original");
+        // (b) The copy of the shown /srv: a stop.
+        let mut state = unshared();
+        stopped(
+            handle(
+                &mut state,
+                caller,
+                MountRpc::Reconcile {
+                    table: copied(without(&copies, 205)),
+                    operands: Vec::new(),
+                },
+            ),
+            "shown",
+        );
+        // (b) The hidden copy, once a later guest call has named it: a stop.
+        let mut state = unshared();
+        let private = MountOp::Mount {
+            source: None,
+            target: b"/data/x".to_vec(),
+            fstype: None,
+            flags: nsm::MS_PRIVATE,
+            data: None,
+        };
+        let names_the_copy = || {
+            vec![Ok(WireFact {
+                kernel_mount_id: 204,
+                path: b"/data/x".to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: true,
+                final_is_symlink: false,
+            })]
+        };
+        let reply = handle(
+            &mut state,
+            caller,
+            MountRpc::Decide {
+                op: private.clone(),
+                facts: names_the_copy(),
+            },
+        );
+        assert!(matches!(reply, MountReply::Admit { .. }), "{reply:?}");
+        let reply = handle(
+            &mut state,
+            caller,
+            MountRpc::Commit {
+                op: private,
+                facts: names_the_copy(),
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: copied(copies.clone()),
+                },
+                now: (0, 0),
+            },
+        );
+        assert!(
+            matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+            "{reply:?}"
+        );
+        stopped(
+            handle(
+                &mut state,
+                caller,
+                MountRpc::Reconcile {
+                    table: copied(without(&copies, 204)),
+                    operands: Vec::new(),
+                },
+            ),
+            "named or consulted",
+        );
+    }
+
+    /// setns into a mount namespace (`mntns_install`): the model holds the
+    /// launch namespace and every one a call it followed made. A setns into
+    /// one it holds is followed: the task is placed there, at its root, and
+    /// its mountinfo is that namespace's. One into a namespace it does not
+    /// hold is refused by name before the call is made.
+    #[test]
+    fn a_setns_into_a_mount_namespace_the_model_holds_moves_the_task_there() {
+        let base = vec![km(100, 99, 10, "/", 1), km(105, 100, 15, "/srv", 6)];
+        let copies = vec![km(200, 199, 20, "/", 1), km(205, 200, 25, "/srv", 6)];
+        let view = shown_view(&[10, 15]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let (maker, joiner) = (DetTid::from_raw(3), DetTid::from_raw(4));
+        let handle = |state: &mut GuestMountState, task: DetTid, rpc: MountRpc| {
+            state.handle(
+                task,
+                rpc,
+                &mut Pool(100),
+                &mut Devs(100),
+                &view,
+                &presentation,
+            )
+        };
+        let mut state = GuestMountState::default();
+        assert_eq!(
+            handle(
+                &mut state,
+                maker,
+                MountRpc::Seed {
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: base.clone(),
+                    },
+                    now: (0, 0),
+                }
+            ),
+            MountReply::Seeded
+        );
+        for task in [maker, joiner] {
+            handle(
+                &mut state,
+                task,
+                MountRpc::Prepare {
+                    kernel_ns: 77,
+                    cap_sys_admin: true,
+                },
+            );
+        }
+        // The maker makes namespace 88 and unmounts its copy of /srv there.
+        let reply = handle(
+            &mut state,
+            maker,
+            MountRpc::Commit {
+                op: MountOp::UnshareMountNs {
+                    flags: libc::CLONE_NEWNS as u64,
+                },
+                facts: Vec::new(),
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: KernelTable {
+                        ns_id: 88,
+                        mounts: copies.clone(),
+                    },
+                },
+                now: (0, 0),
+            },
+        );
+        assert!(
+            matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+            "{reply:?}"
+        );
+        let umount = MountOp::Umount {
+            target: b"/srv".to_vec(),
+            flags: 0,
+        };
+        let srv_copy = || {
+            vec![Ok(WireFact {
+                kernel_mount_id: 205,
+                path: b"/".to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: true,
+                final_is_symlink: false,
+            })]
+        };
+        let reply = handle(
+            &mut state,
+            maker,
+            MountRpc::Decide {
+                op: umount.clone(),
+                facts: srv_copy(),
+            },
+        );
+        assert!(matches!(reply, MountReply::Admit { .. }), "{reply:?}");
+        let reply = handle(
+            &mut state,
+            maker,
+            MountRpc::Commit {
+                op: umount,
+                facts: srv_copy(),
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: KernelTable {
+                        ns_id: 88,
+                        mounts: vec![copies[0].clone()],
+                    },
+                },
+                now: (0, 0),
+            },
+        );
+        assert!(
+            matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+            "{reply:?}"
+        );
+        let shows_srv = |state: &mut GuestMountState| {
+            let text = state
+                .render(joiner, false)
+                .expect("rendered")
+                .expect("a namespace");
+            String::from_utf8(text).unwrap().contains(" /srv ")
+        };
+        assert!(shows_srv(&mut state), "the joiner starts in 77");
+        // A namespace the model does not hold: refused by name.
+        match handle(
+            &mut state,
+            joiner,
+            MountRpc::CanEnterMountNs { kernel_ns: 999 },
+        ) {
+            MountReply::Refuse {
+                unsupported: true,
+                reason,
+                ..
+            } => assert!(reason.contains("does not hold"), "{reason}"),
+            other => panic!("not refused: {other:?}"),
+        }
+        // Namespace 88, which the model holds: followed.
+        assert_eq!(
+            handle(
+                &mut state,
+                joiner,
+                MountRpc::CanEnterMountNs { kernel_ns: 88 }
+            ),
+            MountReply::Seeded
+        );
+        assert_eq!(
+            handle(
+                &mut state,
+                joiner,
+                MountRpc::EnteredMountNs { kernel_ns: 88 }
+            ),
+            MountReply::Seeded
+        );
+        assert!(!shows_srv(&mut state), "the joiner now reads 88's table");
     }
 
     /// The A4 rule's later-call stops (third review seat, finding 3, case b,

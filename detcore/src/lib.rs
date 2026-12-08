@@ -64,6 +64,7 @@ mod file_owner;
 mod finalization;
 pub mod guest_log;
 mod guest_mounts;
+mod guest_seccomp;
 pub mod host_fs;
 mod host_inputs;
 pub mod host_timed_producers;
@@ -106,6 +107,7 @@ mod reserved_input;
 mod resources;
 mod scheduler;
 mod secure_exec;
+mod setter_ids;
 mod shared_open_files;
 mod sigalrm_phase1;
 #[cfg(test)]
@@ -1635,6 +1637,63 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// Boxed at its post-dispatch call sites so those rare error paths
     /// do not grow every syscall's future
     /// (`hot_path_futures_stay_small`).
+    /// The end of a syscall a guest seccomp filter did not allow
+    /// (`guest_seccomp`), which never ran: what the end of
+    /// `handle_syscall_event` does for any call's result, less what only a
+    /// call that ran can need (its waits, its descriptors, its buffers).
+    async fn finish_seccomp_skipped_call<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: &Syscall,
+        res: Result<i64, Error>,
+        count: u64,
+        injected_at_entry: Option<u64>,
+        boundary_token: Option<preemptions::callback_history::Token>,
+    ) -> Result<i64, Error> {
+        syscall_histogram::finish::<T, _>(guest, call.number(), &res, injected_at_entry);
+        let finished = match &res {
+            Ok(value) => Some(*value),
+            Err(Error::Errno(errno)) => Some(-i64::from(errno.into_raw())),
+            Err(_) => None,
+        };
+        if let Some(result) = finished {
+            guest.thread_state_mut().delivery_interruption = Some(reverie::Interruption::Return {
+                syscall: call.number() as i64,
+                result,
+            });
+        }
+        let dettid = guest.thread_state().dettid;
+        detlog!(
+            event = crate::detlog::DetLogEvent::SyscallResult {
+                finished_syscall_number: count,
+            };
+            "[syscall][detcore, dtid {}] finish syscall #{}: {} = {:?}",
+            dettid,
+            count,
+            display_syscall_finished(call, &guest.memory(), &res),
+            res
+        );
+        if self.cfg.sequentialize_threads && self.cfg.observes_schedevents() {
+            let access = self.access_trace_exit(guest, call, finished, None);
+            trace_schedevent_with_access(
+                guest,
+                with_guest_time(
+                    guest,
+                    SchedEvent::syscall(dettid, call.number(), SyscallPhase::Posthook),
+                ),
+                true,
+                access,
+            )
+            .await;
+        }
+        self.publish_posthook_checkpoint(guest, count, &res, None)
+            .await;
+        guest.thread_state_mut().in_uncharged_bootstrap_syscall = false;
+        self.post_handler_hook_observed(guest, CheckIn::Event, boundary_token)
+            .await;
+        self.complete_syscall(guest, call, res).await
+    }
+
     async fn complete_after_posthook<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -5309,13 +5368,14 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
     }
 
     /// A sequentialized run lets one guest thread run guest code at a time,
-    /// and Detcore refuses every way to install a seccomp filter: `seccomp(2)`
-    /// (`handle_seccomp`, EOPNOTSUPP or an earlier argument error) and
-    /// `prctl(PR_SET_SECCOMP)` (not a supported option, ENOSYS). Both
-    /// refusals need the call intercepted, so the declaration also requires
-    /// both in the subscriptions. The ptrace backend then keeps the guest's
-    /// SIGTRAP action and mask across its own single-steps
-    /// (<https://github.com/rrnewton/hermit/issues/4409>).
+    /// and Detcore never lets a guest install a seccomp filter in the kernel:
+    /// `seccomp(2)` (`handle_seccomp`) and `prctl(PR_SET_SECCOMP)`
+    /// (`handle_prctl_seccomp`) keep the guest's filters in Detcore's own
+    /// record, which Detcore enforces at each syscall's entry
+    /// (`guest_seccomp`), or refuse them. Both need the call intercepted, so
+    /// the declaration also requires both in the subscriptions. The ptrace
+    /// backend then keeps the guest's SIGTRAP action and mask across its own
+    /// single-steps (<https://github.com/rrnewton/hermit/issues/4409>).
     ///
     /// One exception to "one at a time": a call the scheduler runs in the
     /// background (`BlockingExternalIO`, `BlockingRtSigsuspend`) is injected
@@ -6620,6 +6680,18 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     // So do the connections waiting for an accept.
                     unix_connections,
                     live_tasks,
+                    // The child starts with its creator's filters and
+                    // no_new_privs (`copy_seccomp`), in the run's one record.
+                    guest_seccomp: {
+                        let process = if clone_flags.contains(CloneFlags::CLONE_THREAD) {
+                            pts.1.detpid.unwrap_or(pts.1.dettid)
+                        } else {
+                            dettid
+                        };
+                        pts.1.guest_seccomp.inherit(pts.1.dettid, dettid, process);
+                        Arc::clone(&pts.1.guest_seccomp)
+                    },
+                    guest_seccomp_cache: Default::default(),
                     parent_process_cpu_time: if clone_flags.contains(CloneFlags::CLONE_THREAD) {
                         pts.1.parent_process_cpu_time.clone()
                     } else {
@@ -6976,6 +7048,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         crate::watch::rearm_after_exec(guest);
         // A nonleader exec preserves the survivor's state and PMU counter, but
         // Linux changes its TID. Bind that state before any image callback RPC.
+        let seccomp_former = guest.thread_state().dettid;
         match tool_global::reconnect_exec(guest).await {
             Err(Errno::EOPNOTSUPP) => {
                 let message = "unsupported: preemption recording and replay across nonleader exec";
@@ -6993,6 +7066,14 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
             }
             result => result?,
         }
+        // The exec keeps the task's seccomp filters and no_new_privs, under
+        // the identity it now has; the other threads of its process are gone
+        // (`GuestSeccomp::at_exec`).
+        let seccomp_current = guest.thread_state().dettid;
+        guest
+            .thread_state()
+            .guest_seccomp
+            .at_exec(seccomp_former, seccomp_current);
         // Re-emit the registration pairing under the identity the exec
         // bound: a non-leader exec retargets the backend guest_tid to
         // the leader's tid with no fresh thread start, so backend
@@ -7733,6 +7814,42 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 resource_request(guest, request).await;
             }
 
+            // A seccomp filter the guest installed judges the call first, as
+            // Linux's `__seccomp_filter` does at syscall entry: a call it does
+            // not allow is never handled (`guest_seccomp`). One atomic load
+            // while no task of the run has a filter.
+            let seccomp_check = {
+                let state = guest.thread_state_mut();
+                let dettid = state.dettid;
+                state
+                    .guest_seccomp
+                    .entry_check(dettid, &mut state.guest_seccomp_cache)
+            };
+            if let Some(check) = seccomp_check {
+                let (sysno, args) = call.into_parts();
+                let args = [
+                    args.arg0 as u64,
+                    args.arg1 as u64,
+                    args.arg2 as u64,
+                    args.arg3 as u64,
+                    args.arg4 as u64,
+                    args.arg5 as u64,
+                ];
+                if let Some(res) =
+                    Box::pin(self.guest_seccomp_entry(guest, sysno, sysno.id(), args, check)).await
+                {
+                    return Box::pin(self.finish_seccomp_skipped_call(
+                        guest,
+                        &call,
+                        res,
+                        new_count,
+                        injected_at_entry,
+                        boundary_token,
+                    ))
+                    .await;
+                }
+            }
+
             // For `hermit run --verify`: a name the guest itself rebinds is not a
             // host input change (see `detcore_model::host_input`). Reported before
             // the call runs, whatever its outcome, so that a change the kernel
@@ -8392,13 +8509,30 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     if matches!(call.number(), Sysno::setfsuid | Sysno::setfsgid)
                         && guest.thread_state().in_guest_user_namespace =>
                 {
-                    self.reset_parent_death_on_credential_change(guest, &call)
-                        .await;
-                    let query = Syscall::from_raw(
-                        call.number(),
-                        reverie::syscalls::SyscallArgs::new(u32::MAX as usize, 0, 0, 0, 0, 0),
-                    );
-                    guest.inject(query).await.map_err(Error::from)
+                    // An id the namespace does not map commits nothing
+                    // (`setter_ids`), so it leaves the parent-death signal.
+                    match self.credential_setter_precheck(guest, &call).await {
+                        Err(refusal) => Err(refusal),
+                        Ok(setter_ids::SetterPrecheck::Fails(errno)) => Err(Error::Errno(errno)),
+                        Ok(precheck) => {
+                            if precheck == setter_ids::SetterPrecheck::Proceeds {
+                                self.reset_parent_death_on_credential_change(guest, &call)
+                                    .await;
+                            }
+                            let query = Syscall::from_raw(
+                                call.number(),
+                                reverie::syscalls::SyscallArgs::new(
+                                    u32::MAX as usize,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                ),
+                            );
+                            guest.inject(query).await.map_err(Error::from)
+                        }
+                    }
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
                 // TODO-HUMAN-REVIEW(#787): BATCH 38. The credential-setting family
@@ -8414,12 +8548,25 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // effective or filesystem id also clears the caller's
                 // parent-death signal, as Linux's `commit_creds` does
                 // (`Detcore::reset_parent_death_on_credential_change`).
+                // TODO-HUMAN-REVIEW(nested-containers-setid): before that,
+                // Linux's id checks reach the guest (`setter_ids`): EINVAL for
+                // an id the caller's user namespace does not map (Hermit's
+                // container maps only 0), and setfsuid and setfsgid of one
+                // commit nothing. The virtual root passes every permission
+                // check, setgroups' included, which Hermit's container denies.
                 SyscallClassification::Determinized
                     if is_credential_identity_noop_syscall(call.number()) =>
                 {
-                    self.reset_parent_death_on_credential_change(guest, &call)
-                        .await;
-                    Ok(0)
+                    match self.credential_setter_precheck(guest, &call).await {
+                        Ok(setter_ids::SetterPrecheck::Proceeds) => {
+                            self.reset_parent_death_on_credential_change(guest, &call)
+                                .await;
+                            Ok(0)
+                        }
+                        Ok(setter_ids::SetterPrecheck::CommitsNothing) => Ok(0),
+                        Ok(setter_ids::SetterPrecheck::Fails(errno)) => Err(Error::Errno(errno)),
+                        Err(refusal) => Err(refusal),
+                    }
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
                 // TODO-HUMAN-REVIEW(#1851): The file-ownership mutation family
@@ -9784,6 +9931,64 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
             thread_state.stats.syscall_count
         };
         let injected_at_entry = guest.injected_syscalls();
+
+        // A seccomp filter the guest installed judges the call first, as
+        // Linux's does before any kernel could find the number unknown
+        // (`guest_seccomp`): what it does not allow takes its verdict, with
+        // no refusal of the number.
+        let seccomp_check = {
+            let state = guest.thread_state_mut();
+            let dettid = state.dettid;
+            state
+                .guest_seccomp
+                .entry_check(dettid, &mut state.guest_seccomp_cache)
+        };
+        if let Some(check) = seccomp_check {
+            let args = [
+                raw.args.arg0 as u64,
+                raw.args.arg1 as u64,
+                raw.args.arg2 as u64,
+                raw.args.arg3 as u64,
+                raw.args.arg4 as u64,
+                raw.args.arg5 as u64,
+            ];
+            if let Some(res) = Box::pin(self.guest_seccomp_entry(
+                guest,
+                Sysno::seccomp,
+                raw.nr as i32,
+                args,
+                check,
+            ))
+            .await
+            {
+                syscall_histogram::finish_raw::<T, _>(guest, nr, &res, injected_at_entry);
+                if let Some(result) = match &res {
+                    Ok(value) => Some(*value),
+                    Err(Error::Errno(errno)) => Some(-i64::from(errno.into_raw())),
+                    Err(_) => None,
+                } {
+                    guest.thread_state_mut().delivery_interruption =
+                        Some(reverie::Interruption::Return {
+                            syscall: i64::from(nr),
+                            result,
+                        });
+                }
+                detlog!(
+                    event = crate::detlog::DetLogEvent::SyscallResult {
+                        finished_syscall_number: new_count,
+                    };
+                    "[syscall][detcore, dtid {}] finish syscall #{}: {} = {:?}",
+                    dettid,
+                    new_count,
+                    name,
+                    res
+                );
+                guest.thread_state_mut().in_uncharged_bootstrap_syscall = false;
+                self.post_handler_hook_observed(guest, CheckIn::Event, boundary_token)
+                    .await;
+                return res;
+            }
+        }
 
         if self.cfg.strict_unknown_syscalls {
             // First-class accounting before the run ends: the DETLOG finish

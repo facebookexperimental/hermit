@@ -261,6 +261,8 @@ static FUSE_DIRECTORY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static UTS_NAME_PROCFS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCFS_ALIAS_OPATH_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static NAMESPACE_KIND_CALLS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static CREDENTIAL_SETTER_IDS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static TMPFS_REMOUNT_IDENTITY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static FUSE_SERVE_STDIN_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static LAST_BAND_BACKGROUND_CALL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_POLLER_BESIDE_SLEEPERS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -381,6 +383,7 @@ static EXIT_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static REALTIME_SIBLING_SIGNAL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLOSE_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static MEMFD_SEALS_FEXECVE_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static CLONE_NEWPID_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHROOT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4432,6 +4435,31 @@ fn memfd_seals_fexecve_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "memfd-seals-fexecve guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn clone_newpid_guest() -> &'static Path {
+    CLONE_NEWPID_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("clone-newpid");
+        fs::create_dir_all(&build_root).expect("failed to create the clone-newpid guest directory");
+        let guest = build_root.join("clone_newpid");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/clone_newpid.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the clone-newpid guest");
+        assert!(
+            output.status.success(),
+            "clone-newpid guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -16180,6 +16208,203 @@ fn a_host_remount_of_a_covered_mount_during_a_verify_pair_is_followed_outside_th
     );
 }
 
+/// The lead's extension of ruling (B), against this host's kernel. The host
+/// mounts P and, below it, C, both hidden from the guest. The guest copies
+/// its mount namespace with `unshare --mount`, and the copy's shell waits at
+/// a FIFO while the host removes C (umount, then rmdir), which detaches C's
+/// copies in every namespace. (a) No guest call showed, named or consulted
+/// the copy of C: its detach is followed at the copy's next mount call
+/// (`untouched-host-copy`), and the original's, seen when the guest is back
+/// in the namespace it started in, is followed too (`untouched-host-original`).
+/// (b) The copy's shell first names its copy of C (`mount --make-private`):
+/// the same detach stops the run by name.
+#[test]
+fn a_namespace_copy_of_a_hidden_host_mount_is_followed_until_the_guest_names_it() {
+    let _guard = hermit_run_guard();
+    let scratch = tempfile::Builder::new()
+        .prefix("namespace-copy-detach-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the scratch directory");
+    let host = r#"
+        set -eu
+        D=$1; HERMIT=$2
+        # leg NAME TOUCH: the host mounts P and its child C; the guest's
+        # namespace copy (TOUCH: names its copy of C first) waits while the
+        # host removes C, then makes a mount call; so does the launch
+        # namespace afterwards.
+        leg() {
+            name=$1; touch=$2
+            mkdir -p "$D/p" "$D/t"
+            mount -t tmpfs p "$D/p"
+            mkdir -p "$D/p/c"
+            mount -t tmpfs c "$D/p/c"
+            rm -f "$D/ready" "$D/go"
+            mkfifo "$D/ready" "$D/go"
+            printf '%s\n' \
+                "$touch" \
+                'echo ready > "$1/ready"; read -r go < "$1/go"' \
+                'mount -t tmpfs t "$1/t" && umount "$1/t" && echo copy-ok' > "$D/inner.sh"
+            printf '%s\n' \
+                'unshare --mount /bin/sh "$1/inner.sh" "$1"' \
+                'mount -t tmpfs t "$1/t" && umount "$1/t" && echo launch-ok' > "$D/outer.sh"
+            "$HERMIT" run --strict --epoch=2026-01-01T00:00:00Z --base-env=minimal \
+                --summary-json "$D/$name.json" -- /bin/sh "$D/outer.sh" "$D" \
+                > "$D/$name.out" 2> "$D/$name.err" &
+            holder=$!
+            timeout 300 cat "$D/ready" > /dev/null
+            umount "$D/p/c"
+            rmdir "$D/p/c"
+            timeout 300 sh -c 'echo go > "$1"' sh "$D/go"
+            status=0
+            wait "$holder" || status=$?
+            echo "exit $status" >> "$D/$name.out"
+            umount "$D/p"
+        }
+        leg untouched ':'
+        leg named 'mount --make-private "$1/p/c" && echo named'
+    "#;
+    let output = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "/bin/sh",
+            "-c",
+            host,
+            "sh",
+        ])
+        .arg(scratch.path())
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .output()
+        .expect("failed to run the host half under unshare");
+    let read = |name: &str| {
+        fs::read_to_string(scratch.path().join(name))
+            .unwrap_or_else(|error| panic!("failed to read {name}: {error}"))
+    };
+    assert!(
+        output.status.success(),
+        "host half failed: {output:?}\nuntouched stderr:\n{}\nnamed stderr:\n{}",
+        fs::read_to_string(scratch.path().join("untouched.err")).unwrap_or_default(),
+        fs::read_to_string(scratch.path().join("named.err")).unwrap_or_default()
+    );
+    // (a) Both detaches followed: the copy's and the original's.
+    let untouched_err = read("untouched.err");
+    assert_eq!(
+        read("untouched.out"),
+        "copy-ok\nlaunch-ok\nexit 0\n",
+        "hermit stderr:\n{untouched_err}"
+    );
+    let summary: serde_json::Value =
+        serde_json::from_str(&read("untouched.json")).expect("the summary is JSON");
+    let followed = summary["host_mounts_followed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no host_mounts_followed in the summary: {summary}"));
+    let reasons: Vec<&str> = followed
+        .iter()
+        .map(|mount| mount["reason"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        reasons,
+        ["untouched-host-copy", "untouched-host-original"],
+        "{summary}"
+    );
+    assert!(
+        followed.iter().all(|mount| mount["mount_point"]
+            .as_str()
+            .is_some_and(|point| point.ends_with("/p/c"))),
+        "{summary}"
+    );
+    assert_eq!(
+        untouched_err
+            .matches("HERMIT_HOST_MOUNT_FOLLOWED count=1 ")
+            .count(),
+        2,
+        "hermit stderr:\n{untouched_err}"
+    );
+    // (b) The copy the guest named: the detach stops the run by name.
+    let named_err = read("named.err");
+    assert!(
+        read("named.out").starts_with("named\n"),
+        "hermit stderr:\n{named_err}"
+    );
+    assert!(
+        named_err.contains("a guest call named or consulted it")
+            && named_err.contains("HERMIT_POLICY_REFUSAL"),
+        "hermit stderr:\n{named_err}"
+    );
+    assert!(
+        !named_err.contains("HERMIT_HOST_MOUNT_FOLLOWED"),
+        "hermit stderr:\n{named_err}"
+    );
+}
+
+/// setns into a mount namespace (`mntns_install`), against Linux on this
+/// host's kernel. A child makes a mount namespace (`unshare --mount`),
+/// mounts a tmpfs there and waits; its parent does not see that tmpfs, and
+/// enters the child's namespace (`nsenter --mount=/proc/<child>/ns/mnt`,
+/// a `setns` with `CLONE_NEWNS`) to list it from there. Hermit's mount
+/// model follows the move, so the entered shell's mountinfo is that
+/// namespace's, as on Linux.
+#[test]
+fn a_setns_into_a_mount_namespace_shows_that_namespaces_mounts() {
+    let _guard = hermit_run_guard();
+    let scratch = tempfile::Builder::new()
+        .prefix("setns-mount-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the scratch directory");
+    let guest = r#"
+        set -eu
+        D=$1
+        mkdir -p "$D/m"
+        rm -f "$D/ready" "$D/done" "$D/pid"
+        mkfifo "$D/ready" "$D/done"
+        unshare --mount /bin/sh -c 'mount -t tmpfs nsx "$1/m"; echo $$ > "$1/pid"; echo ready > "$1/ready"; read -r x < "$1/done"' sh "$D" &
+        read -r x < "$D/ready"
+        child=$(cat "$D/pid")
+        grep -c " $D/m " /proc/self/mountinfo || true
+        nsenter --mount=/proc/$child/ns/mnt /bin/sh -c 'grep " $1/m " /proc/self/mountinfo | sed "s/.* - //" | cut -d" " -f1,2' sh "$D"
+        echo done > "$D/done"
+        wait
+    "#;
+    let leg = |name: &str| {
+        let dir = scratch.path().join(name);
+        fs::create_dir_all(&dir).expect("failed to create the leg's directory");
+        dir
+    };
+    let native_dir = leg("native");
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "/bin/sh",
+            "-c",
+            guest,
+        ])
+        .arg(guest)
+        .arg(&native_dir)
+        .output()
+        .expect("failed to run the native leg");
+    assert!(native.status.success(), "native leg failed: {native:?}");
+    assert_eq!(stdout(&native), "0\ntmpfs nsx\n", "native Linux");
+    let hermit_dir = leg("hermit");
+    let hermit_dir = hermit_dir.to_str().expect("scratch path is UTF-8");
+    let args = [
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--",
+        "/bin/sh",
+        "-c",
+        guest,
+        guest,
+        hermit_dir,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), stdout(&native), "Hermit answers as Linux");
+}
+
 /// unshare(CLONE_NEWCGROUP|CLONE_NEWNS) in one call, against Linux on this
 /// host's kernel: Linux names a cgroup mount's root from the reader's cgroup
 /// namespace root (`cgroup_show_path`). The guest owns a cgroup namespace (so
@@ -16712,8 +16937,8 @@ fn run_guest_pivot_root_into_a_root_without_proc(backend: &str) {
         .to_str()
         .expect("guest path should be UTF-8");
     let _guard = hermit_run_guard();
-    // Run as a child of the shell: KVM refuses the first process its own
-    // mount namespace by name.
+    // Run as a child of the shell: KVM refuses pivot_root by the first
+    // process, on the thread that drives the run, by name.
     let script = format!("mkdir -p /tmp/prw; {guest} /tmp/prw; echo rc=$?");
     assert_eq!(
         run_l2_shell_script(backend, &script),
@@ -16891,56 +17116,45 @@ fn run_ptrace_memfd_seals_and_fexecve() {
     run_memfd_seals_fexecve("--backend=ptrace");
 }
 
-/// On KVM the run's first process runs on the thread that drives the run,
-/// whose namespaces the supervisor uses, so its own unshare of a mount or
-/// IPC namespace is refused by name (a process it starts may unshare,
-/// `run_kvm_guest_mount_namespace_steps_read_as_on_ptrace` and
-/// `run_kvm_guest_ipc_and_cgroup_namespaces_read_as_on_ptrace`); on ptrace,
-/// the reference, it succeeds as on Linux.
+/// The run's first process unshares its mount and IPC namespaces (`exec`
+/// keeps it the first process) and mounts a tmpfs in its new mount
+/// namespace. On KVM it runs on the thread that drives the run, which may
+/// take new namespaces because Hermit's container made the run's own for the
+/// run alone (reverie-kvm's `set_private_mount_namespace`); its pivot_root
+/// stays refused by name. As on ptrace, the reference, at L2.
+fn run_first_process_unshare(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        ipc=$(readlink /proc/self/ns/ipc)
+        exec unshare -m --ipc sh -c '
+            set -e
+            test "$(readlink /proc/self/ns/ipc)" = "$1" && echo "ipc: same" || echo "ipc: new"
+            mkdir -p /tmp/u
+            mount -t tmpfs none /tmp/u
+            echo hi > /tmp/u/f
+            echo "read: $(cat /tmp/u/f)"
+            echo "row: $(grep " /tmp/u " /proc/self/mountinfo | cut -d" " -f5,8,9)"
+        ' sh "$ipc"
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        "ipc: new\nread: hi\nrow: /tmp/u tmpfs none\n",
+        "{backend}"
+    );
+}
+
 #[test]
-fn run_kvm_the_first_process_unshare_of_a_namespace_is_refused_by_name() {
-    if kvm_unavailable("run_kvm_the_first_process_unshare_of_a_namespace_is_refused_by_name") {
+fn run_kvm_the_first_process_unshare_of_a_namespace_reads_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_the_first_process_unshare_of_a_namespace_reads_as_on_ptrace") {
         eprintln!("skipping the KVM first-process unshare case: /dev/kvm is unavailable");
         return;
     }
-    let _guard = hermit_run_guard();
-    // The mount namespace goes through Detcore's mount model, the IPC one
-    // through its other namespaces; both name the provider's refusal.
-    for (option, flags) in [("-m", "CLONE_NEWNS"), ("--ipc", "CLONE_NEWIPC")] {
-        let args = |backend: &'static str| {
-            [
-                backend,
-                "run",
-                "--strict",
-                "--base-env=minimal",
-                "--epoch=2026-01-01T00:00:00Z",
-                "--",
-                "/usr/bin/unshare",
-                option,
-                "/bin/true",
-            ]
-        };
-        let ptrace = args("--backend=ptrace");
-        assert_success(&hermit(&ptrace), &ptrace);
-        let args = args("--backend=kvm");
-        let output = hermit(&args);
-        assert_eq!(
-            output.status.code(),
-            Some(HERMIT_POLICY_REFUSAL_EXIT),
-            "{args:?}: {}",
-            stderr(&output)
-        );
-        assert!(
-            stderr(&output).contains(&format!(
-                "unshare(flags={flags}): the Linux provider declines unshare: KVM: unshare of a \
-                 namespace on a thread the supervisor also uses (the run's first process runs on \
-                 the thread that drives the run) is refused: the namespace would be the \
-                 supervisor's too; a process it starts can unshare"
-            )),
-            "{args:?}: {}",
-            stderr(&output)
-        );
-    }
+    run_first_process_unshare("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_the_first_process_unshare_of_a_namespace() {
+    run_first_process_unshare("--backend=ptrace");
 }
 
 /// The IPC and cgroup namespaces of `unshare`, made by a shell's child: both
@@ -17307,51 +17521,145 @@ fn run_kvm_a_read_below_a_procfs_mounted_elsewhere_is_refused_by_name() {
     assert!(!stdout(&output).contains("rc="), "{}", stdout(&output));
 }
 
-/// On KVM a mount in Hermit's container namespace, which the supervisor's
-/// threads share, is refused by name (a task's own namespace may mount,
-/// `run_kvm_guest_mount_namespace_steps_read_as_on_ptrace`); on ptrace, the
-/// reference, the guest's tmpfs mount succeeds.
+/// The run's first process unshares its mount namespace (`exec unshare -m`
+/// keeps it the first process) and mounts a tmpfs over the directory the
+/// run's `--summary-json` and `--record-preemptions-to` name; both files
+/// still reach that directory on the host, and the guest's file in its tmpfs
+/// does not. On KVM the first process runs on the thread that drives the
+/// run, which returns to the namespaces it started in at the run's end
+/// (reverie-linuxemu's `return_driving_thread`), and Detcore writes both
+/// files through its handle on the host root (`host_fs`); on ptrace, the
+/// reference, the tracer never leaves them.
+fn run_outputs_after_a_first_process_unshare_covers_their_directory(backend: &str) {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let summary = directory.path().join("summary.json");
+    let schedule = directory.path().join("preemptions.json");
+    let summary_arg = format!("--summary-json={}", summary.display());
+    let schedule_arg = format!("--record-preemptions-to={}", schedule.display());
+    let covered = directory
+        .path()
+        .to_str()
+        .expect("directory path should be UTF-8");
+    let script = format!(
+        "exec unshare -m sh -c 'set -e; mount -t tmpfs none \"$1\"; echo guest > \"$1/inside\"; \
+         echo \"covered: $(ls \"$1\")\"' sh {covered}"
+    );
+    let args = [
+        backend,
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        &summary_arg,
+        &schedule_arg,
+        "--",
+        "/bin/sh",
+        "-c",
+        &script,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), "covered: inside\n", "{backend}");
+    let written = fs::read_to_string(&summary)
+        .unwrap_or_else(|error| panic!("{backend}: no summary at {}: {error}", summary.display()));
+    let parsed: serde_json::Value = serde_json::from_str(&written).expect("the summary is JSON");
+    assert!(
+        parsed["sched_turns"].as_u64().is_some(),
+        "{backend}: {parsed}"
+    );
+    assert!(
+        schedule.is_file(),
+        "{backend}: no preemption record at {}",
+        schedule.display()
+    );
+    assert!(
+        !directory.path().join("inside").exists(),
+        "{backend}: the guest's file reached the host directory"
+    );
+}
+
 #[test]
-fn run_kvm_a_mount_in_the_first_namespace_is_refused_by_name() {
-    if kvm_unavailable("run_kvm_a_mount_in_the_first_namespace_is_refused_by_name") {
+fn run_kvm_outputs_after_a_first_process_unshare_covers_their_directory() {
+    if kvm_unavailable("run_kvm_outputs_after_a_first_process_unshare_covers_their_directory") {
+        eprintln!("skipping the KVM covered-outputs case: /dev/kvm is unavailable");
+        return;
+    }
+    run_outputs_after_a_first_process_unshare_covers_their_directory("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_outputs_after_a_first_process_unshare_covers_their_directory() {
+    run_outputs_after_a_first_process_unshare_covers_their_directory("--backend=ptrace");
+}
+
+/// tests/c/clone_newpid.c: clone(CLONE_NEWPID) makes the init of a new PID
+/// namespace, which sees itself as pid 1 and its parent as 0, and forks a
+/// child it sees as 2 (which sees its parent as 1) and waits for; the parent
+/// sees the init by the pid clone and wait4 both return. On ptrace the kernel
+/// keeps the namespace and Detcore chooses the pids; on KVM the Linux
+/// provider keeps it (reverie-linuxemu's `pid_ns`). Each backend at L2, and
+/// the pids each prints, in the new namespace and from the parent, are the
+/// same on both.
+#[test]
+fn run_a_clone_newpid_childs_pids_are_the_same_on_kvm_and_ptrace() {
+    let guest = clone_newpid_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let _guard = hermit_run_guard();
+    let script = format!("{guest}; echo rc=$?");
+    let ptrace = run_l2_shell_script("--backend=ptrace", &script);
+    assert_eq!(
+        ptrace,
+        "init: getpid=1 gettid=1 getppid=0\ngrandchild: getpid=2 getppid=1\n\
+         init: fork=2 waited=2 status=0\nparent: getpid=5 clone=7 waited=7 same=1 status=0\n\
+         rc=0\n",
+        "ptrace"
+    );
+    if kvm_unavailable("run_a_clone_newpid_childs_pids_are_the_same_on_kvm_and_ptrace") {
+        eprintln!("skipping the KVM half of the CLONE_NEWPID case: /dev/kvm is unavailable");
+        return;
+    }
+    assert_eq!(run_l2_shell_script("--backend=kvm", &script), ptrace, "kvm");
+}
+
+/// A mount in Hermit's container namespace, the run's first, with no
+/// unshare: a tmpfs mounted, written, read back and unmounted. On KVM the
+/// supervisor's threads share that namespace, as a ptrace tracer does, and
+/// Hermit's container made it for the run alone (reverie-kvm's
+/// `set_private_mount_namespace`), so the guest mounts there as on ptrace,
+/// the reference, at L2.
+fn run_first_namespace_mount(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        set -e
+        mkdir -p /tmp/m
+        mount -t tmpfs none /tmp/m
+        echo hi > /tmp/m/f
+        echo "read: $(cat /tmp/m/f)"
+        echo "row: $(grep " /tmp/m " /proc/self/mountinfo | cut -d" " -f5,8,9)"
+        umount /tmp/m
+        echo "after: $(grep -c " /tmp/m " /proc/self/mountinfo || true)"
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        "read: hi\nrow: /tmp/m tmpfs none\nafter: 0\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_a_mount_in_the_first_namespace_reads_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_a_mount_in_the_first_namespace_reads_as_on_ptrace") {
         eprintln!("skipping the KVM first-namespace mount case: /dev/kvm is unavailable");
         return;
     }
-    let _guard = hermit_run_guard();
-    let args = |backend: &'static str| {
-        [
-            backend,
-            "run",
-            "--strict",
-            "--base-env=minimal",
-            "--epoch=2026-01-01T00:00:00Z",
-            "--",
-            "/bin/sh",
-            "-c",
-            "mkdir -p /tmp/m && mount -t tmpfs none /tmp/m && echo mounted",
-        ]
-    };
-    let ptrace = args("--backend=ptrace");
-    let output = hermit(&ptrace);
-    assert_success(&output, &ptrace);
-    assert_eq!(stdout(&output), "mounted\n");
-    let args = args("--backend=kvm");
-    let output = hermit(&args);
-    assert_eq!(
-        output.status.code(),
-        Some(HERMIT_POLICY_REFUSAL_EXIT),
-        "{args:?}: {}",
-        stderr(&output)
-    );
-    assert!(
-        stderr(&output).contains(
-            "the Linux provider declines mount: KVM: mount in the run's first mount namespace, \
-             which the supervisor uses, is refused; a task's own namespace \
-             (unshare(CLONE_NEWNS)) can mount"
-        ),
-        "{}",
-        stderr(&output)
-    );
+    run_first_namespace_mount("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_a_mount_in_the_first_namespace() {
+    run_first_namespace_mount("--backend=ptrace");
 }
 
 /// Signal 33's bit in a signal set (`SigIgn`, `InitialSignals::ignored`).
@@ -30204,8 +30512,10 @@ fn run_kvm_unshare_of_a_shared_descriptor_table_is_refused_by_name() {
 }
 
 /// tests/c/setns_refusal_rows.c: the setns(2) calls Detcore refuses by name
-/// (`Detcore::handle_setns`): into a user, PID, mount or time namespace
-/// through the nsfs file of its namespace link, through a pidfd, and through
+/// (`Detcore::handle_setns`): into a user, PID or time namespace through the
+/// nsfs file of its namespace link, into a mount namespace the mount model
+/// does not hold (here the run's own, before any mount-family call seeded
+/// the model; one it holds is followed), through a pidfd, and through
 /// an nsfs file Detcore did not see opened by a namespace link, which it
 /// cannot name (`Detcore::setns_unrecorded`): one reopened through
 /// `/proc/self/fd`, and one opened through a symlink to the link (natively,
@@ -30257,7 +30567,7 @@ fn run_ptrace_setns_refuses_by_name_what_it_does_not_model() {
     for reason in [
         "setns into a user namespace: Detcore does not follow a task's move between user namespaces",
         "setns into a PID namespace",
-        "setns into a mount namespace: the mount model does not follow",
+        "setns into a mount namespace: the mount model does not hold the namespace the descriptor names",
         "setns into a time namespace: Detcore's virtual clock is one for the run",
         "setns through a pidfd",
     ] {
@@ -31177,6 +31487,200 @@ fn run_ptrace_a_uts_name_file_shows_the_record_at_every_read_and_spelling() {
     );
 }
 
+/// tests/c/tmpfs_remount_identity.c's output natively, in a user namespace
+/// of its own (`unshare -Ur`, measured with the guest).
+const TMPFS_REMOUNT_IDENTITY_OUTPUT: &str = "first: mkdir moved the root's mtime: yes\n\
+     second: entries 0\n\
+     second: root has the first root's mtime: no\n";
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-C)
+/// A tmpfs mounted where an unmounted one was is a new file system whose
+/// root has none of the old root's metadata, though Linux gives it the
+/// anonymous device the old one freed and the same root inode number (1), so
+/// the two roots share a host (st_dev, st_ino) pair. Detcore's inode pool,
+/// keyed by that pair, answered the new root with the old root's number and
+/// mtime; whether Linux reused the device follows host activity, so two runs
+/// of podman under Hermit numbered the same container directory differently
+/// (an intermittent L2 divergence, ino 19806 against 21665, seen on the
+/// envdir example). Now a superblock the guest creates forgets what the pool
+/// knew on its raw device. At L2 (ptrace backend), with the native output.
+#[test]
+fn run_ptrace_a_tmpfs_on_a_reused_device_has_none_of_the_old_roots_metadata() {
+    let _guard = hermit_run_guard();
+    let guest = futex_c_guest(&TMPFS_REMOUNT_IDENTITY_GUEST, "tmpfs_remount_identity")
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let native_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let native = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--"])
+        .arg(guest)
+        .arg(native_dir.path().join("mnt"))
+        .output()
+        .expect("run tmpfs_remount_identity natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), TMPFS_REMOUNT_IDENTITY_OUTPUT, "natively");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+        "/tmp/remount-dir",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_bitwise_parity(report_arg, "tmpfs remount");
+    assert_eq!(
+        stdout(&output),
+        TMPFS_REMOUNT_IDENTITY_OUTPUT,
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// tests/c/credential_setter_ids.c's output natively in a user namespace that
+/// maps only 0 (`unshare -Ur`, measured with the guest), as Hermit's container
+/// does (it maps the launcher's ids to 0 and denies setgroups).
+const CREDENTIAL_SETTER_IDS_NATIVE: &str = "setuid(99): EINVAL\n\
+     setuid(-1): EINVAL\n\
+     setuid(0): 0\n\
+     setgid(99): EINVAL\n\
+     setgid(0): 0\n\
+     setreuid(-1, 99): EINVAL\n\
+     setreuid(-1, -1): 0\n\
+     setregid(99, -1): EINVAL\n\
+     setresuid(-1, -1, 99): EINVAL\n\
+     setresuid(0, 0, 0): 0\n\
+     setresgid(-1, 99, -1): EINVAL\n\
+     setfsuid(99): 0\n\
+     setfsgid(99): 0\n\
+     setgroups(1, [0]): EPERM\n\
+     setgroups(1, [99]): EPERM\n\
+     setgroups(0, NULL): EPERM\n\
+     ids: uid 0 0 0 gid 0 0 0 fsuid 0 fsgid 0\n";
+
+/// [`CREDENTIAL_SETTER_IDS_NATIVE`] under Hermit, with its one known
+/// divergence pinned: the setgroups lines. In the container Linux gives
+/// setgroups EPERM, as the namespace denies it (`may_setgroups`); Hermit's
+/// virtual root passes that permission check, as it passes the
+/// capability checks, so Hermit gives 0 for mapped groups and EINVAL for an
+/// unmapped one (`groups_from_user`). Container runtimes call setgroups in
+/// Hermit's container: buildah's chroot isolation stopped `podman build`
+/// when Detcore applied the check.
+const CREDENTIAL_SETTER_IDS_HERMIT: &str = "setuid(99): EINVAL\n\
+     setuid(-1): EINVAL\n\
+     setuid(0): 0\n\
+     setgid(99): EINVAL\n\
+     setgid(0): 0\n\
+     setreuid(-1, 99): EINVAL\n\
+     setreuid(-1, -1): 0\n\
+     setregid(99, -1): EINVAL\n\
+     setresuid(-1, -1, 99): EINVAL\n\
+     setresuid(0, 0, 0): 0\n\
+     setresgid(-1, 99, -1): EINVAL\n\
+     setfsuid(99): 0\n\
+     setfsgid(99): 0\n\
+     setgroups(1, [0]): 0\n\
+     setgroups(1, [99]): EINVAL\n\
+     setgroups(0, NULL): 0\n\
+     ids: uid 0 0 0 gid 0 0 0 fsuid 0 fsgid 0\n";
+
+/// Runs tests/c/credential_setter_ids.c natively under `unshare -Ur`, then
+/// under Hermit with `backend_args` at L2, and requires
+/// [`CREDENTIAL_SETTER_IDS_NATIVE`] and [`CREDENTIAL_SETTER_IDS_HERMIT`],
+/// which differ in the setgroups lines alone.
+fn assert_credential_setter_ids_as_on_linux(backend_args: &[&str]) {
+    let differing: Vec<(&str, &str)> = CREDENTIAL_SETTER_IDS_NATIVE
+        .lines()
+        .zip(CREDENTIAL_SETTER_IDS_HERMIT.lines())
+        .filter(|(native, hermit)| native != hermit)
+        .collect();
+    assert!(
+        differing
+            .iter()
+            .all(|(native, hermit)| native.starts_with("setgroups(")
+                && hermit.starts_with("setgroups(")),
+        "only the setgroups lines may differ: {differing:?}"
+    );
+    let guest = futex_c_guest(&CREDENTIAL_SETTER_IDS_GUEST, "credential_setter_ids")
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let native = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--"])
+        .arg(guest)
+        .output()
+        .expect("run credential_setter_ids natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), CREDENTIAL_SETTER_IDS_NATIVE, "natively");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let mut args = backend_args.to_vec();
+    args.extend([
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+    ]);
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_bitwise_parity(report_arg, &format!("{backend_args:?}"));
+    assert_eq!(
+        stdout(&output),
+        CREDENTIAL_SETTER_IDS_HERMIT,
+        "{backend_args:?}: {}",
+        stderr(&output)
+    );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-setid)
+/// A credential setter naming an id the caller's user namespace does not map
+/// fails as on Linux: EINVAL before any permission check (`make_kuid`, then
+/// `uid_valid`, kernel/sys.c), -1 included for setuid and setgid; setfsuid
+/// and setfsgid return the old fs-id; setgroups of an unmapped group is
+/// EINVAL (`groups_from_user`, kernel/groups.c), with the one divergence
+/// [`CREDENTIAL_SETTER_IDS_HERMIT`] names. Hermit's container maps one id, 0,
+/// as `unshare -Ur` does, and no setter changes the caller's ids.
+/// Before, every one returned 0, so LTP's unshare02 and utsname04, which
+/// natively stop at their setuid or setresuid to 99, went on as root and
+/// failed. At L2 (ptrace backend).
+#[test]
+fn run_ptrace_a_credential_setter_naming_an_unmapped_id_fails_as_on_linux() {
+    let _guard = hermit_run_guard();
+    assert_credential_setter_ids_as_on_linux(&["--backend=ptrace"]);
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-setid)
+/// [`run_ptrace_a_credential_setter_naming_an_unmapped_id_fails_as_on_linux`]
+/// at L2 on the KVM backend, whose guest is in the tool's namespace, Hermit's
+/// container's.
+#[test]
+fn run_kvm_a_credential_setter_naming_an_unmapped_id_fails_as_on_linux() {
+    if kvm_unavailable("run_kvm_a_credential_setter_naming_an_unmapped_id_fails_as_on_linux") {
+        return;
+    }
+    let _guard = hermit_run_guard();
+    assert_credential_setter_ids_as_on_linux(&["--backend=kvm"]);
+}
+
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(nested-containers-procfs-alias)
 /// tests/c/procfs_alias_opath.c: an `O_PATH` open of a task's status through
@@ -31830,8 +32334,10 @@ fn guest_mount_and_user_namespaces_read_as_on_linux() {
 /// `--mount type=tmpfs,target=/run`. The host's `covered` stays in the
 /// guest's mount table under the caller's tmpfs, as Linux lists a covered
 /// mount. The vanished mount is neither shown nor an operand of the guest's
-/// next mount call, so Detcore's mount model follows the host's detach with
-/// a warning (its reconcile) and the run finishes.
+/// next mount call, so Detcore's mount model follows the host's detach (its
+/// reconcile), names it outside the compared output (a
+/// `HERMIT_HOST_MOUNT_FOLLOWED` line on Hermit's stderr and the summary's
+/// `host_mounts_followed`), and the run finishes.
 #[test]
 fn a_host_mount_below_a_callers_covering_mount_may_vanish() {
     let _guard = hermit_run_guard();
@@ -31842,8 +32348,8 @@ fn a_host_mount_below_a_callers_covering_mount_may_vanish() {
 hermit=$1; dir=$2; d=$dir/covered
 mkdir "$d" && mount -t tmpfs none "$d" && mkdir "$d/x" && mount -t tmpfs none "$d/x" \
     && mkfifo "$dir/ready" "$dir/release" || { echo setup-failed; exit 0; }
-timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z \
-    --mount "type=tmpfs,target=$d" -- /bin/sh -c '
+timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z --base-env=minimal \
+    --summary-json "$dir/summary.json" --mount "type=tmpfs,target=$d" -- /bin/sh -c '
         mkdir -p /tmp/a /tmp/b && mount --bind /tmp/a /tmp/b && echo seeded > "$1" \
             && cat "$2" > /dev/null && umount /tmp/b && echo guest-ok
     ' guest "$dir/ready" "$dir/release" > "$dir/out" 2> "$dir/err" &
@@ -31879,9 +32385,34 @@ echo "exit=$?"
         "fixture: {output:?}\nhermit stderr:\n{guest_stderr}"
     );
     assert_eq!(guest_stdout, "guest-ok\n", "hermit stderr:\n{guest_stderr}");
+    // Followed and named, outside the compared output: one
+    // HERMIT_HOST_MOUNT_FOLLOWED line on Hermit's stderr, and the summary's
+    // record of the covered mount.
+    assert_eq!(
+        guest_stderr
+            .matches("HERMIT_HOST_MOUNT_FOLLOWED count=1 ")
+            .count(),
+        1,
+        "the host's detach is followed and named; hermit stderr:\n{guest_stderr}"
+    );
     assert!(
-        guest_stderr.contains("the host detached 1 hidden mount(s)"),
-        "the host's detach is followed with a warning; hermit stderr:\n{guest_stderr}"
+        guest_stderr.contains(":covered:"),
+        "hermit stderr:\n{guest_stderr}"
+    );
+    let summary: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(directory.path().join("summary.json")).unwrap_or_default(),
+    )
+    .unwrap_or_else(|error| panic!("the run's summary is not JSON ({error}):\n{guest_stderr}"));
+    let followed = summary["host_mounts_followed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no host_mounts_followed in the summary: {summary}"));
+    assert_eq!(followed.len(), 1, "{summary}");
+    assert_eq!(followed[0]["reason"], "covered", "{summary}");
+    assert!(
+        followed[0]["mount_point"]
+            .as_str()
+            .is_some_and(|point| point.ends_with("/covered/x")),
+        "{summary}"
     );
 }
 
@@ -64850,8 +65381,11 @@ fn a_wait_for_a_child_that_cannot_exit_is_a_deadlock() {
 /// as its process's leader, so its children are sent nothing. A creator
 /// thread's exit gives its children to the main thread, whose `__WNOTHREAD`
 /// wait reaps them, and a credential setter that moves an effective or
-/// filesystem id clears the signal (natively as root, under `podman
-/// unshare`). A set-group-ID exec is ordinary here: Hermit's namespace maps
+/// filesystem id clears the signal where the namespace maps the id it names
+/// (natively as root under `podman unshare`, and outside Hermit's
+/// namespaces); in Hermit's namespace, which maps only 0, each setter naming
+/// another id fails (EINVAL) and the signal stays, as under `unshare -Ur`.
+/// A set-group-ID exec is ordinary here: Hermit's namespace maps
 /// no other group, and outside it the ptrace guest has `no_new_privs`, which
 /// also keeps an exec from giving back a dropped capability. A
 /// child whose leader armed the signal and left while a worker lives on
@@ -64883,7 +65417,7 @@ fn a_parent_death_signal_reaches_the_child_when_its_parent_thread_leaves() {
         ("realtime", "realtime: rc 0 errno 0 armed 1\n"),
         ("sigchld", "sigchld: rc 0 errno 0 armed 1\n"),
         ("nothread", "nothread: child exit 7\n"),
-        ("setid", PARENT_DEATH_SETID_OUTPUT),
+        ("setid", PARENT_DEATH_SETID_ONE_ID_OUTPUT),
         ("zombieleader", "zombieleader: child exit 7\n"),
         ("resend", "resend: child exit 2\n"),
         ("threadresend", "threadresend: child exit 2\n"),
@@ -64891,6 +65425,13 @@ fn a_parent_death_signal_reaches_the_child_when_its_parent_thread_leaves() {
     ] {
         assert_parent_death_mode_verifies(&[], &["--timeout", "60"], &guest, &[mode], expected);
     }
+    // Outside Hermit's namespaces the host's namespace maps 1000, so each
+    // setter goes on to the virtual root's permitted change, and one that
+    // moves an effective or filesystem id clears the signal.
+    let (status, log, stdout) =
+        parent_death_outside_namespaces(&[], &guest, &["setid"], &["--timeout", "60"]);
+    assert_eq!(status, Some(0), "{log}");
+    assert_eq!(stdout, PARENT_DEATH_SETID_OUTPUT, "{log}");
     // The ptrace guest has `no_new_privs`, so an exec gives back none of the
     // capabilities it dropped (`cap_bprm_creds_from_file` keeps the permitted
     // set within the old one) and the signal stays, as Linux keeps it for
@@ -65071,13 +65612,25 @@ fn without_addresses(message: &str) -> String {
     String::from_utf8(kept).expect("only ASCII digits were replaced")
 }
 
-/// `parent_death_signal setid`'s output as root gives it, natively under
-/// `podman unshare` and under Hermit's virtual root: a setter that moves an
-/// effective or filesystem id clears the parent-death signal
-/// (`commit_creds`), a move of the real id alone, `setuid(0)` and
-/// `setgroups` keep it.
+/// `parent_death_signal setid`'s output as root gives it in a user namespace
+/// that maps the id 1000 the setters name: natively under `podman unshare`,
+/// and under Hermit's virtual root outside its namespaces (`--no-namespace`),
+/// where the host's namespace maps every id: a setter that moves an effective
+/// or filesystem id clears the parent-death signal (`commit_creds`), a move of
+/// the real id alone, `setuid(0)` and `setgroups` keep it.
 const PARENT_DEATH_SETID_OUTPUT: &str = "setid: setuid 0 setgid 0 setreuid 0 setregid 0 \
      setresuid 0 setresgid 0 setfsuid 0 setfsgid 0 ruid 10 setuid0 10 groups 10\n";
+
+/// `parent_death_signal setid`'s output in a user namespace that maps only 0,
+/// as Hermit's container does (measured natively under `unshare -Ur`): Linux
+/// refuses each setter naming 1000, which that namespace does not map, with
+/// EINVAL, setfsuid and setfsgid of it commit nothing, and setgroups fails
+/// (natively EPERM, as the namespace denies it; under Hermit's virtual root,
+/// which passes that check, EINVAL for the unmapped group), so no setter
+/// commits a change and every child keeps the signal.
+const PARENT_DEATH_SETID_ONE_ID_OUTPUT: &str = "setid: setuid 10 setgid 10 setreuid 10 \
+     setregid 10 setresuid 10 setresgid 10 setfsuid 10 setfsgid 10 ruid 10 setuid0 10 \
+     groups 10\n";
 
 /// A set-group-ID copy of the parent-death guest in `directory`, whose group
 /// is not 0 (the runner's own, or 1 where the runner's is root's), so that
@@ -65110,11 +65663,25 @@ fn parent_death_secure_exec(
     image: &str,
     run_args: &[&str],
 ) -> (Option<i32>, String, String) {
+    parent_death_outside_namespaces(backend_args, guest, &["secure-exec", image], run_args)
+}
+
+/// `parent_death_signal` with `mode_args` (its mode and the mode's
+/// arguments) without Hermit's namespaces (`--no-namespace`, which `--strict`
+/// refuses), with `backend_args` before `run` and `run_args` after it: its
+/// exit code, log and stdout.
+fn parent_death_outside_namespaces(
+    backend_args: &[&str],
+    guest: &str,
+    mode_args: &[&str],
+    run_args: &[&str],
+) -> (Option<i32>, String, String) {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let mut args = backend_args.to_vec();
     args.extend(["run", "--no-namespace", "--epoch=2026-01-01T00:00:00Z"]);
     args.extend(run_args);
-    args.extend(["--", guest, "secure-exec", image]);
+    args.extend(["--", guest]);
+    args.extend(mode_args);
     let (status, log) = run_with_deadline(
         hermit_command(&args),
         directory.path(),
@@ -65188,8 +65755,10 @@ fn assert_parent_death_mode_verifies(
 /// waking the child's pause; a middle process's orphan goes to the subreaper
 /// Detcore names; a creator thread's exit gives its children to the main
 /// thread, whose `__WNOTHREAD` wait reaps them; a credential setter that
-/// moves an effective or filesystem id clears the signal, and so does an
-/// ordinary exec that gives back a capability the task dropped; a zombie
+/// moves an effective or filesystem id clears the signal where the namespace
+/// maps the id it names (outside Hermit's namespaces; in them, which map only
+/// 0, each setter naming another id fails and the signal stays), and so does
+/// an ordinary exec that gives back a capability the task dropped; a zombie
 /// leader's signal is still sent; each exit of an adopting subreaper, or of
 /// the thread that became the parent, sends it again.
 /// Each mode at L2 (KVM), with the guest's native output. One known gap is
@@ -65222,7 +65791,7 @@ fn run_kvm_a_parent_death_signal_reaches_the_child_as_on_linux() {
             "invalid: get 15 einval 1\ninvalid: child signal 15\n",
         ),
         ("nothread", "nothread: child exit 7\n"),
-        ("setid", PARENT_DEATH_SETID_OUTPUT),
+        ("setid", PARENT_DEATH_SETID_ONE_ID_OUTPUT),
         ("zombieleader", "zombieleader: child exit 7\n"),
         ("resend", "resend: child exit 2\n"),
         ("threadresend", "threadresend: child exit 2\n"),
@@ -65269,6 +65838,13 @@ fn run_kvm_a_parent_death_signal_reaches_the_child_as_on_linux() {
     );
     assert_eq!(status, Some(0), "{log}");
     assert_eq!(stdout, "secure-exec: armed 0 at_secure 0\n", "{log}");
+    // Outside Hermit's namespaces the host's namespace maps 1000, so each
+    // setter goes on to the virtual root's permitted change, and one that
+    // moves an effective or filesystem id clears the signal.
+    let (status, log, stdout) =
+        parent_death_outside_namespaces(&["--backend=kvm"], &guest, &["setid"], &[]);
+    assert_eq!(status, Some(0), "{log}");
+    assert_eq!(stdout, PARENT_DEATH_SETID_OUTPUT, "{log}");
     for (mode, reason) in [
         ("stop", "KVM cannot send a stop signal"),
         ("realtime", "KVM cannot send a real-time signal"),

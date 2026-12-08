@@ -458,6 +458,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/credential_setter_ids.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/credential_setter_ids.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_credential_setter_naming_an_unmapped_id_fails_as_on_linux and run_kvm_a_credential_setter_naming_an_unmapped_id_fails_as_on_linux compile this guest, which makes each credential setter by raw system call with ids a user namespace mapping only 0 does not map, and with 0, and prints each result and then the caller's ids, and require the output it prints natively under unshare -Ur, where Linux refuses an unmapped id with EINVAL, setfsuid and setfsgid return the old fs-id and setgroups is EPERM, and under Hermit the same output with one pinned divergence, the setgroups lines (Hermit's virtual root passes setgroups' permission check, so it gives 0 for mapped groups and EINVAL for an unmapped one), at bitwise parity under hermit run --strict --verify --verify-strict on ptrace and KVM; it remains a guest fixture because a generic manifest cannot assert this exact output."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/cross_process_signal_admission.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/cross_process_signal_admission.c is owned by hermit-cli/tests/cli.rs: guest_signals_to_another_process_that_kvm_admits_match_linux and run_kvm_guest_signals_kvm_cannot_yet_deliver_are_named_refusals compile this guest, in which a parent signals its child in the states stage X1 slice C of the KVM cross-process signal design admits or refuses, and require the native output on ptrace and KVM for each admitted send, and on KVM the policy-refusal status naming each refused one and ENOSYS with --allow-unsupported-syscalls (https://github.com/rrnewton/hermit/issues/4485); it remains a guest fixture because a generic manifest cannot assert a refusal status."
@@ -2996,6 +3002,12 @@
     },
     {
       "disposition": "manifest-test",
+      "path": "tests/c/seccomp_filter_emulation.c",
+      "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
+      "why": "tests/c/seccomp_filter_emulation.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
+    },
+    {
+      "disposition": "manifest-test",
       "path": "tests/c/seccomp_refusal.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
       "why": "tests/c/seccomp_refusal.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
@@ -3815,6 +3827,12 @@
       "path": "tests/c/timerslack_proc_record_replay.c",
       "runner": "hermit-cli/tests/record_replay.rs",
       "why": "tests/c/timerslack_proc_record_replay.c is owned by hermit-cli/tests/record_replay.rs: The Rust integration test compiles this guest and runs its strict record/replay contract, asserting that one timer-slack value composes across relative and absolute procfs reads/writes, prctl access, zero-length I/O, seek behavior, and replay. It remains a test-owned guest fixture because that phase-spanning contract is asserted by the dedicated record/replay test rather than a generic manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/tmpfs_remount_identity.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/tmpfs_remount_identity.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_tmpfs_on_a_reused_device_has_none_of_the_old_roots_metadata compiles this guest, which in a mount namespace of its own mounts a tmpfs, makes a directory in it, unmounts it and mounts a second tmpfs in its place, where Linux reuses the first one's anonymous device and root inode number, and prints whether the second root has the first root's mtime; the test requires the native output under unshare -Ur, natively and at bitwise parity under hermit run --strict --verify --verify-strict on ptrace. It remains a guest fixture because a generic manifest cannot assert this exact output."
     },
     {
       "disposition": "guest-fixture",

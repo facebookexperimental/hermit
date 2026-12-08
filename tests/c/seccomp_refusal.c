@@ -15,20 +15,17 @@
 #include <unistd.h>
 
 /*
- * seccomp introspection refusal.
+ * seccomp introspection, answered as Linux answers it.
  *
- * Outside Hermit both seccomp query paths succeed: PR_GET_SECCOMP returns the
- * calling thread's seccomp mode (0 when unconfined) and seccomp(2) with
- * SECCOMP_GET_ACTION_AVAIL confirms a supported filter action. Under Hermit all
- * three backends deterministically refuse both paths with a fixed errno --
- * ENOSYS for the prctl query and EOPNOTSUPP for the seccomp(2) query -- so a
- * guest cannot observe or install a kernel syscall filter that would perturb
- * Hermit's own syscall interception. Like the io_uring and listmount refusal
- * contracts, the native call may succeed while every Hermit backend returns the
- * same deterministic error; the fixture asserts only the refusal, never a
- * host-derived seccomp mode value, so it stays byte-identical across repeated
- * runs and backends. It exercises no signal delivery, scheduling, or timing
- * channel.
+ * PR_GET_SECCOMP returns the calling thread's seccomp mode, and seccomp(2)
+ * SECCOMP_GET_ACTION_AVAIL confirms that SECCOMP_RET_ALLOW is supported.
+ * Detcore once refused both (ENOSYS and EOPNOTSUPP); it now keeps the guest's
+ * filters itself (detcore/src/guest_seccomp.rs) and answers both from its
+ * record, so the native and Hermit runs agree. The fixture asserts only that
+ * the mode is a valid unfiltered-or-filtered value (0, or 2 under a filter the
+ * runner itself inherited), never which, so it stays byte-identical across
+ * runs, hosts and backends. It exercises no signal delivery, scheduling, or
+ * timing channel.
  */
 
 #ifndef SECCOMP_GET_ACTION_AVAIL
@@ -41,23 +38,21 @@ int main(void) {
 
   /* PR_GET_SECCOMP: query the calling thread's seccomp mode. */
   errno = 0;
-  if (prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == -1 && errno == ENOSYS) {
+  long mode = prctl(PR_GET_SECCOMP, 0, 0, 0, 0);
+  if (mode == 0 || mode == 2) {
     ok++;
   } else {
-    fprintf(
-        stderr, "PR_GET_SECCOMP not refused with ENOSYS: errno %d\n", errno);
+    fprintf(stderr, "PR_GET_SECCOMP gave %ld, errno %d\n", mode, errno);
     return 1;
   }
 
   /* seccomp(2) SECCOMP_GET_ACTION_AVAIL: query filter-action support. */
   unsigned int action = 0x7fff0000u; /* SECCOMP_RET_ALLOW */
   errno = 0;
-  if (syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action) == -1 &&
-      errno == EOPNOTSUPP) {
+  if (syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action) == 0) {
     ok++;
   } else {
-    fprintf(
-        stderr, "seccomp(2) not refused with EOPNOTSUPP: errno %d\n", errno);
+    fprintf(stderr, "SECCOMP_RET_ALLOW not available: errno %d\n", errno);
     return 1;
   }
 

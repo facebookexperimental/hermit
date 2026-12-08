@@ -131,9 +131,10 @@ pub struct MountInfoRootRewrite {
 
 /// The seccomp state of the thread that starts the guest, which the guest
 /// inherits: every filter that thread has applies to the guest's system calls,
-/// and to the calls Detcore injects into it. Detcore refuses the guest's own
-/// `seccomp(2)` and `prctl(PR_SET_SECCOMP)`, so these and the backend's own
-/// filter are the only filters a guest has.
+/// and to the calls Detcore injects into it. Detcore keeps the guest's own
+/// `seccomp(2)` and `prctl(PR_SET_SECCOMP)` filters in its own record and
+/// never in the kernel, so these and the backend's own filter are the only
+/// filters the kernel applies to a guest.
 #[derive(
     Clone,
     Copy,

@@ -237,6 +237,7 @@ async fn the_coordinator_seeds_a_new_child_with_its_creators_published_mask() {
                 physical_ids: None,
                 maybe_priority: Some(DEFAULT_PRIORITY),
                 parent_is_kernel_blocked: false,
+                child_nspid: None,
             };
             let parent_mm = MmId::initial(parent);
             assert!(matches!(
@@ -316,6 +317,7 @@ async fn a_child_forked_after_a_parked_masked_call_starts_with_the_own_mask() {
                 physical_ids: None,
                 maybe_priority: Some(DEFAULT_PRIORITY),
                 parent_is_kernel_blocked: false,
+                child_nspid: None,
             };
             let parent_mm = MmId::initial(parent);
             assert!(matches!(
@@ -534,6 +536,7 @@ async fn a_clone_publishes_the_creators_current_mask_before_its_child_is_seeded(
                                 physical_ids: None,
                                 maybe_priority: Some(DEFAULT_PRIORITY),
                                 parent_is_kernel_blocked: false,
+                                child_nspid: None,
                             },
                         )
                         .await,

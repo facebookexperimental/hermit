@@ -1286,6 +1286,44 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
     }
 
+    /// The kernel's ID of the mount namespace the caller's descriptor `fd`
+    /// names (`ioctl(fd, NS_GET_MNTNS_ID)`, the ID `statmount` reports as
+    /// `mnt_ns_id`), read through an injected call; `None` where it cannot
+    /// be read.
+    pub(crate) async fn mount_ns_id_of_fd<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: i32,
+    ) -> Option<u64> {
+        let scratch = self.map_scratch(guest).await.ok()?;
+        let id = match guest
+            .inject_with_retry(raw(
+                Sysno::ioctl,
+                [
+                    fd as usize,
+                    NS_GET_MNTNS_ID,
+                    scratch.at(NS_ID_OFFSET),
+                    0,
+                    0,
+                    0,
+                ],
+            ))
+            .await
+        {
+            Ok(_) => {
+                let mut bytes = [0_u8; 8];
+                guest
+                    .memory()
+                    .read_exact(scratch.addr(NS_ID_OFFSET), &mut bytes)
+                    .ok()
+                    .map(|()| u64::from_le_bytes(bytes))
+            }
+            Err(_) => None,
+        };
+        self.unmap_scratch(guest, scratch).await;
+        id
+    }
+
     /// The caller's cgroup in the unified (v2) hierarchy, as its
     /// `/proc/self/cgroup` names it (the `0::` line), read through injected
     /// calls; `None` where it cannot be read.

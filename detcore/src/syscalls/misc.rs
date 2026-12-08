@@ -69,35 +69,6 @@ const ARCH_SHSTK_STATUS: libc::c_int = 0x5005;
 #[cfg(target_arch = "x86_64")]
 const ARCH_SHSTK_VALID_MASK: usize = 0b11;
 
-const SECCOMP_SET_MODE_STRICT: u32 = 0;
-const SECCOMP_SET_MODE_FILTER: u32 = 1;
-const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
-const SECCOMP_GET_NOTIF_SIZES: u32 = 3;
-const SECCOMP_FILTER_FLAG_TSYNC: u32 = 1;
-
-fn seccomp_result(op: u32, flags: u32, has_args: bool) -> Result<i64, Errno> {
-    if op > SECCOMP_GET_NOTIF_SIZES {
-        return Err(Errno::EINVAL);
-    }
-    if op == SECCOMP_SET_MODE_STRICT && (flags != 0 || has_args) {
-        return Err(Errno::EINVAL);
-    }
-    if op == SECCOMP_SET_MODE_FILTER && flags & !SECCOMP_FILTER_FLAG_TSYNC != 0 {
-        return Err(Errno::EINVAL);
-    }
-    if matches!(
-        op,
-        SECCOMP_SET_MODE_FILTER | SECCOMP_GET_ACTION_AVAIL | SECCOMP_GET_NOTIF_SIZES
-    ) && !has_args
-    {
-        return Err(Errno::EFAULT);
-    }
-
-    // Hermit cannot enforce a guest-installed BPF policy in every backend.
-    // Report the operation as unsupported instead of claiming a filter exists.
-    Err(Errno::EOPNOTSUPP)
-}
-
 /// Whether Detcore sends parent-death signals itself
 /// (https://github.com/rrnewton/hermit/issues/4440): only where a thread's
 /// exit reaches the scheduler in order (sequentialized threads), and the
@@ -466,14 +437,91 @@ fn fill_canonical_random_iovecs(
 }
 
 impl<T: RecordOrReplay> Detcore<T> {
-    /// Validates seccomp capability probes without installing guest filters.
-    // TODO-HUMAN-REVIEW(PR-874): Review deterministic seccomp probe validation.
-    pub async fn handle_seccomp<G: Guest<Self>>(
+    /// The calling thread's user namespace, as Linux's credential setters
+    /// read it (`crate::setter_ids::SetterNamespace`): its own `uid_map` and
+    /// `gid_map`, in its procfs directory where the tool can name guest
+    /// threads (`syscalls::namespace::guest_task_objects_procfs`). A backend
+    /// where it cannot (KVM) has no user namespace a guest made, its Linux
+    /// provider refusing `CLONE_NEWUSER`, so there the guest is in the
+    /// tool's namespace, whose own files are read. `Err` names what could not
+    /// be read.
+    pub(crate) fn setter_namespace<G: Guest<Self>>(
         &self,
-        _guest: &mut G,
-        call: syscalls::Seccomp,
-    ) -> Result<i64, Error> {
-        seccomp_result(call.op(), call.flags(), call.args().is_some()).map_err(Into::into)
+        guest: &G,
+    ) -> Result<crate::setter_ids::SetterNamespace, String> {
+        let directory = match super::namespace::guest_task_objects_procfs(
+            &self.cfg.backend,
+            guest.tid().as_raw(),
+        ) {
+            Some(directory) => directory,
+            None if guest.thread_state().in_guest_user_namespace => {
+                return Err(
+                    "the thread is in a user namespace a guest made, and guest threads \
+                            are not host tasks whose files the tool can read on this backend"
+                        .to_owned(),
+                );
+            }
+            None => std::path::PathBuf::from("/proc/self"),
+        };
+        let read = |name: &str| {
+            let path = directory.join(name);
+            crate::host_fs::read(&path)
+                .map_err(|error| format!("reading {}: {error}", path.display()))
+        };
+        let map = |name: &str| {
+            crate::file_owner::IdMap::parse(&read(name)?)
+                .map_err(|error| format!("{}: {}", directory.join(name).display(), error.0))
+        };
+        Ok(crate::setter_ids::SetterNamespace {
+            uid: map("uid_map")?,
+            gid: map("gid_map")?,
+        })
+    }
+
+    /// Linux's answer to the guest's credential setter `call` as far as its id
+    /// checks decide it (`crate::setter_ids::setter_precheck`), from the caller's
+    /// user namespace (`Self::setter_namespace`). `Err` where the namespace
+    /// cannot be read, which refuses the call by name: the run stops under
+    /// the default fail-closed policy, and with
+    /// `--allow-unsupported-syscalls` the guest receives `EPERM`.
+    pub(crate) async fn credential_setter_precheck<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: &syscalls::Syscall,
+    ) -> Result<crate::setter_ids::SetterPrecheck, Error> {
+        let (sysno, args) = syscalls::SyscallInfo::into_parts(*call);
+        let args = crate::raw_syscall_args(args);
+        let namespace = match self.setter_namespace(guest) {
+            Ok(namespace) => namespace,
+            Err(reason) => {
+                let reason = format!(
+                    "the caller's user namespace, whose id maps decide whether Linux refuses \
+                     the ids a credential setter names, cannot be read: {reason} (named \
+                     refusal; with --allow-unsupported-syscalls the guest receives EPERM)"
+                );
+                super::helpers::report_refusal_reason(
+                    self.cfg.panic_on_unsupported_syscalls,
+                    &format!("[dtid {}] {sysno}: {reason}", guest.thread_state().dettid),
+                );
+                return Err(
+                    match self
+                        .refuse_unserviceable_operation_because(guest, sysno, Errno::EPERM, &reason)
+                        .await
+                    {
+                        Ok(_) => Error::Errno(Errno::EPERM),
+                        Err(error) => error,
+                    },
+                );
+            }
+        };
+        // setgroups' list, read element by element as far as Linux reads it.
+        let memory = guest.memory();
+        let list = args[1] as usize;
+        let precheck = crate::setter_ids::setter_precheck(sysno, args, &namespace, |index| {
+            let at = list.checked_add(usize::try_from(index).ok()?.checked_mul(4)?)?;
+            reverie::syscalls::Addr::<u32>::from_raw(at).and_then(|at| memory.read_value(at).ok())
+        });
+        Ok(precheck)
     }
 
     /// The host xstate facts of an x86-64-v3 run, or `None` under v2.
@@ -844,6 +892,12 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
                 Ok(result)
             }
+            // Detcore keeps the guest's seccomp filters and no_new_privs and
+            // never passes a filter to the kernel (`guest_seccomp`).
+            libc::PR_SET_SECCOMP
+            | libc::PR_GET_SECCOMP
+            | libc::PR_SET_NO_NEW_PRIVS
+            | libc::PR_GET_NO_NEW_PRIVS => self.handle_prctl_seccomp(guest, call).await,
             option if is_supported_prctl_option(option) => {
                 self.passthrough(guest, call.into()).await
             }
@@ -1999,9 +2053,11 @@ mod tests {
             assert!(is_supported_prctl_option(option));
         }
 
+        // `handle_prctl_seccomp` answers these from Detcore's record; none
+        // passes a filter to the kernel, on which Detcore's
+        // serialized-execution contract (`Tool::enforces_serialized_execution`)
+        // rests.
         assert!(!is_supported_prctl_option(libc::PR_SET_NO_NEW_PRIVS));
-        // Detcore's serialized-execution contract
-        // (`Tool::enforces_serialized_execution`) rests on refusing it.
         assert!(!is_supported_prctl_option(libc::PR_SET_SECCOMP));
         assert!(!is_supported_prctl_option(libc::PR_SET_TIMERSLACK));
         assert!(!is_supported_prctl_option(libc::PR_GET_TIMERSLACK));
@@ -2188,22 +2244,6 @@ mod tests {
             assert_eq!(getpriority_result(which), Err(Errno::EINVAL));
             assert_eq!(setpriority_result(which), Err(Errno::EINVAL));
         }
-    }
-
-    #[test]
-    fn seccomp_tsync_null_probe_matches_linux_validation() {
-        assert_eq!(
-            seccomp_result(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, false,),
-            Err(Errno::EFAULT)
-        );
-        assert_eq!(
-            seccomp_result(SECCOMP_SET_MODE_FILTER, 1 << 31, false),
-            Err(Errno::EINVAL)
-        );
-        assert_eq!(
-            seccomp_result(SECCOMP_SET_MODE_FILTER, 0, true),
-            Err(Errno::EOPNOTSUPP)
-        );
     }
 
     #[test]

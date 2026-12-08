@@ -611,6 +611,17 @@ mod tests {
         // renders cgroup mounts from (`cgroup_show_path`). A build at 83 and
         // this one refuse each other. after(83); digest computed at this head.
         (84, "5a678e957f22ccb2", "5281b09240644c36"),
+        // 85: MountRpc::CanEnterMountNs and MountRpc::EnteredMountNs, with
+        // which the guest-mount model follows a setns into a mount namespace
+        // it holds (`mntns_install`). A build at 84 and this one refuse each
+        // other. after(84); digest computed at this head.
+        (85, "47d01f1dd22012a9", "5281b09240644c36"),
+        // 86: CreateChildThread and CreateVforkChildThread carry the child's pid
+        // in each PID namespace as its backend reports it
+        // (`Guest::namespace_pids`), which the record of a nested task's pids
+        // takes in place of a read of the host's `/proc`. A build at 85 and
+        // this one refuse each other. after(85); digest computed at this head.
+        (86, "89413432aad926a0", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

@@ -963,14 +963,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     )
                     .await);
             }
-            NsfsTarget::Mount => {
-                return Err(self
-                    .refuse_setns_because(
-                        guest,
-                        "setns into a mount namespace: the mount model does not follow a task's move between mount namespaces",
-                    )
-                    .await);
-            }
+            NsfsTarget::Mount => return self.setns_mount_namespace(guest, call, fd).await,
             NsfsTarget::Time => {
                 return Err(self
                     .refuse_setns_because(
@@ -1065,6 +1058,72 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// A refusal by name of a `setns` Detcore does not model, for `reason`:
     /// the run stops under the default fail-closed policy, and with
     /// `--allow-unsupported-syscalls` the guest receives `EPERM`.
+    /// `setns` into a mount namespace (`mntns_install`, fs/namespace.c).
+    /// The guest-mount model follows the move when it holds the namespace
+    /// the descriptor names (by the kernel's ID for it, `NS_GET_MNTNS_ID`);
+    /// a namespace it does not hold, or a descriptor whose namespace cannot
+    /// be read, is refused by name before the call is made. The kernel then
+    /// makes its own checks and the move: `EPERM` without `CAP_SYS_ADMIN`
+    /// over the namespace's owner and `CAP_SYS_CHROOT` and `CAP_SYS_ADMIN`
+    /// in the caller's user namespace; `EINVAL` for an anonymous namespace
+    /// or a caller that shares its filesystem context with another task.
+    /// Once it succeeds, the model places the caller in that namespace, at
+    /// its root, where Linux set the caller's root and working directory.
+    async fn setns_mount_namespace<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+        fd: i32,
+    ) -> Result<i64, Error> {
+        use crate::guest_mounts::MountReply;
+        use crate::guest_mounts::MountRpc;
+        let dettid = guest.thread_state().dettid;
+        let Some(kernel_ns) = self.mount_ns_id_of_fd(guest, fd).await else {
+            return Err(self
+                .refuse_setns_because(
+                    guest,
+                    "setns into a mount namespace: the kernel's ID of the namespace the descriptor names could not be read (NS_GET_MNTNS_ID)",
+                )
+                .await);
+        };
+        match crate::tool_global::guest_mounts(guest, MountRpc::CanEnterMountNs { kernel_ns }).await
+        {
+            MountReply::Seeded => {}
+            MountReply::Refuse { reason, .. } => {
+                return Err(self
+                    .refuse_setns_because(guest, &format!("setns into a mount namespace: {reason}"))
+                    .await);
+            }
+            other => {
+                return Err(self
+                    .refuse_setns_because(
+                        guest,
+                        &format!(
+                            "setns into a mount namespace: the mount model answered {other:?}"
+                        ),
+                    )
+                    .await);
+            }
+        }
+        // The kernel's own checks and move, through the guest's call.
+        let result = guest.inject(call).await.map_err(Error::from)?;
+        match crate::tool_global::guest_mounts(guest, MountRpc::EnteredMountNs { kernel_ns }).await
+        {
+            MountReply::Seeded => {
+                detlog!("[dtid {}] setns entered a mount namespace", dettid);
+                Ok(result)
+            }
+            other => Err(self
+                .refuse_setns_because(
+                    guest,
+                    &format!(
+                        "setns into a mount namespace: the move succeeded, and the mount model answered {other:?}"
+                    ),
+                )
+                .await),
+        }
+    }
+
     async fn refuse_setns_because<G: Guest<Self>>(&self, guest: &mut G, reason: &str) -> Error {
         let dettid = guest.thread_state().dettid;
         crate::syscalls::helpers::report_refusal_reason(

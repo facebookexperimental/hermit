@@ -284,25 +284,6 @@ impl PidNamespaces {
     }
 }
 
-/// The `NSpid` line of task `tid` of process `pid`, as Hermit's `/proc` shows
-/// it: the task's pid in the container's namespace first, then one per nested
-/// level.
-pub fn read_nspid(pid: DetPid, tid: DetTid) -> Result<Vec<i32>, String> {
-    let path = format!("/proc/{}/task/{}/status", pid, tid);
-    let status = crate::host_fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
-    let line = status
-        .lines()
-        .find_map(|line| line.strip_prefix("NSpid:"))
-        .ok_or_else(|| format!("{path} has no NSpid line"))?;
-    line.split_whitespace()
-        .map(|field| {
-            field
-                .parse::<i32>()
-                .map_err(|e| format!("{path}: NSpid field {field:?}: {e}"))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

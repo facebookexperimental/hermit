@@ -78,12 +78,20 @@ pub(crate) const OMITTED_STATUS_LINES: [(&str, &str); 11] = [
     ("SigQ", "no call answers how many signals a user has queued"),
     (
         "NoNewPrivs",
-        "Detcore answers PR_GET_NO_NEW_PRIVS with ENOSYS",
+        "Detcore's record of the guest's seccomp state answers PR_GET_NO_NEW_PRIVS and the \
+         status of the reader's own process (`guest_seccomp`); this rendering of another \
+         process does not read it yet",
     ),
-    ("Seccomp", "Detcore answers PR_GET_SECCOMP with ENOSYS"),
+    (
+        "Seccomp",
+        "Detcore's record of the guest's seccomp state answers PR_GET_SECCOMP and the status of \
+         the reader's own process (`guest_seccomp`); this rendering of another process does not \
+         read it yet",
+    ),
     (
         "Seccomp_filters",
-        "Detcore answers PR_GET_SECCOMP with ENOSYS, and refuses every seccomp filter",
+        "Detcore's record of the guest's seccomp filters answers the status of the reader's own \
+         process (`guest_seccomp`); this rendering of another process does not read it yet",
     ),
     (
         "Speculation_Store_Bypass",
