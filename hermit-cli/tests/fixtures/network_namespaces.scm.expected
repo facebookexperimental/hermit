@@ -1,0 +1,13 @@
+A lo after up: up=1 loopback=1 running=1
+A socket cookie: C1
+A explicit bind of the fixed port: ok
+B lo after up: up=1 loopback=1 running=1
+B socket cookie: C2
+A received B's socket, cookie: C2
+A port-0 bind of received B socket: ok
+B received A's socket, cookie: C1
+B explicit bind of received A socket to the fixed port: EADDRINUSE
+B explicit bind of a B socket to the fixed port: ok
+B exited: 0
+A received B socket cookie after B exited: C2
+labels: namespaces=0 cookies=2

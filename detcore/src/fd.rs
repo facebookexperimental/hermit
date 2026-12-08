@@ -1191,6 +1191,16 @@ struct OpenFileDescription {
     #[serde(default)]
     socket_family: i32,
     // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-X2): a socket's network namespace.
+    /// The network namespace this socket was made in, which it keeps for
+    /// its whole life, through `dup`, `fork` and `exec` (`sock_net`): `None`
+    /// for the container's, which every socket made before any guest made a
+    /// network namespace lives in. An accepted socket is its listener's.
+    /// Its binding space and `SO_NETNS_COOKIE` follow it (`crate::net_binding`).
+    /// See `net_namespace`.
+    #[serde(default)]
+    net_namespace: Option<crate::scheduler::other_namespaces::NetNamespace>,
+    // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(#2373)
     /// The `flock(2)` mode this open file description currently holds, as the
     /// bare `LOCK_SH`/`LOCK_EX` constant, or `None` when it holds no lock.
@@ -1451,6 +1461,7 @@ impl std::fmt::Debug for OpenFileDescription {
         debug.field("receive_timeout", &self.receive_timeout);
         debug.field("send_timeout", &self.send_timeout);
         debug.field("socket_family", &self.socket_family);
+        debug.field("net_namespace", &self.net_namespace);
         debug.field("flock_mode", &self.flock_mode);
         debug.field("flock_mode_known", &self.flock_mode_known);
         debug.field("flock_mode_ever_known", &self.flock_mode_ever_known);
@@ -1844,6 +1855,7 @@ impl DetFd {
                 receive_timeout: ReceiveTimeout::None,
                 send_timeout: SendTimeout::None,
                 socket_family: 0,
+                net_namespace: None,
                 flock_mode: None,
                 flock_mode_known: true,
                 flock_mode_ever_known: true,
@@ -4142,6 +4154,21 @@ impl DetFd {
     /// where Detcore did not see that call.
     pub(crate) fn socket_family(&self) -> i32 {
         self.with_description(|d| d.socket_family)
+    }
+
+    /// Record the network namespace this socket was made in: `None` for the
+    /// container's.
+    pub(crate) fn set_net_namespace(
+        &self,
+        namespace: Option<crate::scheduler::other_namespaces::NetNamespace>,
+    ) {
+        self.with_description(|d| d.net_namespace = namespace);
+    }
+
+    /// The network namespace this socket was made in, `None` for the
+    /// container's (and for a socket whose creation Detcore did not see).
+    pub(crate) fn net_namespace(&self) -> Option<crate::scheduler::other_namespaces::NetNamespace> {
+        self.with_description(|d| d.net_namespace)
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED

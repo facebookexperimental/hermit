@@ -6,8 +6,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! The UTS, IPC and cgroup namespaces each guest task lives in, the PID
-//! namespace `unshare(CLONE_NEWPID)` made for a task's children, and the
+//! The UTS, IPC, cgroup and network namespaces each guest task lives in, the
+//! PID namespace `unshare(CLONE_NEWPID)` made for a task's children, and the
 //! identity Detcore shows for every namespace it records.
 //!
 //! Linux keeps a task's namespaces in its `nsproxy`, per task, not per
@@ -46,6 +46,16 @@
 //! ([`UtsNamespace`]); the container's names are the ones its setup gives it
 //! ([`initial_hostname`]). The UTS namespace is Detcore's alone: no guest
 //! call changes the kernel's (`syscalls::unshare_namespaces`).
+//!
+//! **Network namespaces.** Each task lives in one network namespace (Linux's
+//! `nsproxy->net_ns`, per task), and each socket in the one its creator lived
+//! in when it was made, for its whole life (`sock_net`). The record keeps the
+//! task side; the socket side travels with the socket's open file description
+//! as a [`NetNamespace`] (`fd::DetFd::net_namespace`). Besides its number, a
+//! network namespace has the cookie `SO_NETNS_COOKIE` reports: Linux numbers
+//! network namespaces alone, from one counter, in creation order
+//! (`preinit_net`, net/core/net_namespace.c), and the container's shows 1, so
+//! the n-th network namespace a guest makes shows `1 + n`.
 
 use std::collections::BTreeMap;
 
@@ -62,7 +72,7 @@ pub const NAMESPACE_INODE_BASE: u64 = 4_026_531_841;
 
 /// A namespace kind this record tracks, in the order Linux makes them in one
 /// call: the user namespace first (`unshare_userns`, `copy_creds`), then
-/// `create_new_namespaces`' order for the rest (uts, ipc, pid, cgroup).
+/// `create_new_namespaces`' order for the rest (uts, ipc, pid, cgroup, net).
 #[derive(
     Debug,
     Clone,
@@ -85,6 +95,8 @@ pub enum NamespaceKind {
     Pid,
     /// `CLONE_NEWCGROUP`.
     Cgroup,
+    /// `CLONE_NEWNET`.
+    Net,
 }
 
 impl NamespaceKind {
@@ -96,6 +108,7 @@ impl NamespaceKind {
             (libc::CLONE_NEWIPC, NamespaceKind::Ipc),
             (libc::CLONE_NEWPID, NamespaceKind::Pid),
             (libc::CLONE_NEWCGROUP, NamespaceKind::Cgroup),
+            (libc::CLONE_NEWNET, NamespaceKind::Net),
         ]
         .into_iter()
         .filter(|(flag, _)| flags & *flag as u64 != 0)
@@ -111,11 +124,14 @@ impl NamespaceKind {
             NamespaceKind::Ipc => "ipc",
             NamespaceKind::Pid => "pid",
             NamespaceKind::Cgroup => "cgroup",
+            NamespaceKind::Net => "net",
         }
     }
 
     /// The inode number the container's own namespace of this kind shows,
-    /// the fixed `PROC_*_INIT_INO` (include/linux/proc_ns.h).
+    /// the fixed `PROC_*_INIT_INO` (include/linux/proc_ns.h), or for the
+    /// network namespace, which has none, the first dynamic number
+    /// (`PROC_DYNAMIC_FIRST`), the one Detcore always showed for it.
     pub fn initial_inode(self) -> u64 {
         match self {
             NamespaceKind::User => 4_026_531_837,
@@ -123,6 +139,7 @@ impl NamespaceKind {
             NamespaceKind::Ipc => 4_026_531_839,
             NamespaceKind::Pid => 4_026_531_836,
             NamespaceKind::Cgroup => 4_026_531_835,
+            NamespaceKind::Net => 4_026_531_840,
         }
     }
 
@@ -146,6 +163,51 @@ pub struct ChildrenPidNamespace {
     pub init: Option<DetPid>,
 }
 
+/// A network namespace guests made, as a socket or a task names it: its
+/// number in the record and the cookie `SO_NETNS_COOKIE` reports (module
+/// documentation). The container's own is named by its absence (`None`
+/// wherever an `Option<NetNamespace>` is kept), which shows cookie
+/// [`RUN_NETNS_COOKIE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetNamespace {
+    /// Its number.
+    pub id: u32,
+    /// Its cookie.
+    pub cookie: u64,
+}
+
+/// The cookie the container's network namespace shows: Linux's first
+/// network namespace's (`preinit_net` counts from 1).
+pub const RUN_NETNS_COOKIE: u64 = 1;
+
+/// What a task's own state knows of its network namespace, so that a task in
+/// the container's asks nothing of the record (`ThreadState::net_namespace`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskNetNamespace {
+    /// The container's, where every task lives until a guest makes a network
+    /// namespace and enters it.
+    #[default]
+    Container,
+    /// This one, which a guest made.
+    Guest(NetNamespace),
+    /// Not known here (a task made with `CLONE_NEWNET`, or by one that did
+    /// not know its own): the record knows (`tool_global::own_net_namespace`).
+    AskRecord,
+}
+
+impl TaskNetNamespace {
+    /// The view a task made by a task with this view and clone `flags`
+    /// starts with: its creator's, unless the clone makes it a network
+    /// namespace of its own, whose number the creator's turn hands out.
+    pub fn for_child(self, flags: u64) -> Self {
+        if flags & libc::CLONE_NEWNET as u64 != 0 {
+            TaskNetNamespace::AskRecord
+        } else {
+            self
+        }
+    }
+}
+
 /// The namespaces of one task that this record keeps. Every field is 0 (the
 /// container's) or `None` for a task that has made or entered none.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +218,8 @@ pub struct TaskNamespaces {
     pub ipc: u32,
     /// Its cgroup namespace.
     pub cgroup: u32,
+    /// Its network namespace.
+    pub net: u32,
     /// The PID namespace for its children, where an `unshare(CLONE_NEWPID)`
     /// made it differ from the task's own.
     pub pid_for_children: Option<ChildrenPidNamespace>,
@@ -263,6 +327,8 @@ pub struct NamespaceLinks {
     pub pid_for_children: Option<u32>,
     /// `ns/cgroup`.
     pub cgroup: u32,
+    /// `ns/net`.
+    pub net: u32,
 }
 
 impl NamespaceLinks {
@@ -277,6 +343,7 @@ impl NamespaceLinks {
             "pid" => (NamespaceKind::Pid, Some(self.pid)),
             "pid_for_children" => (NamespaceKind::Pid, self.pid_for_children),
             "cgroup" => (NamespaceKind::Cgroup, Some(self.cgroup)),
+            "net" => (NamespaceKind::Net, Some(self.net)),
             _ => return None,
         };
         Some(id.map(|id| format!("{}:[{}]", kind.link_name(), kind.inode(id)).into_bytes()))
@@ -308,6 +375,9 @@ pub struct OtherNamespaces {
     /// Each UTS namespace guests made, and the container's (0) once a guest
     /// sets a name there, by its number.
     uts: BTreeMap<u32, UtsNamespace>,
+    /// The cookie of each network namespace guests made, by its number
+    /// (module documentation).
+    net_cookies: BTreeMap<u32, u64>,
 }
 
 impl OtherNamespaces {
@@ -330,9 +400,9 @@ impl OtherNamespaces {
     }
 
     /// A new task `child`, made by `creator` (`None` for the run's first
-    /// task) with clone `flags`, starts in its creator's UTS, IPC and cgroup
-    /// namespaces, or in new ones for the `CLONE_NEW*` flags its clone has
-    /// (`copy_namespaces`). A new process's children namespace is its own,
+    /// task) with clone `flags`, starts in its creator's UTS, IPC, cgroup and
+    /// network namespaces, or in new ones for the `CLONE_NEW*` flags its
+    /// clone has (`copy_namespaces`). A new process's children namespace is its own,
     /// whatever its creator's; a thread's stays its creator's (a clone that
     /// would make them differ is EINVAL). Every namespace the clone makes is
     /// numbered here, in Linux's creation order: a new PID namespace's init
@@ -364,6 +434,7 @@ impl OtherNamespaces {
                 }
                 NamespaceKind::Ipc => namespaces.ipc = id,
                 NamespaceKind::Cgroup => namespaces.cgroup = id,
+                NamespaceKind::Net => namespaces.net = self.new_net_namespace(id),
                 NamespaceKind::Pid => {
                     self.pid_namespaces.insert(child, id);
                 }
@@ -397,7 +468,7 @@ impl OtherNamespaces {
     }
 
     /// `task`'s `unshare` succeeded with `flags`: it now lives in a new
-    /// namespace of each kind those ask for (user, UTS, IPC, cgroup), and with
+    /// namespace of each kind those ask for (user, UTS, IPC, cgroup, network), and with
     /// `CLONE_NEWPID` its children go to a new PID namespace, one level below
     /// its own, that has no init yet. Returns the kinds made, with their
     /// numbers, in creation order; a new user namespace is bound to the record
@@ -414,6 +485,7 @@ impl OtherNamespaces {
                 }
                 NamespaceKind::Ipc => namespaces.ipc = id,
                 NamespaceKind::Cgroup => namespaces.cgroup = id,
+                NamespaceKind::Net => namespaces.net = self.new_net_namespace(id),
                 NamespaceKind::Pid => {
                     namespaces.pid_for_children = Some(ChildrenPidNamespace { id, init: None })
                 }
@@ -423,6 +495,27 @@ impl OtherNamespaces {
         }
         self.set(task, namespaces);
         made
+    }
+
+    /// Number `id`, just handed out, names a new network namespace: give it
+    /// the next cookie (module documentation). Returns `id`.
+    fn new_net_namespace(&mut self, id: u32) -> u32 {
+        let cookie = RUN_NETNS_COOKIE + 1 + self.net_cookies.len() as u64;
+        self.net_cookies.insert(id, cookie);
+        id
+    }
+
+    /// The network namespace numbered `id`, or `None` for the container's
+    /// (0, or a number this record never gave a network namespace).
+    pub fn net_namespace(&self, id: u32) -> Option<NetNamespace> {
+        self.net_cookies
+            .get(&id)
+            .map(|&cookie| NetNamespace { id, cookie })
+    }
+
+    /// The network namespace `task` lives in, `None` for the container's.
+    pub fn net_namespace_of(&self, task: DetTid) -> Option<NetNamespace> {
+        self.net_namespace(self.of(task).net)
     }
 
     /// Where a new process made by `creator` gets its PID namespace, before
@@ -494,6 +587,7 @@ impl OtherNamespaces {
                 Some(ChildrenPidNamespace { id, .. }) => Some(id),
             },
             cgroup: namespaces.cgroup,
+            net: namespaces.net,
         }
     }
 
@@ -678,6 +772,79 @@ mod tests {
         // Above the task's, or in another branch.
         assert_eq!(UtsAuthority::decide(&[1], &[], none), Denied);
         assert_eq!(UtsAuthority::decide(&[1], &[2], none), Denied);
+    }
+
+    #[test]
+    fn network_namespaces_are_numbered_with_the_rest_and_have_cookies_of_their_own() {
+        let mut record = OtherNamespaces::default();
+        record.inherit(t(3), None, 0);
+        assert_eq!(record.net_namespace_of(t(3)), None);
+        assert_eq!(
+            record.links(t(3), None, None).target("net"),
+            Some(Some(b"net:[4026531840]".to_vec()))
+        );
+        // A UTS namespace takes number 1; the first network namespace takes
+        // 2 and the second network cookie (the container's is 1).
+        record.unshare(t(3), libc::CLONE_NEWUTS as u64);
+        assert_eq!(
+            record.unshare(t(3), libc::CLONE_NEWNET as u64),
+            vec![(NamespaceKind::Net, 2)]
+        );
+        assert_eq!(
+            record.net_namespace_of(t(3)),
+            Some(NetNamespace { id: 2, cookie: 2 })
+        );
+        assert_eq!(
+            record.links(t(3), None, None).target("net"),
+            Some(Some(b"net:[4026531843]".to_vec()))
+        );
+        // A fork and a thread share it; a clone with CLONE_NEWNET, even a
+        // thread's, makes the next one, numbered after a UTS namespace the
+        // same clone makes (create_new_namespaces' order).
+        record.inherit(t(4), Some(t(3)), FORK);
+        record.inherit(t(5), Some(t(3)), THREAD);
+        assert_eq!(record.net_namespace_of(t(4)).map(|ns| ns.id), Some(2));
+        assert_eq!(record.net_namespace_of(t(5)).map(|ns| ns.id), Some(2));
+        assert_eq!(
+            record.inherit(
+                t(6),
+                Some(t(3)),
+                FORK | (libc::CLONE_NEWNET | libc::CLONE_NEWUTS) as u64
+            ),
+            vec![(NamespaceKind::Uts, 3), (NamespaceKind::Net, 4)]
+        );
+        assert_eq!(
+            record.net_namespace_of(t(6)),
+            Some(NetNamespace { id: 4, cookie: 3 })
+        );
+        assert_eq!(
+            record.inherit(t(7), Some(t(6)), THREAD | libc::CLONE_NEWNET as u64),
+            vec![(NamespaceKind::Net, 5)]
+        );
+        assert_eq!(record.net_namespace_of(t(7)).map(|ns| ns.cookie), Some(4));
+        // The thread's move leaves its creator where it was.
+        assert_eq!(record.net_namespace_of(t(6)).map(|ns| ns.id), Some(4));
+        // Numbers the record never gave a network namespace name none.
+        assert_eq!(record.net_namespace(0), None);
+        assert_eq!(record.net_namespace(1), None);
+    }
+
+    #[test]
+    fn a_task_knows_its_childrens_network_namespace_unless_their_clone_makes_one() {
+        let guest = TaskNetNamespace::Guest(NetNamespace { id: 2, cookie: 2 });
+        assert_eq!(
+            TaskNetNamespace::Container.for_child(FORK),
+            TaskNetNamespace::Container
+        );
+        assert_eq!(guest.for_child(THREAD), guest);
+        assert_eq!(
+            TaskNetNamespace::Container.for_child(FORK | libc::CLONE_NEWNET as u64),
+            TaskNetNamespace::AskRecord
+        );
+        assert_eq!(
+            TaskNetNamespace::AskRecord.for_child(FORK),
+            TaskNetNamespace::AskRecord
+        );
     }
 
     #[test]

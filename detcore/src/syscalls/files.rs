@@ -2027,8 +2027,9 @@ fn canonicalize_tcp_info(info: &mut [u8]) {
     }
 }
 
-// Hermit exposes exactly one isolated guest network namespace.
-const DETERMINISTIC_NETNS_COOKIE: u64 = 1;
+// The cookie of the container's network namespace; a socket of one a guest
+// made reports that namespace's (`syscalls::net_namespaces`).
+const DETERMINISTIC_NETNS_COOKIE: u64 = crate::scheduler::other_namespaces::RUN_NETNS_COOKIE;
 
 // Above Linux's PID range and below the high-bit IDs used by kernel autobind.
 const DETERMINISTIC_NETLINK_PORT_ID_BASE: u32 = 0x4000_0000;
@@ -6669,15 +6670,20 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
     }
 
+    /// Give `port` back to the socket `open_file_id`, in the binding space
+    /// of its network namespace (`None`: the container's), as a failed exec
+    /// does for the close-on-exec sockets it released.
     pub(crate) async fn restore_port_for_open_file<G: Guest<Self>>(
         &self,
         guest: &mut G,
+        net_namespace: Option<crate::scheduler::other_namespaces::NetNamespace>,
         open_file_id: OpenFileId,
         port: u16,
     ) {
-        let response =
-            send_and_update_time(guest, GlobalRequest::AddUsedPort(port, open_file_id)).await;
-        match response.1 {
+        match self
+            .add_namespace_used_port(guest, net_namespace, port, open_file_id)
+            .await
+        {
             GlobalResponse::AddUsedPort => {}
             other => panic!("unexpected restore-port response: {other:?}"),
         }
@@ -20102,6 +20108,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .with_detfd(fd, |detfd| detfd.set_socket_family(call.family()));
             self.note_unix_socket(guest, fd, call.family(), call.r#type());
             self.mark_error_queue_reads(guest, fd, &call)?;
+            self.note_socket_net_namespace(guest, fd).await;
             // Linux's SOCK_TYPE_MASK: the type without SOCK_NONBLOCK and SOCK_CLOEXEC.
             const SOCK_TYPE_MASK: i32 = 0xf;
             if self.accept_in_turn_enabled() && call.r#type() & SOCK_TYPE_MASK == libc::SOCK_STREAM
@@ -20135,6 +20142,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .with_detfd(fd, |detfd| detfd.set_socket_family(call.family()));
             self.note_unix_socket(guest, fd, call.family(), call.r#type());
             self.mark_error_queue_reads(guest, fd, &call)?;
+            self.note_socket_net_namespace(guest, fd).await;
             // A guest made it (`DetFd::is_guest_created`).
             guest
                 .thread_state()
@@ -20273,12 +20281,14 @@ impl<T: RecordOrReplay> Detcore<T> {
                     });
                 }
             }
-            // A guest made both ends (`DetFd::is_guest_created`).
+            // A guest made both ends (`DetFd::is_guest_created`), in its
+            // network namespace (`syscalls::net_namespaces`).
             for fd in fds {
                 let _ = guest.thread_state().with_detfd(fd, |detfd| {
                     detfd.set_guest_created();
                     detfd.set_socket_family(call.family());
                 });
+                self.note_socket_net_namespace(guest, fd).await;
             }
             self.note_socketpair(guest, fds, call.family(), call.r#type());
 
@@ -20399,21 +20409,31 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: syscalls::Getsockopt,
     ) -> Result<i64, Error> {
         // TODO-HUMAN-REVIEW(PR-894): Review deterministic network-namespace identity.
-        let requested_length =
-            if call.level() == libc::SOL_SOCKET && call.optname() == libc::SO_NETNS_COOKIE {
-                let fd_type = guest
-                    .thread_state()
-                    .with_detfd(call.fd(), |detfd| detfd.ty())?;
-                if fd_type == FdType::Socket {
-                    call.optlen()
-                        .map(|length| guest.memory().read_value(length))
-                        .transpose()?
-                } else {
-                    None
-                }
+        // TODO-HUMAN-REVIEW(nested-containers-X2): the socket's own network
+        // namespace's cookie (`syscalls::net_namespaces`).
+        let requested_length = if call.level() == libc::SOL_SOCKET
+            && call.optname() == libc::SO_NETNS_COOKIE
+        {
+            let (fd_type, net_namespace) = guest
+                .thread_state()
+                .with_detfd(call.fd(), |detfd| (detfd.ty(), detfd.net_namespace()))?;
+            if fd_type == FdType::Socket {
+                call.optlen()
+                    .map(|length| guest.memory().read_value(length))
+                    .transpose()?
+                    .map(|length| {
+                        (
+                            length,
+                            net_namespace
+                                .map_or(DETERMINISTIC_NETNS_COOKIE, |namespace| namespace.cookie),
+                        )
+                    })
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
 
         // TODO-HUMAN-REVIEW(PR-886): Review deterministic SO_COOKIE identities.
         let deterministic_cookie =
@@ -20458,10 +20478,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             canonicalize_tcp_info(&mut info);
             guest.memory().write_exact(optval, info.as_slice())?;
         }
-        if let Some(requested_length) = requested_length
+        if let Some((requested_length, netns_cookie)) = requested_length
             && let Some(value) = call.optval()
         {
-            let bytes = DETERMINISTIC_NETNS_COOKIE.to_ne_bytes();
+            let bytes = netns_cookie.to_ne_bytes();
             let write_length = (requested_length as usize).min(bytes.len());
             guest
                 .memory()
@@ -20536,9 +20556,12 @@ impl<T: RecordOrReplay> Detcore<T> {
                 detfd.clear_guest_held();
             }
         });
-        let open_file_id = guest
-            .thread_state()
-            .with_detfd(sock_fd, |detfd| detfd.open_file_id())?;
+        // The socket's network namespace chooses the binding space every
+        // number below comes from (`syscalls::net_namespaces`): `None`, the
+        // container's, takes the requests it always took.
+        let (open_file_id, net_namespace) = guest.thread_state().with_detfd(sock_fd, |detfd| {
+            (detfd.open_file_id(), detfd.net_namespace())
+        })?;
 
         let sockaddr_family = guest.memory().read_value(addr.cast::<u16>())?;
         // The deterministic ephemeral port this call assigned for a port-0
@@ -20569,8 +20592,10 @@ impl<T: RecordOrReplay> Detcore<T> {
         if sockaddr_family == libc::AF_UNIX as u16
             && call.addrlen() == std::mem::offset_of!(libc::sockaddr_un, sun_path) as i32
         {
-            let resp = send_and_update_time(guest, GlobalRequest::RequestPort(open_file_id)).await;
-            let port = match resp.1 {
+            let resp = self
+                .request_namespace_port(guest, net_namespace, open_file_id)
+                .await;
+            let port = match resp {
                 GlobalResponse::RequestPort(port) => port,
                 GlobalResponse::PortFull => {
                     return Err(reverie::Error::from(nix::errno::Errno::EADDRINUSE));
@@ -20607,9 +20632,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .memory()
                 .read_value(addr.cast::<libc::sockaddr_nl>())?;
             if sockaddr_nl.nl_pid == 0 {
-                let resp =
-                    send_and_update_time(guest, GlobalRequest::RequestPort(open_file_id)).await;
-                match resp.1 {
+                let resp = self
+                    .request_namespace_port(guest, net_namespace, open_file_id)
+                    .await;
+                match resp {
                     GlobalResponse::RequestPort(port) => {
                         sockaddr_nl.nl_pid = DETERMINISTIC_NETLINK_PORT_ID_BASE | u32::from(port);
                         let mut stack = guest.stack().await;
@@ -20643,10 +20669,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                     );
                 }
                 // Send RPC to make sure already used ports are not used.
-                let resp =
-                    send_and_update_time(guest, GlobalRequest::AddUsedPort(port, open_file_id))
-                        .await;
-                match resp.1 {
+                let resp = self
+                    .add_namespace_used_port(guest, net_namespace, port, open_file_id)
+                    .await;
+                match resp {
                     GlobalResponse::AddUsedPort => {
                         trace!("Added to used port {}", port);
                     }
@@ -20654,9 +20680,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
             } else {
                 // Request a determinzed port
-                let resp =
-                    send_and_update_time(guest, GlobalRequest::RequestPort(open_file_id)).await;
-                match resp.1 {
+                let resp = self
+                    .request_namespace_port(guest, net_namespace, open_file_id)
+                    .await;
+                match resp {
                     GlobalResponse::RequestPort(port_assigned) => {
                         assigned_port = Some(port_assigned);
                         sockaddr_in.sin_port = port_assigned.to_be();
@@ -20684,19 +20711,20 @@ impl<T: RecordOrReplay> Detcore<T> {
                         ipaddr, port
                     );
                 }
-                let resp =
-                    send_and_update_time(guest, GlobalRequest::AddUsedPort(port, open_file_id))
-                        .await;
-                match resp.1 {
+                let resp = self
+                    .add_namespace_used_port(guest, net_namespace, port, open_file_id)
+                    .await;
+                match resp {
                     GlobalResponse::AddUsedPort => {
                         trace!("Added to used port {}", port);
                     }
                     _ => unreachable!(),
                 }
             } else {
-                let resp =
-                    send_and_update_time(guest, GlobalRequest::RequestPort(open_file_id)).await;
-                match resp.1 {
+                let resp = self
+                    .request_namespace_port(guest, net_namespace, open_file_id)
+                    .await;
+                match resp {
                     GlobalResponse::RequestPort(port_assigned) => {
                         assigned_port = Some(port_assigned);
                         sockfaddr_in.sin6_port = port_assigned.to_be();
@@ -20742,8 +20770,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             tried.push(failed);
             self.release_port_for_open_file(guest, open_file_id).await;
-            let resp = send_and_update_time(guest, GlobalRequest::RequestPort(open_file_id)).await;
-            let candidate = match resp.1 {
+            let resp = self
+                .request_namespace_port(guest, net_namespace, open_file_id)
+                .await;
+            let candidate = match resp {
                 GlobalResponse::RequestPort(port) => port,
                 GlobalResponse::PortFull => break,
                 _ => unreachable!(),
@@ -21936,15 +21966,18 @@ impl<T: RecordOrReplay> Detcore<T> {
         // created, keep the fresh socket's no timeout here too, so the
         // model never claims a timeout the kernel value does not have.
         // Read with the error-queue fact above, for the same reason.
-        let (listener_family, inherited_timeouts) = guest
+        // The new socket lives in its listener's network namespace, whoever
+        // accepts it (`syscalls::net_namespaces`).
+        let (listener_family, inherited_timeouts, listener_net_namespace) = guest
             .thread_state()
             .with_detfd(call.sockfd(), |detfd| {
                 (
                     detfd.socket_family(),
                     (detfd.receive_timeout(), detfd.send_timeout()),
+                    detfd.net_namespace(),
                 )
             })
-            .unwrap_or((0, (ReceiveTimeout::Unknown, SendTimeout::Unknown)));
+            .unwrap_or((0, (ReceiveTimeout::Unknown, SendTimeout::Unknown), None));
         let inherited_timeouts = if matches!(listener_family, libc::AF_INET | libc::AF_INET6) {
             inherited_timeouts
         } else {
@@ -21977,6 +22010,9 @@ impl<T: RecordOrReplay> Detcore<T> {
             detfd.set_socket_family(listener_family);
             detfd.set_receive_timeout(inherited_timeouts.0);
             detfd.set_send_timeout(inherited_timeouts.1);
+            if listener_net_namespace.is_some() {
+                detfd.set_net_namespace(listener_net_namespace);
+            }
         })?;
         // Guests alone hold both ends only where the listener and the socket
         // whose connection this took are sockets guests made and never passed
