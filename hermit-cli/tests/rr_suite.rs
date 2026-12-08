@@ -519,7 +519,30 @@ rr_test!(
     0,
     &[]
 );
-rr_test!(rr_privileged_net_ioctl, "privileged_net_ioctl", 0, &[]);
+/// rr's `privileged_net_ioctl` creates a veth link, which Hermit refuses by
+/// name (exit 122): the kernel would give the link a random hardware address
+/// and IPv6 link-local addresses derived from it, which Hermit does not
+/// determinize (b86267b3, "Detcore: refuse network link creation by name").
+/// The row asserts exactly that refusal, its exit status and its reason, so
+/// any other outcome fails it, success included. Minibeads dh-f02l7m tracks
+/// the real fix (deterministic MACs, and a device model that needs no host
+/// module or a named host requirement); when it lands this row turns red and
+/// goes back to expecting exit 0.
+#[test]
+fn rr_privileged_net_ioctl() {
+    run_rr_test_logged(
+        "privileged_net_ioctl",
+        122,
+        &[],
+        None,
+        Some(concat!(
+            "sendmsg: creating a network link (kind veth) is not supported: the kernel would ",
+            "give it a random hardware address, and IPv6 link-local addresses derived from it, ",
+            "which Hermit does not determinize (named refusal; with ",
+            "--allow-unsupported-syscalls the guest receives EOPNOTSUPP)"
+        )),
+    );
+}
 rr_test!(rr_proc_fds, "proc_fds", 0, &[]);
 rr_test!(rr_protect_rr_fds, "protect_rr_fds", 0, &[]);
 rr_test!(rr_prw, "prw", 0, &[]);
@@ -779,7 +802,29 @@ rr_test!(rr_tgkill, "tgkill", 0, &[]);
 rr_test!(rr_thread_stress, "thread_stress", 0, &[]);
 rr_test!(rr_threads, "threads", 0, &[]);
 rr_test!(rr_truncate_temp, "truncate_temp", 0, &[]);
-rr_test!(rr_tun, "tun", 0, &[]);
+/// rr's `tun` test attaches a TAP device with `ioctl(TUNSETIFF)`, which
+/// Hermit refuses by name (exit 122): the kernel would give the device a
+/// random hardware address and an IPv6 link-local address derived from it,
+/// which Hermit does not determinize (32223370, "Detcore: refuse TUN and TAP
+/// devices by name"). The row asserts exactly that refusal, its exit status
+/// and its reason, so any other outcome fails it, success included.
+/// Minibeads dh-f02l7m tracks the real fix; when it lands this row turns red
+/// and goes back to expecting exit 0.
+#[test]
+fn rr_tun() {
+    run_rr_test_logged(
+        "tun",
+        122,
+        &[],
+        None,
+        Some(concat!(
+            "ioctl(TUNSETIFF) on fd 3: creating or attaching a TAP device: the kernel would give ",
+            "it a random hardware address, and an IPv6 link-local address derived from it, which ",
+            "Hermit does not determinize (named refusal; with --allow-unsupported-syscalls the ",
+            "guest receives EOPNOTSUPP)"
+        )),
+    );
+}
 rr_test!(rr_ulimit_low, "ulimit_low", 0, &[]);
 rr_test!(rr_uname, "uname", 0, &[]);
 rr_test!(
