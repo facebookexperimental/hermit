@@ -35,7 +35,10 @@ detcore = { package = "hermit-detcore", version = "0.5.8", path = "../detcore" }
 libc = "0.2.186"
 reverie-core = { workspace = true }
 reverie-inguest = { workspace = true }
-reverie-liteinst = { workspace = true, features = ["liteinst"] }
+# fixed-syscall-gates: the runtime's syscall gates and signal restorers sit on
+# one page at a fixed address, the same in every program image, so a filter a
+# process inherits names gates that exist in each image it runs.
+reverie-liteinst = { workspace = true, features = ["liteinst", "fixed-syscall-gates"] }
 
 detcore-model = { version = "0.5.8", path = "../detcore-model", optional = true }
 reverie-rpc-transport = { workspace = true, optional = true }
