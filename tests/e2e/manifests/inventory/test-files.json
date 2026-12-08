@@ -1951,6 +1951,12 @@
       "why": "tests/c/pipe_reader_replay.c is owned by hermit-cli/tests/cli.rs: The Rust CLI integration tests record this pipe reader and its two sleeping writers under --chaos for several seeds and replay each schedule with --replay-schedule-from, asserting that each replay succeeds, prints the recording's line and reports no desync; it remains a guest fixture because a generic manifest cannot compare a recording with its replay."
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/pivot_root_without_proc.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/pivot_root_without_proc.c is owned by hermit-cli/tests/cli.rs: run_kvm_pivot_root_into_a_root_without_proc_reads_as_on_ptrace and run_ptrace_pivot_root_into_a_root_without_proc run it from a shell on the KVM and ptrace backends. It pivots into a root it builds with no /proc and then calls getcwd and chdir, a symbolic-link-following linkat, a pipe, an epoll and an exec of a program in the new root, which on KVM went through the supervisor's own /proc and failed once the task's root had none. Each run requires run --strict --verify --verify-strict with the exact seven Linux lines at bitwise parity on both backends, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/poll_readiness.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",

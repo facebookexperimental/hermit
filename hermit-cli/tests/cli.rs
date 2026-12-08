@@ -368,6 +368,7 @@ static SIGNAL_PERMITS_PER_THREAD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GROUP_EXIT_SIGNAL_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_WAIT_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXEC_WITH_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static PIVOT_ROOT_WITHOUT_PROC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHROOT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4290,6 +4291,32 @@ fn exec_with_blocked_sibling_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "exec-with-blocked-sibling guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn pivot_root_without_proc_guest() -> &'static Path {
+    PIVOT_ROOT_WITHOUT_PROC_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("pivot-root-without-proc");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the pivot-root-without-proc guest directory");
+        let guest = build_root.join("pivot_root_without_proc");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/pivot_root_without_proc.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the pivot-root-without-proc guest");
+        assert!(
+            output.status.success(),
+            "pivot-root-without-proc guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -16093,6 +16120,127 @@ fn run_kvm_guest_mount_namespace_steps_read_as_on_ptrace() {
 #[test]
 fn run_ptrace_guest_mount_namespace_steps() {
     run_guest_mount_namespace_steps("--backend=ptrace");
+}
+
+/// Runs `script` under `/bin/sh -c` on `backend` at L2 (run --strict
+/// --verify --verify-strict) and returns its standard output, after checking
+/// bitwise parity with INFO messages compared.
+fn run_l2_shell_script(backend: &str, script: &str) -> String {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        backend,
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        "/bin/sh",
+        "-c",
+        script,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{backend}: {verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "{backend}: no INFO messages compared: {verdict}"
+        );
+    }
+    stdout(&output)
+}
+
+/// pivot_root moves the root and the working directory of every task of the
+/// namespace that had the old root as either (`chroot_fs_refs`,
+/// fs/namespace.c), not only the caller's: a shell whose working directory is
+/// the old root, after a child of its pivots, reads `./file` from the new
+/// root and lists the new root's entries with a glob (the new root holds no
+/// programs). On KVM the Linux provider moves that shell's handles at its
+/// next call (reverie-linuxemu's `follow_pivots`).
+fn run_guest_pivot_root_moves_a_sibling_working_directory(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        set -e
+        mkdir -p /tmp/pv/new/old
+        echo inside > /tmp/pv/new/file
+        unshare -m sh -c '
+            set -e
+            mount --make-rprivate /
+            mount --rbind /tmp/pv/new /tmp/pv/new
+            cd /
+            (cd /tmp/pv/new && pivot_root . old)
+            read l < ./file
+            echo "cwd: $l"
+            echo "list:" ./*
+        '
+        echo done
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        "cwd: inside\nlist: ./file ./old\ndone\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_pivot_root_moves_a_sibling_working_directory() {
+    if kvm_unavailable("run_kvm_pivot_root_moves_a_sibling_working_directory") {
+        eprintln!("skipping the KVM pivot_root working-directory case: /dev/kvm is unavailable");
+        return;
+    }
+    run_guest_pivot_root_moves_a_sibling_working_directory("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_pivot_root_moves_a_sibling_working_directory() {
+    run_guest_pivot_root_moves_a_sibling_working_directory("--backend=ptrace");
+}
+
+/// tests/c/pivot_root_without_proc.c: pivot_root into a root with no /proc,
+/// then getcwd and chdir, a link that follows a symbolic link, a pipe, an
+/// epoll and an exec of a program in the new root. On KVM each of these went
+/// through the supervisor's own /proc (descriptor links, a magic-link
+/// `linkat`, the loader's executable path) or read a host setting from it at
+/// first use (Detcore's pipe floor), and failed once the task's root had no
+/// /proc; they now go through handles opened before any pivot. Linux's lines
+/// on each backend, at L2.
+fn run_guest_pivot_root_into_a_root_without_proc(backend: &str) {
+    let guest = pivot_root_without_proc_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let _guard = hermit_run_guard();
+    // Run as a child of the shell: KVM refuses the first process its own
+    // mount namespace by name.
+    let script = format!("mkdir -p /tmp/prw; {guest} /tmp/prw; echo rc=$?");
+    assert_eq!(
+        run_l2_shell_script(backend, &script),
+        "proc: absent\ncwd: /\nsub: /sub\nlink: 0 data\npipe: hi\nepoll: 0\n\
+         after exec: cwd=/\nrc=0\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_pivot_root_into_a_root_without_proc_reads_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_pivot_root_into_a_root_without_proc_reads_as_on_ptrace") {
+        eprintln!("skipping the KVM pivot_root-without-proc case: /dev/kvm is unavailable");
+        return;
+    }
+    run_guest_pivot_root_into_a_root_without_proc("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_pivot_root_into_a_root_without_proc() {
+    run_guest_pivot_root_into_a_root_without_proc("--backend=ptrace");
 }
 
 /// On KVM the run's first process runs on the thread that drives the run,
