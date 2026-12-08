@@ -454,11 +454,11 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// process holds too is refused: each thread's record of its process's
     /// table (`ThreadState::process_files`) would go on naming the table those
     /// threads keep, while Linux's `/proc/<pid>/fd` shows the leader's copy.
-    /// The holders guest calls counted can still name threads that exited (a
-    /// thread's exit leaves the table only where the run pairs `AF_UNIX`
-    /// sockets, `Detcore::release_table_at_exit`), so a live other thread is
-    /// asked of the schedule (`Scheduler::unshare_task_check` with
-    /// `CLONE_THREAD`), as `check_unshare_flags` asks it.
+    /// The holders guest calls counted leave at every exit and exec Detcore
+    /// handles (`Detcore::release_table_at_exit`), but could still name a
+    /// thread that ended without one, so a live other thread is asked of the
+    /// schedule (`Scheduler::unshare_task_check` with `CLONE_THREAD`), as
+    /// `check_unshare_flags` asks it.
     pub(crate) async fn leader_table_unshare_refusal<G: Guest<Self>>(
         guest: &mut G,
     ) -> Option<String> {

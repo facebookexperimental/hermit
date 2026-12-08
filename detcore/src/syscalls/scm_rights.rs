@@ -2933,18 +2933,23 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// still holds (Claude's and Codex's narrow checks of K8-h reb7). The
     /// grant of a group exit logically ends the other threads, and no turn
     /// runs until the group has ended (`Scheduler::hold_turns_until_the_group_ends`).
-    /// Not under record and replay, whose recordings were made with the table
-    /// going at the teardown, and only where this run pairs `AF_UNIX`
-    /// sockets.
+    /// The descriptors go not under record and replay, whose recordings were
+    /// made with the table going at the teardown, and only where this run
+    /// pairs `AF_UNIX` sockets. In every run, though, the thread leaves the
+    /// table's holders (`FileMetadata::leave`): whether the table is still
+    /// shared after the exit, which an unshare of the table asks
+    /// (`unshare(CLONE_FILES)`, `close_range(CLOSE_RANGE_UNSHARE)`), is
+    /// counted by guest calls alone in every run, as Linux drops the exiting
+    /// thread's reference in its exit (`exit_files`).
     pub(crate) async fn release_table_at_exit<G: Guest<Self>>(
         &self,
         guest: &mut G,
         whole_process: bool,
     ) {
-        if self.keeps_recorded_decisions() || !self.pairs_unix_sockets(guest) {
-            return;
-        }
-        if guest.thread_state().release_table_at_exit(whole_process)
+        let release = !self.keeps_recorded_decisions() && self.pairs_unix_sockets(guest);
+        if guest
+            .thread_state()
+            .release_table_at_exit(whole_process, release)
             && guest.thread_state().holds_released_rights()
         {
             Box::pin(self.settle_released_rights(guest)).await;
@@ -2958,9 +2963,10 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// and where threads of `process` alone held it, the exec drops its
     /// close-on-exec descriptors from it, and its descriptors go. A failed
     /// exec drops `new`, and with it the table it kept, so nothing changes.
-    /// Not under record and replay, and only where this run pairs `AF_UNIX`
-    /// sockets, as for the release of a table at an exit
-    /// (`Self::release_table_at_exit`).
+    /// The descriptors go not under record and replay, and only where this
+    /// run pairs `AF_UNIX` sockets, as for the release of a table at an exit
+    /// (`Self::release_table_at_exit`); `process` leaves the holders in every
+    /// run.
     pub(crate) fn keep_table_for_exec<G: Guest<Self>>(
         &self,
         guest: &G,
@@ -2968,10 +2974,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         new: &mut crate::tool_local::FileMetadata,
         process: crate::types::DetPid,
     ) {
-        if self.keeps_recorded_decisions() || !self.pairs_unix_sockets(guest) {
-            return;
-        }
-        new.keep_replaced_table(Arc::clone(replaced), process);
+        let release = !self.keeps_recorded_decisions() && self.pairs_unix_sockets(guest);
+        new.keep_replaced_table(Arc::clone(replaced), process, release);
     }
 
     /// The new image's first callback after an exec Detcore ran

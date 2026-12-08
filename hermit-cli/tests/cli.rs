@@ -29038,11 +29038,16 @@ fn run_ptrace_a_child_exit_settles_before_its_sigchld() {
 /// A strict verify run of `guest`, at bitwise parity with INFO messages
 /// compared: its standard output.
 fn strict_verified_stdout(guest: &Path) -> String {
+    strict_verified_stdout_of(guest, &[])
+}
+
+/// [`strict_verified_stdout`] of `guest` run with `guest_args`.
+fn strict_verified_stdout_of(guest: &Path, guest_args: &[&str]) -> String {
     let guest = guest.to_str().expect("guest path should be UTF-8");
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let report = directory.path().join("verify.json");
     let report_arg = report.to_str().expect("report path should be UTF-8");
-    let args = [
+    let mut args = vec![
         "--backend=ptrace",
         "run",
         "--strict",
@@ -29055,6 +29060,7 @@ fn strict_verified_stdout(guest: &Path) -> String {
         "--",
         guest,
     ];
+    args.extend_from_slice(guest_args);
     let output = hermit(&args);
     assert_success(&output, &args);
     let verdict: serde_json::Value =
@@ -29172,6 +29178,43 @@ fn run_ptrace_close_range_unshare_acts_on_the_callers_copy() {
          close_range(3, 3, unknown flag): -1 Invalid argument\n\
          close_range(9, 3, UNSHARE): -1 Invalid argument\n\
          done\n"
+    );
+}
+
+/// tests/c/close_range_unshare_rows.c's after-join mode: once a process's
+/// only other thread has exited, its table is no longer shared, so
+/// close_range(3, ~0U, CLOSE_RANGE_UNSHARE) closes in the process's own
+/// table, which keeps the capacity descriptor 200 gave it (end offset 258,
+/// where a copy would show 66), as on Linux, whose exit drops the thread's
+/// reference (`exit_files`). The exit leaves the table's holders in every
+/// run (`ThreadState::release_table_at_exit`), also where Detcore does not
+/// let a table go with its last holder: under --no-sequentialize-threads the
+/// stale holder made this a named refusal (seat finding N1). The same lines
+/// under strict verify, at bitwise parity.
+#[test]
+fn run_ptrace_close_range_unshare_after_a_joined_thread_keeps_the_table() {
+    let _guard = hermit_run_guard();
+    let expected = "after join close_range(3, ~0U, UNSHARE): 0\n\
+                    after join /proc/self/fd: 0 1 2 (end offset 258)\n";
+    let guest = close_range_unshare_rows_guest();
+    let guest_arg = guest.to_str().expect("guest path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--no-sequentialize-threads",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--",
+        guest_arg,
+        "after-join",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), expected, "--no-sequentialize-threads");
+    assert_eq!(
+        strict_verified_stdout_of(guest, &["after-join"]),
+        expected,
+        "--strict"
     );
 }
 
