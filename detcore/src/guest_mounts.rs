@@ -588,6 +588,103 @@ impl nsm::Presentation for DetPresentation {
     fn memory_size(&self) -> u64 {
         self.memory
     }
+
+    fn new_filesystem_facts(
+        &self,
+        fs_type: &[u8],
+        source: &[u8],
+        data: Option<&[u8]>,
+    ) -> Option<nsm::FsFacts> {
+        let magic = match fs_type {
+            b"tmpfs" => 0x0102_1994,
+            b"proc" => 0x9fa0,
+            b"sysfs" => 0x6265_6572,
+            b"devpts" => 0x1cd1,
+            b"mqueue" => 0x1980_0202,
+            b"cgroup2" => 0x6367_7270,
+            b"overlay" => 0x794c_7630,
+            _ => return None,
+        };
+        Some(nsm::FsFacts {
+            fs_type: fs_type.to_vec(),
+            source: source.to_vec(),
+            super_options: presented_super_options(fs_type, data.unwrap_or_default()),
+            magic,
+            dev_major: 0,
+            block_size: PRESENTED_BLOCK_SIZE,
+            name_max: PRESENTED_NAME_MAX,
+        })
+    }
+}
+
+/// The superblock options shown for a filesystem the guest mounts, from the
+/// options the kernel received (for tmpfs, the model's effective options):
+/// in the order the filesystem's `show_options` writes them, with nothing
+/// derived from the host. Linux prints a fresh tmpfs's owner as the initial
+/// user namespace sees it (the host user who ran Hermit) where the same
+/// mount by root names no one, so `uid=`/`gid=` appear only as the guest
+/// gave them; the host's tmpfs `huge=` default is not shown.
+fn presented_super_options(fs_type: &[u8], data: &[u8]) -> Vec<u8> {
+    let tokens: Vec<&[u8]> = data
+        .split(|b| *b == b',')
+        .filter(|token| !token.is_empty())
+        .collect();
+    let value = |key: &[u8]| -> Option<&[u8]> {
+        tokens.iter().rev().find_map(|token| {
+            token
+                .strip_prefix(key)
+                .and_then(|rest| rest.strip_prefix(b"="))
+        })
+    };
+    let mut out: Vec<Vec<u8>> = vec![b"rw".to_vec()];
+    let mut keyed = |key: &[u8], shown: Option<Vec<u8>>| {
+        if let Some(v) = shown {
+            let mut token = key.to_vec();
+            token.push(b'=');
+            token.extend_from_slice(&v);
+            out.push(token);
+        }
+    };
+    let octal = |v: &[u8]| -> Vec<u8> {
+        let trimmed: &[u8] = {
+            let mut t = v;
+            while t.len() > 3 && t.first() == Some(&b'0') {
+                t = &t[1..];
+            }
+            t
+        };
+        trimmed.to_vec()
+    };
+    match fs_type {
+        b"tmpfs" => {
+            keyed(b"size", value(b"size").map(<[u8]>::to_vec));
+            keyed(b"nr_inodes", value(b"nr_inodes").map(<[u8]>::to_vec));
+            keyed(b"mode", value(b"mode").map(octal));
+            keyed(b"uid", value(b"uid").map(<[u8]>::to_vec));
+            keyed(b"gid", value(b"gid").map(<[u8]>::to_vec));
+            out.push(b"inode64".to_vec());
+        }
+        b"devpts" => {
+            keyed(b"uid", value(b"uid").map(<[u8]>::to_vec));
+            keyed(b"gid", value(b"gid").map(<[u8]>::to_vec));
+            keyed(
+                b"mode",
+                Some(value(b"mode").map_or_else(|| b"600".to_vec(), octal)),
+            );
+            keyed(
+                b"ptmxmode",
+                Some(value(b"ptmxmode").map_or_else(|| b"000".to_vec(), octal)),
+            );
+        }
+        _ => {
+            for token in &tokens {
+                if !matches!(*token, b"ro" | b"rw") {
+                    out.push(token.to_vec());
+                }
+            }
+        }
+    }
+    out.join(&b","[..])
 }
 
 /// What the static container table presents for one mount it shows.
