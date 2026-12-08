@@ -313,6 +313,12 @@
       "why": "tests/c/clone_pidfd.c is owned by hermit-cli/tests/cli.rs: a pidfd from a fork-like clone(CLONE_PIDFD) or clone3's pidfd field must be a pidfd Detcore knows, so pidfd_send_signal through it kills the child, a polled waitid(P_PIDFD) reaps it, it is close-on-exec and the child lacks it, while CLONE_VM, vfork and CLONE_FILES clones, whose pidfds stay untracked, still run as on Linux (https://github.com/rrnewton/hermit/issues/4430). It remains a fixture because the integration test checks exit codes and stdout per mode, one of them at L2."
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/clone_pidfd_vfork.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/clone_pidfd_vfork.c is owned by hermit-cli/tests/cli.rs: run_kvm_clone_pidfd_gives_the_parent_a_pidfd and run_ptrace_clone_pidfd_gives_the_parent_a_pidfd run it on the KVM and ptrace backends, where clone(CLONE_PIDFD) runs in the shapes Go's os/exec uses (its checkClonePidfd probe, CLONE_VM|CLONE_VFORK|CLONE_PIDFD with exit signal 0, and its forkExec spawn with SIGCHLD, both from assembly so the vfork child uses no stack), as a fork with CLONE_PIDFD whose child must not have the pidfd, and with Linux's EINVAL and EFAULT checks. Each mode requires a run --strict --verify --verify-strict run with exact output at bitwise parity on both backends, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/close_range_fds.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",

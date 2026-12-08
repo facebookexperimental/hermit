@@ -364,6 +364,7 @@ static SIGNAL_PERMITS_PER_THREAD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GROUP_EXIT_SIGNAL_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_WAIT_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXEC_WITH_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_READ_SIGNAL_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static ALARM_RECEIVER_REACH_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_SPINNER_AND_NEW_THREAD_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4027,6 +4028,32 @@ fn signal_permits_per_thread_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "signal-permits-per-thread guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn clone_pidfd_vfork_guest() -> &'static Path {
+    CLONE_PIDFD_VFORK_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("clone-pidfd-vfork");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the clone-pidfd-vfork guest directory");
+        let guest = build_root.join("clone_pidfd_vfork");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/clone_pidfd_vfork.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the clone-pidfd-vfork guest");
+        assert!(
+            output.status.success(),
+            "clone-pidfd-vfork guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -27509,6 +27536,87 @@ fn run_kvm_a_parked_wait_leaves_nothing_to_refuse_an_exec() {
             );
         }
     }
+}
+
+/// tests/c/clone_pidfd_vfork.c: clone(CLONE_PIDFD) in the shapes Go's
+/// os/exec uses (its checkClonePidfd probe, CLONE_VM|CLONE_VFORK|CLONE_PIDFD
+/// with exit signal 0, and its forkExec spawn with SIGCHLD), a fork with
+/// CLONE_PIDFD, and Linux's EINVAL and EFAULT checks (kernel/fork.c). The
+/// pidfd is close-on-exec, in the parent's table only, and names the child.
+/// KVM refused every CLONE_PIDFD clone by name, which stopped podman at Go's
+/// probe. Every mode must print Linux's line and reach bitwise parity with
+/// INFO messages compared, on KVM and on ptrace, the reference.
+fn run_clone_pidfd_vfork(backend: &str) {
+    let _guard = hermit_run_guard();
+    let guest = clone_pidfd_vfork_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let cases = [
+        ("probe", "probe: pid=1 pidfd=1 cloexec=1\n"),
+        (
+            "spawn",
+            "spawn: pid=1 pidfd=1 cloexec=1 exited=1 status=0\n",
+        ),
+        (
+            "fork",
+            "fork: pid=1 pidfd=1 cloexec=1 signal0=0 exited=1 status=7\n",
+        ),
+        (
+            "einval",
+            "einval: settid=-1 EINVAL detached=-1 EINVAL word=-1\n",
+        ),
+        ("efault", "efault: clone=-1 EFAULT wait=-1 ECHILD\n"),
+    ];
+    for (mode, expected) in cases {
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let report = directory.path().join("verify.json");
+        let report_arg = report.to_str().expect("report path should be UTF-8");
+        let args = [
+            backend,
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            report_arg,
+            "--",
+            guest,
+            mode,
+        ];
+        let output = hermit(&args);
+        assert_success(&output, &args);
+        assert_eq!(stdout(&output), expected, "{backend} {mode}");
+        let verdict: serde_json::Value = serde_json::from_slice(
+            &fs::read(&report).expect("strict verification wrote no verdict"),
+        )
+        .expect("strict verification verdict is valid JSON");
+        assert_eq!(
+            verdict["bitwise_parity"], true,
+            "{backend} {mode}: {verdict}"
+        );
+        for side in ["left", "right"] {
+            assert!(
+                verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+                "{backend} {mode}: no INFO messages compared: {verdict}"
+            );
+        }
+    }
+}
+
+#[test]
+fn run_kvm_clone_pidfd_gives_the_parent_a_pidfd() {
+    if kvm_unavailable("run_kvm_clone_pidfd_gives_the_parent_a_pidfd") {
+        eprintln!("skipping the KVM clone-pidfd case: /dev/kvm is unavailable");
+        return;
+    }
+    run_clone_pidfd_vfork("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_clone_pidfd_gives_the_parent_a_pidfd() {
+    run_clone_pidfd_vfork("--backend=ptrace");
 }
 
 /// tests/c/exec_with_blocked_sibling.c: the main thread of a two-thread
