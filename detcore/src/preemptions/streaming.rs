@@ -10,7 +10,6 @@
 //! The typed history itself still owns its rows.
 
 use std::fmt;
-use std::fs::File;
 use std::io::BufReader;
 use std::io::BufWriter;
 use std::io::Read;
@@ -137,7 +136,8 @@ pub(super) fn digest_json<T: Serialize + ?Sized>(value: &T) -> anyhow::Result<[u
 /// retains descriptor-path support (no rename, seek or temporary destination).
 pub(super) fn write_file<T: Serialize + ?Sized>(path: &Path, value: &T) -> anyhow::Result<()> {
     serde_json::to_writer(io::sink(), value)?;
-    let mut file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut file =
+        crate::host_fs::create(path).with_context(|| format!("creating {}", path.display()))?;
     write_buffered(&mut file, value).with_context(|| format!("writing {}", path.display()))
 }
 

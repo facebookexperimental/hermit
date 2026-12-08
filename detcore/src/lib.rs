@@ -64,6 +64,7 @@ mod file_owner;
 mod finalization;
 pub mod guest_log;
 mod guest_mounts;
+pub mod host_fs;
 mod host_inputs;
 pub mod host_timed_producers;
 mod ignored_signals;
@@ -155,7 +156,6 @@ pub mod watch;
 pub mod detlog;
 pub mod preemptions;
 pub mod types;
-use std::fs::File;
 use std::io::Write;
 use std::os::unix::io::RawFd;
 use std::sync::Arc;
@@ -2116,13 +2116,16 @@ impl<T: RecordOrReplay> Detcore<T> {
             .await
     }
 
-    /// A call the backend refused because it cannot keep it below the
-    /// task's changed root (`reverie::UnsupportedOperation::ChangedRoot`):
-    /// named, and refused through the unsupported-operation policy (the run
-    /// stops; with `--allow-unsupported-syscalls` the guest gets the
-    /// refusal's errno), as `Detcore::report_backend_refusal` names any
-    /// other backend refusal.
-    async fn refuse_changed_root_call<G: Guest<Self>>(
+    /// A call the backend refused with an errno that is its own, not
+    /// Linux's: because it cannot keep the call below the task's changed root
+    /// (`reverie::UnsupportedOperation::ChangedRoot`), or because the call's
+    /// path reaches procfs, which the backend exposes no file system of
+    /// (`reverie::UnsupportedOperation::Procfs`, such as a read below a
+    /// procfs the guest mounted). Named, and refused through the
+    /// unsupported-operation policy (the run stops; with
+    /// `--allow-unsupported-syscalls` the guest gets the refusal's errno), as
+    /// `Detcore::report_backend_refusal` names any other backend refusal.
+    async fn refuse_backend_declined_call<G: Guest<Self>>(
         &self,
         guest: &mut G,
         sysno: Sysno,
@@ -2458,7 +2461,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             let mut file_writer: Box<dyn Write> =
                 match &guest.config().preemption_stacktrace_log_file {
                     Some(path) => Box::new(
-                        File::create(path).expect("Failed to open preemption stacktrace log file"),
+                        crate::host_fs::create(path)
+                            .expect("Failed to open preemption stacktrace log file"),
                     ),
                     // Under --max-log-bytes a full stderr must not stop the
                     // run before the cap; see `util::DroppingStderr`.
@@ -5360,11 +5364,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         // pipe or socket never depends on the tracer's descriptors then. The
         // outcome is kept; a failure is reported only if a guest needs it.
         let _ = syscalls::anonymous_object_devices();
-        // Likewise the host settings read once per run, before a guest's
-        // pivot_root can move the root of the thread a backend runs this
-        // Tool on (`read_host_settings_now`).
-        syscalls::read_host_settings_now();
-        let _ = procfs::memory_map::smaps::host_thp();
+        // The host root and working directory that host paths are looked up
+        // from (`host_fs`), opened before any guest code can move the root or
+        // mount namespace of the thread a backend runs this Tool on.
+        crate::host_fs::init();
         Self {
             detpid,
             cfg: cfg.clone(),
@@ -9404,17 +9407,23 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
             //
             // A call the backend refused because it cannot keep it below a
             // root the task changed with chroot
-            // (`UnsupportedOperation::ChangedRoot`) is refused by name through
-            // the unsupported-operation policy, never handed to the guest as
-            // Linux's answer: the rule is keyed on the refusal, not on a
-            // backend.
+            // (`UnsupportedOperation::ChangedRoot`), or because its path
+            // reaches procfs, which the backend exposes no file system of
+            // (`UnsupportedOperation::Procfs`), is refused by name through the
+            // unsupported-operation policy, never handed to the guest as
+            // Linux's answer: an EACCES where Linux finds the file is a
+            // silent divergence, and a run that goes on after it is already
+            // wrong. The rule is keyed on the refusal, not on a backend.
             let refusal = guest.take_unsupported_refusal();
             let res = match refusal {
                 Some(refusal)
-                    if refusal.operation == reverie::UnsupportedOperation::ChangedRoot
-                        && matches!(&res, Err(Error::Errno(errno)) if *errno == refusal.errno) =>
+                    if matches!(
+                        refusal.operation,
+                        reverie::UnsupportedOperation::ChangedRoot
+                            | reverie::UnsupportedOperation::Procfs
+                    ) && matches!(&res, Err(Error::Errno(errno)) if *errno == refusal.errno) =>
                 {
-                    self.refuse_changed_root_call(guest, call.number(), refusal)
+                    self.refuse_backend_declined_call(guest, call.number(), refusal)
                         .await
                 }
                 refusal => {

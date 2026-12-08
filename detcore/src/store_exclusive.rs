@@ -422,7 +422,8 @@ mod model {
             .into_iter()
             .filter(|name| name.starts_with("arm"))
             .filter_map(|name| {
-                let read = |file| std::fs::read_to_string(devices.join(&name).join(file)).ok();
+                let read =
+                    |file| crate::host_fs::read_to_string(devices.join(&name).join(file)).ok();
                 let kind = read("type")?.trim().parse().ok()?;
                 let cpus = parse_cpu_list(&read("cpus")?)?;
                 Some(CpuPmu { name, kind, cpus })
@@ -2145,7 +2146,7 @@ mod runtime {
             let cpus = affinity(root)
                 .map_err(|error| format!("cannot read the guest's CPU affinity: {error}"))?;
             let mut names = Vec::new();
-            crate::util::find_in_directory(Path::new(DEVICES), |name| {
+            crate::host_fs::find_in_directory(DEVICES, |name| {
                 names.push(name.to_string_lossy().into_owned());
                 None::<()>
             })
@@ -2411,7 +2412,7 @@ mod runtime {
     ) -> std::io::Result<(File, Opened)> {
         let (start, end) = map.address;
         let exact = format!("/proc/{}/map_files/{start:x}-{end:x}", tid.as_raw());
-        let (file, exact) = match File::open(&exact) {
+        let (file, exact) = match crate::host_fs::open_read(&exact) {
             Ok(file) => (file, true),
             Err(_) => (open_in_root(tid, path)?, false),
         };
@@ -2614,21 +2615,19 @@ mod runtime {
         let Some(plan) = plan.as_ref() else {
             return (all_left, 0);
         };
-        let memory = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(format!("/proc/{}/mem", tid.as_raw()))
-        {
-            Ok(memory) => Some(ProcMem(memory)),
-            Err(error) => {
-                debug!(
-                    "[store-exclusive] cannot open /proc/{}/mem to rewrite {}: {error}",
-                    tid.as_raw(),
-                    path.display()
-                );
-                None
-            }
-        };
+        let memory =
+            match crate::host_fs::open_file(format!("/proc/{}/mem", tid.as_raw()), libc::O_RDWR, 0)
+            {
+                Ok(memory) => Some(ProcMem(memory)),
+                Err(error) => {
+                    debug!(
+                        "[store-exclusive] cannot open /proc/{}/mem to rewrite {}: {error}",
+                        tid.as_raw(),
+                        path.display()
+                    );
+                    None
+                }
+            };
         rewrite_planned(
             plan,
             pairs,
@@ -2644,10 +2643,11 @@ mod runtime {
     /// (`RESOLVE_IN_ROOT`, from an `O_PATH` descriptor of `/proc/<tid>/root`),
     /// so that neither a symbolic link nor `..` leads out of it.
     fn open_in_root(tid: Pid, path: &Path) -> std::io::Result<File> {
-        let root = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-            .open(format!("/proc/{}/root", tid.as_raw()))?;
+        let root = crate::host_fs::open_file(
+            format!("/proc/{}/root", tid.as_raw()),
+            libc::O_PATH | libc::O_DIRECTORY,
+            0,
+        )?;
         let relative = path.strip_prefix("/").unwrap_or(path);
         let relative =
             CString::new(relative.as_os_str().as_bytes()).map_err(std::io::Error::other)?;

@@ -79,7 +79,7 @@ pub(crate) fn write(log: &Path, records: &[HostInputRecord], mutated: &BTreeSet<
         });
     let written = encoded
         .map_err(std::io::Error::other)
-        .and_then(|()| std::fs::write(log, &text));
+        .and_then(|()| crate::host_fs::write(log, &text));
     if let Err(error) = written {
         warn!(
             "[detcore] cannot write the host-input log {}: {}",
@@ -161,7 +161,7 @@ pub(crate) fn content_at_end(
     identity: HostFileIdentity,
     mutated: &BTreeSet<String>,
 ) -> Option<String> {
-    let stat = crate::util::raw_stat(source).ok()?;
+    let stat = crate::host_fs::stat(source).ok()?;
     match stat.st_mode & libc::S_IFMT {
         libc::S_IFREG => {
             if HostFileIdentity::from_stat(&stat) != identity
@@ -169,7 +169,7 @@ pub(crate) fn content_at_end(
             {
                 return None;
             }
-            let file = crate::util::RawFd::open(source, libc::O_RDONLY | libc::O_NONBLOCK).ok()?;
+            let file = crate::host_fs::open(source, libc::O_RDONLY | libc::O_NONBLOCK).ok()?;
             // The file opened is the one whose status was compared.
             (HostFileIdentity::from_stat(&file.stat().ok()?) == identity)
                 .then(|| read_digest(&file))
@@ -180,7 +180,7 @@ pub(crate) fn content_at_end(
                 return None;
             }
             let directory =
-                crate::util::RawFd::open(source, libc::O_RDONLY | libc::O_DIRECTORY).ok()?;
+                crate::host_fs::open(source, libc::O_RDONLY | libc::O_DIRECTORY).ok()?;
             let opened = directory.stat().ok()?;
             ((opened.st_dev, opened.st_ino) == (identity.dev, identity.ino))
                 .then(|| directory_digest(&directory, path, mutated))
@@ -356,11 +356,11 @@ impl<T: crate::record_or_replay::RecordOrReplay> crate::Detcore<T> {
         let Some(task) = self.guest_task_directory(guest) else {
             return;
         };
-        let Ok(root) = crate::util::raw_read_link(&task.join("root")) else {
+        let Ok(root) = crate::host_fs::read_link(task.join("root")) else {
             return;
         };
         let exe = task.join("exe");
-        let Ok(source) = crate::util::raw_read_link(&exe) else {
+        let Ok(source) = crate::host_fs::read_link(&exe) else {
             return;
         };
         let Some(image) = source
@@ -370,21 +370,19 @@ impl<T: crate::record_or_replay::RecordOrReplay> crate::Detcore<T> {
         else {
             return;
         };
-        let Ok(stat) = crate::util::raw_stat(&exe) else {
+        let Ok(stat) = crate::host_fs::stat(&exe) else {
             return;
         };
         let mut files = vec![(image, source, stat)];
-        if let Some(mapped) = crate::util::raw_read_file(&task.join("auxv"))
+        if let Some(mapped) = crate::host_fs::read(task.join("auxv"))
             .ok()
             .and_then(|auxv| crate::exec_record::auxv_entry(&auxv, libc::AT_BASE))
             .filter(|base| *base != 0)
-            .and_then(|base| {
-                mapped_file(&crate::util::raw_read_file(&task.join("maps")).ok()?, base)
-            })
-            && let Ok(stat) = crate::util::raw_stat(&mapped.path)
+            .and_then(|base| mapped_file(&crate::host_fs::read(task.join("maps")).ok()?, base))
+            && let Ok(stat) = crate::host_fs::stat(&mapped.path)
             && mapped.identifies(
                 &stat,
-                crate::util::raw_stat(&task.join("map_files").join(&mapped.range))
+                crate::host_fs::stat(task.join("map_files").join(&mapped.range))
                     .ok()
                     .as_ref(),
             )

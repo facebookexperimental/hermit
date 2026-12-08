@@ -289,7 +289,7 @@ impl PidNamespaces {
 /// level.
 pub fn read_nspid(pid: DetPid, tid: DetTid) -> Result<Vec<i32>, String> {
     let path = format!("/proc/{}/task/{}/status", pid, tid);
-    let status = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+    let status = crate::host_fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
     let line = status
         .lines()
         .find_map(|line| line.strip_prefix("NSpid:"))

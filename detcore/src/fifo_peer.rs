@@ -160,7 +160,6 @@ static STAND_IN_WRITERS: Mutex<BTreeMap<(u64, u64), fs::File>> = Mutex::new(BTre
 /// open is waiting, the tracer holds the FIFO open for writing until none is,
 /// so the reader does not read end of file before that writer has opened.
 pub(crate) fn stand_in_for_waiting_writers(fifo: (u64, u64), path: &std::ffi::OsStr) {
-    use std::os::unix::fs::OpenOptionsExt;
     if pending_opens(fifo).writers == 0 {
         return;
     }
@@ -170,10 +169,7 @@ pub(crate) fn stand_in_for_waiting_writers(fifo: (u64, u64), path: &std::ffi::Os
     }
     // `path` may name another file by now (a rename while the open waited);
     // only the FIFO itself is held.
-    if let Ok(file) = fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
+    if let Ok(file) = crate::host_fs::open_file(path, libc::O_WRONLY | libc::O_NONBLOCK, 0)
         && file
             .metadata()
             .is_ok_and(|meta| (meta.dev(), meta.ino()) == fifo)
@@ -264,11 +260,7 @@ impl PendingOpen {
     /// own nonblocking try, once it has succeeded (a reader) or found no
     /// reader (a writer), so a failing open opens nothing here.
     pub(crate) fn begin(fifo: (u64, u64), path: &std::ffi::OsStr, flags: i32) -> Self {
-        use std::os::unix::fs::OpenOptionsExt;
-        let handle = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-            .open(path)
+        let handle = crate::host_fs::open_file(path, libc::O_PATH, 0)
             .ok()
             .filter(|file| {
                 file.metadata()
@@ -324,16 +316,15 @@ impl PendingOpen {
     /// access `access` (`O_RDONLY` or `O_WRONLY`).
     pub(crate) fn open_in_tracer(&self, access: i32) -> std::io::Result<fs::File> {
         use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
         let handle = self
             .handle
             .as_ref()
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EBADF))?;
-        fs::OpenOptions::new()
-            .read(access == libc::O_RDONLY)
-            .write(access == libc::O_WRONLY)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(format!("/proc/self/fd/{}", handle.as_raw_fd()))
+        crate::host_fs::open_file(
+            format!("/proc/self/fd/{}", handle.as_raw_fd()),
+            access | libc::O_NONBLOCK,
+            0,
+        )
     }
 }
 
@@ -384,7 +375,7 @@ impl FifoPeer {
 /// The file status flags of `<table>/fdinfo/<fd>`, as the kernel holds them
 /// now, where `table` is a process's or a thread's `/proc` directory.
 fn fdinfo_flags(table: &Path, fd: &str) -> Option<i32> {
-    let info = fs::read_to_string(table.join("fdinfo").join(fd)).ok()?;
+    let info = crate::host_fs::read_to_string(table.join("fdinfo").join(fd)).ok()?;
     let flags = info.lines().find_map(|line| line.strip_prefix("flags:"))?;
     i32::from_str_radix(flags.trim(), 8).ok()
 }
@@ -464,7 +455,7 @@ pub(crate) fn fifo_at(
     };
     let mut full = std::ffi::OsString::from(base);
     full.push(path.as_os_str());
-    let meta = fs::metadata(&full).ok()?;
+    let meta = crate::host_fs::metadata(&full).ok()?;
     meta.file_type()
         .is_fifo()
         .then(|| ((meta.dev(), meta.ino()), full))
@@ -491,7 +482,7 @@ pub(crate) fn fifo_of(
 /// [`fifo_of`] without the visibility check, for the checks that run only on
 /// a FIFO it found.
 fn fifo_behind(tid: i32, fd: i32) -> Option<(u64, u64)> {
-    let meta = fs::metadata(format!("/proc/{tid}/fd/{fd}")).ok()?;
+    let meta = crate::host_fs::metadata(format!("/proc/{tid}/fd/{fd}")).ok()?;
     meta.file_type().is_fifo().then(|| (meta.dev(), meta.ino()))
 }
 
@@ -533,7 +524,7 @@ fn scan(fifo: (u64, u64), peer: FifoPeer, own: Option<(i32, i32)>) -> bool {
     let tracer = tracer.to_string();
     // Directories are listed without the C library's heap
     // (util::find_in_directory) throughout.
-    crate::util::find_in_directory(proc_root, |name| {
+    crate::host_fs::find_in_directory(proc_root, |name| {
         let name = name.to_str()?;
         (name.bytes().all(|b| b.is_ascii_digit())
             && name != tracer
@@ -557,9 +548,9 @@ fn holds_peer(
     own: Option<(i32, i32)>,
 ) -> bool {
     let descriptors = table.join("fd");
-    crate::util::find_in_directory(&descriptors, |name| {
+    crate::host_fs::find_in_directory(&descriptors, |name| {
         let fd = name.to_str()?.parse::<i32>().ok()?;
-        (fs::metadata(descriptors.join(name))
+        (crate::host_fs::metadata(descriptors.join(name))
             .is_ok_and(|meta| meta.file_type().is_fifo() && meta.dev() == dev && meta.ino() == ino)
             && fdinfo_flags(table, &fd.to_string()).is_some_and(|flags| peer.accepts_flags(flags))
             && !own.is_some_and(|(tid, own_fd)| same_description(tid, own_fd, task, fd)))
@@ -583,7 +574,7 @@ fn descriptor_tables(process: &Path) -> Vec<(std::path::PathBuf, i32)> {
     let mut tasks: Vec<(std::path::PathBuf, i32)> = Vec::new();
     // A listing error keeps the tasks listed before it, as std's read_dir
     // iteration did.
-    let _ = crate::util::find_in_directory(&task_root, |name| {
+    let _ = crate::host_fs::find_in_directory(&task_root, |name| {
         if let Some(id) = name.to_str().and_then(|id| id.parse::<i32>().ok()) {
             tasks.push((task_root.join(name), id));
         }
@@ -596,9 +587,9 @@ fn descriptor_tables(process: &Path) -> Vec<(std::path::PathBuf, i32)> {
         // still counts where the directory exists, which costs only a
         // second look (holds_peer then finds nothing there).
         let fd_directory = dir.join("fd");
-        let listed = match crate::util::find_in_directory(&fd_directory, |_| Some(())) {
+        let listed = match crate::host_fs::find_in_directory(&fd_directory, |_| Some(())) {
             Ok(found) => found.is_some(),
-            Err(_) => crate::util::raw_stat(&fd_directory).is_ok(),
+            Err(_) => crate::host_fs::stat(&fd_directory).is_ok(),
         };
         if listed && !tables.iter().any(|(_, seen)| same_table(*seen, id)) {
             tables.push((dir, id));
@@ -652,7 +643,7 @@ fn same_description(pid1: i32, fd1: i32, pid2: i32, fd2: i32) -> bool {
 /// can check (Codex re-check of
 /// <https://github.com/rrnewton/hermit/pull/4329> at revision 6, P2).
 pub(crate) fn free_staging_address(tid: i32) -> Option<usize> {
-    pick_staging_address(&fs::read_to_string(format!("/proc/{tid}/maps")).ok()?)
+    pick_staging_address(&crate::host_fs::read_to_string(format!("/proc/{tid}/maps")).ok()?)
 }
 
 /// Two pages below the start of the highest mapping that lies below the
@@ -809,7 +800,7 @@ pub(crate) fn take_orphaned_pages(mm: MmId) -> Vec<StagedPage> {
 /// the path, not a sibling's fresh mapping that covers the address (Claude
 /// re-check at revision 7, LOW-J).
 pub(crate) fn is_lone_staging_mapping(tid: i32, address: usize) -> bool {
-    fs::read_to_string(format!("/proc/{tid}/maps"))
+    crate::host_fs::read_to_string(format!("/proc/{tid}/maps"))
         .is_ok_and(|maps| maps_have_lone_staging_mapping(&maps, address))
 }
 
