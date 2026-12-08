@@ -28980,18 +28980,19 @@ fn run_ptrace_an_init_exit_that_waits_for_a_guest_reap_is_refused_by_name() {
     }
 }
 
-/// A guest that holds a FUSE device could be the server another guest's
-/// exit-time flush waits for (coord ruling A). On ptrace the schedule waits
-/// at every child's exit until the kernel publishes it, which Linux does
-/// after the exit has closed the child's descriptors
-/// (https://github.com/facebookexperimental/hermit/issues/579), so that flush
-/// could never be answered. ptrace refuses the open by name, for its own
-/// capability, before the guest's next line runs, as the in-guest backends
-/// do for theirs; before, it ran the guest and could hang without a word at
-/// such an exit (cold review of 98cefe1d, item 3). Skipped, with the reason
-/// printed, without /dev/fuse.
+/// A guest that opens `/dev/fuse` runs on ptrace, as it did at the cold
+/// review's base: ptrace's hold from a child's exit until the kernel
+/// publishes it (https://github.com/facebookexperimental/hermit/issues/579)
+/// refuses no FUSE or CUSE device and no seccomp listener, since no guest
+/// serves FUSE there today (the mount model refuses a guest's FUSE mount by
+/// name), so no exit can wait for a guest server. 0158af67 refused this
+/// guest by name; the lane lead did not accept removing a capability the
+/// base had to fit the hold (seat A review of 5a89de11, finding 2). The
+/// in-guest backends still refuse it, for their asynchronous exits
+/// (`liteinst_in_guest_refuses_a_guest_that_opens_dev_fuse`). Skipped, with
+/// the reason printed, without /dev/fuse.
 #[test]
-fn run_ptrace_refuses_a_guest_that_opens_dev_fuse_by_name() {
+fn run_ptrace_runs_a_guest_that_opens_dev_fuse() {
     if let Err(error) = fs::File::open("/dev/fuse") {
         eprintln!("skipping: /dev/fuse cannot be opened on this host ({error})");
         return;
@@ -29007,28 +29008,62 @@ fn run_ptrace_refuses_a_guest_that_opens_dev_fuse_by_name() {
         ": < /dev/fuse; echo opened",
     ];
     let output = hermit(&args);
-    let stderr = stderr(&output);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), "opened\n");
+    assert!(
+        !stderr(&output).contains("refusing a guest that holds"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// A guest's own FUSE mount is refused by name on ptrace: the mount model
+/// does not cover a new FUSE file system. This pins why ptrace's hold from a
+/// child's exit until the kernel publishes it
+/// (https://github.com/facebookexperimental/hermit/issues/579) refuses no
+/// FUSE device (`run_ptrace_runs_a_guest_that_opens_dev_fuse`): no guest
+/// serves a FUSE file system another guest's exit could flush to. Should
+/// this mount ever be admitted, the hold must not block the server's turns,
+/// or a refusal must name the configuration that would deadlock
+/// (`crate::exit_dependencies` in Detcore). Skipped, with the reason
+/// printed, without /dev/fuse.
+#[test]
+fn run_ptrace_a_guest_fuse_mount_is_refused_by_name() {
+    if let Err(error) = fs::File::open("/dev/fuse") {
+        eprintln!("skipping: /dev/fuse cannot be opened on this host ({error})");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let server = futex_c_guest(&FUSE_DIRECTORY_GUEST, "fuse_directory")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let script = format!("mkdir -p /tmp/f && unshare -m {server} fixed /tmp/f /tmp/ctl /bin/true");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--",
+        "/bin/sh",
+        "-c",
+        script.as_str(),
+    ];
+    let output = hermit(&args);
+    let text = stderr(&output);
     assert_eq!(
         output.status.code(),
         Some(HERMIT_POLICY_REFUSAL_EXIT),
-        "{args:?}:\n{stderr}"
-    );
-    assert!(!stdout(&output).contains("opened"), "{output:?}");
-    assert!(
-        stderr
-            .contains("hermit: refusing a guest that holds a FUSE device (/dev/fuse) (descriptor "),
-        "{stderr}"
+        "{args:?}:\n{text}"
     );
     assert!(
-        stderr.contains(
-            "opened): this backend reports the kernel's publication of a child process's exit, \
-             and no other guest runs from that exit until the report"
+        text.contains("the mount model does not cover it (new-filesystem:fuse)"),
+        "{args:?}:\n{text}"
+    );
+    assert!(
+        text.contains(
+            r#"mount(source="fuse_directory", target="/tmp/f", fstype="fuse", flags=MS_NOSUID|MS_NODEV, data=<data>): Hermit does not model this mount operation yet"#
         ),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal"),
-        "{stderr}"
+        "{args:?}:\n{text}"
     );
 }
 

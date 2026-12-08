@@ -3714,13 +3714,8 @@ fn liteinst_in_guest_serves_its_own_userfaultfd_and_exits_registered() {
 /// Coord ruling A: a guest that holds a FUSE device could be the server
 /// another guest's exit-time flush waits for, which can never be answered
 /// while Hermit holds every turn until that exit completes. In-guest LiteInst
-/// refuses the open by name, before the guest's next line runs. ptrace now
-/// refuses the same program by name too: it holds every turn from a child's
-/// exit until the kernel publishes it, after the exit has closed the child's
-/// descriptors (https://github.com/facebookexperimental/hermit/issues/579),
-/// so the advice no longer sends the user there. Before, ptrace ran it
-/// (cold review of 98cefe1d, item 3). Skipped, with the reason printed,
-/// without /dev/fuse.
+/// refuses the open by name, before the guest's next line runs; ptrace runs
+/// the same program. Skipped, with the reason printed, without /dev/fuse.
 #[test]
 fn liteinst_in_guest_refuses_a_guest_that_opens_dev_fuse() {
     if let Err(error) = fs::File::open("/dev/fuse") {
@@ -3753,38 +3748,22 @@ fn liteinst_in_guest_refuses_a_guest_that_opens_dev_fuse() {
     assert!(
         stderr.contains(
             "in-guest LiteInst (--backend=liteinst or --backend=in-guest-trap) cannot run \
-             this program, nor can ptrace, which waits for each child's exit to be published; \
-             serve that file system or listener from a process outside the run."
+             this program; run it with --backend=ptrace."
         ),
         "{stderr}"
     );
     assert_in_guest_selected(&stderr);
 
-    // ptrace refuses the same program by name, for its own capability.
-    let output = Command::new(hermit_binary())
-        .args(["--log=info", "run", "--strict", "--"])
-        .args(["/bin/sh", "-c", ": < /dev/fuse; echo opened"])
-        .stdin(Stdio::null())
-        .output()
-        .expect("failed to run Hermit on ptrace");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
-        "stdout={stdout}\nstderr={stderr}"
+    // ptrace runs the same program: the refusal is in-guest LiteInst's.
+    let output = super::hermit_test::hermit_output(
+        "hermit run",
+        Command::new(hermit_binary())
+            .args(["--log=info", "run", "--strict", "--"])
+            .args(["/bin/sh", "-c", ": < /dev/fuse; echo opened"])
+            .stdin(Stdio::null()),
     );
-    assert!(!stdout.contains("opened"), "{stdout}");
-    assert!(
-        stderr.contains("refusing a guest that holds a FUSE device (/dev/fuse) (descriptor "),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(
-            "opened): this backend reports the kernel's publication of a child process's exit"
-        ),
-        "{stderr}"
-    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "opened\n");
 }
 
 /// The other half of ruling A: a plain file on a FUSE filesystem is not
