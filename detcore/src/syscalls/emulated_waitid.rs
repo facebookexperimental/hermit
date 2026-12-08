@@ -176,6 +176,27 @@ fn checked_final_result(actual: Result<i64, Errno>) -> Result<Result<i64, Errno>
     }
 }
 
+/// The pid by which the calling thread names `child` to its backend: its
+/// pid in the caller's PID namespace, which the backend's kernel reads the
+/// call's pid in (`Detcore`'s record, `local_pid`); the DetPid itself at
+/// depth 0.
+async fn visible_child_pid<G, T>(guest: &mut G, child: DetPid) -> Result<i32, Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    if !guest.thread_state().nested_pid_namespace {
+        return Ok(child.as_raw());
+    }
+    match crate::tool_global::local_pid(guest, child).await {
+        Ok(Some(local)) => Ok(local),
+        Ok(None) => Err(failure(format!(
+            "child {child} is not visible in the caller's PID namespace"
+        ))),
+        Err(reason) => Err(failure(reason)),
+    }
+}
+
 async fn complete_child<G, T>(
     guest: &mut G,
     call: syscalls::Waitid,
@@ -192,9 +213,10 @@ where
     {
         return Err(failure("proven child has no final CPU snapshot"));
     }
+    let visible = visible_child_pid(guest, child).await?;
     let exact = call
         .with_which(libc::P_PID as i32)
-        .with_pid(child.as_raw())
+        .with_pid(visible)
         .with_options(libc::WEXITED | (call.options() & (libc::WNOHANG | libc::WNOWAIT)));
     // No retry: both zero and EFAULT consumed the proven child unless WNOWAIT.
     // Do not read caller memory for the identity or return via `?` on EFAULT.
@@ -288,9 +310,10 @@ where
         let _guard = stack
             .commit()
             .map_err(|error| failure(format!("private stack: {error}")))?;
+        let visible = visible_child_pid(guest, child).await?;
         let probe = call
             .with_which(libc::P_PID as i32)
-            .with_pid(child.as_raw())
+            .with_pid(visible)
             .with_info(Some(info.cast()))
             .with_rusage(None)
             .with_options(libc::WEXITED | libc::WNOWAIT | libc::WNOHANG);
@@ -302,7 +325,7 @@ where
                     .map_err(|error| failure(format!("private event read: {error}")))?;
                 // The private page is writable. No user pointer has been
                 // touched, and no resource request occurs after this proof.
-                if event.pid() != child.as_raw()
+                if event.pid() != visible
                     || event.0.si_signo != libc::SIGCHLD
                     || !waitid_code_is_termination(event.code())
                 {
@@ -382,6 +405,27 @@ where
     let mut rsrc = Resources::new(dettid);
     rsrc.insert(ResourceID::InternalIOPolling, Permission::W);
     rsrc.fyi("waitid");
+    // A nested caller names its child by its pid in its own PID namespace;
+    // the selector reads DetPids (`Detcore`'s record, `guest_pid`). A pid no
+    // task of the caller's namespace has is no child (ECHILD).
+    let mut call = call;
+    if guest.thread_state().nested_pid_namespace
+        && call.which() == libc::P_PID as i32
+        && call.pid() > 0
+    {
+        match crate::tool_global::guest_pid(guest, call.pid()).await {
+            crate::scheduler::pid_namespaces::GuestPidAnswer::Task { task, .. } => {
+                call = call.with_pid(task.as_raw());
+            }
+            crate::scheduler::pid_namespaces::GuestPidAnswer::NoSuchPid => {
+                resource_request(guest, rsrc).await;
+                return finish_without_event(guest, call, Err(Errno::ECHILD)).await;
+            }
+            crate::scheduler::pid_namespaces::GuestPidAnswer::Untranslatable(reason) => {
+                return Err(failure(reason));
+            }
+        }
+    }
     let selector = match classify(call) {
         Ok(selector) => selector,
         Err(errno) => {

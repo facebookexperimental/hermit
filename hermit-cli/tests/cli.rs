@@ -384,6 +384,7 @@ static REALTIME_SIBLING_SIGNAL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLOSE_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static MEMFD_SEALS_FEXECVE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_NEWPID_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static CLONE_CRUN_NAMESPACES_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHROOT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4435,6 +4436,32 @@ fn memfd_seals_fexecve_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "memfd-seals-fexecve guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn clone_crun_namespaces_guest() -> &'static Path {
+    CLONE_CRUN_NAMESPACES_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("clone-crun-namespaces");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the clone-crun-namespaces guest directory");
+        let guest = build_root.join("clone_crun_namespaces");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/clone_crun_namespaces.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the clone-crun-namespaces guest");
+        assert!(
+            output.status.success(),
+            "clone-crun-namespaces guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -17591,6 +17618,34 @@ fn run_kvm_outputs_after_a_first_process_unshare_covers_their_directory() {
 #[test]
 fn run_ptrace_outputs_after_a_first_process_unshare_covers_their_directory() {
     run_outputs_after_a_first_process_unshare_covers_their_directory("--backend=ptrace");
+}
+
+/// tests/c/clone_crun_namespaces.c: crun's container-init clone,
+/// clone(CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID): the child is pid 1 in
+/// new UTS, IPC and PID namespaces, and its host name change does not reach
+/// its parent. On KVM Detcore keeps the UTS namespace (every backend), the
+/// Linux provider the PID namespace (`pid_ns`) and the child's host thread
+/// makes the IPC one before its first call. Each backend at L2, with the same
+/// output.
+#[test]
+fn run_crun_s_namespace_clone_reads_the_same_on_kvm_and_ptrace() {
+    let guest = clone_crun_namespaces_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let _guard = hermit_run_guard();
+    let script = format!("{guest}; echo rc=$?");
+    let ptrace = run_l2_shell_script("--backend=ptrace", &script);
+    assert_eq!(
+        ptrace,
+        "child: getpid=1\nchild: uts new\nchild: ipc new\nchild: pid new\n\
+         child: nodename=inner\nparent: clone=7 waited=7 status=0 nodename unchanged\nrc=0\n",
+        "ptrace"
+    );
+    if kvm_unavailable("run_crun_s_namespace_clone_reads_the_same_on_kvm_and_ptrace") {
+        eprintln!("skipping the KVM half of the crun namespace clone: /dev/kvm is unavailable");
+        return;
+    }
+    assert_eq!(run_l2_shell_script("--backend=kvm", &script), ptrace, "kvm");
 }
 
 /// tests/c/clone_newpid.c: clone(CLONE_NEWPID) makes the init of a new PID
@@ -73737,6 +73792,79 @@ fn a_sigev_thread_id_expiration_beside_a_pending_copy_is_delivered_as_on_linux()
     }
 }
 
+/// `tests/c/pid_namespace_nested.c`'s modes and the output Linux gives each,
+/// as the ptrace backend shows it (`a_nested_pid_namespace_names_its_own_pids_at_bitwise_parity`).
+const NESTED_PID_NAMESPACE_CASES: &[(&str, &str)] = &[
+    ("self_kill", "self_kill pid=1 rc=0 ran=1\ninit exit=0\n"),
+    (
+        "fork_wait",
+        "child pid=2 ppid=1\nfork_wait fork=2 waitpid=2 status=5\ninit exit=0\n",
+    ),
+    (
+        "wait_any",
+        "wait_any fork=2 waitpid=2 status=6\ninit exit=0\n",
+    ),
+    (
+        "sibling",
+        "sibling a=2 b=3 kill3=0 waited=3 status=7\ninit exit=0\n",
+    ),
+    (
+        "init_sigkill",
+        "init_sigkill kill1=0 term=0 alive=1\ninit exit=0\n",
+    ),
+    ("orphan", "orphan grandchild_ppid=1 reaped=3\ninit exit=0\n"),
+    ("outer", "outer kill0=ESRCH\ninit exit=0\n"),
+    ("tgkill", "tgkill thread=2 rc=0 on_thread=1\ninit exit=0\n"),
+    (
+        "init_leaves_zombie",
+        "init_leaves_zombie child=2\ninit exit=0\n",
+    ),
+    (
+        "setpgid",
+        "child pid=2 pgid=2\nsetpgid rc=0 getpgid=2\ninit exit=0\n",
+    ),
+    ("prlimit", "prlimit pid=1 rc=0\ninit exit=0\n"),
+    (
+        "reap_then_kill",
+        "reap_then_kill child=2 kill0=ESRCH kill_usr1=ESRCH\ninit exit=0\n",
+    ),
+    (
+        "outer_zombie",
+        "outer_zombie kill0=ESRCH kill_usr1=ESRCH waitpid=ECHILD\ninit exit=0\n",
+    ),
+    (
+        "pidfd_selfkill",
+        "pidfd_selfkill rc=0 alive=1\ninit exit=0\n",
+    ),
+    ("pidfd_getfd", "pidfd_getfd n=1 byte=Q\ninit exit=0\n"),
+    (
+        "pgid_wait",
+        "pgid_wait init setpgid=0\npgid_wait outer waitpid=0 reaped_init=1 status=3\n",
+    ),
+    (
+        "pgid_sigkill",
+        "pgid_sigkill outer found=1 kill=0\npgid_sigkill init setpgid=0 waited=1 sig=9\ninit exit=0\n",
+    ),
+    (
+        "cohort_sigchld",
+        "cohort_sigchld init took code=2 pid=2 status=9\n\
+         cohort_sigchld init took code=2 pid=3 status=9\n\
+         cohort_sigchld init setpgid=0,0 killed=1,1 genuine=1\n\
+         cohort_sigchld helper sig=9\ninit exit=0\n",
+    ),
+    (
+        "cohort_signalfd",
+        "cohort_signalfd init took code=2 pid=2 status=9 int_ptr=0\n\
+         cohort_signalfd init took code=2 pid=3 status=9 int_ptr=0\n\
+         cohort_signalfd init setpgid=0,0 killed=1,1 genuine=1\n\
+         cohort_signalfd helper sig=9\ninit exit=0\n",
+    ),
+    (
+        "sched_setattr",
+        "sched_setattr thread=2 rc=0\ninit exit=0\n",
+    ),
+];
+
 /// A guest in a nested PID namespace names and receives the pids of its own
 /// namespace (https://github.com/rrnewton/hermit/issues/4155,
 /// https://github.com/rrnewton/hermit/issues/4090). Each mode of
@@ -73777,77 +73905,8 @@ fn a_sigev_thread_id_expiration_beside_a_pending_copy_is_delivered_as_on_linux()
 #[test]
 fn a_nested_pid_namespace_names_its_own_pids_at_bitwise_parity() {
     let guest = pid_namespace_nested_guest().to_str().unwrap().to_owned();
-    let cases = [
-        ("self_kill", "self_kill pid=1 rc=0 ran=1\ninit exit=0\n"),
-        (
-            "fork_wait",
-            "child pid=2 ppid=1\nfork_wait fork=2 waitpid=2 status=5\ninit exit=0\n",
-        ),
-        (
-            "wait_any",
-            "wait_any fork=2 waitpid=2 status=6\ninit exit=0\n",
-        ),
-        (
-            "sibling",
-            "sibling a=2 b=3 kill3=0 waited=3 status=7\ninit exit=0\n",
-        ),
-        (
-            "init_sigkill",
-            "init_sigkill kill1=0 term=0 alive=1\ninit exit=0\n",
-        ),
-        ("orphan", "orphan grandchild_ppid=1 reaped=3\ninit exit=0\n"),
-        ("outer", "outer kill0=ESRCH\ninit exit=0\n"),
-        ("tgkill", "tgkill thread=2 rc=0 on_thread=1\ninit exit=0\n"),
-        (
-            "init_leaves_zombie",
-            "init_leaves_zombie child=2\ninit exit=0\n",
-        ),
-        (
-            "setpgid",
-            "child pid=2 pgid=2\nsetpgid rc=0 getpgid=2\ninit exit=0\n",
-        ),
-        ("prlimit", "prlimit pid=1 rc=0\ninit exit=0\n"),
-        (
-            "reap_then_kill",
-            "reap_then_kill child=2 kill0=ESRCH kill_usr1=ESRCH\ninit exit=0\n",
-        ),
-        (
-            "outer_zombie",
-            "outer_zombie kill0=ESRCH kill_usr1=ESRCH waitpid=ECHILD\ninit exit=0\n",
-        ),
-        (
-            "pidfd_selfkill",
-            "pidfd_selfkill rc=0 alive=1\ninit exit=0\n",
-        ),
-        ("pidfd_getfd", "pidfd_getfd n=1 byte=Q\ninit exit=0\n"),
-        (
-            "pgid_wait",
-            "pgid_wait init setpgid=0\npgid_wait outer waitpid=0 reaped_init=1 status=3\n",
-        ),
-        (
-            "pgid_sigkill",
-            "pgid_sigkill outer found=1 kill=0\npgid_sigkill init setpgid=0 waited=1 sig=9\ninit exit=0\n",
-        ),
-        (
-            "cohort_sigchld",
-            "cohort_sigchld init took code=2 pid=2 status=9\n\
-             cohort_sigchld init took code=2 pid=3 status=9\n\
-             cohort_sigchld init setpgid=0,0 killed=1,1 genuine=1\n\
-             cohort_sigchld helper sig=9\ninit exit=0\n",
-        ),
-        (
-            "cohort_signalfd",
-            "cohort_signalfd init took code=2 pid=2 status=9 int_ptr=0\n\
-             cohort_signalfd init took code=2 pid=3 status=9 int_ptr=0\n\
-             cohort_signalfd init setpgid=0,0 killed=1,1 genuine=1\n\
-             cohort_signalfd helper sig=9\ninit exit=0\n",
-        ),
-        (
-            "sched_setattr",
-            "sched_setattr thread=2 rc=0\ninit exit=0\n",
-        ),
-    ];
-    for (mode, expected) in cases {
+    let cases = NESTED_PID_NAMESPACE_CASES;
+    for &(mode, expected) in cases {
         let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let verdict = directory.path().join("verify.json");
         let (status, log) = run_with_deadline(
@@ -73861,6 +73920,70 @@ fn a_nested_pid_namespace_names_its_own_pids_at_bitwise_parity() {
                 verdict.to_str().unwrap(),
                 "--timeout",
                 "60",
+                "--",
+                guest.as_str(),
+                mode,
+            ]),
+            directory.path(),
+            Duration::from_secs(180),
+            false,
+        );
+        let stdout = fs::read_to_string(directory.path().join("deadline-run.stdout"))
+            .expect("failed to read the guest's stdout");
+        assert_eq!(
+            status.and_then(|status| status.code()),
+            Some(0),
+            "{mode}:\nstdout:\n{stdout}\nstderr:\n{log}"
+        );
+        assert_eq!(stdout, expected, "{mode}: stderr:\n{log}");
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(&verdict).expect("failed to read the verdict"))
+                .expect("the verdict must be JSON");
+        assert_eq!(report["bitwise_parity"], true, "{mode}: {report}");
+    }
+}
+
+/// `NESTED_PID_NAMESPACE_CASES` on KVM, where the Linux provider keeps the
+/// PID namespaces (reverie-linuxemu's `pid_ns`) and Detcore takes each task's
+/// pids from it (`Guest::namespace_pids`): each mode at L2, printing what
+/// ptrace prints. Not yet run here, each for a gap of KVM's that is not PID
+/// namespaces': `sibling` (a signal another process sends cannot end a thread
+/// parked in an emulated pause), `cohort_sigchld` and `cohort_signalfd` (KVM
+/// cannot yet end another process for a SIGKILL, issue #4485's stage X1 slice
+/// G), `setpgid`, `pgid_wait` and `pgid_sigkill` (KVM keeps no process groups a
+/// guest can change) and `pidfd_getfd` (KVM has no `pidfd_getfd`).
+#[test]
+fn run_kvm_a_nested_pid_namespace_names_its_own_pids_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_a_nested_pid_namespace_names_its_own_pids_as_on_ptrace") {
+        eprintln!("skipping the KVM nested PID namespace cases: /dev/kvm is unavailable");
+        return;
+    }
+    const NOT_YET: &[&str] = &[
+        "sibling",
+        "cohort_sigchld",
+        "cohort_signalfd",
+        "setpgid",
+        "pgid_wait",
+        "pgid_sigkill",
+        "pidfd_getfd",
+    ];
+    let guest = pid_namespace_nested_guest().to_str().unwrap().to_owned();
+    let _guard = hermit_run_guard();
+    for &(mode, expected) in NESTED_PID_NAMESPACE_CASES {
+        if NOT_YET.contains(&mode) {
+            continue;
+        }
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let verdict = directory.path().join("verify.json");
+        let (status, log) = run_with_deadline(
+            hermit_command(&[
+                "--backend=kvm",
+                "run",
+                "--strict",
+                "--verify",
+                "--verify-strict",
+                "--verify-json",
+                verdict.to_str().unwrap(),
                 "--",
                 guest.as_str(),
                 mode,
