@@ -449,6 +449,16 @@ pub enum MountRpc {
         /// The reading.
         table: KernelTable,
     },
+    /// Appended last. Draw `count` numbers from the run's one sequence of
+    /// names for overlayfs temporary files, passing over every number in
+    /// `taken` (the names the directory already holds), in the caller's
+    /// turn: answered with [`MountReply::OverlayTempNames`].
+    ReserveOverlayTempNames {
+        /// How many numbers.
+        count: u64,
+        /// Numbers whose names the directory already holds.
+        taken: Vec<u64>,
+    },
 }
 
 /// Answers to [`MountRpc`].
@@ -491,7 +501,24 @@ pub enum MountReply {
     /// [`MountRpc::Render`]: the rendered bytes, or `None` when the task's
     /// namespace is not modeled (the static container table answers).
     Rendered(Option<Vec<u8>>),
+    /// Appended last. [`MountRpc::ReserveOverlayTempNames`]: the numbers
+    /// drawn, in order; fewer than asked for only when the sequence has
+    /// reached [`OVERLAY_TEMP_NAME_LAST`].
+    OverlayTempNames {
+        /// The numbers.
+        numbers: Vec<u64>,
+    },
 }
+
+/// The first number of the run's one sequence of names for overlayfs
+/// temporary files (`MountRpc::ReserveOverlayTempNames`): high, so that the
+/// host's own counter, which overlayfs draws `#%x` names from
+/// (`ovl_tempname`, fs/overlayfs/dir.c), does not meet it.
+pub(crate) const OVERLAY_TEMP_NAME_BASE: u64 = 0x8000_0000;
+
+/// The last number of that sequence: `ovl_tempname` prints an `atomic_t`,
+/// so no kernel name is wider than 32 bits.
+pub(crate) const OVERLAY_TEMP_NAME_LAST: u64 = 0xffff_ffff;
 
 /// Deterministic counters for the model's identifiers, in creation order.
 #[derive(Debug, Default)]
@@ -774,6 +801,11 @@ pub(crate) struct GuestMountState {
     /// The static view's mount-point prefix rewrites
     /// (`StaticView::mountpoint_rewrites`), kept from the first seed.
     mountpoint_rewrites: Vec<(Vec<u8>, Vec<u8>)>,
+    /// How far the run's one sequence of names for overlayfs temporary
+    /// files has been drawn (`MountRpc::ReserveOverlayTempNames`), from
+    /// [`OVERLAY_TEMP_NAME_BASE`]: one counter for the whole run, so no two
+    /// unmounts show the same name.
+    overlay_temp_names: u64,
     /// The mounts a seed read from the kernel (originals). Every other model
     /// mount was created by a guest call: a bind, a copy an unshare, a clone
     /// or a recursive bind made, a propagation copy.
@@ -841,6 +873,24 @@ impl GuestMountState {
         })
     }
 
+    /// Draw `count` numbers from the run's one sequence of names for
+    /// overlayfs temporary files, in order, passing over the numbers in
+    /// `taken`; fewer only when the sequence is used up.
+    fn draw_overlay_temp_names(&mut self, count: u64, taken: &[u64]) -> Vec<u64> {
+        let mut numbers = Vec::new();
+        while (numbers.len() as u64) < count {
+            let number = OVERLAY_TEMP_NAME_BASE + self.overlay_temp_names;
+            if number > OVERLAY_TEMP_NAME_LAST {
+                break;
+            }
+            self.overlay_temp_names += 1;
+            if !taken.contains(&number) {
+                numbers.push(number);
+            }
+        }
+        numbers
+    }
+
     /// Answer one request from the guest half.
     pub(crate) fn handle(
         &mut self,
@@ -886,6 +936,9 @@ impl GuestMountState {
                 presentation,
             ),
             MountRpc::Render { task, mounts } => MountReply::Rendered(self.render(task, mounts)),
+            MountRpc::ReserveOverlayTempNames { count, taken } => MountReply::OverlayTempNames {
+                numbers: self.draw_overlay_temp_names(count, &taken),
+            },
         }
     }
 
@@ -1930,5 +1983,46 @@ mod tests {
             }
             other => panic!("not stopped: {other:?}"),
         }
+    }
+
+    #[test]
+    fn overlay_temporary_names_come_from_one_sequence_for_the_run() {
+        let view = StaticView {
+            shown: None,
+            device_rewrites: BTreeMap::new(),
+            mountpoint_rewrites: Vec::new(),
+        };
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let task = DetTid::from_raw(3);
+        let reserve = |state: &mut GuestMountState, count, taken: Vec<u64>| match state.handle(
+            task,
+            MountRpc::ReserveOverlayTempNames { count, taken },
+            &mut Pool(0),
+            &mut Devs(0),
+            &view,
+            &presentation,
+        ) {
+            MountReply::OverlayTempNames { numbers } => numbers,
+            other => panic!("{other:?}"),
+        };
+        let mut state = GuestMountState::default();
+        // Two unmounts, each leaving one temporary file, show two names: the
+        // sequence does not restart.
+        assert_eq!(reserve(&mut state, 1, vec![]), vec![0x8000_0000]);
+        assert_eq!(reserve(&mut state, 1, vec![]), vec![0x8000_0001]);
+        // A number whose name the directory already holds is passed over.
+        assert_eq!(
+            reserve(&mut state, 2, vec![0x8000_0003, 0x369]),
+            vec![0x8000_0002, 0x8000_0004]
+        );
+        assert_eq!(reserve(&mut state, 0, vec![]), Vec::<u64>::new());
+        assert_eq!(reserve(&mut state, 1, vec![]), vec![0x8000_0005]);
+        // The sequence ends with the widest name a kernel writes.
+        let mut state = GuestMountState {
+            overlay_temp_names: OVERLAY_TEMP_NAME_LAST - OVERLAY_TEMP_NAME_BASE,
+            ..GuestMountState::default()
+        };
+        assert_eq!(reserve(&mut state, 2, vec![]), vec![OVERLAY_TEMP_NAME_LAST]);
+        assert_eq!(reserve(&mut state, 1, vec![]), Vec::<u64>::new());
     }
 }
