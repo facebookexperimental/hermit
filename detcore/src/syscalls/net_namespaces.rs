@@ -34,12 +34,11 @@
 //! descriptor joins the description its sender's table modeled, as `dup`
 //! would (`syscalls::scm_rights`), whichever namespace the receiver lives in.
 //!
-//! **Named gaps.** A receipt Detcore cannot match to the messages it queued
+//! **Named gap.** A receipt Detcore cannot match to the messages it queued
 //! (`syscalls::scm_rights`' residuals) records a fresh description from
 //! `fstat` facts, which do not name a namespace, so that socket is treated as
-//! the container's; and a socket whose port an `exec` released and a failed
-//! exec restored goes back to the container's ledger. Both are wrong only for
-//! a socket of a guest-made namespace.
+//! the container's, which is wrong only for a socket of a guest-made
+//! namespace.
 
 use reverie::Guest;
 

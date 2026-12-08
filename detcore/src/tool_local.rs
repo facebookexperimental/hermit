@@ -1952,6 +1952,19 @@ impl FileMetadata {
         Ok(())
     }
 
+    /// The network namespace of the socket the open file description `id`
+    /// names, as a descriptor of this table records it (`None`: the
+    /// container's, or no such descriptor here).
+    pub(crate) fn socket_net_namespace(
+        &self,
+        id: OpenFileId,
+    ) -> Option<crate::scheduler::other_namespaces::NetNamespace> {
+        self.file_handles
+            .values()
+            .find(|detfd| detfd.open_file_id() == id)
+            .and_then(|detfd| detfd.net_namespace())
+    }
+
     pub(crate) fn open_files_closed_on_exec(&self, table_is_shared: bool) -> Vec<OpenFileId> {
         if table_is_shared {
             return Vec::new();
@@ -3308,6 +3321,41 @@ mod file_metadata_tests {
             128
         );
         assert_eq!(table.for_exec(owner).descriptor_capacity, 128);
+    }
+
+    /// A socket's network namespace is its description's: every descriptor
+    /// of it names the same one, through `dup`, a fork's copy of the table
+    /// and an exec's, and the descriptions an exec closes report theirs, so
+    /// that a failed exec gives each port back to its own namespace's
+    /// binding space (`Detcore::restore_port_for_open_file`).
+    #[test]
+    fn a_sockets_network_namespace_follows_its_description() {
+        use crate::scheduler::other_namespaces::NetNamespace;
+        let owner = DetTid::from_raw(9051);
+        let mut table = FileMetadata::new(owner);
+        table
+            .add_fd(owner, 3, OFlag::O_CLOEXEC, FdType::Socket, None)
+            .unwrap();
+        table
+            .add_fd(owner, 4, OFlag::empty(), FdType::Socket, None)
+            .unwrap();
+        let nested = NetNamespace { id: 2, cookie: 2 };
+        table.file_handles[&3].set_net_namespace(Some(nested));
+        let made_in_nested = table.file_handles[&3].open_file_id();
+        let made_in_container = table.file_handles[&4].open_file_id();
+        assert_eq!(table.socket_net_namespace(made_in_nested), Some(nested));
+        assert_eq!(table.socket_net_namespace(made_in_container), None);
+        // Only this table holds them: an exec closes the close-on-exec one.
+        assert_eq!(table.open_files_closed_on_exec(false), vec![made_in_nested]);
+        assert_eq!(
+            table
+                .for_exec(owner)
+                .socket_net_namespace(made_in_container),
+            None
+        );
+        let child = table.fork_for(DetTid::from_raw(9052));
+        assert_eq!(child.socket_net_namespace(made_in_nested), Some(nested));
+        assert_eq!(child.socket_net_namespace(made_in_container), None);
     }
 
     /// A `dup2` or `dup3` to 100 whose old descriptor is not open grows the

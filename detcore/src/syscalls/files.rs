@@ -6667,15 +6667,20 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
     }
 
+    /// Give `port` back to the socket `open_file_id`, in the binding space
+    /// of its network namespace (`None`: the container's), as a failed exec
+    /// does for the close-on-exec sockets it released.
     pub(crate) async fn restore_port_for_open_file<G: Guest<Self>>(
         &self,
         guest: &mut G,
+        net_namespace: Option<crate::scheduler::other_namespaces::NetNamespace>,
         open_file_id: OpenFileId,
         port: u16,
     ) {
-        let response =
-            send_and_update_time(guest, GlobalRequest::AddUsedPort(port, open_file_id)).await;
-        match response.1 {
+        match self
+            .add_namespace_used_port(guest, net_namespace, port, open_file_id)
+            .await
+        {
             GlobalResponse::AddUsedPort => {}
             other => panic!("unexpected restore-port response: {other:?}"),
         }
