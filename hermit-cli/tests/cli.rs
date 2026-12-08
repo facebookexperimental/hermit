@@ -369,6 +369,7 @@ static GROUP_EXIT_SIGNAL_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_WAIT_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXEC_WITH_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PIVOT_ROOT_WITHOUT_PROC_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static EXIT_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHROOT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4317,6 +4318,32 @@ fn pivot_root_without_proc_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "pivot-root-without-proc guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn exit_release_order_guest() -> &'static Path {
+    EXIT_RELEASE_ORDER_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("exit-release-order");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the exit-release-order guest directory");
+        let guest = build_root.join("exit_release_order");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/exit_release_order.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the exit-release-order guest");
+        assert!(
+            output.status.success(),
+            "exit-release-order guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -16241,6 +16268,39 @@ fn run_kvm_pivot_root_into_a_root_without_proc_reads_as_on_ptrace() {
 #[test]
 fn run_ptrace_pivot_root_into_a_root_without_proc() {
     run_guest_pivot_root_into_a_root_without_proc("--backend=ptrace");
+}
+
+/// tests/c/exit_release_order.c: a child exits holding the write ends of
+/// three pipes whose read ends a parent's epoll watches. Linux's exit closes
+/// the descriptors upwards but runs each final fput as task work, last in,
+/// first out, so the epoll lists the highest descriptor's pipe first:
+/// `exit: ready 2 1 0`. KVM's Linux provider released them upwards, and the
+/// epoll listed `0 1 2` (seen in the #579 reproducer's two-pipe output).
+/// Linux's line on each backend, at L2.
+fn run_exit_release_order(backend: &str) {
+    let guest = exit_release_order_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        run_l2_shell_script(backend, &format!("{guest}; echo rc=$?")),
+        "exit: ready 2 1 0\nrc=0\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_an_exit_releases_descriptors_in_linux_order() {
+    if kvm_unavailable("run_kvm_an_exit_releases_descriptors_in_linux_order") {
+        eprintln!("skipping the KVM exit release order case: /dev/kvm is unavailable");
+        return;
+    }
+    run_exit_release_order("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_an_exit_releases_descriptors_in_linux_order() {
+    run_exit_release_order("--backend=ptrace");
 }
 
 /// On KVM the run's first process runs on the thread that drives the run,

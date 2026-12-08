@@ -668,6 +668,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/exit_release_order.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/exit_release_order.c is owned by hermit-cli/tests/cli.rs: run_kvm_an_exit_releases_descriptors_in_linux_order and run_ptrace_an_exit_releases_descriptors_in_linux_order run it from a shell on the KVM and ptrace backends. A child exits holding three pipes' write ends, and the parent's epoll lists the read ends in the order the exit released them: Linux runs each final fput as last-in-first-out task work, so `exit: ready 2 1 0`, which KVM's provider listed as `0 1 2`. Each run requires run --strict --verify --verify-strict with the exact line at bitwise parity on both backends, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/external_signal_interrupt.c",
       "runner": "hermit-cli/tests/external_signal_interrupt.rs",
       "why": "tests/c/external_signal_interrupt.c is owned by hermit-cli/tests/external_signal_interrupt.rs: The dedicated integration suite compiles this guest and signals it from outside Hermit, from a live sibling process or thread, and from ITIMER_REAL while it blocks in FUTEX_WAIT, select, wait4 or waitid, asserting the one RESULT line under both futex modes on the ptrace backend (https://github.com/rrnewton/hermit/issues/3146); its LiteInst cells are restoration targets (https://github.com/rrnewton/hermit/issues/3745). External delivery needs a host-side sender that finds the guest by argv[0], which a manifest cannot express."
