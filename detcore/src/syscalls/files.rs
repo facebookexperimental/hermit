@@ -5101,6 +5101,11 @@ impl<T: RecordOrReplay> Detcore<T> {
                 detfd.procfs_drop_schedstat_snapshot_for_read_at(position as u64)
             })?;
         }
+        // A UTS name shows the record anew at every read
+        // (`ProcfsFile::drop_snapshot_formatted_at_every_read`).
+        guest.thread_state().with_detfd(fd, |detfd| {
+            detfd.procfs_drop_snapshot_formatted_at_every_read()
+        })?;
         // A refusal recorded by an earlier read of this description
         // refuses this read too, before any bytes are taken.
         self.procfs_sanitize_refusal_gate(guest, fd).await?;
@@ -12548,10 +12553,13 @@ impl<T: RecordOrReplay> Detcore<T> {
             None
         };
         // A task's `schedstat` shows the runtime anew at a read at 0
-        // (`ProcfsFile::drop_schedstat_snapshot_for_read_at`).
+        // (`ProcfsFile::drop_schedstat_snapshot_for_read_at`), and a UTS name
+        // the record at every read
+        // (`ProcfsFile::drop_snapshot_formatted_at_every_read`).
         guest.thread_state().with_detfd(call.fd(), |detfd| {
             let cursor = detfd.procfs_position().map_or(0, |(offset, _)| offset);
-            detfd.procfs_drop_schedstat_snapshot_for_read_at(cursor as u64)
+            detfd.procfs_drop_schedstat_snapshot_for_read_at(cursor as u64);
+            detfd.procfs_drop_snapshot_formatted_at_every_read();
         })?;
         // A refusal recorded by an earlier read of this description
         // refuses this read too, before any bytes are taken.
@@ -12946,9 +12954,12 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         }
         // A task's `schedstat` shows the runtime anew at a read at 0
-        // (`ProcfsFile::drop_schedstat_snapshot_for_read_at`).
+        // (`ProcfsFile::drop_schedstat_snapshot_for_read_at`), and a UTS name
+        // the record at every read
+        // (`ProcfsFile::drop_snapshot_formatted_at_every_read`).
         guest.thread_state().with_detfd(call.fd(), |detfd| {
-            detfd.procfs_drop_schedstat_snapshot_for_read_at(offset as u64)
+            detfd.procfs_drop_schedstat_snapshot_for_read_at(offset as u64);
+            detfd.procfs_drop_snapshot_formatted_at_every_read();
         })?;
         // A refusal recorded by an earlier read of this description
         // refuses this read too, before any bytes are taken.

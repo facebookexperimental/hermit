@@ -2647,6 +2647,16 @@ impl DetFd {
         });
     }
 
+    /// Drop the snapshot of a file Linux formats anew at every read
+    /// (`ProcfsFile::drop_snapshot_formatted_at_every_read`), before a read.
+    pub(crate) fn procfs_drop_snapshot_formatted_at_every_read(&self) {
+        self.with_description(|d| {
+            if let Some(procfs) = d.procfs.as_mut() {
+                procfs.drop_snapshot_formatted_at_every_read();
+            }
+        });
+    }
+
     /// The guest's numbers for the kernel's numbers in the snapshot about to
     /// be taken (`ProcfsFile::set_guest_numbers`).
     pub(crate) fn set_procfs_guest_numbers(&self, numbers: std::collections::BTreeMap<i32, i32>) {

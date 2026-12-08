@@ -251,6 +251,7 @@ static DIRECTORY_SIZE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCFS_SYSTEM_DIRECTORY_LINKS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCFS_SYSTEM_DIRECTORIES_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static FUSE_DIRECTORY_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static UTS_NAME_PROCFS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static LAST_BAND_BACKGROUND_CALL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_POLLER_BESIDE_SLEEPERS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static TIMED_WAIT_POLLERS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -15790,6 +15791,66 @@ fn guest_mount_namespace() {
         String::from_utf8_lossy(&second.stdout),
         stdout,
         "a second run printed other bytes"
+    );
+}
+
+/// tests/c/uts_name_procfs.c: in a UTS namespace of the guest's own, procfs's
+/// sys/kernel/hostname shows the reader's name from Detcore's record by its
+/// path, relative to a /proc/sys directory descriptor and through a second
+/// procfs mount, and shows it as it is at each read: after sethostname a read
+/// of the same descriptor at the start (pread, or read after lseek), or
+/// elsewhere, shows the new name, and one that reads on from the old end
+/// reads nothing, as Linux's sysctl handler formats the name at every read.
+/// Before, the second procfs mount's file read the kernel's name, the
+/// container's, and every later read of a descriptor served its first read's
+/// snapshot (cold review of 98cefe1d, item 4 finding 4). A strict verify run
+/// must reach bitwise parity with INFO messages compared and print what
+/// Linux prints (measured natively in a user, PID and mount namespace).
+#[test]
+fn run_ptrace_a_uts_name_file_shows_the_record_at_every_read_and_spelling() {
+    let _guard = hermit_run_guard();
+    let guest = futex_c_guest(&UTS_NAME_PROCFS_GUEST, "uts_name_procfs")
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+        "/tmp/uts-proc",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+    assert_eq!(
+        stdout(&output),
+        "path: 7 [before|]\n\
+         dirfd-relative: 7 [before|]\n\
+         second procfs: 7 [before|]\n\
+         path, read on: 0 []\n\
+         path, pread at 0: 6 [after|]\n\
+         path, pread at 2: 4 [ter|]\n\
+         dirfd-relative, read after lseek 0: 6 [after|]\n\
+         second procfs, pread at 0: 6 [after|]\n"
     );
 }
 
