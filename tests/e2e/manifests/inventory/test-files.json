@@ -878,6 +878,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/fuse_serve_stdin.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/fuse_serve_stdin.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_guest_serving_an_outside_fuse_mount_is_refused_by_name_at_its_first_read runs it on the ptrace backend under run --strict and under --allow-unsupported-syscalls. Outside the run it mounts a FUSE file system in a user and mount namespace of the test's own and execs Hermit with the mounted /dev/fuse as standard input; inside, it serves that file system from its standard input, whose first read Detcore refuses by name (EPERM under the opt-out). It needs a FUSE mount outside the run and exact output, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/futex_handler_turn.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/futex_handler_turn.c is owned by hermit-cli/tests/cli.rs: the CLI test a_grant_inside_a_handler_ends_its_delivery_continuation_under_record records it in its wait, fork and nowait modes, and run_kvm_a_grant_inside_a_handler_ends_its_delivery_continuation runs its sleep, alarm and nowait modes on KVM; both require the second handler's publication to be 1 when the first handler blocked (FUTEX_WAIT, nanosleep) or forked (a scheduler grant ends the delivery continuation) and 0 when it made no syscall (https://github.com/rrnewton/hermit/pull/4510). It stays a fixture because the expected values are Hermit's scheduling policy under record, not a native comparison."
@@ -1676,6 +1682,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/namespace_kind_calls.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/namespace_kind_calls.c is owned by hermit-cli/tests/cli.rs: run_no_namespace_clone_and_unshare_agree_on_every_namespace_kind runs it on the ptrace backend under run --no-namespace, with and without --allow-unsupported-syscalls, and in a user namespace of the launcher's own. It makes one unshare, clone or clone3 of one namespace kind and prints what the call returned, so the test can show that the three calls agree on every kind: a user, mount or time namespace is refused by name, and the PID, UTS, IPC, cgroup and network kinds are Linux's to answer. It needs exact output per call and kind, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/namespace_mount_rows.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/namespace_mount_rows.c is owned by hermit-cli/tests/cli.rs: guest_mount_and_user_namespaces_read_as_on_linux runs its mountns, userns and pivot modes: unshare(CLONE_NEWNS) with / made recursively private, a bind and a tmpfs mounted, read through, listed in /proc/self/mountinfo and unmounted; unshare(CLONE_NEWUSER) with the overflow id before a map and 0 after the guest writes its own maps; and crun's pivot_root sequence into a bind-mounted directory with the old root detached. Each mode's exact output is what Linux prints in a rootless fixture, and each requires run --strict --verify --verify-strict at bitwise parity, so it remains a guest fixture rather than a manifest cell."
@@ -2303,6 +2315,12 @@
       "path": "tests/c/procfs_activity_sampler.c",
       "runner": "hermit-cli/tests/command_strict_verify.rs",
       "why": "tests/c/procfs_activity_sampler.c is owned by hermit-cli/tests/command_strict_verify.rs: The integration test activity_counter_reads_are_deterministic_under_strict_verify compiles this guest and runs it under run --strict --verify --verify-strict at the standard and the default /proc level, requiring bitwise parity and the names each level presents. It makes the /proc and /sys reads of iostat, vmstat -d, pidstat -d, lsmod, lsirq and mpstat -I SCPU in place of those tools; a generic manifest cannot assert which names each /proc level presents."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/procfs_alias_opath.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/procfs_alias_opath.c is owned by hermit-cli/tests/cli.rs: run_ptrace_an_o_path_open_through_a_procfs_outside_proc_reads_nothing_and_is_not_refused runs it natively and on the ptrace backend under run --strict --verify --verify-strict and under --allow-unsupported-syscalls. In a mount namespace of its own it mounts a procfs outside /proc, opens a task's status through it with O_PATH, which reads nothing and is not refused, and reopens that descriptor for reading through its descriptor link, which Detcore refuses by name (EACCES under the opt-out, at bitwise parity). It needs a mount, an O_PATH open and exact output, so it remains a guest fixture rather than a manifest cell."
     },
     {
       "disposition": "guest-fixture",

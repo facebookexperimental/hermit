@@ -1151,9 +1151,22 @@ impl IdentityGuard {
             .chain(backend)
             .collect();
         let base = hermit::base_mountpoint_mount_ids();
-        Ok(Some(ContainerMountTable::select(
-            &rows, &installed, &base, &never,
-        )))
+        let mut table = ContainerMountTable::select(&rows, &installed, &base, &never);
+        // Each hidden mount's unique ID, which the kernel never reuses, read
+        // with the table: Detcore checks a hidden mount is still attached
+        // before it maps a file on its classic ID, which a later mount can
+        // take (`ContainerMountTable::shown_mount_id_checked`).
+        if let Some((namespace, unique_ids)) = mount_unique_ids() {
+            table.hidden_unique_ids = table
+                .hidden_ancestors
+                .iter()
+                .filter_map(|(classic, _)| {
+                    unique_ids.get(classic).map(|unique| (*classic, *unique))
+                })
+                .collect();
+            table.mount_namespace_id = namespace;
+        }
+        Ok(Some(table))
     }
 
     /// Include an automatically-created private `/tmp` in mountinfo provenance.
@@ -7130,10 +7143,122 @@ pub fn classify_container_result<T>(
 #[path = "../../../tests/common/readonly_proc.rs"]
 mod readonly_proc;
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-statx-mnt-id): the unique IDs of the
+// container namespace's mounts, for the container mount table.
+/// The kernel's ID of this process's mount namespace, and the 64-bit unique
+/// mount ID of each of its mounts by classic mount ID: one `listmount(2)`
+/// from the namespace's root (paged), then one `statmount(2)` of each
+/// mount's basic facts and namespace ID. `None` where the kernel has
+/// neither call (before Linux 6.8) or one fails: the container mount table
+/// then records no unique IDs, and Detcore keeps its static mapping of
+/// hidden mounts.
+fn mount_unique_ids() -> Option<(u64, std::collections::BTreeMap<u64, u64>)> {
+    const SYS_STATMOUNT: libc::c_long = 457;
+    const SYS_LISTMOUNT: libc::c_long = 458;
+    const LSMT_ROOT: u64 = u64::MAX;
+    const MNT_ID_REQ_SIZE_VER0: u32 = 24;
+    const STATMOUNT_MNT_BASIC: u64 = 0x2;
+    const STATMOUNT_MNT_NS_ID: u64 = 0x40;
+    let request = |mnt_id: u64, param: u64| {
+        let mut req = [0_u8; 24];
+        req[0..4].copy_from_slice(&MNT_ID_REQ_SIZE_VER0.to_le_bytes());
+        req[8..16].copy_from_slice(&mnt_id.to_le_bytes());
+        req[16..24].copy_from_slice(&param.to_le_bytes());
+        req
+    };
+    let mut ids: Vec<u64> = Vec::new();
+    let mut last = 0_u64;
+    loop {
+        let req = request(LSMT_ROOT, last);
+        let mut page = [0_u64; 512];
+        // SAFETY: listmount reads `req` and writes at most `page.len()` IDs
+        // into `page`, both live for the call.
+        let count = unsafe {
+            libc::syscall(
+                SYS_LISTMOUNT,
+                req.as_ptr(),
+                page.as_mut_ptr(),
+                page.len(),
+                0,
+            )
+        };
+        let count = usize::try_from(count).ok()?;
+        ids.extend_from_slice(&page[..count.min(page.len())]);
+        if count < page.len() {
+            break;
+        }
+        last = *ids.last()?;
+    }
+    let mut namespace = 0_u64;
+    let mut unique_ids = std::collections::BTreeMap::new();
+    for unique in ids {
+        let req = request(unique, STATMOUNT_MNT_BASIC | STATMOUNT_MNT_NS_ID);
+        let mut answer = [0_u8; 512];
+        // SAFETY: statmount reads `req` and writes at most `answer.len()`
+        // bytes into `answer`, both live for the call.
+        let result = unsafe {
+            libc::syscall(
+                SYS_STATMOUNT,
+                req.as_ptr(),
+                answer.as_mut_ptr(),
+                answer.len(),
+                0,
+            )
+        };
+        if result != 0 {
+            // A mount detached between the listing and its statmount names
+            // no mount the table holds; any other failure leaves no record.
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                continue;
+            }
+            return None;
+        }
+        let u64_at = |at: usize| u64::from_le_bytes(answer[at..at + 8].try_into().unwrap());
+        let u32_at = |at: usize| u32::from_le_bytes(answer[at..at + 4].try_into().unwrap());
+        // `struct statmount`: `mnt_id` at 40, `mnt_id_old` at 56, `mnt_ns_id`
+        // at 112 (include/uapi/linux/mount.h).
+        unique_ids.insert(u64::from(u32_at(56)), u64_at(40));
+        namespace = u64_at(112);
+    }
+    (namespace != 0).then_some((namespace, unique_ids))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::container_clone::CheckedClone;
+
+    /// `mount_unique_ids` reads this process's own mount namespace: one
+    /// unique ID for every classic ID its `mountinfo` lists, and the
+    /// namespace's ID. On a kernel without listmount and statmount it reads
+    /// nothing, which the table then records as no unique IDs.
+    #[test]
+    fn mount_unique_ids_cover_every_mount_this_namespace_lists() {
+        let Some((namespace, unique_ids)) = mount_unique_ids() else {
+            eprintln!(
+                "mount_unique_ids_cover_every_mount_this_namespace_lists: NOT RUN: no \
+                 listmount and statmount on this kernel"
+            );
+            return;
+        };
+        assert_ne!(namespace, 0);
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let classic = mountinfo
+            .lines()
+            .filter_map(|line| line.split(' ').next()?.parse::<u64>().ok())
+            .collect::<std::collections::BTreeSet<_>>();
+        let listed = unique_ids
+            .keys()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(listed, classic);
+        let distinct = unique_ids
+            .values()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(distinct.len(), unique_ids.len(), "unique IDs are distinct");
+    }
 
     /// The `uid=` and `gid=` options go; every other option stays, in order.
     #[test]

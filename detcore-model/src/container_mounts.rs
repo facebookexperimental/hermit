@@ -343,6 +343,22 @@ pub struct ContainerMountTable {
     /// above it that the table shows, as raw mount IDs: a file on a hidden
     /// mount reports that mount's ID in fdinfo `mnt_id` and `STATX_MNT_ID`.
     pub hidden_ancestors: Vec<(u64, u64)>,
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-statx-mnt-id): the identity of a
+    // hidden mount that survives the host's reuse of its classic ID.
+    /// For each hidden mount, its classic mount ID and the 64-bit unique
+    /// mount ID the kernel gave it (`statmount(2)`'s `mnt_id_old` and
+    /// `mnt_id`), read with the table: the kernel never reuses a unique ID,
+    /// while it gives a classic ID to the next mount made anywhere once its
+    /// mount is gone ([`Self::shown_mount_id_checked`]). Empty where the
+    /// kernel has no `statmount` (before Linux 6.8) or the table predates it.
+    #[serde(default)]
+    pub hidden_unique_ids: Vec<(u64, u64)>,
+    /// The kernel's ID of the namespace the table was read from
+    /// (`statmount(2)`'s `mnt_ns_id`), in which a hidden mount's unique ID is
+    /// looked up; 0 where [`Self::hidden_unique_ids`] is empty.
+    #[serde(default)]
+    pub mount_namespace_id: u64,
 }
 
 /// Only the table's size: Detcore logs its whole configuration, this table
@@ -473,6 +489,8 @@ impl ContainerMountTable {
         Self {
             mounts,
             hidden_ancestors,
+            hidden_unique_ids: Vec::new(),
+            mount_namespace_id: 0,
         }
     }
 
@@ -485,6 +503,41 @@ impl ContainerMountTable {
             .iter()
             .find(|(hidden, _)| *hidden == raw_mount_id)
             .map_or(raw_mount_id, |(_, ancestor)| *ancestor)
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-statx-mnt-id): a hidden mount's
+    // classic ID, reused by a later mount, maps to that mount, not to the
+    // hidden mount's ancestor.
+    /// [`Self::shown_mount_id`], where `raw_mount_id` still names the mount
+    /// the table hid. Linux reuses classic mount IDs host-wide (the lowest
+    /// free one), so once the host detaches a hidden mount, a mount made
+    /// later, anywhere, can take its classic ID; that mount is no hidden row,
+    /// and reports itself. `launch_mount_alive(unique)` says whether the
+    /// hidden mount with that unique ID ([`Self::hidden_unique_ids`]) is still
+    /// attached in the table's namespace: while it is, no other mount can
+    /// hold its classic ID, so a file on `raw_mount_id` is on it and reports
+    /// its ancestor; once it is gone, `raw_mount_id` names another mount, and
+    /// is returned as it is. A hidden mount with no unique ID recorded (a
+    /// kernel without `statmount`, an older table) keeps the static mapping.
+    /// An error of `launch_mount_alive` (Detcore cannot tell) is returned.
+    pub fn shown_mount_id_checked(
+        &self,
+        raw_mount_id: u64,
+        launch_mount_alive: impl FnOnce(u64) -> Result<bool, String>,
+    ) -> Result<u64, String> {
+        let shown = self.shown_mount_id(raw_mount_id);
+        if shown == raw_mount_id {
+            return Ok(shown);
+        }
+        match self
+            .hidden_unique_ids
+            .iter()
+            .find(|(classic, _)| *classic == raw_mount_id)
+        {
+            Some((_, unique)) if !launch_mount_alive(*unique)? => Ok(raw_mount_id),
+            _ => Ok(shown),
+        }
     }
 
     /// The raw mount IDs of the rows the table shows.
@@ -1307,6 +1360,47 @@ mod tests {
         assert_eq!(table.shown_mount_id(111), 20);
     }
 
+    /// A hidden mount's classic ID that a later mount took (the host
+    /// detached the hidden mount, and Linux gave its classic ID to the next
+    /// mount made) reports that mount itself, not the hidden mount's
+    /// ancestor: decided by the hidden mount's unique ID, which the kernel
+    /// never reuses. While the hidden mount is attached its classic ID can
+    /// be no other mount's, and it reports its ancestor; a table without
+    /// unique IDs keeps that static mapping; a mount that is not hidden is
+    /// itself; and a failed check is passed up. The static `shown_mount_id`
+    /// maps the reused ID to the dead mount's ancestor, the stale answer an
+    /// S2 verify run once gave in one of its two runs.
+    #[test]
+    fn a_hidden_mounts_classic_id_reused_by_a_later_mount_reports_that_mount() {
+        let mut table = ContainerMountTable {
+            mounts: Vec::new(),
+            hidden_ancestors: vec![(50, 30), (51, 30)],
+            hidden_unique_ids: vec![(50, 9000)],
+            mount_namespace_id: 4,
+        };
+        let gone = |unique: u64| -> Result<bool, String> {
+            assert_eq!(unique, 9000);
+            Ok(false)
+        };
+        let attached = |_: u64| -> Result<bool, String> { Ok(true) };
+        assert_eq!(table.shown_mount_id(50), 30, "the static mapping is stale");
+        assert_eq!(table.shown_mount_id_checked(50, gone), Ok(50));
+        assert_eq!(table.shown_mount_id_checked(50, attached), Ok(30));
+        assert_eq!(
+            table.shown_mount_id_checked(51, gone),
+            Ok(30),
+            "no unique ID recorded: the static mapping stands"
+        );
+        assert_eq!(table.shown_mount_id_checked(30, gone), Ok(30));
+        assert_eq!(table.shown_mount_id_checked(7, gone), Ok(7));
+        assert_eq!(
+            table.shown_mount_id_checked(50, |_| Err("statmount: EPERM".to_owned())),
+            Err("statmount: EPERM".to_owned())
+        );
+        table.hidden_unique_ids.clear();
+        assert_eq!(table.shown_mount_id_checked(50, gone), Ok(30));
+    }
+
     #[test]
     fn proc_mounts_merges_the_options_as_show_vfsmnt_does() {
         let table = host_table(HOST);
@@ -1354,6 +1448,7 @@ mod tests {
             )
             .unwrap(),
             hidden_ancestors: Vec::new(),
+            ..Default::default()
         };
         let rewrite = MountInfoRootRewrite {
             raw_mount_id: 30,
@@ -1457,6 +1552,7 @@ mod tests {
         let table = ContainerMountTable {
             mounts: rows,
             hidden_ancestors: Vec::new(),
+            ..Default::default()
         };
         let mountinfo = String::from_utf8(table.mountinfo()).unwrap();
         assert_eq!(
@@ -1493,6 +1589,7 @@ mod tests {
         let table = ContainerMountTable {
             mounts: rows,
             hidden_ancestors: Vec::new(),
+            ..Default::default()
         };
         let mountinfo = String::from_utf8(table.mountinfo()).unwrap();
         assert_eq!(
