@@ -20628,6 +20628,17 @@ impl RunOpts {
                 }
                 image_mounts.push(mount.mount.clone().target(rootfs.join(&rel)));
             }
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(nested-containers-M3): the guest's root is a
+            // per-run overlay over the cached tree, writable, fresh for each
+            // run (`ImageOverlay`). An audited run keeps the read-only root:
+            // its output listing records the paths the guest could write
+            // (`audit_roots`), and does not yet record an upper layer.
+            let overlay = if self.audit.is_none() {
+                Some(crate::app::container::ImageOverlay::create(&rootfs)?)
+            } else {
+                None
+            };
             let (mut container, mut identity_sources) = image_container(
                 &rootfs,
                 tmpfs,
@@ -20639,6 +20650,7 @@ impl RunOpts {
                     bind_kvm: self.runtime_backend() == Backend::Kvm,
                     workdir_binds: &workdir_binds,
                     mounts: &image_mounts,
+                    overlay,
                 },
             )?;
             // Deterministic mountinfo roots for the caller's binds, as
