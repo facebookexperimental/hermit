@@ -99,6 +99,8 @@ const PATH_OFFSET: usize = 136 * 1024;
 const PATH_LEN: usize = 4096;
 const DATA_OFFSET: usize = 144 * 1024;
 const DATA_LEN: usize = 16 * 1024;
+/// `capget`'s header (8 bytes) then its two data words (24 bytes).
+const CAP_OFFSET: usize = NAME_OFFSET + 2048;
 
 /// A transient private mapping in the calling thread.
 struct Scratch {
@@ -231,11 +233,15 @@ impl<T: RecordOrReplay> Detcore<T> {
     }
 
     /// The caller's whole mount namespace, read back by unique mount ID
-    /// (`listmount(2)` from the caller's root, then `statmount(2)` per mount).
+    /// (`listmount(2)` from the caller's root, or from the mount `list_from`
+    /// names, which the reading then includes, as `MountReply::Prepared`
+    /// asks for a caller whose root `chroot` moved; then `statmount(2)` per
+    /// mount).
     async fn read_table<G: Guest<Self>>(
         &self,
         guest: &mut G,
         scratch: &Scratch,
+        list_from: Option<u64>,
     ) -> Result<KernelTable, PerformerFailure> {
         // A mount the listing names can be detached before its statmount (a
         // host that removes a mount point detaches its mounts in every
@@ -244,7 +250,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // of the consistent reading is unchanged.
         let mut attempts = 0;
         loop {
-            match self.read_table_once(guest, scratch).await {
+            match self.read_table_once(guest, scratch, list_from).await {
                 Err(PerformerFailure::Other(detail))
                     if detail.starts_with(VANISHED_DURING_READ) && attempts < 3 =>
                 {
@@ -259,13 +265,14 @@ impl<T: RecordOrReplay> Detcore<T> {
         &self,
         guest: &mut G,
         scratch: &Scratch,
+        list_from: Option<u64>,
     ) -> Result<KernelTable, PerformerFailure> {
         let mut ids: Vec<u64> = Vec::new();
         let mut last = 0_u64;
         loop {
             let mut req = [0_u8; 24];
             req[0..4].copy_from_slice(&MNT_ID_REQ_SIZE_VER0.to_le_bytes());
-            req[8..16].copy_from_slice(&LSMT_ROOT.to_le_bytes());
+            req[8..16].copy_from_slice(&list_from.unwrap_or(LSMT_ROOT).to_le_bytes());
             req[16..24].copy_from_slice(&last.to_le_bytes());
             guest
                 .memory()
@@ -295,6 +302,12 @@ impl<T: RecordOrReplay> Detcore<T> {
                 break;
             }
             last = *ids.last().expect("a full page of ids");
+        }
+        // `listmount` from a mount lists the mounts below it, not itself; in
+        // ID order, as a listing from the caller's root has it.
+        if let Some(top) = list_from {
+            ids.push(top);
+            ids.sort_unstable();
         }
         let mut mounts = Vec::with_capacity(ids.len());
         let mut ns_id = 0;
@@ -387,31 +400,39 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         scratch: &Scratch,
     ) -> Result<u64, PerformerFailure> {
-        let mut req = [0_u8; 24];
-        req[0..4].copy_from_slice(&MNT_ID_REQ_SIZE_VER0.to_le_bytes());
-        req[8..16].copy_from_slice(&LSMT_ROOT.to_le_bytes());
+        // The mount the caller's root is on (`statx("/")`): a caller whose
+        // root `chroot` moved may have no mount below it to list.
         guest
             .memory()
-            .write_exact(scratch.addr_mut(REQ_OFFSET), &req)
-            .map_err(|e| PerformerFailure::Other(format!("staging listmount: {e}")))?;
-        let n = guest
+            .write_exact(scratch.addr_mut(NAME_OFFSET), b"/\0")
+            .map_err(|e| PerformerFailure::Other(format!("staging a path: {e}")))?;
+        guest
             .inject_with_retry(raw(
-                Sysno::listmount,
-                [scratch.at(REQ_OFFSET), scratch.at(IDS_OFFSET), 1, 0, 0, 0],
+                Sysno::statx,
+                [
+                    libc::AT_FDCWD as usize,
+                    scratch.at(NAME_OFFSET),
+                    0,
+                    STATX_MNT_ID_UNIQUE as usize,
+                    scratch.at(STATX_OFFSET),
+                    0,
+                ],
             ))
             .await
-            .map_err(|e| failed("listmount", "listmount", e))?;
-        if n != 1 {
-            return Err(PerformerFailure::Other(
-                "listmount listed no mount in the caller's namespace".to_owned(),
-            ));
-        }
-        let mut first = [0_u8; 8];
+            .map_err(|e| failed("statx", "statx of the caller's root", e))?;
+        let mut stx = [0_u8; 256];
         guest
             .memory()
-            .read_exact(scratch.addr(IDS_OFFSET), &mut first)
-            .map_err(|e| PerformerFailure::Other(format!("reading listmount's answer: {e}")))?;
-        req[8..16].copy_from_slice(&first);
+            .read_exact(scratch.addr(STATX_OFFSET), &mut stx)
+            .map_err(|e| PerformerFailure::Other(format!("reading statx's answer: {e}")))?;
+        if le_u32(&stx, 0) & STATX_MNT_ID_UNIQUE == 0 {
+            return Err(PerformerFailure::Unimplemented(
+                "statx with STATX_MNT_ID_UNIQUE",
+            ));
+        }
+        let mut req = [0_u8; 24];
+        req[0..4].copy_from_slice(&MNT_ID_REQ_SIZE_VER0.to_le_bytes());
+        req[8..16].copy_from_slice(&le_u64(&stx, 144).to_le_bytes());
         req[16..24].copy_from_slice(&STATMOUNT_MNT_NS_ID.to_le_bytes());
         guest
             .memory()
@@ -437,6 +458,44 @@ impl<T: RecordOrReplay> Detcore<T> {
             .read_exact(scratch.addr(STATMOUNT_OFFSET), &mut buf)
             .map_err(|e| PerformerFailure::Other(format!("reading statmount's answer: {e}")))?;
         Ok(le_u64(&buf, 112))
+    }
+
+    /// Whether the caller's effective capability set holds CAP_SYS_ADMIN,
+    /// as an injected `capget` (version 3, the calling thread) reports it.
+    async fn caller_holds_cap_sys_admin<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+    ) -> Result<bool, PerformerFailure> {
+        const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+        const CAP_SYS_ADMIN: u32 = 21;
+        let mut header = [0_u8; 8];
+        header[0..4].copy_from_slice(&LINUX_CAPABILITY_VERSION_3.to_le_bytes());
+        guest
+            .memory()
+            .write_exact(scratch.addr_mut(CAP_OFFSET), &header)
+            .map_err(|e| PerformerFailure::Other(format!("staging capget: {e}")))?;
+        guest
+            .inject_with_retry(raw(
+                Sysno::capget,
+                [
+                    scratch.at(CAP_OFFSET),
+                    scratch.at(CAP_OFFSET + 8),
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            ))
+            .await
+            .map_err(|e| failed("capget", "capget of the caller", e))?;
+        let mut data = [0_u8; 24];
+        guest
+            .memory()
+            .read_exact(scratch.addr(CAP_OFFSET + 8), &mut data)
+            .map_err(|e| PerformerFailure::Other(format!("reading capget's answer: {e}")))?;
+        // The first word's `effective` holds capabilities 0 to 31.
+        Ok(le_u32(&data, 0) & (1 << CAP_SYS_ADMIN) != 0)
     }
 
     /// Identify one path operand (step D of the brief): `Ok(Err(errno))` is
@@ -756,6 +815,27 @@ impl<T: RecordOrReplay> Detcore<T> {
         self.finish_transition(guest, call, outcome).await
     }
 
+    /// The root a `chroot` of the guest's `path` gives, identified as an
+    /// operand is, from the caller's root before the call, for the mount
+    /// model (`MountRpc::Chroot`); `None` when it cannot be identified, and
+    /// Linux's own answer to the call then decides it.
+    pub(crate) async fn identify_chroot_root<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        path: usize,
+    ) -> Option<WireFact> {
+        if path == 0 {
+            return None;
+        }
+        let scratch = self.map_scratch(guest).await.ok()?;
+        let fact = self.identify(guest, &scratch, path, true).await;
+        self.unmap_scratch(guest, scratch).await;
+        match fact {
+            Ok(Ok(fact)) if fact.file_type == WireFileType::Directory => Some(fact),
+            _ => None,
+        }
+    }
+
     /// The guest's answer for a transition's outcome: its result, or a
     /// refusal by name, or a stop by name.
     async fn finish_transition<G: Guest<Self>>(
@@ -806,12 +886,27 @@ impl<T: RecordOrReplay> Detcore<T> {
             Ok(id) => id,
             Err(failure) => return failure.before_perform(),
         };
-        match crate::tool_global::guest_mounts(guest, MountRpc::Prepare { kernel_ns }).await {
-            MountReply::Prepared { needs_seed: false } => {
+        let cap_sys_admin = match self.caller_holds_cap_sys_admin(guest, scratch).await {
+            Ok(held) => held,
+            Err(failure) => return failure.before_perform(),
+        };
+        let list_from = match crate::tool_global::guest_mounts(
+            guest,
+            MountRpc::Prepare {
+                kernel_ns,
+                cap_sys_admin,
+            },
+        )
+        .await
+        {
+            MountReply::Prepared {
+                needs_seed: false,
+                list_from,
+            } => {
                 // A reading before the call, outside any transition: the
                 // host may have detached hidden mounts since the last one
                 // (a removed mount point detaches its mounts everywhere).
-                let table = match self.read_table(guest, scratch).await {
+                let table = match self.read_table(guest, scratch, list_from).await {
                     Ok(table) => table,
                     Err(failure) => return failure.before_perform(),
                 };
@@ -822,9 +917,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                     }
                     other => return Transition::Diverged("reconcile", format!("{other:?}")),
                 }
+                list_from
             }
-            MountReply::Prepared { needs_seed: true } => {
-                let table = match self.read_table(guest, scratch).await {
+            MountReply::Prepared {
+                needs_seed: true,
+                list_from,
+            } => {
+                let table = match self.read_table(guest, scratch, list_from).await {
                     Ok(table) => table,
                     Err(failure) => return failure.before_perform(),
                 };
@@ -836,9 +935,16 @@ impl<T: RecordOrReplay> Detcore<T> {
                     }
                     other => return Transition::Diverged("seed", format!("{other:?}")),
                 }
+                list_from
+            }
+            MountReply::Refuse { reason, .. } => {
+                crate::detlog!("[mounts] {} refused: {}", op.describe(), reason);
+                return Transition::Refused(format!(
+                    "the mount model does not cover it ({reason})"
+                ));
             }
             other => return Transition::Diverged("prepare", format!("{other:?}")),
-        }
+        };
         let decision = crate::tool_global::guest_mounts(
             guest,
             MountRpc::Decide {
@@ -916,7 +1022,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         if result == Err(Errno::ENOSYS) {
             return Transition::ProviderUnsupported(call.number().name());
         }
-        let table = match self.read_table(guest, scratch).await {
+        let table = match self.read_table(guest, scratch, list_from).await {
             Ok(table) => table,
             Err(failure) => return failure.after_perform("read-back"),
         };

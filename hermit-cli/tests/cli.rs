@@ -15715,6 +15715,58 @@ fn the_guest_mount_table_ignores_a_host_mount_made_before_the_run() {
     }
 }
 
+/// A guest's own mount namespace, through the mount model (plan
+/// 2026-11-19-hermit-guest-mounts): `unshare -m`, a private tree, a tmpfs
+/// mounted and shown in the guest's mountinfo, then unmounted, under
+/// `--strict`. Each call is admitted by the model, performed, and committed
+/// against the kernel's table read back after it; a second run prints the
+/// same bytes.
+#[test]
+fn guest_mount_namespace() {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        set -e
+        mkdir -p /tmp/gm
+        unshare -m sh -c '
+            mount --make-rprivate /
+            mount -t tmpfs gm /tmp/gm
+            grep " /tmp/gm " /proc/self/mountinfo | cut -d" " -f5,8,9
+            umount /tmp/gm
+            echo unmounted
+        '
+    "#;
+    let run = || {
+        hermit(&[
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ])
+    };
+    let first = run();
+    let stdout = String::from_utf8_lossy(&first.stdout);
+    assert!(
+        first.status.success(),
+        "status {}\nstdout:\n{stdout}\nstderr:\n{}",
+        first.status,
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        stdout.lines().any(|line| line == "/tmp/gm tmpfs gm"),
+        "the guest's tmpfs is not in its mountinfo:\n{stdout}"
+    );
+    assert!(stdout.lines().any(|line| line == "unmounted"), "{stdout}");
+    let second = run();
+    assert_eq!(
+        String::from_utf8_lossy(&second.stdout),
+        stdout,
+        "a second run printed other bytes"
+    );
+}
+
 /// The mountpoints of `mountinfo`'s rows, in order.
 fn mountinfo_mountpoints(mountinfo: &str) -> Vec<String> {
     mountinfo
