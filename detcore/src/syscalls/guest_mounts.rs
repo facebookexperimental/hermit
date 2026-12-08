@@ -838,6 +838,16 @@ impl<T: RecordOrReplay> Detcore<T> {
             other => return Transition::Diverged("decide", format!("{other:?}")),
         }
         crate::detlog!("[mounts] {} admitted", op.describe());
+        // An overlay an unmount removes leaves its own temporary files in its
+        // work directory (`present_overlay_temp_names`): note where, before
+        // the mount is gone.
+        let overlay_workdir = match (op, facts.first()) {
+            (MountOp::Umount { .. }, Some(Ok(fact))) => {
+                self.overlay_workdir(guest, scratch, fact.kernel_mount_id)
+                    .await
+            }
+            _ => None,
+        };
         // Perform: the guest's own call, as made.
         let result = guest.inject_with_retry(call).await;
         if result == Err(Errno::ENOSYS) {
@@ -875,11 +885,220 @@ impl<T: RecordOrReplay> Detcore<T> {
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                     crate::tool_global::mark_pivoted_root(guest).await;
                 }
+                if result.is_ok()
+                    && let Some(workdir) = overlay_workdir
+                {
+                    self.present_overlay_temp_names(guest, scratch, &workdir)
+                        .await;
+                }
                 Transition::Guest(result.map_err(|errno| Errno::new(errno).into()))
             }
             MountReply::Diverged { detail } => Transition::Diverged("commit", detail),
             other => Transition::Diverged("commit", format!("{other:?}")),
         }
+    }
+
+    /// The work directory of the overlay mount the kernel numbers
+    /// `kernel_mount_id`, from its superblock options (`workdir=`), or `None`
+    /// for any other filesystem or when it cannot be read.
+    async fn overlay_workdir<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        kernel_mount_id: u64,
+    ) -> Option<Vec<u8>> {
+        let mut req = [0_u8; 24];
+        req[0..4].copy_from_slice(&MNT_ID_REQ_SIZE_VER0.to_le_bytes());
+        req[8..16].copy_from_slice(&kernel_mount_id.to_le_bytes());
+        req[16..24].copy_from_slice(&(STATMOUNT_FS_TYPE | STATMOUNT_MNT_OPTS).to_le_bytes());
+        guest
+            .memory()
+            .write_exact(scratch.addr_mut(REQ_OFFSET), &req)
+            .ok()?;
+        guest
+            .inject_with_retry(raw(
+                Sysno::statmount,
+                [
+                    scratch.at(REQ_OFFSET),
+                    scratch.at(STATMOUNT_OFFSET),
+                    STATMOUNT_LEN,
+                    0,
+                    0,
+                    0,
+                ],
+            ))
+            .await
+            .ok()?;
+        let mut head = [0_u8; 4];
+        guest
+            .memory()
+            .read_exact(scratch.addr(STATMOUNT_OFFSET), &mut head)
+            .ok()?;
+        let size = (u32::from_le_bytes(head) as usize).clamp(STATMOUNT_HEADER, STATMOUNT_LEN);
+        let mut buf = vec![0_u8; size];
+        guest
+            .memory()
+            .read_exact(scratch.addr(STATMOUNT_OFFSET), &mut buf)
+            .ok()?;
+        let mask = le_u64(&buf, 8);
+        if mask & (STATMOUNT_FS_TYPE | STATMOUNT_MNT_OPTS) != STATMOUNT_FS_TYPE | STATMOUNT_MNT_OPTS
+        {
+            return None;
+        }
+        let strings = &buf[STATMOUNT_HEADER..];
+        if sm_string(strings, le_u32(&buf, 36)) != b"overlay" {
+            return None;
+        }
+        let options = sm_string(strings, le_u32(&buf, 4));
+        overlay_option(&options, b"workdir").filter(|path| path.first() == Some(&b'/'))
+    }
+
+    /// Present the temporary files an unmounted overlay left in its work
+    /// directory's `work` subdirectory under names of this run's own.
+    ///
+    /// overlayfs names them `#%x` of one counter for the whole host
+    /// (`ovl_tempname`, fs/overlayfs/dir.c: a static `atomic_t`), and keeps
+    /// one, the whiteout it links new whiteouts to, after the unmount, so the
+    /// name a guest lists there depends on every overlay the host ever used:
+    /// podman's storage probes list and remove it. Once the mount is gone the
+    /// files are the guest's ordinary files, which only the kernel named, so
+    /// Detcore renames each, in the order the counter gave them, to `#` and
+    /// the hex of a run-local sequence from 0x8000_0000 (`renameat2` with
+    /// `RENAME_NOREPLACE`, the next number on a clash). Any value is one a
+    /// kernel could have given; the sequence starts high so that the host's
+    /// counter, which an overlay reusing the directory would draw from, does
+    /// not meet it. A step that fails leaves the remaining names as they are.
+    async fn present_overlay_temp_names<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        workdir: &[u8],
+    ) {
+        const DIRENT_LEN: usize = 32 * 1024;
+        let mut path = workdir.to_vec();
+        path.extend_from_slice(b"/work");
+        if path.len() + 1 > PATH_LEN {
+            return;
+        }
+        path.push(0);
+        if guest
+            .memory()
+            .write_exact(scratch.addr_mut(PATH_OFFSET), &path)
+            .is_err()
+        {
+            return;
+        }
+        let Ok(dirfd) = guest
+            .inject_with_retry(raw(
+                Sysno::openat,
+                [
+                    libc::AT_FDCWD as usize,
+                    scratch.at(PATH_OFFSET),
+                    (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                        as usize,
+                    0,
+                    0,
+                    0,
+                ],
+            ))
+            .await
+        else {
+            return;
+        };
+        let dirfd = dirfd as usize;
+        let mut temps: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut names: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
+        loop {
+            let Ok(n) = guest
+                .inject_with_retry(raw(
+                    Sysno::getdents64,
+                    [dirfd, scratch.at(STATMOUNT_OFFSET), DIRENT_LEN, 0, 0, 0],
+                ))
+                .await
+            else {
+                break;
+            };
+            let n = n as usize;
+            if n == 0 {
+                break;
+            }
+            let mut buf = vec![0_u8; n];
+            if guest
+                .memory()
+                .read_exact(scratch.addr(STATMOUNT_OFFSET), &mut buf)
+                .is_err()
+            {
+                break;
+            }
+            let mut at = 0;
+            while at + 19 < buf.len() {
+                let reclen = u16::from_le_bytes([buf[at + 16], buf[at + 17]]) as usize;
+                if reclen == 0 || at + reclen > buf.len() {
+                    break;
+                }
+                let name: Vec<u8> = buf[at + 19..at + reclen]
+                    .iter()
+                    .copied()
+                    .take_while(|b| *b != 0)
+                    .collect();
+                if let Some(value) = overlay_temp_number(&name) {
+                    temps.push((value, name.clone()));
+                }
+                names.insert(name);
+                at += reclen;
+            }
+        }
+        temps.sort();
+        let mut next: u64 = 0x8000_0000;
+        for (_, old) in temps {
+            let new = loop {
+                let candidate = format!("#{next:x}").into_bytes();
+                next += 1;
+                if !names.contains(&candidate) {
+                    break candidate;
+                }
+            };
+            let mut staged = old.clone();
+            staged.push(0);
+            let new_at = staged.len();
+            staged.extend_from_slice(&new);
+            staged.push(0);
+            if staged.len() > 512
+                || guest
+                    .memory()
+                    .write_exact(scratch.addr_mut(NAME_OFFSET), &staged)
+                    .is_err()
+            {
+                break;
+            }
+            const RENAME_NOREPLACE: usize = 1;
+            if guest
+                .inject_with_retry(raw(
+                    Sysno::renameat2,
+                    [
+                        dirfd,
+                        scratch.at(NAME_OFFSET),
+                        dirfd,
+                        scratch.at(NAME_OFFSET + new_at),
+                        RENAME_NOREPLACE,
+                        0,
+                    ],
+                ))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            crate::detlog!(
+                "[mounts] an overlay's temporary file in its work directory is shown as {}",
+                String::from_utf8_lossy(&new)
+            );
+            names.remove(&old);
+            names.insert(new);
+        }
+        let _ = guest
+            .inject_with_retry(raw(Sysno::close, [dirfd, 0, 0, 0, 0, 0]))
+            .await;
     }
 
     /// The caller's virtual time as a realtime timestamp: the run's epoch
@@ -950,6 +1169,48 @@ const MS_MGC_VAL: u64 = 0xc0ed_0000;
 /// Whether the guest-mount handling owns `sysno`: the mount family Detcore
 /// models through the mount model. (The new mount API answers `ENOSYS` in
 /// `syscalls::namespace_refusal`.)
+/// The value of option `key` in a comma-separated mount option string, or
+/// `None` without it. A value is taken up to the next comma that is not
+/// escaped with a backslash, as the kernel's `show_options` escapes them.
+fn overlay_option(options: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+    let mut start = 0;
+    let mut i = 0;
+    let mut fields: Vec<&[u8]> = Vec::new();
+    while i < options.len() {
+        match options[i] {
+            b'\\' => i += 2,
+            b',' => {
+                fields.push(&options[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    fields.push(&options[start.min(options.len())..]);
+    fields.into_iter().find_map(|field| {
+        field
+            .strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix(b"="))
+            .map(<[u8]>::to_vec)
+    })
+}
+
+/// The number of an overlayfs temporary name (`#` and lowercase hex digits,
+/// as `ovl_tempname` writes them), or `None` for any other name.
+fn overlay_temp_number(name: &[u8]) -> Option<u64> {
+    let digits = name.strip_prefix(b"#")?;
+    if digits.is_empty()
+        || digits.len() > 16
+        || !digits
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        return None;
+    }
+    u64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+}
+
 pub(crate) const fn is_guest_mount_call(sysno: Sysno) -> bool {
     matches!(sysno, Sysno::mount | Sysno::umount2 | Sysno::pivot_root)
 }
@@ -1103,5 +1364,44 @@ impl<T: RecordOrReplay> Detcore<T> {
             .await;
         self.commit_other_namespaces(guest, plan, &result).await?;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_overlay_option_is_read_up_to_an_unescaped_comma() {
+        let options = b"rw,lowerdir=/a/l,upperdir=/a/diff,workdir=/a/work,userxattr,volatile";
+        assert_eq!(
+            overlay_option(options, b"workdir"),
+            Some(b"/a/work".to_vec())
+        );
+        assert_eq!(
+            overlay_option(options, b"upperdir"),
+            Some(b"/a/diff".to_vec())
+        );
+        assert_eq!(overlay_option(options, b"metacopy"), None);
+        // A comma the kernel escaped belongs to the value.
+        assert_eq!(
+            overlay_option(br"lowerdir=/x\,y,workdir=/w", b"lowerdir"),
+            Some(br"/x\,y".to_vec())
+        );
+        assert_eq!(
+            overlay_option(br"lowerdir=/x\,y,workdir=/w", b"workdir"),
+            Some(b"/w".to_vec())
+        );
+    }
+
+    #[test]
+    fn only_overlay_temporary_names_have_a_number() {
+        assert_eq!(overlay_temp_number(b"#369"), Some(0x369));
+        assert_eq!(overlay_temp_number(b"#80000000"), Some(0x8000_0000));
+        assert_eq!(overlay_temp_number(b"#"), None);
+        assert_eq!(overlay_temp_number(b"#36G"), None);
+        assert_eq!(overlay_temp_number(b"#ABC"), None);
+        assert_eq!(overlay_temp_number(b"work"), None);
+        assert_eq!(overlay_temp_number(b"x#1"), None);
     }
 }
