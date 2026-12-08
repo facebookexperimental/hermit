@@ -540,10 +540,11 @@ impl Scheduler {
                                 .iter()
                                 .any(|m| m.tid != owner && matches!(m.stage, Stage::Arrived(_)))
                         })
-                        || self
-                            .run_queue
-                            .tids()
-                            .any(|tid| *tid != owner && !runtime.parked_pollers.contains(tid));
+                        // A parked poller is still a peer: this owner's
+                        // intervening effects may have made its request ready.
+                        // Otherwise the last unparked owner can keep polling
+                        // forever, never reaching the all-parked reset below.
+                        || self.run_queue.tids().any(|tid| *tid != owner);
                     let yielded_poll = self.next_turns[&owner]
                         .req
                         .try_read_with(|request| {
@@ -982,6 +983,80 @@ mod tests {
             assert_eq!(time.lock().unwrap().as_nanos(), charged_time);
             assert!(scheduler.blocked.futex_waiters.contains_key(&futex));
         }
+    }
+
+    #[test]
+    fn a_failed_poll_rotates_to_an_already_parked_peer() {
+        for wave_owner in [false, true] {
+            let (mut scheduler, time) = scheduler();
+            let peer = tid(3);
+            let owner = tid(5);
+            let mut peer_poll = Resources::new(peer);
+            peer_poll.insert(ResourceID::InternalIOPolling, Permission::W);
+            peer_poll.poll_attempt = 1;
+            register(&mut scheduler, peer, true).put(Ok(peer_poll));
+            let request = register(&mut scheduler, owner, true);
+            let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+            if wave_owner {
+                let mm = MmId::initial(owner);
+                let compute = runtime.ready(owner, owner, mm, None, 0).unwrap();
+                runtime.start(&[owner], false).unwrap();
+                let wave = compute.try_read().unwrap().unwrap();
+                let effect = runtime.arrived(owner, mm, wave, 10).unwrap();
+                runtime.admit_effect();
+                assert_eq!(effect.try_read(), Some(Ok(())));
+            } else {
+                runtime.serial_owner = Some(owner);
+            }
+            runtime.parked_pollers.insert(peer);
+            let mut owner_poll = Resources::new(owner);
+            owner_poll.insert(ResourceID::InternalIOPolling, Permission::W);
+            owner_poll.poll_attempt = 1;
+            request.put(Ok(owner_poll));
+
+            // Both reads have failed, but the owner's intervening write may
+            // have satisfied the peer's earlier read. This is the READY/GO
+            // pipe handshake: revisiting the peer must not need another event.
+            let mut prepared = true;
+            let Action::Selected(selected, _, _) =
+                scheduler.parallel_action(&time, &Err(SkipTurn), &mut prepared)
+            else {
+                panic!("a failed polling owner must yield to its parked peer");
+            };
+            assert_eq!(
+                selected, peer,
+                "the last unparked poller must revisit its parked peer (wave_owner={wave_owner})"
+            );
+            let runtime = scheduler.parallel_runtime.as_ref().unwrap();
+            assert_eq!(runtime.effect_owner(), Some(peer));
+            assert!(!runtime.parked_pollers.contains(&peer));
+            if !wave_owner {
+                assert!(
+                    runtime.parked_pollers.is_empty(),
+                    "the all-parked reset must reopen the deterministic run queue"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_singleton_poll_keeps_its_effect_turn() {
+        let (mut scheduler, time) = scheduler();
+        let owner = tid(3);
+        let mut poll = Resources::new(owner);
+        poll.insert(ResourceID::InternalIOPolling, Permission::W);
+        poll.poll_attempt = 1;
+        register(&mut scheduler, owner, true).put(Ok(poll));
+        scheduler.parallel_runtime.as_mut().unwrap().serial_owner = Some(owner);
+        let mut prepared = true;
+
+        assert!(matches!(
+            scheduler.parallel_action(&time, &Err(SkipTurn), &mut prepared),
+            Action::Selected(selected, _, _) if selected == owner
+        ));
+        let runtime = scheduler.parallel_runtime.as_ref().unwrap();
+        assert_eq!(runtime.effect_owner(), Some(owner));
+        assert!(runtime.parked_pollers.is_empty());
     }
 
     #[test]
