@@ -380,6 +380,7 @@ static PARKED_WAIT_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXEC_WITH_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PIVOT_ROOT_WITHOUT_PROC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXIT_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static REALTIME_SIBLING_SIGNAL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLOSE_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static MEMFD_SEALS_FEXECVE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_NEWPID_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4382,6 +4383,32 @@ fn exit_release_order_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "exit-release-order guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn realtime_sibling_signal_guest() -> &'static Path {
+    REALTIME_SIBLING_SIGNAL_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("realtime-sibling-signal");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the realtime-sibling-signal guest directory");
+        let guest = build_root.join("realtime_sibling_signal");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(repository.join("tests/c/realtime_sibling_signal.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the realtime-sibling-signal guest");
+        assert!(
+            output.status.success(),
+            "realtime-sibling-signal guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -16966,6 +16993,41 @@ fn run_kvm_an_exit_releases_descriptors_in_linux_order() {
 #[test]
 fn run_ptrace_an_exit_releases_descriptors_in_linux_order() {
     run_exit_release_order("--backend=ptrace");
+}
+
+/// tests/c/realtime_sibling_signal.c: one thread sends SIGRTMIN+2, then
+/// SIGRTMIN+1 twice, then SIGUSR1 with tgkill(2) to a sibling that blocks
+/// them, and the sibling unblocks them. Linux queues every real-time
+/// instance and delivers standard signals first, then real-time ones in
+/// ascending order, each with the SI_TKILL siginfo tgkill gives (the
+/// sender's pid and uid): `order: USR1 RT+1 RT+1 RT+2`. KVM's Linux provider
+/// refused every real-time signal (buildah's chroot child stopped at Go's
+/// tgkill of SIGRTMIN+1 to a sibling thread, S1). Linux's lines on each
+/// backend, at L2.
+fn run_realtime_sibling_signal(backend: &str) {
+    let guest = realtime_sibling_signal_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        run_l2_shell_script(backend, &format!("{guest}; echo rc=$?")),
+        "order: USR1 RT+1 RT+1 RT+2\nrt siginfo: SI_TKILL from own pid and uid\nrc=0\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_a_realtime_signal_to_a_sibling_thread_reads_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_a_realtime_signal_to_a_sibling_thread_reads_as_on_ptrace") {
+        eprintln!("skipping the KVM real-time sibling signal case: /dev/kvm is unavailable");
+        return;
+    }
+    run_realtime_sibling_signal("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_a_realtime_signal_to_a_sibling_thread() {
+    run_realtime_sibling_signal("--backend=ptrace");
 }
 
 /// tests/c/close_release_order.c: a child holds the only write ends of three
