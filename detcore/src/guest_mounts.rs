@@ -2864,10 +2864,7 @@ fn write_divergence_table(dir: &std::path::Path, text: &str) -> Option<std::path
             std::process::id(),
             COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        match crate::host_fs::open_file(&path, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o666)
         {
             Ok(mut file) => {
                 use std::io::Write as _;

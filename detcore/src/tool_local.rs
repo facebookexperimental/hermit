@@ -13890,15 +13890,16 @@ fn thread_rng_from_parent_entropy_labeled(
 /// What this thread's descriptor `fd` links to (`/proc/thread-self/fd/<fd>`),
 /// read with a raw `readlinkat` as the in-guest runtime must.
 fn own_fd_link(fd: RawFd) -> Option<Vec<u8>> {
-    // The calling thread's own table: `/proc/self/fd` is the leader's.
-    let link = std::ffi::CString::new(format!("/proc/thread-self/fd/{fd}")).ok()?;
+    // The calling thread's own table: `/proc/self/fd` is the leader's. A
+    // host path (`crate::host_fs`).
+    let (dirfd, link) = crate::host_fs::at(format!("/proc/thread-self/fd/{fd}")).ok()?;
     let mut target = [0_u8; 256];
     // SAFETY: the path is NUL-terminated and `target` is writable.
     let length = unsafe {
         crate::util::raw_syscall(
             libc::SYS_readlinkat,
             [
-                libc::AT_FDCWD as u64,
+                dirfd as u64,
                 link.as_ptr() as u64,
                 target.as_mut_ptr() as u64,
                 target.len() as u64,
@@ -13965,15 +13966,16 @@ fn placeholder_behind(
     if seals != -i64::from(libc::EBADF) && (seals < 0 || seals & wanted != wanted) {
         return None;
     }
-    // The calling thread's own table: `/proc/self/fd` is the leader's.
-    let link = std::ffi::CString::new(format!("/proc/thread-self/fd/{fd}")).ok()?;
+    // The calling thread's own table: `/proc/self/fd` is the leader's. A
+    // host path (`crate::host_fs`).
+    let (dirfd, link) = crate::host_fs::at(format!("/proc/thread-self/fd/{fd}")).ok()?;
     let mut target = [0_u8; crate::procfs::PLACEHOLDER_LINK_CAPACITY];
     // SAFETY: the path is NUL-terminated and `target` is writable.
     let length = unsafe {
         crate::util::raw_syscall(
             libc::SYS_readlinkat,
             [
-                libc::AT_FDCWD as u64,
+                dirfd as u64,
                 link.as_ptr() as u64,
                 target.as_mut_ptr() as u64,
                 target.len() as u64,

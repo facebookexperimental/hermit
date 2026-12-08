@@ -92,7 +92,6 @@
 //! syscall's name, so a phase-1 run that needs another entry says which; an
 //! entry is added only with the check that places it.
 
-use std::ffi::CString;
 use std::path::Path;
 
 use nix::errno::Errno;
@@ -196,11 +195,11 @@ pub(crate) struct Phase1Provenance {
 /// another's name, `readlink` reports the mount point's name.
 pub(crate) fn kernel_provenance(pid: i32, fd: i32) -> Phase1Provenance {
     let link = format!("/proc/{pid}/fd/{fd}");
-    let resolved = std::fs::read_link(&link)
+    let resolved = crate::host_fs::read_link(&link)
         .ok()
         .filter(|path| path.is_absolute());
-    let mountinfo = std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).ok();
-    let mount = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}"))
+    let mountinfo = crate::host_fs::read_to_string(format!("/proc/{pid}/mountinfo")).ok();
+    let mount = crate::host_fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}"))
         .ok()
         .and_then(|fdinfo| fdinfo_mount_id(&fdinfo))
         .and_then(|mount_id| mount_root_and_point(mountinfo.as_deref()?, mount_id));
@@ -219,8 +218,8 @@ pub(crate) fn link_is_signalfd(target: &Path) -> bool {
 /// of it under in-guest LiteInst.
 pub(crate) fn process_holds_signalfd(pid: i32) -> bool {
     let directory = std::path::PathBuf::from(format!("/proc/{pid}/fd"));
-    crate::util::find_in_directory(&directory, |name| {
-        std::fs::read_link(directory.join(name))
+    crate::host_fs::find_in_directory(&directory, |name| {
+        crate::host_fs::read_link(directory.join(name))
             .is_ok_and(|target| link_is_signalfd(&target))
             .then_some(())
     })
@@ -273,12 +272,9 @@ fn mount_root_and_point(mountinfo: &str, mount_id: u64) -> Option<(&str, &str)> 
 
 /// `statfs(path).f_type`, if the lookup succeeds.
 fn statfs_type(path: &str) -> Option<u64> {
-    let path = CString::new(path).ok()?;
-    let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: a valid C string and a buffer of the right size.
-    let rc = unsafe { libc::statfs(path.as_ptr(), buf.as_mut_ptr()) };
-    // SAFETY: statfs filled the buffer when it returned 0.
-    (rc == 0).then(|| unsafe { buf.assume_init() }.f_type as u64)
+    crate::host_fs::statfs(path)
+        .ok()
+        .map(|filesystem| filesystem.f_type as u64)
 }
 
 /// A whole disk's statistics file under its canonical sysfs path,

@@ -239,9 +239,12 @@ impl HostThp {
     /// none (`hugepage_init` makes no directory then), where every mapping's
     /// answer is 0. `Err` names a setting that could not be read or parsed.
     pub(crate) fn read(root: &Path) -> Result<Option<Self>, String> {
-        let global = match std::fs::read(root.join("enabled")) {
+        let global = match crate::host_fs::read(root.join("enabled")) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !root.exists() => {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && crate::host_fs::metadata(root).is_err() =>
+            {
                 return Ok(None);
             }
             Err(error) => return Err(format!("{}/enabled: {error}", root.display())),
@@ -271,7 +274,7 @@ impl HostThp {
         // Every size directory, `hugepages-<size>kB`, listed with raw
         // `getdents64` (`util::find_in_directory`), in the order of size.
         let mut sizes = Vec::new();
-        crate::util::find_in_directory(root, |name| {
+        crate::host_fs::find_in_directory(root, |name| {
             if let Some(kilobytes) = name
                 .to_str()
                 .and_then(|name| name.strip_prefix("hugepages-"))
@@ -295,7 +298,7 @@ impl HostThp {
             let path = directory.join("enabled");
             // A size anonymous memory cannot have (order 1, which only files
             // and shared memory use) has no `enabled`.
-            let text = match std::fs::read(&path) {
+            let text = match crate::host_fs::read(&path) {
                 Ok(text) => text,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(format!("{}: {error}", path.display())),
@@ -410,7 +413,7 @@ impl HostFilesystems {
 pub(crate) fn host_filesystems() -> Result<&'static HostFilesystems, &'static str> {
     static HOST: std::sync::OnceLock<Result<HostFilesystems, String>> = std::sync::OnceLock::new();
     HOST.get_or_init(|| {
-        let text = std::fs::read_to_string("/proc/self/mountinfo")
+        let text = crate::host_fs::read_to_string("/proc/self/mountinfo")
             .map_err(|error| format!("/proc/self/mountinfo: {error}"))?;
         HostFilesystems::parse(&text)
     })

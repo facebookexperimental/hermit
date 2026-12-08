@@ -514,12 +514,14 @@ impl<T: RecordOrReplay> Detcore<T> {
             || backend.runs_guest_code_between_injections;
         let path = format!("/proc/{}/status", guest.pid().as_raw());
         let threads = || {
-            std::fs::read_to_string(&path).ok().and_then(|status| {
-                status
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Threads:"))
-                    .and_then(|count| count.trim().parse::<u64>().ok())
-            })
+            crate::host_fs::read_to_string(&path)
+                .ok()
+                .and_then(|status| {
+                    status
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Threads:"))
+                        .and_then(|count| count.trim().parse::<u64>().ok())
+                })
         };
         let started = std::time::Instant::now();
         loop {

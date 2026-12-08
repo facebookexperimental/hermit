@@ -64,6 +64,7 @@ mod file_owner;
 mod finalization;
 pub mod guest_log;
 mod guest_mounts;
+pub mod host_fs;
 mod host_inputs;
 pub mod host_timed_producers;
 mod ignored_signals;
@@ -155,7 +156,6 @@ pub mod watch;
 pub mod detlog;
 pub mod preemptions;
 pub mod types;
-use std::fs::File;
 use std::io::Write;
 use std::os::unix::io::RawFd;
 use std::sync::Arc;
@@ -2458,7 +2458,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             let mut file_writer: Box<dyn Write> =
                 match &guest.config().preemption_stacktrace_log_file {
                     Some(path) => Box::new(
-                        File::create(path).expect("Failed to open preemption stacktrace log file"),
+                        crate::host_fs::create(path)
+                            .expect("Failed to open preemption stacktrace log file"),
                     ),
                     // Under --max-log-bytes a full stderr must not stop the
                     // run before the cap; see `util::DroppingStderr`.
@@ -5360,11 +5361,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         // pipe or socket never depends on the tracer's descriptors then. The
         // outcome is kept; a failure is reported only if a guest needs it.
         let _ = syscalls::anonymous_object_devices();
-        // Likewise the host settings read once per run, before a guest's
-        // pivot_root can move the root of the thread a backend runs this
-        // Tool on (`read_host_settings_now`).
-        syscalls::read_host_settings_now();
-        let _ = procfs::memory_map::smaps::host_thp();
+        // The host root and working directory that host paths are looked up
+        // from (`host_fs`), opened before any guest code can move the root or
+        // mount namespace of the thread a backend runs this Tool on.
+        crate::host_fs::init();
         Self {
             detpid,
             cfg: cfg.clone(),

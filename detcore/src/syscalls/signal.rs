@@ -755,7 +755,7 @@ where
         return Some(bytes);
     }
     use std::os::unix::fs::FileExt;
-    let mem = std::fs::File::open(format!("/proc/{}/mem", guest.tid().as_raw())).ok()?;
+    let mem = crate::host_fs::open_read(format!("/proc/{}/mem", guest.tid().as_raw())).ok()?;
     let mut bytes = [0u8; 128];
     mem.read_exact_at(&mut bytes, info.as_raw() as u64).ok()?;
     Some(bytes)
@@ -785,7 +785,7 @@ where
         if guest.memory().read_exact(remote, &mut piece).is_err() {
             use std::os::unix::fs::FileExt;
             if mem.is_none() {
-                mem = std::fs::File::open(format!("/proc/{}/mem", guest.tid().as_raw())).ok();
+                mem = crate::host_fs::open_read(format!("/proc/{}/mem", guest.tid().as_raw())).ok();
             }
             let Some(file) = mem.as_ref() else {
                 break;
@@ -2429,7 +2429,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             };
             if guest.memory().read_exact(address_mut, &mut piece).is_err() {
                 use std::os::unix::fs::FileExt;
-                let read = std::fs::File::open(format!("/proc/{}/mem", guest.tid().as_raw()))
+                let read = crate::host_fs::open_read(format!("/proc/{}/mem", guest.tid().as_raw()))
                     .and_then(|mem| mem.read_exact_at(&mut piece, *address as u64));
                 if read.is_err() {
                     // The kernel has just written these bytes, so the buffer
@@ -3395,7 +3395,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         // `sizeof(kernel_siginfo_t)` on x86_64: the part every copy reads.
         const KERNEL_SIGINFO: usize = 48;
         let address = call.siginfo().map_or(0, |address| address.as_raw());
-        let Ok(smaps) = std::fs::read_to_string(format!("/proc/{}/smaps", guest.tid().as_raw()))
+        let Ok(smaps) =
+            crate::host_fs::read_to_string(format!("/proc/{}/smaps", guest.tid().as_raw()))
         else {
             return RtSigqueueinfoPrecheck::Unreadable;
         };
@@ -3421,7 +3422,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             guest.memory().read_value(info).ok().or_else(|| {
                 use std::os::unix::fs::FileExt;
                 let mut bytes = [0u8; SIZE];
-                std::fs::File::open(format!("/proc/{}/mem", guest.tid().as_raw()))
+                crate::host_fs::open_read(format!("/proc/{}/mem", guest.tid().as_raw()))
                     .and_then(|mem| mem.read_exact_at(&mut bytes, address as u64))
                     .ok()?;
                 // SAFETY: `siginfo_t` is plain data, and `bytes` holds exactly
@@ -6058,7 +6059,7 @@ pub(crate) fn signalfd_mask(pid: i32, fd: i32) -> Option<u64> {
     if crate::syscalls::host_signal_state_reads_refused() {
         return None;
     }
-    let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).ok()?;
+    let info = crate::host_fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).ok()?;
     info.lines()
         .find_map(|line| line.strip_prefix("sigmask:"))
         .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
@@ -6944,7 +6945,7 @@ fn refused_send_siginfo<T: RecordOrReplay, G: Guest<Detcore<T>>>(
         if start.checked_add(len).is_none() {
             return RefusedSendSiginfo::Errno(Errno::EFAULT);
         }
-        let Ok(smaps) = std::fs::read_to_string(format!("/proc/{tid}/smaps")) else {
+        let Ok(smaps) = crate::host_fs::read_to_string(format!("/proc/{tid}/smaps")) else {
             return RefusedSendSiginfo::Unverifiable;
         };
         match first_user_unreadable(&parse_smaps(&smaps), start, len) {
@@ -7299,7 +7300,7 @@ pub(crate) fn user_copy_faults(tid: i32, start: usize, len: usize) -> Option<boo
     if start.checked_add(len).is_none() {
         return Some(true);
     }
-    let smaps = std::fs::read_to_string(format!("/proc/{tid}/smaps")).ok()?;
+    let smaps = crate::host_fs::read_to_string(format!("/proc/{tid}/smaps")).ok()?;
     Some(matches!(
         first_user_unreadable(&parse_smaps(&smaps), start, len),
         Some(Unreadable::NoPermission)
@@ -7328,7 +7329,7 @@ pub(crate) fn user_copy_out_faults(tid: i32, start: usize, len: usize) -> Option
     if start.checked_add(len).is_none() {
         return Some(true);
     }
-    let smaps = std::fs::read_to_string(format!("/proc/{tid}/smaps")).ok()?;
+    let smaps = crate::host_fs::read_to_string(format!("/proc/{tid}/smaps")).ok()?;
     Some(user_unwritable(&parse_smaps(&smaps), start, len))
 }
 

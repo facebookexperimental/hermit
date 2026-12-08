@@ -7,7 +7,6 @@
  */
 
 use std::fmt;
-use std::fs;
 use std::io;
 use std::ops;
 use std::path::Path;
@@ -54,7 +53,7 @@ impl Digest {
 
     /// Computes the digest by reading the file at the given path.
     pub fn digest_path<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        Self::digest_reader(fs::File::open(path)?)
+        Self::digest_reader(crate::host_fs::open_read(path)?)
     }
 }
 

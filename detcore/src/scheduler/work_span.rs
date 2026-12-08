@@ -1082,7 +1082,7 @@ impl Scheduler {
             return;
         };
         let json = serde_json::to_string_pretty(&report).expect("the report serializes");
-        if let Err(err) = std::fs::write(path, json + "\n") {
+        if let Err(err) = crate::host_fs::write(path, json + "\n") {
             tracing::warn!(
                 "[work-span] cannot write the report to {}: {err}",
                 path.display()

@@ -16381,12 +16381,15 @@ fn run_ptrace_pivot_root_moves_a_sibling_working_directory() {
 
 /// tests/c/pivot_root_without_proc.c: pivot_root into a root with no /proc,
 /// then getcwd and chdir, a link that follows a symbolic link, a pipe, an
-/// epoll and an exec of a program in the new root. On KVM each of these went
-/// through the supervisor's own /proc (descriptor links, a magic-link
-/// `linkat`, the loader's executable path) or read a host setting from it at
-/// first use (Detcore's pipe floor), and failed once the task's root had no
-/// /proc; they now go through handles opened before any pivot. Linux's lines
-/// on each backend, at L2.
+/// epoll, a bind of a TCP socket to an ephemeral port and an exec of a program
+/// in the new root. On KVM each of these went through the supervisor's own
+/// /proc (descriptor links, a magic-link `linkat`, the loader's executable
+/// path) or read a host setting from it at first use (Detcore's pipe floor,
+/// and its `ip_local_port_range` for the bind, where the read failed and the
+/// tool panicked), and failed once the task's root had no /proc. They now go
+/// through handles opened before any pivot: LinuxEmu's `/proc` handle, and
+/// Detcore's host root (`crate::host_fs`), from which every host path Detcore
+/// reads is looked up. Linux's lines on each backend, at L2.
 fn run_guest_pivot_root_into_a_root_without_proc(backend: &str) {
     let guest = pivot_root_without_proc_guest()
         .to_str()
@@ -16398,7 +16401,7 @@ fn run_guest_pivot_root_into_a_root_without_proc(backend: &str) {
     assert_eq!(
         run_l2_shell_script(backend, &script),
         "proc: absent\ncwd: /\nsub: /sub\nlink: 0 data\npipe: hi\nepoll: 0\n\
-         after exec: cwd=/\nrc=0\n",
+         bind: 0 assigned\nafter exec: cwd=/\nrc=0\n",
         "{backend}"
     );
 }

@@ -386,7 +386,7 @@ async fn hold(point: &str, release: &Path, each: bool) {
 /// any reason but the release being absent fails the visit, naming the point.
 fn released(point: &str, release: &Path, each: bool) -> bool {
     if !each {
-        return release.exists();
+        return crate::host_fs::try_exists(release).unwrap_or(false);
     }
     static CONSUMED: AtomicU64 = AtomicU64::new(0);
     let consumed = release.with_file_name(format!(
@@ -394,7 +394,7 @@ fn released(point: &str, release: &Path, each: bool) -> bool {
         std::process::id(),
         CONSUMED.fetch_add(1, Ordering::Relaxed)
     ));
-    match std::fs::rename(release, &consumed) {
+    match crate::host_fs::rename(release, &consumed) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => panic!(
@@ -438,8 +438,10 @@ fn launcher_hold_dir() -> Option<&'static Path> {
 /// Whether `hold_dir` holds [`LAUNCHER_HOLD_MARKER`], which arms
 /// [`delay_in_launcher`].
 fn armed_by(hold_dir: Option<&Path>) -> bool {
-    hold_dir
-        .is_some_and(|dir| !dir.as_os_str().is_empty() && dir.join(LAUNCHER_HOLD_MARKER).exists())
+    hold_dir.is_some_and(|dir| {
+        !dir.as_os_str().is_empty()
+            && crate::host_fs::try_exists(dir.join(LAUNCHER_HOLD_MARKER)).unwrap_or(false)
+    })
 }
 
 /// A [`delay_in_launcher`] visit, armed by `hold_dir`: unless armed, it

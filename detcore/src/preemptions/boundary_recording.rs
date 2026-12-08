@@ -10,7 +10,6 @@
 //! The scheduler consumes the complete stream; legacy editors must refuse it.
 //! History-only replay and read-only inspection never rewrite that stream.
 
-use std::fs::File;
 use std::io::Cursor;
 use std::io::Read;
 use std::io::Seek;
@@ -500,7 +499,7 @@ pub(super) fn read_settings<T: serde::de::DeserializeOwned>(path: &Path) -> Resu
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?,
         )?)
     }
-    let mut file = File::open(path)
+    let mut file = crate::host_fs::open_read(path)
         .map_err(|e| format!("cannot read preemption record {}: {}", path.display(), e))?;
     let rewindable = file
         .stream_position()
@@ -896,7 +895,8 @@ impl Recording {
 
     /// Read a complete recording, preserving errors as failures.
     pub fn read(path: &Path) -> anyhow::Result<Self> {
-        let mut file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut file = crate::host_fs::open_read(path)
+            .with_context(|| format!("reading {}", path.display()))?;
         let rewindable = file
             .stream_position()
             .and_then(|start| file.seek(SeekFrom::Start(start)))
