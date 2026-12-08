@@ -9621,6 +9621,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         // `/proc/self/fd` otherwise. CLOSE_RANGE_UNSHARE stays a
         // feature-absence ENOSYS: Detcore would have to split the table.
         const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-s2): close_range with
+        // CLOSE_RANGE_CLOEXEC, performed by the kernel, records followed.
         if flags == CLOSE_RANGE_CLOEXEC {
             let result = self.record_or_replay(guest, call).await;
             if result.is_ok() {
@@ -16192,6 +16195,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             // itself is the kernel's, as for POSIX locks.
             F_OFD_SETLK(_) | F_OFD_SETLKW(_) => {
                 let result = match call.cmd() {
+                    // AUTONOMOUS-BOT-IMPLEMENTED
                     F_OFD_SETLKW(lock) if self.cfg.sequentialize_threads => {
                         self.wait_for_record_lock(guest, call, F_OFD_SETLK(lock))
                             .await?
@@ -16262,6 +16266,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             // A waiting record lock, where the guest's threads are
             // sequentialized (`Self::wait_for_record_lock`).
+            // AUTONOMOUS-BOT-IMPLEMENTED
             F_SETLKW(lock) if self.cfg.sequentialize_threads => Ok(self
                 .wait_for_record_lock(guest, call, F_SETLK(lock))
                 .await?),
@@ -16292,6 +16297,15 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// Linux's deadlock detection for a waiting lock (`EDEADLK`, which needs
     /// the waiter queued in the kernel) is not made: a guest that deadlocks on
     /// record locks waits as Linux's undetected cycles do.
+    ///
+    /// Not reproduced: `EDEADLK` for a waiting lock that would close a cycle,
+    /// and `EINTR` for a signal that arrives during the wait (the signal is
+    /// handled once the lock is taken). The sleep is the scheduler's ordinary
+    /// `SleepUntil` request, as a timed `poll` makes it: only the waiting
+    /// thread's virtual time advances, by the backoff, and no clock is
+    /// coarsened or reset.
+    // TODO-HUMAN-REVIEW(nested-containers-s2): polling a waiting record lock
+    // with virtual-clock backoff in place of a kernel wait.
     async fn wait_for_record_lock<G: Guest<Self>>(
         &self,
         guest: &mut G,

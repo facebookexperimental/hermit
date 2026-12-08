@@ -148,6 +148,9 @@ fn validate_resource_limit_mutation(
     }
     // CORE is virtual compatibility state too: changing it cannot enable host
     // core dumps, while Linux sanitizers routinely lower its soft limit.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-s2): RLIMIT_NPROC kept virtual;
+    // Linux's enforcement (EAGAIN from fork past the limit) not reproduced.
     // NPROC likewise: container runtimes set it for every container (podman's
     // rootful default is 1048576 for both limits, which crun applies with
     // setrlimit), and the virtual limit starts unlimited. The kernel's own
