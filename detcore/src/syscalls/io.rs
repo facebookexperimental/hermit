@@ -5096,6 +5096,15 @@ impl<T: RecordOrReplay> Detcore<T> {
                 return refusal;
             }
         }
+        if self.netlink_route_fd(guest, call.fd()) {
+            let datagrams = Self::msg_iov_datagrams(guest, &headers)?;
+            if let Some(refusal) = self
+                .link_creation_refusal(guest, call.fd(), Sysno::sendmsg, &datagrams)
+                .await
+            {
+                return refusal;
+            }
+        }
         // The placeholder descriptions it sends, counted in flight, and what
         // each attempt checks again, or its refusal by name
         // (`Detcore::inspect_placeholder_send`).
@@ -5882,6 +5891,15 @@ impl<T: RecordOrReplay> Detcore<T> {
                 return refusal;
             }
         }
+        if self.netlink_route_fd(guest, call.sockfd()) {
+            let datagrams = Self::msg_iov_datagrams(guest, &headers)?;
+            if let Some(refusal) = self
+                .link_creation_refusal(guest, call.sockfd(), Sysno::sendmmsg, &datagrams)
+                .await
+            {
+                return refusal;
+            }
+        }
         // A placeholder sent in a batch is refused by name: which of its
         // messages the batch sent is not known (`descriptor_directory`). Each
         // attempt checks again that the batch passes none.
@@ -6234,6 +6252,16 @@ impl<T: RecordOrReplay> Detcore<T> {
             .unwrap_or(false)
     }
 
+    /// Whether this descriptor is a `NETLINK_ROUTE` socket, whatever the
+    /// metadata mode: the flag also drives the refusal of link creation
+    /// (`Self::link_creation_refusal`).
+    pub(crate) fn netlink_route_fd<G: Guest<Self>>(&self, guest: &mut G, fd: RawFd) -> bool {
+        guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.is_netlink_route())
+            .unwrap_or(false)
+    }
+
     /// Whether this descriptor is a `NETLINK_AUDIT` socket. Unlike the reply
     /// predicate above this is not gated on `virtualize_metadata`: the flag
     /// also drives write containment (audit writes address the *host* audit
@@ -6375,6 +6403,93 @@ impl<T: RecordOrReplay> Detcore<T> {
                  audit subsystem; audit writes are refused by name, not forwarded"
             ),
         ))
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-X2): link creation refused by name.
+    /// Refuse, by name, an outgoing `NETLINK_ROUTE` datagram that creates a
+    /// network link (`crate::netlink_route::link_creation_kind`): the kernel
+    /// would give the new link a random hardware address, and the IPv6
+    /// link-local address derived from it, on every path a guest reads a link
+    /// by, which Detcore does not determinize. Through the
+    /// unsupported-operation policy: a fail-closed run stops with the reason;
+    /// with `--allow-unsupported-syscalls` the guest receives `EOPNOTSUPP`,
+    /// what Linux answers for a link kind it does not support (as the send's
+    /// own errno, where Linux would ack with `NLMSG_ERROR`). Every other
+    /// descriptor, and a route request that creates no link (`ip link set lo
+    /// up`, address and route changes, dumps), returns `None` and proceeds.
+    /// `datagrams` is one segment list per datagram, each classified on its
+    /// own, as the kernel parses each skb on its own. A datagram larger than
+    /// the inspection limit is refused by name as unclassifiable. Read at
+    /// handler entry, as the audit classification is, with its residuals.
+    pub(crate) async fn link_creation_refusal<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+        sysno: Sysno,
+        datagrams: &[Vec<(usize, usize)>],
+    ) -> Option<Result<i64, Error>> {
+        if !guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.is_netlink_route())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        const ROUTE_SEND_INSPECT_LIMIT: usize = 64 * 1024;
+        for segments in datagrams {
+            let total: usize = segments
+                .iter()
+                .fold(0usize, |total, &(_, len)| total.saturating_add(len));
+            let reason = if total > ROUTE_SEND_INSPECT_LIMIT {
+                format!(
+                    "{sysno}: a NETLINK_ROUTE datagram of {total} bytes exceeds the \
+                     {ROUTE_SEND_INSPECT_LIMIT}-byte inspection limit, so Hermit cannot tell \
+                     whether it creates a network link (named refusal)"
+                )
+            } else {
+                let mut bytes = Vec::with_capacity(total);
+                for &(base, len) in segments {
+                    if base == 0 || len == 0 {
+                        continue;
+                    }
+                    let Some(address) = AddrMut::<u8>::from_raw(base) else {
+                        return Some(Err(Errno::EFAULT.into()));
+                    };
+                    let mut segment = vec![0u8; len];
+                    if let Err(error) = guest.memory().read_exact(address, &mut segment) {
+                        return Some(Err(error.into()));
+                    }
+                    bytes.extend_from_slice(&segment);
+                }
+                // A datagram that creates no link lets the next one be asked.
+                let Some(kind) = crate::netlink_route::link_creation_kind(&bytes) else {
+                    continue;
+                };
+                format!(
+                    "{sysno}: creating a network link (kind {}) is not supported: the kernel \
+                     would give it a random hardware address, and IPv6 link-local addresses \
+                     derived from it, which Hermit does not determinize (named refusal; with \
+                     --allow-unsupported-syscalls the guest receives EOPNOTSUPP)",
+                    String::from_utf8_lossy(&kind).escape_default()
+                )
+            };
+            let dettid = guest.thread_state().dettid;
+            crate::syscalls::helpers::report_refusal_reason(
+                self.cfg.panic_on_unsupported_syscalls,
+                &format!("[dtid {dettid}] {reason}"),
+            );
+            return Some(
+                self.refuse_unserviceable_operation_because(
+                    guest,
+                    sysno,
+                    Errno::EOPNOTSUPP,
+                    &reason,
+                )
+                .await,
+            );
+        }
+        None
     }
 
     /// An audit-write refusal: named in the log, `EPERM` to the guest in

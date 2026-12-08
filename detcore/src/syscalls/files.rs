@@ -13711,6 +13711,17 @@ impl<T: RecordOrReplay> Detcore<T> {
         ) {
             return refusal;
         }
+        if let Some(refusal) = self
+            .link_creation_refusal(
+                guest,
+                call.fd(),
+                Sysno::write,
+                &[vec![(call.buf().map_or(0, |buf| buf.as_raw()), call.len())]],
+            )
+            .await
+        {
+            return refusal;
+        }
 
         if call.len() > 0 {
             self.fifo_polls_if_a_guest_holds_its_peer(guest, call.fd(), FifoPeer::Reader)
@@ -13950,6 +13961,19 @@ impl<T: RecordOrReplay> Detcore<T> {
             )?;
             if let Some(refusal) =
                 self.audit_write_refusal(guest, call.fd(), Sysno::writev, &[segments])
+            {
+                return refusal;
+            }
+        }
+        if self.netlink_route_fd(guest, call.fd()) {
+            let segments = Self::read_iov_segments(
+                guest,
+                call.iov().map(|iov| iov.as_raw()).unwrap_or(0),
+                call.len(),
+            )?;
+            if let Some(refusal) = self
+                .link_creation_refusal(guest, call.fd(), Sysno::writev, &[segments])
+                .await
             {
                 return refusal;
             }
@@ -18214,6 +18238,32 @@ impl<T: RecordOrReplay> Detcore<T> {
         if let Some((arming, owner)) = self.ioctl_producer_arming(guest, call) {
             self.refuse_host_timed_producer(guest, fd, arming, owner)
                 .await?;
+        }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-X2): bridge creation refused by
+        // name, as rtnetlink link creation is (`Detcore::link_creation_refusal`):
+        // the kernel gives a new bridge a random hardware address.
+        const SIOCBRADDBR: u32 = 0x89a0;
+        if command == SIOCBRADDBR {
+            let reason = format!(
+                "ioctl(SIOCBRADDBR) on fd {fd}: creating a network bridge is not supported: the \
+                 kernel would give it a random hardware address, which Hermit does not \
+                 determinize (named refusal; with --allow-unsupported-syscalls the guest \
+                 receives EOPNOTSUPP)"
+            );
+            let dettid = guest.thread_state().dettid;
+            crate::syscalls::helpers::report_refusal_reason(
+                self.cfg.panic_on_unsupported_syscalls,
+                &format!("[dtid {dettid}] {reason}"),
+            );
+            return self
+                .refuse_unserviceable_operation_because(
+                    guest,
+                    syscalls::Sysno::ioctl,
+                    Errno::EOPNOTSUPP,
+                    &reason,
+                )
+                .await;
         }
         // Before anything else, so a refused call has no other effect.
         let (call, _owner_copy) = self.screen_ioctl_owner(guest, call).await?;
