@@ -4014,7 +4014,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     ///   placeholder_flock`), as each is its own inode on Linux;
     /// - `fchmod` and the path-less `fchmodat2`: `EPERM`; `fchown` and the
     ///   path-less `fchownat`: 0, Detcore's virtual root's answer
-    ///   (`handle_ownership_change_noop`) with no change to report;
+    ///   (`handle_ownership_change`) with no change to report;
     /// - the `f*xattr` calls: procfs's answers (no attribute handlers);
     /// - `ftruncate`: a negative length's `EINVAL`, then `EINVAL` (not a
     ///   regular file); `fallocate`: `vfs_fallocate`'s checks, then `EBADF`;

@@ -7907,7 +7907,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             PathCall::Fchmodat => (a0, a1, 0, PathRequest::Chmod { flags: 0 }, 0),
             PathCall::Fchmodat2 => (a0, a1, a3, PathRequest::Chmod { flags: a3 }, 0),
             // Ownership changes keep Detcore's policy for every file
-            // (`handle_ownership_change_noop`).
+            // (`handle_ownership_change`).
             PathCall::Truncate => (at, a0, 0, PathRequest::Truncate { length: a1 as i64 }, 0),
             PathCall::Utimensat => {
                 // Unreadable times are the kernel's EFAULT to report.

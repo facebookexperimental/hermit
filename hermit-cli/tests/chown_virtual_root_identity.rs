@@ -206,3 +206,82 @@ fn chown_family_keeps_virtual_root_identity_and_real_errors() {
 fn chown_family_keeps_virtual_root_identity_without_a_user_namespace() {
     run_guest("no-namespace", false, &["--no-namespace"]);
 }
+
+const TABLE_SUCCESS_MARKER: &str = "chown-ownership-table-ok";
+
+static TABLE_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// The guest for Detcore's ownership table, `tests/c/chown_ownership_table.c`.
+fn table_guest() -> &'static Path {
+    TABLE_GUEST
+        .get_or_init(|| {
+            let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("hermit-cli should be inside the repository");
+            let build_root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("chown-ownership-table-{}", std::process::id()));
+            fs::create_dir_all(&build_root).expect("failed to create build directory");
+            let output = build_root.join("chown_ownership_table");
+            let mut command = Command::new("cc");
+            command
+                .args([
+                    "-std=c11",
+                    "-O2",
+                    "-g",
+                    "-D_GNU_SOURCE",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                ])
+                .arg(repository.join("tests/c/chown_ownership_table.c"))
+                .arg("-o")
+                .arg(&output);
+            let status = command
+                .status()
+                .expect("failed to run cc to build chown_ownership_table guest");
+            assert!(status.success(), "guest compilation failed: {command:?}");
+            output
+        })
+        .as_path()
+}
+
+/// Detcore's ownership table (step M8 of the guest-mounts design). With
+/// virtual metadata, Hermit's default, the ids the chown family names are
+/// what a later `stat`, `fstat`, `lstat` and `statx` show, though the
+/// one-id container cannot store them on the host: hard links share them,
+/// `lchown` and `AT_SYMLINK_NOFOLLOW` change the link, `AT_EMPTY_PATH`
+/// names the descriptor, an unlinked file keeps its owner through a
+/// descriptor while a new file does not inherit it, and the kernel still
+/// clears the set-id bits. The guest's expectations are Linux's in a user
+/// namespace mapping a full subordinate id range. The guest works in its
+/// own private `/tmp`, so this case needs no scratch directory of its own.
+#[test]
+fn chown_family_owners_reach_stat_through_detcores_table() {
+    let mut command = Command::new("timeout");
+    command
+        .arg("--kill-after=2s")
+        .arg(format!("{TIMEOUT_SECONDS}s"))
+        .arg(hermit_test::hermit_binary())
+        .args([
+            "run",
+            "--base-env=minimal",
+            // As in `run_guest`: the one CPU profile admitted without CPUID
+            // virtualization.
+            "--no-virtualize-cpuid",
+            "--cpu-profile=x86-64-v2",
+            "--strict",
+            "--",
+        ])
+        .arg(table_guest())
+        .current_dir(scratch("table"));
+    hermit_test::configure_guest_execution(&mut command);
+    let rendered = format!("{command:?}");
+    let output = hermit_test::hermit_output(&rendered, &mut command);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success() && stdout.contains(TABLE_SUCCESS_MARKER),
+        "ownership table contract violated: {rendered}\nstatus: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status,
+    );
+}
