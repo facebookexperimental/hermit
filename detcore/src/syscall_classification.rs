@@ -3163,9 +3163,15 @@ mod tests {
 
     #[test]
     fn mount_ns_admin_syscalls_are_determinized_and_consistent() {
-        // Every syscall in the deterministic mount/namespace EPERM-refusal set
-        // must classify as Determinized, and the helper used by the dispatcher
-        // must agree exactly with that classification across the pinned table.
+        // Every syscall in the mount/namespace administration set must
+        // classify as Determinized: Detcore answers each itself and never
+        // passes one through. The mount model performs mount, umount2,
+        // pivot_root and unshare(CLONE_NEWNS) (`syscalls::guest_mounts`,
+        // dispatched before this set's refusal arm), and
+        // `syscalls::unshare_namespaces` performs the other namespace
+        // unshares it models; the rest are refused by name or answered
+        // ENOSYS. The helper the dispatcher uses must agree exactly with that
+        // classification across the pinned table.
         let refused = [
             Sysno::mount,
             Sysno::umount2,

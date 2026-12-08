@@ -1819,15 +1819,15 @@ mod event_tests {
     /// kernel/fork.c:3116 in v7.1.3), so a bit no unshare flag uses is
     /// `EINVAL` whatever else the mask asks, and a mask of nothing succeeds.
     /// Of the valid flags, the ones whose unshare is not performed meet a
-    /// refusal, `EPERM`, before anything reaches the host: the mount
-    /// namespace's (still refused here), the time namespace's (refused by
-    /// name; this fixture allows unsupported operations, so the refusal is
-    /// the errno), and the flags that unshare no namespace. This fixture
-    /// panics on an injected `unshare`, so none of these is performed. The
-    /// user, UTS, IPC, PID, cgroup and network namespaces' unshare is
-    /// performed (`syscalls::unshare_namespaces`) and is not asked here,
-    /// except with an invalid bit, which is refused before anything is
-    /// injected.
+    /// refusal, `EPERM`, before anything reaches the host: the time
+    /// namespace's (refused by name; this fixture allows unsupported
+    /// operations, so the refusal is the errno), and the flags that unshare
+    /// no namespace. This fixture panics on an injected `unshare`, so none of
+    /// these is performed. The mount namespace's unshare is performed by the
+    /// mount model (`syscalls::guest_mounts`), and the user, UTS, IPC, PID,
+    /// cgroup and network namespaces' by `syscalls::unshare_namespaces`;
+    /// neither is asked here, except with an invalid bit, which is refused
+    /// before anything is injected.
     #[tokio::test(flavor = "current_thread")]
     async fn unshare_validates_its_flags_before_the_namespace_refusal() {
         for (flags, expected) in [
@@ -1837,9 +1837,13 @@ mod event_tests {
             (1 << 32, Err(Errno::EINVAL)),     // above every clone flag unshare takes
             (0x1000_0001, Err(Errno::EINVAL)), // CLONE_NEWUSER and bit 0
             // CLONE_NEWNS with bit 0: validated before the mount model is
-            // consulted or anything is injected. (CLONE_NEWNS alone is no
-            // longer refused: the mount model performs it, which this event
-            // guest cannot; the e2e and L2 runs cover it.)
+            // consulted or anything is injected. (CLONE_NEWNS alone is
+            // performed by the mount model, which this event guest cannot
+            // do. A real guest's unshare(CLONE_NEWNS) is covered by
+            // hermit-cli's guest_mount_namespace test, and the rr_suite test
+            // rr_unshare reaches it too; the model's own decisions are
+            // covered by detcore's guest_mounts unit tests and
+            // linux-ns-model's tests.)
             (0x0002_0001, Err(Errno::EINVAL)),
             (0x0010_0000, Err(Errno::EPERM)), // UNSHARE_EMPTY_MNTNS
             // CLONE_NEWNET with bit 0: validated before anything is injected.
