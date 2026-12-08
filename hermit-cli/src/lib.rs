@@ -1224,6 +1224,30 @@ fn validate_preload_constructor_library(
 /// (`libdetcore_liteinst.so`) explicitly.
 pub const LITEINST_TOOL_RUNTIME_ENV: &str = "HERMIT_LITEINST_TOOL_RUNTIME";
 
+/// Runs an in-guest LiteInst launch, with its exec route armed on the
+/// `in-guest-trap` route (attach-around-exec,
+/// `reverie_liteinst::RearmPlan::Preload`): a guest process that executes a
+/// new image is held by the launcher through the exec, and the new image's
+/// runtime starts from the gate page and the Detcore state the old image
+/// handed it, so the process stays one Detcore process. `--backend=liteinst`
+/// keeps its exec refusal (decision DR-6). Detcore learns of the route only
+/// through `Guest::exec_handoff_supported`. WIP, Stage 1 round 1.
+#[cfg(feature = "liteinst")]
+async fn with_in_guest_exec_route<F: std::future::Future>(
+    backend: Backend,
+    future: F,
+) -> F::Output {
+    if backend == Backend::InGuestTrap {
+        reverie_liteinst::LiteinstBackend::with_exec_attach(
+            reverie_liteinst::RearmPlan::Preload,
+            future,
+        )
+        .await
+    } else {
+        future.await
+    }
+}
+
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(PR-3635): Review in-guest Detcore runtime discovery.
 /// Returns the in-guest Detcore preload: the one [`LITEINST_TOOL_RUNTIME_ENV`]
@@ -4593,33 +4617,38 @@ async fn dispatch_backend(
             let preload = liteinst_tool_runtime_library_path()?;
             let exits = std::sync::Arc::new(in_guest_exits::InGuestExitAdmission::default());
             let (exit_status, mut global_state, dispatch_stats, process_reports) =
-                reverie_liteinst::LiteinstBackend::with_connection_admission(
-                    exits.clone(),
-                    async {
-                        if stats_request.is_enabled() {
-                            let (exit_status, global_state, source) =
-                                reverie_liteinst::LiteinstBackend::run_with_preload_data_and_stats::<
-                                    Detcore,
-                                >(command, config, preload, tool_data)
-                                .await?;
-                            let dispatch_stats =
-                                backend_stats::report(backend, stats_request, &source);
-                            let process_reports = source.snapshot().process_reports();
-                            Ok::<_, reverie::Error>((
-                                exit_status,
-                                global_state,
-                                dispatch_stats,
-                                process_reports,
-                            ))
-                        } else {
-                            let (exit_status, global_state) =
-                                reverie_liteinst::LiteinstBackend::run_with_preload_data::<Detcore>(
-                                    command, config, preload, tool_data,
-                                )
-                                .await?;
-                            Ok((exit_status, global_state, None, 0))
-                        }
-                    },
+                with_in_guest_exec_route(
+                    backend,
+                    reverie_liteinst::LiteinstBackend::with_connection_admission(
+                        exits.clone(),
+                        async {
+                            if stats_request.is_enabled() {
+                                let (exit_status, global_state, source) =
+                                    reverie_liteinst::LiteinstBackend::run_with_preload_data_and_stats::<
+                                        Detcore,
+                                    >(command, config, preload, tool_data)
+                                    .await?;
+                                let dispatch_stats =
+                                    backend_stats::report(backend, stats_request, &source);
+                                let process_reports = source.snapshot().process_reports();
+                                Ok::<_, reverie::Error>((
+                                    exit_status,
+                                    global_state,
+                                    dispatch_stats,
+                                    process_reports,
+                                ))
+                            } else {
+                                let (exit_status, global_state) =
+                                    reverie_liteinst::LiteinstBackend::run_with_preload_data::<
+                                        Detcore,
+                                    >(
+                                        command, config, preload, tool_data
+                                    )
+                                    .await?;
+                                Ok((exit_status, global_state, None, 0))
+                            }
+                        },
+                    ),
                 )
                 .await
                 .inspect_err(|error| exits.fail_launch(error))
@@ -4997,25 +5026,34 @@ async fn dispatch_output_backend(
             let preload = liteinst_tool_runtime_library_path()?;
             let exits = std::sync::Arc::new(in_guest_exits::InGuestExitAdmission::default());
             let (output, mut global_state, dispatch_stats, process_reports) =
-                reverie_liteinst::LiteinstBackend::with_connection_admission(exits.clone(), async {
-                    if stats_request.is_enabled() {
-                        let (output, global_state, source) =
-                            reverie_liteinst::LiteinstBackend::run_with_output_and_preload_data_and_stats::<
-                                Detcore,
-                            >(command, config, preload, tool_data)
-                            .await?;
-                        let dispatch_stats = backend_stats::report(backend, stats_request, &source);
-                        let process_reports = source.snapshot().process_reports();
-                        Ok::<_, reverie::Error>((output, global_state, dispatch_stats, process_reports))
-                    } else {
-                        let (output, global_state) =
-                            reverie_liteinst::LiteinstBackend::run_with_output_and_preload_data::<
-                                Detcore,
-                            >(command, config, preload, tool_data)
-                            .await?;
-                        Ok((output, global_state, None, 0))
-                    }
-                })
+                with_in_guest_exec_route(backend, reverie_liteinst::LiteinstBackend::with_connection_admission(
+                    exits.clone(),
+                    async {
+                        if stats_request.is_enabled() {
+                            let (output, global_state, source) =
+                                reverie_liteinst::LiteinstBackend::run_with_output_and_preload_data_and_stats::<
+                                    Detcore,
+                                >(command, config, preload, tool_data)
+                                .await?;
+                            let dispatch_stats =
+                                backend_stats::report(backend, stats_request, &source);
+                            let process_reports = source.snapshot().process_reports();
+                            Ok::<_, reverie::Error>((
+                                output,
+                                global_state,
+                                dispatch_stats,
+                                process_reports,
+                            ))
+                        } else {
+                            let (output, global_state) =
+                                reverie_liteinst::LiteinstBackend::run_with_output_and_preload_data::<
+                                    Detcore,
+                                >(command, config, preload, tool_data)
+                                .await?;
+                            Ok((output, global_state, None, 0))
+                        }
+                    },
+                ))
                 .await
                 .inspect_err(|error| exits.fail_launch(error))
                 // A standard descriptor the guest's own check refused
