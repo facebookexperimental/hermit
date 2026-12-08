@@ -885,6 +885,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                     crate::tool_global::mark_pivoted_root(guest).await;
                 }
+                // AUTONOMOUS-BOT-IMPLEMENTED
                 if result.is_ok()
                     && let Some(workdir) = overlay_workdir
                 {
@@ -968,6 +969,8 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// kernel could have given; the sequence starts high so that the host's
     /// counter, which an overlay reusing the directory would draw from, does
     /// not meet it. A step that fails leaves the remaining names as they are.
+    // TODO-HUMAN-REVIEW(nested-containers-s2): overlayfs temporary names in
+    // an unmounted overlay's work directory renamed to run-local ones.
     async fn present_overlay_temp_names<G: Guest<Self>>(
         &self,
         guest: &mut G,
