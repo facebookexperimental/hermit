@@ -16008,6 +16008,141 @@ fn overlay_temporary_names_are_presented_when_the_superblock_is_released() {
     }
 }
 
+/// A guest's own mount namespace through the mount model at L2 (plan
+/// 2026-11-19-hermit-guest-mounts, step M4c), on `backend`: in `unshare -m`,
+/// a private tree, a bind read through, a tmpfs shown in the guest's
+/// mountinfo and then lazily unmounted, and `pivot_root` into a bind of a
+/// directory, after which the shell that ran `pivot_root` reads that
+/// directory's file at `/`; the process outside the namespace still sees the
+/// file at its old path. Every call goes through the model's admission, the
+/// performed call and the commit against the table read back with listmount
+/// and statmount; on KVM the Linux provider performs them in the task's own
+/// host-thread namespace (reverie-linuxemu's mount_ns). Linux's lines on
+/// each backend, at bitwise parity with INFO messages compared.
+fn run_guest_mount_namespace_steps(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        set -e
+        mkdir -p /tmp/mns/a /tmp/mns/b /tmp/mns/c
+        echo hello > /tmp/mns/a/file
+        unshare -m sh -c '
+            set -e
+            mount --make-rprivate /
+            mount --bind /tmp/mns/a /tmp/mns/b
+            echo "bind: $(cat /tmp/mns/b/file)"
+            mount -t tmpfs mns /tmp/mns/c
+            echo "tmpfs: $(grep " /tmp/mns/c " /proc/self/mountinfo | cut -d" " -f5,8,9)"
+            umount -l /tmp/mns/c
+            echo "detached: $(grep -c " /tmp/mns/c " /proc/self/mountinfo || true)"
+            mount --rbind /tmp/mns/a /tmp/mns/a
+            mkdir -p /tmp/mns/a/old
+            cd /tmp/mns/a
+            pivot_root . old
+            cd /
+            read l < /file
+            echo "pivot_root: $l"
+        '
+        echo "outer: $(cat /tmp/mns/a/file)"
+    "#;
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        backend,
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        "/bin/sh",
+        "-c",
+        script,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(
+        stdout(&output),
+        "bind: hello\ntmpfs: /tmp/mns/c tmpfs mns\ndetached: 0\npivot_root: hello\nouter: hello\n",
+        "{backend}"
+    );
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{backend}: {verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "{backend}: no INFO messages compared: {verdict}"
+        );
+    }
+}
+
+#[test]
+fn run_kvm_guest_mount_namespace_steps_read_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_guest_mount_namespace_steps_read_as_on_ptrace") {
+        eprintln!("skipping the KVM guest mount namespace case: /dev/kvm is unavailable");
+        return;
+    }
+    run_guest_mount_namespace_steps("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_guest_mount_namespace_steps() {
+    run_guest_mount_namespace_steps("--backend=ptrace");
+}
+
+/// On KVM the run's first process runs on the thread that drives the run,
+/// whose mount namespace the supervisor uses, so its own
+/// `unshare(CLONE_NEWNS)` is refused by name (a process it starts may
+/// unshare, `run_kvm_guest_mount_namespace_steps_read_as_on_ptrace`); on
+/// ptrace, the reference, it succeeds as on Linux.
+#[test]
+fn run_kvm_the_first_process_unshare_of_its_mount_namespace_is_refused_by_name() {
+    if kvm_unavailable(
+        "run_kvm_the_first_process_unshare_of_its_mount_namespace_is_refused_by_name",
+    ) {
+        eprintln!("skipping the KVM first-process unshare case: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let args = |backend: &'static str| {
+        [
+            backend,
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--",
+            "/usr/bin/unshare",
+            "-m",
+            "/bin/true",
+        ]
+    };
+    let ptrace = args("--backend=ptrace");
+    assert_success(&hermit(&ptrace), &ptrace);
+    let args = args("--backend=kvm");
+    let output = hermit(&args);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{args:?}: {}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains(
+            "unshare(flags=CLONE_NEWNS): the Linux provider declines unshare: KVM: the run's \
+             first process runs on the thread that drives the run, whose mount namespace the \
+             supervisor uses, so it cannot unshare(CLONE_NEWNS); a process it starts can"
+        ),
+        "{}",
+        stderr(&output)
+    );
+}
+
 /// The mountpoints of `mountinfo`'s rows, in order.
 fn mountinfo_mountpoints(mountinfo: &str) -> Vec<String> {
     mountinfo

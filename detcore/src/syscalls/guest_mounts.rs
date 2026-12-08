@@ -745,12 +745,15 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// performer injects): refused by name through the same policy as every
     /// named refusal (the run stops; with `--allow-unsupported-syscalls` the
     /// guest gets `EPERM`), never Linux's answer and never a divergence. The
-    /// rule is about the provider's answer, not about a backend.
+    /// rule is about the provider's answer, not about a backend. `declined`
+    /// is the reason a provider that carries the call for other tasks gave
+    /// for declining it for this one, which the refusal names instead.
     async fn refuse_provider_unimplemented<G: Guest<Self>>(
         &self,
         guest: &mut G,
         call: Syscall,
         injected: &'static str,
+        declined: Option<&'static str>,
     ) -> Result<i64, Error> {
         let sysno = call.number();
         let (_, raw) = call.into_parts();
@@ -772,14 +775,16 @@ impl<T: RecordOrReplay> Detcore<T> {
             };
             crate::syscalls::namespace_refusal::describe_call(sysno, args, &mut string)
         };
-        crate::detlog!(
-            "[mounts] {} refused: the Linux provider beneath this backend does not implement {}",
-            sysno,
-            injected
-        );
+        let why = match declined {
+            Some(diagnostic) => format!("the Linux provider declines {injected}: {diagnostic}"),
+            None => {
+                format!("the Linux provider beneath this backend does not implement {injected}")
+            }
+        };
+        crate::detlog!("[mounts] {} refused: {}", sysno, why);
         let reason = format!(
-            "{described}: the Linux provider beneath this backend does not implement {injected} \
-             (named refusal; with --allow-unsupported-syscalls the guest receives EPERM)"
+            "{described}: {why} (named refusal; with --allow-unsupported-syscalls the guest \
+             receives EPERM)"
         );
         crate::syscalls::helpers::report_refusal_reason(
             self.cfg.panic_on_unsupported_syscalls,
@@ -850,7 +855,12 @@ impl<T: RecordOrReplay> Detcore<T> {
             Transition::Guest(result) => result,
             Transition::Refused(reason) => self.refuse_mount_by_name(guest, call, &reason).await,
             Transition::ProviderUnsupported(name) => {
-                self.refuse_provider_unimplemented(guest, call, name).await
+                self.refuse_provider_unimplemented(guest, call, name, None)
+                    .await
+            }
+            Transition::ProviderDeclined(name, diagnostic) => {
+                self.refuse_provider_unimplemented(guest, call, name, Some(diagnostic))
+                    .await
             }
             Transition::Diverged(what, detail) => {
                 self.mount_divergence(guest, sysno, what, &detail).await
@@ -1018,6 +1028,17 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
         // Perform: the guest's own call, as made.
         let result = guest.inject_with_retry(call).await;
+        // A provider that carries this call for other tasks but declines it
+        // for this one names why with a typed refusal, taken before another
+        // injection replaces it.
+        let declined = if result == Err(Errno::ENOSYS) {
+            guest
+                .take_unsupported_refusal()
+                .filter(|refusal| refusal.errno == Errno::ENOSYS)
+                .map(|refusal| refusal.diagnostic)
+        } else {
+            None
+        };
         // The superblocks the call shut down: the kernel did so before the
         // caller next returned to user space, which every injection does
         // first (`cleanup_mnt` from `task_work`, fs/namespace.c).
@@ -1029,7 +1050,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             None => ReleasedOverlays::default(),
         };
         if result == Err(Errno::ENOSYS) {
-            return Transition::ProviderUnsupported(call.number().name());
+            return match declined {
+                Some(diagnostic) => Transition::ProviderDeclined(call.number().name(), diagnostic),
+                None => Transition::ProviderUnsupported(call.number().name()),
+            };
         }
         let table = match self.read_table(guest, scratch, list_from).await {
             Ok(table) => table,
@@ -1859,6 +1883,10 @@ enum Transition {
     /// The Linux provider beneath the backend does not implement this
     /// injected call: a refusal by name.
     ProviderUnsupported(&'static str),
+    /// The Linux provider carries the guest's call for other tasks but
+    /// declined it for this one, for the reason its typed refusal gives
+    /// (`reverie::UnsupportedRefusal::diagnostic`): a refusal by name.
+    ProviderDeclined(&'static str, &'static str),
     /// A divergence or a performer failure after the call was performed:
     /// the run stops.
     Diverged(&'static str, String),
