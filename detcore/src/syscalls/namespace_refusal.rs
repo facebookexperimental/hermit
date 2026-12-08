@@ -287,6 +287,39 @@ impl<T: RecordOrReplay> Detcore<T> {
             .await
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-pidns): nested PID children on a
+    // backend that does not report namespace pids.
+    /// Refuse, by name, a `clone`, `clone3`, `fork` or `vfork` (`sysno`, with
+    /// `flags`) that would make a child below the container's PID namespace on
+    /// a backend that does not report a task's pid in each PID namespace
+    /// (`Guest::namespace_pids`), without which Detcore cannot record the
+    /// child's pids (`tool_global::reported_child_nspid`): the run stops with
+    /// the reason under the default fail-closed policy; with
+    /// `--allow-unsupported-syscalls` the reason is logged and the guest
+    /// receives `EPERM`. No task is created.
+    pub(crate) async fn refuse_unreported_nested_pid_child<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        flags: u64,
+    ) -> Result<i64, Error> {
+        let reason = format!(
+            "{sysno}(flags={}) would make a child below the container's PID namespace, and this \
+             backend does not report a task's pid in each PID namespace (Guest::namespace_pids), \
+             which recording the child's pids needs (named refusal; with \
+             --allow-unsupported-syscalls the guest receives EPERM)",
+            clone_flag_names(flags)
+        );
+        let dettid = guest.thread_state().dettid;
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!("[dtid {dettid}] {reason}"),
+        );
+        self.refuse_unserviceable_operation_because(guest, sysno, Errno::EPERM, &reason)
+            .await
+    }
+
     /// Refuse `call`, a namespace or mount operation Detcore does not model,
     /// by name: the run stops with the reason under the default fail-closed
     /// policy; with `--allow-unsupported-syscalls` the reason is logged and

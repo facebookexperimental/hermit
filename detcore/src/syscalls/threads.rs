@@ -2541,6 +2541,28 @@ impl<T: RecordOrReplay> Detcore<T> {
                 clone_family.child_tid(&guest.memory()),
             ),
         };
+        // A child below the container's PID namespace has its pid in each
+        // namespace recorded at its creation, from its backend's report
+        // (`Guest::namespace_pids`, `tool_global::reported_child_nspid`). A
+        // backend that does not report the fact cannot carry such a child,
+        // so the clone is refused by name before anything is made, rather
+        // than making a child whose pids nothing can translate. The caller's
+        // own report is the probe: a backend reports the fact for every live
+        // thread or for none.
+        let nested_child = {
+            let state = guest.thread_state();
+            flags.contains(CloneFlags::CLONE_NEWPID)
+                || state.nested_pid_namespace
+                || state.pid_for_children_unshared
+        };
+        if nested_child
+            && let Err(reverie::FactError::NotProvided) = guest.namespace_pids(guest.tid())
+        {
+            let sysno = Syscall::from(clone_family).number();
+            return self
+                .refuse_unreported_nested_pid_child(guest, sysno, flags.bits())
+                .await;
+        }
         // A new UTS namespace, which Detcore keeps itself (the bit is cleared
         // from the call it performs), needs CAP_SYS_ADMIN over the child's
         // user namespace (`copy_namespaces`): checked here where no other
