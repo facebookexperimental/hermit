@@ -16306,11 +16306,14 @@ impl<T: RecordOrReplay> Detcore<T> {
     ///
     /// A signal ends the wait with `ERESTARTSYS`, as Linux's
     /// `wait_event_interruptible` in `do_lock_file_wait` ends it, so a handler
-    /// makes the call fail with `EINTR`, or restart under `SA_RESTART`: after
-    /// each try that would wait, the thread's own pending signals are read in
-    /// its turn as an emulated `nanosleep` reads them before it parks
-    /// (`signal::sleep_signal` with `SleepCheck::BeforePark`), and one that is
-    /// unblocked and caught or acted on by default ends the wait.
+    /// makes the call fail with `EINTR`, or restart under `SA_RESTART`
+    /// ([`Self::record_lock_wait_interrupted`]).
+    /// The backoff sleep is the scheduler's interruptible sleep, the one an
+    /// emulated `nanosleep` parks in: a signal another guest thread sends, a
+    /// timer's, or the scheduler's own copy of a child's exit `SIGCHLD` ends
+    /// it in the sending turn, and the woken thread decides in its own turn,
+    /// as that `nanosleep` decides (`signal::sleep_signal` with
+    /// `SleepCheck::AfterWake`), so the wait ends when Linux's would.
     // TODO-HUMAN-REVIEW(nested-containers-s2): polling a waiting record lock
     // with virtual-clock backoff in place of a kernel wait.
     async fn wait_for_record_lock<G: Guest<Self>>(
@@ -16360,20 +16363,53 @@ impl<T: RecordOrReplay> Detcore<T> {
             if posix {
                 Box::pin(self.record_lock_deadlock_check(guest, call)).await?;
             }
-            if crate::syscalls::signal::sleep_signal(
-                guest,
-                crate::syscalls::signal::SleepCheck::BeforePark,
-                false,
-            )
-            .await?
-                == crate::syscalls::signal::SleepSignal::Pending
-            {
+            if Self::record_lock_wait_interrupted(guest, delay).await? {
                 return Err(Errno::ERESTARTSYS.into());
             }
-            let request = Self::sleep_request(guest, delay).await;
-            crate::tool_global::resource_request(guest, request).await;
             delay = (delay * 2).min(std::time::Duration::from_millis(100));
         }
+    }
+
+    /// The backoff sleep of a waiting record lock after a try that would
+    /// wait, `delay` of virtual time, and whether a signal ends the wait
+    /// (`wait_event_interruptible` in `do_lock_file_wait` returns
+    /// `-ERESTARTSYS` once a signal is pending that is unblocked and not
+    /// ignored, fs/locks.c). A signal already pending for the thread ends it
+    /// before it sleeps (`signal::sleep_signal` with
+    /// `SleepCheck::BeforePark`). The sleep is the scheduler's interruptible
+    /// one (`NANOSLEEP_FYI`, `scheduler::sleep_signal`): a cross-task signal,
+    /// a timer's signal at its due time, or the scheduler's own copy of a
+    /// child's exit `SIGCHLD` wakes it in the turn that sends it, and the
+    /// woken thread decides in its own turn as an emulated `nanosleep` does
+    /// (`SleepCheck::AfterWake`): a signal still pending for it, the
+    /// scheduler's held `SIGCHLD` it was woken for, or one it claimed, ends
+    /// the wait; a wake whose signal was taken back sleeps no more, and the
+    /// wait tries again.
+    async fn record_lock_wait_interrupted<G: Guest<Self>>(
+        guest: &mut G,
+        delay: std::time::Duration,
+    ) -> Result<bool, Error> {
+        use crate::syscalls::signal::SleepCheck;
+        use crate::syscalls::signal::SleepSignal;
+        use crate::syscalls::signal::sleep_signal;
+        if sleep_signal(guest, SleepCheck::BeforePark, false).await? == SleepSignal::Pending {
+            return Ok(true);
+        }
+        let mut request = Self::sleep_request(guest, delay).await;
+        request.fyi(crate::resources::NANOSLEEP_FYI);
+        let crate::tool_global::ResumeStatus::Signaled(signals) =
+            crate::tool_global::resource_request(guest, request).await
+        else {
+            return Ok(false);
+        };
+        // Taken at every wake, so a wake leaves nothing for a later sleep.
+        let _ = crate::tool_global::take_sleep_interruption(guest).await;
+        Ok(
+            match sleep_signal(guest, SleepCheck::AfterWake(signals), false).await? {
+                SleepSignal::Pending | SleepSignal::Held | SleepSignal::Claimed => true,
+                SleepSignal::None => false,
+            },
+        )
     }
 
     /// Linux's deadlock check (`posix_locks_deadlock`, fs/locks.c) for the

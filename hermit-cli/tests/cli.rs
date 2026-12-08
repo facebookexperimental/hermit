@@ -27964,10 +27964,14 @@ fn run_ptrace_a_child_exit_settles_before_its_sigchld() {
 /// the host teardown of every death the schedule fixed,
 /// `Detcore::record_lock_attempt`), a timer's SIGALRM ends a wait with EINTR
 /// when its handler lacks SA_RESTART, with SA_RESTART the wait restarts and
-/// takes the lock, and a waiter takes the lock of a holder its parent kills
-/// with SIGTERM (a delivered default-fatal signal) or SIGKILL. A strict
-/// verify run must reach bitwise parity with INFO messages compared and
-/// print what Linux prints.
+/// takes the lock, a waiter takes the lock of a holder its parent kills
+/// with SIGTERM (a delivered default-fatal signal) or SIGKILL, a child's
+/// exit SIGCHLD ends a wait whose SA_SIGINFO handler lacks SA_RESTART with
+/// EINTR and restarts one whose handler has it
+/// (`Detcore::record_lock_wait_interrupted`), and a timer's SIGALRM, and a
+/// SIGUSR1 another process sends, end a wait when they arrive rather than at
+/// a later retry. A strict verify run must reach bitwise parity with INFO
+/// messages compared and print what Linux prints.
 #[test]
 fn run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_signal() {
     let _guard = hermit_run_guard();
@@ -28016,6 +28020,14 @@ fn run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_sig
          4 SA_RESTART: child took the lock, 1 alarm(s), status 0x0\n\
          5 holder killed by SIGTERM: waiter took the lock, holder status 0xf, waiter status 0x0\n\
          6 holder killed by SIGKILL: waiter took the lock, holder status 0x9, waiter status 0x0\n\
+         7 SIGCHLD without SA_RESTART: waiter Interrupted system call, 1 SIGCHLD(s) \
+         code=CLD_EXITED status=5, holder status 0x9, waiter status 0x0\n\
+         8 SIGCHLD with SA_RESTART: waiter took the lock, 1 SIGCHLD(s) code=CLD_EXITED \
+         status=5, holder status 0x9, waiter status 0x0\n\
+         9 timer: waiter Interrupted system call, within 50 ms of the timer, holder status \
+         0x9, waiter status 0x0\n\
+         10 sent signal: waiter Interrupted system call, within 50 ms of the send, holder \
+         status 0x9, waiter status 0x0\n\
          done\n"
     );
 }
