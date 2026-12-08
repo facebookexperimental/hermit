@@ -370,6 +370,7 @@ static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHROOT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static NAMESPACE_MOUNT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGCHLD_EPOLL_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static PIDNS_EXIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CONTAINER_RUNTIME_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_READ_SIGNAL_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static ALARM_RECEIVER_REACH_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4091,6 +4092,31 @@ fn sigchld_epoll_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "sigchld-epoll guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn pidns_exit_guest() -> &'static Path {
+    PIDNS_EXIT_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("pidns-exit");
+        fs::create_dir_all(&build_root).expect("failed to create the pidns-exit guest directory");
+        let guest = build_root.join("pidns_exit");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/nested-containers/repro/pidns_exit.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the pidns-exit guest");
+        assert!(
+            output.status.success(),
+            "pidns-exit guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -27944,6 +27970,178 @@ fn run_ptrace_a_child_exit_settles_before_its_sigchld() {
     }
     expected.push_str("done\n");
     assert_eq!(stdout(&output), expected);
+}
+
+/// tests/nested-containers/repro/pidns_exit.c: after unshare(CLONE_NEWPID),
+/// P forks I, PID 1 of the new namespace, and Z, PID 2 there with P, outside
+/// the namespace, as its parent. Z exits at once and stays a zombie, I exits
+/// after 10 ms, and P reaps Z after `p_sleep_ms`, then I. Linux completes:
+/// I's `zap_pid_ns_processes` waits inside I's exit, before the exit is
+/// published, until P reaps Z. Hermit holds every turn from a child's exit
+/// until the kernel publishes it
+/// (https://github.com/facebookexperimental/hermit/issues/579), which keeps
+/// P from ever reaping Z: at 98cefe1d such a run spun without a word until an
+/// outer deadline, whether P caught SIGCHLD or left it at its default (the
+/// older hold for a default disposition already did). Hermit refuses that
+/// exit by name at its grant instead, with the policy-refusal status, from
+/// its own record, so the refusal is the same in every run. Where nothing
+/// outside the namespace has to act the run completes at bitwise parity and
+/// prints what Linux prints: P ignores SIGCHLD (Z and I are reaped
+/// automatically), or P reaps Z before I exits.
+#[test]
+fn run_ptrace_an_init_exit_that_waits_for_a_guest_reap_is_refused_by_name() {
+    let _guard = hermit_run_guard();
+    let guest = pidns_exit_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let common = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+    ];
+    let head = |mode: &str, sleep: &str| {
+        format!(
+            "P: sigchld={mode} p_sleep_ms={sleep}\nI: pid in namespace 1; exiting after 10 ms\n\
+             P: forked I (pid 5) and Z (pid 7)\n"
+        )
+    };
+    for mode in ["catch", "default"] {
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let mut args = common.to_vec();
+        args.extend(["--", guest, mode, "50"]);
+        let (status, log) = run_with_deadline(
+            hermit_command(&args),
+            directory.path(),
+            Duration::from_secs(120),
+            false,
+        );
+        let stdout = fs::read_to_string(directory.path().join("deadline-run.stdout"))
+            .expect("failed to read the guest's stdout");
+        assert_eq!(
+            status.and_then(|status| status.code()),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{mode}: the run must be refused, not hang or finish:\nstdout:\n{stdout}\n\
+             stderr:\n{log}"
+        );
+        assert!(
+            log.contains(
+                "hermit: refusing the exit of process 5, the init of a PID namespace that \
+                 still holds process 7, whose parent 3 is outside that namespace: Linux \
+                 completes the init's exit only once 7 is gone, that is once 3 reaps it"
+            ),
+            "{mode}: no named refusal:\n{log}"
+        );
+        assert!(
+            log.contains("HERMIT_POLICY_REFUSAL class=policy-refusal"),
+            "{mode}:\n{log}"
+        );
+        assert_eq!(stdout, head(mode, "50"), "{mode}");
+    }
+    for (mode, sleep, tail) in [
+        (
+            "ignore",
+            "50",
+            "P: reaped Z: No child processes status=0x0\n\
+             P: reaped I: No child processes status=0x0 chld=0\n",
+        ),
+        (
+            "catch",
+            "0",
+            "P: reaped Z: ok status=0x300\nP: reaped I: ok status=0x700 chld=2\n",
+        ),
+        (
+            "default",
+            "0",
+            "P: reaped Z: ok status=0x300\nP: reaped I: ok status=0x700 chld=0\n",
+        ),
+    ] {
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let report = directory.path().join("verify.json");
+        let report_arg = report.to_str().expect("report path should be UTF-8");
+        let mut args = common.to_vec();
+        args.extend([
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            report_arg,
+            "--",
+            guest,
+            mode,
+            sleep,
+        ]);
+        let output = hermit(&args);
+        assert_success(&output, &args);
+        let verdict: serde_json::Value = serde_json::from_slice(
+            &fs::read(&report).expect("strict verification wrote no verdict"),
+        )
+        .expect("strict verification verdict is valid JSON");
+        assert_eq!(verdict["bitwise_parity"], true, "{mode} {sleep}: {verdict}");
+        for side in ["left", "right"] {
+            assert!(
+                verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+                "{mode} {sleep}: no INFO messages compared: {verdict}"
+            );
+        }
+        assert_eq!(
+            stdout(&output),
+            format!("{}{tail}", head(mode, sleep)),
+            "{mode} {sleep}"
+        );
+    }
+}
+
+/// A guest that holds a FUSE device could be the server another guest's
+/// exit-time flush waits for (coord ruling A). On ptrace the schedule waits
+/// at every child's exit until the kernel publishes it, which Linux does
+/// after the exit has closed the child's descriptors
+/// (https://github.com/facebookexperimental/hermit/issues/579), so that flush
+/// could never be answered. ptrace refuses the open by name, for its own
+/// capability, before the guest's next line runs, as the in-guest backends
+/// do for theirs; before, it ran the guest and could hang without a word at
+/// such an exit (cold review of 98cefe1d, item 3). Skipped, with the reason
+/// printed, without /dev/fuse.
+#[test]
+fn run_ptrace_refuses_a_guest_that_opens_dev_fuse_by_name() {
+    if let Err(error) = fs::File::open("/dev/fuse") {
+        eprintln!("skipping: /dev/fuse cannot be opened on this host ({error})");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--",
+        "/bin/sh",
+        "-c",
+        ": < /dev/fuse; echo opened",
+    ];
+    let output = hermit(&args);
+    let stderr = stderr(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{args:?}:\n{stderr}"
+    );
+    assert!(!stdout(&output).contains("opened"), "{output:?}");
+    assert!(
+        stderr
+            .contains("hermit: refusing a guest that holds a FUSE device (/dev/fuse) (descriptor "),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "opened): this backend reports the kernel's publication of a child process's exit, \
+             and no other guest runs from that exit until the report"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal"),
+        "{stderr}"
+    );
 }
 
 /// tests/c/record_lock_wait.c: waiting record locks (`F_SETLKW`) under

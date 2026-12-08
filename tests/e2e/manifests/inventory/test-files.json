@@ -5546,6 +5546,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/nested-containers/repro/pidns_exit.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/nested-containers/repro/pidns_exit.c is owned by hermit-cli/tests/cli.rs: run_ptrace_an_init_exit_that_waits_for_a_guest_reap_is_refused_by_name runs it on the ptrace backend. After unshare(CLONE_NEWPID) the parent forks a PID namespace init and a zombie member it must reap itself; the init's exit waits for that reap inside Linux's zap_pid_ns_processes, and Hermit's hold until a child's exit is published would keep the parent from reaping, so the run must be refused by name (catch and default dispositions, 50 ms sleep), and must complete at bitwise parity with Linux's output when nothing outside the namespace has to act (ignore, or the reap before the init's exit). It needs exact output, a refusal's text and strict verification, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/nested-containers/repro/sigchld_epoll.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/nested-containers/repro/sigchld_epoll.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_child_exit_settles_before_its_sigchld runs it on the ptrace backend with the arguments that reproduced hermit issue 579 (50 2 0 1000 0 0 0 1: a parent that catches SIGCHLD epoll_pwaits on two pipes while a non-main thread of its child calls exit_group holding the write ends), and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output round by round (both pipes at EOF, never EINTR). The prototype's manual harness (tests/nested-containers/README.md) also compiles it by hand. It needs exact multi-line output at bitwise parity, so it remains a guest fixture rather than a manifest cell."

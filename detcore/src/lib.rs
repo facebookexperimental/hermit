@@ -9301,8 +9301,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 Box::pin(Self::unmap_orphaned_staging_pages(guest)).await;
             }
 
-            // With asynchronous exit completion, a descriptor that would make this
-            // guest serve another guest's exit ends the run before anything
+            // Where the schedule waits for an exit (asynchronous exit
+            // completion, or the publication hold), a descriptor that would make
+            // this guest serve another guest's exit ends the run before anything
             // observes the result (crate::exit_dependencies), as a binder
             // descriptor does under --strict
             // (`Detcore::refuse_strict_binder_descriptors`).

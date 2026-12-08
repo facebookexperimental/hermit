@@ -7,13 +7,24 @@
  */
 
 //! Descriptors that would make a guest the server another guest's exit waits
-//! for, refused while process exits complete asynchronously.
+//! for, refused wherever the schedule waits for an exit to finish.
 //!
-//! With `BackendCapabilities::process_exits_complete_asynchronously`, Detcore
-//! selects no turn between a process's exit grant and its physical exit. A native exit that needs another guest to act therefore
-//! never completes. Coord rulings A and D.1 (dev-hermit
-//! ai_docs/transient/liteinst-inguest-exit-control-design-20261006.md) refuse,
-//! by name, the two descriptors that make a guest such a server:
+//! Two backend facts make Detcore select no turn while a process's exit is
+//! still running on the host ([`ExitHold`]):
+//!
+//! - `BackendCapabilities::process_exits_complete_asynchronously`: no turn
+//!   between a process's exit grant and its physical exit;
+//! - a backend that reports the kernel's publication of a child's exit
+//!   (`scheduler::child_exit_publication`), where Detcore serializes the
+//!   guest: no turn between a child's exit grant and that report
+//!   (`Scheduler::child_exit_publications_pending`,
+//!   <https://github.com/facebookexperimental/hermit/issues/579>), and Linux
+//!   closes the exiting process's descriptors before it publishes the exit.
+//!
+//! A native exit that needs another guest to act therefore never completes.
+//! Coord rulings A and D.1 (dev-hermit
+//! ai_docs/archived/transient/liteinst-inguest-exit-control-design-20261006.md)
+//! refuse, by name, the two descriptors that make a guest such a server:
 //!
 //! - a FUSE or CUSE device (`/dev/fuse` or `/dev/cuse`): the exiting guest's
 //!   close of a file that guest serves sends a synchronous flush to it.
@@ -30,10 +41,15 @@
 //!
 //! A descriptor is checked where it arrives: from an open, through
 //! `SCM_RIGHTS` (`recvmsg`, `recvmmsg`) or through `pidfd_getfd`
-//! (`Detcore::refuse_exit_dependencies`). The in-guest runtime checks the
-//! descriptors a process starts with ([`descriptor_exit_dependency`] on
-//! `/proc/self/fd`). userfaultfd is not refused (ruling D.2): the reference
-//! backend supports it, and a stuck exit is caught by the backend's watchdog.
+//! (`Detcore::refuse_exit_dependencies`). Where exits complete
+//! asynchronously the in-guest runtime also checks the descriptors a process
+//! starts with ([`held_exit_dependency`] on `/proc/self/fd`), before Detcore
+//! installs. Under the publication hold the descriptors the run's first
+//! process inherits from its launcher are not checked: an exit that then
+//! waits for a guest serving one is stopped by name by the hold's valve
+//! (`Scheduler::CHILD_EXIT_PUBLICATION_VALVE`). userfaultfd is not refused
+//! (ruling D.2): the reference backend supports it, and a stuck exit is
+//! caught by the backend's watchdog, or by that valve.
 //!
 //! Detcore's refusal names the capability and the descriptor, never a backend.
 //! The backend layer, which knows which backend runs and what to try instead,
@@ -48,6 +64,7 @@ use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
 use reverie::syscalls::Sysno;
 
+use crate::config::Config;
 use crate::record_or_replay::RecordOrReplay;
 use crate::syscalls::scm_rights::delivered_descriptors;
 use crate::tool_global::unrecoverable_shutdown;
@@ -63,14 +80,52 @@ pub fn set_backend_advice(advice: &'static str) {
     let _ = BACKEND_ADVICE.set(advice);
 }
 
+/// How the schedule waits for a process exit to finish on the host, which a
+/// guest serving that exit would make wait forever (see the module
+/// documentation). Read through [`exit_hold`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExitHold {
+    /// `BackendCapabilities::process_exits_complete_asynchronously`: no turn
+    /// is selected between a process's exit grant and its physical exit.
+    AsynchronousCompletion,
+    /// The backend reports the kernel's publication of a child's exit to its
+    /// parent (`scheduler::child_exit_publication`), and Detcore serializes
+    /// the guest: no turn is selected between a child's exit grant and that
+    /// report (`Scheduler::child_exit_publications_pending`).
+    Publication,
+}
+
+/// How `cfg`'s schedule waits for an exit to finish, or `None` where nothing
+/// waits. Without serialized threads there is no scheduler to hold a turn.
+pub(crate) fn exit_hold(cfg: &Config) -> Option<ExitHold> {
+    if cfg.backend.process_exits_complete_asynchronously {
+        Some(ExitHold::AsynchronousCompletion)
+    } else if cfg.sequentialize_threads
+        && crate::scheduler::child_exit_publication(&cfg.backend).is_ok()
+    {
+        Some(ExitHold::Publication)
+    } else {
+        None
+    }
+}
+
 /// The refusal for a guest holding `what` at descriptor `fd`, which arrived as
-/// `how`.
-fn refusal(what: &str, fd: RawFd, how: &str) -> String {
+/// `how`, where the schedule waits for an exit as `hold` says.
+fn refusal(what: &str, fd: impl std::fmt::Display, how: &str, hold: ExitHold) -> String {
+    let wait = match hold {
+        ExitHold::AsynchronousCompletion => {
+            "this backend completes process exits asynchronously, so no other guest runs until \
+             an exit is complete"
+        }
+        ExitHold::Publication => {
+            "this backend reports the kernel's publication of a child process's exit, and no \
+             other guest runs from that exit until the report, which comes after the exit has \
+             closed the child's descriptors"
+        }
+    };
     let mut refusal = format!(
-        "hermit: refusing a guest that holds {what} (descriptor {fd}, {how}): this backend \
-         completes process exits asynchronously, so no other guest runs until an exit is \
-         complete, and a guest serving that descriptor could make another guest's exit wait \
-         forever."
+        "hermit: refusing a guest that holds {what} (descriptor {fd}, {how}): {wait}, and a \
+         guest serving that descriptor could make another guest's exit wait forever."
     );
     if let Some(advice) = BACKEND_ADVICE.get() {
         refusal.push(' ');
@@ -230,9 +285,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: &Syscall,
         ret: i64,
     ) -> Result<(), reverie::Error> {
-        if ret < 0
-            || !(self.cfg.backend.process_exits_complete_asynchronously || self.cfg.strict_binder)
-        {
+        if ret < 0 || !(exit_hold(&self.cfg).is_some() || self.cfg.strict_binder) {
             return Ok(());
         }
         let entry = crate::entry_view(guest, call);
@@ -247,17 +300,17 @@ impl<T: RecordOrReplay> Detcore<T> {
 
     /// Ends the run, by name, when `call`, which returned `ret`, gave the guest
     /// a descriptor that would make it serve another guest's exit; see the
-    /// module documentation. Does nothing unless process exits complete
-    /// asynchronously.
+    /// module documentation. Does nothing where the schedule waits for no
+    /// exit ([`exit_hold`]).
     pub(crate) async fn refuse_exit_dependencies<G: Guest<Self>>(
         &self,
         guest: &mut G,
         call: &Syscall,
         ret: i64,
     ) {
-        if !self.cfg.backend.process_exits_complete_asynchronously {
+        let Some(hold) = exit_hold(&self.cfg) else {
             return;
-        }
+        };
         let Some((arrived, how)) = arrived_descriptors(&guest.memory(), call, ret) else {
             return;
         };
@@ -275,7 +328,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             ) else {
                 continue;
             };
-            eprintln!("{}", refusal(what, fd, how));
+            eprintln!("{}", refusal(what, fd, how, hold));
             unrecoverable_shutdown(guest, HERMIT_POLICY_REFUSAL_EXIT).await
         }
     }
@@ -617,7 +670,12 @@ mod tests {
 
     #[test]
     fn the_refusal_names_the_capability_and_ends_with_the_backend_advice() {
-        let text = refusal("a FUSE device (/dev/fuse)", 5, "opened");
+        let text = refusal(
+            "a FUSE device (/dev/fuse)",
+            5,
+            "opened",
+            ExitHold::AsynchronousCompletion,
+        );
         assert!(
             text.starts_with(
                 "hermit: refusing a guest that holds a FUSE device (/dev/fuse) (descriptor 5, \
@@ -627,9 +685,78 @@ mod tests {
         );
         set_backend_advice("Backend X refused it; try backend Y.");
         assert!(
-            refusal("a FUSE device (/dev/fuse)", 5, "opened")
-                .ends_with("wait forever. Backend X refused it; try backend Y."),
+            refusal(
+                "a FUSE device (/dev/fuse)",
+                5,
+                "opened",
+                ExitHold::AsynchronousCompletion
+            )
+            .ends_with("wait forever. Backend X refused it; try backend Y."),
         );
+    }
+
+    /// Where the backend reports the kernel's publication of a child's exit
+    /// and Detcore serializes the guest, the schedule waits for that
+    /// publication at every child's exit (issue 579), so a guest serving a
+    /// FUSE device or a seccomp listener is refused there too, and the
+    /// refusal names that capability (cold review of 98cefe1d, item 3: ptrace
+    /// installed the hold but never refused such a guest).
+    #[test]
+    fn the_publication_hold_refuses_a_server_by_its_own_capability() {
+        let text = refusal(
+            "a seccomp user-notification listener",
+            7,
+            "received through SCM_RIGHTS",
+            ExitHold::Publication,
+        );
+        assert!(
+            text.starts_with(
+                "hermit: refusing a guest that holds a seccomp user-notification listener \
+                 (descriptor 7, received through SCM_RIGHTS): this backend reports the \
+                 kernel's publication of a child process's exit, and no other guest runs \
+                 from that exit until the report, which comes after the exit has closed the \
+                 child's descriptors, and a guest serving that descriptor could make another \
+                 guest's exit wait forever."
+            ),
+            "{text}"
+        );
+    }
+
+    /// Which hold a configuration has: asynchronous exit completion wherever
+    /// the backend declares it; the publication hold where the backend
+    /// reports the publication and threads are serialized (ptrace, e9patch);
+    /// none without serialized threads, which have no scheduler to hold a
+    /// turn, nor on a backend with neither fact (DBT, SaBRe, KVM).
+    #[test]
+    fn the_exit_hold_follows_the_backend_and_serialization() {
+        use reverie::BackendCapabilities;
+        let hold = |backend: BackendCapabilities, sequentialize: bool| {
+            let mut config = Config::default().with_backend(|caps| *caps = backend);
+            config.sequentialize_threads = sequentialize;
+            exit_hold(&config)
+        };
+        assert_eq!(
+            hold(BackendCapabilities::PTRACE, true),
+            Some(ExitHold::Publication)
+        );
+        assert_eq!(
+            hold(BackendCapabilities::E9PATCH, true),
+            Some(ExitHold::Publication)
+        );
+        assert_eq!(hold(BackendCapabilities::PTRACE, false), None);
+        for sequentialize in [true, false] {
+            assert_eq!(
+                hold(BackendCapabilities::LITEINST_IN_GUEST, sequentialize),
+                Some(ExitHold::AsynchronousCompletion)
+            );
+        }
+        for backend in [
+            BackendCapabilities::DBT,
+            BackendCapabilities::SABRE,
+            BackendCapabilities::KVM,
+        ] {
+            assert_eq!(hold(backend, true), None, "{backend:?}");
+        }
     }
 
     #[test]
