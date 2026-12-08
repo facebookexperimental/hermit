@@ -248,7 +248,7 @@ fn operation_kind(sysno: Sysno) -> &'static str {
     match sysno {
         Sysno::mount | Sysno::umount2 => "mount operation",
         Sysno::pivot_root => "root change",
-        Sysno::unshare | Sysno::setns => "namespace operation",
+        Sysno::unshare | Sysno::setns | Sysno::clone | Sysno::clone3 => "namespace operation",
         Sysno::sethostname | Sysno::setdomainname => "UTS-name change",
         _ => "operation",
     }
@@ -264,6 +264,29 @@ pub(crate) fn refusal_reason(sysno: Sysno, described: &str) -> String {
 }
 
 impl<T: RecordOrReplay> Detcore<T> {
+    /// Refuse, by name, a `clone` or `clone3` (`sysno`) that makes the
+    /// namespaces `flags` where Detcore does not model a guest's namespaces
+    /// (outside hermit-cli's container): the run stops with the reason under
+    /// the default fail-closed policy; with `--allow-unsupported-syscalls`
+    /// the reason is logged and the guest receives `EPERM`, as an unprivileged
+    /// caller would. No task is created.
+    pub(crate) async fn refuse_namespace_clone<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        flags: u64,
+    ) -> Result<i64, Error> {
+        let described = format!("{sysno}(flags={})", clone_flag_names(flags));
+        let reason = refusal_reason(sysno, &described);
+        let dettid = guest.thread_state().dettid;
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!("[dtid {dettid}] {reason}"),
+        );
+        self.refuse_unserviceable_operation_because(guest, sysno, Errno::EPERM, &reason)
+            .await
+    }
+
     /// Refuse `call`, a namespace or mount operation Detcore does not model,
     /// by name: the run stops with the reason under the default fail-closed
     /// policy; with `--allow-unsupported-syscalls` the reason is logged and

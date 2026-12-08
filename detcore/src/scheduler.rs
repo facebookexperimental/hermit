@@ -2289,16 +2289,31 @@ pub struct Scheduler {
     /// once the exit's teardown has closed the process's descriptors, which
     /// Linux does before it notifies the parent (`exit_files` before
     /// `exit_notify`; https://github.com/facebookexperimental/hermit/issues/579).
-    /// Bounded by `child_exit_publication_valve`.
+    /// Bounded by `child_exit_publication_cpu_cap` and
+    /// `child_exit_publication_backstop`.
     child_exit_publications_pending: BTreeSet<DetPid>,
 
     /// When the current wait for `child_exit_publications_pending` began, in
     /// host monotonic time (`std::time::Instant`, `CLOCK_MONOTONIC`); reset
-    /// once none is pending. Bounded by `child_exit_publication_valve`.
+    /// once none is pending. Bounded by `child_exit_publication_backstop`.
     child_exit_publication_wait_since: Option<std::time::Instant>,
 
-    /// `CHILD_EXIT_PUBLICATION_VALVE`, shortened only by tests that expire it.
-    pub(crate) child_exit_publication_valve: Duration,
+    /// Each pending process's own CPU time when the current wait first saw
+    /// it (`process_cpu_time`); reset with the wait. Bounded by
+    /// `child_exit_publication_cpu_cap`.
+    child_exit_publication_cpu_at_wait: BTreeMap<DetPid, Duration>,
+
+    /// `CHILD_EXIT_PUBLICATION_CPU_CAP`, shortened only by tests that expire
+    /// it.
+    pub(crate) child_exit_publication_cpu_cap: Duration,
+
+    /// `CHILD_EXIT_PUBLICATION_BACKSTOP`, shortened only by tests that expire
+    /// it.
+    pub(crate) child_exit_publication_backstop: Duration,
+
+    /// Process CPU times `process_cpu_time` reports in unit tests.
+    #[cfg(test)]
+    test_process_cpu_times: BTreeMap<DetPid, Duration>,
 
     /// Process leaders whose exit publication the backend reported before any
     /// hold existed for them: a process killed before its Exit request was
@@ -5057,6 +5072,17 @@ pub(crate) fn refuse_real_time_expiration(signo: i32) -> ! {
     ))
 }
 
+/// Why an exit grant's publication hold stops the run
+/// (`Scheduler::publication_wait_stop`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublicationWaitStop {
+    /// The process, unpublished, used `child_exit_publication_cpu_cap` of
+    /// its own CPU time since the wait first saw it: a livelock.
+    Livelock(DetPid),
+    /// The wait outlived `child_exit_publication_backstop` of wall time.
+    Backstop,
+}
+
 /// Scheduler-local attribution also represents process operations that have no
 /// selected task. The public backend callback still supplies its actual task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6652,7 +6678,11 @@ impl Scheduler {
             completed_physical_process_exits: Default::default(),
             child_exit_publications_pending: Default::default(),
             child_exit_publication_wait_since: None,
-            child_exit_publication_valve: Self::CHILD_EXIT_PUBLICATION_VALVE,
+            child_exit_publication_cpu_at_wait: Default::default(),
+            child_exit_publication_cpu_cap: Self::CHILD_EXIT_PUBLICATION_CPU_CAP,
+            child_exit_publication_backstop: Self::CHILD_EXIT_PUBLICATION_BACKSTOP,
+            #[cfg(test)]
+            test_process_cpu_times: Default::default(),
             child_exit_publications_completed: Default::default(),
             child_exit_sigchld: Default::default(),
             discarded_at_send: Default::default(),
@@ -6903,6 +6933,54 @@ impl Scheduler {
         self.thread_tree.granted_exits.contains(&detpid)
     }
 
+    /// Whether `tid`'s process is doomed by a committed turn
+    /// (`thread_is_doomed`): its waiting record-lock request, if any, is no
+    /// longer one Linux keeps queued (`record_lock_waits`).
+    pub(crate) fn record_lock_waiter_gone(&self, tid: DetTid) -> bool {
+        self.thread_is_doomed(tid)
+    }
+
+    /// What blocks `caller`'s waiting POSIX record lock, from the holder
+    /// `F_GETLK` named for the same lock in `caller`'s turn
+    /// (`record_lock_waits`). `F_GETLK` reports the holder's thread-group id
+    /// in the caller's PID namespace (`locks_translate_pid`): a pid that
+    /// names no guest task there is a holder outside the guest, and so is an
+    /// unseen holder (0) of a caller in the container's own namespace, where
+    /// every guest process is visible. An unseen holder of a nested caller,
+    /// or a caller whose pids could not be recorded, may be a guest process
+    /// of an outer namespace.
+    pub(crate) fn record_lock_blocker(
+        &self,
+        caller: DetTid,
+        holder: crate::record_lock_waits::RecordLockHolder,
+    ) -> crate::record_lock_waits::Blocker {
+        use pid_namespaces::GuestPidAnswer;
+
+        use crate::record_lock_waits::Blocker;
+        use crate::record_lock_waits::RecordLockHolder;
+        let nested = self
+            .thread_tree
+            .pid_namespaces
+            .namespace_of(caller)
+            .is_some();
+        match holder {
+            RecordLockHolder::Ofd | RecordLockHolder::Free => Blocker::Outside,
+            RecordLockHolder::Unseen if nested => Blocker::Unknown,
+            RecordLockHolder::Unseen => Blocker::Outside,
+            RecordLockHolder::Pid(pid) if pid <= 0 => Blocker::Outside,
+            RecordLockHolder::Pid(pid) => {
+                match self.thread_tree.pid_namespaces.resolve_for(caller, pid) {
+                    GuestPidAnswer::Task { task, .. } => match self.thread_tree.process_of(task) {
+                        Some(process) => Blocker::Process(process),
+                        None => Blocker::Outside,
+                    },
+                    GuestPidAnswer::NoSuchPid => Blocker::Outside,
+                    GuestPidAnswer::Untranslatable(_) => Blocker::Unknown,
+                }
+            }
+        }
+    }
+
     /// Linux's `check_unshare_flags` (kernel/fork.c) for the flags that
     /// unshare no namespace's sharing, decided from the schedule's own
     /// records, never from the host-timed moment the kernel releases a
@@ -6964,14 +7042,26 @@ impl Scheduler {
         UnshareTaskCheck::Admit
     }
 
-    /// Every process whose exit the scheduler granted and whose parent has
-    /// not reaped it, in order: the exits the schedule has fixed whose host
-    /// teardown may still be under way (a reaped one's is done, since Linux
-    /// publishes an exit only after `exit_files`).
+    /// Every process whose death the schedule has fixed and whose parent has
+    /// not reaped it, in order: the deaths whose host teardown may still be
+    /// under way (a reaped one's is done, since Linux publishes an exit only
+    /// after `exit_files`). That is a granted exit (an `exit` or `exit_group`
+    /// that ends its process, or the victims of a SIGKILL retired at the
+    /// sender's turn, `sigkill_retirement`) and the delivery of a signal whose
+    /// default action ends the process (`fatal_signal_doomed`, recorded in the
+    /// delivering thread's own turn by `commit_fatal_delivery`, never for a
+    /// PID namespace's init, which `get_signal` does not end): each is decided
+    /// in a committed turn, while the host tears the process down, and
+    /// releases its record locks in `exit_files`, at a moment of its own.
     pub(crate) fn granted_exit_processes(&self) -> Vec<DetPid> {
-        let mut processes: Vec<DetPid> = self.thread_tree.granted_exits.iter().copied().collect();
-        processes.sort();
-        processes
+        let processes: std::collections::BTreeSet<DetPid> = self
+            .thread_tree
+            .granted_exits
+            .iter()
+            .chain(&self.fatal_signal_doomed)
+            .copied()
+            .collect();
+        processes.into_iter().collect()
     }
 
     /// Record that the scheduler granted `detpid`'s exit, as its final Exit
@@ -9013,10 +9103,10 @@ impl Scheduler {
     /// exit that Linux completes only once another guest acts would hold
     /// every turn for good, since that guest could never run: such an exit
     /// is refused by name here, at its grant, in the turn that would hold
-    /// (`pid_namespace_end_waits_for_a_reap`). Exits that would wait for a
-    /// guest serving a descriptor are refused where the descriptor arrives
-    /// (`crate::exit_dependencies`), and anything else that keeps the report
-    /// away ends at `child_exit_publication_valve`.
+    /// (`pid_namespace_end_waits_for_a_reap`). No guest serves FUSE under
+    /// this hold today (`crate::exit_dependencies`), and anything else that
+    /// keeps the report away ends at the hold's livelock cap or wall
+    /// backstop (`publication_wait_stop`).
     fn hold_turns_until_published(&mut self, process: DetPid) {
         if self.child_exit_publications_completed.remove(&process) {
             return;
@@ -12233,19 +12323,21 @@ impl Scheduler {
             // descriptors (https://github.com/facebookexperimental/hermit/issues/579).
             // Select no turn until the backend reports the publication; the
             // report's host timing decides only how long this lasts, never
-            // which turn is next. Past the valve the run is stopped by name
-            // instead of hanging, as every other wait in this prefix is.
+            // which turn is next. A livelocked teardown, or one blocked past
+            // the generous backstop, stops the run by name instead of
+            // hanging (`publication_wait_stop`).
             let since = *self
                 .child_exit_publication_wait_since
                 .get_or_insert_with(std::time::Instant::now);
-            if since.elapsed() >= self.child_exit_publication_valve {
-                self.stop_unpublished_child_exits();
+            if let Some(stop) = self.publication_wait_stop(since) {
+                self.stop_unpublished_child_exits(stop);
                 return Err(SkipTurn);
             }
             std::thread::yield_now();
             return Err(SkipTurn);
         }
         self.child_exit_publication_wait_since = None;
+        self.child_exit_publication_cpu_at_wait.clear();
         if self
             .blocked
             .physical_child_waiters
@@ -12280,31 +12372,104 @@ impl Scheduler {
         Ok(())
     }
 
-    /// The publication hold (`child_exit_publications_pending`) waited
-    /// `child_exit_publication_valve` for reports that never came: stop the
-    /// run by name. The line carries only DetPids and the configured bound,
-    /// so it is the same on every run. The kernel owed each publication once
-    /// the exit was granted, so this is Hermit's failure to go on, not the
-    /// guest's deadlock: the teardown is blocked on the host, or the backend
-    /// lost the report. An exit that would wait for another guest (a guest
-    /// serving a FUSE file system or a seccomp listener) is refused by name
-    /// where the descriptor that makes it a server arrives
-    /// (`crate::exit_dependencies`), before any such exit is granted.
-    fn stop_unpublished_child_exits(&mut self) {
-        let reason = format!(
-            "HERMIT_DEADLOCK: the exits of processes {:?} were granted, and the backend did \
-             not report within {:?} that the kernel published them to their parents; no \
-             turn may run before that report, because Linux closes an exiting process's \
-             descriptors before it notifies the parent \
-             (https://github.com/facebookexperimental/hermit/issues/579). The exit's teardown \
-             is blocked on the host (for example closing a file whose FUSE server does not \
-             answer), or the report was lost",
-            self.child_exit_publications_pending
-                .iter()
-                .map(|process| process.as_raw())
-                .collect::<Vec<_>>(),
-            self.child_exit_publication_valve
-        );
+    /// Whether the publication hold (`child_exit_publications_pending`) that
+    /// began at `since` must stop the run, and why: by the hot-machine rule
+    /// (owner, 2026-11-21) a cap that decides anything is load-invariant, and
+    /// wall time only backs it up. The inner cap is a livelock cap: an
+    /// exiting process that has used `child_exit_publication_cpu_cap` of its
+    /// own CPU time since the wait first saw it, and is still not published,
+    /// keeps executing in its teardown. A teardown blocked in the kernel (a
+    /// close whose FUSE server does not answer, a superblock shutdown in a
+    /// host-wide stall) uses no CPU and never reaches it, however loaded the
+    /// host. The outer `child_exit_publication_backstop` is wall time, sized
+    /// for the kernel's slowest teardowns, so that a hold that can never end
+    /// still ends by name. Neither reads or moves virtual time, and neither
+    /// decides a turn.
+    fn publication_wait_stop(&mut self, since: std::time::Instant) -> Option<PublicationWaitStop> {
+        let pending: Vec<DetPid> = self
+            .child_exit_publications_pending
+            .iter()
+            .copied()
+            .collect();
+        for process in pending {
+            let Some(now) = self.process_cpu_time(process) else {
+                continue;
+            };
+            let at_wait = *self
+                .child_exit_publication_cpu_at_wait
+                .entry(process)
+                .or_insert(now);
+            if now.saturating_sub(at_wait) >= self.child_exit_publication_cpu_cap {
+                return Some(PublicationWaitStop::Livelock(process));
+            }
+        }
+        (since.elapsed() >= self.child_exit_publication_backstop)
+            .then_some(PublicationWaitStop::Backstop)
+    }
+
+    /// The CPU time, user and system over all its threads, that process
+    /// `process` has used, from its process CPU-time clock
+    /// (`clock_getcpuclockid`). `None` where the scheduler's processes are not
+    /// host processes (`host_task_reads_reach_guest_threads`) or the clock
+    /// cannot be read (the process is gone).
+    fn process_cpu_time(&self, process: DetPid) -> Option<Duration> {
+        #[cfg(test)]
+        if let Some(time) = self.test_process_cpu_times.get(&process) {
+            return Some(*time);
+        }
+        if !self.backend.host_task_reads_reach_guest_threads {
+            return None;
+        }
+        let mut clock: libc::clockid_t = 0;
+        // SAFETY: clock_getcpuclockid writes one clockid_t through the pointer.
+        if unsafe { libc::clock_getcpuclockid(process.as_raw(), &mut clock) } != 0 {
+            return None;
+        }
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime writes one timespec through the pointer.
+        if unsafe { libc::clock_gettime(clock, &mut time) } != 0 {
+            return None;
+        }
+        Some(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+    }
+
+    /// The publication hold (`child_exit_publications_pending`) met `stop`
+    /// (`publication_wait_stop`): stop the run by name. The line carries only
+    /// DetPids and the configured bound, so it is the same on every run. The
+    /// kernel owed each publication once the exit was granted, so this is
+    /// Hermit's failure to go on, not the guest's deadlock. An exit Linux
+    /// itself completes only once another guest acts is refused by name at
+    /// its grant (`pid_namespace_end_waits_for_a_reap`).
+    fn stop_unpublished_child_exits(&mut self, stop: PublicationWaitStop) {
+        let reason = match stop {
+            PublicationWaitStop::Livelock(process) => format!(
+                "HERMIT_DEADLOCK: the exit of process {process} was granted, and it used {:?} \
+                 of its own CPU time since without the kernel publishing it to its parent: \
+                 its teardown keeps executing (a livelock), and no turn may run before that \
+                 publication, because Linux closes an exiting process's descriptors before \
+                 it notifies the parent \
+                 (https://github.com/facebookexperimental/hermit/issues/579)",
+                self.child_exit_publication_cpu_cap
+            ),
+            PublicationWaitStop::Backstop => format!(
+                "HERMIT_DEADLOCK: the exits of processes {:?} were granted, and the backend \
+                 did not report within the {:?} wall-time backstop that the kernel \
+                 published them to their parents; no turn may run before that report, \
+                 because Linux closes an exiting process's descriptors before it notifies \
+                 the parent (https://github.com/facebookexperimental/hermit/issues/579). \
+                 The exit's teardown is blocked on the host (for example closing a file \
+                 whose FUSE server does not answer, or a kernel stall), or the report was \
+                 lost",
+                self.child_exit_publications_pending
+                    .iter()
+                    .map(|process| process.as_raw())
+                    .collect::<Vec<_>>(),
+                self.child_exit_publication_backstop
+            ),
+        };
         tracing::error!("[step2] {reason}");
         self.terminal_deadlock.get_or_insert(reason);
     }
@@ -13010,18 +13175,22 @@ impl Scheduler {
     /// forever. Like the other valves, it decides no turn.
     pub(crate) const NAMESPACE_ZAP_VALVE: Duration = Duration::from_secs(30);
 
-    /// How long, in host monotonic time (`std::time::Instant`, as every
-    /// valve of the drain prefix measures), an exit grant's hold
-    /// (`child_exit_publications_pending`) waits for the backend's report
-    /// that the kernel published the exit to the parent before the run is
-    /// stopped by name (`step2_drain_prefix`). The exit's teardown runs on
-    /// the host meanwhile; one that never finishes (a close whose FUSE
-    /// server never answers) or a report that never comes would otherwise
-    /// hold every turn forever. Like the other valves, it decides no turn,
-    /// commits nothing and never reads or moves virtual time: host timing
-    /// decides only how long a pause lasts, and whether a run that cannot go
-    /// on stops.
-    pub(crate) const CHILD_EXIT_PUBLICATION_VALVE: Duration = Duration::from_secs(30);
+    /// The inner, load-invariant cap on an exit grant's hold
+    /// (`child_exit_publications_pending`, `publication_wait_stop`): the CPU
+    /// time an exiting process may use, unpublished, while the hold waits for
+    /// it before the run is stopped by name as a livelock. Sized well above
+    /// any exit's own teardown work (unmapping a large address space takes a
+    /// few CPU-seconds); a teardown blocked in the kernel uses none.
+    pub(crate) const CHILD_EXIT_PUBLICATION_CPU_CAP: Duration = Duration::from_secs(60);
+
+    /// The outer cap on an exit grant's hold: a generous wall-time backstop,
+    /// in host monotonic time, after which a hold that can never end stops
+    /// the run by name. It is sized for the kernel's slowest teardowns, not
+    /// as a budget: a container init's exit has waited more than 122 s in
+    /// `generic_shutdown_super` during a host-wide stall (dh-0bspvp, the
+    /// finalize wait's sizing). Like the other drain-prefix waits it decides
+    /// no turn, commits nothing and never reads or moves virtual time.
+    pub(crate) const CHILD_EXIT_PUBLICATION_BACKSTOP: Duration = Duration::from_secs(300);
 
     /// Requeue, at a fixed point, the background-pool threads that a committed
     /// signal armed (`BlockedPool::signaled_background`, set by
@@ -25962,6 +26131,20 @@ mod test {
                 DetPid::from_raw(7),
                 DetPid::from_raw(9)
             ]
+        );
+    }
+
+    /// A death the schedule fixed by a delivered fatal signal is waited for
+    /// as a granted exit is, once each (`Detcore::record_lock_attempt`).
+    #[test]
+    fn granted_exit_processes_lists_deaths_by_a_delivered_fatal_signal() {
+        let mut sched = Scheduler::new(&Config::default());
+        sched.grant_exit_for_test(DetPid::from_raw(4));
+        sched.record_committed_fatal_signal(DetPid::from_raw(6));
+        sched.record_committed_fatal_signal(DetPid::from_raw(4));
+        assert_eq!(
+            sched.granted_exit_processes(),
+            vec![DetPid::from_raw(4), DetPid::from_raw(6)]
         );
     }
 
@@ -53555,24 +53738,28 @@ mod test {
         }
     }
 
-    /// The publication hold is bounded as every other wait of the drain
-    /// prefix is: a publication that never comes holds every turn only until
-    /// `child_exit_publication_valve`, and then the run is stopped by name as
-    /// Hermit's failure, with a line that names the processes and the bound,
-    /// so it is the same on every run. Before, the hold yielded and skipped
-    /// with no bound, and a run whose exit teardown never finished (a close
-    /// whose FUSE server never answers) spun without a word until an outer
-    /// deadline (cold review of 98cefe1d, item 3 finding 1). Held and stopped
-    /// passes commit nothing and leave committed time where it was. Both
-    /// kinds of hold are covered: Linux discards the notification (the
-    /// kernel's own copy is held) and the parent catches it (the synthetic
-    /// copy waits behind the hold). The valve is host monotonic time
-    /// (`Instant`); the test expires it by setting it to zero.
+    /// The publication hold has a generous wall backstop: a publication that
+    /// never comes holds every turn only until
+    /// `child_exit_publication_backstop`, and then the run is stopped by name
+    /// as Hermit's failure, with a line that names the processes and the
+    /// bound, so it is the same on every run. A teardown blocked in the
+    /// kernel uses no CPU, so the livelock cap never stops it first: here the
+    /// exiting process's CPU time does not move. Held and stopped passes
+    /// commit nothing and leave committed time where it was. Both kinds of
+    /// hold are covered: Linux discards the notification (the kernel's own
+    /// copy is held) and the parent catches it (the synthetic copy waits
+    /// behind the hold). The backstop is host monotonic time; the test
+    /// expires it by setting it to zero. Before, one 30-second wall valve
+    /// decided (seat A review of 5a89de11, finding 9: the hot-machine rule).
     #[test]
-    fn an_unpublished_child_exit_is_stopped_by_name_past_the_valve() {
+    fn a_blocked_child_exit_is_stopped_by_name_at_the_wall_backstop() {
         for masks in [(false, false, false), (false, true, false)] {
             let (mut scheduler, _parent, child) =
                 child_exit_fixture(true, libc::SIGCHLD, Some("read"), Some(masks));
+            scheduler
+                .test_process_cpu_times
+                .insert(child, Duration::from_secs(3));
+            scheduler.child_exit_publication_cpu_cap = Duration::from_nanos(1);
             let committed = scheduler.committed_time;
             grant_group_exit(&mut scheduler, child);
             assert_eq!(
@@ -53580,22 +53767,28 @@ mod test {
                 (true, false),
                 "{masks:?}"
             );
-            // Within the valve: held, and nothing ends the run.
+            // Within the backstop, with no CPU used: held, and nothing ends
+            // the run.
+            assert!(scheduler.step2_drain_prefix().is_err(), "{masks:?}");
             assert!(scheduler.step2_drain_prefix().is_err(), "{masks:?}");
             assert!(scheduler.child_exit_publication_wait_since.is_some());
+            assert_eq!(
+                scheduler.child_exit_publication_cpu_at_wait.get(&child),
+                Some(&Duration::from_secs(3))
+            );
             assert!(scheduler.terminal_deadlock.is_none(), "{masks:?}");
             // Past it: stopped by name.
-            scheduler.child_exit_publication_valve = Duration::ZERO;
+            scheduler.child_exit_publication_backstop = Duration::ZERO;
             assert!(scheduler.step2_drain_prefix().is_err(), "{masks:?}");
             let reason = scheduler
                 .terminal_deadlock
                 .clone()
-                .expect("an unpublished exit past the valve ends the run");
+                .expect("an unpublished exit past the backstop ends the run");
             assert!(
                 reason.starts_with(
                     "HERMIT_DEADLOCK: the exits of processes [200] were granted, and the \
-                     backend did not report within 0ns that the kernel published them to \
-                     their parents"
+                     backend did not report within the 0ns wall-time backstop that the kernel \
+                     published them to their parents"
                 ),
                 "{masks:?}: {reason}"
             );
@@ -53618,9 +53811,61 @@ mod test {
         }
     }
 
-    /// A publication that arrives within the valve releases the hold and
-    /// ends the wait: the next pass runs, the wait's start is forgotten, and
-    /// a later pass with no hold never reaches the valve, however short.
+    /// The load-invariant inner cap: an exiting process that keeps using its
+    /// own CPU time without being published, `child_exit_publication_cpu_cap`
+    /// of it since the wait first saw it, is a livelocked teardown, and the
+    /// run stops by name at once, whatever the wall clock says. CPU time
+    /// below the cap, however long the wall wait, stops nothing.
+    #[test]
+    fn a_livelocked_child_exit_is_stopped_by_name_at_its_cpu_cap() {
+        let (mut scheduler, _parent, child) = child_exit_fixture(
+            true,
+            libc::SIGCHLD,
+            Some("read"),
+            Some((false, true, false)),
+        );
+        let committed = scheduler.committed_time;
+        scheduler
+            .test_process_cpu_times
+            .insert(child, Duration::from_secs(5));
+        grant_group_exit(&mut scheduler, child);
+        // The first pass takes the process's CPU time at the wait.
+        assert!(scheduler.step2_drain_prefix().is_err());
+        assert!(scheduler.terminal_deadlock.is_none());
+        // Below the cap: still held.
+        scheduler.test_process_cpu_times.insert(
+            child,
+            Duration::from_secs(5) + Scheduler::CHILD_EXIT_PUBLICATION_CPU_CAP
+                - Duration::from_millis(1),
+        );
+        assert!(scheduler.step2_drain_prefix().is_err());
+        assert!(scheduler.terminal_deadlock.is_none());
+        // At the cap: stopped by name, as a livelock.
+        scheduler.test_process_cpu_times.insert(
+            child,
+            Duration::from_secs(5) + Scheduler::CHILD_EXIT_PUBLICATION_CPU_CAP,
+        );
+        assert!(scheduler.step2_drain_prefix().is_err());
+        let reason = scheduler
+            .terminal_deadlock
+            .clone()
+            .expect("a livelocked teardown ends the run");
+        assert!(
+            reason.starts_with(
+                "HERMIT_DEADLOCK: the exit of process 200 was granted, and it used 60s of its \
+                 own CPU time since without the kernel publishing it to its parent: its \
+                 teardown keeps executing (a livelock)"
+            ),
+            "{reason}"
+        );
+        assert_eq!(scheduler.terminal_kind, TerminalKind::HermitStall);
+        assert_eq!(scheduler.committed_time, committed);
+    }
+
+    /// A publication that arrives in time releases the hold and ends the
+    /// wait: the next pass runs, the wait's start and CPU baselines are
+    /// forgotten, and a later pass with no hold never reaches either cap,
+    /// however short.
     #[test]
     fn a_published_child_exit_ends_the_publication_wait() {
         let (mut scheduler, _parent, child) = child_exit_fixture(
@@ -53629,13 +53874,18 @@ mod test {
             Some("read"),
             Some((false, true, false)),
         );
+        scheduler
+            .test_process_cpu_times
+            .insert(child, Duration::from_secs(1));
         grant_group_exit(&mut scheduler, child);
         assert!(scheduler.step2_drain_prefix().is_err());
         assert!(scheduler.child_exit_publication_wait_since.is_some());
         assert!(scheduler.complete_child_exit_publication(child));
         assert!(scheduler.step2_drain_prefix().is_ok());
         assert!(scheduler.child_exit_publication_wait_since.is_none());
-        scheduler.child_exit_publication_valve = Duration::ZERO;
+        assert!(scheduler.child_exit_publication_cpu_at_wait.is_empty());
+        scheduler.child_exit_publication_backstop = Duration::ZERO;
+        scheduler.child_exit_publication_cpu_cap = Duration::ZERO;
         assert!(scheduler.step2_drain_prefix().is_ok());
         assert!(scheduler.terminal_deadlock.is_none());
     }
