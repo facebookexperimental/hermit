@@ -857,7 +857,7 @@ pub(crate) fn procfs_alias(
 ) -> Result<Option<ProcfsAlias>, String> {
     let (canonical, mount_id) = inspect_link(link, device, inode)?;
     let root_link = format!("/proc/{tid}/root");
-    let root_path = std::fs::read_link(&root_link)
+    let root_path = crate::host_fs::read_link(&root_link)
         .map_err(|error| format!("cannot read {root_link}: {}", describe_io_error(&error)))?;
     let table = format!("/proc/{tid}/mountinfo");
     let mountinfo = read_checking_close(&table)
