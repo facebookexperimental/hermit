@@ -29553,6 +29553,70 @@ echo "exit=$?"
     );
 }
 
+/// The covered host mount stays out of the guest's mount table only while
+/// it is covered; a guest that removes the cover still meets the host's
+/// changes below it. The outside (an `unshare -Urm` standing in for the
+/// host) mounts a tmpfs at `covered` with another at `covered/x`; the run
+/// covers `covered` with its own tmpfs. The guest unmounts that tmpfs,
+/// exposing the host's `covered`, and waits; the outside unmounts
+/// `covered/x` and removes it; the guest then binds `covered`
+/// non-recursively, which Linux refuses while it holds a locked child and
+/// allows once it holds none. The result depends on the host's timing, so
+/// the run stops by name.
+#[test]
+fn a_guest_that_uncovers_a_hidden_host_mount_still_stops_on_its_host_changes() {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let fixture = r#"
+hermit=$1; dir=$2; d=$dir/covered
+mkdir "$d" && mount -t tmpfs none "$d" && mkdir "$d/x" && mount -t tmpfs none "$d/x" \
+    && mkfifo "$dir/ready" "$dir/release" || { echo setup-failed; exit 0; }
+timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z \
+    --mount "type=tmpfs,target=$d" -- /bin/sh -c '
+        umount "$3" && echo uncovered && echo seeded > "$1" && cat "$2" > /dev/null \
+            && mkdir -p /tmp/b && mount --bind "$3" /tmp/b; echo "bind rc=$?"
+    ' guest "$dir/ready" "$dir/release" "$d" > "$dir/out" 2> "$dir/err" &
+run=$!
+if ! timeout 120 cat "$dir/ready" > /dev/null; then
+    kill "$run"; wait "$run"; echo "never-seeded exit=$?"; exit 0
+fi
+umount "$d/x" && rmdir "$d/x" || { echo removal-failed; exit 0; }
+timeout 120 sh -c 'echo released > "$1"' sh "$dir/release" || echo release-timed-out
+wait "$run"
+echo "exit=$?"
+"#;
+    let output = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--",
+            "/bin/sh",
+            "-c",
+        ])
+        .arg(fixture)
+        .arg("fixture")
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .arg(directory.path())
+        .output()
+        .expect("run the uncovered-mount fixture");
+    let guest_stdout = fs::read_to_string(directory.path().join("out")).unwrap_or_default();
+    let guest_stderr = fs::read_to_string(directory.path().join("err")).unwrap_or_default();
+    assert_eq!(
+        stdout(&output),
+        format!("exit={HERMIT_POLICY_REFUSAL_EXIT}\n"),
+        "fixture: {output:?}\nguest stdout:\n{guest_stdout}\nhermit stderr:\n{guest_stderr}"
+    );
+    assert_eq!(
+        guest_stdout, "uncovered\n",
+        "hermit stderr:\n{guest_stderr}"
+    );
+    assert!(
+        guest_stderr.contains("a bind of it checks the locked children it had"),
+        "the stop names the bind that depends on the host's detach; hermit stderr:\n{guest_stderr}"
+    );
+}
+
 /// The host-`/etc` fixture of the two tests below, run inside an
 /// `unshare -Urm` that stands in for the host: its `/etc` is a directory
 /// this test owns, holding every entry of the real `/etc` as a symbolic
