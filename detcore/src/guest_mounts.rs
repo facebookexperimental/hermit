@@ -1345,10 +1345,11 @@ impl GuestMountState {
                 if let Some(number) = numbering.fresh(u64::from(row.classic_id)) {
                     self.presented.insert(*created, number);
                 }
-                if !self.presented_dev.contains_key(&sb) {
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    self.presented_dev.entry(sb)
+                {
                     let dev = devices.fresh(row.raw_device());
-                    self.presented_dev
-                        .insert(sb, (libc::major(dev), libc::minor(dev)));
+                    slot.insert((libc::major(dev), libc::minor(dev)));
                 }
             }
         }
