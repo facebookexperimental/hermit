@@ -8912,6 +8912,7 @@ impl<T> ThreadState<T> {
             replay_served_from_log: false,
             reads_signalfd: false,
             read_fd: None,
+            signal_wake_mask: 0,
             polls_guest_state_only: false,
             polls_a_named_fifo: false,
             relies_on_guest_held_marks: false,
@@ -9144,6 +9145,22 @@ impl<T> ThreadState<T> {
             first
         });
         timerfds
+    }
+
+    /// The union of the signals every signalfd in this thread's descriptor
+    /// table reads, as Detcore records them (`FdinfoFacts::Signalfd`); a
+    /// signalfd whose mask the model does not hold counts as reading every
+    /// signal (`Resources::signal_wake_mask`).
+    pub(crate) fn signalfd_masks(&self) -> u64 {
+        self.metadata()
+            .file_handles
+            .values()
+            .filter(|detfd| matches!(detfd.ty(), FdType::Signalfd))
+            .map(|detfd| match detfd.fdinfo_facts() {
+                Some(crate::fd::FdinfoFacts::Signalfd { mask }) => mask,
+                _ => !0,
+            })
+            .fold(0, |union, mask| union | mask)
     }
 
     /// Whether this thread's descriptor table holds a signalfd, as Detcore

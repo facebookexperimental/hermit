@@ -27974,83 +27974,112 @@ fn run_ptrace_a_child_exit_settles_before_its_sigchld() {
     assert_eq!(stdout(&output), expected);
 }
 
-/// tests/nested-containers/repro/sigchld_signalfd.c with `8 4000`: a parent
-/// that blocks SIGCHLD reads a blocking SIGCHLD signalfd, as conmon reads its
-/// own, while a busy sibling makes 4000 system calls and eight more children
-/// sleep 1 to 8 ms and exit; after each read it reaps every child that has
-/// exited. Detcore makes a new signalfd physically nonblocking, so the
-/// logically blocking read waits in Detcore's turns and each attempt is a
-/// nonblocking read at a deterministic point. Before, the read waited in the
-/// kernel outside the schedule and rejoined it at a turn the host's timing
-/// chose: on 4a600a44, 5 of 6 such verify runs diverged, at the reader's
-/// re-admission or at the record it read, and 8 fresh runs printed three
-/// different read times. The run must reach bitwise parity with INFO
-/// messages compared, and its rounds must reap every child exactly once.
+/// tests/nested-containers/repro/sigchld_signalfd.c: a parent that blocks
+/// SIGCHLD waits on a blocking SIGCHLD signalfd, as conmon does, while its
+/// children exit 5 ms apart; each child records the virtual time at which it
+/// exits. Detcore makes a new signalfd physically nonblocking, so a logically
+/// blocking read waits in Detcore's turns, and a signal queued for the
+/// process readies every waiter it can complete at the send
+/// (`Scheduler::ready_signal_pollers`), as Linux's `signalfd_notify` wakes
+/// every signalfd reader of the process. Each wait (a `read` in the main
+/// thread or in a second thread, a `poll`, an `epoll_wait`) must reach
+/// bitwise parity with INFO messages compared and, as natively, wake once per
+/// child, within 2 ms of virtual time of that child's exit: the child's
+/// `exit_group` and the turn that sends its SIGCHLD cost 1.26 ms (`read`) or
+/// 1.77 ms (`poll`, `epoll_wait`, then `read`). Before the signalfd was made
+/// nonblocking, the read ran in the kernel outside the schedule and rejoined
+/// it at a turn the host's timing chose (on 4a600a44, 6 of 6 verify runs of
+/// `8 4000` diverged), and a poll or epoll wait on it at base returned two
+/// children late in one round.
 #[test]
 fn run_ptrace_a_blocking_signalfd_read_waits_in_turns() {
     let _guard = hermit_run_guard();
     let guest = sigchld_signalfd_guest()
         .to_str()
         .expect("guest path should be UTF-8");
-    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let report = directory.path().join("verify.json");
-    let report_arg = report.to_str().expect("report path should be UTF-8");
-    let args = [
-        "--backend=ptrace",
-        "run",
-        "--strict",
-        "--base-env=minimal",
-        "--epoch=2026-01-01T00:00:00Z",
-        "--verify",
-        "--verify-strict",
-        "--verify-json",
-        report_arg,
-        "--",
-        guest,
-        "8",
-        "4000",
-    ];
-    let output = hermit(&args);
-    assert_success(&output, &args);
-    let verdict: serde_json::Value =
-        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
-            .expect("strict verification verdict is valid JSON");
-    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
-    for side in ["left", "right"] {
-        assert!(
-            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
-            "no INFO messages compared: {verdict}"
+    for (wait, reader) in [
+        ("read", "main"),
+        ("read", "thread"),
+        ("poll", "main"),
+        ("epoll", "main"),
+    ] {
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let report = directory.path().join("verify.json");
+        let report_arg = report.to_str().expect("report path should be UTF-8");
+        let args = [
+            "--backend=ptrace",
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            report_arg,
+            "--",
+            guest,
+            "3",
+            "0",
+            "5000",
+            wait,
+            reader,
+        ];
+        let output = hermit(&args);
+        assert_success(&output, &args);
+        let verdict: serde_json::Value = serde_json::from_slice(
+            &fs::read(&report).expect("strict verification wrote no verdict"),
+        )
+        .expect("strict verification verdict is valid JSON");
+        assert_eq!(
+            verdict["bitwise_parity"], true,
+            "{wait} {reader}: {verdict}"
         );
-    }
-    let printed = stdout(&output);
-    let mut lines = printed.lines();
-    assert_eq!(
-        lines.next(),
-        Some("start children=8 busy_iters=4000"),
-        "{printed}"
-    );
-    let mut reaped = Vec::new();
-    let mut done = false;
-    for (rounds, line) in lines.by_ref().enumerate() {
-        if line == "done" {
-            done = true;
-            break;
+        for side in ["left", "right"] {
+            assert!(
+                verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+                "{wait} {reader}: no INFO messages compared: {verdict}"
+            );
         }
-        assert!(
-            line.starts_with(&format!("round {rounds}: t=")) && line.contains(" signo=17 code=1 "),
-            "unexpected round line {line:?} in:\n{printed}"
+        let printed = stdout(&output);
+        let mut lines = printed.lines();
+        assert_eq!(
+            lines.next(),
+            Some(
+                format!(
+                    "start children=3 busy_iters=0 child_step_us=5000 wait={wait} reader={reader}"
+                )
+                .as_str()
+            ),
+            "{printed}"
         );
-        let (_, codes) = line
-            .split_once(" reaped:")
-            .unwrap_or_else(|| panic!("no reaped list in {line:?} in:\n{printed}"));
-        reaped.extend(codes.split_whitespace().map(|code| {
-            code.parse::<i32>()
-                .unwrap_or_else(|_| panic!("bad exit code {code:?} in:\n{printed}"))
-        }));
+        // One round per child, in exit order, each reaping only that child,
+        // within 2 ms of its exit.
+        for child in 1..=3 {
+            let line = lines
+                .next()
+                .unwrap_or_else(|| panic!("{wait} {reader}: no round {child}:\n{printed}"));
+            let prefix = format!("round {}: t=", child - 1);
+            let reaped = format!(" reaped: {child}(exit ");
+            assert!(
+                line.starts_with(&prefix)
+                    && line.contains(" signo=17 code=1 ")
+                    && line.contains(&reaped)
+                    && line.matches("(exit ").count() == 1,
+                "{wait} {reader}: round {child} is not child {child} alone: {line:?} in:\n{printed}"
+            );
+            let woke: i64 = line
+                .rsplit_once(" woke +")
+                .and_then(|(_, rest)| rest.strip_suffix(" us)"))
+                .and_then(|micros| micros.parse().ok())
+                .unwrap_or_else(|| panic!("{wait} {reader}: no wake delay in {line:?}"));
+            assert!(
+                (0..=2000).contains(&woke),
+                "{wait} {reader}: child {child} woke its waiter {woke} us after it exited: {line:?}"
+            );
+        }
+        assert_eq!(lines.next(), Some("done"), "{printed}");
+        assert_eq!(lines.next(), None, "{printed}");
     }
-    assert!(done && lines.next().is_none(), "{printed}");
-    reaped.sort_unstable();
-    assert_eq!(reaped, vec![1, 2, 3, 4, 5, 6, 7, 8, 100], "{printed}");
 }
 
 /// tests/c/record_lock_wait.c: waiting record locks (`F_SETLKW`) under

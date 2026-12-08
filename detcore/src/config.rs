@@ -525,6 +525,12 @@ mod tests {
         // 71 and this one refuse each other. after(71); digest computed at
         // this head.
         (72, "c71cd84b9073f559", "878bf500cb907b38"),
+        // Adds `Resources::signal_wake_mask`: the scheduler readies a
+        // signalfd reader or an rt_sigtimedwait waiter at the send that
+        // queues a signal it waits for (nested-containers, the signalfd wake).
+        // A build at 72 and this one refuse each other. after(72); digest
+        // computed at this head.
+        (73, "c71cd84b9073f559", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

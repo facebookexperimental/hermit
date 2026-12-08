@@ -5997,6 +5997,15 @@ impl GlobalState {
                         scope == SignalScope::Thread,
                     );
                     scheduler.notify_signal_pending(dettid, SigWrapper(signal));
+                    // Every signalfd reader of the target, and a sigtimedwait of
+                    // the signal, waits no longer than this commit point
+                    // (`Scheduler::ready_signal_pollers`).
+                    scheduler.ready_signal_pollers_for_guest_send(
+                        dettid,
+                        SigWrapper(signal),
+                        scope == SignalScope::Thread,
+                        target_process,
+                    );
                     let dbt = self.cfg.backend.requires_thread_directed_process_signals;
                     // kill, rt_sigqueueinfo and a pidfd without
                     // PIDFD_SIGNAL_THREAD name a process; tgkill, tkill,
@@ -7873,6 +7882,7 @@ impl GlobalState {
                     replay_served_from_log: false,
                     reads_signalfd: false,
                     read_fd: None,
+                    signal_wake_mask: 0,
                     polls_guest_state_only: false,
                     polls_a_named_fifo: false,
                     relies_on_guest_held_marks: false,
@@ -9281,8 +9291,10 @@ pub enum SignalScope {
 /// adds `RecordProcfsInstance` and `ProcfsInstanceTask`, the PID namespace a
 /// guest-mounted procfs instance numbers tasks in. 72 adds
 /// `ExitTeardownsPending`, which a waiting record lock's try asks before it
-/// is made. 72 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 72;
+/// is made. 73 adds `Resources::signal_wake_mask`, by which the scheduler
+/// readies a signalfd reader or an `rt_sigtimedwait` waiter at the send that
+/// queues one of its signals. 73 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 73;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
