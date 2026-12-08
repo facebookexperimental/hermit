@@ -846,6 +846,23 @@ impl GuestMountState {
             .or(self.default_ns)
     }
 
+    /// The user namespace that owns mount namespace `ns`, which `request_of`
+    /// takes as the caller's for an unshare: the container's (`fallback`)
+    /// for a namespace the model knows no owner of. A copy is locked and
+    /// made a slave only when the new namespace's owner differs from the
+    /// source's (`copy_mnt_ns`), so a nested unshare(CLONE_NEWNS) inside a
+    /// user namespace the guest made must not be taken as one from the
+    /// container's. Open problem: a caller that entered a user namespace by
+    /// a separate unshare(CLONE_NEWUSER) is in a namespace the model does
+    /// not see, and its unshare(CLONE_NEWNS) is still taken as one by the
+    /// owner.
+    fn owner_of(&self, ns: nsm::NsId, fallback: nsm::NsId) -> nsm::NsId {
+        self.model
+            .namespace(ns)
+            .and_then(|namespace| namespace.owner_user_ns)
+            .unwrap_or(fallback)
+    }
+
     /// The root `chroot` gave `task`, when it is not its namespace's root
     /// (a root the model places on a mount of another namespace, as after an
     /// unshare, is not followed and counts as unplaced: `None`, and the
@@ -1516,7 +1533,7 @@ impl GuestMountState {
                 detail: "the caller's mount namespace has no root".to_owned(),
             };
         };
-        let request = request_of(op, user_ns);
+        let request = request_of(op, self.owner_of(ns, user_ns));
         let lookups = match self.lookups(&caller, facts) {
             Ok(lookups) => lookups,
             Err(detail) => return MountReply::Diverged { detail },
@@ -1581,7 +1598,7 @@ impl GuestMountState {
         let Some(caller) = self.caller(task, ns) else {
             return diverged("the caller's mount namespace has no root".to_owned());
         };
-        let request = request_of(op, user_ns);
+        let request = request_of(op, self.owner_of(ns, user_ns));
         let lookups = match self.lookups(&caller, facts) {
             Ok(lookups) => lookups,
             Err(detail) => return diverged(detail),
