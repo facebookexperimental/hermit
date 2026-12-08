@@ -1129,14 +1129,45 @@ impl MountIdPool {
     }
 }
 
+/// Pool keys of numbers whose classic mount ID a later guest mount reused
+/// (`MountIdPool::fresh`): above every classic ID (those are 32-bit).
+const RETIRED_MOUNT_ID_KEY_BASE: u64 = 1 << 62;
+
 impl crate::guest_mounts::MountNumbering for MountIdPool {
     fn number(&mut self, raw: u64) -> Option<u64> {
         self.assign(raw)
+    }
+
+    fn fresh(&mut self, raw: u64) -> Option<u64> {
+        let Self::Ready {
+            mount_ids,
+            assignment_order,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let number = u64::try_from(assignment_order.len()).ok()?.checked_add(1)?;
+        if let Some(old) = mount_ids.remove(&raw) {
+            let retired = RETIRED_MOUNT_ID_KEY_BASE + old;
+            mount_ids.insert(retired, old);
+            if let Some(slot) = assignment_order.iter_mut().find(|slot| **slot == raw) {
+                *slot = retired;
+            }
+        }
+        mount_ids.insert(raw, number);
+        assignment_order.push(raw);
+        Some(number)
     }
 }
 
 impl crate::guest_mounts::DeviceNumbering for DevicePool {
     fn number(&mut self, raw: u64) -> u64 {
+        self.determinize(raw)
+    }
+
+    fn fresh(&mut self, raw: u64) -> u64 {
+        self.devices.remove(&raw);
         self.determinize(raw)
     }
 }

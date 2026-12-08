@@ -502,6 +502,12 @@ pub(crate) trait MountNumbering {
     /// The guest-visible number for classic mount ID `raw`, numbering it next
     /// if this is its first observation. `None` where the pool cannot.
     fn number(&mut self, raw: u64) -> Option<u64>;
+    /// The next number, for a mount the guest just created whose classic ID
+    /// is `raw`. Linux reuses classic IDs (the lowest free one, host-wide),
+    /// so `raw` may name a mount numbered earlier that is gone: the new
+    /// mount still gets the next number, never the old one. `None` where
+    /// the pool cannot.
+    fn fresh(&mut self, raw: u64) -> Option<u64>;
 }
 
 /// The run's device numbering (`DevicePool`), for the superblocks the guest
@@ -509,6 +515,9 @@ pub(crate) trait MountNumbering {
 pub(crate) trait DeviceNumbering {
     /// The presented device for raw device `raw`.
     fn number(&mut self, raw: u64) -> u64;
+    /// The next presented device, for a superblock the guest just created
+    /// whose raw device is `raw` (Linux reuses anonymous device numbers).
+    fn fresh(&mut self, raw: u64) -> u64;
 }
 
 /// The `IdSource` Detcore injects: deterministic counters in creation
@@ -1279,11 +1288,11 @@ impl GuestMountState {
             let kernel = mount.kernel_id;
             if let Some(row) = kernel.and_then(|k| by_unique.get(&k)) {
                 shown_created += 1;
-                if let Some(number) = numbering.number(u64::from(row.classic_id)) {
+                if let Some(number) = numbering.fresh(u64::from(row.classic_id)) {
                     self.presented.insert(*created, number);
                 }
                 if !self.presented_dev.contains_key(&sb) {
-                    let dev = devices.number(row.raw_device());
+                    let dev = devices.fresh(row.raw_device());
                     self.presented_dev
                         .insert(sb, (libc::major(dev), libc::minor(dev)));
                 }
@@ -1294,7 +1303,7 @@ impl GuestMountState {
             if let Some(root) = outcome.table.mounts.iter().find(|m| {
                 !by_unique.contains_key(&m.parent_unique_id) || m.parent_unique_id == m.unique_id
             }) && root.parent_unique_id != root.unique_id
-                && let Some(number) = numbering.number(u64::from(root.classic_parent_id))
+                && let Some(number) = numbering.fresh(u64::from(root.classic_parent_id))
             {
                 self.root_parent.insert(new_ns, number);
             }
@@ -1426,12 +1435,18 @@ mod tests {
             self.0 += 1;
             Some(self.0)
         }
+        fn fresh(&mut self, raw: u64) -> Option<u64> {
+            self.number(raw)
+        }
     }
     struct Devs(u64);
     impl DeviceNumbering for Devs {
         fn number(&mut self, _raw: u64) -> u64 {
             self.0 += 1;
             self.0
+        }
+        fn fresh(&mut self, raw: u64) -> u64 {
+            self.number(raw)
         }
     }
 
