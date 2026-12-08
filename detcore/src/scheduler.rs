@@ -4024,13 +4024,66 @@ impl ThreadTree {
         self.pid_ns_depth.insert(pid, depth);
     }
 
-    /// `pid` was made after its creator's `unshare(CLONE_NEWPID)`, into the
-    /// namespace that unshare made, whose init already exists: it lives one
-    /// level below its creator's (`pid_ns_depth`), and is no init
+    /// `pid` was made into an existing namespace its creator's children go
+    /// to, whose init is `init`: the one its creator's `unshare(CLONE_NEWPID)`
+    /// made, one level below the creator's, or one its creator's
+    /// `setns(CLONE_NEWPID)` entered, at any depth below it. It lives at the
+    /// init's depth (`pid_ns_depth`), and is no init
     /// (`other_namespaces::ChildPidNamespace::Joins`).
-    pub fn join_children_pid_namespace(&mut self, pid: DetPid) {
-        let depth = self.pid_ns_depth(pid) + 1;
+    pub fn join_children_pid_namespace(&mut self, pid: DetPid, init: DetPid) {
+        let depth = self.pid_ns_depth(init);
         self.pid_ns_depth.insert(pid, depth);
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-setns-pid): the record of a
+    // successful setns into a PID namespace.
+    /// `task`'s `setns(CLONE_NEWPID)` into the PID namespace numbered `id`
+    /// succeeded, so the kernel found that namespace to be the task's own or
+    /// one below it (`pidns_install`, kernel/pid_namespace.c): record where
+    /// its children go (`OtherNamespaces::set_pid_for_children`).
+    /// `Ok(true)` where that is not its own namespace, `Ok(false)` where it
+    /// is. `Err` where the record disagrees with the kernel: a number it
+    /// never gave a PID namespace, or a namespace that is neither the task's
+    /// nor below it.
+    pub fn enter_pid_namespace_for_children(
+        &mut self,
+        task: DetTid,
+        id: u32,
+    ) -> Result<bool, String> {
+        let Some(target) = self.other_namespaces.pid_namespace_init(id) else {
+            return Err(format!(
+                "the record numbered no PID namespace {id}, which the kernel let task {task} enter"
+            ));
+        };
+        let own = self.pid_namespaces.chain_of(task);
+        let Some(init) = target else {
+            // The container's namespace, below nothing the run made.
+            return if own.is_empty() {
+                self.other_namespaces.set_pid_for_children(task, None);
+                Ok(false)
+            } else {
+                Err(format!(
+                    "task {task}, in a nested PID namespace, entered the container's, an \
+                     ancestor of its own, which Linux refuses"
+                ))
+            };
+        };
+        let chain = self.pid_namespaces.chain_of(init);
+        if !chain.starts_with(&own) || chain.last() != Some(&init) {
+            return Err(format!(
+                "task {task} (PID namespaces {own:?}) entered the PID namespace of init {init} \
+                 (namespaces {chain:?}), which the record does not hold at or below its own"
+            ));
+        }
+        if chain.len() == own.len() {
+            self.other_namespaces.set_pid_for_children(task, None);
+            Ok(false)
+        } else {
+            self.other_namespaces
+                .set_pid_for_children(task, Some((id, init)));
+            Ok(true)
+        }
     }
 
     /// The identities `task`'s namespace links show

@@ -6771,6 +6771,21 @@ impl GlobalState {
                 let mut sched = self.lock_rpc_scheduler(false).await;
                 R::EnterNamespace(sched.thread_tree.other_namespaces.enter(dtid, kind, id))
             }
+            GlobalRequest::EnterPidNamespaceForChildren(id) => {
+                let mut sched = self.lock_rpc_scheduler(false).await;
+                R::EnterPidNamespaceForChildren(
+                    sched.thread_tree.enter_pid_namespace_for_children(dtid, id),
+                )
+            }
+            GlobalRequest::ProcessNamespaceLinks(process) => {
+                let sched = self.lock_rpc_scheduler(false).await;
+                R::ProcessNamespaceLinks(
+                    sched
+                        .thread_tree
+                        .process_of(process)
+                        .map(|leader| sched.thread_tree.namespace_links(leader)),
+                )
+            }
             GlobalRequest::UnshareTaskCheck(flags) => {
                 let sched = self.lock_rpc_scheduler(false).await;
                 R::UnshareTaskCheck(sched.unshare_task_check(dtid, flags))
@@ -7852,8 +7867,10 @@ impl GlobalState {
                 if new_pid_namespace {
                     sched.thread_tree.enter_new_pid_namespace(child_dettid);
                     sched.thread_tree.mark_pid_namespace_init(child_dettid);
-                } else if let ChildPidNamespace::Joins(_) = children_namespace {
-                    sched.thread_tree.join_children_pid_namespace(child_dettid);
+                } else if let ChildPidNamespace::Joins(init) = children_namespace {
+                    sched
+                        .thread_tree
+                        .join_children_pid_namespace(child_dettid, init);
                 }
                 // The child's UTS, IPC, cgroup and network namespaces, and
                 // the number of each namespace its clone made, in Linux's
@@ -7901,12 +7918,16 @@ impl GlobalState {
                 // A nested task's pid in each namespace is fixed now, in its
                 // creator's turn, before either runs again
                 // (https://github.com/rrnewton/hermit/issues/4155).
+                // A process joining an existing namespace its creator's
+                // children go to has that namespace's chain, the init's own:
+                // one level below the creator's after its unshare, any
+                // number after its setns (`ThreadTree::join_children_pid_namespace`).
                 let pid_namespaces = &mut sched.thread_tree.pid_namespaces;
                 let mut chain = pid_namespaces.chain_of(parent_dettid);
                 if new_pid_namespace {
                     chain.push(child_dettid);
                 } else if let ChildPidNamespace::Joins(init) = children_namespace {
-                    chain.push(init);
+                    chain = pid_namespaces.chain_of(init);
                 }
                 if let Some(reason) = pid_namespaces.untranslatable(parent_dettid) {
                     let reason = format!("its creator {parent_dettid}: {reason}");
@@ -9648,8 +9669,11 @@ pub enum SignalScope {
 /// `MountRpc::CanEnterMountNs` and `MountRpc::EnteredMountNs`, with which the
 /// guest-mount model follows a setns into a mount namespace. 86 makes
 /// `CreateChildThread` and `CreateVforkChildThread` carry the child's pid in
-/// each PID namespace (`Guest::namespace_pids`). 86 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 86;
+/// each PID namespace (`Guest::namespace_pids`). 87 adds
+/// `EnterPidNamespaceForChildren`, the record of a setns into a PID namespace,
+/// and `ProcessNamespaceLinks`, the namespaces a setns through a pidfd enters.
+/// 87 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 87;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10819,6 +10843,14 @@ pub enum GlobalRequest {
     /// A change to the guest's waiting POSIX record-lock requests, for
     /// Linux's deadlock check (`record_lock_waits`). Appended last.
     RecordLockWait(crate::record_lock_waits::RecordLockWaitOp),
+    /// The sender's `setns(CLONE_NEWPID)` into the PID namespace with this
+    /// number succeeded (`ThreadTree::enter_pid_namespace_for_children`).
+    /// Appended last.
+    EnterPidNamespaceForChildren(u32),
+    /// The namespaces of the process with this number, which a `setns`
+    /// through a pidfd for it enters (`ThreadTree::namespace_links`).
+    /// Appended last.
+    ProcessNamespaceLinks(DetPid),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -11320,6 +11352,13 @@ pub enum GlobalResponse {
     DeclareInitialSignals(()),
     /// The answer to `GlobalRequest::RecordLockWait`. Appended last.
     RecordLockWait(crate::record_lock_waits::Verdict),
+    /// The answer to `GlobalRequest::EnterPidNamespaceForChildren`: whether
+    /// the sender's children now go to a namespace other than its own, or
+    /// why the record disagrees with the kernel. Appended last.
+    EnterPidNamespaceForChildren(Result<bool, String>),
+    /// The answer to `GlobalRequest::ProcessNamespaceLinks`: `None` for a
+    /// process the scheduler does not know. Appended last.
+    ProcessNamespaceLinks(Option<crate::scheduler::other_namespaces::NamespaceLinks>),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -12287,6 +12326,48 @@ where
         GlobalResponse::EnterNamespace(changed) => Some(changed),
         GlobalResponse::ThreadExited => None,
         other => panic!("unexpected response to EnterNamespace: {other:?}"),
+    }
+}
+
+/// The sender's `setns(CLONE_NEWPID)` into the PID namespace numbered `id`
+/// succeeded (`GlobalRequest::EnterPidNamespaceForChildren`): whether its
+/// children now go to another namespace than its own, why the record
+/// disagrees, or `None` for a sender the scheduler no longer knows.
+pub(crate) async fn enter_pid_namespace_for_children<G, T>(
+    guest: &mut G,
+    id: u32,
+) -> Option<Result<bool, String>>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::EnterPidNamespaceForChildren(id))
+        .await
+        .1
+    {
+        GlobalResponse::EnterPidNamespaceForChildren(answer) => Some(answer),
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to EnterPidNamespaceForChildren: {other:?}"),
+    }
+}
+
+/// The namespaces of process `process` (`GlobalRequest::ProcessNamespaceLinks`),
+/// or `None` for a process, or a sender, the scheduler does not know.
+pub(crate) async fn process_namespace_links<G, T>(
+    guest: &mut G,
+    process: DetPid,
+) -> Option<crate::scheduler::other_namespaces::NamespaceLinks>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::ProcessNamespaceLinks(process))
+        .await
+        .1
+    {
+        GlobalResponse::ProcessNamespaceLinks(links) => links,
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to ProcessNamespaceLinks: {other:?}"),
     }
 }
 

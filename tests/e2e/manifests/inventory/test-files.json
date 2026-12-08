@@ -3080,9 +3080,21 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/setns_pid_namespace.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/setns_pid_namespace.c is owned by hermit-cli/tests/cli.rs: run_ptrace_setns_into_a_pid_namespace_moves_only_the_callers_children compiles this guest, which enters a child's PID namespace for its children with setns(fd, CLONE_NEWPID), forks a process that is pid 2 there, has it try an ancestor's namespace and a wrong kind, and enters its own namespace again, printing each answer; the test requires the native output under unshare -Urpf --mount-proc, natively and at bitwise parity under hermit run --strict --verify --verify-strict on ptrace. It remains a guest fixture because a generic manifest cannot assert this exact output."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/setns_pidfd.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/setns_pidfd.c is owned by hermit-cli/tests/cli.rs: run_ptrace_setns_through_a_pidfd_joins_its_processs_namespaces compiles this guest, which joins six namespaces of a child at once with setns(pidfd, flags) after the two EINVAL cases, then compares its host name, namespace links and a forked process's pid with the child's; the test requires the native output under unshare -Urpf --mount-proc, natively and at bitwise parity under hermit run --strict --verify --verify-strict on ptrace. It remains a guest fixture because a generic manifest cannot assert this exact output."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/setns_refusal_rows.c",
       "runner": "hermit-cli/tests/cli.rs",
-      "why": "tests/c/setns_refusal_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_setns_refuses_by_name_what_it_does_not_model compiles this guest, which calls setns into a user, PID, mount and time namespace and through a pidfd, through an O_PATH namespace descriptor, and through a UTS namespace descriptor reopened through /proc/self/fd and one opened through a symlink, which Detcore did not see opened by a namespace link, and requires each named refusal's reason on standard error with EPERM for the guest under --allow-unsupported-syscalls, Linux's EBADF for the O_PATH descriptor, and the policy-refusal exit under --strict; it remains a guest fixture because its CLI test checks exact stdout and the refusal messages."
+      "why": "tests/c/setns_refusal_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_setns_refuses_by_name_what_it_does_not_model compiles this guest, which calls setns into a user, PID, mount and time namespace and through a pidfd, through an O_PATH namespace descriptor, and through a UTS namespace descriptor reopened through /proc/self/fd and one opened through a symlink, which Detcore did not see opened by a namespace link, and requires each named refusal's reason on standard error with EPERM for the guest under --allow-unsupported-syscalls (the user, PID, time and pidfd rows, each into the caller's own namespace, get Linux's answers, as natively), Linux's EBADF for the O_PATH descriptor, and the policy-refusal exit under --strict; it remains a guest fixture because its CLI test checks exact stdout and the refusal messages."
     },
     {
       "disposition": "guest-fixture",

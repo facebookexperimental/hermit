@@ -878,10 +878,18 @@ impl<T: RecordOrReplay> Detcore<T> {
     ///   namespace, so the kernel makes the kind's checks), and only its
     ///   success moves the caller's record. A task that enters a network
     ///   namespace makes its later sockets there (`syscalls::net_namespaces`).
-    /// - **Refused by name**: user, PID, mount and time namespaces, a pidfd,
-    ///   and an nsfs file Detcore did not see opened by a namespace link (one
-    ///   reached by a bind mount of a namespace link, an `NS_GET_*` ioctl, or
-    ///   received over `SCM_RIGHTS`).
+    /// - **PID**, which the kernel holds: the guest's call is performed, and
+    ///   only its success moves the namespace the caller's children are made
+    ///   in ([`Self::setns_pid_namespace`]).
+    /// - **A pidfd**: several namespaces of its process at once
+    ///   ([`Self::setns_pidfd`]).
+    /// - **The caller's own user namespace**: Linux's `EINVAL`
+    ///   (`userns_install`); **its own time namespace**: the guest's call is
+    ///   performed ([`Self::setns_time_namespace`]).
+    /// - **Refused by name**: another user or time namespace, and an nsfs
+    ///   file Detcore did not see opened by a namespace link (one reached by
+    ///   a bind mount of a namespace link, an `NS_GET_*` ioctl, or received
+    ///   over `SCM_RIGHTS`).
     ///
     /// Every change is a detlog INFO event.
     // AUTONOMOUS-BOT-IMPLEMENTED
@@ -947,31 +955,35 @@ impl<T: RecordOrReplay> Detcore<T> {
                 | NamespaceKind::Net),
                 id,
             ) => (kind, id),
-            NsfsTarget::Recorded(NamespaceKind::User, _) => {
+            NsfsTarget::Recorded(NamespaceKind::User, id) => {
+                // Linux refuses reentering the caller's own user namespace
+                // (`userns_install`, kernel/user_namespace.c: EINVAL), which
+                // container runtimes meet joining a container without a user
+                // namespace of its own; a move to another is refused by name.
+                let caller = guest.thread_state().dettid;
+                if crate::tool_global::process_namespace_links(guest, caller)
+                    .await
+                    .is_some_and(|own| own.user == id)
+                {
+                    detlog!(
+                        "[dtid {}] setns: fd {} names the caller's own user namespace: EINVAL",
+                        dettid,
+                        fd
+                    );
+                    return Err(Errno::EINVAL.into());
+                }
                 return Err(self
                     .refuse_setns_because(
                         guest,
-                        "setns into a user namespace: Detcore does not follow a task's move between user namespaces",
+                        "setns into a user namespace other than the caller's: Detcore does not follow a task's move between user namespaces",
                     )
                     .await);
             }
-            NsfsTarget::Recorded(NamespaceKind::Pid, _) => {
-                return Err(self
-                    .refuse_setns_because(
-                        guest,
-                        "setns into a PID namespace: Detcore does not follow a change of the namespace a task's children are made in by setns",
-                    )
-                    .await);
+            NsfsTarget::Recorded(NamespaceKind::Pid, id) => {
+                return self.setns_pid_namespace(guest, call, id).await;
             }
             NsfsTarget::Mount => return self.setns_mount_namespace(guest, call, fd).await,
-            NsfsTarget::Time => {
-                return Err(self
-                    .refuse_setns_because(
-                        guest,
-                        "setns into a time namespace: Detcore's virtual clock is one for the run",
-                    )
-                    .await);
-            }
+            NsfsTarget::Time => return self.setns_time_namespace(guest, call, fd).await,
         };
         if kind == NamespaceKind::Uts {
             match crate::tool_global::uts_authority_over(guest, dettid, id).await {
@@ -1037,10 +1049,17 @@ impl<T: RecordOrReplay> Detcore<T> {
                     "setns through an nsfs file Detcore did not see opened by a namespace link (/proc/<pid>/ns/<name>), so it does not know which namespace it names",
                 )
                 .await),
+            Ok(PIDFS_MAGIC | ANON_INODE_FS_MAGIC)
+                if let Ok(Some(process)) = guest
+                    .thread_state()
+                    .with_detfd(fd, |detfd| detfd.pidfd_target()) =>
+            {
+                self.setns_pidfd(guest, call, fd, process).await
+            }
             Ok(PIDFS_MAGIC | ANON_INODE_FS_MAGIC) => Err(self
                 .refuse_setns_because(
                     guest,
-                    "setns through a pidfd (or another anonymous-inode file): Detcore does not model entering a process's namespaces",
+                    "setns through a pidfd Detcore did not see made (or another anonymous-inode file): Detcore does not know which process's namespaces it names",
                 )
                 .await),
             Ok(_) => {
@@ -1053,6 +1072,378 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             Err(_) => self.refuse_namespace_operation(guest, call).await,
         }
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-setns-time): setns(2) into the
+    // caller's own time namespace, performed.
+    /// `setns(fd, CLONE_NEWTIME)` (`timens_install`,
+    /// kernel/time/namespace.c). Into the caller's own time namespace, which
+    /// changes no clock, the guest's call is performed and the kernel answers
+    /// (`EUSERS` for a caller with other threads, `EPERM` without
+    /// `CAP_SYS_ADMIN` over the namespace's user namespace and the caller's,
+    /// as in Hermit's container, whose time namespace is the host's); a
+    /// container runtime joining a container's namespaces one at a time meets
+    /// it. Detcore's virtual clock is one for the run, so a move to another
+    /// time namespace is refused by name, as is a descriptor whose namespace
+    /// the tool cannot compare with the caller's.
+    async fn setns_time_namespace<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+        fd: i32,
+    ) -> Result<i64, Error> {
+        let tid = guest.tid().as_raw();
+        let own = self.task_link(tid, "ns/time");
+        let named = self.task_link(tid, &format!("fd/{fd}"));
+        match (own, named) {
+            (Some(own), Some(named)) if own == named => {
+                detlog!(
+                    "[dtid {}] setns: fd {} names the caller's own time namespace: performed",
+                    guest.thread_state().dettid,
+                    fd
+                );
+                guest.inject(call).await.map_err(Error::from)
+            }
+            _ => Err(self
+                .refuse_setns_because(
+                    guest,
+                    "setns into a time namespace other than the caller's own: Detcore's virtual clock is one for the run",
+                )
+                .await),
+        }
+    }
+
+    /// The target of the procfs link `link` (`ns/<name>`, `fd/<n>`) of guest
+    /// task `task`, read by the tool where it runs apart from the guest and
+    /// can name its tasks (`syscalls::namespace::guest_task_objects_procfs`);
+    /// `None` elsewhere, or where it cannot be read.
+    fn task_link(&self, task: i32, link: &str) -> Option<std::path::PathBuf> {
+        if self.cfg.backend.tool_shares_guest_descriptor_table {
+            return None;
+        }
+        let directory = super::namespace::guest_task_objects_procfs(&self.cfg.backend, task)?;
+        crate::host_fs::read_link(directory.join(link)).ok()
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-setns-pid): setns(2) into a PID
+    // namespace, performed, with the namespace for the caller's children
+    // recorded.
+    /// `setns(fd, CLONE_NEWPID)` into the PID namespace numbered `id`
+    /// (`pidns_install`, kernel/pid_namespace.c). The kernel holds the
+    /// namespace, so the guest's call is performed and the kernel makes the
+    /// checks: `EPERM` without `CAP_SYS_ADMIN` over the namespace's user
+    /// namespace and over the caller's, `EINVAL` unless it is the caller's
+    /// active namespace or one below it. It changes only the namespace the
+    /// caller's children are made in, never the caller's own. Once it
+    /// succeeds the record follows
+    /// ([`Self::follow_pid_namespace_for_children`]): a process the caller
+    /// makes from then on has a pid in that namespace and in each above it,
+    /// recorded from its `NSpid` in the caller's clone turn, and a thread or
+    /// a new PID namespace from the caller is `EINVAL`, as Linux refuses
+    /// both (`copy_process`, `copy_pid_ns`).
+    async fn setns_pid_namespace<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+        id: u32,
+    ) -> Result<i64, Error> {
+        let result = guest.inject(call).await.map_err(Error::from)?;
+        self.follow_pid_namespace_for_children(guest, id).await?;
+        Ok(result)
+    }
+
+    /// The caller's `setns` into the PID namespace numbered `id`, through an
+    /// nsfs file or a pidfd, succeeded: record that its children go there
+    /// (`ThreadTree::enter_pid_namespace_for_children`), and whether that
+    /// differs from its own namespace (`ThreadState::pid_for_children_unshared`,
+    /// which refuses its thread and its new PID namespace). A record that
+    /// disagrees with the kernel stops the run by name.
+    async fn follow_pid_namespace_for_children<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        id: u32,
+    ) -> Result<(), Error> {
+        use crate::scheduler::other_namespaces::NamespaceKind;
+        let dettid = guest.thread_state().dettid;
+        match crate::tool_global::enter_pid_namespace_for_children(guest, id).await {
+            Some(Ok(differs)) => {
+                let state = guest.thread_state_mut();
+                state.pid_for_children_unshared = differs;
+                state.namespaces_differ = true;
+                detlog!(
+                    "[dtid {}] setns made pid namespace {} (pid:[{}]) the one its children are made in{}",
+                    dettid,
+                    id,
+                    NamespaceKind::Pid.inode(id),
+                    if differs { "" } else { ", its own" }
+                );
+                Ok(())
+            }
+            Some(Err(reason)) => Err(self
+                .refuse_setns_because(
+                    guest,
+                    &format!(
+                        "setns into a PID namespace: the kernel's move and Detcore's record disagree: {reason}"
+                    ),
+                )
+                .await),
+            None => Ok(()),
+        }
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-setns-pidfd): setns(2) through a
+    // pidfd, several namespaces of its process at once.
+    /// `setns(pidfd, flags)` for the process `process` (`setns`,
+    /// `check_setns_flags`, `validate_nsset` and `commit_nsset`,
+    /// kernel/nsproxy.c, Linux 5.8 and later): one call joins several of the
+    /// process's namespaces. `EINVAL` for no flags or a bit that names no
+    /// namespace kind, first; the kernel checks nothing else of the flags,
+    /// since every process has a namespace of every kind. A user or time
+    /// namespace is refused by name, as through an nsfs file. Then, in
+    /// `validate_nsset`'s order: its mount namespace, which the guest-mount
+    /// model must hold (as [`Self::setns_mount_namespace`] requires); its
+    /// UTS namespace, by Detcore's own checks, since Detcore keeps UTS
+    /// namespaces and the kernel's never changes; and the rest by the
+    /// kernel: the guest's call is performed once, without `CLONE_NEWUTS`,
+    /// so the kernel joins the mount, IPC, PID (the process's active one, for
+    /// the caller's children), cgroup and network namespaces together, with
+    /// their own checks. Only its success moves the records, every one. (A
+    /// UTS refusal comes before the kernel's mount checks, which Linux makes
+    /// first: a caller failing both gets `EPERM` where Linux could answer
+    /// the mount check's `EINVAL`.)
+    async fn setns_pidfd<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+        fd: i32,
+        process: crate::types::DetPid,
+    ) -> Result<i64, Error> {
+        use crate::guest_mounts::MountReply;
+        use crate::guest_mounts::MountRpc;
+        use crate::scheduler::other_namespaces::NamespaceKind;
+        use crate::scheduler::other_namespaces::TaskNetNamespace;
+        use crate::scheduler::other_namespaces::UtsAuthority;
+        const CLONE_NEWTIME: u64 = 0x80;
+        const CLONE_NS_ALL: u64 = (libc::CLONE_NEWNS
+            | libc::CLONE_NEWCGROUP
+            | libc::CLONE_NEWUTS
+            | libc::CLONE_NEWIPC
+            | libc::CLONE_NEWUSER
+            | libc::CLONE_NEWPID
+            | libc::CLONE_NEWNET) as u64
+            | CLONE_NEWTIME;
+        let (_, args) = call.into_parts();
+        // `flags` is an int.
+        let flags = args.arg1 as i32 as u32 as u64;
+        let dettid = guest.thread_state().dettid;
+        if flags == 0 || flags & !CLONE_NS_ALL != 0 {
+            detlog!(
+                "[dtid {}] setns: pidfd {} with flags {:#x}, which name no namespace kind or another bit: EINVAL",
+                dettid,
+                fd,
+                flags
+            );
+            return Err(Errno::EINVAL.into());
+        }
+        let Some(links) = crate::tool_global::process_namespace_links(guest, process).await else {
+            return Err(self
+                .refuse_setns_because(
+                    guest,
+                    &format!(
+                        "setns through a pidfd: its process {process} is not one Detcore's scheduler knows"
+                    ),
+                )
+                .await);
+        };
+        if flags & libc::CLONE_NEWUSER as u64 != 0 {
+            // The user namespace is validated first, and Linux refuses
+            // reentering the caller's own (`userns_install`,
+            // kernel/user_namespace.c: EINVAL), which container runtimes
+            // meet when they join a container without a user namespace of
+            // its own, falling back to one namespace at a time.
+            let caller = guest.thread_state().dettid;
+            let own = crate::tool_global::process_namespace_links(guest, caller).await;
+            if own.is_some_and(|own| own.user == links.user) {
+                detlog!(
+                    "[dtid {}] setns: pidfd {}'s process is in the caller's own user namespace: EINVAL",
+                    dettid,
+                    fd
+                );
+                return Err(Errno::EINVAL.into());
+            }
+            return Err(self
+                .refuse_setns_because(
+                    guest,
+                    "setns through a pidfd into its process's user namespace, which is not the caller's: Detcore does not follow a task's move between user namespaces",
+                )
+                .await);
+        }
+        // Its time namespace, where it is the caller's own, which changes no
+        // clock, is the kernel's to answer, as through an nsfs file
+        // (`Self::setns_time_namespace`).
+        if flags & CLONE_NEWTIME != 0 {
+            let caller = guest.tid().as_raw();
+            let own = self.task_link(caller, "ns/time");
+            if own.is_none() || own != self.task_link(process.as_raw(), "ns/time") {
+                return Err(self
+                    .refuse_setns_because(
+                        guest,
+                        "setns through a pidfd into its process's time namespace, which is not the caller's own: Detcore's virtual clock is one for the run",
+                    )
+                    .await);
+            }
+        }
+        let has = |bit: libc::c_int| flags & bit as u64 != 0;
+        let kernel_ns = if has(libc::CLONE_NEWNS) {
+            let Some(kernel_ns) = self.mount_ns_id_of_process(process) else {
+                return Err(self
+                    .refuse_setns_because(
+                        guest,
+                        "setns through a pidfd into its process's mount namespace: the kernel's ID of that namespace could not be read (NS_GET_MNTNS_ID)",
+                    )
+                    .await);
+            };
+            match crate::tool_global::guest_mounts(guest, MountRpc::CanEnterMountNs { kernel_ns })
+                .await
+            {
+                MountReply::Seeded => Some(kernel_ns),
+                MountReply::Refuse { reason, .. } => {
+                    return Err(self
+                        .refuse_setns_because(
+                            guest,
+                            &format!("setns through a pidfd into a mount namespace: {reason}"),
+                        )
+                        .await);
+                }
+                other => {
+                    return Err(self
+                        .refuse_setns_because(
+                            guest,
+                            &format!(
+                                "setns through a pidfd into a mount namespace: the mount model answered {other:?}"
+                            ),
+                        )
+                        .await);
+                }
+            }
+        } else {
+            None
+        };
+        if has(libc::CLONE_NEWUTS) {
+            match crate::tool_global::uts_authority_over(guest, dettid, links.uts).await {
+                Some(UtsAuthority::Granted) => {}
+                Some(UtsAuthority::Effective) => {
+                    self.require_cap_sys_admin(guest, Sysno::setns).await?
+                }
+                Some(UtsAuthority::Denied) | None => {
+                    detlog!(
+                        "[dtid {}] setns: no CAP_SYS_ADMIN over the user namespace that owns UTS namespace {}: EPERM",
+                        dettid,
+                        links.uts
+                    );
+                    return Err(Errno::EPERM.into());
+                }
+            }
+            self.require_cap_sys_admin(guest, Sysno::setns).await?;
+        }
+        // The kernel's own checks and changes, of every namespace it holds,
+        // in one call.
+        let kernel_flags = flags & !(libc::CLONE_NEWUTS as u64);
+        let result = if kernel_flags != 0 {
+            let call = Syscall::from_raw(
+                Sysno::setns,
+                reverie::syscalls::SyscallArgs::new(
+                    fd as u32 as usize,
+                    kernel_flags as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                ),
+            );
+            guest.inject(call).await.map_err(Error::from)?
+        } else {
+            0
+        };
+        if let Some(kernel_ns) = kernel_ns {
+            match crate::tool_global::guest_mounts(guest, MountRpc::EnteredMountNs { kernel_ns })
+                .await
+            {
+                MountReply::Seeded => {
+                    detlog!(
+                        "[dtid {}] setns through a pidfd entered a mount namespace",
+                        dettid
+                    );
+                }
+                other => {
+                    return Err(self
+                        .refuse_setns_because(
+                            guest,
+                            &format!(
+                                "setns through a pidfd into a mount namespace: the move succeeded, and the mount model answered {other:?}"
+                            ),
+                        )
+                        .await);
+                }
+            }
+        }
+        if has(libc::CLONE_NEWPID) {
+            self.follow_pid_namespace_for_children(guest, links.pid)
+                .await?;
+        }
+        for (bit, kind, id) in [
+            (libc::CLONE_NEWUTS, NamespaceKind::Uts, links.uts),
+            (libc::CLONE_NEWIPC, NamespaceKind::Ipc, links.ipc),
+            (libc::CLONE_NEWCGROUP, NamespaceKind::Cgroup, links.cgroup),
+            (libc::CLONE_NEWNET, NamespaceKind::Net, links.net),
+        ] {
+            if has(bit) && crate::tool_global::enter_namespace(guest, kind, id).await == Some(true)
+            {
+                let state = guest.thread_state_mut();
+                state.namespaces_differ = true;
+                if kind == NamespaceKind::Net {
+                    state.net_namespace = TaskNetNamespace::AskRecord;
+                }
+                detlog!(
+                    "[dtid {}] setns through a pidfd entered {} namespace {} ({}:[{}])",
+                    dettid,
+                    kind.link_name(),
+                    id,
+                    kind.link_name(),
+                    kind.inode(id)
+                );
+            }
+        }
+        Ok(result)
+    }
+
+    /// The kernel's ID of the mount namespace of process `process`
+    /// (`NS_GET_MNTNS_ID` on its `ns/mnt` link), read by the tool: where the
+    /// tool runs apart from the guest and can name its tasks
+    /// (`syscalls::namespace::guest_task_objects_procfs`). `None` elsewhere,
+    /// or where the link cannot be opened or asked.
+    fn mount_ns_id_of_process(&self, process: crate::types::DetPid) -> Option<u64> {
+        /// `NS_GET_MNTNS_ID`, `_IOR(NSIO, 0x5, __u64)`.
+        const NS_GET_MNTNS_ID: u64 = 0x8008_b705;
+        if self.cfg.backend.tool_shares_guest_descriptor_table {
+            return None;
+        }
+        let directory =
+            super::namespace::guest_task_objects_procfs(&self.cfg.backend, process.as_raw())?;
+        let link = crate::host_fs::open(directory.join("ns/mnt"), libc::O_RDONLY).ok()?;
+        let mut id = 0_u64;
+        // SAFETY: the descriptor is open, and `id` is writable for the
+        // eight bytes the request writes.
+        let result = unsafe {
+            crate::util::raw_syscall(
+                libc::SYS_ioctl,
+                [link.raw(), NS_GET_MNTNS_ID, (&raw mut id) as u64, 0, 0, 0],
+            )
+        };
+        (result == 0).then_some(id)
     }
 
     /// A refusal by name of a `setns` Detcore does not model, for `reason`:

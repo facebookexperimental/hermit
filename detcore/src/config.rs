@@ -622,6 +622,11 @@ mod tests {
         // takes in place of a read of the host's `/proc`. A build at 85 and
         // this one refuse each other. after(85); digest computed at this head.
         (86, "89413432aad926a0", "5281b09240644c36"),
+        // 87: EnterPidNamespaceForChildren, the record of a setns into a PID
+        // namespace, and ProcessNamespaceLinks, the namespaces a setns
+        // through a pidfd enters. A build at 86 and this one refuse each
+        // other. after(86); digest computed at this head.
+        (87, "86c2f2896a1023b8", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
