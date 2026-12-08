@@ -207,6 +207,7 @@ static PAUSE_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGCHLD_BUSY_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RECORD_LOCK_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SETNS_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static START_DISPOSITIONS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static UNSHARE_TASK_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLOSE_RANGE_UNSHARE_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGKILL_ROBUST_PSHARED_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -3593,6 +3594,11 @@ fn close_range_unshare_rows_guest() -> &'static Path {
 /// `tests/c/setns_rows.c`, built once per test process.
 fn setns_rows_guest() -> &'static Path {
     SETNS_ROWS_GUEST.get_or_init(|| compile_c_guest("setns_rows"))
+}
+
+/// `tests/c/start_dispositions.c`, built once per test process.
+fn start_dispositions_guest() -> &'static Path {
+    START_DISPOSITIONS_GUEST.get_or_init(|| compile_c_guest("start_dispositions"))
 }
 
 /// `tests/c/record_lock_wait.c`, built once per test process.
@@ -28371,6 +28377,129 @@ fn run_ptrace_close_range_unshare_acts_on_the_callers_copy() {
          close_range(9, 3, UNSHARE): -1 Invalid argument\n\
          done\n"
     );
+}
+
+/// `command` as a launcher that ignores exactly the signals in `ignored` would
+/// start it: in the child, before its exec, every signal but SIGKILL and
+/// SIGSTOP is set to SIG_IGN if listed and to SIG_DFL if not, with the raw
+/// system call, which reaches glibc's reserved signals 32 and 33 too.
+fn launched_ignoring(command: &mut Command, ignored: &'static [i32]) {
+    // SAFETY: the callback makes only raw system calls and allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            for signal in 1..=64 {
+                if signal == libc::SIGKILL || signal == libc::SIGSTOP {
+                    continue;
+                }
+                let handler = if ignored.contains(&signal) {
+                    libc::SIG_IGN
+                } else {
+                    libc::SIG_DFL
+                };
+                let action: [u64; 4] = [handler as u64, 0, 0, 0];
+                if libc::syscall(
+                    libc::SYS_rt_sigaction,
+                    signal,
+                    action.as_ptr(),
+                    std::ptr::null_mut::<u64>(),
+                    8,
+                ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// tests/c/start_dispositions.c: a guest starts with its launcher's signal
+/// dispositions, as Linux starts a program (`SIG_IGN` survives exec, so
+/// `nohup hermit run prog` leaves SIGHUP ignored in `prog`), and nothing
+/// Hermit's own process did in between changes them
+/// (`detcore::launcher_signals`). glibc installs its SIGSETXID handler (signal
+/// 33) at a process's first `pthread_create`, over an inherited `SIG_IGN`, and
+/// the first run with an empty host-qualification cache starts a thread
+/// before it clones its guest (the x86-64-v3 XINUSE probe), so that run's
+/// guest used to start with signal 33 at `SIG_DFL` where a later run's started
+/// with it ignored; a cgo Go runtime then took one branch fewer and `podman
+/// build` made a different image. Each launcher here gets private caches, so
+/// its first run measures the host for x86-64-v3 and its second reuses that
+/// verdict; both must print what the guest prints natively, less Reverie's own
+/// SIGTTIN and SIGTTOU.
+#[test]
+fn run_ptrace_the_guest_starts_with_its_launchers_signal_dispositions_on_a_first_run_too() {
+    let _guard = hermit_run_guard();
+    let guest = start_dispositions_guest();
+    let guest_arg = guest.to_str().expect("guest path should be UTF-8");
+    for ignored in [&[libc::SIGHUP, 33][..], &[][..]] {
+        let mut native = Command::new(guest);
+        launched_ignoring(&mut native, ignored);
+        let native = native.output().expect("the guest should run natively");
+        assert!(native.status.success(), "native guest failed: {native:?}");
+        // Reverie's ptrace tracee start-up ignores SIGTTIN (21) and SIGTTOU
+        // (22) after the launcher's dispositions are restored, as it always has.
+        let expected: String = String::from_utf8(native.stdout)
+            .expect("the guest prints ASCII")
+            .char_indices()
+            .map(|(index, mark)| {
+                if index + 1 == libc::SIGTTIN as usize || index + 1 == libc::SIGTTOU as usize {
+                    'I'
+                } else {
+                    mark
+                }
+            })
+            .collect();
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let cache = directory.path().join("cache");
+        let runtime = directory.path().join("runtime");
+        fs::create_dir(&cache).unwrap();
+        fs::create_dir(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        // A named x86-64-v3 qualifies the host in every run, from the cache
+        // when it holds a verdict and with the probe's thread when not.
+        let args = [
+            "--backend=ptrace",
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--cpu-profile=x86-64-v3",
+            "--",
+            guest_arg,
+        ];
+        for attempt in ["first", "second"] {
+            let mut command = hermit_command(&args);
+            command
+                .env("XDG_CACHE_HOME", &cache)
+                .env("XDG_RUNTIME_DIR", &runtime);
+            launched_ignoring(&mut command, ignored);
+            let output = hermit_test::hermit_output(
+                &format!("hermit {args:?}, {attempt} run, launcher ignoring {ignored:?}"),
+                &mut command,
+            );
+            assert_success(&output, &args);
+            assert_eq!(
+                stdout(&output),
+                expected,
+                "the {attempt} run's guest started with other dispositions than its launcher's \
+                 (ignored {ignored:?}; '.' default, 'I' ignored, 'C' a handler, signals 1..64)"
+            );
+        }
+        let measured = fs::read_dir(cache.join("hermit")).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("cpu-profile-x86-64-v3-probe-")
+            })
+        });
+        assert!(
+            measured,
+            "the first run with empty caches should have measured the host for x86-64-v3, \
+             so that it started the probe's thread before cloning its guest"
+        );
+    }
 }
 
 /// tests/c/setns_rows.c: setns(2) through the nsfs files of namespace links

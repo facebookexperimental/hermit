@@ -49,6 +49,8 @@ pub fn spawn_tracer(
     stats: BackendStatsRequest,
 ) -> SpawnTracer {
     Box::pin(async move {
+        let mut command = command;
+        detcore::launcher_signals::install(&mut command);
         let mut builder =
             reverie_ptrace::TracerBuilder::<detcore::Detcore>::new(command).config(config);
         if let Some(connection) = gdbserver {
