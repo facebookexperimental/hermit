@@ -1403,6 +1403,12 @@ pub struct GlobalState {
     // `host_inputs`.
     host_mutations: Mutex<BTreeSet<String>>,
 
+    // The signal state the run's guest started with, a declared input
+    // (`GlobalRequest::DeclareInitialSignals`): the first declaration of the
+    // run, from its first image. `None` until then, and where the backend
+    // could not report it.
+    initial_signals: Mutex<Option<detcore_model::summary::InitialSignals>>,
+
     // When this run replays a schedule whose recording names the host files
     // its run opened, and `Config::record_host_inputs` is set: the comparison
     // of this run's opens against them (`crate::host_inputs`). Information
@@ -2213,6 +2219,7 @@ impl GlobalState {
             pidfd_self_qualification_refusal: Mutex::new(None),
             host_inputs: Mutex::new(Vec::new()),
             host_mutations: Mutex::new(BTreeSet::new()),
+            initial_signals: Mutex::new(None),
             replay_host_inputs,
             host_input_sources: Mutex::new(Vec::new()),
             host_inputs_settled: AtomicBool::new(false),
@@ -2881,6 +2888,16 @@ impl GlobalState {
         crate::combine_finalization(summary, flushed)
     }
 
+    /// The signal state this run's guest started with, as its first image
+    /// declared it (`GlobalRequest::DeclareInitialSignals`); `None` before
+    /// that, and where the backend could not report it.
+    pub fn initial_signals(&self) -> Option<detcore_model::summary::InitialSignals> {
+        *self
+            .initial_signals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The host files this run's guest opened (`crate::host_inputs::input_set`),
     /// when `Config::record_host_inputs` is set.
     fn host_input_set(&self) -> Option<HostInputSet> {
@@ -3149,6 +3166,7 @@ impl GlobalState {
         // The host files the guest opened, and those a replay found changed
         // since its recording. Like `preemption`, outside the INFO view.
         summary.host_inputs = host_inputs;
+        summary.initial_signals = self.initial_signals();
         if let Some(replay) = &self.replay_host_inputs {
             summary.host_inputs_changed = replay.lock().unwrap().changes().to_vec();
         }
@@ -4463,6 +4481,18 @@ impl GlobalState {
             let reply = self.guest_mounts.lock().unwrap().guarded();
             return (None, R::GuestMounts(Box::new(reply)));
         }
+        // The signal state the guest's first image started with, a declared
+        // input (`crate::Detcore::declare_initial_signals`): like the
+        // observations above it moves no clock and its answer carries none.
+        // The run's first declaration is kept; there is one per run.
+        if let GlobalRequest::DeclareInitialSignals(initial) = request {
+            let mut kept = self
+                .initial_signals
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            kept.get_or_insert(initial);
+            return (None, R::DeclareInitialSignals(()));
+        }
         // A determinism loss is recorded where verification reads it, and,
         // like the observations above, moves no clock: whether the host made
         // a guest-side handler lose determinism must not change guest time.
@@ -4953,6 +4983,9 @@ impl GlobalState {
             }
             GlobalRequest::RecordDeterminismLoss(_) => {
                 unreachable!("determinism loss answered before clock accounting")
+            }
+            GlobalRequest::DeclareInitialSignals(_) => {
+                unreachable!("a declared initial signal state is answered before clock accounting")
             }
             GlobalRequest::CallbackCheckpointMismatch { .. } => {
                 unreachable!("callback mismatch answered before clock accounting")
@@ -9317,9 +9350,10 @@ pub enum SignalScope {
 /// messages into the digest (`GUEST_MOUNTS_WIRE`) and adds the guest overlays'
 /// lifetime record (`TrackOverlay`, `GuardedWorkDirs`, `OverlayWatches`,
 /// `OverlaysReleased`, `OverlayPresentation`, `DirIdentity`). 76 adds
-/// `MountOp::CloneMountNs` and the operands of `MountRpc::Reconcile`. 76 is
-/// current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 76;
+/// `MountOp::CloneMountNs` and the operands of `MountRpc::Reconcile`. 77 adds
+/// `DeclareInitialSignals`, the signal state the guest's first image starts
+/// with. 77 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 77;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10463,6 +10497,10 @@ pub enum GlobalRequest {
     /// with a table of its own (`procfs::locks::LockLedger::mark_private_tables`,
     /// `Detcore::unshare_descriptor_table`). Appended last.
     PrivateTable,
+    /// The signal state the guest's first image started with, a declared
+    /// input of the run (`Detcore::declare_initial_signals`). Answered before
+    /// any clock or scheduler accounting. Appended last.
+    DeclareInitialSignals(detcore_model::summary::InitialSignals),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10956,6 +10994,8 @@ pub enum GlobalResponse {
     EnterNamespace(bool),
     /// The answer to `GlobalRequest::PrivateTable`. Appended last.
     PrivateTable(()),
+    /// The answer to `GlobalRequest::DeclareInitialSignals`. Appended last.
+    DeclareInitialSignals(()),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -12234,6 +12274,27 @@ where
         GlobalResponse::PublishSignalDispositions(answer) => answer,
         _ => None,
     }
+}
+
+/// Declares the signal state the guest's first image started with
+/// (`Detcore::declare_initial_signals`) to the global state, which keeps the
+/// run's first declaration for its summary and a recording's metadata. Sent
+/// like [`publish_signal_dispositions`]: no logical time, nothing consumed.
+pub(crate) async fn declare_initial_signals<G, T>(
+    guest: &mut G,
+    initial: detcore_model::summary::InitialSignals,
+) where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let state = guest.thread_state();
+    let message = (
+        state.thread_logical_time.clone(),
+        state.mm_id,
+        GlobalRequest::DeclareInitialSignals(initial),
+    );
+    let response = guest.send_rpc(message).await.1;
+    assert_eq!(response, GlobalResponse::DeclareInitialSignals(()));
 }
 
 /// A post-crash step from the calling thread (`crate::post_crash`), answered

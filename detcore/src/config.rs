@@ -554,6 +554,12 @@ mod tests {
         // domain 15 (`GUEST_MOUNTS_WIRE`) covers. A build at 75 and this one
         // refuse each other. after(75); digest computed at this head.
         (76, "41e054ef1124e7c3", "878bf500cb907b38"),
+        // Adds `DeclareInitialSignals` and its response: the signal state the
+        // guest's first image starts with, a declared input of the run, for
+        // its summary and a recording's metadata (nested-containers, the
+        // launcher's ignored signals). A build at 76 and this one refuse each
+        // other. after(76); digest computed at this head.
+        (77, "26546851bdf9e2d9", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

@@ -1427,6 +1427,42 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
     }
 
+    /// Declares the signal state the run's first image starts with: the
+    /// signals whose action is `SIG_IGN` and the signal mask, which Linux
+    /// keeps across `execve` from whatever started Hermit
+    /// (`detcore_model::summary::InitialSignals`). Hermit does not change
+    /// them. They are an input of the run, so they are declared, as read
+    /// before the guest runs an instruction: in the compared log, in the
+    /// run's summary, and in a recording's metadata, whose replay starts its
+    /// guest with the recorded state. Reverie's preemption signal is Hermit's,
+    /// not the guest's, and is left out. A backend that cannot report the
+    /// state declares it unreadable.
+    async fn declare_initial_signals<G: Guest<Self>>(&self, guest: &mut G) {
+        let dettid = guest.thread_state().dettid;
+        let hermits = crate::signal_state::sigbit(reverie::PERF_EVENT_SIGNAL as i32);
+        match crate::syscalls::read_guest_thread_signal_state(guest) {
+            Ok(state) => {
+                let initial = detcore_model::summary::InitialSignals {
+                    ignored: state.ignored & !hermits,
+                    blocked: state.blocked & !hermits,
+                };
+                detlog!(
+                    "[detcore, dtid {}] the guest starts with signal state {} (a declared input)",
+                    dettid,
+                    initial
+                );
+                tool_global::declare_initial_signals(guest, initial).await;
+            }
+            Err(errno) => {
+                debug!("[detcore, dtid {dettid}] the guest's starting signal state: {errno}");
+                detlog!(
+                    "[detcore, dtid {}] the guest's starting signal state is unreadable",
+                    dettid
+                );
+            }
+        }
+    }
+
     /// Give this image's descriptor table the session's answer to whether it
     /// renders `/proc/cpuinfo` ([`Self::rendered_files`]), at the image's
     /// first guest callback and before guest code runs, so that a placeholder
@@ -6990,6 +7026,11 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         // the execve, `handle_execveat` already installed it; a backend that
         // runs execve natively, as DBT does, reaches only this callback.)
         guest.thread_state_mut().adopt_process_files();
+        // The run's first image declares the signal state it starts with,
+        // before the guest runs an instruction (`Self::declare_initial_signals`).
+        if !guest.thread_state().past_global_first_execve {
+            self.declare_initial_signals(guest).await;
+        }
         // The guest's first image is entered by an execve. A backend that traces
         // the guest from before it (ptrace) intercepts that execve and counts it
         // as the guest's first syscall. A backend that starts the guest already
