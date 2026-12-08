@@ -2850,7 +2850,8 @@ impl<T: RecordOrReplay> Detcore<T> {
                 &[],
             )
             .await;
-        self.commit_other_namespaces(guest, plan, &result).await?;
+        self.commit_other_namespaces(guest, plan, &result, None)
+            .await?;
         result
     }
 }

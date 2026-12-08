@@ -16474,52 +16474,100 @@ fn run_ptrace_memfd_seals_and_fexecve() {
 }
 
 /// On KVM the run's first process runs on the thread that drives the run,
-/// whose mount namespace the supervisor uses, so its own
-/// `unshare(CLONE_NEWNS)` is refused by name (a process it starts may
-/// unshare, `run_kvm_guest_mount_namespace_steps_read_as_on_ptrace`); on
-/// ptrace, the reference, it succeeds as on Linux.
+/// whose namespaces the supervisor uses, so its own unshare of a mount or
+/// IPC namespace is refused by name (a process it starts may unshare,
+/// `run_kvm_guest_mount_namespace_steps_read_as_on_ptrace` and
+/// `run_kvm_guest_ipc_and_cgroup_namespaces_read_as_on_ptrace`); on ptrace,
+/// the reference, it succeeds as on Linux.
 #[test]
-fn run_kvm_the_first_process_unshare_of_its_mount_namespace_is_refused_by_name() {
-    if kvm_unavailable(
-        "run_kvm_the_first_process_unshare_of_its_mount_namespace_is_refused_by_name",
-    ) {
+fn run_kvm_the_first_process_unshare_of_a_namespace_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_the_first_process_unshare_of_a_namespace_is_refused_by_name") {
         eprintln!("skipping the KVM first-process unshare case: /dev/kvm is unavailable");
         return;
     }
     let _guard = hermit_run_guard();
-    let args = |backend: &'static str| {
-        [
-            backend,
-            "run",
-            "--strict",
-            "--base-env=minimal",
-            "--epoch=2026-01-01T00:00:00Z",
-            "--",
-            "/usr/bin/unshare",
-            "-m",
-            "/bin/true",
-        ]
-    };
-    let ptrace = args("--backend=ptrace");
-    assert_success(&hermit(&ptrace), &ptrace);
-    let args = args("--backend=kvm");
-    let output = hermit(&args);
+    // The mount namespace goes through Detcore's mount model, the IPC one
+    // through its other namespaces; both name the provider's refusal.
+    for (option, flags) in [("-m", "CLONE_NEWNS"), ("--ipc", "CLONE_NEWIPC")] {
+        let args = |backend: &'static str| {
+            [
+                backend,
+                "run",
+                "--strict",
+                "--base-env=minimal",
+                "--epoch=2026-01-01T00:00:00Z",
+                "--",
+                "/usr/bin/unshare",
+                option,
+                "/bin/true",
+            ]
+        };
+        let ptrace = args("--backend=ptrace");
+        assert_success(&hermit(&ptrace), &ptrace);
+        let args = args("--backend=kvm");
+        let output = hermit(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(&format!(
+                "unshare(flags={flags}): the Linux provider declines unshare: KVM: unshare of a \
+                 namespace on a thread the supervisor also uses (the run's first process runs on \
+                 the thread that drives the run) is refused: the namespace would be the \
+                 supervisor's too; a process it starts can unshare"
+            )),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+/// The IPC and cgroup namespaces of `unshare`, made by a shell's child: both
+/// links name new namespaces, the child's cgroup is the new cgroup
+/// namespace's root, and an IPC-only unshare keeps the cgroup namespace. On
+/// KVM the Linux provider makes both the namespaces of the task's own host
+/// thread (reverie-linuxemu's `HOST_THREAD_NAMESPACES`), as Linux keeps them
+/// per task; the links and the cgroup file read Detcore's records on every
+/// backend.
+fn run_guest_ipc_and_cgroup_namespaces(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        set -e
+        ipc=$(readlink /proc/self/ns/ipc)
+        cgroup=$(readlink /proc/self/ns/cgroup)
+        unshare --ipc --cgroup sh -c '
+            test "$(readlink /proc/self/ns/ipc)" = "$1" && echo "ipc: same" || echo "ipc: new"
+            test "$(readlink /proc/self/ns/cgroup)" = "$2" && echo "cgroup: same" || echo "cgroup: new"
+            cat /proc/self/cgroup
+        ' sh "$ipc" "$cgroup"
+        unshare --ipc sh -c '
+            test "$(readlink /proc/self/ns/cgroup)" = "$1" && echo "ipc only: cgroup same" \
+                || echo "ipc only: cgroup new"
+        ' sh "$cgroup"
+        echo done
+    "#;
     assert_eq!(
-        output.status.code(),
-        Some(HERMIT_POLICY_REFUSAL_EXIT),
-        "{args:?}: {}",
-        stderr(&output)
+        run_l2_shell_script(backend, script),
+        "ipc: new\ncgroup: new\n0::/\nipc only: cgroup same\ndone\n",
+        "{backend}"
     );
-    assert!(
-        stderr(&output).contains(
-            "unshare(flags=CLONE_NEWNS): the Linux provider declines unshare: KVM: \
-             unshare(CLONE_NEWNS) on a thread the supervisor also uses (the run's first process \
-             runs on the thread that drives the run) is refused: the namespace would be the \
-             supervisor's too; a process it starts can unshare"
-        ),
-        "{}",
-        stderr(&output)
-    );
+}
+
+#[test]
+fn run_kvm_guest_ipc_and_cgroup_namespaces_read_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_guest_ipc_and_cgroup_namespaces_read_as_on_ptrace") {
+        eprintln!("skipping the KVM IPC and cgroup namespace case: /dev/kvm is unavailable");
+        return;
+    }
+    run_guest_ipc_and_cgroup_namespaces("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_guest_ipc_and_cgroup_namespaces() {
+    run_guest_ipc_and_cgroup_namespaces("--backend=ptrace");
 }
 
 /// On KVM a mount in Hermit's container namespace, which the supervisor's
