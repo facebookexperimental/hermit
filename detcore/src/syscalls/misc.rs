@@ -69,35 +69,6 @@ const ARCH_SHSTK_STATUS: libc::c_int = 0x5005;
 #[cfg(target_arch = "x86_64")]
 const ARCH_SHSTK_VALID_MASK: usize = 0b11;
 
-const SECCOMP_SET_MODE_STRICT: u32 = 0;
-const SECCOMP_SET_MODE_FILTER: u32 = 1;
-const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
-const SECCOMP_GET_NOTIF_SIZES: u32 = 3;
-const SECCOMP_FILTER_FLAG_TSYNC: u32 = 1;
-
-fn seccomp_result(op: u32, flags: u32, has_args: bool) -> Result<i64, Errno> {
-    if op > SECCOMP_GET_NOTIF_SIZES {
-        return Err(Errno::EINVAL);
-    }
-    if op == SECCOMP_SET_MODE_STRICT && (flags != 0 || has_args) {
-        return Err(Errno::EINVAL);
-    }
-    if op == SECCOMP_SET_MODE_FILTER && flags & !SECCOMP_FILTER_FLAG_TSYNC != 0 {
-        return Err(Errno::EINVAL);
-    }
-    if matches!(
-        op,
-        SECCOMP_SET_MODE_FILTER | SECCOMP_GET_ACTION_AVAIL | SECCOMP_GET_NOTIF_SIZES
-    ) && !has_args
-    {
-        return Err(Errno::EFAULT);
-    }
-
-    // Hermit cannot enforce a guest-installed BPF policy in every backend.
-    // Report the operation as unsupported instead of claiming a filter exists.
-    Err(Errno::EOPNOTSUPP)
-}
-
 /// Whether Detcore sends parent-death signals itself
 /// (https://github.com/rrnewton/hermit/issues/4440): only where a thread's
 /// exit reaches the scheduler in order (sequentialized threads), and the
@@ -553,16 +524,6 @@ impl<T: RecordOrReplay> Detcore<T> {
         Ok(precheck)
     }
 
-    /// Validates seccomp capability probes without installing guest filters.
-    // TODO-HUMAN-REVIEW(PR-874): Review deterministic seccomp probe validation.
-    pub async fn handle_seccomp<G: Guest<Self>>(
-        &self,
-        _guest: &mut G,
-        call: syscalls::Seccomp,
-    ) -> Result<i64, Error> {
-        seccomp_result(call.op(), call.flags(), call.args().is_some()).map_err(Into::into)
-    }
-
     /// The host xstate facts of an x86-64-v3 run, or `None` under v2.
     #[cfg(target_arch = "x86_64")]
     fn v3_host_xstate(&self) -> Option<&detcore_model::cpu_profile::HostXstate> {
@@ -931,6 +892,12 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
                 Ok(result)
             }
+            // Detcore keeps the guest's seccomp filters and no_new_privs and
+            // never passes a filter to the kernel (`guest_seccomp`).
+            libc::PR_SET_SECCOMP
+            | libc::PR_GET_SECCOMP
+            | libc::PR_SET_NO_NEW_PRIVS
+            | libc::PR_GET_NO_NEW_PRIVS => self.handle_prctl_seccomp(guest, call).await,
             option if is_supported_prctl_option(option) => {
                 self.passthrough(guest, call.into()).await
             }
@@ -2086,9 +2053,11 @@ mod tests {
             assert!(is_supported_prctl_option(option));
         }
 
+        // `handle_prctl_seccomp` answers these from Detcore's record; none
+        // passes a filter to the kernel, on which Detcore's
+        // serialized-execution contract (`Tool::enforces_serialized_execution`)
+        // rests.
         assert!(!is_supported_prctl_option(libc::PR_SET_NO_NEW_PRIVS));
-        // Detcore's serialized-execution contract
-        // (`Tool::enforces_serialized_execution`) rests on refusing it.
         assert!(!is_supported_prctl_option(libc::PR_SET_SECCOMP));
         assert!(!is_supported_prctl_option(libc::PR_SET_TIMERSLACK));
         assert!(!is_supported_prctl_option(libc::PR_GET_TIMERSLACK));
@@ -2275,22 +2244,6 @@ mod tests {
             assert_eq!(getpriority_result(which), Err(Errno::EINVAL));
             assert_eq!(setpriority_result(which), Err(Errno::EINVAL));
         }
-    }
-
-    #[test]
-    fn seccomp_tsync_null_probe_matches_linux_validation() {
-        assert_eq!(
-            seccomp_result(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, false,),
-            Err(Errno::EFAULT)
-        );
-        assert_eq!(
-            seccomp_result(SECCOMP_SET_MODE_FILTER, 1 << 31, false),
-            Err(Errno::EINVAL)
-        );
-        assert_eq!(
-            seccomp_result(SECCOMP_SET_MODE_FILTER, 0, true),
-            Err(Errno::EOPNOTSUPP)
-        );
     }
 
     #[test]
