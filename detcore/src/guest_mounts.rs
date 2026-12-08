@@ -2602,7 +2602,9 @@ impl GuestMountState {
             );
         }
         let dir = std::env::var_os("TMPDIR").unwrap_or_else(|| "/tmp".into());
-        match write_divergence_table(std::path::Path::new(&dir), &text) {
+        // The run's numbers, one sequence for every table it writes.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        match write_divergence_table(std::path::Path::new(&dir), &text, &NEXT) {
             Some(path) => format!(" (tables: {})", path.display()),
             None => String::new(),
         }
@@ -2812,13 +2814,16 @@ fn renumber_peer_groups(tail: &[u8], groups: &mut BTreeMap<u64, u64>) -> Vec<u8>
 /// the process ID is the container's, 1 in every run, so runs that share
 /// TMPDIR name their tables alike. A file is created only where none exists
 /// (O_EXCL), and a taken name is skipped. `None` when it cannot be written.
-fn write_divergence_table(dir: &std::path::Path, text: &str) -> Option<std::path::PathBuf> {
-    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn write_divergence_table(
+    dir: &std::path::Path,
+    text: &str,
+    next: &std::sync::atomic::AtomicUsize,
+) -> Option<std::path::PathBuf> {
     for _ in 0..10_000 {
         let path = dir.join(format!(
             "hermit-mount-divergence-{}-{}.txt",
             std::process::id(),
-            COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         ));
         match std::fs::OpenOptions::new()
             .write(true)
@@ -3176,8 +3181,22 @@ mod tests {
             )
             .expect("write");
         }
-        let first = write_divergence_table(dir.path(), "first").expect("written");
-        let second = write_divergence_table(dir.path(), "second").expect("written");
+        // A counter of the test's own: the first four names it tries are the
+        // taken ones, whatever other tests wrote before.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let first = write_divergence_table(dir.path(), "first", &next).expect("written");
+        let second = write_divergence_table(dir.path(), "second", &next).expect("written");
+        assert_eq!(
+            first.file_name(),
+            Some(
+                std::ffi::OsString::from(format!(
+                    "hermit-mount-divergence-{}-4.txt",
+                    std::process::id()
+                ))
+                .as_os_str()
+            ),
+            "the four taken names were skipped"
+        );
         assert_ne!(first, second);
         assert_eq!(std::fs::read_to_string(&first).expect("read"), "first");
         assert_eq!(std::fs::read_to_string(&second).expect("read"), "second");
