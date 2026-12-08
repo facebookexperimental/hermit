@@ -9416,12 +9416,17 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
             // Linux's answer ([`claims_backend_refusal`]). The rule is keyed
             // on the refusal, not on a backend.
             let refusal = guest.take_unsupported_refusal();
+            let through_bind = refusal
+                .as_ref()
+                .is_some_and(|refusal| refusal.operation == reverie::UnsupportedOperation::Procfs)
+                && self.call_reaches_procfs_bind(guest, &call);
             let res = match refusal {
                 Some(refusal)
                     if claims_backend_refusal(
                         &refusal,
                         &res,
                         procfs_inode::run_procfs_device(),
+                        through_bind,
                     ) =>
                 {
                     self.refuse_backend_declined_call(guest, call.number(), refusal)
@@ -10069,7 +10074,16 @@ fn signal_ends_thread_group(status: &ExitStatus) -> bool {
 ///   the backend's EACCES stands where Linux finds the file: a silent
 ///   divergence, after which a run that goes on is already wrong.
 ///
-/// A `Procfs` refusal on the run's own procfs keeps the backend's answer.
+/// - `Procfs` for a call whose path reaches the run's own procfs through a
+///   bind of it the guest made (`through_bind`,
+///   `Detcore::call_reaches_procfs_bind`): Detcore decides about such a path
+///   as its `/proc` spelling, so a lookup the provider still refused there is
+///   one Detcore does not serve through the bind (a file the provider
+///   synthesizes only at its `/proc` spelling, such as `self/maps`), not one
+///   of `/proc`'s known gaps.
+///
+/// A `Procfs` refusal on the run's own procfs keeps the backend's answer
+/// otherwise.
 /// That procfs includes its bind mounts and its copies in other mount
 /// namespaces, which have its device. Those are lookups below the guest's own
 /// `/proc` that Detcore does not serve, each a known gap with its own issue
@@ -10081,12 +10095,16 @@ fn claims_backend_refusal(
     refusal: &reverie::UnsupportedRefusal,
     result: &Result<i64, Error>,
     run_procfs: Option<u64>,
+    through_bind: bool,
 ) -> bool {
     let claimed = match refusal.operation {
         reverie::UnsupportedOperation::ChangedRoot => true,
-        reverie::UnsupportedOperation::Procfs => refusal
-            .object
-            .is_some_and(|reached| run_procfs != Some(reached.device)),
+        reverie::UnsupportedOperation::Procfs => {
+            through_bind
+                || refusal
+                    .object
+                    .is_some_and(|reached| run_procfs != Some(reached.device))
+        }
         _ => false,
     };
     claimed && matches!(result, Err(Error::Errno(errno)) if *errno == refusal.errno)
@@ -10113,18 +10131,26 @@ mod backend_refusal_claim_tests {
         assert!(claims_backend_refusal(
             &changed_root,
             &eacces(),
-            Some(RUN_PROCFS)
+            Some(RUN_PROCFS),
+            false
         ));
-        assert!(claims_backend_refusal(&changed_root, &eacces(), None));
+        assert!(claims_backend_refusal(
+            &changed_root,
+            &eacces(),
+            None,
+            false
+        ));
         assert!(!claims_backend_refusal(
             &changed_root,
             &Ok(0),
-            Some(RUN_PROCFS)
+            Some(RUN_PROCFS),
+            false
         ));
         assert!(!claims_backend_refusal(
             &changed_root,
             &Err(Error::Errno(Errno::ENOENT)),
-            Some(RUN_PROCFS)
+            Some(RUN_PROCFS),
+            false
         ));
     }
 
@@ -10146,25 +10172,61 @@ mod backend_refusal_claim_tests {
         assert!(claims_backend_refusal(
             &on(0x9a),
             &eacces(),
-            Some(RUN_PROCFS)
+            Some(RUN_PROCFS),
+            false
         ));
-        assert!(claims_backend_refusal(&on(0x9a), &eacces(), None));
+        assert!(claims_backend_refusal(&on(0x9a), &eacces(), None, false));
         assert!(!claims_backend_refusal(
             &on(RUN_PROCFS),
             &eacces(),
-            Some(RUN_PROCFS)
+            Some(RUN_PROCFS),
+            false
         ));
         assert!(!claims_backend_refusal(
             &procfs,
             &eacces(),
-            Some(RUN_PROCFS)
+            Some(RUN_PROCFS),
+            false
         ));
-        assert!(!claims_backend_refusal(&procfs, &eacces(), None));
-        assert!(!claims_backend_refusal(&on(0x9a), &Ok(0), Some(RUN_PROCFS)));
+        assert!(!claims_backend_refusal(&procfs, &eacces(), None, false));
+        assert!(!claims_backend_refusal(
+            &on(0x9a),
+            &Ok(0),
+            Some(RUN_PROCFS),
+            false
+        ));
         assert!(!claims_backend_refusal(
             &on(0x9a),
             &Err(Error::Errno(Errno::ENOENT)),
-            Some(RUN_PROCFS)
+            Some(RUN_PROCFS),
+            false
+        ));
+    }
+
+    /// A procfs refusal of a call whose path reaches the run's procfs through
+    /// a guest's bind is claimed even on the run's own device, at its errno.
+    #[test]
+    fn a_procfs_refusal_through_a_bind_is_claimed() {
+        let procfs = refusal(reverie::UnsupportedOperation::Procfs).with_object(
+            reverie::RefusedObject::new(RUN_PROCFS, libc::S_IFREG | 0o444, Some(7), false),
+        );
+        assert!(claims_backend_refusal(
+            &procfs,
+            &eacces(),
+            Some(RUN_PROCFS),
+            true
+        ));
+        assert!(!claims_backend_refusal(
+            &procfs,
+            &eacces(),
+            Some(RUN_PROCFS),
+            false
+        ));
+        assert!(!claims_backend_refusal(
+            &procfs,
+            &Ok(0),
+            Some(RUN_PROCFS),
+            true
         ));
     }
 
@@ -10172,7 +10234,12 @@ mod backend_refusal_claim_tests {
     #[test]
     fn other_refusals_are_not_claimed_here() {
         let other = refusal(reverie::UnsupportedOperation::MountNamespace);
-        assert!(!claims_backend_refusal(&other, &eacces(), Some(RUN_PROCFS)));
+        assert!(!claims_backend_refusal(
+            &other,
+            &eacces(),
+            Some(RUN_PROCFS),
+            false
+        ));
     }
 }
 

@@ -20017,7 +20017,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     .await
                     .is_some()
             {
-                self.write_procfs_statfs(guest, call.buf())?;
+                self.write_procfs_statfs_through(guest, call.buf(), Some(&observed))?;
                 return Ok(0);
             }
         }

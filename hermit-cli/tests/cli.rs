@@ -16934,8 +16934,9 @@ fn run_ptrace_guest_ipc_and_cgroup_namespaces() {
 /// on the run's own procfs from the object the provider's refusal names: a
 /// mount's root by that alone (`served_procfs_root`), and an object below
 /// one found again as that object in Detcore's view of the guest's
-/// namespace (`procfs_object_in_tool_view`). Through the bind the guest
-/// finds `/proc/sys`'s inode and lists its own descriptor directory.
+/// namespace (`procfs_object_in_tool_view`). The read-only bind's `statfs`
+/// reports `ST_RDONLY`, as buildah checks. Through the bind the guest finds
+/// `/proc/sys`'s inode and lists its own descriptor directory.
 /// Linux's lines on each backend, at L2. Before this, KVM refused the bind
 /// by name (exit 122). The files Detcore renders read through the bind on
 /// KVM too ([`run_kvm_files_read_through_a_bind_of_procfs_as_at_proc`]).
@@ -16947,6 +16948,7 @@ fn run_guest_bind_of_procfs(backend: &str) {
             mount --make-rprivate /
             mount --rbind /proc /tmp/pb/proc; echo "bind rc=$?"
             mount --bind -o ro /tmp/pb/proc/sys /tmp/pb/proc/sys; echo "sys ro bind rc=$?"
+            python3 -c "import os; print(\"sys read-only:\", os.statvfs(\"/tmp/pb/proc/sys\").f_flag & os.ST_RDONLY)"
             [ "$(stat -c %i /proc/sys)" = "$(stat -c %i /tmp/pb/proc/sys)" ] && echo "sys: same inode"
             ls /tmp/pb/proc/self/fd > /dev/null && echo "self/fd: listed"
             echo "inner: done"
@@ -16955,7 +16957,8 @@ fn run_guest_bind_of_procfs(backend: &str) {
     "#;
     assert_eq!(
         run_l2_shell_script(backend, script),
-        "bind rc=0\nsys ro bind rc=0\nsys: same inode\nself/fd: listed\ninner: done\ndone\n",
+        "bind rc=0\nsys ro bind rc=0\nsys read-only: 1\nsys: same inode\nself/fd: listed\n\
+         inner: done\ndone\n",
         "{backend}"
     );
 }
@@ -17012,6 +17015,58 @@ fn run_kvm_files_read_through_a_bind_of_procfs_as_at_proc() {
         run_l2_shell_script("--backend=kvm", script),
         "bind rc=0\nsys/kernel: same listing\nuptime: read\nself/stat: own pid\ninner: done\ndone\n"
     );
+}
+
+/// On KVM, a file the Linux provider synthesizes only at its `/proc` spelling
+/// (`self/maps`), read through a bind of `/proc`, is refused by name: Detcore
+/// does not serve it through the bind yet, and the provider's EACCES is not
+/// Linux's answer (`claims_backend_refusal`'s `through_bind`). At `/proc` the
+/// same read succeeds.
+#[test]
+fn run_kvm_a_file_served_only_at_proc_is_refused_by_name_through_a_bind() {
+    if kvm_unavailable("run_kvm_a_file_served_only_at_proc_is_refused_by_name_through_a_bind") {
+        eprintln!("skipping the KVM procfs bind maps case: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let script = r#"
+        mkdir -p /tmp/pb/proc
+        unshare -m sh -c '
+            mount --make-rprivate /
+            mount --rbind /proc /tmp/pb/proc
+            head -c 4 /proc/self/maps > /dev/null && echo "maps at /proc: read"
+            head -c 4 /tmp/pb/proc/self/maps > /dev/null; echo "rc=$?"
+        '
+        echo done
+    "#;
+    let args = [
+        "--backend=kvm",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--",
+        "/bin/sh",
+        "-c",
+        script,
+    ];
+    let output = hermit(&args);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{args:?}: {}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains(
+            "refused by the backend: KVM: a lookup that reaches procfs is refused with EACCES: \
+             the guest's /proc is synthesized, and this provider exposes no procfs file system \
+             to identify, bind or mount from"
+        ),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(stdout(&output), "maps at /proc: read\n");
 }
 
 /// A bind of a procfs instance the guest mounted (`mount -t proc proc DIR`,
@@ -17124,9 +17179,9 @@ fn run_ptrace_a_fork_after_a_pivot() {
 /// reaches the host's procfs, which the Linux provider exposes no file
 /// system of: its EACCES carries the typed refusal `Procfs`, and Detcore
 /// refuses the call by name rather than hand the guest an EACCES where Linux
-/// reads the file. On ptrace, the reference, the read succeeds, as on Linux.
-/// The ptrace run is not verified: ptrace reads such a procfs raw, which is
-/// not deterministic yet (another change addresses it).
+/// reads the file. On ptrace, which would read such a procfs raw, as the
+/// host has it, Detcore refuses the open by name too, until it presents a
+/// procfs file reached outside `/proc` (98e0ed18).
 #[test]
 fn run_kvm_a_read_below_a_procfs_mounted_elsewhere_is_refused_by_name() {
     if kvm_unavailable("run_kvm_a_read_below_a_procfs_mounted_elsewhere_is_refused_by_name") {
@@ -17155,8 +17210,21 @@ fn run_kvm_a_read_below_a_procfs_mounted_elsewhere_is_refused_by_name() {
     };
     let ptrace = args("--backend=ptrace");
     let output = hermit(&ptrace);
-    assert_success(&output, &ptrace);
-    assert_eq!(stdout(&output), "Name:\thead\nrc=0\ndone\n");
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{ptrace:?}: {}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains(
+            "openat(\"/tmp/np/self/status\"): Hermit does not present a procfs file reached \
+             outside /proc yet"
+        ),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!stdout(&output).contains("rc="), "{}", stdout(&output));
     let args = args("--backend=kvm");
     let output = hermit(&args);
     assert_eq!(

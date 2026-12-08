@@ -1007,6 +1007,26 @@ pub(super) fn on_read_only_mount(path: &Path) -> bool {
     raw_errno(result).is_ok() && words[10] & libc::ST_RDONLY != 0
 }
 
+/// The mount flags (`statfs`'s `f_flags`) of the mount the absolute guest
+/// path `path`, followed, reaches in the guest's mount namespace, which the
+/// tool shares ([`GuestProcfs`]), where that mount is procfs's; `None`
+/// otherwise, or where the kernel's `statfs` fails.
+fn procfs_mount_flags_at(path: &Path) -> Option<u64> {
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // The kernel's `struct statfs` on x86_64: fifteen 64-bit words, of which
+    // the first is `f_type` and the eleventh `f_flags`.
+    let mut words = [0_u64; 15];
+    // SAFETY: the path is NUL-terminated and `words` is writable and as large
+    // as the kernel's structure.
+    let result = unsafe {
+        raw_syscall(
+            libc::SYS_statfs,
+            [path.as_ptr() as u64, words.as_mut_ptr() as u64, 0, 0, 0, 0],
+        )
+    };
+    (raw_errno(result).is_ok() && words[0] == libc::PROC_SUPER_MAGIC as u64).then_some(words[10])
+}
+
 /// The kernel's `stat` of the absolute path `path` in the guest's mount
 /// namespace, which the tool shares ([`GuestProcfs`]), following a final
 /// symbolic link where `follow` says so, and triggering no automount.
@@ -1132,6 +1152,17 @@ impl GuestProcfs {
         // SAFETY: the two have the same size and layout, of plain integers.
         let statfs = unsafe { std::mem::transmute::<[u64; WORDS], libc::statfs>(words) };
         Ok((statfs, flags))
+    }
+
+    /// `statfs` with its mount flags (`f_flags`, the eleventh of the kernel
+    /// structure's fifteen words, which the C library's structure keeps
+    /// private) replaced by `flags`.
+    fn with_flags(statfs: libc::statfs, flags: u64) -> libc::statfs {
+        // SAFETY: the two have the same size and layout, of plain integers.
+        let mut words = unsafe { std::mem::transmute::<libc::statfs, [u64; 15]>(statfs) };
+        words[10] = flags;
+        // SAFETY: as above.
+        unsafe { std::mem::transmute::<[u64; 15], libc::statfs>(words) }
     }
 
     /// The raw mount ID of the guest's procfs mount, as Linux reports it in
@@ -6175,7 +6206,29 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         buffer: Option<AddrMut<'_, libc::statfs>>,
     ) -> Result<(), Error> {
+        self.write_procfs_statfs_through(guest, buffer, None)
+    }
+
+    /// [`Self::write_procfs_statfs`] for the absolute guest path `reached`,
+    /// where it names one: a path through a bind of the run's procfs that
+    /// the guest made (`procfs_inode::respelled_below_procfs_bind`) gets the
+    /// flags of the mount it reaches (`f_flags`: a read-only bind's
+    /// `ST_RDONLY`, `ST_NOSUID`, ...), as Linux's `statfs` reports the mount
+    /// a path reaches, with procfs's statistics.
+    pub(super) fn write_procfs_statfs_through<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        buffer: Option<AddrMut<'_, libc::statfs>>,
+        reached: Option<&Path>,
+    ) -> Result<(), Error> {
         let (statfs, _) = GuestProcfs::statfs()?;
+        let statfs = match reached
+            .filter(|path| crate::procfs_inode::respelled_below_procfs_bind(path).is_some())
+            .and_then(procfs_mount_flags_at)
+        {
+            Some(flags) => GuestProcfs::with_flags(statfs, flags),
+            None => statfs,
+        };
         let buffer = buffer.ok_or(Errno::EFAULT)?;
         guest.memory().write_value(buffer, &statfs)?;
         self.canonicalize_statfs_buf(guest, Some(buffer))

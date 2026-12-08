@@ -655,6 +655,11 @@ mod tests {
         ),
         (
             "syscalls/files/rendered_procfs.rs",
+            "procfs_mount_flags_at",
+            "GuestProcfs: a guest path's mount",
+        ),
+        (
+            "syscalls/files/rendered_procfs.rs",
             "stat",
             "GuestProcfs: the guest's procfs",
         ),

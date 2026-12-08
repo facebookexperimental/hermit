@@ -702,6 +702,43 @@ struct Decision {
 }
 
 impl<T: RecordOrReplay> Detcore<T> {
+    /// Whether a path operand of `call` reaches the run's own procfs through
+    /// a bind of it the guest made, as Detcore decides about it
+    /// (`procfs_inode::respelled_below_procfs_bind`). A lookup the provider
+    /// refused there is one Detcore did not serve through the bind, which
+    /// `claims_backend_refusal` names rather than handing the guest the
+    /// provider's EACCES.
+    pub(crate) fn call_reaches_procfs_bind<G: Guest<Self>>(
+        &self,
+        guest: &G,
+        call: &Syscall,
+    ) -> bool {
+        if !self.renders_procfs(guest) {
+            return false;
+        }
+        let (sysno, args) = call.into_parts();
+        let Some(Lookups::Paths(operands)) = looked_up(sysno) else {
+            return false;
+        };
+        let values = [
+            args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, args.arg5,
+        ];
+        operands.iter().any(|(dirfd, path)| {
+            let Some(spelling) = PathPtr::from_ptr(values[*path] as *const libc::c_char)
+                .and_then(|address| address.read(&guest.memory()).ok())
+            else {
+                return false;
+            };
+            let dirfd = dirfd.map_or(libc::AT_FDCWD, |position| values[position] as i32);
+            Self::observed_path(guest, dirfd, &spelling)
+                .ok()
+                .filter(|observed| observed.is_absolute())
+                .is_some_and(|observed| {
+                    crate::procfs_inode::respelled_below_procfs_bind(&observed).is_some()
+                })
+        })
+    }
+
     /// The kernel's answer for a call that looks up a `/proc` name outside
     /// the run's level (see the module documentation), as the guest spelled
     /// it: absolute, relative to its working directory, or relative to a
