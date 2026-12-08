@@ -5043,10 +5043,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                         retry_nonblocking_syscall_with_timeout(guest, call, rsrc, deadline).await;
                     keep_restart_block(guest, &res, RestartCall::Futex(call), deadline).await;
                     let res = res?;
+                    // Only read when TRACE is on, so it must not decide anything:
+                    // the thread that woke this one may already have unmapped the
+                    // word, and a failed read is shown, never unwrapped.
                     trace!(
-                        "[detcore, dtid {}] after futex wait, memory value is {}",
+                        "[detcore, dtid {}] after futex wait, memory value is {:?}",
                         &dettid,
-                        guest.memory().read_value(call.uaddr().unwrap()).unwrap()
+                        call.uaddr().map(|word| guest.memory().read_value(word))
                     );
                     Ok(res)
                 }
