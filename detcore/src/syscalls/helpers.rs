@@ -6258,6 +6258,12 @@ pub(crate) fn tool_decided_injection_failure(
 /// (`UnsupportedOperation::Pidfd`: sending one in an `SCM_RIGHTS` message), is
 /// named in a warning as well: no handler takes that refusal, and its ENOSYS
 /// reaches the guest as the backend answered.
+///
+/// The end of a syscall event makes this judgement itself, after it has
+/// named a refusal of a call the backend cannot keep below a changed root
+/// (`Detcore::refuse_changed_root_call`); this wrapper remains for the tests
+/// of the judgement alone.
+#[cfg(test)]
 pub(crate) fn fail_on_tool_decided_injection<T, G>(guest: &mut G, sysno: Sysno)
 where
     T: RecordOrReplay,

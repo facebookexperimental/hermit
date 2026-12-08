@@ -253,6 +253,12 @@
       "why": "tests/c/chroot_mountinfo_fdinfo.c is owned by hermit-cli/tests/procfs_determinism.rs: The Rust integration suite compiles and runs this chroot-specific procfs guest while asserting its mountinfo and fdinfo identity contract; the dedicated caller owns behavior that a generic manifest cell does not express."
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/chroot_rows.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/chroot_rows.c is owned by hermit-cli/tests/cli.rs: run_kvm_chroot_rows_read_as_on_ptrace runs its identity, errors and rows modes on the ptrace and KVM backends: chroot(2)'s errors in Linux's order, a root of / that changes nothing, and a changed root under which absolute names, .., absolute symbolic links, creation and removal stay below the root while the working directory and a descriptor from before the chroot reach outside it, getcwd prints (unreachable), a fork keeps the root and an exec finds a dynamically linked program with its loader and libc below it. Each mode requires run --strict --verify --verify-strict runs at bitwise parity with the same output on both backends, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/clock_adjtime_deterministic.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
