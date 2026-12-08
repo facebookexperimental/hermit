@@ -151,8 +151,9 @@ parallel guest execution.
 
 The observer receipt can also capture every **retained backend task owner**.
 The backend enumerates its task and retained-group inventories, rejects pending
-newborn and vfork ownership, and cross-checks the inventories to catch owners
-between registration or retirement steps. A missing local observer or an owner
+newborn ownership and all retained vfork children, and cross-checks the
+inventories to catch owners between registration or retirement steps.
+A missing local observer or an owner
 outside a held boundary refuses the transaction. It pins every held callback
 before rereading maps through the original retained proc directory, checks the
 same generations and membership again, and assigns a fresh collection identity.
@@ -164,11 +165,34 @@ the original terminal recovery authorities. No inventory or custody mutex spans
 map reads or the capture's ptrace observations, and no caller supplies the
 member list or facts.
 
+`try_capture_retained_tasks` first derives readiness from those inventories,
+held callbacks and native-work records. An incomplete inventory, an unheld
+owner, retained vfork ownership or unsettled native work returns `NotReady`
+without changing custody, pins, the collection sequence or active reservation,
+or publishing a run failure. The backend checks all member states before
+installing any pin. Custody mutexes use a private address order solely to avoid
+deadlock; that order is not a scheduling priority. Successful attempts use the
+same map reads and original-generation checks as strict capture. Identity or
+stop failures are errors, and any failure after pinning still fails the run.
+The strict `capture_retained_tasks` operation continues to abort on not-ready
+owners; it must not be used to poll readiness.
+
 The release controls let either process initiate capture, then observe the
 other process reach its next real syscall after release while the initiator
 stays held. Refusal controls also cover an installed observer parked outside
 its callback and an execed `CLONE_VFORK` child still retained by the backend.
 The newborn-only and retiring-owner branches remain untested independently.
+Retry controls cover an actual Effect owner becoming held at its next Ready
+boundary, and an already-returned native operation becoming closed. Each first
+attempt returns its exact not-ready reason; the first successful capture keeps
+collection sequence one, records current facts and releases for actual guest
+progress. Retry-specific newborn, retiring and vfork controls remain open.
+
+Vfork exclusion lasts until the retained child's final retirement, including
+after a successful exec. Since glibc `posix_spawn` uses vfork, this prevents
+capturing a make job tree while such a job lives. A runtime adapter needs an
+authenticated exec/vfork-done ownership transition before using this mechanism;
+this increment does not lift that exclusion.
 
 The mid-capture membership-change branch also lacks a discriminating runtime
 control. Capture is synchronous on the ptracer's LocalSet; each recorded owner
@@ -182,11 +206,10 @@ None is a test of the existing public transaction. Before a consumer relies on
 this defense, a supported ownership transition must supply the missing control
 or the redundancy argument must be reviewed.
 
-Before any runtime adapter uses this capture, it must resolve readiness and
-failure reentry. A reserved capture currently fails the run even if a transient
-unheld owner is found before any pin is installed. Calling it to poll readiness
-would make run abort depend on host timing; no nonfatal readiness mechanism or
-authenticated all-held barrier exists yet. Failed capture, failed release and
+Before any runtime adapter uses this capture, it must coordinate actual owner
+transitions with the nonfatal attempt API, rather than exposing host-dependent
+attempt counts or not-ready reasons to the guest. No authenticated all-task
+barrier or runtime adapter exists yet. Failed capture, failed release and
 drop can synchronously report a backend failure into the Tool. In Detcore that
 callback takes the scheduler mutex, so the adapter must not hold that mutex
 across any of these operations, including error unwinding. Member order,
