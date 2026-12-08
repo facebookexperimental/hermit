@@ -1152,6 +1152,16 @@ impl FileMetadata {
         }
     }
 
+    /// This table is the copy `close_range(CLOSE_RANGE_UNSHARE)` made, with
+    /// its range already closed: Linux sizes such a copy from the highest
+    /// descriptor below the range when the range covers the highest one open
+    /// (`dup_fd` with its `punch_hole`, `sane_fdtable_size`), which is the
+    /// highest descriptor the copy still holds, rounded as a fork's copy is
+    /// (`Self::forked_descriptor_capacity`).
+    pub(crate) fn size_as_unshared_copy(&mut self) {
+        self.descriptor_capacity = self.forked_descriptor_capacity();
+    }
+
     /// Note the run's `--proc` level ([`Self::proc_level`]).
     pub(crate) fn note_proc_level(&mut self, level: detcore_model::config::ProcLevel) {
         self.proc_level = Some(level);

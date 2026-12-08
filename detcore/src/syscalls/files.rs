@@ -9702,15 +9702,14 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .lock()
                 .unwrap()
                 .may_be_shared();
+        let mut copied = false;
         let call = if copies {
             let split = Syscall::from_raw(
                 Sysno::unshare,
                 reverie::syscalls::SyscallArgs::new(libc::CLONE_FILES as usize, 0, 0, 0, 0, 0),
             );
             match guest.inject(split).await {
-                Ok(_) => {
-                    self.unshare_descriptor_table(guest).await;
-                }
+                Ok(_) => copied = self.unshare_descriptor_table(guest).await,
                 Err(Errno::ENOSYS) => {
                     let reason = "close_range(CLOSE_RANGE_UNSHARE) on a descriptor table another task shares: the Linux provider beneath this backend does not implement unshare(CLONE_FILES) (ENOSYS), by which Detcore splits the table first (named refusal; with --allow-unsupported-syscalls the guest receives ENOSYS)";
                     crate::syscalls::helpers::report_refusal_reason(
@@ -9772,6 +9771,14 @@ impl<T: RecordOrReplay> Detcore<T> {
         let result = self.record_or_replay(guest, call).await;
         if result.is_ok() {
             let released = guest.thread_state_mut().remove_fd_range(first, last);
+            if copied {
+                guest
+                    .thread_state()
+                    .file_metadata
+                    .lock()
+                    .unwrap()
+                    .size_as_unshared_copy();
+            }
             for open_file_id in released {
                 self.release_port_for_open_file(guest, open_file_id).await;
             }

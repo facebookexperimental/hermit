@@ -28078,8 +28078,10 @@ fn run_ptrace_setfsuid_in_a_guest_user_namespace_returns_its_fs_id() {
 /// marking acts on the thread's copy alone: rows that differ between a
 /// shared and a private table, the `/proc/thread-self/fd` and `/proc/self/fd`
 /// listings Detcore renders from its record, and a listing after an exec of
-/// a copy of main's table), a single-threaded child, and Linux's EINVAL rows.
-/// Strict verify at bitwise parity, printing what Linux prints.
+/// a copy of main's table), the size of a copy whose range covers the
+/// highest descriptor (its listing's end offset), a single-threaded child,
+/// and Linux's EINVAL rows. Strict verify at bitwise parity, printing what
+/// Linux prints.
 #[test]
 fn run_ptrace_close_range_unshare_acts_on_the_callers_copy() {
     let _guard = hermit_run_guard();
@@ -28094,6 +28096,9 @@ fn run_ptrace_close_range_unshare_acts_on_the_callers_copy() {
          thread /proc/thread-self/fd: 0 1 2 4 200\n\
          main fcntl(closed, F_GETFD): 0\n\
          main /proc/self/fd: 0 1 2 3 4 200\n\
+         thread close_range(3, ~0U, UNSHARE): 0\n\
+         thread /proc/thread-self/fd: 0 1 2 (end offset 66)\n\
+         main /proc/self/fd: 0 1 2 3 4 200 (end offset 258)\n\
          alone close_range(marked, marked, UNSHARE|CLOEXEC): 0\n\
          alone fcntl(marked, F_GETFD): 1\n\
          alone close_range(closed, closed, UNSHARE): 0\n\

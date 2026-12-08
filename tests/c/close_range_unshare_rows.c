@@ -11,8 +11,9 @@
 // the main thread genuinely shares when it calls (the close or the marking
 // acts on the thread's copy alone; rows that differ between a shared and a
 // private table, and listings of /proc/thread-self/fd and /proc/self/fd,
-// which Detcore renders from its record), an exec of a copy of the main
-// thread's table after another
+// which Detcore renders from its record), the size of a copy whose range
+// covers the highest descriptor (the end offset of its /proc/thread-self/fd
+// listing), an exec of a copy of the main thread's table after another
 // thread marked a descriptor in its own copy, a single-threaded child
 // (nothing to copy), and Linux's EINVAL rows. Each row prints Linux's
 // answer; no privilege is needed.
@@ -117,6 +118,15 @@ static void* close_thread(void* arg) {
   return NULL;
 }
 
+static void* size_thread(void* arg) {
+  (void)arg;
+  printf(
+      "thread close_range(3, ~0U, UNSHARE): %s\n",
+      answer(close_range_(3, ~0U, CLOSE_RANGE_UNSHARE)));
+  print_listing("thread", "/proc/thread-self/fd", 1);
+  return NULL;
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc == 2 && strcmp(argv[1], "after-exec") == 0) {
@@ -150,6 +160,10 @@ int main(int argc, char** argv) {
   must(pthread_join(thread, NULL) == 0, "pthread_join");
   printf("main fcntl(closed, F_GETFD): %s\n", answer(fcntl(closed_fd, F_GETFD)));
   print_listing("main", "/proc/self/fd", 0);
+  // A copy whose range covers the highest descriptor is sized from below it.
+  must(pthread_create(&thread, NULL, size_thread, NULL) == 0, "pthread_create");
+  must(pthread_join(thread, NULL) == 0, "pthread_join");
+  print_listing("main", "/proc/self/fd", 1);
 
   pid_t child = fork();
   must(child >= 0, "fork");
