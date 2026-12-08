@@ -2155,8 +2155,12 @@ pub(super) struct ImageContainerOpts<'a> {
 }
 
 /// The name of a run's overlay directory beside the cached tree begins with
-/// this, then the making process's PID and `-` ([`ImageOverlay::create`]).
+/// this, then the making process's PID and `-` and a random part; its lock
+/// file is the same name plus [`OVERLAY_LOCK_SUFFIX`] ([`ImageOverlay::create`]).
 const OVERLAY_RUN_PREFIX: &str = ".overlay-run-";
+
+/// The suffix of a run's lock file, beside its overlay directory.
+const OVERLAY_LOCK_SUFFIX: &str = ".lock";
 
 /// The per-run writable layer of an image root: the fresh upper and work
 /// directories of an overlay whose read-only lower layer is the cached image
@@ -2187,15 +2191,30 @@ pub(super) struct ImageOverlay {
     /// forked container child that drops a copy of this guard is in the
     /// guest's root, where the path names something else or nothing.
     owner: u32,
+    /// The run's lock file, beside `dir`, and the open file holding an
+    /// exclusive `flock` on it for as long as the run lives
+    /// ([`ImageOverlay::create`]).
+    lock: PathBuf,
+    _lock_file: File,
 }
 
 impl ImageOverlay {
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-M3): a run's layers are proved live
+    // by a lock it holds, never by a process ID.
     /// Fresh upper and work directories for one run over the cached tree
-    /// `rootfs`, in a new private directory beside it, named for this
-    /// process. Layers a process left there when it died before removing
-    /// them (killed, say) are removed first, as the materializer removes a
-    /// dead process's staging: a layer whose process still exists is left
-    /// alone.
+    /// `rootfs`, in a new private directory beside it.
+    ///
+    /// The run holds an exclusive `flock` on a lock file beside the
+    /// directory for its whole life, taken before the directory exists, so
+    /// no other Hermit ever finds the directory without its owner's lock.
+    /// Layers a run left behind when it died before removing them (killed,
+    /// say) are removed first, but only those whose lock this process can
+    /// take: the kernel drops a dead process's `flock`, and keeps a live
+    /// one's whatever PID namespace either process is in, where a check of
+    /// the owner's PID in this process's `/proc` would take a live run in
+    /// another PID namespace sharing the cache for a dead one and delete its
+    /// guest's writes. A directory without a lock file is never removed.
     pub(super) fn create(rootfs: &Path) -> Result<Self, Error> {
         let parent = rootfs.parent().ok_or_else(|| {
             anyhow!(
@@ -2203,42 +2222,52 @@ impl ImageOverlay {
                 rootfs.display()
             )
         })?;
-        if let Ok(entries) = fs::read_dir(parent) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(owner) = name
-                    .to_str()
-                    .and_then(|name| name.strip_prefix(OVERLAY_RUN_PREFIX))
-                    .and_then(|rest| rest.split_once('-'))
-                    .and_then(|(pid, _)| pid.parse::<u32>().ok())
-                else {
-                    continue;
-                };
-                if !Path::new(&format!("/proc/{owner}")).exists()
-                    && let Err(error) = remove_overlay_layers(&entry.path())
-                {
-                    tracing::warn!(
-                        "[hermit] could not remove a dead run's overlay layers at {}: {error}",
-                        entry.path().display()
-                    );
-                }
-            }
-        }
-        let dir = tempfile::Builder::new()
+        remove_dead_overlay_layers(parent);
+        let lock = tempfile::Builder::new()
             .prefix(&format!("{OVERLAY_RUN_PREFIX}{}-", std::process::id()))
-            .tempdir_in(parent)
+            .suffix(OVERLAY_LOCK_SUFFIX)
+            .tempfile_in(parent)
             .with_context(|| {
                 format!(
-                    "Failed to create the run's overlay layers beside the image tree in {}",
+                    "Failed to create the run's overlay lock beside the image tree in {}",
                     parent.display()
                 )
-            })?
-            .keep();
+            })?;
+        let (lock_file, lock) = lock.keep().map_err(|error| {
+            anyhow!(
+                "Failed to keep the run's overlay lock in {}: {}",
+                parent.display(),
+                error.error
+            )
+        })?;
+        // Waiting, not LOCK_NB: another run's pruning may hold this new,
+        // directory-less lock for the moment it takes to see no directory.
+        // SAFETY: flock takes no pointer; the descriptor is the open lock file.
+        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            let error = io::Error::last_os_error();
+            let _ = fs::remove_file(&lock);
+            anyhow::bail!(
+                "Failed to lock the run's overlay lock {}: {error}",
+                lock.display()
+            );
+        }
+        let dir = overlay_dir_of_lock(&lock)
+            .ok_or_else(|| anyhow!("the overlay lock {} has no directory name", lock.display()))?;
+        if let Err(error) = fs::create_dir(&dir) {
+            let _ = fs::remove_file(&lock);
+            return Err(Error::from(error).context(format!(
+                "Failed to create the run's overlay layers beside the image tree in {}",
+                parent.display()
+            )));
+        }
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         let overlay = Self {
             upper: dir.join("upper"),
             work: dir.join("work"),
             dir,
             owner: std::process::id(),
+            lock,
+            _lock_file: lock_file,
         };
         for layer in [&overlay.upper, &overlay.work] {
             fs::create_dir(layer).with_context(|| {
@@ -2246,6 +2275,82 @@ impl ImageOverlay {
             })?;
         }
         Ok(overlay)
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-M3): the overlay root falls back to
+    // the read-only root, by name, where the kernel refuses it.
+    /// The run's writable layer over the cached tree `rootfs`, or `None`,
+    /// after a WARN line that names why, where this host cannot have one:
+    /// the layer's directories cannot be made beside the cached tree (a
+    /// read-only cache), or the kernel refuses the overlay in a user
+    /// namespace of Hermit's own (an upper layer on overlayfs is EINVAL, as
+    /// is a kernel without `userxattr`; a seccomp or LSM policy, or an outer
+    /// container, may refuse the mount). The run then gets the read-only root
+    /// every image run had before the overlay ([`image_root_choice`]), so no
+    /// image run that worked before stops at setup. The kernel is asked by
+    /// mounting the same overlay, with the same options, in a throwaway
+    /// user and mount namespace ([`Self::kernel_accepts`]).
+    pub(super) fn for_run(rootfs: &Path) -> Option<Self> {
+        let made = Self::create(rootfs);
+        let choice = image_root_choice(
+            made.as_ref()
+                .map(|_| ())
+                .map_err(|error| format!("{error:#}")),
+            || match &made {
+                Ok(overlay) => overlay.kernel_accepts(rootfs),
+                Err(_) => Ok(()),
+            },
+        );
+        match choice {
+            Ok(()) => made.ok(),
+            Err(warning) => {
+                // On stderr whatever the log level, as Hermit's other setup
+                // warnings are: the run's root is not what --image gives
+                // where the overlay works.
+                crate::app::tracing::diagnostic_eprintln!("{warning}");
+                tracing::warn!("{warning}");
+                None
+            }
+        }
+    }
+
+    /// Whether the kernel mounts this run's overlay over `rootfs` in a user
+    /// and mount namespace of Hermit's own, as the image container's setup
+    /// will: the raw errno of a refusal. Scratch layers of its own, removed
+    /// after, so the run's own work directory is untouched.
+    fn kernel_accepts(&self, rootfs: &Path) -> Result<(), i32> {
+        let raw = |error: io::Error| error.raw_os_error().unwrap_or(libc::EIO);
+        let upper = self.dir.join("trial-upper");
+        let work = self.dir.join("trial-work");
+        for layer in [&upper, &work] {
+            fs::create_dir(layer).map_err(raw)?;
+        }
+        let result = match overlay_mount(rootfs, &upper, &work) {
+            Ok(mount) => {
+                let mut container = Container::new();
+                container
+                    .unshare(Namespace::MOUNT)
+                    .map_root()
+                    .mount(Mount::new("/").rprivate())
+                    .mount(mount);
+                // From hermit's only thread, as the run's own clone is
+                // (`container_clone`).
+                match crate::app::container_clone::CheckedClone::checked_run(&mut container, || ())
+                {
+                    Ok(()) => Ok(()),
+                    Err(RunError::Spawn(error)) => Err(error.errno().into_raw()),
+                    Err(RunError::ExitStatus(_)) => Err(libc::EIO),
+                }
+            }
+            // A path overlayfs's options cannot carry: the real mount is
+            // refused by name in the same way, so no fallback hides it.
+            Err(_) => Ok(()),
+        };
+        for layer in [&upper, &work] {
+            let _ = remove_overlay_layers(layer);
+        }
+        result
     }
 
     /// The overlay of the run's layers over the cached tree `rootfs`,
@@ -2262,36 +2367,7 @@ impl ImageOverlay {
     /// data, where a comma, a colon or a backslash would be read as overlay
     /// syntax: such a path is refused by name, not mounted as something else.
     pub(super) fn mount(&self, rootfs: &Path) -> Result<Mount, Error> {
-        for (role, path) in [
-            ("image tree", rootfs),
-            ("overlay upper layer", self.upper.as_path()),
-            ("overlay work directory", self.work.as_path()),
-        ] {
-            if path
-                .as_os_str()
-                .as_bytes()
-                .iter()
-                .any(|byte| matches!(byte, b',' | b':' | b'\\' | b'\n'))
-            {
-                anyhow::bail!(
-                    "the {role} {} holds a comma, colon, backslash or newline, which overlayfs \
-                     mount options cannot carry; refusing the image run's writable root. Move \
-                     Hermit's cache (XDG_CACHE_HOME) to a plainer path.",
-                    path.display()
-                );
-            }
-        }
-        let data = format!(
-            "lowerdir={},upperdir={},workdir={},userxattr",
-            rootfs.display(),
-            self.upper.display(),
-            self.work.display()
-        );
-        Ok(Mount::new(rootfs)
-            .source("overlay")
-            .fstype("overlay")
-            .flags(MountFlags::MS_NOATIME)
-            .data(data))
+        overlay_mount(rootfs, &self.upper, &self.work)
     }
 
     /// The upper layer: everything the guest wrote, as overlayfs keeps it.
@@ -2306,13 +2382,130 @@ impl Drop for ImageOverlay {
         if std::process::id() != self.owner {
             return;
         }
-        if let Err(error) = remove_overlay_layers(&self.dir) {
-            tracing::warn!(
+        match remove_overlay_layers(&self.dir) {
+            // The lock goes last, still held, so that no other Hermit sees
+            // the directory without its owner's lock.
+            Ok(()) => {
+                let _ = fs::remove_file(&self.lock);
+            }
+            Err(error) => tracing::warn!(
                 "[hermit] could not remove the image run's overlay layers at {}: {error}",
                 self.dir.display()
+            ),
+        }
+    }
+}
+
+/// The overlay directory a run's lock file `lock` stands for: its name less
+/// [`OVERLAY_LOCK_SUFFIX`].
+fn overlay_dir_of_lock(lock: &Path) -> Option<PathBuf> {
+    let name = lock.file_name()?.to_str()?;
+    let dir = name.strip_suffix(OVERLAY_LOCK_SUFFIX)?;
+    name.starts_with(OVERLAY_RUN_PREFIX)
+        .then(|| lock.with_file_name(dir))
+}
+
+/// Remove the overlay directories in `parent` whose runs are gone: each
+/// whose lock file this process can lock exclusively, without waiting (a
+/// live run holds its own), and then that lock file. A directory without a
+/// lock file, or whose lock is held, is left alone, and so is a lock file
+/// without its directory (a run that has locked it and not yet made the
+/// directory).
+fn remove_dead_overlay_layers(parent: &Path) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let lock = entry.path();
+        let Some(dir) = overlay_dir_of_lock(&lock) else {
+            continue;
+        };
+        let Ok(file) = File::options().read(true).write(true).open(&lock) else {
+            continue;
+        };
+        // SAFETY: flock takes no pointer; the descriptor is the open lock
+        // file. A lock held by a live run fails at once (EWOULDBLOCK).
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            continue;
+        }
+        let removed = match fs::symlink_metadata(&dir) {
+            Ok(_) => remove_overlay_layers(&dir),
+            // A run being born takes its lock before it makes its directory:
+            // its lock file stays.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => Err(error),
+        };
+        match removed {
+            Ok(()) => {
+                let _ = fs::remove_file(&lock);
+            }
+            Err(error) => tracing::warn!(
+                "[hermit] could not remove a dead run's overlay layers at {}: {error}",
+                dir.display()
+            ),
+        }
+    }
+}
+
+/// The decision behind [`ImageOverlay::for_run`], apart from its effects:
+/// given whether the run's layers could be made (`made`, the error's text if
+/// not) and, only once they were, whether the kernel accepts the overlay
+/// (`accepts`), `Ok` to give the run the overlay root, or `Err` with the WARN
+/// line that names why the run gets the read-only root instead.
+pub(super) fn image_root_choice(
+    made: Result<(), String>,
+    accepts: impl FnOnce() -> Result<(), i32>,
+) -> Result<(), String> {
+    const READ_ONLY: &str = "the image's root is read-only for this run, as before the per-run \
+                             overlay: the guest's writes outside /tmp and its mounts fail";
+    match made {
+        Err(reason) => Err(format!(
+            "WARNING: no writable overlay root for --image: its layers cannot be made beside \
+             the image tree ({reason}); {READ_ONLY}"
+        )),
+        Ok(()) => accepts().map_err(|raw| {
+            format!(
+                "WARNING: no writable overlay root for --image: the kernel refused the overlay \
+                 mount in Hermit's user namespace ({}); {READ_ONLY}",
+                nix::errno::Errno::from_raw(raw)
+            )
+        }),
+    }
+}
+
+/// The overlay of `upper` (with its `work` directory) over the cached tree
+/// `rootfs`, mounted on `rootfs` ([`ImageOverlay::mount`]).
+fn overlay_mount(rootfs: &Path, upper: &Path, work: &Path) -> Result<Mount, Error> {
+    for (role, path) in [
+        ("image tree", rootfs),
+        ("overlay upper layer", upper),
+        ("overlay work directory", work),
+    ] {
+        if path
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|byte| matches!(byte, b',' | b':' | b'\\' | b'\n'))
+        {
+            anyhow::bail!(
+                "the {role} {} holds a comma, colon, backslash or newline, which overlayfs \
+                 mount options cannot carry; refusing the image run's writable root. Move \
+                 Hermit's cache (XDG_CACHE_HOME) to a plainer path.",
+                path.display()
             );
         }
     }
+    let data = format!(
+        "lowerdir={},upperdir={},workdir={},userxattr",
+        rootfs.display(),
+        upper.display(),
+        work.display()
+    );
+    Ok(Mount::new(rootfs)
+        .source("overlay")
+        .fstype("overlay")
+        .flags(MountFlags::MS_NOATIME)
+        .data(data))
 }
 
 /// Remove the run's overlay directory `dir` and everything in it. Overlayfs
@@ -7362,6 +7555,89 @@ mod tests {
             vec![std::ffi::OsString::from("rootfs")],
             "no run layer is left"
         );
+    }
+
+    /// The fallback decision of an image run's root: the overlay where its
+    /// layers are made and the kernel accepts it; otherwise the read-only
+    /// root, with a WARN line that names why (the error, or the kernel's
+    /// errno) and that the root is read-only for this run. The kernel is not
+    /// asked when the layers could not be made.
+    #[test]
+    fn an_image_root_falls_back_to_read_only_by_name() {
+        assert_eq!(image_root_choice(Ok(()), || Ok(())), Ok(()));
+        let refused = image_root_choice(Ok(()), || Err(libc::EINVAL)).unwrap_err();
+        assert!(refused.contains("EINVAL"), "{refused}");
+        assert!(refused.contains("kernel refused the overlay"), "{refused}");
+        assert!(refused.contains("read-only for this run"), "{refused}");
+        let perm = image_root_choice(Ok(()), || Err(libc::EPERM)).unwrap_err();
+        assert!(perm.contains("EPERM"), "{perm}");
+        let mut asked = false;
+        let unmade = image_root_choice(Err("Read-only file system (os error 30)".into()), || {
+            asked = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            !asked,
+            "the kernel was asked about layers that were never made"
+        );
+        assert!(unmade.contains("Read-only file system"), "{unmade}");
+        assert!(unmade.contains("read-only for this run"), "{unmade}");
+    }
+
+    /// A run's overlay directory is proved live by the lock its run holds,
+    /// never by a process ID: a live run's directory survives another run's
+    /// pruning, even when the name carries a PID this process does not see;
+    /// a directory whose lock nobody holds is removed with its lock file; a
+    /// directory without a lock file is left alone; and the run removes its
+    /// own directory and lock file when it ends.
+    #[test]
+    fn overlay_pruning_spares_a_live_run_by_its_lock() {
+        let base = tempfile::tempdir().unwrap();
+        let rootfs = base.path().join("rootfs");
+        fs::create_dir(&rootfs).unwrap();
+        let live = ImageOverlay::create(&rootfs).unwrap();
+        // A dead run whose name carries a PID no process in this namespace
+        // has, and one carrying this very process's PID: neither name
+        // matters, only whether the lock is held.
+        let dead_names = [
+            format!("{OVERLAY_RUN_PREFIX}4194304-dead"),
+            format!("{OVERLAY_RUN_PREFIX}{}-dead", std::process::id()),
+        ];
+        for name in &dead_names {
+            fs::create_dir_all(base.path().join(name).join("upper/sub")).unwrap();
+            fs::write(
+                base.path().join(format!("{name}{OVERLAY_LOCK_SUFFIX}")),
+                b"",
+            )
+            .unwrap();
+        }
+        let unlocked = base.path().join(format!("{OVERLAY_RUN_PREFIX}1-nolock"));
+        fs::create_dir(&unlocked).unwrap();
+        remove_dead_overlay_layers(base.path());
+        assert!(live.dir.exists(), "a live run's layers were removed");
+        assert!(live.lock.exists(), "a live run's lock was removed");
+        for name in &dead_names {
+            assert!(!base.path().join(name).exists(), "{name} was not removed");
+            assert!(
+                !base
+                    .path()
+                    .join(format!("{name}{OVERLAY_LOCK_SUFFIX}"))
+                    .exists(),
+                "{name}'s lock was not removed"
+            );
+        }
+        assert!(unlocked.exists(), "a directory without a lock was removed");
+        // A second live run prunes nothing of the first.
+        let second = ImageOverlay::create(&rootfs).unwrap();
+        assert!(live.dir.exists() && second.dir.exists());
+        let (first_dir, first_lock) = (live.dir.clone(), live.lock.clone());
+        drop(live);
+        assert!(
+            !first_dir.exists() && !first_lock.exists(),
+            "a run left its layers"
+        );
+        assert!(second.dir.exists());
     }
 
     /// A layer path that overlayfs's mount options cannot carry is refused by

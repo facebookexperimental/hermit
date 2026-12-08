@@ -34,16 +34,12 @@ use serde::de::DeserializeOwned;
 /// build's check.
 pub(crate) trait CheckedClone {
     /// [`Container::run`], after the test build's check. The binary's own
-    /// code clones only through
+    /// code runs a guest only through
     /// [`checked_run_with_deferred_drop_owned`](Self::checked_run_with_deferred_drop_owned)
-    /// (`owned_container::run`); its tests clone through this too.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only the binary's tests clone with Container::run"
-        )
-    )]
+    /// (`owned_container::run`); it clones through this only for the image
+    /// overlay's trial mount (`container::ImageOverlay::for_run`), from the
+    /// same only thread, just before that clone. Its tests clone through
+    /// this too.
     fn checked_run<F, T>(&mut self, f: F) -> Result<T, RunError>
     where
         F: FnMut() -> T,

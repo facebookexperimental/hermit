@@ -20633,7 +20633,10 @@ impl RunOpts {
             // per-run overlay over the cached tree, writable, fresh for each
             // run (`ImageOverlay`). An audited run's listing walks that whole
             // root (`audit_roots`).
-            let overlay = Some(crate::app::container::ImageOverlay::create(&rootfs)?);
+            // Where this host cannot have the overlay (a read-only cache, a
+            // kernel or policy that refuses it), the run gets the read-only
+            // root, after a WARN that names why (`ImageOverlay::for_run`).
+            let overlay = crate::app::container::ImageOverlay::for_run(&rootfs);
             let (mut container, mut identity_sources) = image_container(
                 &rootfs,
                 tmpfs,
