@@ -573,6 +573,15 @@ mod tests {
         // launcher's ignored signals). A build at 78 and this one refuse each
         // other. after(78); digest computed at this head.
         (79, "0c1b63fcd0503088", "5281b09240644c36"),
+        // The ownership table's messages (the review of 98cefe1d, section
+        // 3): `ChangeFileOwner` carries the kernel's owner as a `KnownOwner`
+        // (an id a guest-made user namespace does not map is unknown to its
+        // caller), `FileOwnerEntry` and its response read the table's entry,
+        // `OwnerChange::inode` becomes an `Option` (a change numbers no file),
+        // and the digest covers the ownership table's payload types in
+        // file_owner.rs (domain 16, `FILE_OWNER_WIRE`). A build at 79 and this
+        // one refuse each other. after(79); digest computed at this head.
+        (80, "681a1684ab82ea1b", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
@@ -709,6 +718,18 @@ mod tests {
         "pub struct DirIdentity {",
     ];
 
+    /// The ownership table's types, in file_owner.rs, that
+    /// `GlobalRequest::ChangeFileOwner` and `FileOwnerEntry` and their
+    /// responses carry: a file's owner, a caller's known owner, the ids a call
+    /// names, and the change the table logs. Bincode encodes their fields by
+    /// position, and the enums' own digest cannot see a field added to them.
+    const FILE_OWNER_WIRE: [&str; 4] = [
+        "pub struct FileOwner {",
+        "pub struct KnownOwner {",
+        "pub struct OwnerRequest {",
+        "pub struct OwnerChange {",
+    ];
+
     /// The lines of code of the item `source` declares, unindented, on the
     /// line `header`: the attributes just above it (its derives and serde
     /// attributes decide its encoding), the header, and its body through
@@ -794,6 +815,7 @@ mod tests {
         let procfs_file = wire_items(include_str!("procfs.rs"), &PROCFS_FILE_WIRE);
         let open_file_model = wire_items(include_str!("fd.rs"), &OPEN_FILE_MODEL_WIRE);
         let guest_mounts = wire_items(include_str!("guest_mounts.rs"), &GUEST_MOUNTS_WIRE);
+        let file_owner = wire_items(include_str!("file_owner.rs"), &FILE_OWNER_WIRE);
         fnv_domains(&[
             (0, request.as_bytes()),
             (1, response.as_bytes()),
@@ -808,6 +830,7 @@ mod tests {
             (13, procfs_file.as_bytes()),
             (14, open_file_model.as_bytes()),
             (15, guest_mounts.as_bytes()),
+            (16, file_owner.as_bytes()),
         ])
     }
 

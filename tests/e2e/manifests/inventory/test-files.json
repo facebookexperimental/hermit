@@ -242,9 +242,21 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/chown_once.c",
+      "runner": "hermit-cli/tests/chown_virtual_root_identity.rs",
+      "why": "tests/c/chown_once.c is owned by hermit-cli/tests/chown_virtual_root_identity.rs: a_chown_whose_target_vanishes_before_it_is_recorded_stops_by_name runs it under hermit --strict with the ownership_target_lookup race probe holding its one chown(PATH, 42, 42) after the kernel took the call's effect and before Detcore records the owner, removes the file from the host meanwhile, and requires the run to stop by name (ownership table divergence) rather than tell the guest it set an owner the table could not keep. Driven only by its own integration test, so it is a test-owned guest fixture rather than a manifest-discovered CI program."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/chown_ownership_table.c",
       "runner": "hermit-cli/tests/chown_virtual_root_identity.rs",
       "why": "tests/c/chown_ownership_table.c is owned by hermit-cli/tests/chown_virtual_root_identity.rs: chown_family_owners_reach_stat_through_detcores_table runs it under hermit with metadata virtualization on and checks that owners set by chown, fchown, fchownat and lchown reach stat through Detcore's ownership table (hard links share an owner, lchown and AT_SYMLINK_NOFOLLOW act on the link, set-id bits clear as Linux clears them). Driven only by its own integration test, so it is a test-owned guest fixture rather than a manifest-discovered CI program."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/chown_user_namespace.c",
+      "runner": "hermit-cli/tests/chown_virtual_root_identity.rs",
+      "why": "tests/c/chown_user_namespace.c is owned by hermit-cli/tests/chown_virtual_root_identity.rs: chown_from_a_guest_made_user_namespace_maps_ids_as_linux_does runs it under hermit --strict with metadata virtualization on and checks that a caller in a user namespace the guest makes names and is shown owners through that namespace's maps, as Linux does: with no map chown is EINVAL and owners read as 65534; with 5 0 1 chown within the map works and stat shows the ids through it inside and the container's ids outside, an unmapped id is EINVAL, and a file whose owner the namespace does not map is EPERM despite CAP_CHOWN in the namespace. Driven only by its own integration test, so it is a test-owned guest fixture rather than a manifest-discovered CI program."
     },
     {
       "disposition": "guest-fixture",
@@ -5614,7 +5626,7 @@
       "disposition": "guest-fixture",
       "path": "tests/nested-containers/repro/sigchld_signalfd.c",
       "runner": "hermit-cli/tests/cli.rs",
-      "why": "tests/nested-containers/repro/sigchld_signalfd.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_blocking_signalfd_read_waits_in_turns runs it on the ptrace backend (a parent that blocks SIGCHLD waits on a blocking SIGCHLD signalfd, as conmon does, by read in its main thread or a second thread, by poll or by epoll_wait, while its children exit 5 ms apart and record their exit times) and requires a run --strict --verify --verify-strict run at bitwise parity that wakes once per child within 2 ms of virtual time of its exit, as Linux does. Before the signalfd was made physically nonblocking, the blocking read ran in the kernel outside the schedule and rejoined it at a turn the host's timing chose. It needs exact multi-line output at bitwise parity, so it remains a guest fixture rather than a manifest cell."
+      "why": "tests/nested-containers/repro/sigchld_signalfd.c is owned by hermit-cli/tests/cli.rs, which runs it on the ptrace backend under run --strict --verify --verify-strict, at bitwise parity, in three tests: run_ptrace_a_blocking_signalfd_read_waits_in_turns (a parent that blocks SIGCHLD waits on a blocking SIGCHLD signalfd, as conmon does, by read in its main thread or a second thread, by poll or by epoll_wait, while its children exit 5 ms apart: one wake per child within 2 ms of virtual time of its exit, as Linux does); run_ptrace_a_signalfd_read_beside_a_busy_sibling_is_deterministic (8 children and a busy sibling, the form that diverged before the signalfd was made physically nonblocking); and run_ptrace_a_queued_signal_wakes_a_signalfd_reader_it_does_not_name (a reader thread beside a runnable main thread, woken by a SIGCHLD send that names another thread). It needs exact multi-line output at bitwise parity, so it remains a guest fixture rather than a manifest cell."
     },
     {
       "disposition": "special-driver",
