@@ -15979,12 +15979,69 @@ fn overlay_temporary_names_are_presented_from_the_run() {
     );
 }
 
+/// Whether this host can do natively what the overlay temporary-name guest
+/// does under Hermit: as root in a new user and mount namespace, mount a
+/// tmpfs and an overlay whose layers are on it. Checked once, outside
+/// Hermit, with util-linux `unshare(1)`: `Err` holds the probe's own report
+/// of the step the host refused (no user namespaces, no overlayfs, no
+/// overlay mounts in a user namespace), the only ground on which the
+/// overlay tests skip. A probe that cannot be run at all is not such a
+/// ground: the tests then fail.
+fn host_mounts_overlays_in_a_user_namespace() -> &'static Result<(), String> {
+    static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!(
+            "hermit-overlay-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        fs::create_dir_all(&dir).expect("creating the overlay probe's mount point");
+        let output = Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--propagation",
+                "private",
+                "/bin/sh",
+                "-c",
+                "set -e; mount -t tmpfs probe \"$1\"; mkdir \"$1/l\" \"$1/u\" \"$1/w\" \"$1/m\"; \
+                 mount -t overlay overlay -o \"lowerdir=$1/l,upperdir=$1/u,workdir=$1/w\" \"$1/m\"",
+                "probe",
+            ])
+            .arg(&dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|error| {
+                panic!("the native overlay probe could not run unshare(1): {error}")
+            });
+        let _ = fs::remove_dir(&dir);
+        if output.status.success() {
+            return Ok(());
+        }
+        let report = String::from_utf8_lossy(&output.stderr);
+        let report: String = report.trim().chars().take(600).collect();
+        Err(format!(
+            "the host refuses natively what the guest does (unshare(1) exited {}: {report})",
+            output.status
+        ))
+    })
+}
+
 /// One case of the overlay temporary-name guest
 /// (tests/nested-containers/guests/overlay-temp-names.py) under `--strict`,
 /// as root in Hermit's container with a fresh tmpfs at /tmp/w; `None` when
-/// the host kernel refuses the guest's overlay mount, which records a named
-/// skip for `test`.
+/// the host cannot do it natively (`host_mounts_overlays_in_a_user_namespace`),
+/// which records a named skip for `test` before Hermit runs. What Hermit
+/// prints never decides a skip: a refusal of the guest's mount under Hermit
+/// on a host that can mount it fails the test.
 fn overlay_temp_names_case(test: &str, case: &str) -> Option<Output> {
+    if let Err(reason) = host_mounts_overlays_in_a_user_namespace() {
+        record_test_skip(test, reason);
+        return None;
+    }
     let guest = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("hermit-cli should be inside the repository")
@@ -16002,19 +16059,6 @@ fn overlay_temp_names_case(test: &str, case: &str) -> Option<Output> {
         "/tmp/w",
         case,
     ]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success()
-        && [": Operation not permitted", ": No such device"]
-            .iter()
-            .any(|refusal| stderr.contains(&format!("mount /tmp/w/a{refusal}")))
-    {
-        record_test_skip(
-            test,
-            "the host kernel refuses the guest's overlay mount (no overlayfs, or no overlay \
-             mounts in a user namespace)",
-        );
-        return None;
-    }
     Some(output)
 }
 
