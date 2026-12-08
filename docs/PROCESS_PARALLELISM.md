@@ -1,12 +1,24 @@
 # Experimental process parallelism
 
+The ptrace runtime prototype is selected with
+`--experimental-parallel-processes=1..8 --no-pin-threads`. It separates ordinary
+compute from exclusive effects inside the existing scheduler. See the
+[runtime contract and changed assumptions](design/process-parallel-runtime.md)
+and the [current and proposed virtual-time model](design/virtual-time.md).
+The work/span report is measurement for this same feature, not another runtime
+or permission to execute concurrently.
+
+The following sections describe the earlier model and retained-stop APIs.
+They are not the runtime prototype's admission path.
+
 The admission model in `detcore-model/src/parallelism/admission.rs` reports
 precondition failures; its report is not an execution permit.
 It currently retains unsatisfied execution obligations and authorizes no live
 overlap. A conflict-free memory map does not prove non-interference.
-These models have no backend scheduling integration. Any future integration
-must place serial grants and wave grants under the same run authority; the
-current serial scheduler does not participate in such an authority.
+These models have no backend scheduling integration. The runtime prototype
+does not mint their permits or claim to discharge their obligations. Its
+ordinary serial effects and compute grants are coordinated by one Scheduler;
+integration with the model's stronger admission contract remains future work.
 
 ## Run protocol
 

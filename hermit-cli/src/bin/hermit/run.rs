@@ -16417,6 +16417,10 @@ impl RunOpts {
             );
         }
 
+        if let Some(reason) = config.experimental_parallel_refusal() {
+            anyhow::bail!("{reason}");
+        }
+
         // Perform internal validation on the Config args, before taking into account the
         // hermit run args. User-controlled panic conditions are checked above.
         config.validate();
@@ -16497,6 +16501,28 @@ impl RunOpts {
             let drawn = detcore::preemptions::draw_chaos_timeslice(range, config.sched_seed());
             config.max_timeslice = Some(drawn);
             config.chaos_timeslice = Some(drawn);
+        }
+
+        if config.experimental_parallel_processes != 0 {
+            if self.backend.unwrap_or_default() != Backend::Ptrace
+                || self.application_backend.is_some()
+            {
+                anyhow::bail!(
+                    "--experimental-parallel-processes is currently supported only by ptrace"
+                );
+            }
+            if !self.no_pin_threads {
+                anyhow::bail!(
+                    "--experimental-parallel-processes requires --no-pin-threads so the \
+                     closed-wave experiment can use more than one allowed host CPU"
+                );
+            }
+            if !config.use_rcb_time() {
+                anyhow::bail!(
+                    "--experimental-parallel-processes requires usable PMU-backed RCB time; \
+                     no clock or preemption fallback is allowed"
+                );
+            }
         }
 
         // Deterministic RCB counts requires thread pinning.  But this only matters if

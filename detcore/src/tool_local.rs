@@ -6443,6 +6443,10 @@ pub struct ThreadState<T> {
     /// alone does not imply that this thread was admitted to the scheduler.
     pub(crate) thread_start_entered: bool,
 
+    /// One-use runtime compute cohort; never inherited across birth or exec.
+    #[serde(skip)]
+    pub(crate) parallel_compute_wave: Option<u64>,
+
     /// The parent's `BlockingVfork` operation, if a `CLONE_VFORK` call
     /// created this thread. A vfork child that is torn down before its
     /// scheduler registration completes reports it in its deregistration, so
@@ -8136,6 +8140,7 @@ impl<T> ThreadState<T> {
             dettid: pid,
             detpid: None, // Initialized later.
             thread_start_entered: false,
+            parallel_compute_wave: None,
             vfork_origin: None, // The root thread.
             physical_tid: None,
             signal_task_identity: None,

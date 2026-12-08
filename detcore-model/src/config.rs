@@ -831,6 +831,14 @@ pub struct Config {
     #[clap(long)]
     pub sequentialize_threads: bool,
 
+    /// Experimental ptrace process-compute width: 0 disables the prototype,
+    /// 1 runs its closed waves serially, and 2 through 8 allow that many independent
+    /// processes to compute concurrently. System-call effects remain ordered. Requires
+    /// --no-pin-threads; shared writable or uncertain mappings stay serialized.
+    #[serde(default)]
+    #[clap(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=8))]
+    pub experimental_parallel_processes: u16,
+
     /// Choose which side of an ordinary fork/clone runs first after the child is registered.
     /// Random choices are deterministic under `--sched-seed`.
     #[serde(default)]
@@ -2230,8 +2238,41 @@ impl Config {
         (self.largest_nanos_per_rcb().ceil() as u64).max(NANOS_PER_RCB as u64)
     }
 
+    /// Configuration restrictions of the opt-in process-compute prototype.
+    /// This does not establish mapping independence or backend support.
+    pub fn experimental_parallel_refusal(&self) -> Option<&'static str> {
+        if self.experimental_parallel_processes == 0 {
+            return None;
+        }
+        if self.experimental_parallel_processes > 8 {
+            return Some("experimental parallel width must be 1 through 8; use 0 to disable it");
+        }
+        if !self.sequentialize_threads || !self.virtualize_time || !self.virtualize_cpuid {
+            return Some(
+                "experimental parallel processes require ordered scheduling and virtual time/CPUID; \
+                 remove --no-sequentialize-threads, --no-virtualize-time and --no-virtualize-cpuid",
+            );
+        }
+        if !self.use_rcb_time() || self.imprecise_timers {
+            return Some(
+                "experimental parallel processes require precise PMU-backed RCB time; \
+                 enable --max-timeslice and remove --no-rcb-time and --imprecise-timers",
+            );
+        }
+        if self.chaos || self.passthru_opt || self.untrap_passthrough_syscalls {
+            return Some(
+                "experimental parallel processes require all syscall interception without chaos; \
+                 remove --chaos, --passthru-opt and --untrap-passthrough-syscalls",
+            );
+        }
+        None
+    }
+
     /// Check invariants that must hold at every execution boundary without mutating the config.
     pub fn validate_invariants(&self) {
+        if let Some(reason) = self.experimental_parallel_refusal() {
+            panic!("{reason}");
+        }
         assert!(self.sched_sticky_random_param >= 0.0);
         assert!(self.sched_sticky_random_param <= 1.0);
         // AUTONOMOUS-BOT-IMPLEMENTED

@@ -184,7 +184,7 @@ impl GlobalState {
             time.as_nanos(),
             time.inherited_nanos(),
         );
-        self.account_deregistered_thread(&mut sched, thread);
+        self.account_deregistered_thread(&mut sched, thread, &time);
         (None, GlobalResponse::RetireExec(true))
     }
 }

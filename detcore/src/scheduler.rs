@@ -30,6 +30,7 @@ pub(crate) mod guest_send_admission;
 #[cfg(test)]
 mod guest_send_admission_tests;
 pub(crate) mod itimer_coalesce;
+mod parallel_runtime;
 pub(crate) mod parked;
 #[cfg(test)]
 pub(crate) mod parked_tests;
@@ -1452,6 +1453,8 @@ enum RunEnd {
 /// The state for the deterministic scheduler.
 #[derive(Debug)]
 pub struct Scheduler {
+    /// Opt-in physical compute cohorts; ordinary resource grants stay exclusive.
+    pub(crate) parallel_runtime: Option<parallel_runtime::ParallelRuntime>,
     /// Native-generation input control, installed locally before guest start.
     /// This is not a scheduler resource or a serialized capability.
     pub(crate) reserved_input_control: Option<reverie::reserved_input::ReservedInputControl>,
@@ -5036,6 +5039,9 @@ pub async fn do_a_turn_blocking(
     global_time: Arc<Mutex<GlobalTime>>,
     last_turn: &Result<Resources, SkipTurn>,
 ) -> Result<Resources, SkipTurn> {
+    if sched.lock().unwrap().parallel_runtime.is_some() {
+        return parallel_runtime::do_parallel_turn(sched, global_time, last_turn).await;
+    }
     // Installed before the first guest thread registers, so every turn of a
     // run takes the same branch.
     let controlled = sched.lock().unwrap().signal_control_installed();
@@ -6256,6 +6262,11 @@ impl Scheduler {
                 cfg.sched_sticky_random_param,
             ),
             turn: 0,
+            parallel_runtime: (cfg.experimental_parallel_processes != 0).then(|| {
+                parallel_runtime::ParallelRuntime::new(usize::from(
+                    cfg.experimental_parallel_processes,
+                ))
+            }),
             reserved_input_control: None,
             reserved_input_operations: None,
             reserved_input_tasks: BTreeMap::new(),
@@ -7215,6 +7226,9 @@ impl Scheduler {
         rs: Resources,
         _global_time: &Arc<Mutex<GlobalTime>>,
     ) {
+        if let Some(runtime) = &self.parallel_runtime {
+            runtime.changed.notify_one();
+        }
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(PR-1041): A guest resource-request RPC can race an
         // asynchronous signal delivery. `force_unblock_thread` replaces
@@ -8086,6 +8100,9 @@ impl Scheduler {
         let _ = self.priorities.remove(dtid);
         self.turn_clocks.remove(dtid);
         let first_removal = self.next_turns.contains_key(dtid);
+        if let Some(runtime) = &self.parallel_runtime {
+            runtime.changed.notify_one();
+        }
         match self.next_turns.remove(dtid) {
             None => {
                 trace!(
@@ -9648,6 +9665,9 @@ impl Scheduler {
             );
         }
         self.backend_failure = Some(event);
+        if let Some(runtime) = &mut self.parallel_runtime {
+            runtime.fail("parallel compute interrupted by backend failure");
+        }
         self.backend_failure_sender.take()
     }
 
@@ -15884,6 +15904,20 @@ impl Scheduler {
         // signalled its parent, which the child had just killed, before the
         // parent's death was retired; host load widens that window.
         if has_external_blocker {
+            return;
+        }
+        if self
+            .parallel_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.holds_compute_stop(dettid))
+        {
+            // The send and its discarded/kept classification are already
+            // recorded. This backend stop is held by the compute controller,
+            // not a resource-request Ivar. A discarded signal wakes nothing;
+            // a kept one stays pending for this task's authorized continuation.
+            // Its real signal stop will close compute and wait for exclusive
+            // effect admission. Never counterfeit a request or release another
+            // member just to satisfy the serial scheduler's parked invariant.
             return;
         }
         if cfg!(debug_assertions) {

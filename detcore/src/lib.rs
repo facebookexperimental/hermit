@@ -5206,6 +5206,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
     fn enforces_serialized_execution(config: &Config) -> bool {
         let subscriptions = Self::subscriptions(config);
         config.sequentialize_threads
+            && config.experimental_parallel_processes == 0
             && subscriptions
                 .iter_syscalls()
                 .any(|sysno| sysno == Sysno::seccomp)
@@ -5220,6 +5221,24 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         dequeue: reverie::SignalDequeue,
     ) -> Result<(), Errno> {
         tool_global::signal_dequeued(guest, dequeue).await
+    }
+
+    fn observes_compute_regions(config: &Config) -> bool {
+        config.experimental_parallel_processes != 0
+    }
+
+    async fn handle_compute_region_ready<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+    ) -> Result<(), Error> {
+        Box::pin(tool_global::parallel_compute_ready(guest)).await
+    }
+
+    async fn handle_compute_region_arrived<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+    ) -> Result<(), Error> {
+        Box::pin(tool_global::parallel_compute_arrived(guest)).await
     }
 
     /// Constructor for Detcore process-local state.
@@ -6358,6 +6377,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     schedule_replay_over: pts.1.schedule_replay_over,
                     detpid: None, // Initialized later.
                     thread_start_entered: false,
+                    parallel_compute_wave: None,
                     vfork_origin: if clone_flags.contains(CloneFlags::CLONE_VFORK) {
                         pts.1.pending_vfork.as_ref().map(|pending| pending.op)
                     } else {

@@ -1423,6 +1423,7 @@ fn record_or_replay_config_with_timer_support(
         unsupported_syscall_report_fd: None,
         panic_on_rcb_overshoot: false,
         sequentialize_threads: true,
+        experimental_parallel_processes: 0,
         runs_post_fork: default_config.runs_post_fork,
         // Record/replay keeps a partial Detcore subscription. Complete coverage
         // of the Determinized classification begins in v0x10a; madvise policy

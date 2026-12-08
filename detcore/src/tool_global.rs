@@ -2703,6 +2703,41 @@ impl GlobalState {
                 );
             }
         };
+        // Exit hooks arrive asynchronously. Emit their authenticated final
+        // snapshots only after normal shutdown, in deterministic identity order.
+        let final_clocks = if self.cfg.experimental_parallel_processes == 0 {
+            None
+        } else {
+            let mut scheduler = self.sched.lock().unwrap();
+            if network_refusal.is_none()
+                && departure.is_none()
+                && !scheduler.backend_failed()
+                && scheduler.terminal_outcome().is_none()
+                && scheduler.next_turns.is_empty()
+            {
+                scheduler
+                    .parallel_runtime
+                    .as_mut()
+                    .map(|runtime| runtime.take_final_clocks())
+            } else {
+                None
+            }
+        };
+        if let Some(final_clocks) = final_clocks {
+            for ((dettid, mm_creator, mm_generation), final_time) in final_clocks {
+                info!(
+                    "FINAL_CLOCK dettid={} mm_creator={} mm_generation={} absolute_ns={} user_cpu_ns={} system_cpu_ns={} rcbs={} inherited_ns={}",
+                    dettid,
+                    mm_creator,
+                    mm_generation,
+                    final_time.as_nanos().as_nanos(),
+                    final_time.user_cpu_time().as_nanos(),
+                    final_time.system_cpu_time().as_nanos(),
+                    final_time.rcbs(),
+                    final_time.inherited_nanos().as_nanos(),
+                );
+            }
+        }
         report_run_summary(
             summary,
             info_reprio_descrip.as_deref(),
@@ -3559,6 +3594,73 @@ impl GlobalTool for GlobalState {
     }
 
     async fn receive_rpc(&self, from: Tid, gr: Self::Request) -> Self::Response {
+        // Compute control is deliberately outside ordinary time/CPU publication.
+        // The first PMU stop can precede precise alignment. Its raw counter
+        // closes physical compute only; normal prehooks account exact progress
+        // once the complete cohort has stopped and effect order is established.
+        let gr = match gr {
+            (
+                _,
+                mm,
+                GlobalRequest::ComputeRegionReady {
+                    process,
+                    memory_map,
+                    backend_clock,
+                },
+            ) => {
+                let wait = {
+                    let mut sched = self.sched.lock().unwrap();
+                    let tid = DetTid::from_raw(from.as_raw());
+                    if sched.backend_failed()
+                        || !sched.rpc_incarnation_matches(tid, mm)
+                        || sched.registered_process(tid) != Some(process)
+                    {
+                        Err("parallel-compute-ready-stale-incarnation".to_owned())
+                    } else {
+                        sched
+                            .parallel_runtime
+                            .as_mut()
+                            .ok_or_else(|| "parallel-compute-not-enabled".to_owned())
+                            .and_then(|runtime| {
+                                runtime.ready(tid, process, mm, memory_map, backend_clock)
+                            })
+                    }
+                };
+                let result = match wait {
+                    Ok(wait) => wait.get().await,
+                    Err(error) => Err(error),
+                };
+                return (None, GlobalResponse::ComputeRegionReady(result));
+            }
+            (
+                _,
+                mm,
+                GlobalRequest::ComputeRegionArrived {
+                    wave,
+                    backend_clock,
+                },
+            ) => {
+                let wait = {
+                    let mut sched = self.sched.lock().unwrap();
+                    let tid = DetTid::from_raw(from.as_raw());
+                    if sched.backend_failed() || !sched.rpc_incarnation_matches(tid, mm) {
+                        Err("parallel-compute-arrival-stale-incarnation".to_owned())
+                    } else {
+                        sched
+                            .parallel_runtime
+                            .as_mut()
+                            .ok_or_else(|| "parallel-compute-not-enabled".to_owned())
+                            .and_then(|runtime| runtime.arrived(tid, mm, wave, backend_clock))
+                    }
+                };
+                let result = match wait {
+                    Ok(wait) => wait.get().await,
+                    Err(error) => Err(error),
+                };
+                return (None, GlobalResponse::ComputeRegionArrived(result));
+            }
+            ordinary => ordinary,
+        };
         // A thread's CPU accounting rides on its request where it changed:
         // record it, then answer the request it carries as if it came alone.
         let gr = match gr {
@@ -4656,7 +4758,8 @@ impl GlobalState {
             }
         }
         if let Some(deregistration) = tombstoned_deregistration {
-            self.recv_deregister_thread(from, deregistration).await;
+            self.recv_deregister_thread(from, deregistration, &guest_time)
+                .await;
             return (None, R::DeregisterThread(()));
         }
 
@@ -4665,6 +4768,10 @@ impl GlobalState {
         // threads' own clock happens through shared memory.)
         #[allow(clippy::unit_arg)]
         let resp = match request {
+            GlobalRequest::ComputeRegionReady { .. }
+            | GlobalRequest::ComputeRegionArrived { .. } => {
+                unreachable!("compute controls handled before ordinary publication")
+            }
             GlobalRequest::PrepareNativeExec(_)
             | GlobalRequest::SealNativeExecStats { .. }
             | GlobalRequest::IssueNativeExec { .. }
@@ -5414,7 +5521,10 @@ impl GlobalState {
                     .lock()
                     .unwrap()
                     .remove(&deregistration.dettid);
-                R::DeregisterThread(self.recv_deregister_thread(from, deregistration).await)
+                R::DeregisterThread(
+                    self.recv_deregister_thread(from, deregistration, &guest_time)
+                        .await,
+                )
             }
             GlobalRequest::PublishedGuestSigmask(thread) => {
                 let scheduler = self.lock_rpc_scheduler(false).await;
@@ -7680,7 +7790,12 @@ impl GlobalState {
 
     /// Warning: this happens completely asynchronously, whenever the guest exit hook fires.
     /// Its timing is not coordinated by the scheduler.
-    async fn recv_deregister_thread(&self, _from: Tid, mut deregistration: ThreadDeregistration) {
+    async fn recv_deregister_thread(
+        &self,
+        _from: Tid,
+        mut deregistration: ThreadDeregistration,
+        final_time: &DetTime,
+    ) {
         // Keep the same scheduler -> pending-exec lock order as reconnect.
         let mut sched = self.sched.lock().unwrap();
         let ThreadDeregistration {
@@ -7729,7 +7844,7 @@ impl GlobalState {
 
         // Invariant: will only be called when sequentialize-threads is on.
         assert!(self.cfg.sequentialize_threads);
-        self.account_deregistered_thread(&mut sched, deregistration);
+        self.account_deregistered_thread(&mut sched, deregistration, final_time);
     }
 
     /// Consume final statistics and registration while holding admission closed.
@@ -7738,6 +7853,7 @@ impl GlobalState {
         &self,
         sched: &mut Scheduler,
         deregistration: ThreadDeregistration,
+        final_time: &DetTime,
     ) {
         let ThreadDeregistration {
             dettid,
@@ -7773,6 +7889,13 @@ impl GlobalState {
                 dettid
             );
             return;
+        }
+        if let Some(runtime) = &mut sched.parallel_runtime {
+            // The consuming owner's final accounted snapshot, after incarnation
+            // and once-only receipt admission, before retirement. These are
+            // cumulative DetTime counters, including inherited history; they
+            // are not reconstructed from the timeslice distribution.
+            runtime.record_final_clock(dettid, mm, final_time);
         }
         // This consuming owner may have been cancelled before any request
         // published its export. Keep the final fact behind incarnation and
@@ -9872,6 +9995,22 @@ pub enum GlobalRequest {
     /// line spells), or none, and how many slots of the caller's table name
     /// it (`procfs::locks::LockLedger::note_lease`). Appended last.
     DescriptionLease(OpenFileId, Option<String>, u32),
+    /// Backend-held continuation, after serial effects have completed.
+    ComputeRegionReady {
+        /// Registered deterministic process identity.
+        process: DetPid,
+        /// Actual stopped map; unavailable/incomplete maps force width one.
+        memory_map: Option<reverie::MemoryMap>,
+        /// Raw backend clock, used only for monotonic identity checks.
+        backend_clock: u64,
+    },
+    /// A real next stop; its callback awaits canonical effect permission.
+    ComputeRegionArrived {
+        /// One-use cohort identity returned by Ready.
+        wave: u64,
+        /// Diagnostic first-stop clock, not a precise PMU charge.
+        backend_clock: u64,
+    },
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10326,6 +10465,10 @@ pub enum GlobalResponse {
     FdinfoLockOwners(Result<Vec<i64>, String>),
     /// The ledger noted the description's lease. Appended last.
     DescriptionLease(()),
+    /// Physical compute permission, without syscall/effect permission.
+    ComputeRegionReady(Result<u64, String>),
+    /// Exclusive effect permission after the entire frozen cohort stopped.
+    ComputeRegionArrived(Result<(), String>),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -12108,6 +12251,77 @@ where
         }
     } else {
         ResumeStatus::Normal
+    }
+}
+
+/// Hold the backend's actual post-effect stop until its compute cohort runs.
+/// Map failure is conservative serialization, never guessed independence.
+pub(crate) async fn parallel_compute_ready<G, T>(guest: &mut G) -> Result<(), reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    if guest.thread_state().parallel_compute_wave.is_some() {
+        return Err(anyhow::anyhow!("parallel-compute-ready-before-arrival").into());
+    }
+    let memory_map = guest.memory_map(guest.tid()).ok();
+    let backend_clock = guest.read_clock().map_err(anyhow::Error::new)?;
+    let state = guest.thread_state();
+    let process = state
+        .detpid
+        .ok_or_else(|| anyhow::anyhow!("parallel-compute-process-unregistered"))?;
+    let response = guest
+        .send_rpc((
+            state.thread_logical_time.clone(),
+            state.mm_id,
+            GlobalRequest::ComputeRegionReady {
+                process,
+                memory_map,
+                backend_clock,
+            },
+        ))
+        .await;
+    match response.1 {
+        GlobalResponse::ComputeRegionReady(Ok(wave)) => {
+            guest.thread_state_mut().parallel_compute_wave = Some(wave);
+            Ok(())
+        }
+        GlobalResponse::ComputeRegionReady(Err(error)) => Err(anyhow::anyhow!(error).into()),
+        other => Err(anyhow::anyhow!("parallel-compute-wrong-ready-response: {other:?}").into()),
+    }
+}
+
+/// Report a physical first stop without publishing its potentially imprecise
+/// PMU count. Normal precise handling/accounting starts only after this await.
+pub(crate) async fn parallel_compute_arrived<G, T>(guest: &mut G) -> Result<(), reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let Some(wave) = guest.thread_state().parallel_compute_wave else {
+        // Bootstrap/exec transport already owns an exclusive serial effect;
+        // it has not received a compute grant in this fresh thread state.
+        return Ok(());
+    };
+    let backend_clock = guest.read_clock().map_err(anyhow::Error::new)?;
+    let state = guest.thread_state();
+    let response = guest
+        .send_rpc((
+            state.thread_logical_time.clone(),
+            state.mm_id,
+            GlobalRequest::ComputeRegionArrived {
+                wave,
+                backend_clock,
+            },
+        ))
+        .await;
+    match response.1 {
+        GlobalResponse::ComputeRegionArrived(Ok(())) => {
+            guest.thread_state_mut().parallel_compute_wave = None;
+            Ok(())
+        }
+        GlobalResponse::ComputeRegionArrived(Err(error)) => Err(anyhow::anyhow!(error).into()),
+        other => Err(anyhow::anyhow!("parallel-compute-wrong-arrival-response: {other:?}").into()),
     }
 }
 
@@ -17910,6 +18124,7 @@ mod tests {
                     passed_descriptors_out: false,
                     wait_status: 0,
                 },
+                &DetTime::zero(),
             );
             assert_eq!(
                 cleanup.complete_observed_locked(&mut sched, &current),
@@ -24809,6 +25024,7 @@ mod tests {
                     passed_descriptors_out: false,
                     wait_status: 0,
                 },
+                &DetTime::zero(),
             )
             .await;
         assert!(state.pending_exec_states.lock().unwrap().is_empty());
@@ -26399,6 +26615,7 @@ mod tests {
                     passed_descriptors_out: false,
                     wait_status: 0,
                 },
+                &DetTime::zero(),
             )
             .await;
         assert!(state.pending_exec_states.lock().unwrap().is_empty());
@@ -26431,6 +26648,7 @@ mod tests {
                     passed_descriptors_out: false,
                     wait_status: 0,
                 },
+                &DetTime::zero(),
             )
             .await;
         assert!(state.pending_exec_states.lock().unwrap().is_empty());
