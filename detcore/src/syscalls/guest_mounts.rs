@@ -99,6 +99,8 @@ const PATH_OFFSET: usize = 136 * 1024;
 const PATH_LEN: usize = 4096;
 const DATA_OFFSET: usize = 144 * 1024;
 const DATA_LEN: usize = 16 * 1024;
+/// `capget`'s header (8 bytes) then its two data words (24 bytes).
+const CAP_OFFSET: usize = NAME_OFFSET + 2048;
 
 /// A transient private mapping in the calling thread.
 struct Scratch {
@@ -456,6 +458,44 @@ impl<T: RecordOrReplay> Detcore<T> {
             .read_exact(scratch.addr(STATMOUNT_OFFSET), &mut buf)
             .map_err(|e| PerformerFailure::Other(format!("reading statmount's answer: {e}")))?;
         Ok(le_u64(&buf, 112))
+    }
+
+    /// Whether the caller's effective capability set holds CAP_SYS_ADMIN,
+    /// as an injected `capget` (version 3, the calling thread) reports it.
+    async fn caller_holds_cap_sys_admin<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+    ) -> Result<bool, PerformerFailure> {
+        const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+        const CAP_SYS_ADMIN: u32 = 21;
+        let mut header = [0_u8; 8];
+        header[0..4].copy_from_slice(&LINUX_CAPABILITY_VERSION_3.to_le_bytes());
+        guest
+            .memory()
+            .write_exact(scratch.addr_mut(CAP_OFFSET), &header)
+            .map_err(|e| PerformerFailure::Other(format!("staging capget: {e}")))?;
+        guest
+            .inject_with_retry(raw(
+                Sysno::capget,
+                [
+                    scratch.at(CAP_OFFSET),
+                    scratch.at(CAP_OFFSET + 8),
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            ))
+            .await
+            .map_err(|e| failed("capget", "capget of the caller", e))?;
+        let mut data = [0_u8; 24];
+        guest
+            .memory()
+            .read_exact(scratch.addr(CAP_OFFSET + 8), &mut data)
+            .map_err(|e| PerformerFailure::Other(format!("reading capget's answer: {e}")))?;
+        // The first word's `effective` holds capabilities 0 to 31.
+        Ok(le_u32(&data, 0) & (1 << CAP_SYS_ADMIN) != 0)
     }
 
     /// Identify one path operand (step D of the brief): `Ok(Err(errno))` is
@@ -846,58 +886,65 @@ impl<T: RecordOrReplay> Detcore<T> {
             Ok(id) => id,
             Err(failure) => return failure.before_perform(),
         };
-        let list_from =
-            match crate::tool_global::guest_mounts(guest, MountRpc::Prepare { kernel_ns }).await {
-                MountReply::Prepared {
-                    needs_seed: false,
-                    list_from,
-                } => {
-                    // A reading before the call, outside any transition: the
-                    // host may have detached hidden mounts since the last one
-                    // (a removed mount point detaches its mounts everywhere).
-                    let table = match self.read_table(guest, scratch, list_from).await {
-                        Ok(table) => table,
-                        Err(failure) => return failure.before_perform(),
-                    };
-                    match crate::tool_global::guest_mounts(guest, MountRpc::Reconcile { table })
-                        .await
-                    {
-                        MountReply::Seeded => {}
-                        MountReply::Diverged { detail } => {
-                            return Transition::Diverged("reconcile", detail);
-                        }
-                        other => return Transition::Diverged("reconcile", format!("{other:?}")),
+        let cap_sys_admin = match self.caller_holds_cap_sys_admin(guest, scratch).await {
+            Ok(held) => held,
+            Err(failure) => return failure.before_perform(),
+        };
+        let list_from = match crate::tool_global::guest_mounts(
+            guest,
+            MountRpc::Prepare {
+                kernel_ns,
+                cap_sys_admin,
+            },
+        )
+        .await
+        {
+            MountReply::Prepared {
+                needs_seed: false,
+                list_from,
+            } => {
+                // A reading before the call, outside any transition: the
+                // host may have detached hidden mounts since the last one
+                // (a removed mount point detaches its mounts everywhere).
+                let table = match self.read_table(guest, scratch, list_from).await {
+                    Ok(table) => table,
+                    Err(failure) => return failure.before_perform(),
+                };
+                match crate::tool_global::guest_mounts(guest, MountRpc::Reconcile { table }).await {
+                    MountReply::Seeded => {}
+                    MountReply::Diverged { detail } => {
+                        return Transition::Diverged("reconcile", detail);
                     }
-                    list_from
+                    other => return Transition::Diverged("reconcile", format!("{other:?}")),
                 }
-                MountReply::Prepared {
-                    needs_seed: true,
-                    list_from,
-                } => {
-                    let table = match self.read_table(guest, scratch, list_from).await {
-                        Ok(table) => table,
-                        Err(failure) => return failure.before_perform(),
-                    };
-                    let now = self.mount_clock(guest);
-                    match crate::tool_global::guest_mounts(guest, MountRpc::Seed { table, now })
-                        .await
-                    {
-                        MountReply::Seeded => {}
-                        MountReply::Diverged { detail } => {
-                            return Transition::Diverged("seed", detail);
-                        }
-                        other => return Transition::Diverged("seed", format!("{other:?}")),
+                list_from
+            }
+            MountReply::Prepared {
+                needs_seed: true,
+                list_from,
+            } => {
+                let table = match self.read_table(guest, scratch, list_from).await {
+                    Ok(table) => table,
+                    Err(failure) => return failure.before_perform(),
+                };
+                let now = self.mount_clock(guest);
+                match crate::tool_global::guest_mounts(guest, MountRpc::Seed { table, now }).await {
+                    MountReply::Seeded => {}
+                    MountReply::Diverged { detail } => {
+                        return Transition::Diverged("seed", detail);
                     }
-                    list_from
+                    other => return Transition::Diverged("seed", format!("{other:?}")),
                 }
-                MountReply::Refuse { reason, .. } => {
-                    crate::detlog!("[mounts] {} refused: {}", op.describe(), reason);
-                    return Transition::Refused(format!(
-                        "the mount model does not cover it ({reason})"
-                    ));
-                }
-                other => return Transition::Diverged("prepare", format!("{other:?}")),
-            };
+                list_from
+            }
+            MountReply::Refuse { reason, .. } => {
+                crate::detlog!("[mounts] {} refused: {}", op.describe(), reason);
+                return Transition::Refused(format!(
+                    "the mount model does not cover it ({reason})"
+                ));
+            }
+            other => return Transition::Diverged("prepare", format!("{other:?}")),
+        };
         let decision = crate::tool_global::guest_mounts(
             guest,
             MountRpc::Decide {

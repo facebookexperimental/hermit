@@ -398,10 +398,15 @@ pub struct Outcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MountRpc {
     /// Whether the namespace the kernel names `kernel_ns` is modeled. Also
-    /// records the caller as a member of it.
+    /// records the caller as a member of it, and its capability for the
+    /// transition this request starts.
     Prepare {
         /// The kernel's ID of the caller's mount namespace.
         kernel_ns: u64,
+        /// Whether the caller's effective capability set holds
+        /// CAP_SYS_ADMIN (an injected `capget`), which the model's
+        /// `CallerContext::cap_sys_admin_in_owner` is made from.
+        cap_sys_admin: bool,
     },
     /// Seed the caller's namespace from a read-back of the kernel's table,
     /// with the raw devices of the mounts it shows already numbered by the
@@ -790,6 +795,9 @@ pub(crate) struct GuestMountState {
     /// (the call's operand, identified from the task's old root). Every
     /// other task's root is its namespace's root.
     roots: BTreeMap<nsm::TaskKey, nsm::PathInNs>,
+    /// Whether each task held CAP_SYS_ADMIN in its effective set when its
+    /// current transition started (`MountRpc::Prepare`).
+    cap_sys_admin: BTreeMap<nsm::TaskKey, bool>,
     /// The static view's mount-point prefix rewrites
     /// (`StaticView::mountpoint_rewrites`), kept from the first seed.
     mountpoint_rewrites: Vec<(Vec<u8>, Vec<u8>)>,
@@ -879,10 +887,17 @@ impl GuestMountState {
             mount_ns: ns,
             cwd: root.clone(),
             root,
-            // The guest is root in the user namespace that owns its mount
-            // namespaces (Hermit's container), so it holds CAP_SYS_ADMIN
-            // there; Detcore presents that identity.
-            cap_sys_admin_in_owner: true,
+            // The capability in the caller's effective set, as its
+            // transition's `Prepare` reported it: a guest can drop it
+            // (capset is passed through; crun drops it for a container's
+            // processes), and Linux then refuses with EPERM. Open problem:
+            // a caller in a user namespace below its mount namespace's
+            // owner holds no capability there whatever its set says.
+            cap_sys_admin_in_owner: self
+                .cap_sys_admin
+                .get(&Self::task_key(task))
+                .copied()
+                .unwrap_or(false),
         })
     }
 
@@ -897,7 +912,14 @@ impl GuestMountState {
         presentation: &DetPresentation,
     ) -> MountReply {
         match rpc {
-            MountRpc::Prepare { kernel_ns } => self.prepare(task, kernel_ns),
+            MountRpc::Prepare {
+                kernel_ns,
+                cap_sys_admin,
+            } => {
+                self.cap_sys_admin
+                    .insert(Self::task_key(task), cap_sys_admin);
+                self.prepare(task, kernel_ns)
+            }
             MountRpc::Seed { table, now } => {
                 match self.seed(task, &table, now, numbering, devices, view) {
                     Ok(()) => MountReply::Seeded,
@@ -1040,6 +1062,7 @@ impl GuestMountState {
         self.model.forget_task(Self::task_key(task));
         self.chrooted.remove(&Self::task_key(task));
         self.roots.remove(&Self::task_key(task));
+        self.cap_sys_admin.remove(&Self::task_key(task));
     }
 
     /// Seed the caller's namespace (step C of the brief): every mount of the
@@ -2085,6 +2108,61 @@ mod tests {
         assert!(!text.contains("/dev/host"), "{text}");
     }
 
+    /// A caller that dropped CAP_SYS_ADMIN from its effective set (crun
+    /// does for a container's processes) is refused with Linux's EPERM by
+    /// the model, not admitted and then stopped when the kernel refuses.
+    #[test]
+    fn a_caller_without_cap_sys_admin_is_refused_with_eperm() {
+        let view = shown_view(&[10]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let task = DetTid::from_raw(3);
+        let mut state = GuestMountState::default();
+        let mut handle = |rpc: MountRpc| {
+            state.handle(task, rpc, &mut Pool(0), &mut Devs(0), &view, &presentation)
+        };
+        assert_eq!(
+            handle(MountRpc::Seed {
+                table: KernelTable {
+                    ns_id: 77,
+                    mounts: vec![km(100, 99, 10, "/", 1)],
+                },
+                now: (0, 0),
+            }),
+            MountReply::Seeded
+        );
+        let decide = || MountRpc::Decide {
+            op: MountOp::Mount {
+                source: Some(b"none".to_vec()),
+                target: b"/mnt".to_vec(),
+                fstype: Some(b"tmpfs".to_vec()),
+                flags: 0,
+                data: None,
+            },
+            facts: vec![Ok(WireFact {
+                kernel_mount_id: 100,
+                path: b"/mnt".to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: false,
+                final_is_symlink: false,
+            })],
+        };
+        for (cap_sys_admin, refused) in [(false, true), (true, false)] {
+            handle(MountRpc::Prepare {
+                kernel_ns: 77,
+                cap_sys_admin,
+            });
+            match handle(decide()) {
+                MountReply::Refuse {
+                    errno: libc::EPERM,
+                    unsupported: false,
+                    ..
+                } if refused => {}
+                MountReply::Admit { .. } if !refused => {}
+                other => panic!("cap_sys_admin={cap_sys_admin}: got {other:?}"),
+            }
+        }
+    }
+
     /// A static view that shows the mounts of `classics`.
     fn shown_view(classics: &[u64]) -> StaticView {
         let mut shown = BTreeMap::new();
@@ -2208,6 +2286,23 @@ mod tests {
         security_copy.fs_type = b"securityfs".to_vec();
         let mut after = before;
         after.extend([sys_copy, security_copy]);
+        assert_eq!(
+            state.handle(
+                task,
+                MountRpc::Prepare {
+                    kernel_ns: 77,
+                    cap_sys_admin: true,
+                },
+                &mut Pool(100),
+                &mut Devs(100),
+                &view,
+                &presentation,
+            ),
+            MountReply::Prepared {
+                needs_seed: false,
+                list_from: None,
+            }
+        );
         let reply = state.handle(
             task,
             MountRpc::Commit {
@@ -2303,7 +2398,13 @@ mod tests {
             MountReply::Seeded
         );
         assert_eq!(
-            handle(&mut state, MountRpc::Prepare { kernel_ns: 77 }),
+            handle(
+                &mut state,
+                MountRpc::Prepare {
+                    kernel_ns: 77,
+                    cap_sys_admin: true
+                }
+            ),
             MountReply::Prepared {
                 needs_seed: false,
                 list_from: Some(100),
@@ -2339,7 +2440,13 @@ mod tests {
             handle(&mut early, MountRpc::Chroot { root: Some(jail) }),
             MountReply::Seeded
         );
-        match handle(&mut early, MountRpc::Prepare { kernel_ns: 77 }) {
+        match handle(
+            &mut early,
+            MountRpc::Prepare {
+                kernel_ns: 77,
+                cap_sys_admin: true,
+            },
+        ) {
             MountReply::Refuse {
                 errno: libc::EPERM,
                 unsupported: true,
