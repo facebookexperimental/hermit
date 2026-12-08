@@ -30309,12 +30309,16 @@ fn run_ptrace_an_init_exit_that_waits_for_a_guest_reap_is_refused_by_name() {
 /// guest by name; the lane lead did not accept removing a capability the
 /// base had to fit the hold (seat A review of 5a89de11, finding 2). The
 /// in-guest backends still refuse it, for their asynchronous exits
-/// (`liteinst_in_guest_refuses_a_guest_that_opens_dev_fuse`). Skipped, with
-/// the reason printed, without /dev/fuse.
+/// (`liteinst_in_guest_refuses_a_guest_that_opens_dev_fuse`). Without a
+/// /dev/fuse it can open, the test is a named skip (`record_test_skip`),
+/// never a pass.
 #[test]
 fn run_ptrace_runs_a_guest_that_opens_dev_fuse() {
     if let Err(error) = fs::File::open("/dev/fuse") {
-        eprintln!("skipping: /dev/fuse cannot be opened on this host ({error})");
+        record_test_skip(
+            "run_ptrace_runs_a_guest_that_opens_dev_fuse",
+            &format!("/dev/fuse cannot be opened on this host ({error})"),
+        );
         return;
     }
     let _guard = hermit_run_guard();
@@ -30345,12 +30349,15 @@ fn run_ptrace_runs_a_guest_that_opens_dev_fuse() {
 /// serves a FUSE file system another guest's exit could flush to. Should
 /// this mount ever be admitted, the hold must not block the server's turns,
 /// or a refusal must name the configuration that would deadlock
-/// (`crate::exit_dependencies` in Detcore). Skipped, with the reason
-/// printed, without /dev/fuse.
+/// (`crate::exit_dependencies` in Detcore). Without a /dev/fuse it can
+/// open, the test is a named skip (`record_test_skip`), never a pass.
 #[test]
 fn run_ptrace_a_guest_fuse_mount_is_refused_by_name() {
     if let Err(error) = fs::File::open("/dev/fuse") {
-        eprintln!("skipping: /dev/fuse cannot be opened on this host ({error})");
+        record_test_skip(
+            "run_ptrace_a_guest_fuse_mount_is_refused_by_name",
+            &format!("/dev/fuse cannot be opened on this host ({error})"),
+        );
         return;
     }
     let _guard = hermit_run_guard();
