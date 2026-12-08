@@ -287,7 +287,7 @@ fn creating_a_tun_or_tap_device_is_refused_by_name() {
             String::from_utf8_lossy(&output.stdout)
         );
         assert!(
-            stderr.contains(&format!("ioctl(TUNSETIFF)"))
+            stderr.contains("ioctl(TUNSETIFF)")
                 && stderr.contains(&format!("creating or attaching {named}")),
             "{kind}: the refusal does not name the operation\nstderr:\n{stderr}"
         );
