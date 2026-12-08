@@ -75,6 +75,22 @@ history. Global serial/effect charges supply no per-task after-clocks, so they
 neither advance nor reset this floor. The floor cannot detect unreported
 serial/effect progress between waves.
 
+The ptrace precursor can opt a native operation into observing each attempt's
+result, no-issue proof or authenticated lifetime end before its originating
+tracee resumes ordinary user code. This is not run-wide execution authority.
+The default path skips the extra continuation ledger scan and native-owner
+lookup when no required attempt remains. An atomic pending flag still adds a
+load and branch; feature-off host cost must be measured separately from guest
+observation parity.
+
+The exact required-tail synthetic `ProvedNotRun` restart path remains
+unvalidated. It writes `-ERESTARTSYS`; if a Tool defers the interrupting signal
+and resumes without a pending signal, Linux may leave that internal restart
+code visible as errno 512. This opt-in path must not authorize runtime overlap
+until restart processing is proved or the case is refused before user resume.
+Nonleader exec and sibling group exit during a required tail also need live
+coverage. A passing ordinary signal-restart test proves neither case.
+
 These are still supplied model observations. The adapter must capture a
 settled serial cut from the actual stopped task and publish staged local
 clocks, global component baselines and CPU accounting exactly once. An ordinary
