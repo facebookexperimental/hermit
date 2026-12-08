@@ -65649,6 +65649,7 @@ fn a_childs_sigchld_ends_a_sleep_beside_a_yielding_worker_under_chaos() {
 ///   sleep still lasts its full 5 s. Reading it again, the restart returned at
 ///   once (measured).
 #[test]
+#[ignore = "subject unreachable under --strict since d59c9ef0 (bead dh-4uolhq)"]
 fn a_claimed_sigchld_survives_another_signal_and_a_dropped_copy() {
     let guest = sigchld_bookkeeping_guest().to_str().unwrap().to_owned();
     // What the hook logs once it has forced its order: the send succeeded, or
