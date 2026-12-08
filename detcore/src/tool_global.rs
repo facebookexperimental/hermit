@@ -9292,8 +9292,11 @@ pub enum SignalScope {
 /// adds `RecordProcfsInstance` and `ProcfsInstanceTask`, the PID namespace a
 /// guest-mounted procfs instance numbers tasks in. 72 adds
 /// `ExitTeardownsPending`, which a waiting record lock's try asks before it
-/// is made. 72 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 72;
+/// is made. 73 brings the guest-mount model's messages into the digest
+/// (`GUEST_MOUNTS_WIRE`) and adds the guest overlays' lifetime record
+/// (`TrackOverlay`, `GuardedWorkDirs`, `OverlayWatches`, `OverlaysReleased`,
+/// `OverlayPresentation`, `DirIdentity`). 73 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 73;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
