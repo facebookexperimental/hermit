@@ -60,6 +60,7 @@ pub mod exit_dependencies;
 mod fatal_core;
 mod fd;
 mod fifo_peer;
+mod file_owner;
 mod finalization;
 pub mod guest_log;
 mod host_inputs;
@@ -8177,23 +8178,30 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 //
                 // The emulation covers the IDENTITY half only. Root privilege
                 // waives the ownership permission check; it does not waive pathname,
-                // descriptor, or flag errors, so handle_ownership_change_noop
+                // descriptor, or flag errors, so handle_ownership_change
                 // translates the target arguments into a side-effect-free metadata
                 // lookup and returns 0 only if that validation succeeds. ENOENT,
                 // EBADF, EFAULT, ENOTDIR and the fchownat flag EINVAL therefore
                 // still reach the guest; the host-identity-dependent EPERM/EINVAL
-                // cannot be produced at all. No setattr is attempted, so host
-                // ownership, mode bits, and timestamps are never modified, and
-                // Detcore does not model per-file ownership, so the success is not
-                // observable through a later stat -- see
-                // is_ownership_change_noop_syscall and handle_ownership_change_noop
-                // for the full boundary, and
-                // hermit-cli/tests/chown_virtual_root_identity.rs for the bracket
-                // that fails if this arm's RESULT regresses.
+                // cannot be produced at all. The kernel applies the rest of a
+                // chown (set-id clearing, ctime) through the same call with
+                // (-1, -1), so host ownership is never modified.
+                //
+                // AUTONOMOUS-BOT-IMPLEMENTED
+                // TODO-HUMAN-REVIEW(nested-containers-M8): the identity itself is
+                // no longer dropped. With virtual metadata, the ids the call names
+                // go to Detcore's ownership table (crate::file_owner), keyed by the
+                // changed file's deterministic inode number, and a later stat or
+                // statx shows them; each change is a DETLOG record. See
+                // is_ownership_change_noop_syscall (its name predates the table and
+                // is kept for the generated syscall pages) and
+                // handle_ownership_change for the full boundary, and
+                // hermit-cli/tests/chown_virtual_root_identity.rs for the
+                // brackets (the virtual-root cases, and the table's case).
                 SyscallClassification::Determinized
                     if is_ownership_change_noop_syscall(call.number()) =>
                 {
-                    self.handle_ownership_change_noop(guest, call).await
+                    self.handle_ownership_change(guest, call).await
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
                 // TODO-HUMAN-REVIEW(#827): Deterministic ENOSYS for the Landlock

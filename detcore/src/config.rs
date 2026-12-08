@@ -483,6 +483,12 @@ mod tests {
         // in a `SharedOpenFile` model, so a build at 64 and this one refuse
         // each other. after(64); digest computed at this head.
         (65, "00de14fceff36d40", "878bf500cb907b38"),
+        // Adds `ChangeFileOwner` and its response, the ownership table's
+        // change (`crate::file_owner`, step M8), and widens the
+        // `DeterminizeInode` answer with the file's owner entry. Bincode
+        // encodes both by position, so a build at 65 and this one refuse each
+        // other. after(65); digest computed at this head.
+        (66, "b29ae83c76597b31", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
