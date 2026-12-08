@@ -16,10 +16,13 @@
 //! retains [`UNPROVEN_MECHANISMS`], so this module grants no live overlap.
 //!
 //! The caller must census *every live task*, under retained quiescence, not
-//! only the proposed wave members. A stopped third task can connect two
-//! address spaces through different shared mappings. Re-census after clone,
-//! exec, mapping changes, descriptor imports or any newly retained native
-//! operation. An `MmId` is a model identity; it is not itself kernel proof.
+//! only the proposed wave members. This checker sees only the supplied slice:
+//! it cannot detect an omitted nonmember or establish that any task is stopped.
+//! Its diagnostic graph conservatively joins paths through unselected tasks;
+//! such a path through a stopped task need not imply actual interference.
+//! Re-census after clone, exec, mapping changes, descriptor imports or any
+//! newly retained native operation. An `MmId` is a model identity; it is not
+//! itself kernel proof.
 
 use std::collections::BTreeMap;
 
@@ -44,7 +47,7 @@ pub struct Member {
 /// physical task was observed. Missing facts remain missing, never an empty map.
 #[derive(Clone, Debug)]
 pub struct TaskCensus {
-    /// The stopped task whose facts were read.
+    /// The task whose facts were read. This identity does not prove custody.
     pub owner: Member,
     /// Complete map facts or their explicit read failure.
     pub map: Result<MemoryMap, FactError>,
@@ -62,6 +65,9 @@ pub enum UnprovenMechanism {
     /// Initial mappings, descriptor imports and native registrations have a
     /// complete provenance census, including references inherited at launch.
     BootstrapReferences,
+    /// The live-task census is complete and every nonmember remains stopped;
+    /// no serial lane or other controller can resume a domain peer.
+    NonMemberCustody,
     /// AIO/io_uring completions cannot mutate even private anonymous buffers.
     AsyncIo,
     /// Device and DMA registrations cannot write guest memory in the wave.
@@ -73,6 +79,9 @@ pub enum UnprovenMechanism {
     /// Native operations remain owned through completion and deterministic
     /// readmission, including returned operations outside the runnable set.
     BackgroundOperations,
+    /// Armed asynchronous timers and finite timeouts force the serial
+    /// per-event phase before any compute wave can be granted.
+    SerialDeadlinePhase,
     /// Robust-futex and clear-child-tid writes finish under the effect lease.
     TerminalCleanup,
     /// Actual native rseq registrations are absent or their writes mediated.
@@ -89,11 +98,13 @@ impl UnprovenMechanism {
             Self::Interception => "parallel-effect-interception-unproven",
             Self::CpuIdentity => "parallel-raw-cpu-identity-unmediated",
             Self::BootstrapReferences => "parallel-bootstrap-references-unclassified",
+            Self::NonMemberCustody => "parallel-nonmember-custody-unproven",
             Self::AsyncIo => "parallel-async-io-writers-unproven",
             Self::DeviceWrites => "parallel-device-writers-unproven",
             Self::Userfaultfd => "parallel-userfaultfd-writers-unproven",
             Self::ExternalWriters => "parallel-external-backing-writers-unproven",
             Self::BackgroundOperations => "parallel-background-custody-unproven",
+            Self::SerialDeadlinePhase => "parallel-serial-deadline-phase-unproven",
             Self::TerminalCleanup => "parallel-terminal-cleanup-unproven",
             Self::Rseq => "parallel-native-rseq-unproven",
             Self::Instrumentation => "parallel-instrumentation-memory-unproven",
@@ -108,11 +119,13 @@ pub const UNPROVEN_MECHANISMS: &[UnprovenMechanism] = &[
     UnprovenMechanism::Interception,
     UnprovenMechanism::CpuIdentity,
     UnprovenMechanism::BootstrapReferences,
+    UnprovenMechanism::NonMemberCustody,
     UnprovenMechanism::AsyncIo,
     UnprovenMechanism::DeviceWrites,
     UnprovenMechanism::Userfaultfd,
     UnprovenMechanism::ExternalWriters,
     UnprovenMechanism::BackgroundOperations,
+    UnprovenMechanism::SerialDeadlinePhase,
     UnprovenMechanism::TerminalCleanup,
     UnprovenMechanism::Rseq,
     UnprovenMechanism::Instrumentation,
@@ -127,7 +140,7 @@ pub enum Refusal {
     DuplicateCensus(DetTid),
     /// A wave names the same task more than once.
     DuplicateMember(DetTid),
-    /// A selected task has no whole-run census entry.
+    /// A selected task has no entry in the supplied census.
     MissingTask(DetTid),
     /// The selected address-space incarnation differs from the census.
     StaleMember(Member),
@@ -137,7 +150,7 @@ pub enum Refusal {
     MalformedMap(DetTid),
     /// Some mappings were omitted.
     IncompleteMap(DetTid),
-    /// A live compute member has no observed mappings.
+    /// A censused task has no observed mappings.
     EmptyMap(DetTid),
     /// Two observations of one MM disagree; the census was not a snapshot.
     InconsistentAddressSpace(DetTid, DetTid),
@@ -182,9 +195,11 @@ impl Refusal {
     }
 }
 
-/// Diagnostic domains are connected components, named by their least task
-/// ID. They are not execution permits: even a singleton can have a kernel
-/// writer. Private COW mappings alone do not join two address spaces.
+/// Diagnostic domains are conservative connected components of the supplied
+/// census, named by their least task ID. They are not execution permits or
+/// proof of actual interference: even a singleton can have a kernel writer,
+/// and a stopped intermediary can over-join domains. Private COW mappings
+/// alone do not join two address spaces.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Report {
     domains: BTreeMap<DetTid, DetTid>,
@@ -202,17 +217,19 @@ impl Report {
         &self.refusals
     }
 
-    /// A caller must check the whole report before any grant. The first
-    /// increment deliberately has no successful path while execution proof
-    /// obligations remain, even for a conflict-free mapping graph.
+    /// Return the first diagnostic refusal. This is not a live execution
+    /// permit and does not bind a run or census epoch. The first increment
+    /// deliberately has no successful path while execution proof obligations
+    /// remain, even for a conflict-free mapping graph.
     pub fn require_admission(&self) -> Result<(), &Refusal> {
         self.refusals.first().map_or(Ok(()), Err)
     }
 }
 
-/// Inspect a frozen whole-run census and the policy-selected wave. Physical
-/// width and endpoint-arrival order are not inputs. Census order is normalized
-/// by deterministic task ID; wave order is the policy's order, unchanged.
+/// Inspect the supplied census and policy-selected wave. The caller owes a
+/// frozen whole-run census; omitted nonmembers cannot be detected here.
+/// Physical width and endpoint-arrival order are not inputs. Census order is
+/// normalized by deterministic task ID; wave order is unchanged.
 pub fn inspect(census: &[TaskCensus], wave: &[Member]) -> Report {
     let mut report = Report {
         domains: BTreeMap::new(),
@@ -389,8 +406,10 @@ fn mutable_alias(a: &MappingFact, b: &MappingFact) -> bool {
     let object = backing(a);
     let other = backing(b);
     if (a.shared && object.is_none()) || (b.shared && other.is_none()) {
-        // An anonymous shared mapping without an identity may be inherited
-        // by any task. Conservatively connect it to the entire census.
+        // At least one side is a shared writer. Without an identity for a
+        // shared mapping on either side, conservatively keep this edge.
+        // A read-only shared anonymous mapping alone creates no edge, but
+        // inspect_mappings still refuses it.
         return true;
     }
     let (Some(object), Some(other)) = (object, other) else {
@@ -460,31 +479,45 @@ mod tests {
         )
     }
 
+    fn assert_refusals(result: &Report, observed: &[Refusal]) {
+        // Spell out the obligations independently of the production inventory:
+        // removing an obligation must not silently shrink the expected result.
+        let expected: Vec<_> = observed
+            .iter()
+            .cloned()
+            .chain(
+                [
+                    UnprovenMechanism::Interception,
+                    UnprovenMechanism::CpuIdentity,
+                    UnprovenMechanism::BootstrapReferences,
+                    UnprovenMechanism::NonMemberCustody,
+                    UnprovenMechanism::AsyncIo,
+                    UnprovenMechanism::DeviceWrites,
+                    UnprovenMechanism::Userfaultfd,
+                    UnprovenMechanism::ExternalWriters,
+                    UnprovenMechanism::BackgroundOperations,
+                    UnprovenMechanism::SerialDeadlinePhase,
+                    UnprovenMechanism::TerminalCleanup,
+                    UnprovenMechanism::Rseq,
+                    UnprovenMechanism::Instrumentation,
+                ]
+                .into_iter()
+                .map(Refusal::Mechanism),
+            )
+            .collect();
+        assert_eq!(result.refusals(), expected);
+        assert_eq!(result.require_admission(), Err(&expected[0]));
+    }
+
     #[test]
     fn private_cow_domains_are_distinct_but_are_not_execution_proof() {
         let a = task(1, vec![private()]);
         let b = task(2, vec![private()]);
         let result = report(&[a.clone(), b.clone()]);
         assert_ne!(result.domain(a.owner.tid), result.domain(b.owner.tid));
-        // A private-buffer writer is invisible to the mapping graph. Keep
-        // these independently named obligations even when that graph has no
-        // sharing, so shrinking the mechanism inventory cannot green this test.
-        for mechanism in [
-            UnprovenMechanism::Interception,
-            UnprovenMechanism::CpuIdentity,
-            UnprovenMechanism::BootstrapReferences,
-            UnprovenMechanism::AsyncIo,
-            UnprovenMechanism::DeviceWrites,
-            UnprovenMechanism::Userfaultfd,
-            UnprovenMechanism::ExternalWriters,
-            UnprovenMechanism::BackgroundOperations,
-            UnprovenMechanism::TerminalCleanup,
-            UnprovenMechanism::Rseq,
-            UnprovenMechanism::Instrumentation,
-        ] {
-            assert!(result.refusals().contains(&Refusal::Mechanism(mechanism)));
-        }
-        assert!(result.require_admission().is_err());
+        // No mapping refusal is justified, but private memory does not prove
+        // the absence of hidden writers or the remaining execution mechanisms.
+        assert_refusals(&result, &[]);
     }
 
     #[test]
@@ -493,17 +526,70 @@ mod tests {
         let mut b = task(2, vec![private()]);
         b.owner.mm = a.owner.mm;
         let result = report(&[a.clone(), b.clone()]);
-        assert!(
-            result
-                .refusals()
-                .contains(&Refusal::SharedDomain(a.owner.tid, b.owner.tid))
-        );
+        assert_refusals(&result, &[Refusal::SharedDomain(a.owner.tid, b.owner.tid)]);
         let old = b.owner;
         b.owner.mm = b.owner.mm.for_exec(b.owner.tid);
-        assert!(
-            inspect(&[a, b], &[old])
-                .refusals()
-                .contains(&Refusal::StaleMember(old))
+        assert_refusals(&inspect(&[a, b], &[old]), &[Refusal::StaleMember(old)]);
+    }
+
+    #[test]
+    fn selecting_one_mm_peer_does_not_prove_nonmember_custody() {
+        let a = task(1, vec![private()]);
+        let mut b = task(2, vec![private()]);
+        b.owner.mm = a.owner.mm;
+        let result = inspect(&[a.clone(), b.clone()], &[a.owner]);
+        assert_eq!(result.domain(a.owner.tid), result.domain(b.owner.tid));
+        assert_refusals(&result, &[]);
+
+        // Omitting b is not detectable from a slice. The same unsatisfied
+        // custody obligation must remain, even with no observed domain peer.
+        assert_refusals(&inspect(std::slice::from_ref(&a), &[a.owner]), &[]);
+        assert_eq!(
+            UnprovenMechanism::NonMemberCustody.name(),
+            "parallel-nonmember-custody-unproven"
+        );
+        assert_eq!(
+            UnprovenMechanism::SerialDeadlinePhase.name(),
+            "parallel-serial-deadline-phase-unproven"
+        );
+    }
+
+    #[test]
+    fn contradictory_maps_of_one_mm_refuse_even_with_one_selected_member() {
+        let a = task(1, vec![private()]);
+        let mut changed = private();
+        changed.prot = libc::PROT_READ as u32;
+        let mut b = task(2, vec![changed]);
+        b.owner.mm = a.owner.mm;
+        let result = inspect(&[a.clone(), b.clone()], &[a.owner]);
+        assert_refusals(
+            &result,
+            &[Refusal::InconsistentAddressSpace(a.owner.tid, b.owner.tid)],
+        );
+    }
+
+    #[test]
+    fn empty_map_is_a_refusal_even_for_an_unselected_task() {
+        let a = task(1, vec![private()]);
+        let b = task(2, vec![]);
+        assert_refusals(
+            &inspect(&[a.clone(), b.clone()], &[a.owner]),
+            &[Refusal::EmptyMap(b.owner.tid)],
+        );
+    }
+
+    #[test]
+    fn empty_wave_has_its_own_refusal() {
+        let a = task(1, vec![private()]);
+        assert_refusals(&inspect(&[a], &[]), &[Refusal::EmptyWave]);
+    }
+
+    #[test]
+    fn duplicate_wave_member_is_not_treated_as_a_second_domain_member() {
+        let a = task(1, vec![private()]);
+        assert_refusals(
+            &inspect(std::slice::from_ref(&a), &[a.owner, a.owner]),
+            &[Refusal::DuplicateMember(a.owner.tid)],
         );
     }
 
@@ -513,32 +599,44 @@ mod tests {
         let b = task(2, vec![file(0x9000, 1, 7, false, 1)]);
         let result = report(&[a.clone(), b.clone()]);
         assert_eq!(result.domain(a.owner.tid), result.domain(b.owner.tid));
-        assert!(
-            result
-                .refusals()
-                .contains(&Refusal::SharedDomain(a.owner.tid, b.owner.tid))
+        assert_refusals(
+            &result,
+            &[
+                Refusal::WritableSharedMapping(a.owner.tid, 0x1000),
+                Refusal::SharedDomain(a.owner.tid, b.owner.tid),
+            ],
         );
         let other_device = report(&[a.clone(), task(2, vec![file(0x9000, 2, 7, false, 1)])]);
         assert_ne!(
             other_device.domain(a.owner.tid),
             other_device.domain(b.owner.tid)
         );
+        assert_refusals(
+            &other_device,
+            &[Refusal::WritableSharedMapping(a.owner.tid, 0x1000)],
+        );
     }
 
     #[test]
-    fn stopped_third_task_connects_wave_members_transitively() {
+    fn diagnostic_domains_overapproximate_through_unselected_tasks() {
         let a = task(1, vec![file(0x1000, 1, 7, true, 3)]);
         let b = task(
             2,
             vec![file(0x1000, 1, 7, false, 1), file(0x3000, 1, 8, true, 3)],
         );
         let c = task(3, vec![file(0x1000, 1, 8, false, 1)]);
-        let result = inspect(&[a.clone(), b, c.clone()], &[a.owner, c.owner]);
+        let result = inspect(&[a.clone(), b.clone(), c.clone()], &[a.owner, c.owner]);
+        // If b is stopped, its different mappings need not transmit writes
+        // between a and c. This is a conservative diagnostic component, not
+        // proof that they interfere or that b is actually stopped.
         assert_eq!(result.domain(a.owner.tid), result.domain(c.owner.tid));
-        assert!(
-            result
-                .refusals()
-                .contains(&Refusal::SharedDomain(a.owner.tid, c.owner.tid))
+        assert_refusals(
+            &result,
+            &[
+                Refusal::WritableSharedMapping(a.owner.tid, 0x1000),
+                Refusal::WritableSharedMapping(b.owner.tid, 0x3000),
+                Refusal::SharedDomain(a.owner.tid, c.owner.tid),
+            ],
         );
     }
 
@@ -546,21 +644,18 @@ mod tests {
     fn absent_and_partial_census_never_mean_private_memory() {
         let mut a = task(1, vec![private()]);
         a.map.as_mut().unwrap().complete = false;
-        assert!(
-            report(std::slice::from_ref(&a))
-                .refusals()
-                .contains(&Refusal::IncompleteMap(a.owner.tid))
+        assert_refusals(
+            &report(std::slice::from_ref(&a)),
+            &[Refusal::IncompleteMap(a.owner.tid)],
         );
         a.map = Err(FactError::NotProvided);
-        assert!(
-            report(std::slice::from_ref(&a))
-                .refusals()
-                .contains(&Refusal::MissingMap(a.owner.tid))
+        assert_refusals(
+            &report(std::slice::from_ref(&a)),
+            &[Refusal::MissingMap(a.owner.tid)],
         );
-        assert!(
-            inspect(&[], &[a.owner])
-                .refusals()
-                .contains(&Refusal::MissingTask(a.owner.tid))
+        assert_refusals(
+            &inspect(&[], &[a.owner]),
+            &[Refusal::MissingTask(a.owner.tid)],
         );
     }
 
@@ -571,18 +666,106 @@ mod tests {
             vec![
                 file(0x1000, 1, 7, true, 1),
                 MappingFact::new(0x3000, 0x4000, 1, false, 0, MappingBacking::Vvar).unwrap(),
+                MappingFact::new(
+                    0x5000,
+                    0x6000,
+                    1,
+                    false,
+                    0,
+                    MappingBacking::Special(b"[vvar_vclock]".to_vec()),
+                )
+                .unwrap(),
             ],
         );
         let result = report(std::slice::from_ref(&a));
-        assert!(
-            result
-                .refusals()
-                .contains(&Refusal::UnprovenSharedMapping(a.owner.tid, 0x1000))
+        assert_refusals(
+            &result,
+            &[
+                Refusal::UnprovenSharedMapping(a.owner.tid, 0x1000),
+                Refusal::KernelWrittenMapping(a.owner.tid, 0x3000),
+                Refusal::KernelWrittenMapping(a.owner.tid, 0x5000),
+            ],
         );
-        assert!(
-            result
-                .refusals()
-                .contains(&Refusal::KernelWrittenMapping(a.owner.tid, 0x3000))
+    }
+
+    #[test]
+    fn special_mapping_names_do_not_classify_instrumentation_ownership() {
+        for backing in [
+            MappingBacking::Vdso,
+            MappingBacking::Special(b"[vsyscall]".to_vec()),
+            MappingBacking::Special(b"[unrecognized]".to_vec()),
+        ] {
+            let mapping = MappingFact::new(0x1000, 0x2000, 5, false, 0, backing).unwrap();
+            let a = task(1, vec![mapping]);
+            assert_refusals(
+                &report(std::slice::from_ref(&a)),
+                &[Refusal::UnclassifiedMapping(a.owner.tid, 0x1000)],
+            );
+        }
+    }
+
+    #[test]
+    fn file_backing_range_overflow_is_not_a_disjoint_range() {
+        let mut mapping = file(0x1000, 1, 7, false, 1);
+        mapping.offset = u64::MAX - 0xfff;
+        // The map is structurally valid; the checked backing end overflows.
+        mapping.validate().unwrap();
+        let a = task(1, vec![mapping]);
+        assert_refusals(
+            &report(std::slice::from_ref(&a)),
+            &[Refusal::BackingRangeOverflow(a.owner.tid, 0x1000)],
+        );
+    }
+
+    #[test]
+    fn named_shared_anonymous_backing_uses_object_identity_not_its_name() {
+        let writer = MappingFact::new(
+            0x1000,
+            0x2000,
+            3,
+            true,
+            0,
+            MappingBacking::NamedSharedAnonymous {
+                raw_device: 1,
+                raw_inode: 7,
+                name: b"writer".to_vec(),
+            },
+        )
+        .unwrap();
+        let a = task(1, vec![writer]);
+        let mut alias = file(0x9000, 1, 7, true, 1);
+        alias.backing = MappingBacking::NamedSharedAnonymous {
+            raw_device: 1,
+            raw_inode: 7,
+            name: b"renamed-reader".to_vec(),
+        };
+        let b = task(2, vec![alias]);
+        let result = report(&[a.clone(), b.clone()]);
+        assert_eq!(result.domain(a.owner.tid), result.domain(b.owner.tid));
+        assert_refusals(
+            &result,
+            &[
+                Refusal::WritableSharedMapping(a.owner.tid, 0x1000),
+                Refusal::UnprovenSharedMapping(b.owner.tid, 0x9000),
+                Refusal::SharedDomain(a.owner.tid, b.owner.tid),
+            ],
+        );
+
+        // A file spelling for the same shmem object cannot hide the alias.
+        let mut b = task(2, vec![file(0x9000, 1, 7, false, 1)]);
+        assert_refusals(
+            &report(&[a.clone(), b.clone()]),
+            &[
+                Refusal::WritableSharedMapping(a.owner.tid, 0x1000),
+                Refusal::SharedDomain(a.owner.tid, b.owner.tid),
+            ],
+        );
+        b.map.as_mut().unwrap().mappings[0].offset = 0x1000;
+        let disjoint = report(&[a.clone(), b.clone()]);
+        assert_ne!(disjoint.domain(a.owner.tid), disjoint.domain(b.owner.tid));
+        assert_refusals(
+            &disjoint,
+            &[Refusal::WritableSharedMapping(a.owner.tid, 0x1000)],
         );
     }
 
@@ -605,19 +788,11 @@ mod tests {
         let forward = inspect(&[a.clone(), changed.clone()], &[a.owner]);
         let reversed = inspect(&[changed, a.clone()], &[a.owner]);
         assert_eq!(forward, reversed);
-        assert!(
-            forward
-                .refusals()
-                .contains(&Refusal::DuplicateCensus(a.owner.tid))
-        );
+        assert_refusals(&forward, &[Refusal::DuplicateCensus(a.owner.tid)]);
         assert_eq!(forward.domain(a.owner.tid), None);
         let mut malformed = a.clone();
         malformed.map.as_mut().unwrap().mappings[0].start += 1;
-        assert!(
-            report(&[malformed])
-                .refusals()
-                .contains(&Refusal::MalformedMap(a.owner.tid))
-        );
+        assert_refusals(&report(&[malformed]), &[Refusal::MalformedMap(a.owner.tid)]);
     }
 
     #[test]
@@ -639,24 +814,50 @@ mod tests {
         let mut b = task(2, vec![alias]);
         let together = report(&[a.clone(), b.clone()]);
         assert_eq!(together.domain(a.owner.tid), together.domain(b.owner.tid));
+        assert_refusals(
+            &together,
+            &[
+                Refusal::WritableSharedMapping(a.owner.tid, 0x1000),
+                Refusal::SharedDomain(a.owner.tid, b.owner.tid),
+            ],
+        );
         b.map.as_mut().unwrap().mappings[0].offset = 0x1000;
         let disjoint = report(&[a.clone(), b.clone()]);
         assert_ne!(disjoint.domain(a.owner.tid), disjoint.domain(b.owner.tid));
-        assert!(disjoint.require_admission().is_err());
+        assert_refusals(
+            &disjoint,
+            &[Refusal::WritableSharedMapping(a.owner.tid, 0x1000)],
+        );
     }
 
     #[test]
-    fn unclassified_shared_anonymous_backing_conservatively_joins_every_domain() {
+    fn unidentified_writable_shared_mapping_conservatively_joins_every_domain() {
         let shared =
             MappingFact::new(0x9000, 0xa000, 3, true, 0, MappingBacking::Anonymous).unwrap();
         let a = task(1, vec![private()]);
         let b = task(2, vec![shared]);
         let result = report(&[a.clone(), b.clone()]);
         assert_eq!(result.domain(a.owner.tid), result.domain(b.owner.tid));
-        assert!(
-            result
-                .refusals()
-                .contains(&Refusal::WritableSharedMapping(b.owner.tid, 0x9000))
+        assert_refusals(
+            &result,
+            &[
+                Refusal::WritableSharedMapping(b.owner.tid, 0x9000),
+                Refusal::SharedDomain(a.owner.tid, b.owner.tid),
+            ],
+        );
+    }
+
+    #[test]
+    fn unidentified_read_only_shared_mapping_refuses_without_an_alias_edge() {
+        let shared =
+            MappingFact::new(0x9000, 0xa000, 1, true, 0, MappingBacking::Anonymous).unwrap();
+        let a = task(1, vec![private()]);
+        let b = task(2, vec![shared]);
+        let result = report(&[a.clone(), b.clone()]);
+        assert_ne!(result.domain(a.owner.tid), result.domain(b.owner.tid));
+        assert_refusals(
+            &result,
+            &[Refusal::UnprovenSharedMapping(b.owner.tid, 0x9000)],
         );
     }
 }

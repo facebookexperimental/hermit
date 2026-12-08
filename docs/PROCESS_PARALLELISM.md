@@ -1,32 +1,43 @@
 # Experimental process parallelism
 
-The admission model in `detcore-model/src/parallelism/admission.rs` is a
-precondition checker, not evidence that guest processes execute in parallel.
+The admission model in `detcore-model/src/parallelism/admission.rs` reports
+precondition failures; its report is not an execution permit.
 It currently retains unsatisfied execution obligations and authorizes no live
 overlap. A conflict-free memory map does not prove non-interference.
+These models have no backend scheduling integration. Any future integration
+must place serial grants and wave grants under the same run authority; the
+current serial scheduler does not participate in such an authority.
 
 ## Admission
 
-Before a compute wave, collect every live task's complete memory map while
-holding all compute and native-effect custody. Bind each observation to its
-task and `MmId` exec generation. Missing, partial, malformed, contradictory or
-duplicate observations refuse admission. Census order cannot choose domains;
-the model sorts by deterministic task identity, while the proposed wave keeps
-its policy-selected order.
+Before a compute wave, the runtime must collect every live task's complete
+memory map while holding all compute and native-effect custody. It must bind
+each observation to its task and `MmId` exec generation. The checker detects
+missing selected tasks and missing, partial, malformed, contradictory or
+duplicate map observations. It cannot detect an omitted nonmember or prove
+that any task is stopped. Census order cannot choose domains; the model sorts
+by deterministic task identity, while the proposed wave keeps its
+policy-selected order.
 
 Tasks sharing an `MmId` occupy one domain. A writable shared mapping also
 joins every task mapping overlapping bytes of the same device/inode backing,
 including read-only and private file mappings at different virtual addresses.
-Domains are transitively closed over all live tasks, including tasks omitted
-from the wave. Unknown shared-anonymous identities are conservatively joined.
-Private copy-on-write mappings alone do not join address spaces. At most one
-selected task may occupy each domain.
+The diagnostic graph is transitively closed over the supplied census,
+including unselected tasks. This can over-join: a path through different
+mappings of a stopped intermediary does not prove that the selected tasks
+interfere. Unidentified writable shared mappings join every other censused
+task. An unidentified read-only shared mapping alone creates no edge, but is
+still refused. Private copy-on-write mappings alone do not join address
+spaces. At most one selected task may occupy each domain; the runtime must
+also retain stopped custody of every nonmember.
 
 For this increment every shared mapping refuses overlap, including read-only
 mappings: the map cannot exclude writable aliases outside the census. Ordinary
 shared pipe and file descriptors need not serialize private computation for
-their entire lifetime, but all their effects must occur under the exclusive
-global effect lease, with no compute lease active.
+their entire lifetime. The runtime must enforce one effect lease across the
+entire run, excluding every compute lease and serial grant. The admission
+report does not enforce that exclusion. Alias domains are diagnostic; a
+writable shared mapping already refuses overlap before its aliases are joined.
 
 The following obligations remain explicit and cannot be cleared by a caller's
 boolean or by a benchmark avoiding the relevant operation:
@@ -36,11 +47,13 @@ boolean or by a benchmark avoiding the relevant operation:
 | Interception | Stop before every syscall effect, clock/instruction result, signal delivery and lifecycle effect; no passthrough escape |
 | Native CPU identity | Mediate raw RDPID and LSL; masking CPUID advertisement does not prevent either instruction |
 | Bootstrap state | Complete provenance for inherited mappings, descriptors and native registrations |
+| Nonmember custody | Complete live-task membership and retained stops for every nonmember, excluding competing serial execution |
 | AIO/io_uring | Exclude or order retained completions into private buffers, including inherited registrations |
 | Device/DMA | Exclude or order device writes and opaque ioctl registrations |
 | userfaultfd | Exclude external fault resolvers and order all page changes |
 | External backing | Stable readable file backing and no writer outside the controlled run |
 | Background operations | Retain custody through native completion and deterministic readmission, even after host return |
+| Serial deadline phase | Any armed asynchronous timer or finite timeout forces the serial per-event phase before a compute wave |
 | Terminal cleanup | Finish robust-futex and clear-child-tid writes under effect custody before another compute grant |
 | rseq | Verify actual native registrations and exclude or mediate kernel writes |
 | Instrumentation | Retained ownership for patching, trampolines and provider buffers visible to the guest |
