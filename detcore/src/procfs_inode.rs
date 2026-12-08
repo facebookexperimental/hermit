@@ -630,6 +630,24 @@ pub(crate) fn procfs_mounts(
     procfs_mounts_at(Path::new(&format!("/proc/{tid}")), device, reread)
 }
 
+/// How many changes to the guests' mount tables this process has seen
+/// ([`note_mount_change`]), part of the key of the procfs mount cache.
+static MOUNT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-C): the procfs mount cache is keyed
+// past the reuse of the numbers it holds.
+/// A guest-mount model transition (a mount-family call's commit, a new mount
+/// namespace, a host detach followed): later lookups of procfs mounts read
+/// the tables again. A procfs instance or a mount namespace that went away
+/// can leave its device, mount ID or nsfs inode to a later one, and that
+/// later one is made by such a transition; the cache keyed by those numbers
+/// must not answer for it with the old one's mounts. In-guest tools, whose
+/// cache lives in each guest process, see only their own process's calls.
+pub(crate) fn note_mount_change() {
+    MOUNT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// The same mount identity lookup through an already-selected task view.
 /// In-process tools use their own thread-self view rather than interpreting
 /// scheduler IDs as kernel task numbers.
@@ -638,9 +656,12 @@ fn procfs_mounts_at(
     device: u64,
     reread: bool,
 ) -> io::Result<Option<Arc<[ProcfsMount]>>> {
-    // The mount namespace, the root's mount, device, inode and path, and
-    // the device.
-    type Key = (u64, Option<u64>, u64, u64, PathBuf, u64);
+    // The mount namespace, the root's mount, device, inode and path, the
+    // device, and the generation of the guests' mount tables
+    // ([`note_mount_change`]): the namespace's nsfs inode, the mount ID and
+    // the devices are numbers Linux reuses, each only after a change every
+    // one of which passes through the guest-mount model.
+    type Key = (u64, Option<u64>, u64, u64, PathBuf, u64, u64);
     static PROCFS_DEVICES: OnceLock<Mutex<HashMap<Key, Arc<[ProcfsMount]>>>> = OnceLock::new();
     let namespace = crate::host_fs::stat(task.join("ns/mnt"))?;
     let root_link = task.join("root");
@@ -653,6 +674,7 @@ fn procfs_mounts_at(
         root.inode,
         root_path.clone(),
         device,
+        MOUNT_GENERATION.load(std::sync::atomic::Ordering::SeqCst),
     );
     let known = PROCFS_DEVICES.get_or_init(Default::default);
     if !reread && let Some(mounts) = known.lock().unwrap().get(&key) {

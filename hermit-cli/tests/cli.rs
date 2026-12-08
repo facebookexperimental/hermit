@@ -263,6 +263,7 @@ static PROCFS_ALIAS_OPATH_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static NAMESPACE_KIND_CALLS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CREDENTIAL_SETTER_IDS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static TMPFS_REMOUNT_IDENTITY_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static OVERLAY_LAYERS_TWO_FS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static FUSE_SERVE_STDIN_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static LAST_BAND_BACKGROUND_CALL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_POLLER_BESIDE_SLEEPERS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -31539,6 +31540,61 @@ fn run_ptrace_a_uts_name_file_shows_the_record_at_every_read_and_spelling() {
          path, pread at 2: 4 [ter|]\n\
          dirfd-relative, read after lseek 0: 6 [after|]\n\
          second procfs, pread at 0: 6 [after|]\n"
+    );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-C)
+/// tests/c/overlay_layers_two_fs.c: an overlay whose lower and upper layers
+/// are two file systems, with xino off, shows its lower layer's files on an
+/// anonymous device of their own (natively the guest prints "lower file on
+/// the overlay's device: no"), which Linux allocates at the mount, frees at
+/// unmount and reuses, outside any call Detcore follows: Detcore cannot keep
+/// those files' identities from another file system's that once had the
+/// number, so the run stops by name at the mount. Before, the mount went on
+/// and those identities depended on host reuse.
+#[test]
+fn run_ptrace_an_overlay_spanning_file_systems_without_xino_stops_by_name() {
+    let _guard = hermit_run_guard();
+    let guest = futex_c_guest(&OVERLAY_LAYERS_TWO_FS_GUEST, "overlay_layers_two_fs")
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let native_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let native = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "--"])
+        .arg(guest)
+        .arg(native_dir.path().join("ovl"))
+        .output()
+        .expect("run overlay_layers_two_fs natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(
+        stdout(&native),
+        "overlay: 0\nlower file on the overlay's device: no\n",
+        "natively"
+    );
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--",
+        guest,
+        "/tmp/ovl",
+    ];
+    let output = hermit(&args);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output)
+            .contains("an overlay whose layers are on more than one file system, with xino off"),
+        "{}",
+        stderr(&output)
     );
 }
 

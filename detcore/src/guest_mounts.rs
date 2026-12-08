@@ -305,6 +305,31 @@ pub enum MountOp {
 }
 
 impl MountOp {
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-C): only a new superblock gets a
+    // fresh device.
+    /// Whether the call makes a new superblock: a `mount(2)` of a new file
+    /// system of a type whose superblock Linux never shares between mounts
+    /// (`get_tree_nodev`: tmpfs, mm/shmem.c; proc, fs/proc/root.c; devpts,
+    /// fs/devpts/inode.c; overlay, fs/overlayfs/super.c). A bind, a move, a
+    /// remount, a propagation change and a namespace's copies make none, and
+    /// neither, as far as Detcore can tell, does a mount of sysfs, mqueue or
+    /// cgroup2, whose superblock the kernel keeps per namespace and shares
+    /// (`get_tree_keyed`), so the files a guest already saw on it keep their
+    /// numbers.
+    pub(crate) fn makes_new_superblock(&self) -> bool {
+        const NEVER_SHARED: &[&[u8]] = &[b"tmpfs", b"proc", b"devpts", b"overlay"];
+        const NO_NEW_MOUNT: u64 = libc::MS_BIND
+            | libc::MS_MOVE
+            | libc::MS_REMOUNT
+            | libc::MS_SHARED
+            | libc::MS_PRIVATE
+            | libc::MS_SLAVE
+            | libc::MS_UNBINDABLE;
+        matches!(self, Self::Mount { fstype: Some(fstype), flags, .. }
+            if flags & NO_NEW_MOUNT == 0 && NEVER_SHARED.contains(&fstype.as_slice()))
+    }
+
     /// The call's name, for refusal lines and log events.
     pub fn call_name(&self) -> &'static str {
         match self {
@@ -797,7 +822,10 @@ pub(crate) trait DeviceNumbering {
     /// The presented device for raw device `raw`.
     fn number(&mut self, raw: u64) -> u64;
     /// The next presented device, for a superblock the guest just created
-    /// whose raw device is `raw` (Linux reuses anonymous device numbers).
+    /// whose raw device is `raw` (Linux reuses anonymous device numbers):
+    /// only a new one (`MountOp::makes_new_superblock`), never an existing
+    /// superblock the guest is shown for the first time, whose files keep
+    /// their numbers.
     fn fresh(&mut self, raw: u64) -> u64;
 }
 
@@ -3167,6 +3195,7 @@ impl GuestMountState {
             };
         drop(ids);
         self.overlays_attached_before = overlays_attached_before;
+        let new_superblock = op.makes_new_superblock();
         let by_unique: BTreeMap<u64, &KernelMount> = outcome
             .table
             .mounts
@@ -3253,10 +3282,19 @@ impl GuestMountState {
                 if let Some(number) = numbering.fresh(u64::from(row.classic_id)) {
                     self.presented.insert(*created, number);
                 }
+                // A superblock the guest is shown for the first time: a new
+                // one the call made gets a fresh device (and the run forgets
+                // what it knew of the raw device, `DeviceNumbering::fresh`);
+                // an existing one, which a keyed type's mount or a copy
+                // shows, keeps the number its files already have.
                 if let std::collections::btree_map::Entry::Vacant(slot) =
                     self.presented_dev.entry(sb)
                 {
-                    let dev = devices.fresh(row.raw_device());
+                    let dev = if new_superblock {
+                        devices.fresh(row.raw_device())
+                    } else {
+                        devices.number(row.raw_device())
+                    };
                     slot.insert((libc::major(dev), libc::minor(dev)));
                 }
             }
@@ -3896,6 +3934,119 @@ mod tests {
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(!text.contains("host-secret"), "{text}");
         assert!(!text.contains("/dev/host"), "{text}");
+    }
+
+    /// The devices a commit numbers, and which it numbers afresh.
+    #[derive(Default)]
+    struct RecordedDevs(Vec<(&'static str, u64)>);
+    impl DeviceNumbering for RecordedDevs {
+        fn number(&mut self, raw: u64) -> u64 {
+            self.0.push(("number", raw));
+            self.0.len() as u64
+        }
+        fn fresh(&mut self, raw: u64) -> u64 {
+            self.0.push(("fresh", raw));
+            self.0.len() as u64
+        }
+    }
+
+    /// Only a new superblock gets a fresh device: a guest's cgroup2 and
+    /// mqueue mounts, which land on host superblocks the guest is never
+    /// shown, keep the numbers their raw devices have (Linux keeps those
+    /// files' identities), while a tmpfs, a new superblock, is numbered
+    /// afresh.
+    #[test]
+    fn only_a_new_superblock_gets_a_fresh_device() {
+        let keyed = |mut m: KernelMount, fs_type: &str| {
+            m.fs_type = fs_type.as_bytes().to_vec();
+            m
+        };
+        let mut table = vec![
+            km(100, 99, 10, "/", 1),
+            keyed(km(101, 100, 11, "/sys/fs/cgroup", 2), "cgroup2"),
+            keyed(km(102, 100, 12, "/dev/mqueue", 3), "mqueue"),
+        ];
+        let view = shown_view(&[10]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let task = DetTid::from_raw(3);
+        let mut state = GuestMountState::default();
+        let mut devices = RecordedDevs::default();
+        assert_eq!(
+            state.handle(
+                task,
+                MountRpc::Seed {
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: table.clone(),
+                    },
+                    now: (0, 0),
+                },
+                &mut Pool(0),
+                &mut devices,
+                &view,
+                &presentation,
+            ),
+            MountReply::Seeded
+        );
+        devices.0.clear();
+        for (unique, classic, target, fs_type, minor) in [
+            (103, 13, "/cg", "cgroup2", 2),
+            (104, 14, "/mq", "mqueue", 3),
+            (105, 15, "/t", "tmpfs", 9),
+        ] {
+            state.handle(
+                task,
+                MountRpc::Prepare {
+                    kernel_ns: 77,
+                    cap_sys_admin: true,
+                },
+                &mut Pool(0),
+                &mut devices,
+                &view,
+                &presentation,
+            );
+            table.push(keyed(km(unique, 100, classic, target, minor), fs_type));
+            let reply = state.handle(
+                task,
+                MountRpc::Commit {
+                    op: MountOp::Mount {
+                        source: Some(b"none".to_vec()),
+                        target: target.as_bytes().to_vec(),
+                        fstype: Some(fs_type.as_bytes().to_vec()),
+                        flags: 0,
+                        data: None,
+                    },
+                    facts: vec![Ok(WireFact {
+                        kernel_mount_id: 100,
+                        path: target.as_bytes().to_vec(),
+                        file_type: WireFileType::Directory,
+                        is_mount_root: false,
+                        final_is_symlink: false,
+                    })],
+                    outcome: Outcome {
+                        result: Ok(0),
+                        table: KernelTable {
+                            ns_id: 77,
+                            mounts: table.clone(),
+                        },
+                    },
+                    now: (0, 0),
+                },
+                &mut Pool(0),
+                &mut devices,
+                &view,
+                &presentation,
+            );
+            assert!(
+                matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+                "{target}: {reply:?}"
+            );
+        }
+        let raw = |minor| km(0, 0, 0, "/", minor).raw_device();
+        assert_eq!(
+            devices.0,
+            vec![("number", raw(2)), ("number", raw(3)), ("fresh", raw(9))]
+        );
     }
 
     /// A guest's own mount of a keyed filesystem type can land on the

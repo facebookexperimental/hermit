@@ -1674,6 +1674,10 @@ impl<T: RecordOrReplay> Detcore<T> {
         .await;
         match reply {
             MountReply::Committed { result, summary } => {
+                // This process's procfs mount cache reads the tables again
+                // (`procfs_inode::note_mount_change`; in-guest tools keep it
+                // per process).
+                crate::procfs_inode::note_mount_change();
                 crate::detlog!("[mounts] committed {}", summary);
                 // A pivot moved this task's root: the guest's `/` is no
                 // longer the launch namespace's, so Detcore treats its root
@@ -1691,7 +1695,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     && is_new_overlay(op)
                     && let Err(failure) = self.track_new_overlay(guest, scratch, call).await
                 {
-                    return failure.after_perform("overlay temporary names");
+                    return failure.after_perform("overlay layers and temporary names");
                 }
                 if result.is_ok()
                     && let Some(freed) = probed
@@ -1876,22 +1880,22 @@ impl<T: RecordOrReplay> Detcore<T> {
         let options = self
             .overlay_options(guest, scratch, kernel_mount_id)
             .await?;
-        let Some(workdir) = overlay_workdir_option(&options).map_err(PerformerFailure::Other)?
-        else {
-            return Ok(());
-        };
         // The mounts its layers lie on, resolved as the kernel resolved them
         // a moment ago (following symlinks, from this task's root and
         // working directory): a guest overlay among them is held by this
         // one's private layer mount.
         let mut layers = Vec::new();
+        let mut layer_devices = std::collections::BTreeSet::new();
         for layer in overlay_layer_paths(&options).map_err(PerformerFailure::Other)? {
             Self::stage_path(guest, scratch, DATA_OFFSET, DATA_LEN, &layer)?;
             match self
                 .statx_identity(guest, scratch, libc::AT_FDCWD as usize, DATA_OFFSET, 0)
                 .await?
             {
-                Ok((_, _, mount)) => layers.push(mount),
+                Ok((identity, _, mount)) => {
+                    layers.push(mount);
+                    layer_devices.insert(identity.dev);
+                }
                 Err(errno) => {
                     return Err(PerformerFailure::Other(format!(
                         "a layer of the new overlay, {}, cannot be found: {errno}",
@@ -1900,6 +1904,29 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
             }
         }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-C): an overlay whose layers
+        // span file systems without xino stops the run by name.
+        // Layers on more than one file system without xino: overlayfs shows
+        // each lower layer's files on an anonymous device of its own
+        // (`ovl_map_dev_ino`, fs/overlayfs/inode.c; allocated in
+        // `ovl_get_fsid`, fs/overlayfs/super.c), which it frees at unmount
+        // and Linux reuses, outside any call Detcore follows, so Detcore
+        // cannot keep those files' identities from another file system's
+        // that once had the number (`InodePool::forget_device`).
+        if layer_devices.len() > 1 && !overlay_xino_enabled(&options) {
+            return Err(PerformerFailure::Other(
+                "an overlay whose layers are on more than one file system, with xino off: \
+                 Linux shows its lower layers' files on anonymous devices it allocates and \
+                 reuses outside any call Detcore follows, so Detcore cannot keep their \
+                 identities"
+                    .to_owned(),
+            ));
+        }
+        let Some(workdir) = overlay_workdir_option(&options).map_err(PerformerFailure::Other)?
+        else {
+            return Ok(());
+        };
         let mut work = workdir;
         work.extend_from_slice(b"/work");
         let shown = String::from_utf8_lossy(&work).into_owned();
@@ -2535,6 +2562,24 @@ fn overlay_workdir_option(options: &[u8]) -> Result<Option<Vec<u8>>, String> {
         ));
     }
     Ok(Some(path))
+}
+
+/// Whether an overlay with the options the kernel shows (`options`) maps
+/// every layer's inode numbers into its own device (xino,
+/// Documentation/filesystems/overlayfs.rst): the kernel shows `xino=` only
+/// where it differs from the default (`ovl_show_options`), which is
+/// `xino=auto` where the overlay module's `xino_auto` parameter is set and
+/// `xino=off` otherwise.
+fn overlay_xino_enabled(options: &[u8]) -> bool {
+    for option in options.split(|b| *b == b',') {
+        match option {
+            b"xino=on" | b"xino=auto" => return true,
+            b"xino=off" => return false,
+            _ => {}
+        }
+    }
+    crate::host_fs::read("/sys/module/overlay/parameters/xino_auto")
+        .is_ok_and(|value| value.trim_ascii() == b"Y")
 }
 
 /// The layers of an overlay from its options as the kernel shows them:
