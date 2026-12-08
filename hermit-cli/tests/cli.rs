@@ -28310,6 +28310,70 @@ fn guest_mount_and_user_namespaces_read_as_on_linux() {
     }
 }
 
+/// A host mount below one the caller's own mount covers is no input of the
+/// run. The outside, an `unshare -Urm` standing in for the host, mounts a
+/// tmpfs at `covered` with another at `covered/x`; the run covers `covered`
+/// with its own `--mount type=tmpfs,target=...`. While the guest waits, the
+/// outside unmounts `covered/x` and removes its directory, which detaches
+/// the guest namespace's copy of that mount (a removed mountpoint detaches
+/// its mounts in every namespace), as logind's removal of `/run/user/<uid>`
+/// at a logout does under `--mount type=tmpfs,target=/run`. The guest's
+/// next mount call follows the host's detach with a warning and the run
+/// finishes. Before the host's `covered` was left out of the guest's mount
+/// table, it was a mount the guest is shown, and the run stopped by name.
+#[test]
+fn a_host_mount_below_a_callers_covering_mount_may_vanish() {
+    let _guard = hermit_run_guard();
+    // Outside /tmp: a caller's target below /tmp is staged in the private
+    // /tmp, where it would cover nothing of the host's.
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let fixture = r#"
+hermit=$1; dir=$2; d=$dir/covered
+mkdir "$d" && mount -t tmpfs none "$d" && mkdir "$d/x" && mount -t tmpfs none "$d/x" \
+    && mkfifo "$dir/ready" "$dir/release" || { echo setup-failed; exit 0; }
+timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z \
+    --mount "type=tmpfs,target=$d" -- /bin/sh -c '
+        mkdir -p /tmp/a /tmp/b && mount --bind /tmp/a /tmp/b && echo seeded > "$1" \
+            && cat "$2" > /dev/null && umount /tmp/b && echo guest-ok
+    ' guest "$dir/ready" "$dir/release" > "$dir/out" 2> "$dir/err" &
+run=$!
+if ! timeout 120 cat "$dir/ready" > /dev/null; then
+    kill "$run"; wait "$run"; echo "never-seeded exit=$?"; exit 0
+fi
+umount "$d/x" && rmdir "$d/x" || { echo removal-failed; exit 0; }
+timeout 120 sh -c 'echo released > "$1"' sh "$dir/release" || echo release-timed-out
+wait "$run"
+echo "exit=$?"
+"#;
+    let output = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--",
+            "/bin/sh",
+            "-c",
+        ])
+        .arg(fixture)
+        .arg("fixture")
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .arg(directory.path())
+        .output()
+        .expect("run the covered-mount fixture");
+    let guest_stdout = fs::read_to_string(directory.path().join("out")).unwrap_or_default();
+    let guest_stderr = fs::read_to_string(directory.path().join("err")).unwrap_or_default();
+    assert_eq!(
+        stdout(&output),
+        "exit=0\n",
+        "fixture: {output:?}\nhermit stderr:\n{guest_stderr}"
+    );
+    assert_eq!(guest_stdout, "guest-ok\n", "hermit stderr:\n{guest_stderr}");
+    assert!(
+        guest_stderr.contains("the host detached 1 hidden mount(s)"),
+        "the host's detach is followed with a warning; hermit stderr:\n{guest_stderr}"
+    );
+}
+
 /// tests/c/open_own_exe.c: open("/proc/self/exe") for reading opens the
 /// program the process runs (fs/proc/base.c `proc_exe_link`), as crun and
 /// runc open it to copy themselves before they run a container. KVM's Linux
