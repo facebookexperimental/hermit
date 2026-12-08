@@ -8908,14 +8908,18 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                                     .to_owned(),
                             )
                         } else {
-                            match self.audit_write_refusal(
-                                guest,
-                                s.fd(),
-                                Sysno::sendto,
-                                &[vec![(s.buf().map_or(0, |buf| buf.as_raw()), s.size())]],
-                            ) {
+                            let datagram =
+                                [vec![(s.buf().map_or(0, |buf| buf.as_raw()), s.size())]];
+                            match self.audit_write_refusal(guest, s.fd(), Sysno::sendto, &datagram)
+                            {
                                 Some(refusal) => refusal,
-                                None => self.handle_sendrecv(guest, s).await,
+                                None => match self
+                                    .link_creation_refusal(guest, s.fd(), Sysno::sendto, &datagram)
+                                    .await
+                                {
+                                    Some(refusal) => refusal,
+                                    None => self.handle_sendrecv(guest, s).await,
+                                },
                             }
                         };
                         self.note_send_without_control(guest, send, &result);
