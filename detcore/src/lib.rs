@@ -1522,7 +1522,19 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// handler this thread has published as handled
     /// (`ThreadState::sigalrm_handled`), its SIGALRM eligibility
     /// ([`Self::sync_sigalrm_eligibility`]), so the scheduler's blocked bit
-    /// is current before the pre-hook can file a request or end the slice.
+    /// is current before the stop's own pre-hook can file a request or end
+    /// the slice.
+    ///
+    /// The catch-up comes before that sync, so its own slice ends (each a
+    /// [`Self::take_timer_event`], whose pre-hook may end a slice and file a
+    /// request) see the bit last published. That is safe because a lone
+    /// grant holds no timers: the scheduler marks a grant lone only when its
+    /// timed waiters hold no deadline and no alarm, interval or POSIX timer
+    /// in any phase (`Scheduler::runs_alone_until_it_enters_detcore`,
+    /// `TimedEvents::holds_nothing`), so no SIGALRM expires at the passes
+    /// those requests reach; an entry pending from before waits for the
+    /// thread's next call whatever the bit says, as for any thread in the
+    /// run queue (`Scheduler::act_on_pending_sigalrm`).
     async fn begin_guest_code_stop<G: Guest<Self>>(&self, guest: &mut G) {
         self.catch_up_lone_slice_ends(guest).await;
         if guest.thread_state().sigalrm_handled {

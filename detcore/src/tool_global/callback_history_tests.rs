@@ -2679,3 +2679,394 @@ async fn a_post_crash_checkpoint_restarts_at_the_effective_bound() {
     .await
     .expect("bounded kept slice at a replayed checkpoint");
 }
+
+/// What a stop in guest code of a [`SigalrmQueryGuest`] did, in order.
+#[derive(Debug, PartialEq)]
+enum TimerStopStep {
+    /// The runtime answered the virtual SIGALRM mask query
+    /// (`syscalls::virtual_sigalrm_blocked`).
+    Query,
+    /// The thread published its SIGALRM bit (`SigalrmControl::PublishBlocked`).
+    Publish(bool),
+    /// A request for a turn (`GlobalRequest::RequestResources`): the one a
+    /// hook files to end the slice.
+    Turn,
+    /// Any other request, such as a publication its sender makes first
+    /// (`send_and_update_time`).
+    Other,
+}
+
+/// `request` without the envelopes `send_and_update_time` may add.
+fn unwrapped_request(request: &GlobalRequest) -> &GlobalRequest {
+    match request {
+        GlobalRequest::WithCpuTime(_, inner) | GlobalRequest::WithForwardedCount(_, inner) => {
+            unwrapped_request(inner)
+        }
+        request => request,
+    }
+}
+
+/// A [`LegacyDeadlineGuest`] whose runtime answers the SIGALRM mask query
+/// from `virtual_blocked`, as the in-guest runtime answers it from its virtual
+/// mask, on a scratch stack in this process's memory; it logs each query and
+/// each request in order.
+struct SigalrmQueryGuest<'a> {
+    inner: LegacyDeadlineGuest<'a>,
+    virtual_blocked: bool,
+    steps: Mutex<Vec<TimerStopStep>>,
+}
+
+#[reverie::tool]
+impl GlobalRPC<GlobalState> for SigalrmQueryGuest<'_> {
+    async fn send_rpc(
+        &self,
+        message: <GlobalState as GlobalTool>::Request,
+    ) -> <GlobalState as GlobalTool>::Response {
+        self.steps
+            .lock()
+            .unwrap()
+            .push(match unwrapped_request(&message.2) {
+                GlobalRequest::Sigalrm(crate::tool_global::SigalrmControl::PublishBlocked(
+                    blocked,
+                )) => TimerStopStep::Publish(*blocked),
+                GlobalRequest::RequestResources(..) => TimerStopStep::Turn,
+                _ => TimerStopStep::Other,
+            });
+        self.inner.send_rpc(message).await
+    }
+    fn config(&self) -> &Config {
+        self.inner.inner.config
+    }
+}
+
+#[reverie::tool]
+impl Guest<Detcore> for SigalrmQueryGuest<'_> {
+    type Memory = reverie::syscalls::LocalMemory;
+    type Stack = LocalScratchStack;
+    fn tid(&self) -> reverie::Pid {
+        self.inner.tid()
+    }
+    fn pid(&self) -> reverie::Pid {
+        self.inner.pid()
+    }
+    fn ppid(&self) -> Option<reverie::Pid> {
+        self.inner.ppid()
+    }
+    fn memory(&self) -> Self::Memory {
+        reverie::syscalls::LocalMemory::new()
+    }
+    fn thread_state_mut(&mut self) -> &mut crate::ThreadState<()> {
+        self.inner.thread_state_mut()
+    }
+    fn thread_state(&self) -> &crate::ThreadState<()> {
+        self.inner.thread_state()
+    }
+    async fn regs(&mut self) -> libc::user_regs_struct {
+        self.inner.regs().await
+    }
+    async fn stack(&mut self) -> Self::Stack {
+        LocalScratchStack::default()
+    }
+    async fn daemonize(&mut self) {
+        self.inner.daemonize().await
+    }
+    async fn inject<S: reverie::syscalls::SyscallInfo>(
+        &mut self,
+        syscall: S,
+    ) -> Result<i64, reverie::syscalls::Errno> {
+        let (number, args) = syscall.into_parts();
+        assert_eq!(
+            number,
+            reverie::syscalls::Sysno::rt_sigprocmask,
+            "a timer stop injects only the mask query"
+        );
+        assert_eq!(
+            (args.arg0 as libc::c_int, args.arg1),
+            (libc::SIG_BLOCK, 0),
+            "a query, which changes nothing"
+        );
+        let mask = if self.virtual_blocked {
+            1_u64 << (libc::SIGALRM - 1)
+        } else {
+            0
+        };
+        // SAFETY: the query's old-set buffer, a block of this guest's scratch
+        // stack in this process's memory, live until the query returns.
+        unsafe { std::ptr::write(args.arg2 as *mut u64, mask) };
+        self.steps.lock().unwrap().push(TimerStopStep::Query);
+        Ok(0)
+    }
+    async fn tail_inject<S: reverie::syscalls::SyscallInfo>(
+        &mut self,
+        syscall: S,
+    ) -> reverie::Never {
+        self.inner.tail_inject(syscall).await
+    }
+    fn set_timer(&mut self, schedule: reverie::TimerSchedule) -> Result<(), reverie::Error> {
+        self.inner.set_timer(schedule)
+    }
+    fn set_timer_precise(
+        &mut self,
+        schedule: reverie::TimerSchedule,
+    ) -> Result<(), reverie::Error> {
+        self.inner.set_timer_precise(schedule)
+    }
+    fn read_clock(&mut self) -> Result<u64, reverie::Error> {
+        self.inner.read_clock()
+    }
+}
+
+/// The stops in guest code that begin with
+/// `Detcore::begin_guest_code_stop`.
+#[derive(Clone, Copy, Debug)]
+enum GuestCodeStop {
+    /// A timer event that ends the slice (`Detcore::handle_timer_event`'s
+    /// second path).
+    Timer,
+    /// The lone backstop's timer event (`Detcore::handle_timer_event`'s first
+    /// path): a lone slice end ahead of the clock.
+    LoneBackstop,
+    /// A trapped CPUID (`Detcore::handle_cpuid_event`).
+    #[cfg(target_arch = "x86_64")]
+    Cpuid,
+    /// A trapped RDTSC (`Detcore::handle_rdtsc_event`).
+    #[cfg(target_arch = "x86_64")]
+    Rdtsc,
+}
+
+/// What one stop in guest code did (`guest_code_stop_steps`).
+struct StopOutcome {
+    steps: Vec<TimerStopStep>,
+    timers: Vec<reverie::TimerSchedule>,
+    /// The thread's pending lone slice end afterwards.
+    lone_slice_end: Option<u64>,
+}
+
+/// Drives one `stop` with the clock at the armed timer's RCB target (10) and
+/// returns what it did. `handled` and `published` are the thread's
+/// `sigalrm_handled` and `sigalrm_blocked_published`, and `virtual_blocked`
+/// is the runtime's virtual SIGALRM bit. The lone backstop's thread has its
+/// next slice end at branch 1,010.
+async fn guest_code_stop_steps(
+    stop: GuestCodeStop,
+    handled: bool,
+    published: bool,
+    virtual_blocked: bool,
+) -> StopOutcome {
+    use reverie::Tool;
+    let mut config = Config {
+        max_timeslice: std::num::NonZeroU64::new(100),
+        // As every run that files scheduler requests.
+        sequentialize_threads: true,
+        // No image is launched, so nothing resolves auto: a trapped CPUID
+        // runs under the named profile a launch would have resolved.
+        cpu_profile: detcore_model::cpu_profile::CpuProfile::X86_64V2,
+        ..Config::default()
+    }
+    .with_backend(|backend| backend.delivers_preemption_timer_events = true);
+    config.validate();
+    let (config, state, tid, process) = cancellation_test_state_with_config(config);
+    install_test_registration(&state, tid, Ivar::new());
+    let mut thread = crate::ThreadState::new(tid, &config, ());
+    thread.detpid = Some(process);
+    let start = thread.thread_logical_time.as_nanos();
+    thread.next_timeslice(&config);
+    // With no target the slice ends at the maximum, which the clock reaches
+    // at the timer's target (10 RCBs of 10ns): the pre-hook ends the slice.
+    assert_eq!(
+        thread.end_of_timeslice,
+        Some(start + Duration::from_nanos(100))
+    );
+    assert_eq!(thread.max_timeslice_end, thread.end_of_timeslice);
+    let due = (thread.max_timeslice_end.unwrap() - start).into_rcbs_with_multiplier(1.0);
+    assert_eq!(due, 10);
+    thread.last_rcb_timer = Some(due);
+    thread.sigalrm_handled = handled;
+    thread.sigalrm_blocked_published = published;
+    if matches!(stop, GuestCodeStop::LoneBackstop) {
+        thread.lone_grant = true;
+        thread.lone_slice_end = Some(due + 1_000);
+    }
+    let mut guest = SigalrmQueryGuest {
+        inner: LegacyDeadlineGuest {
+            inner: ExternalRegistrationGuest {
+                global: &state,
+                config: &config,
+                thread,
+                requests: Mutex::new(Vec::new()),
+                post_exec: false,
+                ppid: None,
+                private_memory: None,
+            },
+            clock_reads: 0,
+            reported_rcbs: due,
+            timers: Vec::new(),
+            responses: Mutex::new(Vec::new()),
+        },
+        virtual_blocked,
+        steps: Mutex::new(Vec::new()),
+    };
+    let tool: Detcore = Detcore::new(Tid::from_raw(tid.as_raw()), &config);
+    let mut previous = Err(crate::scheduler::SkipTurn);
+    match stop {
+        GuestCodeStop::Timer | GuestCodeStop::LoneBackstop => {
+            drive_callback_hook(
+                &state,
+                tid,
+                tool.handle_timer_event(&mut guest),
+                &mut previous,
+            )
+            .await;
+        }
+        #[cfg(target_arch = "x86_64")]
+        GuestCodeStop::Cpuid => {
+            let (result, _, _) = drive_callback_hook(
+                &state,
+                tid,
+                tool.handle_cpuid_event(&mut guest, 0, 0),
+                &mut previous,
+            )
+            .await;
+            result.expect("CPUID leaf 0");
+        }
+        #[cfg(target_arch = "x86_64")]
+        GuestCodeStop::Rdtsc => {
+            let (result, _, _) = drive_callback_hook(
+                &state,
+                tid,
+                tool.handle_rdtsc_event(&mut guest, reverie::Rdtsc::Tsc),
+                &mut previous,
+            )
+            .await;
+            result.expect("RDTSC");
+        }
+    }
+    let published_now = guest.thread_state().sigalrm_blocked_published;
+    assert_eq!(
+        published_now,
+        if handled { virtual_blocked } else { published },
+        "the thread's published bit follows what it sent"
+    );
+    StopOutcome {
+        lone_slice_end: guest.thread_state().lone_slice_end,
+        steps: guest.steps.into_inner().unwrap(),
+        timers: guest.inner.timers,
+    }
+}
+
+/// The SIGALRM states of a stop in guest code, and the SIGALRM steps each
+/// takes: a thread whose process handles SIGALRM, with a virtual bit that
+/// changed since it last published one (either way), queries and publishes
+/// it; with the bit unchanged it queries and sends nothing; a thread with no
+/// handler published asks the runtime nothing.
+fn sigalrm_stop_cases() -> [(bool, bool, bool, Vec<TimerStopStep>); 4] {
+    use TimerStopStep::Publish;
+    use TimerStopStep::Query;
+    [
+        (true, false, true, vec![Query, Publish(true)]),
+        (true, true, false, vec![Query, Publish(false)]),
+        (true, true, true, vec![Query]),
+        (false, false, true, vec![]),
+    ]
+}
+
+fn is_sigalrm_step(step: &TimerStopStep) -> bool {
+    matches!(step, TimerStopStep::Query | TimerStopStep::Publish(_))
+}
+
+/// Runs `stop` in every SIGALRM state (`sigalrm_stop_cases`) and checks that
+/// it takes exactly that state's SIGALRM steps, all before its first turn
+/// request. Returns each state's outcome, with whether the state publishes.
+async fn sigalrm_comes_first(stop: GuestCodeStop) -> Vec<(bool, StopOutcome)> {
+    let mut outcomes = Vec::new();
+    for (handled, published, virtual_blocked, expected) in sigalrm_stop_cases() {
+        let outcome = guest_code_stop_steps(stop, handled, published, virtual_blocked).await;
+        let steps = &outcome.steps;
+        let case = format!(
+            "{stop:?} handled={handled} published={published} virtual={virtual_blocked}: {steps:?}"
+        );
+        let sigalrm: Vec<&TimerStopStep> =
+            steps.iter().filter(|step| is_sigalrm_step(step)).collect();
+        assert_eq!(sigalrm, expected.iter().collect::<Vec<_>>(), "{case}");
+        if let Some(turn) = steps.iter().position(|step| *step == TimerStopStep::Turn) {
+            assert!(
+                !steps[turn..].iter().any(is_sigalrm_step),
+                "every SIGALRM step comes before the first turn request: {case}"
+            );
+        }
+        let publishes = expected
+            .iter()
+            .any(|step| matches!(step, TimerStopStep::Publish(_)));
+        outcomes.push((publishes, outcome));
+    }
+    outcomes
+}
+
+// A timer event that ends the slice (`Detcore::handle_timer_event`'s second
+// path) publishes a changed SIGALRM bit before the pre-hook
+// (`take_timer_event`) ends the slice with its turn request, so the
+// scheduler's blocked bit is current when that request commits; an unchanged
+// bit sends nothing, and a thread with no handler published queries nothing
+// (`Detcore::begin_guest_code_stop`).
+#[tokio::test]
+async fn a_timer_event_publishes_a_changed_sigalrm_bit_before_its_pre_hook() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for (_, outcome) in sigalrm_comes_first(GuestCodeStop::Timer).await {
+            assert!(
+                outcome.steps.contains(&TimerStopStep::Turn),
+                "the pre-hook ends the slice with a turn request: {:?}",
+                outcome.steps
+            );
+        }
+    })
+    .await
+    .expect("bounded timer events");
+}
+
+// The lone backstop's timer event (`Detcore::handle_timer_event`'s first
+// path: a lone slice end ahead of the clock) makes the same SIGALRM stop and
+// files no turn request. Without a publication the thread still runs alone,
+// and the backstop is armed again (`arm_lone_backstop`). A publication is a
+// request whose reply carries no lone grant, so the thread stops skipping
+// (`send_and_update_time`): the precise timer for its end at branch 1,010
+// replaces the backstop (`stop_skipping_lone_slice_end`).
+#[tokio::test]
+async fn a_lone_backstop_timer_event_publishes_a_changed_sigalrm_bit() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for (publishes, outcome) in sigalrm_comes_first(GuestCodeStop::LoneBackstop).await {
+            assert!(
+                !outcome.steps.contains(&TimerStopStep::Turn),
+                "no slice ends at the backstop: {:?}",
+                outcome.steps
+            );
+            let (rcbs, lone_slice_end) = if publishes {
+                (1_000, None)
+            } else {
+                (crate::LONE_BACKSTOP_RCBS.max(1_000), Some(1_010))
+            };
+            assert!(
+                matches!(
+                    outcome.timers.as_slice(),
+                    [reverie::TimerSchedule::Rcbs(armed)] if *armed == rcbs
+                ),
+                "one timer, for {rcbs} RCBs (publishes: {publishes})"
+            );
+            assert_eq!(outcome.lone_slice_end, lone_slice_end);
+        }
+    })
+    .await
+    .expect("bounded lone timer events");
+}
+
+// A trapped CPUID or RDTSC makes the same SIGALRM stop before its pre-hook
+// (`Detcore::handle_cpuid_event`, `Detcore::handle_rdtsc_event`).
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_trapped_cpuid_or_rdtsc_publishes_a_changed_sigalrm_bit_first() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        sigalrm_comes_first(GuestCodeStop::Cpuid).await;
+        sigalrm_comes_first(GuestCodeStop::Rdtsc).await;
+    })
+    .await
+    .expect("bounded trapped instructions");
+}
