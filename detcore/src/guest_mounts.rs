@@ -272,6 +272,18 @@ pub enum MountOp {
         /// The whole flags argument.
         flags: u64,
     },
+    /// Appended last, so the earlier variants keep their wire tags. A
+    /// `clone(2)`/`clone3(2)` with CLONE_NEWNS that the kernel has made: the
+    /// child starts in the model's copy of the caller's namespace, as after
+    /// an unshare (Linux makes both with `copy_mnt_ns`). It is committed
+    /// right after the clone, against the child's table read back then,
+    /// before the child runs.
+    CloneMountNs {
+        /// The clone's flags.
+        flags: u64,
+        /// The child's Detcore thread ID.
+        child: i32,
+    },
 }
 
 impl MountOp {
@@ -282,6 +294,7 @@ impl MountOp {
             Self::Umount { .. } => "umount2",
             Self::PivotRoot { .. } => "pivot_root",
             Self::UnshareMountNs { .. } => "unshare",
+            Self::CloneMountNs { .. } => "clone",
         }
     }
 
@@ -299,6 +312,9 @@ impl MountOp {
             Self::Umount { flags, .. } => format!("umount2(flags={flags:#x})"),
             Self::PivotRoot { .. } => "pivot_root".to_owned(),
             Self::UnshareMountNs { flags } => format!("unshare(flags={flags:#x})"),
+            Self::CloneMountNs { flags, child } => {
+                format!("clone(flags={flags:#x}) of child {child}")
+            }
         }
     }
 }
@@ -381,6 +397,11 @@ pub fn request_of(op: &MountOp, caller_user_ns: nsm::NsId) -> nsm::Request {
             flags: *flags,
             caller_user_ns,
             via: nsm::NsVia::Unshare,
+        }),
+        MountOp::CloneMountNs { flags, .. } => nsm::Request::NewNs(nsm::NewNsRequest {
+            flags: *flags,
+            caller_user_ns,
+            via: nsm::NsVia::Clone,
         }),
     }
 }
@@ -825,6 +846,12 @@ pub(crate) struct GuestMountState {
     /// Whether each task held CAP_SYS_ADMIN in its effective set when its
     /// current transition started (`MountRpc::Prepare`).
     cap_sys_admin: BTreeMap<nsm::TaskKey, bool>,
+    /// Tasks a clone with CLONE_NEWNS put in a namespace the model has not
+    /// made (yet): the parent commits the copy right after the clone
+    /// (`MountOp::CloneMountNs`), and a clone it could not follow leaves its
+    /// child, and that child's own children, here, with their mount-family
+    /// calls refused by name.
+    pending_clones: std::collections::BTreeSet<nsm::TaskKey>,
     /// The static view's mount-point prefix rewrites
     /// (`StaticView::mountpoint_rewrites`), kept from the first seed.
     mountpoint_rewrites: Vec<(Vec<u8>, Vec<u8>)>,
@@ -988,7 +1015,7 @@ impl GuestMountState {
                 self.prepare(task, kernel_ns)
             }
             MountRpc::Seed { table, now } => {
-                match self.seed(task, &table, now, numbering, devices, view) {
+                match self.seed(&table, now, numbering, devices, view) {
                     Ok(()) => MountReply::Seeded,
                     Err(detail) => MountReply::Diverged { detail },
                 }
@@ -1027,6 +1054,14 @@ impl GuestMountState {
     /// is refused by name here, before any reading: a seed or a check
     /// against the model needs the namespace listed from its root.
     fn prepare(&mut self, task: DetTid, kernel_ns: u64) -> MountReply {
+        if self.pending_clones.contains(&Self::task_key(task)) {
+            return MountReply::Refuse {
+                errno: libc::EPERM,
+                reason: "the clone that made the caller's mount namespace could not be modeled"
+                    .to_owned(),
+                unsupported: true,
+            };
+        }
         let refuse_unplaced = || MountReply::Refuse {
             errno: libc::EPERM,
             reason: "the caller changed its root with chroot to a place the mount model does \
@@ -1038,6 +1073,18 @@ impl GuestMountState {
             let key = Self::task_key(task);
             if self.chrooted.contains(&key) || self.roots.contains_key(&key) {
                 return refuse_unplaced();
+            }
+            // The first namespace the model meets is the launch namespace,
+            // seeded from the kernel; the model makes every later one itself,
+            // so a namespace it does not know came from a call it did not see.
+            if self.default_ns.is_some() {
+                return MountReply::Refuse {
+                    errno: libc::EPERM,
+                    reason: "the caller's mount namespace was made by a call the mount model did \
+                             not see"
+                        .to_owned(),
+                    unsupported: true,
+                };
             }
             return MountReply::Prepared {
                 needs_seed: true,
@@ -1105,14 +1152,22 @@ impl GuestMountState {
     }
 
     /// A clone (from Detcore's clone bookkeeping): `child` starts in
-    /// `parent`'s mount namespace. A child with `CLONE_NEWNS` is placed by
-    /// its first mount-family call (`Prepare`, by the kernel's namespace
-    /// ID); until then it is shown its parent's (open problem: seed it at
-    /// its first stop). Nothing is recorded for a parent in the launch
+    /// `parent`'s mount namespace. A child with `CLONE_NEWNS` starts in the
+    /// copy the parent committed right after the clone, before this
+    /// registration (`MountOp::CloneMountNs`), or, when it could not, waits
+    /// in `pending_clones`. Nothing is recorded for a parent in the launch
     /// namespace, or before the model exists.
     pub(crate) fn fork(&mut self, parent: DetTid, child: DetTid, new_mount_ns: bool) {
         if self.chrooted.contains(&Self::task_key(parent)) {
             self.chrooted.insert(Self::task_key(child));
+        }
+        // A child in a new mount namespace is placed by the clone's commit,
+        // which the parent makes before it registers the child
+        // (`MountOp::CloneMountNs`). One it did not place, and a child of a
+        // task left unplaced, waits in `pending_clones`.
+        let placed = self.model.task_mount_ns(Self::task_key(child)).is_some();
+        if (new_mount_ns && !placed) || self.pending_clones.contains(&Self::task_key(parent)) {
+            self.pending_clones.insert(Self::task_key(child));
         }
         // A child starts with its parent's root (shared under CLONE_FS, a
         // copy otherwise; a later chroot by either is the sender's own).
@@ -1133,13 +1188,13 @@ impl GuestMountState {
         self.chrooted.remove(&Self::task_key(task));
         self.roots.remove(&Self::task_key(task));
         self.cap_sys_admin.remove(&Self::task_key(task));
+        self.pending_clones.remove(&Self::task_key(task));
     }
 
     /// Seed the caller's namespace (step C of the brief): every mount of the
     /// read-back, the ones the static container table hides never shown.
     fn seed(
         &mut self,
-        task: DetTid,
         table: &KernelTable,
         now: (i64, i32),
         numbering: &mut dyn MountNumbering,
@@ -1149,26 +1204,25 @@ impl GuestMountState {
         if self.ns_by_kernel.contains_key(&table.ns_id) {
             return Ok(());
         }
-        // Whether this is the launch namespace: it holds the static table's
-        // rows (classic IDs are the kernel's in the namespace the table was
-        // read from). Another namespace met first (a clone with CLONE_NEWNS
-        // before any mount call) shows nothing the static rule does not.
-        let is_launch = match &view.shown {
-            Some(rows) => table
-                .mounts
-                .iter()
-                .any(|m| rows.contains_key(&u64::from(m.classic_id))),
-            None => self.default_ns.is_none(),
-        };
+        // Only the launch namespace is seeded: the first one the model meets,
+        // by Detcore's own record. Every other namespace is the model's copy,
+        // made by the unshare or clone that made it (`MountOp::UnshareMountNs`,
+        // `MountOp::CloneMountNs`), and a task in a namespace the model did not
+        // make is refused by name before any reading (`prepare`). Mount IDs
+        // cannot decide it: classic IDs are host-global and reused, so whether
+        // a namespace held a static row's ID would depend on the host.
+        if self.default_ns.is_some() {
+            return Err(
+                "a second mount namespace to seed: the model seeds only the launch namespace"
+                    .to_owned(),
+            );
+        }
         let shown_row = |m: &KernelMount| -> Option<&ShownRow> {
-            if !is_launch {
-                return None;
-            }
             view.shown
                 .as_ref()
                 .and_then(|rows| rows.get(&u64::from(m.classic_id)))
         };
-        let shows = |m: &KernelMount| is_launch && view.shows(u64::from(m.classic_id), m);
+        let shows = |m: &KernelMount| view.shows(u64::from(m.classic_id), m);
         // The mounts copied in when the container's namespace was created
         // are locked to their parents (`lock_mnt_tree`); the mounts Hermit
         // installed afterwards are not. Unique IDs only grow, and every
@@ -1217,9 +1271,7 @@ impl GuestMountState {
                 );
             }
             sb_owned.entry(raw_dev).or_insert_with(|| {
-                is_launch
-                    && m.unique_id > copies_end
-                    && CONTAINER_OWNED_FS.contains(&m.fs_type.as_slice())
+                m.unique_id > copies_end && CONTAINER_OWNED_FS.contains(&m.fs_type.as_slice())
             });
         }
         let user_ns = match self.user_ns {
@@ -1307,11 +1359,8 @@ impl GuestMountState {
             self.root_parent.insert(ns, number);
         }
         self.ns_by_kernel.insert(table.ns_id, ns);
-        if is_launch && self.default_ns.is_none() {
-            self.default_ns = Some(ns);
-        } else {
-            self.model.register_task(Self::task_key(task), ns);
-        }
+        // The launch namespace: every task the model has not placed elsewhere.
+        self.default_ns = Some(ns);
         // Only presented facts: how many host mounts the namespace holds is
         // the host's business and changes between runs.
         crate::detlog!(
@@ -1573,7 +1622,9 @@ impl GuestMountState {
         if self.moved_root(task, ns).is_some()
             && matches!(
                 op,
-                MountOp::PivotRoot { .. } | MountOp::UnshareMountNs { .. }
+                MountOp::PivotRoot { .. }
+                    | MountOp::UnshareMountNs { .. }
+                    | MountOp::CloneMountNs { .. }
             )
         {
             return refuse(
@@ -1628,7 +1679,32 @@ impl GuestMountState {
         let (Some(ns), Some(user_ns)) = (self.ns_of(task), self.user_ns) else {
             return diverged("the caller's mount namespace is not modeled".to_owned());
         };
-        let new_ns = matches!(op, MountOp::UnshareMountNs { .. });
+        let new_ns = matches!(
+            op,
+            MountOp::UnshareMountNs { .. } | MountOp::CloneMountNs { .. }
+        );
+        // The task the new namespace holds: the caller after an unshare, the
+        // child after a clone.
+        let member = match op {
+            MountOp::CloneMountNs { child, .. } => DetTid::from_raw(*child),
+            _ => task,
+        };
+        // A clone by a caller whose root chroot moved is not followed: the
+        // child's root would be that root's copy in the new namespace, which
+        // `roots` does not hold. The child keeps the parent's root entry, which
+        // is on a mount of another namespace, so the child's mount-family calls
+        // are refused by name (`prepare`).
+        if matches!(op, MountOp::CloneMountNs { .. })
+            && (self.moved_root(task, ns).is_some() || !self.root_placed(task, ns))
+        {
+            return MountReply::Refuse {
+                errno: libc::EPERM,
+                reason: "a clone with CLONE_NEWNS from a caller whose root chroot moved is not \
+                         modeled yet"
+                    .to_owned(),
+                unsupported: true,
+            };
+        }
         let outcome = match self.rebased_on_namespace_root(task, ns, &outcome.table) {
             Ok(std::borrow::Cow::Borrowed(_)) => outcome,
             Ok(std::borrow::Cow::Owned(table)) => Outcome {
@@ -1801,9 +1877,10 @@ impl GuestMountState {
             {
                 self.root_parent.insert(new_ns, number);
             }
-            if self.model.task_mount_ns(Self::task_key(task)) != Some(new_ns) {
-                self.model.register_task(Self::task_key(task), new_ns);
+            if self.model.task_mount_ns(Self::task_key(member)) != Some(new_ns) {
+                self.model.register_task(Self::task_key(member), new_ns);
             }
+            self.pending_clones.remove(&Self::task_key(member));
         }
         let mut removed_shown = 0usize;
         for removed in &committed.removed {
@@ -2230,6 +2307,135 @@ mod tests {
                 MountReply::Admit { .. } if !refused => {}
                 other => panic!("cap_sys_admin={cap_sys_admin}: got {other:?}"),
             }
+        }
+    }
+
+    /// A clone with CLONE_NEWNS (review W3, cause b): the parent commits the
+    /// model's copy of its namespace before the child is registered, so the
+    /// child is shown its copies of the shown mounts from the start, a copy
+    /// in the same user namespace is not locked (its unmount is admitted),
+    /// and a child whose clone was not committed is refused by name.
+    #[test]
+    fn a_clone_with_clone_newns_starts_in_the_models_copy() {
+        let view = shown_view(&[10, 11]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let parent = DetTid::from_raw(3);
+        let child = DetTid::from_raw(5);
+        let unplaced = DetTid::from_raw(6);
+        let mut state = GuestMountState::default();
+        let handle = |state: &mut GuestMountState, task: DetTid, rpc: MountRpc| {
+            state.handle(task, rpc, &mut Pool(0), &mut Devs(0), &view, &presentation)
+        };
+        let seed = KernelTable {
+            ns_id: 77,
+            // The hidden host copy (locked: copied in when the container's
+            // namespace was made) before the mount Hermit installed after it.
+            mounts: vec![
+                km(100, 99, 10, "/", 1),
+                km(101, 100, 12, "/data", 3),
+                km(102, 100, 11, "/tmp/w", 2),
+            ],
+        };
+        assert_eq!(
+            handle(
+                &mut state,
+                parent,
+                MountRpc::Seed {
+                    table: seed,
+                    now: (0, 0)
+                }
+            ),
+            MountReply::Seeded
+        );
+        handle(
+            &mut state,
+            parent,
+            MountRpc::Prepare {
+                kernel_ns: 77,
+                cap_sys_admin: true,
+            },
+        );
+        let flags = (libc::CLONE_NEWNS | libc::SIGCHLD) as u64;
+        let copies = KernelTable {
+            ns_id: 88,
+            mounts: vec![
+                km(200, 199, 20, "/", 1),
+                km(201, 200, 22, "/data", 3),
+                km(202, 200, 21, "/tmp/w", 2),
+            ],
+        };
+        match handle(
+            &mut state,
+            parent,
+            MountRpc::Commit {
+                op: MountOp::CloneMountNs {
+                    flags,
+                    child: child.as_raw(),
+                },
+                facts: Vec::new(),
+                outcome: Outcome {
+                    result: Ok(5),
+                    table: copies,
+                },
+                now: (0, 0),
+            },
+        ) {
+            MountReply::Committed { summary, .. } => {
+                assert!(summary.contains("created 2 shown"), "{summary}");
+                assert!(summary.contains("new mount namespace"), "{summary}");
+            }
+            other => panic!("expected a commit, got {other:?}"),
+        }
+        // Detcore registers the child after the commit; it is placed.
+        state.fork(parent, child, true);
+        state.fork(parent, unplaced, true);
+        let text = String::from_utf8(state.render(child, false).expect("rendered")).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains(" /tmp/w "), "{text}");
+        assert!(!text.contains("/data"), "{text}");
+        assert_eq!(
+            handle(
+                &mut state,
+                child,
+                MountRpc::Prepare {
+                    kernel_ns: 88,
+                    cap_sys_admin: true,
+                }
+            ),
+            MountReply::Prepared {
+                needs_seed: false,
+                list_from: None,
+            }
+        );
+        let umount = MountRpc::Decide {
+            op: MountOp::Umount {
+                target: b"/tmp/w".to_vec(),
+                flags: 0,
+            },
+            facts: vec![Ok(WireFact {
+                kernel_mount_id: 202,
+                path: b"/".to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: true,
+                final_is_symlink: false,
+            })],
+        };
+        match handle(&mut state, child, umount) {
+            MountReply::Admit { .. } => {}
+            other => panic!("the copy's unmount should be admitted, got {other:?}"),
+        }
+        match handle(
+            &mut state,
+            unplaced,
+            MountRpc::Prepare {
+                kernel_ns: 99,
+                cap_sys_admin: true,
+            },
+        ) {
+            MountReply::Refuse {
+                unsupported: true, ..
+            } => {}
+            other => panic!("an unplaced clone child should be refused by name, got {other:?}"),
         }
     }
 
