@@ -1829,7 +1829,11 @@ mod event_tests {
             (0x8000_0000, Err(Errno::EINVAL)), // CLONE_IO
             (1 << 32, Err(Errno::EINVAL)),     // above every clone flag unshare takes
             (0x1000_0001, Err(Errno::EINVAL)), // CLONE_NEWUSER and bit 0
-            (0x0002_0000, Err(Errno::EPERM)),  // CLONE_NEWNS
+            // CLONE_NEWNS with bit 0: validated before the mount model is
+            // consulted or anything is injected. (CLONE_NEWNS alone is no
+            // longer refused: the mount model performs it, which this event
+            // guest cannot; the e2e and L2 runs cover it.)
+            (0x0002_0001, Err(Errno::EINVAL)),
             (0x1000_0000, Err(Errno::EPERM)),  // CLONE_NEWUSER
             (0x0010_0000, Err(Errno::EPERM)),  // UNSHARE_EMPTY_MNTNS
         ] {

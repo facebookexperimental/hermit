@@ -483,6 +483,12 @@ mod tests {
         // in a `SharedOpenFile` model, so a build at 64 and this one refuse
         // each other. after(64); digest computed at this head.
         (65, "00de14fceff36d40", "878bf500cb907b38"),
+        // Adds `GuestMounts` (the guest-mount model's requests and answers)
+        // and `MarkPivotedRoot` to the global RPC (plan
+        // 2026-11-19-hermit-guest-mounts, steps M1 and M4b). A build at 65
+        // and this one refuse each other. after(65); digest computed at this
+        // head.
+        (66, "f55f4b4393897251", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

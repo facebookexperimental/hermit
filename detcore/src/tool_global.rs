@@ -9008,7 +9008,7 @@ pub enum SignalScope {
 /// model's open file description: with metadata virtualization off, a
 /// scheduler-managed pipe end keeps its host identity for the reopen check.
 /// 65 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 65;
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 66;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
