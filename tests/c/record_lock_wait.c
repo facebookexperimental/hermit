@@ -6,7 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// record_lock_wait.c DIR: waiting record locks (fcntl F_SETLKW) under
+// record_lock_wait.c DIR [CASES]: waiting record locks (fcntl F_SETLKW) under
 // contention, on a file in DIR. Each case prints one line, the same on Linux
 // whatever the timing:
 //  1. A child waits on a write lock its parent holds; the parent releases it
@@ -34,6 +34,7 @@
 // 10. A SIGUSR1 its parent sends, whose handler lacks SA_RESTART, ends a
 //     wait when it is sent, not at a later retry: the call returns within
 //     50 ms of the send (CLOCK_MONOTONIC is one clock for both processes).
+// With CASES, only the first CASES cases run.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -454,16 +455,28 @@ int main(int argc, char** argv) {
   int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
   must(fd >= 0, "create");
   close(fd);
-  holder_releases();
-  holder_exits();
-  signal_during_wait(0);
-  signal_during_wait(1);
-  holder_killed(SIGTERM, 5);
-  holder_killed(SIGKILL, 6);
-  sigchld_during_wait(0);
-  sigchld_during_wait(1);
-  timer_ends_wait_at_expiry();
-  sent_signal_ends_wait();
+  /* An optional second argument runs only the first that many cases. */
+  int cases = argc > 2 ? atoi(argv[2]) : 10;
+  if (cases >= 1)
+    holder_releases();
+  if (cases >= 2)
+    holder_exits();
+  if (cases >= 3)
+    signal_during_wait(0);
+  if (cases >= 4)
+    signal_during_wait(1);
+  if (cases >= 5)
+    holder_killed(SIGTERM, 5);
+  if (cases >= 6)
+    holder_killed(SIGKILL, 6);
+  if (cases >= 7)
+    sigchld_during_wait(0);
+  if (cases >= 8)
+    sigchld_during_wait(1);
+  if (cases >= 9)
+    timer_ends_wait_at_expiry();
+  if (cases >= 10)
+    sent_signal_ends_wait();
   unlink(path);
   printf("done\n");
   return 0;

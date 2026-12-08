@@ -16794,7 +16794,18 @@ impl<T: RecordOrReplay> Detcore<T> {
                     _ => None,
                 };
                 let baseline = self.lock_baseline(guest, fd, class);
-                let result = self.record_or_replay(guest, call).await?;
+                // A waiting record lock waits as it does where the kernel
+                // keeps the record (`Self::wait_for_record_lock`): forwarded,
+                // it would wait in the backend while this thread holds its
+                // turn, and the holder, which the scheduler runs, could never
+                // release the lock (S2 on KVM stopped so, with a podman
+                // process in the backend's lock wait).
+                let result = match call.cmd() {
+                    F_SETLKW(_) | F_SETLKW64(_) if self.cfg.sequentialize_threads => {
+                        self.wait_for_record_lock(guest, call).await?
+                    }
+                    _ => self.record_or_replay(guest, call).await?,
+                };
                 Box::pin(self.refresh_description_locks(guest, fd, LockCall::Fcntl, baseline))
                     .await?;
                 if class == Some("POSIX") {
