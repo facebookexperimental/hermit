@@ -16,8 +16,12 @@
 //!   `audited`): the inputs, the Hermit binary's digest and the source
 //!   revision its build embedded, and the result;
 //! - `listing.json`, the output listing (`hermit-output-listing/v1`): one
-//!   entry per path the guest could write (`/tmp`, `/outbox` and each tmpfs
-//!   `--mount`), captured after the guest exits and before teardown;
+//!   entry per path the guest could write, captured after the guest exits and
+//!   before teardown. The guest's root is the run's overlay over the image
+//!   tree, writable everywhere but `/proc` and `/dev`, so that is every path
+//!   of the root but those two: the image's files as the run left them, the
+//!   guest's writes included and its deletions absent (`/tmp`, `/outbox` and
+//!   each tmpfs `--mount` among them);
 //! - `execution.json` (`hermit-step-execution/v1`): the facts about this one
 //!   execution that are not part of the step, such as its start time and the
 //!   host's capabilities;

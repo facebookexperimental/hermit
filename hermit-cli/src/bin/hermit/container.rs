@@ -681,6 +681,9 @@ pub(super) struct IdentityGuard {
     /// The guest path of the placeholder directory the plan mounts
     /// ([`DIRECTORY_PLACEHOLDER`]), if it mounts one.
     directory_placeholder: Option<PathBuf>,
+    /// An image root's per-run writable layer, held until the run's
+    /// container is gone and then removed ([`ImageOverlay`]).
+    pub(super) image_overlay: Option<ImageOverlay>,
 }
 
 /// One mount of the container's mount plan.
@@ -766,6 +769,7 @@ impl IdentityGuard {
             host_rows: Vec::new(),
             plan: MountPlan::Unrecorded,
             directory_placeholder: None,
+            image_overlay: None,
         }
     }
 
@@ -1047,6 +1051,16 @@ impl IdentityGuard {
                     })
                     .map(|row| row.raw_mount_id)
                     .collect();
+                let mut current = current;
+                // AUTONOMOUS-BOT-IMPLEMENTED
+                // TODO-HUMAN-REVIEW(nested-containers-M3): the overlay root's
+                // row as presented: its superblock options name the run's
+                // layers by host path.
+                if self.image_overlay.is_some() {
+                    for row in current.iter_mut().filter(|row| row.is_image_overlay_root()) {
+                        row.present_as_image_overlay_root();
+                    }
+                }
                 (current, installed, placeholder, fresh)
             }
         };
@@ -1817,6 +1831,7 @@ pub(super) fn identity_hardening_mounts_on(
             host_rows: Vec::new(),
             plan: MountPlan::Unrecorded,
             directory_placeholder: None,
+            image_overlay: None,
         },
     ))
 }
@@ -2133,6 +2148,198 @@ pub(super) struct ImageContainerOpts<'a> {
     /// Caller `--mount`s, already retargeted to their pre-chroot paths
     /// inside the rootfs.
     pub mounts: &'a [Mount],
+    /// The run's writable layer: with one, the guest's root is an overlay
+    /// whose lower layer is the cached tree ([`ImageOverlay`]); without one,
+    /// the cached tree itself, bound read-only.
+    pub overlay: Option<ImageOverlay>,
+}
+
+/// The name of a run's overlay directory beside the cached tree begins with
+/// this, then the making process's PID and `-` ([`ImageOverlay::create`]).
+const OVERLAY_RUN_PREFIX: &str = ".overlay-run-";
+
+/// The per-run writable layer of an image root: the fresh upper and work
+/// directories of an overlay whose read-only lower layer is the cached image
+/// tree, so that a guest's writes to `/` succeed, land in this run's layer
+/// alone, and are gone when the run is: the per-run overlay of
+/// `docs/OCI_RUNTIME_DESIGN.md` ("Per-run rootfs and mounts"), step M3 of the
+/// guest-mounts design (`ai_docs/plans/2026-11-19-hermit-guest-mounts.md`,
+/// section 2.3, in dev-hermit). The cache is never written: overlayfs never
+/// modifies a lower layer, and the guest cannot reach the cached tree under
+/// the overlay that covers it.
+///
+/// The directories are made beside the cached tree, on its filesystem, so
+/// that every layer is on one filesystem, where overlayfs keeps a file's
+/// `st_ino` across a copy-up and gives every file the overlay's `st_dev`
+/// (`Documentation/filesystems/overlayfs.rst`, "Inode properties"). With the
+/// layers on two filesystems and `xino` off, a guest's first write to an
+/// image file would move its inode number. They are private to the run: a
+/// fresh random name, mode 0700, never shown to the guest
+/// ([`ContainerMount::present_as_image_overlay_root`](detcore_model::container_mounts::ContainerMount::present_as_image_overlay_root)),
+/// and removed, with everything the guest wrote, by the process that made
+/// them once the run's container is gone (`Drop`).
+pub(super) struct ImageOverlay {
+    /// The run's directory, holding `upper` and `work`.
+    dir: PathBuf,
+    upper: PathBuf,
+    work: PathBuf,
+    /// The process that made the directory, the only one that removes it: a
+    /// forked container child that drops a copy of this guard is in the
+    /// guest's root, where the path names something else or nothing.
+    owner: u32,
+}
+
+impl ImageOverlay {
+    /// Fresh upper and work directories for one run over the cached tree
+    /// `rootfs`, in a new private directory beside it, named for this
+    /// process. Layers a process left there when it died before removing
+    /// them (killed, say) are removed first, as the materializer removes a
+    /// dead process's staging: a layer whose process still exists is left
+    /// alone.
+    pub(super) fn create(rootfs: &Path) -> Result<Self, Error> {
+        let parent = rootfs.parent().ok_or_else(|| {
+            anyhow!(
+                "the image tree {} has no parent directory to hold the run's overlay layers",
+                rootfs.display()
+            )
+        })?;
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(owner) = name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(OVERLAY_RUN_PREFIX))
+                    .and_then(|rest| rest.split_once('-'))
+                    .and_then(|(pid, _)| pid.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if !Path::new(&format!("/proc/{owner}")).exists()
+                    && let Err(error) = remove_overlay_layers(&entry.path())
+                {
+                    tracing::warn!(
+                        "[hermit] could not remove a dead run's overlay layers at {}: {error}",
+                        entry.path().display()
+                    );
+                }
+            }
+        }
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("{OVERLAY_RUN_PREFIX}{}-", std::process::id()))
+            .tempdir_in(parent)
+            .with_context(|| {
+                format!(
+                    "Failed to create the run's overlay layers beside the image tree in {}",
+                    parent.display()
+                )
+            })?
+            .keep();
+        let overlay = Self {
+            upper: dir.join("upper"),
+            work: dir.join("work"),
+            dir,
+            owner: std::process::id(),
+        };
+        for layer in [&overlay.upper, &overlay.work] {
+            fs::create_dir(layer).with_context(|| {
+                format!("Failed to create the overlay layer {}", layer.display())
+            })?;
+        }
+        Ok(overlay)
+    }
+
+    /// The overlay of the run's layers over the cached tree `rootfs`,
+    /// mounted on `rootfs` itself, so that every later mount of the image
+    /// container and its `chroot` find the merged tree at the paths they
+    /// name. `userxattr` keeps overlayfs's own attributes (`user.overlay.*`)
+    /// in the namespace a user namespace may write: without it Linux 7.1
+    /// mounts the overlay but falls back from its `redirect_dir` and `uuid`
+    /// features, logging that `userxattr` should be used (measured on this
+    /// host's kernel, 7.1.3, in a user namespace). Overlayfs hides those
+    /// attributes from the merged tree. `noatime`: an access time is host
+    /// clock that no guest sees (Detcore presents every atime as the epoch),
+    /// so the layer is not written for one. The layer paths go into the mount
+    /// data, where a comma, a colon or a backslash would be read as overlay
+    /// syntax: such a path is refused by name, not mounted as something else.
+    pub(super) fn mount(&self, rootfs: &Path) -> Result<Mount, Error> {
+        for (role, path) in [
+            ("image tree", rootfs),
+            ("overlay upper layer", self.upper.as_path()),
+            ("overlay work directory", self.work.as_path()),
+        ] {
+            if path
+                .as_os_str()
+                .as_bytes()
+                .iter()
+                .any(|byte| matches!(byte, b',' | b':' | b'\\' | b'\n'))
+            {
+                anyhow::bail!(
+                    "the {role} {} holds a comma, colon, backslash or newline, which overlayfs \
+                     mount options cannot carry; refusing the image run's writable root. Move \
+                     Hermit's cache (XDG_CACHE_HOME) to a plainer path.",
+                    path.display()
+                );
+            }
+        }
+        let data = format!(
+            "lowerdir={},upperdir={},workdir={},userxattr",
+            rootfs.display(),
+            self.upper.display(),
+            self.work.display()
+        );
+        Ok(Mount::new(rootfs)
+            .source("overlay")
+            .fstype("overlay")
+            .flags(MountFlags::MS_NOATIME)
+            .data(data))
+    }
+
+    /// The upper layer: everything the guest wrote, as overlayfs keeps it.
+    #[allow(dead_code)]
+    pub(super) fn upper(&self) -> &Path {
+        &self.upper
+    }
+}
+
+impl Drop for ImageOverlay {
+    fn drop(&mut self) {
+        if std::process::id() != self.owner {
+            return;
+        }
+        if let Err(error) = remove_overlay_layers(&self.dir) {
+            tracing::warn!(
+                "[hermit] could not remove the image run's overlay layers at {}: {error}",
+                self.dir.display()
+            );
+        }
+    }
+}
+
+/// Remove the run's overlay directory `dir` and everything in it. Overlayfs
+/// leaves its work directory's `work` subdirectory at mode 000, and a guest
+/// may leave a directory it may not write (a `chmod 555 /etc` copies `/etc`
+/// up so), so each directory is first made the owner's to list and change.
+/// Symbolic links are never followed: the walk reads types without following
+/// them, and only real directories are changed.
+fn remove_overlay_layers(dir: &Path) -> io::Result<()> {
+    fn open_up(dir: &Path) -> io::Result<()> {
+        let metadata = fs::symlink_metadata(dir)?;
+        if !metadata.file_type().is_dir() {
+            return Ok(());
+        }
+        if metadata.permissions().mode() & 0o700 != 0o700 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                open_up(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+    open_up(dir)?;
+    fs::remove_dir_all(dir)
 }
 
 pub(super) fn image_container(
@@ -2153,19 +2360,28 @@ pub(super) fn image_container(
         // As in `default_container`: stop host mount propagation.
         .mount(Mount::new("/").rprivate());
 
-    // The cache is a deterministic input, not a writable container layer. Bind
-    // it onto itself and remount it read-only so a guest cannot poison later
-    // runs or mutate run one underneath `--verify` run two. A fresh writable
-    // /tmp is mounted separately for ordinary scratch files.
+    // The cache is a deterministic input, not a writable container layer: a
+    // guest must not poison later runs or mutate run one underneath
+    // `--verify` run two. With the run's own layer (`ImageOverlay`), the
+    // guest's root is an overlay whose read-only lower layer is the cache and
+    // whose upper layer is fresh for this run, so the guest's writes to `/`
+    // succeed and stay in that layer. A fresh writable /tmp is mounted
+    // separately for ordinary scratch files either way.
     //
-    // Use Reverie's read-only bind rather than a hand-written
+    // Without one, the cache is bound onto itself read-only, with Reverie's
+    // read-only bind rather than a hand-written
     // `MS_BIND | MS_REMOUNT | MS_RDONLY`. When the cache lives on a filesystem
     // mounted `nosuid`, `nodev` or `noexec` outside this user namespace, the
     // kernel locks those flags on the copied mount and refuses (EPERM) any
     // remount that omits them. Reverie restates the source's locked flags in
     // its read-only remount; the hand-written remount did not, so every image
     // run failed at spawn under such a cache.
-    container.mount(Mount::bind(rootfs, rootfs).readonly());
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-M3): the per-run overlay root.
+    match &opts.overlay {
+        Some(overlay) => container.mount(overlay.mount(rootfs)?),
+        None => container.mount(Mount::bind(rootfs, rootfs).readonly()),
+    };
     container.mount(Mount::bind(tmpfs, rootfs.join("tmp")).rshared());
     // Caller work directories (--bind HOST:GUEST with --image): bound after
     // the read-only root so the guest can read/write its test workdir while
@@ -2272,6 +2488,9 @@ pub(super) fn image_container(
         identity_sources.add_private_tmp(tmpfs)?;
     }
     identity_sources.set_image_root();
+    // The run's layer lives as long as the guard, which outlives the run's
+    // container, and its root row is shown as the presented overlay root.
+    identity_sources.image_overlay = opts.overlay;
     identity_sources
         .set_directory_placeholder(placeholder.then(|| PathBuf::from(DIRECTORY_PLACEHOLDER)));
     Ok((container, identity_sources))
@@ -6933,6 +7152,7 @@ mod tests {
                         bind_kvm: false,
                         workdir_binds: &[],
                         mounts: &[],
+                        overlay: None,
                     },
                 )
                 .map_err(|error| error.to_string())?;
@@ -7004,6 +7224,7 @@ mod tests {
                         bind_kvm: false,
                         workdir_binds: &[],
                         mounts: &[],
+                        overlay: None,
                     },
                 )
                 .map_err(|error| error.to_string())?;
@@ -7018,6 +7239,143 @@ mod tests {
             (true, true, true),
             "image root (read-only, nosuid, nodev) flags inside the container"
         );
+    }
+
+    /// With its run's layer ([`ImageOverlay`]), an image root is a writable
+    /// overlay: the guest's writes to `/` succeed, a deletion hides a file of
+    /// the cached tree, and both land in the run's upper layer alone, never in
+    /// the cached tree; a second run over the same tree starts clean, and each
+    /// run's layer is removed with its guard, the work directory overlayfs
+    /// leaves at mode 000 included. Its root is an overlay mounted
+    /// `noatime`, with `userxattr`, whose superblock options the guest's
+    /// mount table does not show ([`IdentityGuard::container_mount_table_of`]).
+    #[test]
+    fn an_image_root_with_a_run_layer_is_a_fresh_writable_overlay() {
+        if crate::app::test_isolation::rerun_alone() {
+            return;
+        }
+        // In the container, as the guest: what it can write and read at `/`,
+        // and the root's mount flags.
+        fn write_root() -> Result<(bool, bool, String, bool), String> {
+            let wrote = fs::write("/etc/x", b"guest").is_ok();
+            let deleted = fs::remove_file("/etc/lower").is_ok();
+            let seen = fs::read_to_string("/etc/x").unwrap_or_default();
+            let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+            // SAFETY: the path is a valid NUL-terminated string and `stat` is a
+            // correctly sized out-parameter that is read only on success.
+            let rc = unsafe { libc::statvfs(c"/".as_ptr(), stat.as_mut_ptr()) };
+            if rc != 0 {
+                return Err(format!("statvfs /: {}", io::Error::last_os_error()));
+            }
+            // SAFETY: statvfs returned 0, so it initialized `stat`.
+            let flags = unsafe { stat.assume_init() }.f_flag;
+            let writable_noatime = flags & libc::ST_RDONLY == 0 && flags & libc::ST_NOATIME != 0;
+            Ok((
+                wrote && deleted,
+                writable_noatime,
+                seen,
+                Path::new("/etc/lower").exists(),
+            ))
+        }
+
+        let base = tempfile::tempdir().unwrap();
+        let cache = base.path().join("cache");
+        let rootfs = cache.join("rootfs");
+        for directory in ["proc", "tmp", "dev/pts", "etc"] {
+            fs::create_dir_all(rootfs.join(directory)).unwrap();
+        }
+        for node in crate::app::image::DEV_BIND_TARGETS {
+            File::create(rootfs.join("dev").join(node)).unwrap();
+        }
+        fs::write(rootfs.join("etc").join("lower"), b"image").unwrap();
+        let run = |rootfs: &Path| {
+            let tmpfs = tempfile::tempdir().unwrap();
+            let overlay = ImageOverlay::create(rootfs).unwrap();
+            let layer = overlay.dir.clone();
+            let upper = overlay.upper().to_path_buf();
+            let (mut container, identity) = image_container(
+                rootfs,
+                tmpfs.path(),
+                false,
+                None,
+                true,
+                true,
+                ImageContainerOpts {
+                    bind_kvm: false,
+                    workdir_binds: &[],
+                    mounts: &[],
+                    overlay: Some(overlay),
+                },
+            )
+            .unwrap();
+            let result = container
+                .checked_run(write_root)
+                .expect("run the image container")
+                .expect("the guest's view of its overlay root");
+            let upper_x = fs::read(upper.join("etc").join("x")).ok();
+            let whiteout = fs::symlink_metadata(upper.join("etc").join("lower"))
+                .ok()
+                .map(|metadata| (metadata.file_type().is_char_device(), metadata.rdev()));
+            assert!(layer.exists(), "the run's layer lives as long as its guard");
+            drop(identity);
+            assert!(!layer.exists(), "the run's layer is removed with its guard");
+            (result, upper_x, whiteout)
+        };
+        for attempt in ["first", "second"] {
+            let ((wrote, writable_noatime, seen, lower_seen), upper_x, whiteout) = run(&rootfs);
+            assert!(wrote, "{attempt} run: the guest's writes to / succeed");
+            assert!(
+                writable_noatime,
+                "{attempt} run: the root is writable, noatime"
+            );
+            assert_eq!(
+                seen, "guest",
+                "{attempt} run: the guest reads its write back"
+            );
+            assert!(!lower_seen, "{attempt} run: a deleted image file is gone");
+            assert_eq!(
+                upper_x.as_deref(),
+                Some(&b"guest"[..]),
+                "{attempt} run: the write is in the run's upper layer"
+            );
+            assert_eq!(
+                whiteout,
+                Some((true, 0)),
+                "{attempt} run: the deletion is a whiteout in the upper layer"
+            );
+            // The cached tree is untouched, so the next run starts clean.
+            assert!(
+                !rootfs.join("etc").join("x").exists(),
+                "{attempt} run wrote the cache"
+            );
+            assert_eq!(
+                fs::read(rootfs.join("etc").join("lower")).unwrap(),
+                b"image"
+            );
+        }
+        let left: Vec<_> = fs::read_dir(&cache)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            left,
+            vec![std::ffi::OsString::from("rootfs")],
+            "no run layer is left"
+        );
+    }
+
+    /// A layer path that overlayfs's mount options cannot carry is refused by
+    /// name, not mounted as something else.
+    #[test]
+    fn an_overlay_layer_path_with_option_syntax_is_refused() {
+        let base = tempfile::tempdir().unwrap();
+        let rootfs = base.path().join("a,b").join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let overlay = ImageOverlay::create(&rootfs).unwrap();
+        let error = overlay
+            .mount(&rootfs)
+            .expect_err("a comma in the path is refused");
+        assert!(format!("{error:#}").contains("overlayfs mount options cannot carry"));
     }
 
     /// ⚠️ RECORD MODE REACHES THE SAME POLICY BY A DIFFERENT CHANNEL, and for
@@ -7714,6 +8072,7 @@ mod tests {
             host_rows: Vec::new(),
             plan: MountPlan::Unrecorded,
             directory_placeholder: None,
+            image_overlay: None,
         };
 
         let rewrites = guard.mountinfo_root_rewrites().unwrap();
@@ -7754,6 +8113,7 @@ mod tests {
                 bind_kvm: false,
                 workdir_binds: &[],
                 mounts: &[],
+                overlay: None,
             },
         )
         .expect("construct image container with generated tmp");
@@ -7770,6 +8130,7 @@ mod tests {
                 bind_kvm: false,
                 workdir_binds: &[],
                 mounts: &[],
+                overlay: None,
             },
         )
         .expect("construct image container with user tmp");
@@ -7815,6 +8176,7 @@ mod tests {
             host_rows: Vec::new(),
             plan: MountPlan::Unrecorded,
             directory_placeholder: None,
+            image_overlay: None,
         };
 
         let error = guard.mountinfo_root_rewrites().unwrap_err().to_string();
