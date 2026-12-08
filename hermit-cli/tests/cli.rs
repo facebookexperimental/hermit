@@ -32416,6 +32416,65 @@ echo "exit=$?"
     );
 }
 
+/// dh-5zz8j8: a guest's `pivot_root(".", ".")` and lazy detach of the old
+/// root from the root it started with in its first mount namespace, which
+/// Hermit's own processes in the container share. Linux moves the root of
+/// every task on that root (`chroot_fs_refs`), so Hermit's moved onto the
+/// guest's new root, a tmpfs without the host's `/proc`, and the run failed
+/// inside Hermit (`HERMIT_INTERNAL_FAILURE`, ENOENT handling a timer
+/// signal). The call is refused by name instead. In a mount namespace of
+/// the guest's own, as crun makes one, the same sequence is followed (route
+/// 5 of [`hermits_covers_are_locked_for_the_guest_as_in_a_rootless_container`]).
+#[test]
+fn a_pivot_root_from_the_launch_root_is_refused_by_name_not_an_internal_failure() {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_hermit"))
+        .args([
+            "run",
+            "--strict",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--base-env=minimal",
+            "--mount",
+            &format!("type=tmpfs,target={}", directory.path().display()),
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"
+            d=$1; mkdir "$d/nr" && mount -t tmpfs none "$d/nr" && cd "$d/nr" || exit 1
+            sh -c 'cd /usr; while [ ! -e /flag ]; do :; done; echo after' &
+            python3 -c '
+import ctypes
+libc = ctypes.CDLL(None, use_errno=True)
+p = libc.syscall(155, b".", b".")
+print("pivot", 0 if p == 0 else ctypes.get_errno(), flush=True)
+print("detach", libc.umount2(b".", 2), flush=True)
+open("/flag", "w").close()
+'
+            wait
+            "#,
+            "guest",
+        ])
+        .arg(directory.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run hermit");
+    let err = stderr(&output);
+    assert!(!err.contains("HERMIT_INTERNAL_FAILURE"), "stderr:\n{err}");
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "stdout:\n{}\nstderr:\n{err}",
+        stdout(&output)
+    );
+    assert!(
+        err.contains(
+            "pivot_root from the root the guest started with in its first mount namespace"
+        ),
+        "the refusal names why; stderr:\n{err}"
+    );
+}
+
 /// A guest that removes a caller's covering tmpfs still meets the host's
 /// changes below the host mount it exposes. The outside (an `unshare -Urm`
 /// standing in for the host) mounts a tmpfs at `covered` with another at
