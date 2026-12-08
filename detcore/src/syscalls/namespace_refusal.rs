@@ -9,8 +9,8 @@
 //! Named refusals for the namespace and mount operations Detcore does not
 //! model yet.
 //!
-//! Until now `mount`, `umount2`, `pivot_root`, `setns`, `sethostname`,
-//! `setdomainname` and a namespace-creating `unshare` were answered with a
+//! Until now `mount`, `umount2`, `pivot_root`, `setns` and a
+//! namespace-creating `unshare` were answered with a
 //! bare `EPERM` and nothing told the user what had been refused (the
 //! 2026-12-04 isolation report, rows 1-5 and 11, stage S0; the 2026-11-19
 //! guest-mounts design, step M1). `docs/ARCHITECTURE.md` principle 6 says an
@@ -183,12 +183,7 @@ pub(crate) fn quote_operand(operand: Option<Result<Vec<u8>, Errno>>) -> String {
 pub(crate) fn is_named_namespace_refusal(sysno: Sysno) -> bool {
     matches!(
         sysno,
-        Sysno::mount
-            | Sysno::umount2
-            | Sysno::pivot_root
-            | Sysno::setns
-            | Sysno::sethostname
-            | Sysno::setdomainname
+        Sysno::mount | Sysno::umount2 | Sysno::pivot_root | Sysno::setns
     )
 }
 

@@ -140,6 +140,12 @@ impl UserNamespaces {
             && self.owners_may_differ.contains(&task[reader.len()])
     }
 
+    /// The number of the namespace `process` lives in, or `None` for the
+    /// container's.
+    pub fn innermost(&self, process: DetPid) -> Option<u64> {
+        self.chain(process).last().copied()
+    }
+
     fn chain(&self, process: DetPid) -> &[u64] {
         self.chains.get(&process).map_or(&[], Vec::as_slice)
     }

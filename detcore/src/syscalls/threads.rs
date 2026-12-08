@@ -2494,6 +2494,17 @@ impl<T: RecordOrReplay> Detcore<T> {
                 clone_family.child_tid(&guest.memory()),
             ),
         };
+        // After this task's unshare(CLONE_NEWPID) its children go to a PID
+        // namespace that is not its own: Linux refuses a thread there
+        // (`copy_process`: CLONE_THREAD with `pid_ns_for_children` not the
+        // active namespace) and a further new namespace (`copy_pid_ns`), both
+        // with EINVAL, before it creates anything
+        // (`scheduler::other_namespaces`).
+        if guest.thread_state().pid_for_children_unshared
+            && flags.intersects(CloneFlags::CLONE_THREAD | CloneFlags::CLONE_NEWPID)
+        {
+            return Err(Errno::EINVAL.into());
+        }
         let ctid = child_tid_clear_address(flags, child_tid);
         // Without sequentialized threads a sibling can run while this call
         // does, and rewrite the clone's arguments after they are read here or
@@ -5724,8 +5735,12 @@ impl<T: RecordOrReplay> Detcore<T> {
             return None;
         }
         // From a nested PID namespace the array names pids at several levels,
-        // which Detcore does not translate for this: refuse any such call.
-        if guest.thread_state().nested_pid_namespace {
+        // which Detcore does not translate for this: refuse any such call. So
+        // does one from a task whose unshare(CLONE_NEWPID) made a namespace
+        // for its children, whose entry 0 is the pid there.
+        if guest.thread_state().nested_pid_namespace
+            || guest.thread_state().pid_for_children_unshared
+        {
             return Some(Err(self
                 .refuse_nested_pid(
                     guest,

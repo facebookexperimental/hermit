@@ -6402,11 +6402,28 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     timer_slack_ns: pts.1.timer_slack_ns,
                     default_timer_slack_ns: pts.1.timer_slack_ns,
                     // A new process created with CLONE_NEWPID is the init of
-                    // a namespace below its creator's; everything else lives
-                    // in its creator's.
+                    // a namespace below its creator's, and one created after
+                    // its creator's unshare(CLONE_NEWPID) lives in the
+                    // namespace that made for its children; everything else
+                    // lives in its creator's.
                     nested_pid_namespace: pts.1.nested_pid_namespace
-                        || (clone_flags.contains(CloneFlags::CLONE_NEWPID)
+                        || ((clone_flags.contains(CloneFlags::CLONE_NEWPID)
+                            || pts.1.pid_for_children_unshared)
                             && !clone_flags.contains(CloneFlags::CLONE_THREAD)),
+                    // A new task's children namespace is its own: Linux
+                    // refuses a thread of a task whose differs (EINVAL).
+                    pid_for_children_unshared: false,
+                    // A task made with a namespace of its own, or by a task
+                    // whose links may differ, has links of the record's.
+                    namespaces_differ: pts.1.namespaces_differ
+                        || pts.1.pid_for_children_unshared
+                        || clone_flags.intersects(
+                            CloneFlags::CLONE_NEWUTS
+                                | CloneFlags::CLONE_NEWIPC
+                                | CloneFlags::CLONE_NEWPID
+                                | CloneFlags::CLONE_NEWCGROUP
+                                | CloneFlags::CLONE_NEWUSER,
+                        ),
                     // A new task starts in its creator's root, and with
                     // CLONE_FS keeps sharing it.
                     changed_root: if clone_flags.contains(CloneFlags::CLONE_FS) {
@@ -7953,16 +7970,6 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 {
                     Err(Error::Errno(Errno::ENOSYS))
                 }
-                // AUTONOMOUS-BOT-IMPLEMENTED
-                // TODO-HUMAN-REVIEW(#722): Deterministic EPERM for privileged
-                // system-administration syscalls (module load/unload, kexec, reboot,
-                // swap, raw I/O ports, root-mount pivot, host/domain name, tty
-                // hangup, disk quotas). The deterministic guest does not hold the
-                // capabilities these require against the host kernel, so a fixed
-                // -EPERM matches the unprivileged errno, never perturbs global host
-                // state, and is identical across --verify and record/replay. These
-                // are untyped (Syscall::Other) in the pinned Reverie, so dispatch on
-                // the Sysno before the typed match below.
                 // Namespace, mount, root-change and UTS-name operations Detcore
                 // does not model yet are refused BY NAME (the call, its decoded
                 // flags and path operands): the run stops under the default
@@ -7987,11 +7994,30 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 {
                     Err(Error::Errno(Errno::ENOSYS))
                 }
+                // AUTONOMOUS-BOT-IMPLEMENTED
+                // TODO-HUMAN-REVIEW(#722): Deterministic EPERM for privileged
+                // system-administration syscalls (module load/unload, kexec, reboot,
+                // swap, raw I/O ports, root-mount pivot, host/domain name, tty
+                // hangup, disk quotas). The deterministic guest does not hold the
+                // capabilities these require against the host kernel, so a fixed
+                // -EPERM matches the unprivileged errno, never perturbs global host
+                // state, and is identical across --verify and record/replay. These
+                // are untyped (Syscall::Other) in the pinned Reverie, so dispatch on
+                // the Sysno before the typed match below.
                 SyscallClassification::Determinized
                     if is_privileged_admin_refused_syscall(call.number()) =>
                 {
                     syscall_histogram::mark_refused::<T, _>(guest);
                     Err(Error::Errno(Errno::EPERM))
+                }
+                // The caller's UTS namespace's host and domain names: set by
+                // the kernel, recorded by Detcore per namespace
+                // (`syscalls::unshare_namespaces`). Untyped (Syscall::Other)
+                // in the pinned Reverie.
+                SyscallClassification::Determinized
+                    if matches!(call.number(), Sysno::sethostname | Sysno::setdomainname) =>
+                {
+                    self.handle_set_uts_name(guest, call).await
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
                 // TODO-HUMAN-REVIEW(PR-844): Enforce a deterministic boundary
@@ -8039,9 +8065,19 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // forwarded; one answer on every backend.
                 SyscallClassification::Determinized if call.number() == Sysno::unshare => {
                     let (_, args) = call.into_parts();
-                    match unshare_answer(args.arg0 as u64) {
+                    let flags = args.arg0 as u64;
+                    match unshare_answer(flags) {
                         UnshareAnswer::NoOp => Ok(0),
                         UnshareAnswer::Invalid => Err(Error::Errno(Errno::EINVAL)),
+                        // TEMPORARY (nested-containers lane, d2): a mask
+                        // without CLONE_NEWNS is decided, performed and
+                        // committed by `syscalls::unshare_namespaces` until
+                        // the mount model's arm routes every mask through
+                        // `decide_other_namespaces` and
+                        // `commit_other_namespaces`.
+                        UnshareAnswer::Refused if flags & libc::CLONE_NEWNS as u64 == 0 => {
+                            self.handle_unshare_without_mount(guest, call, flags).await
+                        }
                         // Refused by name (`syscalls::namespace_refusal`).
                         UnshareAnswer::Refused => {
                             self.refuse_namespace_operation(guest, call).await

@@ -1,0 +1,560 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+//! The UTS, IPC and cgroup namespaces each guest task lives in, the PID
+//! namespace `unshare(CLONE_NEWPID)` made for a task's children, and the
+//! identity Detcore shows for every namespace it records.
+//!
+//! Linux keeps a task's namespaces in its `nsproxy`, per task, not per
+//! process: a new task shares its creator's unless its `clone` asks for a new
+//! one of a kind (`copy_namespaces`), and `unshare` replaces the calling
+//! task's own (`unshare_nsproxy_namespaces`). The kernel beneath the backend
+//! holds the real namespaces (the guest's own call performs each change);
+//! this record keeps which task is in which, in Detcore's own numbering, so
+//! that what the guest sees of them is Detcore's and deterministic.
+//!
+//! **Identities.** Every namespace the record knows has a number: 0 for the
+//! container's own (the run's initial namespace of that kind), and for each
+//! namespace a guest makes, the next number of one run-wide sequence, in
+//! creation order, never reused. A namespace link shows it as Linux shows a
+//! namespace's inode (`ns_get_name`, fs/nsfs.c): the container's keep the
+//! fixed names Detcore always showed, and a guest-made one gets
+//! [`NAMESPACE_INODE_BASE`] plus its number, the numbers a kernel that had
+//! made no other namespace would hand out (`proc_alloc_inum` counts from
+//! `PROC_DYNAMIC_FIRST`, 0xF0000000, whose first two numbers the container's
+//! network and mount namespaces show). No host inode number reaches the
+//! guest.
+//!
+//! **PID namespaces.** A nested PID namespace is named by its init's DetPid,
+//! as in [`super::pid_namespaces`]. `unshare(CLONE_NEWPID)` does not move its
+//! caller: it makes a namespace for the caller's children, whose first child
+//! is its init, pid 1 there (`copy_pid_ns`, `alloc_pid`, kernel/pid.c), and
+//! whose later children join it. Until that first child exists the namespace
+//! has no init (Linux gives its `pid_for_children` link no target,
+//! `pidns_for_children_get`), so the record holds it as unborn and binds it
+//! to its init in the creator's clone turn ([`OtherNamespaces::children_of`],
+//! [`OtherNamespaces::bind_init`]).
+//!
+//! **Host names.** A UTS namespace starts with its creator's host and domain
+//! names (`clone_uts_ns`); `sethostname` and `setdomainname` change the
+//! caller's. The record keeps each change by namespace ([`UtsNames`]); the
+//! container's names are the ones its setup gives it, never recorded here.
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::types::DetPid;
+use crate::types::DetTid;
+
+/// The inode number a guest-made namespace numbered `n` shows is this plus
+/// `n` (module documentation): 4026531841 is the container's mount
+/// namespace's, the last fixed one Detcore shows.
+pub const NAMESPACE_INODE_BASE: u64 = 4_026_531_841;
+
+/// A namespace kind this record tracks, in the order Linux makes them in one
+/// call: the user namespace first (`unshare_userns`, `copy_creds`), then
+/// `create_new_namespaces`' order for the rest (uts, ipc, pid, cgroup).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize
+)]
+pub enum NamespaceKind {
+    /// `CLONE_NEWUSER`.
+    User,
+    /// `CLONE_NEWUTS`.
+    Uts,
+    /// `CLONE_NEWIPC`.
+    Ipc,
+    /// `CLONE_NEWPID`.
+    Pid,
+    /// `CLONE_NEWCGROUP`.
+    Cgroup,
+}
+
+impl NamespaceKind {
+    /// The kinds a `CLONE_NEW*` mask asks for, in creation order.
+    pub fn of_flags(flags: u64) -> Vec<NamespaceKind> {
+        [
+            (libc::CLONE_NEWUSER, NamespaceKind::User),
+            (libc::CLONE_NEWUTS, NamespaceKind::Uts),
+            (libc::CLONE_NEWIPC, NamespaceKind::Ipc),
+            (libc::CLONE_NEWPID, NamespaceKind::Pid),
+            (libc::CLONE_NEWCGROUP, NamespaceKind::Cgroup),
+        ]
+        .into_iter()
+        .filter(|(flag, _)| flags & *flag as u64 != 0)
+        .map(|(_, kind)| kind)
+        .collect()
+    }
+
+    /// The name Linux gives the kind's links (`proc_ns_operations::name`).
+    pub fn link_name(self) -> &'static str {
+        match self {
+            NamespaceKind::User => "user",
+            NamespaceKind::Uts => "uts",
+            NamespaceKind::Ipc => "ipc",
+            NamespaceKind::Pid => "pid",
+            NamespaceKind::Cgroup => "cgroup",
+        }
+    }
+
+    /// The inode number the container's own namespace of this kind shows,
+    /// the fixed `PROC_*_INIT_INO` (include/linux/proc_ns.h).
+    pub fn initial_inode(self) -> u64 {
+        match self {
+            NamespaceKind::User => 4_026_531_837,
+            NamespaceKind::Uts => 4_026_531_838,
+            NamespaceKind::Ipc => 4_026_531_839,
+            NamespaceKind::Pid => 4_026_531_836,
+            NamespaceKind::Cgroup => 4_026_531_835,
+        }
+    }
+
+    /// The inode number of this kind's namespace numbered `id` (module
+    /// documentation).
+    pub fn inode(self, id: u32) -> u64 {
+        if id == 0 {
+            self.initial_inode()
+        } else {
+            NAMESPACE_INODE_BASE + u64::from(id)
+        }
+    }
+}
+
+/// The namespace `unshare(CLONE_NEWPID)` made for a task's children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildrenPidNamespace {
+    /// Its number.
+    pub id: u32,
+    /// Its init, once the task's first child after the unshare exists.
+    pub init: Option<DetPid>,
+}
+
+/// The namespaces of one task that this record keeps. Every field is 0 (the
+/// container's) or `None` for a task that has made or entered none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskNamespaces {
+    /// Its UTS namespace.
+    pub uts: u32,
+    /// Its IPC namespace.
+    pub ipc: u32,
+    /// Its cgroup namespace.
+    pub cgroup: u32,
+    /// The PID namespace for its children, where an `unshare(CLONE_NEWPID)`
+    /// made it differ from the task's own.
+    pub pid_for_children: Option<ChildrenPidNamespace>,
+}
+
+/// Where a new process's PID namespace comes from, for its creator's clone
+/// turn ([`OtherNamespaces::children_of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildPidNamespace {
+    /// The creator's own namespace, or a new one of the clone's own
+    /// (`CLONE_NEWPID`): as before any unshare.
+    Creators,
+    /// The namespace the creator's `unshare(CLONE_NEWPID)` made, still
+    /// without an init: the new process is its init.
+    InitOf(u32),
+    /// That namespace, whose init is this.
+    Joins(DetPid),
+}
+
+/// A UTS namespace's host and domain names, as the guest last set them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UtsNames {
+    /// Set by `sethostname`, if it was.
+    pub hostname: Option<Vec<u8>>,
+    /// Set by `setdomainname`, if it was.
+    pub domainname: Option<Vec<u8>>,
+}
+
+/// The identity each namespace link of one task shows: the numbers
+/// [`NamespaceKind::inode`] renders. `pid_for_children` is `None` while the
+/// task's children namespace has no init, when Linux's link has no target
+/// (`ENOENT`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamespaceLinks {
+    /// `ns/user`.
+    pub user: u32,
+    /// `ns/uts`.
+    pub uts: u32,
+    /// `ns/ipc`.
+    pub ipc: u32,
+    /// `ns/pid`.
+    pub pid: u32,
+    /// `ns/pid_for_children`.
+    pub pid_for_children: Option<u32>,
+    /// `ns/cgroup`.
+    pub cgroup: u32,
+}
+
+impl NamespaceLinks {
+    /// The target of the link `name` (`ns/<name>`), for the kinds this record
+    /// keeps: `Some(None)` for a link with no target, `None` for any other
+    /// name.
+    pub fn target(&self, name: &str) -> Option<Option<Vec<u8>>> {
+        let (kind, id) = match name {
+            "user" => (NamespaceKind::User, Some(self.user)),
+            "uts" => (NamespaceKind::Uts, Some(self.uts)),
+            "ipc" => (NamespaceKind::Ipc, Some(self.ipc)),
+            "pid" => (NamespaceKind::Pid, Some(self.pid)),
+            "pid_for_children" => (NamespaceKind::Pid, self.pid_for_children),
+            "cgroup" => (NamespaceKind::Cgroup, Some(self.cgroup)),
+            _ => return None,
+        };
+        Some(id.map(|id| format!("{}:[{}]", kind.link_name(), kind.inode(id)).into_bytes()))
+    }
+
+    /// Whether every link is the container's: what Detcore always showed.
+    pub fn all_initial(&self) -> bool {
+        *self
+            == NamespaceLinks {
+                pid_for_children: Some(0),
+                ..Default::default()
+            }
+    }
+}
+
+/// The record (module documentation).
+#[derive(Debug, Default, Clone)]
+pub struct OtherNamespaces {
+    /// How many namespaces guests have made: the last number handed out.
+    created: u32,
+    /// Each task that has made or entered a namespace this record keeps. A
+    /// task with no entry has the container's of every kind.
+    tasks: BTreeMap<DetTid, TaskNamespaces>,
+    /// The number of each nested PID namespace, by its init.
+    pid_namespaces: BTreeMap<DetPid, u32>,
+    /// The number of each guest-made user namespace, by the number
+    /// [`super::user_namespaces::UserNamespaces`] gives it.
+    user_namespaces: BTreeMap<u64, u32>,
+    /// The names guests set in each UTS namespace, by its number (0, the
+    /// container's, included once a guest sets a name there).
+    uts_names: BTreeMap<u32, UtsNames>,
+}
+
+impl OtherNamespaces {
+    fn next_id(&mut self) -> u32 {
+        self.created += 1;
+        self.created
+    }
+
+    /// The namespaces of `task`.
+    pub fn of(&self, task: DetTid) -> TaskNamespaces {
+        self.tasks.get(&task).copied().unwrap_or_default()
+    }
+
+    fn set(&mut self, task: DetTid, namespaces: TaskNamespaces) {
+        if namespaces == TaskNamespaces::default() {
+            self.tasks.remove(&task);
+        } else {
+            self.tasks.insert(task, namespaces);
+        }
+    }
+
+    /// A new task `child`, made by `creator` (`None` for the run's first
+    /// task) with clone `flags`, starts in its creator's UTS, IPC and cgroup
+    /// namespaces, or in new ones for the `CLONE_NEW*` flags its clone has
+    /// (`copy_namespaces`). A new process's children namespace is its own,
+    /// whatever its creator's; a thread's stays its creator's (a clone that
+    /// would make them differ is EINVAL). Every namespace the clone makes is
+    /// numbered here, in Linux's creation order: a new PID namespace's init
+    /// is `child` itself, and a new user namespace is bound to the record of
+    /// user namespaces by [`Self::bind_user_namespace`]. Returns the kinds
+    /// made, with their numbers.
+    pub fn inherit(
+        &mut self,
+        child: DetTid,
+        creator: Option<DetTid>,
+        flags: u64,
+    ) -> Vec<(NamespaceKind, u32)> {
+        let mut namespaces = creator.map(|creator| self.of(creator)).unwrap_or_default();
+        let process = flags & libc::CLONE_THREAD as u64 == 0;
+        if process {
+            namespaces.pid_for_children = None;
+        }
+        let mut made = Vec::new();
+        for kind in NamespaceKind::of_flags(flags) {
+            // Linux refuses a thread in a new PID or user namespace (EINVAL).
+            if !process && matches!(kind, NamespaceKind::Pid | NamespaceKind::User) {
+                continue;
+            }
+            let id = self.next_id();
+            match kind {
+                NamespaceKind::Uts => namespaces.uts = id,
+                NamespaceKind::Ipc => namespaces.ipc = id,
+                NamespaceKind::Cgroup => namespaces.cgroup = id,
+                NamespaceKind::Pid => {
+                    self.pid_namespaces.insert(child, id);
+                }
+                NamespaceKind::User => {}
+            }
+            made.push((kind, id));
+        }
+        self.set(child, namespaces);
+        made
+    }
+
+    /// `task`'s `unshare` succeeded with `flags`: it now lives in a new
+    /// namespace of each kind those ask for (user, UTS, IPC, cgroup), and with
+    /// `CLONE_NEWPID` its children go to a new PID namespace, one level below
+    /// its own, that has no init yet. Returns the kinds made, with their
+    /// numbers, in creation order; a new user namespace is bound to the record
+    /// of user namespaces by [`Self::bind_user_namespace`].
+    pub fn unshare(&mut self, task: DetTid, flags: u64) -> Vec<(NamespaceKind, u32)> {
+        let mut namespaces = self.of(task);
+        let mut made = Vec::new();
+        for kind in NamespaceKind::of_flags(flags) {
+            let id = self.next_id();
+            match kind {
+                NamespaceKind::Uts => namespaces.uts = id,
+                NamespaceKind::Ipc => namespaces.ipc = id,
+                NamespaceKind::Cgroup => namespaces.cgroup = id,
+                NamespaceKind::Pid => {
+                    namespaces.pid_for_children = Some(ChildrenPidNamespace { id, init: None })
+                }
+                NamespaceKind::User => {}
+            }
+            made.push((kind, id));
+        }
+        self.set(task, namespaces);
+        made
+    }
+
+    /// Where a new process made by `creator` gets its PID namespace, before
+    /// its own clone flags are looked at ([`ChildPidNamespace`]).
+    pub fn children_of(&self, creator: DetTid) -> ChildPidNamespace {
+        match self.of(creator).pid_for_children {
+            None => ChildPidNamespace::Creators,
+            Some(ChildrenPidNamespace { id, init: None }) => ChildPidNamespace::InitOf(id),
+            Some(ChildrenPidNamespace {
+                init: Some(init), ..
+            }) => ChildPidNamespace::Joins(init),
+        }
+    }
+
+    /// `init`, made by `creator`, is the init of the children namespace
+    /// numbered `id` that `creator`'s unshare made.
+    pub fn bind_init(&mut self, creator: DetTid, id: u32, init: DetPid) {
+        let mut namespaces = self.of(creator);
+        if let Some(children) = &mut namespaces.pid_for_children
+            && children.id == id
+        {
+            children.init = Some(init);
+        }
+        self.set(creator, namespaces);
+        self.pid_namespaces.insert(init, id);
+    }
+
+    /// The user namespace the record of user namespaces names `named` is
+    /// the one this record numbered `id` ([`Self::inherit`],
+    /// [`Self::unshare`]).
+    pub fn bind_user_namespace(&mut self, named: u64, id: u32) {
+        self.user_namespaces.insert(named, id);
+    }
+
+    /// The number of the PID namespace whose init is `init`, or 0 for the
+    /// container's (`None`). An init this record never numbered reads as 0.
+    pub fn pid_namespace_id(&self, init: Option<DetPid>) -> u32 {
+        init.and_then(|init| self.pid_namespaces.get(&init).copied())
+            .unwrap_or(0)
+    }
+
+    /// The number of the user namespace the record of user namespaces names
+    /// `named`, or 0 for the container's (`None`).
+    pub fn user_namespace_id(&self, named: Option<u64>) -> u32 {
+        named
+            .and_then(|named| self.user_namespaces.get(&named).copied())
+            .unwrap_or(0)
+    }
+
+    /// The links of `task`, whose PID namespace has the init `pid_init`
+    /// (`None`: the container's) and whose user namespace the record of user
+    /// namespaces names `user` (`None`: the container's).
+    pub fn links(
+        &self,
+        task: DetTid,
+        pid_init: Option<DetPid>,
+        user: Option<u64>,
+    ) -> NamespaceLinks {
+        let namespaces = self.of(task);
+        let pid = self.pid_namespace_id(pid_init);
+        NamespaceLinks {
+            user: self.user_namespace_id(user),
+            uts: namespaces.uts,
+            ipc: namespaces.ipc,
+            pid,
+            pid_for_children: match namespaces.pid_for_children {
+                None => Some(pid),
+                Some(ChildrenPidNamespace { init: None, .. }) => None,
+                Some(ChildrenPidNamespace { id, .. }) => Some(id),
+            },
+            cgroup: namespaces.cgroup,
+        }
+    }
+
+    /// `task` set its UTS namespace's host name (`domain` false) or domain
+    /// name to `name`. Returns the namespace's number.
+    pub fn set_uts_name(&mut self, task: DetTid, domain: bool, name: Vec<u8>) -> u32 {
+        let id = self.of(task).uts;
+        let names = self.uts_names.entry(id).or_default();
+        if domain {
+            names.domainname = Some(name);
+        } else {
+            names.hostname = Some(name);
+        }
+        id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(n: i32) -> DetTid {
+        DetTid::from_raw(n)
+    }
+
+    const FORK: u64 = libc::SIGCHLD as u64;
+    const THREAD: u64 = (libc::CLONE_VM
+        | libc::CLONE_FS
+        | libc::CLONE_FILES
+        | libc::CLONE_SIGHAND
+        | libc::CLONE_THREAD) as u64;
+
+    #[test]
+    fn a_task_that_makes_no_namespace_shows_the_containers() {
+        let mut record = OtherNamespaces::default();
+        assert!(record.inherit(t(3), None, 0).is_empty());
+        assert!(record.inherit(t(4), Some(t(3)), FORK).is_empty());
+        assert!(record.links(t(4), None, None).all_initial());
+        assert_eq!(
+            record.links(t(4), None, None).target("uts"),
+            Some(Some(b"uts:[4026531838]".to_vec()))
+        );
+        assert_eq!(
+            record.links(t(4), None, None).target("pid_for_children"),
+            Some(Some(b"pid:[4026531836]".to_vec()))
+        );
+        assert_eq!(record.links(t(4), None, None).target("mnt"), None);
+        assert_eq!(record.children_of(t(4)), ChildPidNamespace::Creators);
+    }
+
+    #[test]
+    fn unshared_namespaces_are_numbered_in_creation_order_and_inherited() {
+        let mut record = OtherNamespaces::default();
+        record.inherit(t(3), None, 0);
+        let flags = (libc::CLONE_NEWCGROUP | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC) as u64;
+        assert_eq!(
+            record.unshare(t(3), flags),
+            vec![
+                (NamespaceKind::Uts, 1),
+                (NamespaceKind::Ipc, 2),
+                (NamespaceKind::Cgroup, 3)
+            ]
+        );
+        let links = record.links(t(3), None, None);
+        assert_eq!(
+            links.target("uts"),
+            Some(Some(b"uts:[4026531842]".to_vec()))
+        );
+        assert_eq!(
+            links.target("ipc"),
+            Some(Some(b"ipc:[4026531843]".to_vec()))
+        );
+        assert_eq!(
+            links.target("cgroup"),
+            Some(Some(b"cgroup:[4026531844]".to_vec()))
+        );
+        // A fork and a thread share them; a clone with CLONE_NEWUTS makes
+        // the next one.
+        record.inherit(t(4), Some(t(3)), FORK);
+        record.inherit(t(5), Some(t(3)), THREAD);
+        assert_eq!(record.of(t(4)), record.of(t(3)));
+        assert_eq!(record.of(t(5)), record.of(t(3)));
+        assert_eq!(
+            record.inherit(t(6), Some(t(3)), FORK | libc::CLONE_NEWUTS as u64),
+            vec![(NamespaceKind::Uts, 4)]
+        );
+        assert_eq!(record.of(t(6)).ipc, 2);
+        // The creator of a task that reuses a number decides its namespaces.
+        assert!(record.inherit(t(4), None, FORK).is_empty());
+        assert_eq!(record.of(t(4)), TaskNamespaces::default());
+    }
+
+    #[test]
+    fn an_unshared_pid_namespace_gets_its_first_child_as_init() {
+        let mut record = OtherNamespaces::default();
+        record.inherit(t(3), None, 0);
+        assert_eq!(
+            record.unshare(t(3), libc::CLONE_NEWPID as u64),
+            vec![(NamespaceKind::Pid, 1)]
+        );
+        // No init yet: the link has no target, and the caller stays put.
+        let links = record.links(t(3), None, None);
+        assert_eq!(links.pid, 0);
+        assert_eq!(links.target("pid_for_children"), Some(None));
+        assert_eq!(record.children_of(t(3)), ChildPidNamespace::InitOf(1));
+        record.bind_init(t(3), 1, t(4));
+        record.inherit(t(4), Some(t(3)), FORK);
+        assert_eq!(record.children_of(t(3)), ChildPidNamespace::Joins(t(4)));
+        assert_eq!(
+            record.links(t(3), None, None).target("pid_for_children"),
+            Some(Some(b"pid:[4026531842]".to_vec()))
+        );
+        // The init's own children namespace is its own.
+        assert_eq!(record.children_of(t(4)), ChildPidNamespace::Creators);
+        let init_links = record.links(t(4), Some(t(4)), None);
+        assert_eq!(init_links.pid, 1);
+        assert_eq!(init_links.pid_for_children, Some(1));
+        // A namespace a clone makes is numbered next, its init the child.
+        assert_eq!(
+            record.inherit(t(9), Some(t(4)), FORK | libc::CLONE_NEWPID as u64),
+            vec![(NamespaceKind::Pid, 2)]
+        );
+        assert_eq!(record.pid_namespace_id(Some(t(9))), 2);
+        assert_eq!(record.pid_namespace_id(None), 0);
+    }
+
+    #[test]
+    fn host_names_are_kept_by_uts_namespace() {
+        let mut record = OtherNamespaces::default();
+        record.inherit(t(3), None, 0);
+        record.inherit(t(4), Some(t(3)), FORK);
+        record.unshare(t(4), libc::CLONE_NEWUTS as u64);
+        assert_eq!(record.set_uts_name(t(4), false, b"nested".to_vec()), 1);
+        let names = |record: &OtherNamespaces, task| {
+            record
+                .uts_names
+                .get(&record.of(task).uts)
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            names(&record, t(4)).hostname.as_deref(),
+            Some(&b"nested"[..])
+        );
+        assert_eq!(names(&record, t(3)), UtsNames::default());
+        record.inherit(t(5), Some(t(4)), FORK);
+        assert_eq!(
+            names(&record, t(5)).hostname.as_deref(),
+            Some(&b"nested"[..])
+        );
+        assert_eq!(record.set_uts_name(t(3), true, b"outer".to_vec()), 0);
+        assert_eq!(names(&record, t(5)).domainname, None);
+    }
+}

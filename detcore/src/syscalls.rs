@@ -86,6 +86,7 @@ pub(crate) mod inotify;
 pub(crate) mod socket_timestamp_ioctl;
 pub(crate) mod sysinfo;
 mod threads;
+pub(crate) mod unshare_namespaces;
 pub(crate) use threads::FatalDeliveryObservation;
 /// Where a futex wait takes its deadline from; a `restart_syscall` resumes an
 /// interrupted wait with the deadline it kept.
