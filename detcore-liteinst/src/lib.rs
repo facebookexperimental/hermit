@@ -86,6 +86,12 @@ static DETCORE_LITEINST_INIT: unsafe extern "C" fn() = detcore_liteinst_initiali
 /// every record's send checks it too.
 static TOOL_OUTPUT_IDENTITY: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
 
+/// The exec handoff of an image a process of the run executed
+/// (attach-around-exec): the state the old image's Detcore handed this one,
+/// from the successor record of its bootstrap. Its root restores from it
+/// (`restore_successor_root`).
+static SUCCESSOR_HANDOFF: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
 /// Installs Detcore in the current guest process.
 ///
 /// The `.init_array` entry above runs this once per process image, before
@@ -130,6 +136,9 @@ struct InitializationInputs {
     forward_request: Option<OsString>,
     forward_policy: Option<OsString>,
     coordinator_fingerprint: Option<OsString>,
+    /// This image was executed by a process of the run (attach-around-exec):
+    /// its root restores the handed state instead of starting fresh.
+    successor: bool,
     #[cfg(feature = "exec-private-init")]
     initial_image: Option<exec_initial::InitialImageInputs>,
 }
@@ -152,13 +161,29 @@ unsafe extern "C" fn detcore_liteinst_initialize_body() {
                 .unwrap_or_else(|error| {
                     fail(&format!("the launch bootstrap is unreadable: {error}"))
                 });
+            // An image a process of the run executed (attach-around-exec)
+            // forwards DETLOG records on the copy of the Tool output socket
+            // its successor record names, and its root restores the state the
+            // old image handed it.
+            let successor = bootstrap.successor.is_some();
+            let forward_request = match &bootstrap.successor {
+                None => launch.forward_request.map(OsString::from),
+                Some(record) => {
+                    let _ = SUCCESSOR_HANDOFF.set(record.handoff.clone());
+                    successor_forward_request(
+                        launch.forward_request.as_deref(),
+                        record.tool_output_fd,
+                    )
+                }
+            };
             // SAFETY: as below.
             unsafe {
                 initialize_detcore(InitializationInputs {
                     coordinator_socket: bootstrap.coordinator.into_os_string(),
-                    forward_request: launch.forward_request.map(OsString::from),
+                    forward_request,
                     forward_policy: launch.forward_policy.map(OsString::from),
                     coordinator_fingerprint: launch.coordinator_fingerprint.map(OsString::from),
+                    successor,
                     #[cfg(feature = "exec-private-init")]
                     initial_image: None,
                 });
@@ -204,6 +229,7 @@ unsafe extern "C" fn detcore_liteinst_initialize_body() {
             forward_request,
             forward_policy,
             coordinator_fingerprint,
+            successor: false,
             #[cfg(feature = "exec-private-init")]
             initial_image: None,
         });
@@ -221,6 +247,7 @@ unsafe fn initialize_detcore(inputs: InitializationInputs) {
         forward_request,
         forward_policy,
         coordinator_fingerprint,
+        successor,
         #[cfg(feature = "exec-private-init")]
         initial_image,
     } = inputs;
@@ -369,16 +396,14 @@ unsafe fn initialize_detcore(inputs: InitializationInputs) {
             ))
         }
         None => {
-            if let Err(error) =
-                unsafe { reverie_liteinst::install_tool::<detcore::Detcore>(socket) }
-            {
+            if let Err(error) = unsafe { install_detcore(socket, successor) } {
                 fail(&describe_io_error(&error));
             }
             None
         }
     };
     #[cfg(not(feature = "exec-private-init"))]
-    if let Err(error) = unsafe { reverie_liteinst::install_tool::<detcore::Detcore>(socket) } {
+    if let Err(error) = unsafe { install_detcore(socket, successor) } {
         fail(&describe_io_error(&error));
     }
     #[cfg(feature = "exec-private-init")]
@@ -650,6 +675,70 @@ fn runtime_path() -> String {
             .into_owned(),
         None => "an unknown path".to_owned(),
     }
+}
+
+/// The DETLOG forwarding request of an image a process of the run executed
+/// (attach-around-exec): the launch's socket identity, on the copy of the
+/// Tool output socket the successor record names (the old image's reserved
+/// number closed at the exec). `None` when the run forwards nothing.
+fn successor_forward_request(
+    request: Option<&str>,
+    tool_output_fd: Option<i32>,
+) -> Option<OsString> {
+    let request = request?;
+    let Some((_, (dev, ino))) = detcore::detlog::parse_tool_output_env_value(request) else {
+        fail("the DETLOG forwarding descriptor value is unreadable");
+    };
+    let Some(fd) = tool_output_fd else {
+        fail(
+            "the successor record names no Tool output socket, though the run forwards DETLOG \
+             records, so this image could not forward them",
+        );
+    };
+    Some(OsString::from(format!("{fd}:{dev:016x}:{ino:016x}")))
+}
+
+/// Installs Detcore: an image a process of the run executed restores its root
+/// from the handed state (`restore_successor_root`); any other starts fresh.
+///
+/// # Safety
+/// As `reverie_liteinst::install_tool`.
+unsafe fn install_detcore(socket: OsString, successor: bool) -> std::io::Result<()> {
+    if successor {
+        // SAFETY: as above.
+        unsafe {
+            reverie_liteinst::install_tool_with_root_initializer::<detcore::Detcore>(
+                socket,
+                restore_successor_root,
+            )
+        }
+    } else {
+        // SAFETY: as above.
+        unsafe { reverie_liteinst::install_tool::<detcore::Detcore>(socket) }
+    }
+}
+
+/// The successor's root initializer (attach-around-exec): restores the root
+/// state the old image's Detcore handed over, bound to this live task (its
+/// IDs read through the gate) and this image's own Config; the claim it
+/// keeps reaches the coordinator at the image's MarkPastFirstExecve edge.
+fn restore_successor_root(
+    config: &detcore::Config,
+    pid: reverie::Pid,
+    state: &mut <detcore::Detcore as reverie::Tool>::ThreadState,
+) -> std::io::Result<()> {
+    let handoff = SUCCESSOR_HANDOFF
+        .get()
+        .ok_or_else(|| std::io::Error::other("the successor record carries no Detcore handoff"))?;
+    // SAFETY: gettid takes no arguments.
+    let tid = unsafe { reverie_inguest::trap::raw_syscall6(libc::SYS_gettid, [0; 6]) } as i32;
+    detcore::native_exec::restore_exec_handoff(handoff, config, pid.as_raw(), tid, state)
+        .map(drop)
+        .map_err(|error| {
+            std::io::Error::other(format!(
+                "this image cannot take the Detcore state its exec handed it: {error}"
+            ))
+        })
 }
 
 fn fail(message: &str) -> ! {
