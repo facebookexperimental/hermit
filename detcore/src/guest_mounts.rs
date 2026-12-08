@@ -512,23 +512,38 @@ pub enum MountRpc {
         /// The absolute path of that directory from the caller's root, as
         /// the kernel names it.
         path: Vec<u8>,
+        /// The kernel unique IDs of the mounts its layers (each lower layer,
+        /// the upper layer) lie on: an overlay holds a private mount of each
+        /// (`clone_private_mount` in `ovl_get_layers`, fs/overlayfs/super.c),
+        /// which keeps a guest overlay among them alive whatever happens to
+        /// its own mounts.
+        layers: Vec<u64>,
     },
     /// Appended last. The `work` directories of guest overlays whose
     /// temporary names Detcore has not presented, which a guest must not
     /// read ([`MountReply::GuardedWorkDirs`]). Answered without logical
     /// time: it changes nothing.
     GuardedWorkDirs,
-    /// Appended last. Before an unmount: a mount of each guest overlay the
-    /// caller can watch for the kernel's release of its superblock
-    /// ([`MountReply::OverlayWatches`]).
-    OverlayWatches,
-    /// Appended last. After an unmount: the guest overlays whose superblock
-    /// the kernel shut down while it ran (a watch saw `IN_UNMOUNT`),
-    /// answered with where the caller finds each one's `work` directory
+    /// Appended last. Before an admitted unmount of the mount `target`
+    /// names (`detach`: with `MNT_DETACH`): whether it can remove a mount of
+    /// a guest overlay, and the guest-overlay mounts a lazy unmount detaches
+    /// that the caller can probe for references
+    /// ([`MountReply::OverlayUnmountCandidates`]).
+    OverlayUnmountCandidates {
+        /// The unmount's operand, as identified for the call.
+        target: WireFact,
+        /// Whether the call is a lazy unmount.
+        detach: bool,
+    },
+    /// Appended last. After a committed unmount: the guest-overlay mounts
+    /// it detached that held no reference before the call (an expiry probe
+    /// answered `EAGAIN`: no submount, no use), which the kernel therefore
+    /// freed with the call. Answered with each guest overlay the call
+    /// released and where the caller finds its `work` directory
     /// ([`MountReply::OverlaysToPresent`]).
-    OverlaysReleased {
-        /// The superblocks, as [`MountReply::OverlayWatches`] named them.
-        released: Vec<u64>,
+    OverlaysUnmounted {
+        /// The kernel unique IDs of those mounts.
+        freed: Vec<u64>,
     },
     /// Appended last. The temporary names of guest overlay `sb` are
     /// presented (`Ok`: it is forgotten), or cannot be (`Err`, why: its
@@ -613,14 +628,22 @@ pub enum MountReply {
     /// Appended last. [`MountRpc::GuardedWorkDirs`]: each guarded `work`
     /// directory, with why its names are not presented.
     GuardedWorkDirs(Vec<(DirIdentity, String)>),
-    /// Appended last. [`MountRpc::OverlayWatches`]: for each guest overlay
-    /// with a mount the caller reaches, its superblock, the path of that
-    /// mount from the caller's root, and the mount's kernel unique ID (the
-    /// caller checks it reaches that very mount before it watches it).
-    OverlayWatches(Vec<(u64, Vec<u8>, u64)>),
-    /// Appended last. [`MountRpc::OverlaysReleased`]: for each released
-    /// guest overlay, its superblock, its `work` directory's identity, and
-    /// that directory's path from the caller's root (`None`: outside it).
+    /// Appended last. [`MountRpc::OverlayUnmountCandidates`].
+    OverlayUnmountCandidates {
+        /// Whether the call can remove a mount of a guest overlay: the
+        /// mount it unmounts is one, or, for a lazy unmount, a mount below
+        /// it is.
+        affected: bool,
+        /// For a lazy unmount, each guest-overlay mount it detaches that the
+        /// caller reaches from its root (the topmost mount at its place):
+        /// its path from that root, and its kernel unique ID (the caller
+        /// checks it reaches that very mount before it probes it).
+        probes: Vec<(Vec<u8>, u64)>,
+    },
+    /// Appended last. [`MountRpc::OverlaysUnmounted`]: for each guest
+    /// overlay the unmount released, its superblock, its `work` directory's
+    /// identity, and that directory's path from the caller's root (`None`:
+    /// outside it).
     OverlaysToPresent(Vec<(u64, DirIdentity, Option<Vec<u8>>)>),
 }
 
@@ -639,6 +662,12 @@ struct GuestOverlay {
     /// Why its names could not be presented when the kernel released it, if
     /// they could not.
     unpresentable: Option<String>,
+    /// Why Detcore cannot tell when the kernel releases it, if it cannot: a
+    /// lazy unmount left a mount of it that something may still hold, a
+    /// copy of it went to a mount namespace the model does not hold, or
+    /// another overlay uses it as a layer. Its names are then never
+    /// presented, and its `work` directory stays guarded.
+    lifetime_unknown: Option<String>,
 }
 
 /// The first number of the run's one sequence of names for overlayfs
@@ -970,6 +999,13 @@ pub(crate) struct GuestMountState {
     /// superblock (every mount of one shares it: binds, copies an unshare
     /// or propagation made), until their temporary names are presented.
     guest_overlays: BTreeMap<nsm::SbId, GuestOverlay>,
+    /// Mounts a lazy unmount detached that the kernel freed with the call
+    /// (`MountRpc::OverlaysUnmounted`): their records stay in the model, as
+    /// every detached mount's does, but nothing holds them.
+    freed_detached: std::collections::BTreeSet<nsm::MountId>,
+    /// The guest overlays that had an attached mount before the last
+    /// committed call, for `MountRpc::OverlaysUnmounted`.
+    overlays_attached_before: Vec<nsm::SbId>,
     /// The number the guest is shown for each peer group, by model group ID:
     /// one map for the whole run, each number drawn at the group's first
     /// appearance (at the seed that first holds it, in the order the static
@@ -1173,11 +1209,14 @@ impl GuestMountState {
                 kernel_mount_id,
                 work,
                 path,
-            } => self.track_overlay(task, kernel_mount_id, work, &path),
+                layers,
+            } => self.track_overlay(task, kernel_mount_id, work, &path, &layers),
             MountRpc::GuardedWorkDirs => MountReply::GuardedWorkDirs(self.guarded_work_dirs()),
-            MountRpc::OverlayWatches => MountReply::OverlayWatches(self.overlay_watches(task)),
-            MountRpc::OverlaysReleased { released } => {
-                MountReply::OverlaysToPresent(self.overlays_to_present(task, &released))
+            MountRpc::OverlayUnmountCandidates { target, detach } => {
+                self.overlay_unmount_candidates(task, &target, detach)
+            }
+            MountRpc::OverlaysUnmounted { freed } => {
+                MountReply::OverlaysToPresent(self.overlays_unmounted(task, &freed))
             }
             MountRpc::OverlayPresentation { sb, outcome } => {
                 match outcome {
@@ -1207,13 +1246,16 @@ impl GuestMountState {
     /// until its names are presented. The mount recreated that directory
     /// (`ovl_workdir_create` removes an existing one, with what an earlier
     /// overlay left in it), so an earlier guest overlay recorded at the same
-    /// place guards nothing any more.
+    /// place guards nothing any more. A guest overlay the new one stacks on
+    /// (one of its layers lies on a mount of it) is held by the new one's
+    /// private layer mount, beyond every mount the model sees.
     fn track_overlay(
         &mut self,
         task: DetTid,
         kernel_mount_id: u64,
         work: DirIdentity,
         path: &[u8],
+        layers: &[u64],
     ) -> MountReply {
         let diverged = |detail: &str| MountReply::Diverged {
             detail: format!("tracking a new overlay's work directory: {detail}"),
@@ -1221,11 +1263,12 @@ impl GuestMountState {
         let Some((_, root_visible)) = self.caller_root_visible(task) else {
             return diverged("the caller's mount namespace is not modeled");
         };
-        let Some(sb) = self
-            .model
-            .mount_by_kernel(kernel_mount_id)
-            .and_then(|mount| self.model.mount(mount))
-            .map(|mount| mount.sb)
+        let Some((new_mount, sb, covered)) =
+            self.model.mount_by_kernel(kernel_mount_id).and_then(|id| {
+                self.model
+                    .mount(id)
+                    .map(|mount| (id, mount.sb, mount.parent))
+            })
         else {
             return diverged("the new overlay mount is not in the model");
         };
@@ -1235,26 +1278,55 @@ impl GuestMountState {
         let path = nsm_join(&root_visible, &rel);
         self.guest_overlays
             .retain(|_, overlay| overlay.path != path);
+        for layer in layers {
+            // A layer the new overlay now covers (one at or below its own
+            // mount point, which the kernel resolved before it attached the
+            // mount) lies on the mount it covers.
+            let mount = match self.model.mount_by_kernel(*layer) {
+                Some(id) if id == new_mount => Some(covered),
+                other => other,
+            };
+            let Some(held) = mount
+                .and_then(|mount| self.model.mount(mount))
+                .map(|mount| mount.sb)
+            else {
+                continue;
+            };
+            if let Some(overlay) = self.guest_overlays.get_mut(&held) {
+                overlay.lifetime_unknown.get_or_insert_with(|| {
+                    "another overlay uses it as a layer, and holds it as long as that one lives"
+                        .to_owned()
+                });
+            }
+        }
         self.guest_overlays.insert(
             sb,
             GuestOverlay {
                 work,
                 path,
                 unpresentable: None,
+                lifetime_unknown: None,
             },
         );
         MountReply::Seeded
     }
 
+    /// Every mount of superblock `sb` in a modeled namespace, attached or
+    /// detached.
+    fn mounts_of(&self, sb: nsm::SbId) -> Vec<&nsm::Mount> {
+        self.ns_by_kernel
+            .values()
+            .flat_map(|ns| self.model.mounts_in(*ns))
+            .filter(|m| m.sb == sb)
+            .collect()
+    }
+
     /// Whether the model holds a mount of superblock `sb` that is attached
     /// in a modeled namespace.
     fn mounted_anywhere(&self, sb: nsm::SbId) -> bool {
-        self.ns_by_kernel.values().any(|ns| {
-            self.model
-                .mounts_in(*ns)
-                .iter()
-                .any(|m| m.sb == sb && m.state == nsm::MountState::Visible)
-        })
+        self.mounts_of(sb)
+            .iter()
+            .any(|m| m.state == nsm::MountState::Visible)
     }
 
     /// The answer to [`MountRpc::GuardedWorkDirs`], which the global state
@@ -1269,73 +1341,203 @@ impl GuestMountState {
         self.guest_overlays
             .iter()
             .map(|(sb, overlay)| {
-                let why = match &overlay.unpresentable {
-                    Some(why) => format!("the kernel released the overlay, but {why}"),
-                    None if self.mounted_anywhere(*sb) => "the overlay is mounted".to_owned(),
-                    None => "the overlay was not seen released by an unmount Detcore performed: \
-                             it may still be held (lazily detached with a file open in it, or \
-                             mounted in a mount namespace Detcore does not model), or its last \
-                             mount went away with its mount namespace, at a moment the host \
-                             decides"
-                        .to_owned(),
+                let why = match (&overlay.unpresentable, &overlay.lifetime_unknown) {
+                    (Some(why), _) => format!("the kernel released the overlay, but {why}"),
+                    (None, Some(why)) => {
+                        format!("Detcore cannot tell when the kernel releases the overlay: {why}")
+                    }
+                    (None, None) if self.mounted_anywhere(*sb) => {
+                        "the overlay is mounted".to_owned()
+                    }
+                    (None, None) => "the overlay is not released".to_owned(),
                 };
                 (overlay.work, why)
             })
             .collect()
     }
 
-    /// [`MountRpc::OverlayWatches`]: for each guest overlay, one attached
-    /// mount of it in the caller's namespace that the caller reaches from
-    /// its root (the topmost mount at its place), with its path from that
-    /// root and its kernel ID. A watch on any inode of a superblock sees the
-    /// kernel shut that superblock down (`fsnotify_sb_delete` in
-    /// `generic_shutdown_super`, fs/super.c), whichever mount went last.
-    fn overlay_watches(&self, task: DetTid) -> Vec<(u64, Vec<u8>, u64)> {
-        let Some((ns, root_visible)) = self.caller_root_visible(task) else {
-            return Vec::new();
-        };
-        let mounts = self.model.mounts_in(ns);
-        self.guest_overlays
-            .keys()
-            .filter_map(|sb| {
-                mounts
-                    .iter()
-                    .filter(|m| m.sb == *sb && m.state == nsm::MountState::Visible)
-                    .find_map(|m| {
-                        let kernel = m.kernel_id?;
-                        let path = self.model.visible_path(m.id)?;
-                        if self.model.mount_at_path(ns, &path) != Some(m.id) {
-                            return None;
-                        }
-                        let rel = below(&path, &root_visible)?;
-                        Some((sb.0, nsm_join(b"/", &rel), kernel))
-                    })
-            })
-            .collect()
+    /// The mount an unmount of `target` acts on: the mount it resolved on,
+    /// or, at a mount root, the topmost mount stacked there, as `ksys_umount`
+    /// looks its path up with `LOOKUP_MOUNTPOINT` (the model's own rule,
+    /// `linux_ns_model` `plan_umount`).
+    fn unmount_victim(&self, target: &WireFact) -> Option<nsm::MountId> {
+        let mut victim = self.model.mount_by_kernel(target.kernel_mount_id)?;
+        if target.is_mount_root {
+            while let Some(above) = self.model.children(victim).into_iter().rev().find(|c| {
+                self.model
+                    .mount(*c)
+                    .is_some_and(|m| m.mountpoint_in_parent.is_empty())
+            }) {
+                victim = above;
+            }
+        }
+        Some(victim)
     }
 
-    /// [`MountRpc::OverlaysReleased`]: each released guest overlay's `work`
-    /// directory, and its path from the caller's root: where the mounter
-    /// found it, from the caller's root, never the `workdir=` option
-    /// resolved again from the caller's (which can name another
-    /// directory). The caller checks the directory's identity there.
-    fn overlays_to_present(
+    /// [`MountRpc::OverlayUnmountCandidates`]: whether an unmount of
+    /// `target` can remove a mount of a guest overlay (the mount it acts on
+    /// is one, which every copy propagation removes with it shares; or, for
+    /// a lazy unmount, a mount below it is), and the guest-overlay mounts a
+    /// lazy unmount detaches in the caller's namespace that the caller
+    /// reaches from its root, to probe.
+    fn overlay_unmount_candidates(
         &self,
         task: DetTid,
-        released: &[u64],
+        target: &WireFact,
+        detach: bool,
+    ) -> MountReply {
+        let none = MountReply::OverlayUnmountCandidates {
+            affected: false,
+            probes: Vec::new(),
+        };
+        if self.guest_overlays.is_empty() {
+            return none;
+        }
+        let (Some((ns, root_visible)), Some(victim)) =
+            (self.caller_root_visible(task), self.unmount_victim(target))
+        else {
+            return none;
+        };
+        let is_guest_overlay = |id: nsm::MountId| {
+            self.model
+                .mount(id)
+                .is_some_and(|m| self.guest_overlays.contains_key(&m.sb))
+        };
+        let mut subtree = vec![victim];
+        if detach {
+            let mut at = 0;
+            while at < subtree.len() {
+                subtree.extend(self.model.children(subtree[at]));
+                at += 1;
+            }
+        }
+        let overlays: Vec<nsm::MountId> = subtree
+            .into_iter()
+            .filter(|id| is_guest_overlay(*id))
+            .collect();
+        let probes = if detach {
+            overlays
+                .iter()
+                .filter_map(|id| {
+                    let kernel = self.model.mount(*id)?.kernel_id?;
+                    let path = self.model.visible_path(*id)?;
+                    if self.model.mount_at_path(ns, &path) != Some(*id) {
+                        return None;
+                    }
+                    let rel = below(&path, &root_visible)?;
+                    Some((nsm_join(b"/", &rel), kernel))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        MountReply::OverlayUnmountCandidates {
+            affected: !overlays.is_empty(),
+            probes,
+        }
+    }
+
+    /// [`MountRpc::OverlaysUnmounted`]: after a committed unmount, the guest
+    /// overlays it released, each with its `work` directory's identity and
+    /// path from the caller's root.
+    ///
+    /// The model decides, from what it holds, not from host state: a guest
+    /// overlay the call removed a mount of is released when no mount of it
+    /// is left attached in any modeled namespace, and every detached one is
+    /// a mount the kernel freed with its unmount: a plain unmount frees its
+    /// victims (the kernel refuses one that is in use, `EBUSY`), and a lazy
+    /// unmount frees a detached mount that held no reference before the
+    /// call (`freed`, from an expiry probe). A detached mount that may still
+    /// be held, by a file, a working directory or a mapping Detcore does not
+    /// see, leaves the overlay's lifetime unknown for good: its names are
+    /// never presented. So does a copy in a namespace the model does not
+    /// hold, or a stacked overlay (`lifetime_unknown`). A mount namespace
+    /// whose last task left keeps its mounts in the model, as it does not
+    /// release namespaces; the kernel releases them on the host's timing,
+    /// which therefore never decides anything here.
+    fn overlays_unmounted(
+        &mut self,
+        task: DetTid,
+        freed: &[u64],
     ) -> Vec<(u64, DirIdentity, Option<Vec<u8>>)> {
-        let root_visible = self.caller_root_visible(task).map(|(_, root)| root);
-        released
-            .iter()
-            .filter_map(|sb| {
-                let overlay = self.guest_overlays.get(&nsm::SbId(*sb))?;
-                let path = root_visible
-                    .as_deref()
-                    .and_then(|root| below(&overlay.path, root))
-                    .map(|rel| nsm_join(b"/", &rel));
-                Some((*sb, overlay.work, path))
+        let attached_before = std::mem::take(&mut self.overlays_attached_before);
+        // The probed mounts the call detached, which nothing held: the
+        // victim or any mount below it (the model's `removed` names only the
+        // victims of a lazy unmount, not the subtree it detached with them).
+        for kernel in freed {
+            if let Some(id) = self.model.mount_by_kernel(*kernel)
+                && self
+                    .model
+                    .mount(id)
+                    .is_some_and(|m| m.state == nsm::MountState::Detached)
+            {
+                self.freed_detached.insert(id);
+            }
+        }
+        // The guest overlays the call left with no attached mount (a plain
+        // unmount deletes its victims' records, so they are found by what
+        // was attached before it).
+        let affected: Vec<nsm::SbId> = attached_before
+            .into_iter()
+            .filter(|sb| {
+                self.guest_overlays.get(sb).is_some_and(|overlay| {
+                    overlay.lifetime_unknown.is_none() && overlay.unpresentable.is_none()
+                }) && !self.mounted_anywhere(*sb)
             })
-            .collect()
+            .collect();
+        let root_visible = self.caller_root_visible(task).map(|(_, root)| root);
+        let mut released = Vec::new();
+        for sb in affected {
+            let held = self
+                .mounts_of(sb)
+                .iter()
+                .find(|m| {
+                    m.state == nsm::MountState::Detached && !self.freed_detached.contains(&m.id)
+                })
+                .map(|m| m.id);
+            let Some(overlay) = self.guest_overlays.get_mut(&sb) else {
+                continue;
+            };
+            if held.is_some() {
+                overlay.lifetime_unknown = Some(
+                    "a lazy unmount detached a mount of it that a file, a working directory or a \
+                     mapping may still hold, which Detcore does not see"
+                        .to_owned(),
+                );
+                continue;
+            }
+            let path = root_visible
+                .as_deref()
+                .and_then(|root| below(&overlay.path, root))
+                .map(|rel| nsm_join(b"/", &rel));
+            released.push((sb.0, overlay.work, path));
+        }
+        released
+    }
+
+    /// A clone with `CLONE_NEWNS` that the model could not follow: the
+    /// child's namespace holds a copy of every mount of `parent`'s, which
+    /// the model does not see, so a guest overlay mounted there may live on
+    /// in it.
+    fn overlays_copied_out_of_sight(&mut self, parent: DetTid) {
+        let Some(ns) = self.ns_of(parent) else {
+            return;
+        };
+        let copied: Vec<nsm::SbId> = self
+            .model
+            .mounts_in(ns)
+            .iter()
+            .filter(|m| m.state == nsm::MountState::Visible)
+            .map(|m| m.sb)
+            .collect();
+        for sb in copied {
+            if let Some(overlay) = self.guest_overlays.get_mut(&sb) {
+                overlay.lifetime_unknown.get_or_insert_with(|| {
+                    "a clone copied a mount of it into a mount namespace the model does not hold"
+                        .to_owned()
+                });
+            }
+        }
     }
 
     /// Place the caller in the namespace the kernel numbers `kernel_ns`
@@ -1456,6 +1658,9 @@ impl GuestMountState {
         // (`MountOp::CloneMountNs`). One it did not place, and a child of a
         // task left unplaced, waits in `pending_clones`.
         let placed = self.model.task_mount_ns(Self::task_key(child)).is_some();
+        if new_mount_ns && !placed {
+            self.overlays_copied_out_of_sight(parent);
+        }
         if (new_mount_ns && !placed) || self.pending_clones.contains(&Self::task_key(parent)) {
             self.pending_clones.insert(Self::task_key(child));
         }
@@ -2346,6 +2551,14 @@ impl GuestMountState {
                 .map(KernelMount::model_row)
                 .collect(),
         };
+        // The guest overlays attached before the call, for
+        // `MountRpc::OverlaysUnmounted`.
+        let overlays_attached_before: Vec<nsm::SbId> = self
+            .guest_overlays
+            .keys()
+            .copied()
+            .filter(|sb| self.mounted_anywhere(*sb))
+            .collect();
         let mut ids = DetIds {
             counters: &mut self.counters,
             planned_mounts: VecDeque::new(),
@@ -2376,6 +2589,7 @@ impl GuestMountState {
                 }
             };
         drop(ids);
+        self.overlays_attached_before = overlays_attached_before;
         let by_unique: BTreeMap<u64, &KernelMount> = outcome
             .table
             .mounts
@@ -4425,75 +4639,46 @@ mod tests {
     }
 
     /// A guest overlay's `work` directory is guarded from its mount until
-    /// its names are presented; the watch and the presentation find it from
-    /// the caller's own root, as the mounter located it (a caller whose root
-    /// `chroot` moved reaches it below that root, or not at all), never by
-    /// resolving the mount's `workdir=` option again.
+    /// the model sees it released and its names presented. The model, not
+    /// host state, decides the release: a plain unmount of its last mount
+    /// releases it; with a bind of it, only the unmount of the last mount
+    /// does; a lazy unmount does when the expiry probe found the detached
+    /// mount unheld, and otherwise leaves its lifetime unknown for good, as
+    /// do a copy in a namespace the model does not hold and a stacked
+    /// overlay. The work directory is found from the caller's own root, as
+    /// the mounter located it (a caller whose root `chroot` moved reaches it
+    /// below that root, or not at all), never by resolving the mount's
+    /// `workdir=` option again.
     #[test]
-    fn a_guest_overlays_work_directory_is_guarded_until_presented() {
-        let view = shown_view(&[10, 11]);
+    fn a_guest_overlay_is_released_as_the_model_decides() {
+        // Every mount shown, so none is a locked copy.
+        let view = shown_view(&[10, 11, 15, 16, 17, 18, 19]);
         let presentation = DetPresentation { memory: 1 << 30 };
         let mounter = DetTid::from_raw(3);
         let jailed = DetTid::from_raw(4);
         let outside = DetTid::from_raw(5);
-        let mut overlay = km(105, 100, 15, "/t/m", 9);
-        overlay.fs_type = b"overlay".to_vec();
-        let mut state = GuestMountState::default();
-        let mut handle = |task: DetTid, rpc: MountRpc| {
-            state.handle(task, rpc, &mut Pool(0), &mut Devs(0), &view, &presentation)
+        let overlay_row = |unique: u64, classic: u32, point: &str| {
+            let mut row = km(unique, 100, classic, point, 9);
+            row.fs_type = b"overlay".to_vec();
+            row
         };
-        assert_eq!(
-            handle(
-                mounter,
-                MountRpc::Seed {
-                    table: KernelTable {
-                        ns_id: 77,
-                        mounts: vec![
-                            km(100, 99, 10, "/", 1),
-                            km(103, 100, 11, "/data", 4),
-                            overlay
-                        ],
-                    },
-                    now: (0, 0),
-                }
-            ),
-            MountReply::Seeded
-        );
+        let base = [km(100, 99, 10, "/", 1), km(103, 100, 11, "/data", 4)];
+        let table = |extra: &[KernelMount]| KernelTable {
+            ns_id: 77,
+            mounts: base.iter().chain(extra).cloned().collect(),
+        };
         let work = DirIdentity {
             dev: 0x0801,
             ino: 4242,
             btime: Some((1_700_000_000, 5)),
         };
-        assert_eq!(
-            handle(
-                mounter,
-                MountRpc::TrackOverlay {
-                    kernel_mount_id: 105,
-                    work,
-                    path: b"/t/w/work".to_vec(),
-                }
-            ),
-            MountReply::Seeded
-        );
-        match handle(mounter, MountRpc::GuardedWorkDirs) {
-            MountReply::GuardedWorkDirs(guarded) => {
-                assert_eq!(guarded.len(), 1);
-                assert_eq!(guarded[0].0, work);
-                assert!(guarded[0].1.contains("mounted"), "{guarded:?}");
-            }
-            other => panic!("{other:?}"),
-        }
-        let sb = match handle(mounter, MountRpc::OverlayWatches) {
-            MountReply::OverlayWatches(watches) => {
-                assert_eq!(watches.len(), 1, "{watches:?}");
-                assert_eq!(watches[0].1, b"/t/m".to_vec());
-                assert_eq!(watches[0].2, 105);
-                watches[0].0
-            }
-            other => panic!("{other:?}"),
+        let root_fact = |kernel_mount_id: u64| WireFact {
+            kernel_mount_id,
+            path: b"/".to_vec(),
+            file_type: WireFileType::Directory,
+            is_mount_root: true,
+            final_is_symlink: false,
         };
-        // A task whose root is /t finds the work directory at /w/work, not
-        // at /t/w/work from its root; one whose root is /data cannot reach it.
         let dir = |kernel_mount_id: u64, path: &[u8]| WireFact {
             kernel_mount_id,
             path: path.to_vec(),
@@ -4501,70 +4686,422 @@ mod tests {
             is_mount_root: false,
             final_is_symlink: false,
         };
-        handle(
+        // A state with the overlay mounted at /t/m (kernel 105), tracked.
+        let mounted = || {
+            let mut state = GuestMountState::default();
+            let mut handle = |task: DetTid, rpc: MountRpc| {
+                state.handle(task, rpc, &mut Pool(0), &mut Devs(0), &view, &presentation)
+            };
+            assert_eq!(
+                handle(
+                    mounter,
+                    MountRpc::Seed {
+                        table: table(&[overlay_row(105, 15, "/t/m")]),
+                        now: (0, 0),
+                    }
+                ),
+                MountReply::Seeded
+            );
+            assert_eq!(
+                handle(
+                    mounter,
+                    MountRpc::TrackOverlay {
+                        kernel_mount_id: 105,
+                        work,
+                        path: b"/t/w/work".to_vec(),
+                        layers: vec![100],
+                    }
+                ),
+                MountReply::Seeded
+            );
+            handle(
+                mounter,
+                MountRpc::Prepare {
+                    kernel_ns: 77,
+                    cap_sys_admin: true,
+                },
+            );
+            state
+        };
+        let rpc = |state: &mut GuestMountState, task: DetTid, rpc: MountRpc| {
+            state.handle(
+                task,
+                rpc,
+                &mut Pool(100),
+                &mut Devs(100),
+                &view,
+                &presentation,
+            )
+        };
+        let umount =
+            |state: &mut GuestMountState, target: u64, flags: u64, after: &[KernelMount]| {
+                let reply = rpc(
+                    state,
+                    mounter,
+                    MountRpc::Commit {
+                        op: MountOp::Umount {
+                            target: b"/t/m".to_vec(),
+                            flags,
+                        },
+                        facts: vec![Ok(root_fact(target))],
+                        outcome: Outcome {
+                            result: Ok(0),
+                            table: table(after),
+                        },
+                        now: (0, 0),
+                    },
+                );
+                assert!(
+                    matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+                    "{reply:?}"
+                );
+            };
+        let guard =
+            |state: &mut GuestMountState| match rpc(state, mounter, MountRpc::GuardedWorkDirs) {
+                MountReply::GuardedWorkDirs(guarded) => guarded,
+                other => panic!("{other:?}"),
+            };
+        let sb_of = |state: &GuestMountState| {
+            state
+                .model
+                .mount(state.model.mount_by_kernel(105).expect("mounted"))
+                .expect("held")
+                .sb
+                .0
+        };
+
+        // Mounted: guarded, said so; a plain unmount of it is affected, with
+        // nothing to probe; a lazy one probes the mount itself.
+        let mut state = mounted();
+        let sb = sb_of(&state);
+        let guarded = guard(&mut state);
+        assert_eq!(guarded.len(), 1);
+        assert_eq!(guarded[0].0, work);
+        assert!(guarded[0].1.contains("mounted"), "{guarded:?}");
+        assert_eq!(
+            rpc(
+                &mut state,
+                mounter,
+                MountRpc::OverlayUnmountCandidates {
+                    target: root_fact(105),
+                    detach: false,
+                }
+            ),
+            MountReply::OverlayUnmountCandidates {
+                affected: true,
+                probes: vec![],
+            }
+        );
+        assert_eq!(
+            rpc(
+                &mut state,
+                mounter,
+                MountRpc::OverlayUnmountCandidates {
+                    target: root_fact(105),
+                    detach: true,
+                }
+            ),
+            MountReply::OverlayUnmountCandidates {
+                affected: true,
+                probes: vec![(b"/t/m".to_vec(), 105)],
+            }
+        );
+        // An unmount of another mount affects no guest overlay.
+        assert_eq!(
+            rpc(
+                &mut state,
+                mounter,
+                MountRpc::OverlayUnmountCandidates {
+                    target: root_fact(103),
+                    detach: true,
+                }
+            ),
+            MountReply::OverlayUnmountCandidates {
+                affected: false,
+                probes: vec![],
+            }
+        );
+        // A plain unmount of its only mount releases it, found from the
+        // caller's root.
+        umount(&mut state, 105, 0, &[]);
+        assert_eq!(
+            rpc(
+                &mut state,
+                mounter,
+                MountRpc::OverlaysUnmounted { freed: vec![] }
+            ),
+            MountReply::OverlaysToPresent(vec![(sb, work, Some(b"/t/w/work".to_vec()))])
+        );
+        // From a root chroot moved to /t, at /w/work; from /data, nowhere.
+        rpc(
+            &mut state,
             jailed,
             MountRpc::Chroot {
                 root: Some(dir(100, b"/t")),
             },
         );
-        handle(
+        rpc(
+            &mut state,
             outside,
             MountRpc::Chroot {
-                root: Some(WireFact {
-                    is_mount_root: true,
-                    path: b"/".to_vec(),
-                    ..dir(103, b"/")
-                }),
+                root: Some(root_fact(103)),
             },
         );
+        state.overlays_attached_before = vec![nsm::SbId(sb)];
         assert_eq!(
-            handle(jailed, MountRpc::OverlaysReleased { released: vec![sb] }),
+            rpc(
+                &mut state,
+                jailed,
+                MountRpc::OverlaysUnmounted { freed: vec![] }
+            ),
             MountReply::OverlaysToPresent(vec![(sb, work, Some(b"/w/work".to_vec()))])
         );
+        state.overlays_attached_before = vec![nsm::SbId(sb)];
         assert_eq!(
-            handle(mounter, MountRpc::OverlaysReleased { released: vec![sb] }),
-            MountReply::OverlaysToPresent(vec![(sb, work, Some(b"/t/w/work".to_vec()))])
-        );
-        assert_eq!(
-            handle(outside, MountRpc::OverlaysReleased { released: vec![sb] }),
+            rpc(
+                &mut state,
+                outside,
+                MountRpc::OverlaysUnmounted { freed: vec![] }
+            ),
             MountReply::OverlaysToPresent(vec![(sb, work, None)])
         );
-        // A superblock the kernel released that is no guest overlay: nothing.
-        assert_eq!(
-            handle(
-                mounter,
-                MountRpc::OverlaysReleased {
-                    released: vec![sb + 1000]
-                }
-            ),
-            MountReply::OverlaysToPresent(vec![])
-        );
-        // Not presentable: it stays guarded, saying why.
-        handle(
+        // Not presentable: it stays guarded, saying why; presented: forgotten.
+        rpc(
+            &mut state,
             outside,
             MountRpc::OverlayPresentation {
                 sb,
                 outcome: Err("its work directory lies outside the unmounting task's root".into()),
             },
         );
-        match handle(mounter, MountRpc::GuardedWorkDirs) {
-            MountReply::GuardedWorkDirs(guarded) => {
-                assert_eq!(guarded.len(), 1);
-                assert!(guarded[0].1.contains("outside the unmounting task's root"));
-            }
-            other => panic!("{other:?}"),
-        }
-        // Presented: no longer guarded.
-        handle(
+        assert!(
+            guard(&mut state)[0]
+                .1
+                .contains("outside the unmounting task's root")
+        );
+        rpc(
+            &mut state,
             mounter,
             MountRpc::OverlayPresentation {
                 sb,
                 outcome: Ok(()),
             },
         );
+        assert_eq!(guard(&mut state), vec![]);
+
+        // With a bind of it at /t/m2 (kernel 106), the first unmount releases
+        // nothing; the second does.
+        let mut state = mounted();
+        let reply = rpc(
+            &mut state,
+            mounter,
+            MountRpc::Commit {
+                op: MountOp::Mount {
+                    source: Some(b"/t/m".to_vec()),
+                    target: b"/t/m2".to_vec(),
+                    fstype: None,
+                    flags: nsm::MS_BIND,
+                    data: None,
+                },
+                facts: vec![Ok(root_fact(105)), Ok(dir(100, b"/t/m2"))],
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: table(&[overlay_row(105, 15, "/t/m"), overlay_row(106, 16, "/t/m2")]),
+                },
+                now: (0, 0),
+            },
+        );
+        assert!(
+            matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+            "{reply:?}"
+        );
+        umount(&mut state, 105, 0, &[overlay_row(106, 16, "/t/m2")]);
         assert_eq!(
-            handle(mounter, MountRpc::GuardedWorkDirs),
-            MountReply::GuardedWorkDirs(vec![])
+            rpc(
+                &mut state,
+                mounter,
+                MountRpc::OverlaysUnmounted { freed: vec![] }
+            ),
+            MountReply::OverlaysToPresent(vec![])
+        );
+        assert!(guard(&mut state)[0].1.contains("mounted"));
+        umount(&mut state, 106, 0, &[]);
+        match rpc(
+            &mut state,
+            mounter,
+            MountRpc::OverlaysUnmounted { freed: vec![] },
+        ) {
+            MountReply::OverlaysToPresent(found) => assert_eq!(found.len(), 1, "{found:?}"),
+            other => panic!("{other:?}"),
+        }
+
+        // A lazy unmount: released when the probe found the mount unheld...
+        let mut state = mounted();
+        umount(&mut state, 105, linux_ns_model::MNT_DETACH, &[]);
+        match rpc(
+            &mut state,
+            mounter,
+            MountRpc::OverlaysUnmounted { freed: vec![105] },
+        ) {
+            MountReply::OverlaysToPresent(found) => assert_eq!(found.len(), 1, "{found:?}"),
+            other => panic!("{other:?}"),
+        }
+        // A lazy unmount of a tmpfs it is mounted on detaches it too: released
+        // when the probe found it unheld, though the model names only the
+        // tmpfs as the unmount's victim.
+        let mut state = GuestMountState::default();
+        let tmpfs = km(108, 100, 18, "/t/tm", 7);
+        let mut below = overlay_row(109, 19, "/t/tm/m");
+        below.parent_unique_id = 108;
+        assert_eq!(
+            rpc(
+                &mut state,
+                mounter,
+                MountRpc::Seed {
+                    table: table(&[tmpfs.clone(), below]),
+                    now: (0, 0),
+                }
+            ),
+            MountReply::Seeded
+        );
+        rpc(
+            &mut state,
+            mounter,
+            MountRpc::TrackOverlay {
+                kernel_mount_id: 109,
+                work,
+                path: b"/t/w/work".to_vec(),
+                layers: vec![100],
+            },
+        );
+        rpc(
+            &mut state,
+            mounter,
+            MountRpc::Prepare {
+                kernel_ns: 77,
+                cap_sys_admin: true,
+            },
+        );
+        assert_eq!(
+            rpc(
+                &mut state,
+                mounter,
+                MountRpc::OverlayUnmountCandidates {
+                    target: root_fact(108),
+                    detach: true,
+                }
+            ),
+            MountReply::OverlayUnmountCandidates {
+                affected: true,
+                probes: vec![(b"/t/tm/m".to_vec(), 109)],
+            }
+        );
+        let reply = rpc(
+            &mut state,
+            mounter,
+            MountRpc::Commit {
+                op: MountOp::Umount {
+                    target: b"/t/tm".to_vec(),
+                    flags: linux_ns_model::MNT_DETACH,
+                },
+                facts: vec![Ok(root_fact(108))],
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: table(&[]),
+                },
+                now: (0, 0),
+            },
+        );
+        assert!(
+            matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+            "{reply:?}"
+        );
+        match rpc(
+            &mut state,
+            mounter,
+            MountRpc::OverlaysUnmounted { freed: vec![109] },
+        ) {
+            MountReply::OverlaysToPresent(found) => assert_eq!(found.len(), 1, "{found:?}"),
+            other => panic!("{other:?}"),
+        }
+        // ... and otherwise its lifetime is unknown for good.
+        let mut state = mounted();
+        umount(&mut state, 105, linux_ns_model::MNT_DETACH, &[]);
+        assert_eq!(
+            rpc(
+                &mut state,
+                mounter,
+                MountRpc::OverlaysUnmounted { freed: vec![] }
+            ),
+            MountReply::OverlaysToPresent(vec![])
+        );
+        let guarded = guard(&mut state);
+        assert!(guarded[0].1.contains("cannot tell") && guarded[0].1.contains("lazy unmount"));
+
+        // A copy in a namespace the model does not hold, and a stacked
+        // overlay, make its lifetime unknown too.
+        let mut state = mounted();
+        state.fork(mounter, DetTid::from_raw(9), true);
+        assert!(
+            guard(&mut state)[0]
+                .1
+                .contains("a clone copied a mount of it")
+        );
+        let mut state = mounted();
+        let mut stacked = overlay_row(107, 17, "/t/s");
+        stacked.dev_minor = 12;
+        let reply = rpc(
+            &mut state,
+            mounter,
+            MountRpc::Commit {
+                op: MountOp::Mount {
+                    source: Some(b"overlay".to_vec()),
+                    target: b"/t/s".to_vec(),
+                    fstype: Some(b"overlay".to_vec()),
+                    flags: 0,
+                    data: Some(b"lowerdir=/t/m,upperdir=/t/u2,workdir=/t/w2".to_vec()),
+                },
+                facts: vec![Ok(dir(100, b"/t/s"))],
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: table(&[overlay_row(105, 15, "/t/m"), stacked]),
+                },
+                now: (0, 0),
+            },
+        );
+        assert!(
+            matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+            "{reply:?}"
+        );
+        assert_eq!(
+            rpc(
+                &mut state,
+                mounter,
+                MountRpc::TrackOverlay {
+                    kernel_mount_id: 107,
+                    work: DirIdentity { ino: 4343, ..work },
+                    path: b"/t/w2/work".to_vec(),
+                    layers: vec![105, 100],
+                }
+            ),
+            MountReply::Seeded
+        );
+        let guarded = guard(&mut state);
+        assert_eq!(guarded.len(), 2);
+        assert!(
+            guarded
+                .iter()
+                .any(|(id, why)| *id == work && why.contains("uses it as a layer")),
+            "{guarded:?}"
+        );
+        umount(&mut state, 105, 0, &[overlay_row(107, 17, "/t/s")]);
+        assert_eq!(
+            rpc(
+                &mut state,
+                mounter,
+                MountRpc::OverlaysUnmounted { freed: vec![] }
+            ),
+            MountReply::OverlaysToPresent(vec![])
         );
     }
 }

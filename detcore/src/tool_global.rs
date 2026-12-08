@@ -9330,8 +9330,10 @@ pub enum SignalScope {
 /// `MountOp::CloneMountNs` and the operands of `MountRpc::Reconcile`. 77 adds
 /// `Resources::signal_wake_mask`, by which the scheduler readies a signalfd
 /// reader or an `rt_sigtimedwait` waiter at the send that queues one of its
-/// signals. 77 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 77;
+/// signals. 78 retypes the guest overlays' lifetime record
+/// (`OverlayUnmountCandidates`, `OverlaysUnmounted`, `TrackOverlay`'s layers)
+/// for the model's release decision. 78 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 78;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a

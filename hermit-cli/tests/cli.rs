@@ -16018,8 +16018,8 @@ fn overlay_temp_names_case(test: &str, case: &str) -> Option<Output> {
     Some(output)
 }
 
-/// A guest overlay's work directory is not read before the kernel has
-/// released the overlay and Detcore has presented its temporary names: a
+/// A guest overlay's work directory is not read before the model has seen
+/// the overlay released and Detcore has presented its temporary names: a
 /// listing of it while the overlay is mounted, or after a lazy unmount that
 /// left it held by an open file (the kernel releases it later, when the file
 /// is closed, which Detcore does not see), stops the run by name.
@@ -16029,7 +16029,11 @@ fn an_overlays_work_directory_is_refused_until_its_names_are_presented() {
     let test = "an_overlays_work_directory_is_refused_until_its_names_are_presented";
     for (case, why) in [
         ("live", "the overlay is mounted"),
-        ("held", "the overlay was not seen released"),
+        (
+            "held",
+            "a lazy unmount detached a mount of it that a file, a working directory or a \
+             mapping may still hold",
+        ),
     ] {
         let Some(output) = overlay_temp_names_case(test, case) else {
             return;
@@ -16070,6 +16074,9 @@ fn overlay_temporary_names_are_presented_when_the_superblock_is_released() {
             &["overlay a: work=['#80000000'] upper=['f']"][..],
         ),
         ("detach", &["overlay a: work=['#80000000'] upper=['f']"][..]),
+        // Mounted, but nothing made a temporary file: a listing reveals no
+        // host name, and is Linux's answer.
+        ("empty", &["overlay a: work=[] upper=[]"][..]),
         (
             "chroot",
             &[
