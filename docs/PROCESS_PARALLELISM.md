@@ -170,14 +170,22 @@ held callbacks and native-work records. An incomplete inventory, an unheld
 owner (including one retained during its normal exit hook), retained vfork
 ownership or unsettled native work returns `NotReady`
 without changing custody, pins, the collection sequence or active reservation,
-or publishing a run failure. The backend checks all member states before
-installing any pin. Custody mutexes use a private address order solely to avoid
-deadlock; that order is not a scheduling priority. Successful attempts use the
+or publishing a run failure. After the early already-active collection refusal,
+the backend inspects every available registered custody, even when an inventory
+or observer is incomplete. Fatal corruption outranks an already-held collection,
+which outranks unreadiness; fatal and pending diagnostics have fixed priorities.
+The backend checks all member states before installing any pin. Custody mutexes
+use a private address order solely to avoid deadlock; guards are mapped back
+to registration order before members and facts are emitted. Neither order is
+a scheduling priority. Successful attempts use the
 same map reads and original-generation checks as strict capture. Detected owner
 or stop invariant failures publish a named run failure even before pinning,
 outside all inventory, custody and native-work locks. Unsupported capture, an
 already-held collection and checked identity exhaustion refuse without failing
-the run or reserving a new collection. Any failure after pinning fails the run.
+the run or reserving a new collection. Strict capture preserves its original
+initial currentness check: an invalid initiating receipt returns its error
+without publishing failure there. The attempt path publishes that error.
+Any failure after pinning fails the run.
 The strict `capture_retained_tasks` operation continues to abort on not-ready
 owners; it must not be used to poll readiness.
 
@@ -194,9 +202,21 @@ progress. The retiring-owner controls hold a real child's normal exit hook
 open: an attempt returns `OwnerNotHeld`, then captures the remaining owner with
 sequence one after the hook finishes and releases it for guest progress.
 Strict capture during the same exit hook publishes its named run failure
-before returning. Retry-specific newborn and vfork controls remain open.
-Pre-pin owner/stop invariant failure publication still lacks a discriminating
-real-process control; malformed private state is not a lifecycle fixture.
+before returning. A retry control checks the retained-vfork exclusion after
+real exec. Retry-specific newborn control remains open. Other real controls
+kill the initiating stopped task and distinguish strict return-only currentness
+failure from the attempt's exactly-once publication, and retain a first capture
+through a nonfatal second attempt before releasing it for guest progress.
+The two-process controls require facts in registration order.
+
+Separate private policy tests use synthetic phase values to check every
+unheld phase, fixed diagnostic precedence, fatal-versus-pending outcomes in
+both orders, and a pin that cannot mask corruption. They do not claim kernel
+lifecycle coverage for Installed, Authorized, Running or Skipping. A private
+arithmetic control seeds the actual collection registry at exhaustion and
+checks that refusal publishes nothing and changes no reservation. These
+controls complement the real stopped-owner tests; fabricated private state
+is not an admission proof.
 
 Vfork exclusion lasts until the retained child's final retirement, including
 after a successful exec. Since glibc `posix_spawn` uses vfork, this prevents
@@ -219,7 +239,9 @@ or the redundancy argument must be reviewed.
 Before any runtime adapter uses this capture, it must coordinate actual owner
 transitions with the nonfatal attempt API, rather than exposing host-dependent
 attempt counts or not-ready reasons to the guest. No authenticated all-task
-barrier or runtime adapter exists yet. Failed capture, failed release and
+barrier or runtime adapter exists yet. Capture must run on the original
+callback execution thread; ptrace asserts that identity in debug builds.
+Failed capture, failed release and
 drop can synchronously report a backend failure into the Tool. In Detcore that
 callback takes the scheduler mutex, so the adapter must not hold that mutex
 across any of these operations, including error unwinding. Member order,
