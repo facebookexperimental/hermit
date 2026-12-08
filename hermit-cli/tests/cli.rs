@@ -16886,6 +16886,78 @@ fn run_kvm_a_read_below_a_procfs_mounted_elsewhere_is_refused_by_name() {
     assert!(!stdout(&output).contains("rc="), "{}", stdout(&output));
 }
 
+/// The run's first process unshares its mount namespace (`exec unshare -m`
+/// keeps it the first process) and mounts a tmpfs over the directory the
+/// run's `--summary-json` and `--record-preemptions-to` name; both files
+/// still reach that directory on the host, and the guest's file in its tmpfs
+/// does not. On KVM the first process runs on the thread that drives the
+/// run, which returns to the namespaces it started in at the run's end
+/// (reverie-linuxemu's `return_driving_thread`), and Detcore writes both
+/// files through its handle on the host root (`host_fs`); on ptrace, the
+/// reference, the tracer never leaves them.
+fn run_outputs_after_a_first_process_unshare_covers_their_directory(backend: &str) {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let summary = directory.path().join("summary.json");
+    let schedule = directory.path().join("preemptions.json");
+    let summary_arg = format!("--summary-json={}", summary.display());
+    let schedule_arg = format!("--record-preemptions-to={}", schedule.display());
+    let covered = directory
+        .path()
+        .to_str()
+        .expect("directory path should be UTF-8");
+    let script = format!(
+        "exec unshare -m sh -c 'set -e; mount -t tmpfs none \"$1\"; echo guest > \"$1/inside\"; \
+         echo \"covered: $(ls \"$1\")\"' sh {covered}"
+    );
+    let args = [
+        backend,
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        &summary_arg,
+        &schedule_arg,
+        "--",
+        "/bin/sh",
+        "-c",
+        &script,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), "covered: inside\n", "{backend}");
+    let written = fs::read_to_string(&summary)
+        .unwrap_or_else(|error| panic!("{backend}: no summary at {}: {error}", summary.display()));
+    let parsed: serde_json::Value = serde_json::from_str(&written).expect("the summary is JSON");
+    assert!(
+        parsed["sched_turns"].as_u64().is_some(),
+        "{backend}: {parsed}"
+    );
+    assert!(
+        schedule.is_file(),
+        "{backend}: no preemption record at {}",
+        schedule.display()
+    );
+    assert!(
+        !directory.path().join("inside").exists(),
+        "{backend}: the guest's file reached the host directory"
+    );
+}
+
+#[test]
+fn run_kvm_outputs_after_a_first_process_unshare_covers_their_directory() {
+    if kvm_unavailable("run_kvm_outputs_after_a_first_process_unshare_covers_their_directory") {
+        eprintln!("skipping the KVM covered-outputs case: /dev/kvm is unavailable");
+        return;
+    }
+    run_outputs_after_a_first_process_unshare_covers_their_directory("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_outputs_after_a_first_process_unshare_covers_their_directory() {
+    run_outputs_after_a_first_process_unshare_covers_their_directory("--backend=ptrace");
+}
+
 /// A mount in Hermit's container namespace, the run's first, with no
 /// unshare: a tmpfs mounted, written, read back and unmounted. On KVM the
 /// supervisor's threads share that namespace, as a ptrace tracer does, and
