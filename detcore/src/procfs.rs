@@ -101,6 +101,12 @@ enum ProcfsKind {
     /// spelling names a process whose limits this rendering does not read
     /// yet, which is refused by name.
     Limits(bool),
+    /// A process's `oom_score_adj`, `oom_adj` or `oom_score`: the first two
+    /// rendered from, and written to, Detcore's record of the guest's value
+    /// (`oom_score_adj`), never the kernel's; `oom_score` refused by name.
+    /// `true` for the reader's own process (the `self` and `thread-self`
+    /// spellings); another process's file is refused by name.
+    Oom(crate::oom_score_adj::OomFile, bool),
     SystemStat,
     Cpuinfo,
     /// `/proc/diskstats`: the block devices the host's kernel lists, which
@@ -2044,6 +2050,10 @@ pub(crate) struct ProcfsSnapshotContext {
     /// `prlimit64` ABI's units (`tool_local::ResourceLimits`). Built by the
     /// caller.
     pub(crate) guest_limits: Option<Vec<(u64, u64)>>,
+    /// For an `oom_score_adj` or `oom_adj` snapshot of the reader's own
+    /// process, its value in Detcore's record (`oom_score_adj`). Built by the
+    /// caller.
+    pub(crate) guest_oom: Option<i16>,
 }
 
 /// What the `lock:` lines of a descriptor's fdinfo the kernel printed show
@@ -2122,6 +2132,7 @@ impl ProcfsFile {
                 ProcfsKind::TimerSlack(target)
             }
             "/proc/self/limits" | "/proc/thread-self/limits" => ProcfsKind::Limits(true),
+            other if let Some((file, own)) = oom_file(other) => ProcfsKind::Oom(file, own),
             other if is_process_file_path(other, "limits") => ProcfsKind::Limits(false),
             "/proc/cpuinfo" => ProcfsKind::Cpuinfo,
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -2932,6 +2943,9 @@ impl ProcfsFile {
             | ProcfsKind::ProcessIo
             | ProcfsKind::ArchStatus
             | ProcfsKind::Limits(_) => false,
+            // `oom_score_adj` and `oom_adj` have `.read` and no `.read_iter`
+            // (fs/proc/base.c), and `oom_score` is a `ONE()` entry.
+            ProcfsKind::Oom(..) => false,
             _ => true,
         }
     }
@@ -3479,6 +3493,7 @@ impl ProcfsFile {
             uts_name,
             guest_seccomp_status,
             guest_limits,
+            guest_oom,
         } = context;
         // Linux prints a task's `Cpus_allowed` with `nr_cpu_ids` bits.
         let cpus_allowed = cpus_allowed.map(|cpus| (cpus, machine.cpus));
@@ -3593,6 +3608,20 @@ impl ProcfsFile {
             }
             ProcfsKind::Limits(own) => checked_or_refusal(
                 render_limits(*own, guest_limits.as_deref()),
+                &mut sanitize_refusal,
+            ),
+            ProcfsKind::Oom(file, own) => checked_or_refusal(
+                match (own, guest_oom) {
+                    (true, Some(adj)) => crate::oom_score_adj::render(*file, adj),
+                    _ if *file == crate::oom_score_adj::OomFile::Score => {
+                        crate::oom_score_adj::render(*file, 0)
+                    }
+                    _ => Err(format!(
+                        "{file:?}: Detcore serves the oom_score_adj files from its record for the \
+                         reader's own process (/proc/self, /proc/thread-self) only; another \
+                         process's are not read yet"
+                    )),
+                },
                 &mut sanitize_refusal,
             ),
             ProcfsKind::SystemStat => sanitize_system_stat(
@@ -3771,6 +3800,15 @@ impl ProcfsFile {
         self.read_pos = Some(self.offset);
     }
 
+    /// The `oom_score_adj`-family file this is, and whether it is the
+    /// reader's own process's.
+    pub(crate) fn oom_file(&self) -> Option<(crate::oom_score_adj::OomFile, bool)> {
+        match self.kind {
+            ProcfsKind::Oom(file, own) => Some((file, own)),
+            _ => None,
+        }
+    }
+
     /// Whether this is a timer-slack procfs file, including the `self` alias
     /// whose target is still unbound.
     pub(crate) fn is_timer_slack(&self) -> bool {
@@ -3915,7 +3953,10 @@ impl ProcfsFile {
     /// read's snapshot served every later read of the description (cold
     /// review of 98cefe1d, item 4 finding 4). Nothing for any other file.
     pub(crate) fn drop_snapshot_formatted_at_every_read(&mut self) {
-        if matches!(self.kind, ProcfsKind::UtsName(_)) {
+        // So are `oom_score_adj` and `oom_adj` (`oom_score_adj_read`,
+        // `oom_adj_read`, fs/proc/base.c), which format the value at each
+        // read, from Detcore's record at that read.
+        if matches!(self.kind, ProcfsKind::UtsName(_) | ProcfsKind::Oom(..)) {
             self.contents = None;
         }
     }
@@ -4097,6 +4138,21 @@ fn proc_net_alias(path: &str) -> Option<String> {
     };
     (!rest.is_empty() && rest.iter().all(|part| !part.is_empty()))
         .then(|| format!("/proc/net/{}", rest.join("/")))
+}
+
+/// The `oom_score_adj`-family file `path` names, and whether it is the
+/// reader's own process's (`self`, `thread-self`).
+fn oom_file(path: &str) -> Option<(crate::oom_score_adj::OomFile, bool)> {
+    use crate::oom_score_adj::OomFile;
+    let (file, name) = [
+        (OomFile::ScoreAdj, "oom_score_adj"),
+        (OomFile::Adj, "oom_adj"),
+        (OomFile::Score, "oom_score"),
+    ]
+    .into_iter()
+    .find(|(_, name)| is_process_file_path(path, name))?;
+    let own = path == format!("/proc/self/{name}") || path == format!("/proc/thread-self/{name}");
+    Some((file, own))
 }
 
 fn is_process_file_path(path: &str, filename: &str) -> bool {

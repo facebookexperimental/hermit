@@ -2849,6 +2849,11 @@ impl DetFd {
         })
     }
 
+    /// The `oom_score_adj`-family file this is (`ProcfsFile::oom_file`).
+    pub(crate) fn procfs_oom_file(&self) -> Option<(crate::oom_score_adj::OomFile, bool)> {
+        self.with_description(|d| d.procfs.as_ref().and_then(ProcfsFile::oom_file))
+    }
+
     /// Namespace-visible task id and stable proc inode bound at open time.
     pub(crate) fn procfs_timer_slack_binding(&self) -> Option<(i32, u64, u64)> {
         self.with_description(|d| d.procfs.as_ref().and_then(ProcfsFile::timer_slack_binding))

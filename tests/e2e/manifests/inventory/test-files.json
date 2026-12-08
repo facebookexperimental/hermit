@@ -1807,6 +1807,12 @@
       "why": "tests/c/omitted_procfs_names.c is owned by hermit-cli/tests/cli.rs: the CLI tests detcore_omits_the_procfs_names_outside_the_level_on_every_backend and detcore_omits_the_procfs_names_outside_the_level_on_dbt (DBT's runs, https://github.com/rrnewton/hermit/issues/4783) run it (the first of them natively too, to show that the host has the omitted names) on ptrace, DBT, KVM and e9patch preprocessing with ptrace at --proc=standard and --proc=minimal (verified at L2; SaBRe, LiteInst and in-guest-trap are named as not yet, with their issues), on ptrace without virtualized metadata, and under record and replay. They require /proc names in no level (kallsyms, kcore, sysvipc, sys/kernel/core_pattern and others), and at minimal the standard level's names, to fail as Linux fails a missing procfs name through the calls and spellings it tries, listings to leave them out, and the level's names to stay (https://github.com/rrnewton/hermit/issues/4266). Each run's expected output names the checks it cannot make there (KVM's own /proc, the KVM backend's missing calls, record and replay, the kernel's listings without virtualized metadata). It stays a fixture because a generic manifest cannot compare one guest across backends, levels and modes."
     },
     {
+      "disposition": "manifest-test",
+      "path": "tests/c/oom_score_adj_virtual.c",
+      "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
+      "why": "tests/c/oom_score_adj_virtual.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
+    },
+    {
       "disposition": "guest-fixture",
       "path": "tests/c/open_own_exe.c",
       "runner": "hermit-cli/tests/cli.rs",

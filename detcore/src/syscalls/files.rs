@@ -5378,6 +5378,132 @@ impl<T: RecordOrReplay> Detcore<T> {
         Ok(total as i64)
     }
 
+    /// The `oom_score_adj` or `oom_adj` file `fd` is, whose writes Detcore
+    /// serves from its record (`oom_score_adj`).
+    fn oom_write_file<G: Guest<Self>>(
+        &self,
+        guest: &G,
+        fd: RawFd,
+    ) -> Result<Option<(crate::oom_score_adj::OomFile, bool)>, Errno> {
+        guest.thread_state().with_detfd(fd, |detfd| {
+            detfd
+                .procfs_oom_file()
+                .filter(|(file, _)| *file != crate::oom_score_adj::OomFile::Score)
+        })
+    }
+
+    /// Whether the calling task has `CAP_SYS_RESOURCE` in the initial user
+    /// namespace (`capable()`): only a task in that namespace, whose user
+    /// namespace link names `PROC_USER_INIT_INO`, can, if its effective set
+    /// has it.
+    async fn capable_sys_resource<G: Guest<Self>>(&self, guest: &mut G) -> Result<bool, Error> {
+        const PROC_USER_INIT_INO: u64 = 0xEFFF_FFFD;
+        const CAP_SYS_RESOURCE: u32 = 24;
+        let tid = guest.tid().as_raw();
+        let link = crate::host_fs::read_link(format!("/proc/{tid}/ns/user"));
+        match link {
+            Ok(target) if target == Path::new(&format!("user:[{PROC_USER_INIT_INO}]")) => {
+                Ok(Self::inject_effective_capabilities(guest)
+                    .await?
+                    .is_some_and(|effective| effective & (1 << CAP_SYS_RESOURCE) != 0))
+            }
+            Ok(_) => Ok(false),
+            Err(error) => {
+                let reason = format!(
+                    "oom_score_adj: Detcore cannot tell whether the writer has CAP_SYS_RESOURCE \
+                     in the initial user namespace (its user namespace link: {error})"
+                );
+                self.refuse_unserviceable_operation_because(
+                    guest,
+                    Sysno::write,
+                    Errno::EACCES,
+                    &reason,
+                )
+                .await
+                .map(|_| false)
+            }
+        }
+    }
+
+    /// A write of `segments` (address and length, one per `.write` call: a
+    /// vectored write calls it once per segment, as `do_loop_readv_writev`
+    /// does) to the `oom_score_adj` or `oom_adj` file `fd`, served from
+    /// Detcore's record and never the kernel's (`oom_score_adj_write`,
+    /// `oom_adj_write`, fs/proc/base.c). Each call reads at most 12 bytes
+    /// and returns how many it read; a vectored write stops at the first
+    /// short or failed call.
+    async fn write_oom<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+        file: crate::oom_score_adj::OomFile,
+        own: bool,
+        segments: Vec<(Option<u64>, usize)>,
+        vectored: bool,
+    ) -> Result<i64, Error> {
+        guest.thread_state().with_detfd(fd, |detfd| {
+            let flags = detfd.status_flags();
+            (flags & libc::O_PATH == 0 && flags & libc::O_ACCMODE != libc::O_RDONLY)
+                .then_some(())
+                .ok_or(Errno::EBADF)
+        })??;
+        if !own {
+            let reason = format!(
+                "{file:?}: Detcore serves writes to the oom_score_adj files from its record for \
+                 the writer's own process (/proc/self, /proc/thread-self) only"
+            );
+            return self
+                .refuse_unserviceable_operation_because(guest, Sysno::write, Errno::EACCES, &reason)
+                .await;
+        }
+        let capable = self.capable_sys_resource(guest).await?;
+        let process = guest
+            .thread_state()
+            .detpid
+            .unwrap_or(guest.thread_state().dettid);
+        let record = std::sync::Arc::clone(&guest.thread_state().oom);
+        let mut remaining: usize = segments.iter().map(|(_, len)| *len).sum();
+        let mut total: i64 = 0;
+        for (address, len) in segments {
+            if vectored && remaining == 0 {
+                break;
+            }
+            remaining -= len;
+            let count = len.min(crate::oom_score_adj::WRITE_BYTES);
+            let mut bytes = vec![0_u8; count];
+            let outcome = (|| {
+                if count > 0 {
+                    let address = address
+                        .and_then(|address| usize::try_from(address).ok())
+                        .and_then(Addr::<u8>::from_raw)
+                        .ok_or(Errno::EFAULT)?;
+                    guest
+                        .memory()
+                        .read_exact(address, &mut bytes)
+                        .map_err(|_| Errno::EFAULT)?;
+                }
+                let value = crate::oom_score_adj::parse_write(file, &bytes)?;
+                record.set(
+                    process,
+                    value,
+                    file == crate::oom_score_adj::OomFile::Adj,
+                    capable,
+                )
+            })();
+            match outcome {
+                Ok(()) => {
+                    total += count as i64;
+                    if count != len {
+                        break;
+                    }
+                }
+                Err(errno) if total == 0 => return Err(errno.into()),
+                Err(_) => break,
+            }
+        }
+        Ok(total)
+    }
+
     async fn write_timer_slack<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -12381,6 +12507,14 @@ impl<T: RecordOrReplay> Detcore<T> {
                     fdinfo_locks: fdinfo_locks.clone(),
                     guest_seccomp_status,
                     guest_limits: guest_limits.clone(),
+                    guest_oom: Some(
+                        guest.thread_state().oom.value(
+                            guest
+                                .thread_state()
+                                .detpid
+                                .unwrap_or(guest.thread_state().dettid),
+                        ),
+                    ),
                 },
             );
         })?;
@@ -14148,6 +14282,18 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .write_timer_slack(guest, call.fd(), call.buf(), call.len())
                 .await;
         }
+        if let Some((file, own)) = self.oom_write_file(guest, call.fd())? {
+            return self
+                .write_oom(
+                    guest,
+                    call.fd(),
+                    file,
+                    own,
+                    vec![(call.buf().map(|buf| buf.as_raw() as u64), call.len())],
+                    false,
+                )
+                .await;
+        }
         if self.audit_send_outside_turn(guest, call.fd(), call) {
             return Self::audit_send_refused(
                 guest,
@@ -14293,6 +14439,23 @@ impl<T: RecordOrReplay> Detcore<T> {
                 Errno::ESPIPE.into()
             });
         }
+        // An oom_score_adj file is seekable and its `.write` ignores the
+        // position (fs/proc/base.c): a pwrite is a write at any offset.
+        if let Some((file, own)) = self.oom_write_file(guest, call.fd())? {
+            if call.offset() < 0 {
+                return Err(Errno::EINVAL.into());
+            }
+            return self
+                .write_oom(
+                    guest,
+                    call.fd(),
+                    file,
+                    own,
+                    vec![(call.buf().map(|buf| buf.as_raw() as u64), call.len())],
+                    false,
+                )
+                .await;
+        }
 
         let (resource, raw_ino) = guest.thread_state().with_detfd(call.fd(), |detfd| {
             (detfd.resource(), detfd.stat().map(|stat| stat.raw_inode()))
@@ -14397,6 +14560,16 @@ impl<T: RecordOrReplay> Detcore<T> {
             self.require_timer_slack_access(guest, call.fd(), true)?;
             let iovecs = read_iovecs(&guest.memory(), call.iov(), call.len())?;
             return self.writev_timer_slack(guest, call.fd(), iovecs, 0).await;
+        }
+        if let Some((file, own)) = self.oom_write_file(guest, call.fd())? {
+            let iovecs = read_iovecs(&guest.memory(), call.iov(), call.len())?;
+            let segments = iovecs
+                .iter()
+                .map(|iovec| (Some(iovec.base as u64), iovec.len))
+                .collect();
+            return self
+                .write_oom(guest, call.fd(), file, own, segments, true)
+                .await;
         }
         if self.audit_send_outside_turn(guest, call.fd(), call) {
             return Self::audit_send_refused(
@@ -15268,6 +15441,19 @@ impl<T: RecordOrReplay> Detcore<T> {
                 Err(Errno::ESPIPE.into())
             };
         }
+        if let Some((file, own)) = self.oom_write_file(guest, call.fd())? {
+            if vectored_offset(call.pos_l(), call.pos_h()) < 0 {
+                return Err(Errno::EINVAL.into());
+            }
+            let iovecs = read_iovecs(&guest.memory(), call.iov(), call.iov_len())?;
+            let segments = iovecs
+                .iter()
+                .map(|iovec| (Some(iovec.base as u64), iovec.len))
+                .collect();
+            return self
+                .write_oom(guest, call.fd(), file, own, segments, true)
+                .await;
+        }
 
         let (resource, raw_ino) = guest.thread_state().with_detfd(call.fd(), |detfd| {
             (detfd.resource(), detfd.stat().map(|stat| stat.raw_inode()))
@@ -15333,6 +15519,24 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Pwritev2,
     ) -> Result<i64, Error> {
+        // A file with `.write` and no `.write_iter` takes no RWF_ flag but
+        // RWF_HIPRI (`do_loop_readv_writev`).
+        if let Some((file, own)) = self.oom_write_file(guest, call.fd())? {
+            if vectored_offset(call.pos_l(), call.pos_h()) < -1 {
+                return Err(Errno::EINVAL.into());
+            }
+            if call.flags() & !libc::RWF_HIPRI != 0 {
+                return Err(Errno::EOPNOTSUPP.into());
+            }
+            let iovecs = read_iovecs(&guest.memory(), call.iov(), call.iov_len() as usize)?;
+            let segments = iovecs
+                .iter()
+                .map(|iovec| (Some(iovec.base as u64), iovec.len))
+                .collect();
+            return self
+                .write_oom(guest, call.fd(), file, own, segments, true)
+                .await;
+        }
         if self.timer_slack_binding(guest, call.fd())?.is_some() {
             let offset = vectored_offset(call.pos_l(), call.pos_h());
             if offset < -1 {

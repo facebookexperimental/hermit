@@ -87,6 +87,7 @@ mod net_binding;
 pub mod netlink_audit;
 pub mod netlink_route;
 pub mod nonwaiting_write;
+mod oom_score_adj;
 mod page;
 mod pidfd_self;
 #[cfg(test)]
@@ -6692,6 +6693,23 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                         Arc::clone(&pts.1.guest_seccomp)
                     },
                     guest_seccomp_cache: Default::default(),
+                    // A fork child copies its parent's oom_score_adj and minimum
+                    // (`copy_signal`); a thread shares its process's.
+                    oom: {
+                        if !clone_flags.contains(CloneFlags::CLONE_THREAD) {
+                            pts.1.oom.inherit(
+                                pts.1.detpid.unwrap_or(pts.1.dettid),
+                                dettid,
+                                MmId::for_clone(
+                                    pts.1.mm_id,
+                                    dettid,
+                                    clone_flags.contains(CloneFlags::CLONE_VM),
+                                ),
+                                clone_flags.contains(CloneFlags::CLONE_VFORK),
+                            );
+                        }
+                        Arc::clone(&pts.1.oom)
+                    },
                     parent_process_cpu_time: if clone_flags.contains(CloneFlags::CLONE_THREAD) {
                         pts.1.parent_process_cpu_time.clone()
                     } else {
@@ -7074,6 +7092,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
             .thread_state()
             .guest_seccomp
             .at_exec(seccomp_former, seccomp_current);
+        // The exec ends a vfork child's sharing and keeps its oom_score_adj.
+        let oom_process = guest.thread_state().detpid.unwrap_or(seccomp_current);
+        let oom_mm = guest.thread_state().mm_id;
+        guest.thread_state().oom.at_exec(oom_process, oom_mm);
         // Re-emit the registration pairing under the identity the exec
         // bound: a non-leader exec retargets the backend guest_tid to
         // the leader's tid with no fresh thread start, so backend
