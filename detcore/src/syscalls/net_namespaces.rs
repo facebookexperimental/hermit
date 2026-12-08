@@ -30,12 +30,16 @@
 //! (`ThreadState::net_namespace`): a run that never makes a network namespace
 //! takes no step it did not take before.
 //!
-//! **Named gaps.** A socket that arrives over `SCM_RIGHTS` gets a description
-//! Detcore records from `fstat` facts (`syscalls::scm_rights`), which do not
-//! name its namespace, so it is treated as the container's; and a socket
-//! whose port an `exec` released and a failed exec restored goes back to the
-//! container's ledger. Both are wrong only for a socket of a guest-made
-//! namespace.
+//! A socket passed over `SCM_RIGHTS` keeps its namespace too: the received
+//! descriptor joins the description its sender's table modeled, as `dup`
+//! would (`syscalls::scm_rights`), whichever namespace the receiver lives in.
+//!
+//! **Named gaps.** A receipt Detcore cannot match to the messages it queued
+//! (`syscalls::scm_rights`' residuals) records a fresh description from
+//! `fstat` facts, which do not name a namespace, so that socket is treated as
+//! the container's; and a socket whose port an `exec` released and a failed
+//! exec restored goes back to the container's ledger. Both are wrong only for
+//! a socket of a guest-made namespace.
 
 use reverie::Guest;
 
