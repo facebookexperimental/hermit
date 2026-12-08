@@ -357,6 +357,12 @@ impl<T: RecordOrReplay> Detcore<T> {
                 kinds_named(plan.flags)
             );
         }
+        // A new cgroup namespace is rooted at the caller's cgroup: the record
+        // of namespaces takes it before the unshare (the guest-mount model
+        // reads and renders cgroup mounts from it).
+        if flags & libc::CLONE_NEWCGROUP as u64 != 0 {
+            Box::pin(self.prepare_cgroup_root(guest)).await;
+        }
         Ok(plan)
     }
 
