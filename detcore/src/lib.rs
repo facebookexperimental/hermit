@@ -740,6 +740,17 @@ pub fn is_deterministically_refused_syscall(sysno: Sysno) -> bool {
     syscall_classification::is_deterministically_refused_syscall(sysno)
 }
 
+/// Returns whether Detcore answers `sysno` from state it keeps itself rather
+/// than from the kernel (the UTS namespace's host and domain names). A
+/// backend that executes a guest syscall outside `handle_syscall_event`
+/// cannot reach that state, so it must fail closed for these, whatever the
+/// policy: the only consumer is the DBT copied pre-exec child policy, as for
+/// [`is_deterministically_refused_syscall`]. The ptrace and KVM backends
+/// deliver them to `handle_syscall_event`.
+pub fn is_detcore_kept_state_syscall(sysno: Sysno) -> bool {
+    syscall_classification::is_detcore_kept_state_syscall(sysno)
+}
+
 /// Returns whether `sysno` is refused by the default fail-closed policy but
 /// forwarded under the explicit compatibility opt-out. The legacy
 /// `strict_only` name is retained for API compatibility.
@@ -8021,12 +8032,22 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // new mount API answers ENOSYS. In its own box, allocated only
                 // for these calls (`syscall_hot_path_tests` bounds this
                 // handler's future).
+                //
+                // Only where the guest runs in hermit-cli's container
+                // (`DetConfig::container_procfs`), whose user and mount
+                // namespaces Hermit created and the model assumes (the guest
+                // is root in its user namespace, and the launch namespace is
+                // the container's). Without it (`--no-namespace`, a library
+                // caller) the guest runs in its launcher's namespaces, where a
+                // performed call would change the host's mount table: these
+                // calls then keep the named refusal of the arms below.
                 SyscallClassification::Determinized
-                    if crate::syscalls::guest_mounts::is_guest_mount_call(call.number())
-                        || (call.number() == Sysno::unshare
-                            && call.into_parts().1.arg0 as u64
-                                & crate::syscalls::guest_mounts::CLONE_NEWNS
-                                != 0) =>
+                    if self.cfg.container_procfs
+                        && (crate::syscalls::guest_mounts::is_guest_mount_call(call.number())
+                            || (call.number() == Sysno::unshare
+                                && call.into_parts().1.arg0 as u64
+                                    & crate::syscalls::guest_mounts::CLONE_NEWNS
+                                    != 0)) =>
                 {
                     Box::pin(self.handle_guest_mount_call(guest, call)).await
                 }
@@ -8075,7 +8096,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // (`syscalls::unshare_namespaces`). Untyped (Syscall::Other)
                 // in the pinned Reverie.
                 SyscallClassification::Determinized
-                    if matches!(call.number(), Sysno::sethostname | Sysno::setdomainname) =>
+                    if syscall_classification::is_detcore_kept_state_syscall(call.number()) =>
                 {
                     self.handle_set_uts_name(guest, call).await
                 }

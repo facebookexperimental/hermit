@@ -337,6 +337,14 @@ pub(super) unsafe fn copied_action(
     {
         return COPIED_ACTION_FAIL_CLOSED;
     }
+    // Detcore answers these from state it keeps itself (the UTS namespace's
+    // host and domain names), which a copied child cannot reach: a native
+    // call would change the kernel's names while uname answers from Detcore's
+    // record. Fail closed under either policy, as the copied child did while
+    // Detcore refused them with a fixed errno.
+    if detcore::is_detcore_kept_state_syscall(sysno) {
+        return COPIED_ACTION_FAIL_CLOSED;
+    }
     if !detcore::is_unsupported_syscall(sysno) {
         return COPIED_ACTION_EXECUTE_NATIVELY;
     }

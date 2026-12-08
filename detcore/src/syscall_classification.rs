@@ -1074,6 +1074,17 @@ pub(crate) const fn is_futex2_enosys_syscall(sysno: Sysno) -> bool {
     )
 }
 
+/// Syscalls Detcore answers from state it keeps itself rather than from the
+/// kernel: the host and domain names of the caller's UTS namespace, which
+/// Detcore records per namespace and never asks the kernel for
+/// (`syscalls::unshare_namespaces`). A backend that lets the guest execute a
+/// syscall outside `Detcore::handle_syscall_event` cannot reach that record,
+/// so a native call there would change names the record then contradicts:
+/// such a backend fails closed for these (the DBT copied pre-exec child).
+pub(crate) const fn is_detcore_kept_state_syscall(sysno: Sysno) -> bool {
+    matches!(sysno, Sysno::sethostname | Sysno::setdomainname)
+}
+
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(#722): Deterministic EPERM refusal set.
 /// Privileged system-administration syscalls that mutate global kernel or host

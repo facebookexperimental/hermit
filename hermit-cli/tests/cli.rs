@@ -27654,6 +27654,79 @@ fn run_kvm_a_parked_wait_leaves_nothing_to_refuse_an_exec() {
     }
 }
 
+/// `--no-namespace` runs the guest in its launcher's own namespaces, not in
+/// hermit-cli's container, so Detcore's mount model, which assumes the
+/// container's user and mount namespaces, must not take a guest mount: the
+/// call keeps the named refusal and never reaches the launcher's mount
+/// table. Under the default fail-closed policy the run stops by name; with
+/// `--allow-unsupported-syscalls` the guest gets EPERM, which mount(8) reports
+/// as permission denied (exit 32). Before, the model took the call, the
+/// kernel's EPERM was then a model divergence that stopped the run even with
+/// the opt-out, and a mount run as root would have changed the host's mount
+/// table. (`--strict` cannot be combined with `--no-namespace`.)
+#[test]
+fn run_no_namespace_mount_is_refused_by_name_and_changes_nothing() {
+    let _guard = hermit_run_guard();
+    let mounts_on_mnt = || {
+        fs::read_to_string("/proc/self/mountinfo")
+            .expect("read this process's mountinfo")
+            .lines()
+            .filter(|line| line.split(' ').nth(4) == Some("/mnt"))
+            .count()
+    };
+    let before = mounts_on_mnt();
+    let reason = r#"mount(source="none", target="/mnt", fstype="tmpfs", flags=0, data=NULL): Hermit does not model this mount operation yet"#;
+
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--no-namespace",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--",
+        "/usr/bin/mount",
+        "-t",
+        "tmpfs",
+        "none",
+        "/mnt",
+    ];
+    let output = hermit(&args);
+    let text = stderr(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{args:?}:\n{text}"
+    );
+    assert!(text.contains(reason), "{args:?}: no named refusal:\n{text}");
+    assert!(!text.contains("divergence"), "{args:?}:\n{text}");
+
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--no-namespace",
+        "--allow-unsupported-syscalls",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--",
+        "/usr/bin/mount",
+        "-t",
+        "tmpfs",
+        "none",
+        "/mnt",
+    ];
+    let output = hermit(&args);
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(32), "{args:?}:\n{text}");
+    assert!(
+        text.contains("mount: /mnt: permission denied."),
+        "{args:?}: the guest did not get EPERM:\n{text}"
+    );
+    assert!(text.contains(reason), "{args:?}: no named refusal:\n{text}");
+    assert_eq!(
+        mounts_on_mnt(),
+        before,
+        "a guest mount reached this namespace"
+    );
+}
+
 /// tests/nested-containers/repro/sigchld_epoll.c, the reproduction of
 /// https://github.com/facebookexperimental/hermit/issues/579, with the
 /// arguments that reproduced it (`50 2 0 1000 0 0 0 1`): in each of 50
