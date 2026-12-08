@@ -8099,7 +8099,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // namespaces the records start from. In its own box, as the
                 // mount calls are.
                 SyscallClassification::Determinized
-                    if call.number() == Sysno::setns && self.cfg.container_procfs =>
+                    if call.number() == Sysno::setns && self.cfg.in_hermit_container =>
                 {
                     Box::pin(self.handle_setns(guest, call)).await
                 }
