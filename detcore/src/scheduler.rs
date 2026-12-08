@@ -20578,6 +20578,33 @@ impl Scheduler {
                         // Caught, blocked and every state Hermit cannot classify
                         // keep the synthetic SIGCHLD.
                         Some(ChildExitNotification::Deliver | ChildExitNotification::Undecided) => {
+                            // AUTONOMOUS-BOT-IMPLEMENTED
+                            // TODO-HUMAN-REVIEW(nested-containers-exit-order): hold the
+                            // schedule until the kernel publishes this exit too, as
+                            // for a None or Discard notification above. The exiting
+                            // process's teardown runs on the host after this grant,
+                            // outside any turn, and Linux closes its descriptors
+                            // (`exit_files`) before it publishes the exit
+                            // (`exit_notify`). Without the hold the scheduler's own
+                            // copy below popped at the next pass while the
+                            // descriptors could still be open: a parent whose
+                            // epoll wait that copy interrupted found the child's
+                            // pipe at EOF in one run and not yet in another (the
+                            // wait returned its events or EINTR by host timing).
+                            // With it, every effect of the exit the parent can
+                            // observe is settled before any other turn, and the
+                            // publication's host timing decides only how long
+                            // the pass waits, never which turn is next. The
+                            // condition is the None/Discard hold's: a backend that
+                            // reports the publication, and a grant that ends the
+                            // named process, whose report always comes.
+                            if self.child_exit_publication().is_ok()
+                                && ends_named_process
+                                && controlled_parent.is_none()
+                                && !self.child_exit_publications_completed.remove(process)
+                            {
+                                self.child_exit_publications_pending.insert(*process);
+                            }
                             // Fire strictly after the current committed time so the event
                             // is dispatched on a subsequent scheduler pass.
                             //
@@ -52934,20 +52961,52 @@ mod test {
             assert!(scheduler.complete_child_exit_publication(child));
             assert!(scheduler.step2_drain_prefix().is_ok(), "{masks:?}");
         }
-        for (reports, masks) in [
-            (true, Some((false, true, false))),
-            (true, Some((false, false, true))),
-            (true, Option::None),
-            (false, Some((false, false, false))),
+        // A backend that makes no publication report keeps the timer and
+        // holds nothing.
+        let (mut scheduler, _parent, child) = child_exit_fixture(
+            false,
+            libc::SIGCHLD,
+            Some("read"),
+            Some((false, false, false)),
+        );
+        grant_group_exit(&mut scheduler, child);
+        assert!(child_exit_timer_armed(&scheduler, child));
+        assert!(scheduler.child_exit_publications_pending.is_empty());
+    }
+
+    /// A caught, blocked or unclassifiable notification keeps the scheduler's
+    /// own SIGCHLD (the timer), and on a backend that reports the kernel's
+    /// publication the exit grant also holds every turn until that report,
+    /// as an ignored notification does: Linux closes the exiting process's
+    /// descriptors before it publishes the exit, so no turn, and no pop of
+    /// the timer, can observe them still open. Before, the timer popped at
+    /// the next pass while the host could still be tearing the process
+    /// down, and a parent's epoll wait the copy interrupted found the
+    /// child's pipe at EOF in one run and not in another
+    /// (nested-containers-exit-order).
+    #[test]
+    fn delivered_child_exit_holds_turns_until_the_kernels_publication() {
+        for masks in [
+            Some((false, true, false)),
+            Some((false, false, true)),
+            Option::None,
         ] {
             let (mut scheduler, _parent, child) =
-                child_exit_fixture(reports, libc::SIGCHLD, Some("read"), masks);
+                child_exit_fixture(true, libc::SIGCHLD, Some("read"), masks);
             grant_group_exit(&mut scheduler, child);
-            assert!(
-                child_exit_timer_armed(&scheduler, child),
-                "{reports} {masks:?}"
+            assert!(child_exit_timer_armed(&scheduler, child), "{masks:?}");
+            assert_eq!(
+                scheduler.test_child_exit_publication_state(child),
+                (true, false),
+                "{masks:?}"
             );
-            assert!(scheduler.child_exit_publications_pending.is_empty());
+            assert!(scheduler.step2_drain_prefix().is_err(), "{masks:?}");
+            assert!(!scheduler.complete_child_exit_publication(DetPid::from_raw(999)));
+            assert!(scheduler.step2_drain_prefix().is_err(), "{masks:?}");
+            assert!(scheduler.complete_child_exit_publication(child));
+            assert!(scheduler.step2_drain_prefix().is_ok(), "{masks:?}");
+            // The timer still pops after the release.
+            assert!(child_exit_timer_armed(&scheduler, child), "{masks:?}");
         }
     }
 

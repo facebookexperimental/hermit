@@ -43,9 +43,9 @@
 //! performed by the kernel (a cgroup2 mount inside a new cgroup namespace
 //! needs the kernel's namespace root).
 //!
-//! **Kinds.** `CLONE_NEWUSER`, `CLONE_NEWUTS`, `CLONE_NEWIPC` and
-//! `CLONE_NEWCGROUP` give the caller a new namespace of the kind, numbered by
-//! the record. A new user namespace is also the caller's process's in the
+//! **Kinds.** `CLONE_NEWUSER`, `CLONE_NEWUTS`, `CLONE_NEWIPC`,
+//! `CLONE_NEWCGROUP` and `CLONE_NEWNET` give the caller a new namespace of
+//! the kind, numbered by the record. A new user namespace is also the caller's process's in the
 //! record of user namespaces (`scheduler::user_namespaces`), which Linux's
 //! procfs access checks read, and from then on the caller's credential
 //! queries are the kernel's answers there (`ThreadState::in_guest_user_namespace`):
@@ -57,12 +57,16 @@
 //! V IPC and POSIX message queues (`is_unsupported_async_ipc_syscall`), so it
 //! keeps no IPC state to key by namespace, and it renders every
 //! `/proc/<pid>/cgroup` relative to the root (`0::/`), which a new cgroup
-//! namespace's root is.
+//! namespace's root is. A new network namespace is performed by the kernel
+//! (it gives it its own loopback interface, down, which the guest's own
+//! `ioctl` or rtnetlink brings up); Detcore gives the sockets made in it a
+//! binding space and an `SO_NETNS_COOKIE` of their own, while sockets the
+//! caller made before keep the namespace they were made in
+//! (`syscalls::net_namespaces`).
 //!
 //! **Refused by name**, as every namespace operation Detcore does not model
-//! (`syscalls::namespace_refusal`): `CLONE_NEWNET` (Detcore keys ports and its
-//! socket cookie run-wide), `CLONE_NEWTIME` (Detcore's virtual clock is one
-//! for the run), and any flag of the mask no handler names. A mask
+//! (`syscalls::namespace_refusal`): `CLONE_NEWTIME` (Detcore's virtual clock
+//! is one for the run), and any flag of the mask no handler names. A mask
 //! naming any of the flags that unshare no namespace
 //! (`CLONE_THREAD`, `CLONE_FS`, `CLONE_SIGHAND`, `CLONE_VM`, `CLONE_FILES`,
 //! `CLONE_SYSVSEM`) keeps the answer Detcore gave before, `EPERM`
@@ -99,7 +103,8 @@ pub(crate) const OTHER_NAMESPACE_FLAGS: u64 = (libc::CLONE_NEWUSER
     | libc::CLONE_NEWUTS
     | libc::CLONE_NEWIPC
     | libc::CLONE_NEWPID
-    | libc::CLONE_NEWCGROUP) as u64;
+    | libc::CLONE_NEWCGROUP
+    | libc::CLONE_NEWNET) as u64;
 
 /// `CLONE_NEWTIME`, which the libc crate does not name.
 const CLONE_NEWTIME: u64 = 0x80;
@@ -130,16 +135,10 @@ const NEW_UTS_LEN: i32 = 64;
 pub(crate) const MOUNT_NAMESPACE_FLAGS: u64 = libc::CLONE_NEWNS as u64 | 0x0010_0000;
 
 /// The namespace flags refused by name, with the reason each names.
-const REFUSED_NAMESPACE_FLAGS: [(u64, &str); 2] = [
-    (
-        libc::CLONE_NEWNET as u64,
-        "unshare(CLONE_NEWNET): network namespaces are not supported; Detcore keys ports and socket cookies run-wide (run the guest with host networking)",
-    ),
-    (
-        CLONE_NEWTIME,
-        "unshare(CLONE_NEWTIME): time namespaces are not supported; Detcore's virtual clock is one for the whole run",
-    ),
-];
+const REFUSED_NAMESPACE_FLAGS: [(u64, &str); 1] = [(
+    CLONE_NEWTIME,
+    "unshare(CLONE_NEWTIME): time namespaces are not supported; Detcore's virtual clock is one for the whole run",
+)];
 
 /// The `unshare` flags that unshare no namespace.
 const TASK_SHARING_FLAGS: u64 = (libc::CLONE_THREAD
@@ -352,6 +351,14 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         if plan.flags & libc::CLONE_NEWUSER as u64 != 0 {
             state.in_guest_user_namespace = true;
+        }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-X2): the caller moves to the new
+        // network namespace; sockets it made before stay in theirs
+        // (`syscalls::net_namespaces`). Its view is asked of the record the
+        // next time it makes a socket.
+        if plan.flags & libc::CLONE_NEWNET as u64 != 0 {
+            state.net_namespace = crate::scheduler::other_namespaces::TaskNetNamespace::AskRecord;
         }
         for (kind, id) in made {
             detlog!(

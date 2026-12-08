@@ -96,6 +96,11 @@ pub struct ContainerMount {
     pub super_options: Vec<u8>,
 }
 
+/// The superblock options an image run's overlay root is shown with
+/// ([`ContainerMount::present_as_image_overlay_root`]): the overlay is
+/// writable, and nothing else about it is shown.
+pub const IMAGE_OVERLAY_ROOT_SUPER_OPTIONS: &[u8] = b"rw";
+
 /// The superblock flags Linux's `show_sb_opts` prints, in its order, right
 /// after the superblock's `ro` or `rw` and before the filesystem's own
 /// options.
@@ -129,6 +134,34 @@ impl ContainerMount {
             source: fields[separator + 2].to_vec(),
             super_options: fields[separator + 3].to_vec(),
         })
+    }
+
+    /// Whether this row is an image run's overlay root as the kernel wrote
+    /// it: an overlay mounted at the guest's `/` (hermit-cli's
+    /// `ImageOverlay`).
+    pub fn is_image_overlay_root(&self) -> bool {
+        self.mountpoint == b"/" && self.fstype == b"overlay"
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-M3): presented values for the
+    // image root's overlay row.
+    /// Show this row, an image run's overlay root, as Hermit presents it: the
+    /// root of its filesystem (`/`), the source `overlay`, and the superblock
+    /// options [`IMAGE_OVERLAY_ROOT_SUPER_OPTIONS`]. The kernel's superblock
+    /// options name the run's layer directories by host path (`lowerdir=`,
+    /// `upperdir=`, `workdir=`) and add features whose defaults vary with the
+    /// kernel and its configuration (`redirect_dir=`, `uuid=`), so none of
+    /// them is shown: the guest-mounts design presents "values Detcore
+    /// chooses, fixed per Hermit build" for the image root's type, source and
+    /// superblock options (`ai_docs/plans/2026-11-19-hermit-guest-mounts.md`,
+    /// section 2.1, in dev-hermit). The device, mount and parent IDs stay the
+    /// kernel's raw values, which Detcore numbers as for every row, and the
+    /// per-mount options are the flags Hermit mounted it with.
+    pub fn present_as_image_overlay_root(&mut self) {
+        self.root = b"/".to_vec();
+        self.source = b"overlay".to_vec();
+        self.super_options = IMAGE_OVERLAY_ROOT_SUPER_OPTIONS.to_vec();
     }
 
     /// Whether this row is an ephemeral host FUSE seed
@@ -1379,6 +1412,46 @@ mod tests {
                 .as_slice(),
         ] {
             assert_eq!(parse_container_mounts(malformed), None, "{malformed:?}");
+        }
+    }
+
+    /// An image run's overlay root, as Linux 7.1 printed it in a user
+    /// namespace (the layer paths shortened), is shown with no host path and
+    /// no kernel-chosen feature, in both files; every other row, and the
+    /// overlay's IDs, device and per-mount options, are left as they were.
+    #[test]
+    fn an_image_overlay_root_is_shown_as_presented() {
+        let mut rows = parse_container_mounts(
+            b"1 10 0:125 / / rw,noatime - overlay overlay rw,lowerdir=/home/u/.cache/hermit/oci-rootfs/c6/rootfs,upperdir=/home/u/.cache/hermit/oci-rootfs/c6/.overlay-run-Ab/upper,workdir=/home/u/.cache/hermit/oci-rootfs/c6/.overlay-run-Ab/work,redirect_dir=nofollow,uuid=on,userxattr\n\
+              2 1 0:45 /tmpvol/.hermit/tmp /tmp rw,noatime - btrfs /dev/md0 rw\n\
+              3 1 0:4095 / /proc rw,relatime - proc none rw\n",
+        )
+        .unwrap();
+        let untouched = rows[1..].to_vec();
+        assert!(rows[0].is_image_overlay_root());
+        assert!(!rows[1].is_image_overlay_root());
+        for row in rows.iter_mut().filter(|row| row.is_image_overlay_root()) {
+            row.present_as_image_overlay_root();
+        }
+        assert_eq!(&rows[1..], &untouched[..]);
+        let table = ContainerMountTable {
+            mounts: rows,
+            hidden_ancestors: Vec::new(),
+        };
+        let mountinfo = String::from_utf8(table.mountinfo()).unwrap();
+        assert_eq!(
+            mountinfo.lines().next(),
+            Some("1 10 0:125 / / rw,noatime - overlay overlay rw")
+        );
+        let mounts = String::from_utf8(table.mounts(&[])).unwrap();
+        assert_eq!(
+            mounts.lines().next(),
+            Some("overlay / overlay rw,noatime 0 0")
+        );
+        for text in [&mountinfo, &mounts] {
+            assert!(!text.contains("overlay-run"), "{text}");
+            assert!(!text.contains("rootfs"), "{text}");
+            assert!(!text.contains("userxattr"), "{text}");
         }
     }
 }

@@ -9,9 +9,9 @@
 //! Capturing an audited run's writable view, in the container child.
 //!
 //! The capture runs after the last guest process has exited and before the
-//! container child returns, while the guest's mounts (`/tmp`, `/outbox`,
-//! each tmpfs `--mount`) still exist: they are gone once the parent runs
-//! again. The child has the image as its root and sees uids and gids
+//! container child returns, while the guest's mounts (the overlay root,
+//! `/tmp`, `/outbox`, each tmpfs `--mount`) still exist: they are gone once
+//! the parent runs again. The child has the image as its root and sees uids and gids
 //! through the container's user namespace, exactly as the guest did, so the
 //! listing records them as the guest saw them. Kept files are copied out
 //! through the object directory's descriptor, opened before the launch.
@@ -37,10 +37,12 @@ pub(crate) struct CaptureFailure {
     pub(crate) message: String,
 }
 
-/// Lists `roots` (guest paths) and keeps every regular file under `outbox`
-/// in `objects`.
+/// Lists `roots` (guest paths), leaving out each of `pruned` (guest paths
+/// below them) with everything under it, and keeps every regular file under
+/// `outbox` in `objects`.
 pub(crate) fn capture_writable_view(
     roots: &[PathBuf],
+    pruned: &[PathBuf],
     outbox: &Path,
     objects: &ObjectDir,
 ) -> Result<Walked, CaptureFailure> {
@@ -49,6 +51,11 @@ pub(crate) fn capture_writable_view(
     listing::walk(
         Path::new("/"),
         roots,
+        &|path| {
+            pruned
+                .iter()
+                .any(|prune| listing::is_under(path, prune.as_os_str().as_bytes()))
+        },
         &|path| listing::is_under(path, outbox),
         &mut |file| objects.store(file),
     )

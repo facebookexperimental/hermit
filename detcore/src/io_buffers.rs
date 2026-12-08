@@ -1820,12 +1820,14 @@ mod event_tests {
     /// `EINVAL` whatever else the mask asks, and a mask of nothing succeeds.
     /// Of the valid flags, the ones whose unshare is not performed meet a
     /// refusal, `EPERM`, before anything reaches the host: the mount
-    /// namespace's (still refused here), the network and time namespaces'
-    /// (refused by name; this fixture allows unsupported operations, so the
-    /// refusal is the errno), and the flags that unshare no namespace. This
-    /// fixture panics on an injected `unshare`, so none of these is
-    /// performed. The user, UTS, IPC, PID and cgroup namespaces' unshare is
-    /// performed (`syscalls::unshare_namespaces`) and is not asked here.
+    /// namespace's (still refused here), the time namespace's (refused by
+    /// name; this fixture allows unsupported operations, so the refusal is
+    /// the errno), and the flags that unshare no namespace. This fixture
+    /// panics on an injected `unshare`, so none of these is performed. The
+    /// user, UTS, IPC, PID, cgroup and network namespaces' unshare is
+    /// performed (`syscalls::unshare_namespaces`) and is not asked here,
+    /// except with an invalid bit, which is refused before anything is
+    /// injected.
     #[tokio::test(flavor = "current_thread")]
     async fn unshare_validates_its_flags_before_the_namespace_refusal() {
         for (flags, expected) in [
@@ -1840,7 +1842,10 @@ mod event_tests {
             // guest cannot; the e2e and L2 runs cover it.)
             (0x0002_0001, Err(Errno::EINVAL)),
             (0x0010_0000, Err(Errno::EPERM)), // UNSHARE_EMPTY_MNTNS
-            (0x4000_0000, Err(Errno::EPERM)), // CLONE_NEWNET
+            // CLONE_NEWNET with bit 0: validated before anything is injected.
+            // (CLONE_NEWNET alone is performed, which this event guest
+            // cannot; the network-namespace L2 test covers it.)
+            (0x4000_0001, Err(Errno::EINVAL)),
             (0x0000_0080, Err(Errno::EPERM)), // CLONE_NEWTIME
             (0x0000_0400, Err(Errno::EPERM)), // CLONE_FILES
             (0x0400_0400, Err(Errno::EPERM)), // CLONE_NEWUTS with CLONE_FILES

@@ -1443,6 +1443,16 @@ pub struct GlobalState {
     // Open file description to bound port.
     open_file_to_port: Mutex<HashMap<OpenFileId, u16>>,
 
+    /// The binding spaces of the network namespaces guests made, and which
+    /// socket holds which number in them (`crate::net_binding`). The
+    /// container's is `used_ports`, `next_port` and `open_file_to_port`, as
+    /// before; this stays empty in a run that makes no network namespace.
+    nested_binding_spaces: Mutex<crate::net_binding::NestedBindingSpaces>,
+    /// Whether `nested_binding_spaces` was ever asked for a number. Until it
+    /// is, releasing a socket's port looks at the container's ledger alone,
+    /// as before.
+    nested_binding_in_use: AtomicBool,
+
     /// Inotify rename cookies renumbered by first observation across the run
     /// (`GlobalRequest::VirtualInotifyCookies`, `crate::syscalls::inotify`).
     inotify_cookies: Mutex<crate::syscalls::inotify::CookieTable>,
@@ -2213,6 +2223,8 @@ impl GlobalState {
             port_start_range: AtomicU16::new(range[0]),
             port_end_range: AtomicU16::new(range[1]),
             open_file_to_port: Mutex::new(HashMap::new()),
+            nested_binding_spaces: Mutex::new(Default::default()),
+            nested_binding_in_use: AtomicBool::new(false),
             inotify_cookies: Mutex::new(Default::default()),
             past_first_execve: AtomicBool::new(false),
             initial_descriptor_image_complete: AtomicBool::new(false),
@@ -3909,8 +3921,19 @@ impl GlobalState {
         let port = open_file_to_port.remove(&open_file);
         if let Some(port) = port {
             used_ports.remove(&port);
+            return Some(port);
         }
-        port
+        // A socket of a guest-made network namespace holds its number in that
+        // namespace's ledger (`crate::net_binding`), asked only once one was
+        // ever given out.
+        if self.nested_binding_in_use.load(SeqCst) {
+            return self
+                .nested_binding_spaces
+                .lock()
+                .unwrap()
+                .release(open_file);
+        }
+        None
     }
 
     /// `death` ended its process by the default action of a fatal signal, as
@@ -6858,49 +6881,69 @@ impl GlobalState {
                 let _sched = self.lock_rpc_scheduler(false).await;
                 let mut mut_used_ports = self.used_ports.lock().unwrap();
                 self.update_port_range();
-                // The range is inclusive: that many candidates to try
-                // before the range is exhausted.
-                let total_available = u32::from(self.port_end_range.load(SeqCst))
-                    - u32::from(self.port_start_range.load(SeqCst))
-                    + 1;
-                let mut index: u32 = 0;
-                while (*mut_used_ports).contains(&self.next_port.load(SeqCst))
-                    && index < total_available
-                {
-                    // Advance with wraparound computed, not `fetch_add`:
-                    // at a 65535 range end the atomic addition itself
-                    // wraps to 0, before a past-the-end check can run.
-                    let candidate = self.next_port.load(SeqCst);
-                    let next = if candidate >= self.port_end_range.load(SeqCst) {
-                        self.port_start_range.load(SeqCst)
-                    } else {
-                        candidate + 1
-                    };
-                    self.next_port.store(next, SeqCst);
-                    index += 1;
+                let range = (
+                    self.port_start_range.load(SeqCst),
+                    self.port_end_range.load(SeqCst),
+                );
+                // The one candidate search every binding space makes
+                // (`crate::net_binding::search`). It moves past the
+                // assignment, as Linux's ephemeral search moves on rather
+                // than re-offering the same candidate first
+                // (`inet_csk_find_open_port`): once the holder closes, the
+                // ledger releases the port at once, but a completed
+                // connection leaves a host TIME_WAIT on it, so handing it
+                // straight to the next port-0 bind fails EADDRINUSE where
+                // Linux would pick another port.
+                match crate::net_binding::search(self.next_port.load(SeqCst), range, |port| {
+                    (*mut_used_ports).contains(&port)
+                }) {
+                    crate::net_binding::Candidate::Full { next } => {
+                        self.next_port.store(next, SeqCst);
+                        R::PortFull
+                    }
+                    crate::net_binding::Candidate::Assigned {
+                        port: assigned,
+                        next,
+                    } => {
+                        (*mut_used_ports).insert(assigned);
+                        let mut open_file_to_port = self.open_file_to_port.lock().unwrap();
+                        open_file_to_port.insert(open_file_id, assigned);
+                        self.next_port.store(next, SeqCst);
+                        R::RequestPort(assigned)
+                    }
                 }
-                if index == total_available {
-                    R::PortFull
-                } else {
-                    let assigned = self.next_port.load(SeqCst);
-                    (*mut_used_ports).insert(assigned);
-                    let mut open_file_to_port = self.open_file_to_port.lock().unwrap();
-                    open_file_to_port.insert(open_file_id, assigned);
-                    // Advance past the assignment, as Linux's ephemeral
-                    // search moves on rather than re-offering the same
-                    // candidate first (`inet_csk_find_open_port`): once the
-                    // holder closes, the ledger releases the port at once,
-                    // but a completed connection leaves a host TIME_WAIT on
-                    // it, so handing it straight to the next port-0 bind
-                    // fails EADDRINUSE where Linux would pick another port.
-                    let next = if assigned >= self.port_end_range.load(SeqCst) {
-                        self.port_start_range.load(SeqCst)
-                    } else {
-                        assigned + 1
-                    };
-                    self.next_port.store(next, SeqCst);
-                    R::RequestPort(assigned)
+            }
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(nested-containers-X2): binding spaces keyed
+            // by the socket's network namespace.
+            GlobalRequest::RequestNamespacePort(namespace, open_file_id) => {
+                let _sched = self.lock_rpc_scheduler(false).await;
+                let range = self.new_namespace_port_range();
+                self.nested_binding_in_use.store(true, SeqCst);
+                match self.nested_binding_spaces.lock().unwrap().request(
+                    namespace,
+                    open_file_id,
+                    range,
+                ) {
+                    Some(port) => R::RequestPort(port),
+                    None => R::PortFull,
                 }
+            }
+            GlobalRequest::AddNamespaceUsedPort(namespace, port, open_file_id) => {
+                let _sched = self.lock_rpc_scheduler(false).await;
+                let range = self.new_namespace_port_range();
+                self.nested_binding_in_use.store(true, SeqCst);
+                self.nested_binding_spaces.lock().unwrap().add_used(
+                    namespace,
+                    port,
+                    open_file_id,
+                    range,
+                );
+                R::AddUsedPort
+            }
+            GlobalRequest::OwnNetNamespace => {
+                let sched = self.lock_rpc_scheduler(false).await;
+                R::OwnNetNamespace(sched.thread_tree.other_namespaces.net_namespace_of(dtid))
             }
             GlobalRequest::AddUsedPort(port, open_file_id) => {
                 let _sched = self.lock_rpc_scheduler(false).await;
@@ -7466,9 +7509,9 @@ impl GlobalState {
                 } else if let ChildPidNamespace::Joins(_) = children_namespace {
                     sched.thread_tree.join_children_pid_namespace(child_dettid);
                 }
-                // The child's UTS, IPC and cgroup namespaces, and the number
-                // of each namespace its clone made, in Linux's creation order
-                // (`scheduler::other_namespaces`).
+                // The child's UTS, IPC, cgroup and network namespaces, and
+                // the number of each namespace its clone made, in Linux's
+                // creation order (`scheduler::other_namespaces`).
                 let made = sched.thread_tree.other_namespaces.inherit(
                     child_dettid,
                     flags.is_some().then_some(parent_dettid),
@@ -8813,6 +8856,15 @@ impl GlobalState {
         self.port_end_range.store(range[1], SeqCst);
     }
 
+    /// The range a guest-made network namespace's binding space starts with:
+    /// the test-only override when the configuration sets one, else Linux's
+    /// default for a new namespace (`crate::net_binding`).
+    fn new_namespace_port_range(&self) -> (u16, u16) {
+        self.cfg
+            .ephemeral_port_range_override
+            .unwrap_or(crate::net_binding::NEW_NAMESPACE_PORT_RANGE)
+    }
+
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(#663)
     // TODO-HUMAN-REVIEW(#869)
@@ -9185,8 +9237,11 @@ pub enum SignalScope {
 /// change to Detcore's ownership table, and the owner entry in the
 /// `DeterminizeInode` answer. 69 adds the UTS namespace Detcore keeps on
 /// every backend (`UtsAuthority`, `UtsNames`, and `ProcfsKind::UtsName` in
-/// the procfs open file model). 69 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 69;
+/// the procfs open file model). 70 adds the network namespace requests
+/// (`RequestNamespacePort`, `AddNamespaceUsedPort`, `OwnNetNamespace`) and
+/// `net_namespace` on the shared open-file model's open file description. 70
+/// is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 70;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10294,6 +10349,17 @@ pub enum GlobalRequest {
     /// (`scheduler::other_namespaces::OtherNamespaces::uts_names`). Appended
     /// last.
     UtsNames(DetTid),
+    /// As `RequestPort`, for a socket of the guest-made network namespace
+    /// with this number, from that namespace's binding space
+    /// (`crate::net_binding`). Appended last.
+    RequestNamespacePort(u32, OpenFileId),
+    /// As `AddUsedPort`, for a socket of the guest-made network namespace
+    /// with this number. Appended last.
+    AddNamespaceUsedPort(u32, u16, OpenFileId),
+    /// The network namespace the sender lives in
+    /// (`scheduler::other_namespaces::OtherNamespaces::net_namespace_of`).
+    /// Appended last.
+    OwnNetNamespace,
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10770,6 +10836,9 @@ pub enum GlobalResponse {
     /// The answer to `GlobalRequest::UtsNames`: the host name, then the
     /// domain name. Appended last.
     UtsNames(Vec<u8>, Vec<u8>),
+    /// The answer to `GlobalRequest::OwnNetNamespace`: `None` for the
+    /// container's. Appended last.
+    OwnNetNamespace(Option<crate::scheduler::other_namespaces::NetNamespace>),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -11717,6 +11786,26 @@ where
         GlobalResponse::NamespaceLinks(links) => Some(links),
         GlobalResponse::ThreadExited => None,
         other => panic!("unexpected response to NamespaceLinks: {other:?}"),
+    }
+}
+
+/// The network namespace the sender lives in, as Detcore's record keeps it
+/// (`GlobalRequest::OwnNetNamespace`): `Some(None)` for the container's, or
+/// `None` for a sender the scheduler no longer knows.
+pub(crate) async fn own_net_namespace<G, T>(
+    guest: &mut G,
+) -> Option<Option<crate::scheduler::other_namespaces::NetNamespace>>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::OwnNetNamespace)
+        .await
+        .1
+    {
+        GlobalResponse::OwnNetNamespace(namespace) => Some(namespace),
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to OwnNetNamespace: {other:?}"),
     }
 }
 

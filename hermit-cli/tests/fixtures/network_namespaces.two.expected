@@ -1,0 +1,52 @@
+A ns/net: self=NS1 thread-self=NS1
+A lo after up: up=1 loopback=1 running=1
+A inet port-0 bind 1: P1
+A inet port-0 bind 2: P2
+A unix autobind: U1 (5 hex digits: 1)
+A netlink nl_pid 0 bind: N1 (nonzero: 1)
+A socket 1 cookie: C1
+A socket 2 cookie: C1
+A socket 3 cookie: C1
+A socket 4 cookie: C1
+A explicit bind of the fixed port: ok
+A explicit bind of the fixed abstract name: ok
+A explicit bind of the fixed nl_pid: ok
+B ns/net: self=NS2 thread-self=NS2
+B interfaces include lo: 1
+B lo as found: up=0 loopback=1 running=0
+B rtnetlink lo: index=1 up=0 lower_up=0
+B rtnetlink links up: 0, lo links: 1
+B lo after up: up=1 loopback=1 running=1
+B rtnetlink lo: index=1 up=1 lower_up=1
+B rtnetlink links up: 1, lo links: 1
+B inet port-0 bind 1: P1
+B inet port-0 bind 2: P2
+B unix autobind: U1 (5 hex digits: 1)
+B netlink nl_pid 0 bind: N1 (nonzero: 1)
+B socket 1 cookie: C2
+B socket 2 cookie: C2
+B socket 3 cookie: C2
+B socket 4 cookie: C2
+B explicit bind of A's fixed port: ok
+B second explicit bind of that port: EADDRINUSE
+B explicit bind of B's port P1: EADDRINUSE
+B explicit bind of A's fixed abstract name: ok
+B second explicit bind of that name: EADDRINUSE
+B explicit bind of B's autobound name: EADDRINUSE
+B explicit bind of A's fixed nl_pid: ok
+B second explicit bind of that nl_pid: EADDRINUSE
+B explicit bind of B's nl_pid: EADDRINUSE
+A socket 1 cookie after the move: C1
+A socket 2 cookie after the move: C1
+A socket 3 cookie after the move: C1
+A socket 4 cookie after the move: C1
+A late socket cookie: C1
+A late inet port-0 bind: P3 (new in A: 1)
+A late explicit bind of A's port P1: EADDRINUSE
+A late explicit bind of the fixed port: EADDRINUSE
+A late unix autobind: ok U2 (new in A: 1)
+A late explicit bind of the fixed abstract name: ok
+A late netlink nl_pid 0 bind: N2 (new in A: 1)
+A late explicit bind of the fixed nl_pid: EADDRINUSE
+B /proc/self/net/unix rows: 4
+labels: namespaces=2 cookies=2

@@ -5352,7 +5352,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         let mut released_ports = Vec::new();
         for open_file_id in closed_open_files {
             if let Some(port) = self.release_port_for_open_file(guest, open_file_id).await {
-                released_ports.push((open_file_id, port));
+                // The binding space a failed exec gives the port back to: its
+                // socket's network namespace's, as the old table records it.
+                let net_namespace = old_metadata
+                    .lock()
+                    .unwrap()
+                    .socket_net_namespace(open_file_id);
+                released_ports.push((open_file_id, net_namespace, port));
             }
         }
 
@@ -5435,8 +5441,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         // The old image runs on: no new image will compare the decision.
         guest.thread_state_mut().exec_effective_ids = None;
         guest.thread_state_mut().exec_permitted_before = None;
-        for (open_file_id, port) in released_ports {
-            self.restore_port_for_open_file(guest, open_file_id, port)
+        for (open_file_id, net_namespace, port) in released_ports {
+            self.restore_port_for_open_file(guest, net_namespace, open_file_id, port)
                 .await;
         }
 
