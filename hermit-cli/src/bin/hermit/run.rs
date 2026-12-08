@@ -2453,6 +2453,28 @@ pub struct RunOpts {
     #[clap(long, value_name = "OCI-REFERENCE")]
     image: Option<String>,
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-M3): the image root's kind is a run
+    // input, never a host capability.
+    /// With `--image`, what the guest's root is. `overlay`, the default: a
+    /// writable overlay over the cached image tree, fresh for this run, so
+    /// the guest's writes to `/` succeed and stay in the run's own layer.
+    /// Where the host cannot give a run that overlay (the cache on overlayfs
+    /// or on a read-only filesystem, a kernel without `userxattr`, a policy
+    /// that refuses the mount), the run stops at setup and says why; it never
+    /// runs with another root. `read-only`: the cached tree itself, read-only,
+    /// so the guest's writes outside `/tmp` fail with `EROFS`, as every image
+    /// run's did before the overlay. Either root's mount table row shows no
+    /// host path.
+    #[clap(
+        long,
+        value_enum,
+        value_name = "KIND",
+        default_value_t,
+        requires = "image"
+    )]
+    pub(crate) image_root: ImageRootKind,
+
     /// Run the guest as an auditable step and write its record to DIR, which
     /// must be absent or an empty directory. `hermit reproduce DIR` reruns the
     /// step and checks that it produces the same output. An audited run is an
@@ -3013,6 +3035,17 @@ type PreparedTrialPreprocessing = (
 /// [`RunOpts::trial_preprocessing_key`].
 static PREPARED_TRIAL_PREPROCESSING: std::sync::Mutex<Vec<PreparedTrialPreprocessing>> =
     std::sync::Mutex::new(Vec::new());
+
+/// What an `--image` run's root is (`--image-root`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum ImageRootKind {
+    /// A writable overlay over the cached tree, fresh for the run; a host
+    /// that cannot give one stops the run at setup.
+    #[default]
+    Overlay,
+    /// The cached tree itself, read-only.
+    ReadOnly,
+}
 
 /// Where `--rewrite-exclusives` applies its rewrite.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -20631,12 +20664,16 @@ impl RunOpts {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(nested-containers-M3): the guest's root is a
             // per-run overlay over the cached tree, writable, fresh for each
-            // run (`ImageOverlay`). An audited run's listing walks that whole
-            // root (`audit_roots`).
-            // Where this host cannot have the overlay (a read-only cache, a
-            // kernel or policy that refuses it), the run gets the read-only
-            // root, after a WARN that names why (`ImageOverlay::for_run`).
-            let overlay = crate::app::container::ImageOverlay::for_run(&rootfs);
+            // run (`ImageOverlay`), or with `--image-root=read-only` the
+            // cached tree read-only. A host that cannot give the overlay stops
+            // the run here, by name (`ImageOverlay::for_run`): which root the
+            // guest gets is the run's input, never a host capability.
+            let overlay = match self.image_root {
+                ImageRootKind::Overlay => {
+                    Some(crate::app::container::ImageOverlay::for_run(&rootfs)?)
+                }
+                ImageRootKind::ReadOnly => None,
+            };
             let (mut container, mut identity_sources) = image_container(
                 &rootfs,
                 tmpfs,

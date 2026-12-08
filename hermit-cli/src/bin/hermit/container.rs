@@ -1056,9 +1056,17 @@ impl IdentityGuard {
                 // TODO-HUMAN-REVIEW(nested-containers-M3): the overlay root's
                 // row as presented: its superblock options name the run's
                 // layers by host path.
+                // Without an overlay (`--image-root=read-only`), the root
+                // is the cached tree bound read-only, whose row names the
+                // cache's host path and the host filesystem's device and
+                // options: shown without them.
                 if self.image_overlay.is_some() {
                     for row in current.iter_mut().filter(|row| row.is_image_overlay_root()) {
                         row.present_as_image_overlay_root();
+                    }
+                } else {
+                    for row in current.iter_mut().filter(|row| row.mountpoint == b"/") {
+                        row.present_as_image_read_only_root();
                     }
                 }
                 (current, installed, placeholder, fresh)
@@ -2278,22 +2286,24 @@ impl ImageOverlay {
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
-    // TODO-HUMAN-REVIEW(nested-containers-M3): the overlay root falls back to
-    // the read-only root, by name, where the kernel refuses it.
-    /// The run's writable layer over the cached tree `rootfs`, or `None`,
-    /// after a WARN line that names why, where this host cannot have one:
-    /// the layer's directories cannot be made beside the cached tree (a
-    /// read-only cache), or the kernel refuses the overlay in a user
-    /// namespace of Hermit's own (an upper layer on overlayfs is EINVAL, as
-    /// is a kernel without `userxattr`; a seccomp or LSM policy, or an outer
-    /// container, may refuse the mount). The run then gets the read-only root
-    /// every image run had before the overlay ([`image_root_choice`]), so no
-    /// image run that worked before stops at setup. The kernel is asked by
-    /// mounting the same overlay, with the same options, in a throwaway
-    /// user and mount namespace ([`Self::kernel_accepts`]).
-    pub(super) fn for_run(rootfs: &Path) -> Option<Self> {
+    // TODO-HUMAN-REVIEW(nested-containers-M3): a run that asked for the
+    // overlay root and cannot have it stops at setup, by name.
+    /// The run's writable layer over the cached tree `rootfs`
+    /// (`--image-root=overlay`), or an error that names why this host cannot
+    /// give the run one, which stops the run at setup: the layer's
+    /// directories cannot be made beside the cached tree (a read-only cache),
+    /// or the kernel refuses the overlay in a user namespace of Hermit's own
+    /// (an upper layer on overlayfs is EINVAL, as is a kernel without
+    /// `userxattr`; a seccomp or LSM policy, or an outer container, may
+    /// refuse the mount). The run never falls back to another root: which
+    /// root the guest gets, and so whether its writes to `/` succeed, is the
+    /// run's input (`--image-root`), never a host capability. The kernel is
+    /// asked by mounting the same overlay, with the same options, in a
+    /// throwaway user and mount namespace ([`Self::kernel_accepts`]), so the
+    /// error names the errno before the run's container exists.
+    pub(super) fn for_run(rootfs: &Path) -> Result<Self, Error> {
         let made = Self::create(rootfs);
-        let choice = image_root_choice(
+        let refusal = image_overlay_refusal(
             made.as_ref()
                 .map(|_| ())
                 .map_err(|error| format!("{error:#}")),
@@ -2302,16 +2312,11 @@ impl ImageOverlay {
                 Err(_) => Ok(()),
             },
         );
-        match choice {
-            Ok(()) => made.ok(),
-            Err(warning) => {
-                // On stderr whatever the log level, as Hermit's other setup
-                // warnings are: the run's root is not what --image gives
-                // where the overlay works.
-                crate::app::tracing::diagnostic_eprintln!("{warning}");
-                tracing::warn!("{warning}");
-                None
-            }
+        match refusal {
+            None => made,
+            // A refusal, by name, not a failure of Hermit's: the run asked
+            // for a root this host cannot give it.
+            Some(refusal) => Err(Error::new(PolicyRefusal).context(refusal)),
         }
     }
 
@@ -2450,23 +2455,25 @@ fn remove_dead_overlay_layers(parent: &Path) {
 /// The decision behind [`ImageOverlay::for_run`], apart from its effects:
 /// given whether the run's layers could be made (`made`, the error's text if
 /// not) and, only once they were, whether the kernel accepts the overlay
-/// (`accepts`), `Ok` to give the run the overlay root, or `Err` with the WARN
-/// line that names why the run gets the read-only root instead.
-pub(super) fn image_root_choice(
+/// (`accepts`), `None` to give the run its overlay root, or the error that
+/// stops the run at setup, naming why and the input that asks for the
+/// read-only root instead.
+pub(super) fn image_overlay_refusal(
     made: Result<(), String>,
     accepts: impl FnOnce() -> Result<(), i32>,
-) -> Result<(), String> {
-    const READ_ONLY: &str = "the image's root is read-only for this run, as before the per-run \
-                             overlay: the guest's writes outside /tmp and its mounts fail";
+) -> Option<String> {
+    const INSTEAD: &str = "the run stops here rather than give the guest another root; pass \
+                           --image-root=read-only for the image's root read-only, where the \
+                           guest's writes outside /tmp fail with EROFS";
     match made {
-        Err(reason) => Err(format!(
-            "WARNING: no writable overlay root for --image: its layers cannot be made beside \
-             the image tree ({reason}); {READ_ONLY}"
+        Err(reason) => Some(format!(
+            "--image-root=overlay: this run's writable overlay root cannot be had: its layers \
+             cannot be made beside the image tree ({reason}); {INSTEAD}"
         )),
-        Ok(()) => accepts().map_err(|raw| {
+        Ok(()) => accepts().err().map(|raw| {
             format!(
-                "WARNING: no writable overlay root for --image: the kernel refused the overlay \
-                 mount in Hermit's user namespace ({}); {READ_ONLY}",
+                "--image-root=overlay: this run's writable overlay root cannot be had: the \
+                 kernel refused the overlay mount in Hermit's user namespace ({}); {INSTEAD}",
                 nix::errno::Errno::from_raw(raw)
             )
         }),
@@ -7557,32 +7564,34 @@ mod tests {
         );
     }
 
-    /// The fallback decision of an image run's root: the overlay where its
-    /// layers are made and the kernel accepts it; otherwise the read-only
-    /// root, with a WARN line that names why (the error, or the kernel's
-    /// errno) and that the root is read-only for this run. The kernel is not
-    /// asked when the layers could not be made.
+    /// A run that asks for the overlay root (`--image-root=overlay`) and
+    /// cannot have it stops at setup with an error that names why (the
+    /// layers' error, or the kernel's errno) and the input that gives the
+    /// read-only root instead; it never runs with another root. The kernel is
+    /// not asked when the layers could not be made.
     #[test]
-    fn an_image_root_falls_back_to_read_only_by_name() {
-        assert_eq!(image_root_choice(Ok(()), || Ok(())), Ok(()));
-        let refused = image_root_choice(Ok(()), || Err(libc::EINVAL)).unwrap_err();
+    fn an_overlay_root_that_cannot_be_had_stops_the_run_by_name() {
+        assert_eq!(image_overlay_refusal(Ok(()), || Ok(())), None);
+        let refused = image_overlay_refusal(Ok(()), || Err(libc::EINVAL)).unwrap();
         assert!(refused.contains("EINVAL"), "{refused}");
         assert!(refused.contains("kernel refused the overlay"), "{refused}");
-        assert!(refused.contains("read-only for this run"), "{refused}");
-        let perm = image_root_choice(Ok(()), || Err(libc::EPERM)).unwrap_err();
+        assert!(refused.contains("--image-root=read-only"), "{refused}");
+        assert!(refused.contains("stops here"), "{refused}");
+        let perm = image_overlay_refusal(Ok(()), || Err(libc::EPERM)).unwrap();
         assert!(perm.contains("EPERM"), "{perm}");
         let mut asked = false;
-        let unmade = image_root_choice(Err("Read-only file system (os error 30)".into()), || {
-            asked = true;
-            Ok(())
-        })
-        .unwrap_err();
+        let unmade =
+            image_overlay_refusal(Err("Read-only file system (os error 30)".into()), || {
+                asked = true;
+                Ok(())
+            })
+            .unwrap();
         assert!(
             !asked,
             "the kernel was asked about layers that were never made"
         );
         assert!(unmade.contains("Read-only file system"), "{unmade}");
-        assert!(unmade.contains("read-only for this run"), "{unmade}");
+        assert!(unmade.contains("--image-root=read-only"), "{unmade}");
     }
 
     /// A run's overlay directory is proved live by the lock its run holds,
