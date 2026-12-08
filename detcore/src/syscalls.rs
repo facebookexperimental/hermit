@@ -48,6 +48,7 @@ pub(crate) mod namespace_refusal;
 pub(crate) use namespace::anonymous_object_devices;
 pub(crate) use namespace::guest_task_procfs;
 pub(crate) mod binder;
+pub(crate) mod guest_mounts;
 mod network_trace;
 pub(crate) mod pi_futex;
 pub(crate) mod robust_list;

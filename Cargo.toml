@@ -72,6 +72,7 @@ repository = "https://github.com/facebookexperimental/hermit"
 # resolve through the `hermit/reverie` symlink fb-only/ci.sh
 # materializes to the sibling in-tree Reverie.
 [workspace.dependencies]
+linux-ns-model = { path = "reverie/linux-ns-model", version = "0.5.7" }
 reverie-core = { path = "reverie/reverie", version = "0.5.7" }
 reverie-inguest = { path = "reverie/reverie-inguest", version = "0.5.7", default-features = false }
 reverie-kvm = { path = "reverie/reverie-kvm", version = "0.5.7" }

@@ -574,9 +574,79 @@ pub(crate) fn descriptor_procfs_path(
         mount_id,
         &canonical,
         || procfs_mounts_at(task, device, true),
-        mount_root,
+        |point| mount_root_in(task, point),
     )
     .map(Some)
+}
+
+/// [`mount_root`] for a mount point in the frame of `task`'s mount table
+/// (below the path its root reads as, see [`procfs_mounts`]), resolved from
+/// the task's own root (`<task>/root`) rather than the reader's. A guest
+/// that made its own mount namespace (an `unshare(CLONE_NEWNS)` the mount
+/// model admitted) has copies of the launch namespace's mounts with other
+/// IDs, which only a walk in its namespace finds. A point outside that
+/// frame is resolved as before.
+pub(crate) fn mount_root_in(task: &Path, point: &Path) -> io::Result<Option<u64>> {
+    let root_link = task.join("root");
+    let root_path = std::fs::read_link(&root_link)?;
+    let Ok(rel) = point.strip_prefix(&root_path) else {
+        return mount_root(point);
+    };
+    let root = c_path(&root_link)?;
+    // SAFETY: `root` is NUL-terminated; the call only opens a descriptor.
+    let dirfd = unsafe {
+        libc::open(
+            root.as_ptr(),
+            libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY,
+        )
+    };
+    if dirfd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let rel = if rel.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        rel
+    };
+    let result = c_path(rel).and_then(|rel| {
+        // SAFETY: `open_how` holds only integers, and zero is the value the
+        // kernel requires of every field this call does not set.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+        how.resolve = libc::RESOLVE_NO_SYMLINKS;
+        // SAFETY: `rel` is NUL-terminated, `dirfd` is open, and `how` is an
+        // `open_how` of the size passed.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dirfd,
+                rel.as_ptr(),
+                &how as *const libc::open_how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = RawFd::try_from(fd).map_err(|_| {
+            io::Error::other(format!("openat2 returned {fd}, which is no descriptor"))
+        })?;
+        let found = identify_at(fd, c"", libc::AT_EMPTY_PATH | libc::AT_NO_AUTOMOUNT);
+        // SAFETY: `fd` is the descriptor openat2 opened, and nothing else
+        // uses it.
+        unsafe { libc::close(fd) };
+        let found = found?;
+        match (found.mount_root, found.mount_id) {
+            (Some(false), _) => Ok(None),
+            (Some(true), Some(id)) => Ok(Some(id)),
+            _ => Err(io::Error::other(
+                "the kernel does not report the root of a mount",
+            )),
+        }
+    });
+    // SAFETY: `dirfd` is the descriptor opened above, used by nothing else.
+    unsafe { libc::close(dirfd) };
+    result
 }
 
 /// How many times Detcore makes a call of its own to read the guest's mount

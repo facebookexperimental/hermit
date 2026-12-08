@@ -2531,6 +2531,12 @@ impl DetFd {
         })
     }
 
+    /// The task a per-process procfs file belongs to, once bound to numbers
+    /// (`ProcfsFile::bound_task`).
+    pub(crate) fn procfs_bound_task(&self) -> Option<crate::procfs::BoundTask> {
+        self.with_description(|d| d.procfs.as_ref().and_then(ProcfsFile::bound_task))
+    }
+
     pub(crate) fn procfs_needs_mountinfo_identities(&self) -> bool {
         self.with_description(|d| {
             d.procfs

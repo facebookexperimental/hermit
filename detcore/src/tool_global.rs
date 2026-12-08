@@ -1129,6 +1129,49 @@ impl MountIdPool {
     }
 }
 
+/// Pool keys of numbers whose classic mount ID a later guest mount reused
+/// (`MountIdPool::fresh`): above every classic ID (those are 32-bit).
+const RETIRED_MOUNT_ID_KEY_BASE: u64 = 1 << 62;
+
+impl crate::guest_mounts::MountNumbering for MountIdPool {
+    fn number(&mut self, raw: u64) -> Option<u64> {
+        self.assign(raw)
+    }
+
+    fn fresh(&mut self, raw: u64) -> Option<u64> {
+        let Self::Ready {
+            mount_ids,
+            assignment_order,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let number = u64::try_from(assignment_order.len()).ok()?.checked_add(1)?;
+        if let Some(old) = mount_ids.remove(&raw) {
+            let retired = RETIRED_MOUNT_ID_KEY_BASE + old;
+            mount_ids.insert(retired, old);
+            if let Some(slot) = assignment_order.iter_mut().find(|slot| **slot == raw) {
+                *slot = retired;
+            }
+        }
+        mount_ids.insert(raw, number);
+        assignment_order.push(raw);
+        Some(number)
+    }
+}
+
+impl crate::guest_mounts::DeviceNumbering for DevicePool {
+    fn number(&mut self, raw: u64) -> u64 {
+        self.determinize(raw)
+    }
+
+    fn fresh(&mut self, raw: u64) -> u64 {
+        self.devices.remove(&raw);
+        self.determinize(raw)
+    }
+}
+
 impl Default for DevicePool {
     fn default() -> Self {
         DevicePool::new()
@@ -1205,6 +1248,10 @@ pub struct GlobalState {
 
     /// Shared fdinfo mount-ID equivalence classes for this Detcore run.
     mount_ids: Mutex<MountIdPool>,
+
+    /// The model of the guest's own mounts and mount namespaces, created by
+    /// the first admitted mount-family call (`guest_mounts`).
+    guest_mounts: Mutex<crate::guest_mounts::GuestMountState>,
 
     // next port to use if input port is 0
     next_port: AtomicU16,
@@ -2119,6 +2166,7 @@ impl GlobalState {
                 cfg.mountinfo_mount_ids_captured,
                 &cfg.mount_id_assignment_order,
             )),
+            guest_mounts: Mutex::new(Default::default()),
             sched_handle: handle,
             cfg: cfg.clone(),
             realtime_start: SystemTime::now(),
@@ -5416,6 +5464,10 @@ impl GlobalState {
                     .lock()
                     .unwrap()
                     .remove(&deregistration.dettid);
+                self.guest_mounts
+                    .lock()
+                    .unwrap()
+                    .forget(deregistration.dettid);
                 R::DeregisterThread(self.recv_deregister_thread(from, deregistration).await)
             }
             GlobalRequest::PublishedGuestSigmask(thread) => {
@@ -6132,7 +6184,18 @@ impl GlobalState {
                 // without CLONE_FS has its own root.
                 let _sched = self.lock_rpc_scheduler(false).await;
                 self.process_auxv.lock().unwrap().mark_changed_root(dtid);
+                self.guest_mounts.lock().unwrap().note_chroot(dtid);
                 R::MarkChangedRoot(())
+            }
+            GlobalRequest::MarkPivotedRoot => {
+                // As for chroot: the sending task's filesystem group.
+                let _sched = self.lock_rpc_scheduler(false).await;
+                self.process_auxv.lock().unwrap().mark_changed_root(dtid);
+                R::MarkPivotedRoot(())
+            }
+            GlobalRequest::GuestMounts(rpc) => {
+                let _sched = self.lock_rpc_scheduler(false).await;
+                R::GuestMounts(Box::new(self.guest_mounts_request(dtid, *rpc)))
             }
             GlobalRequest::RootChanged(task) => {
                 // The task the path names: a process's number names its
@@ -7067,6 +7130,16 @@ impl GlobalState {
         request_mm: MmId,
         registration: ChildRegistration,
     ) -> SchedulerRpcResult<()> {
+        // The child starts in its parent's mount namespace, where the guest
+        // mount model holds it (nothing is recorded before the first mount
+        // call, or for a parent in the launch namespace).
+        self.guest_mounts.lock().unwrap().fork(
+            registration.parent_dettid,
+            registration.child_dettid,
+            registration
+                .flags
+                .is_some_and(|flags| flags.contains(CloneFlags::CLONE_NEWNS)),
+        );
         let ChildRegistration {
             parent_dettid,
             parent_detpid,
@@ -8145,6 +8218,74 @@ impl GlobalState {
 
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(PR-1056): Deterministic st_dev remapping RPC.
+    /// Answer a guest mount-family request with the model and the run's
+    /// policy: the static container table's presentation, the device and
+    /// mount-ID pools, and the presented machine (`guest_mounts`).
+    fn guest_mounts_request(
+        &self,
+        dtid: DetTid,
+        rpc: crate::guest_mounts::MountRpc,
+    ) -> crate::guest_mounts::MountReply {
+        use crate::guest_mounts::DetPresentation;
+        use crate::guest_mounts::ShownRow;
+        use crate::guest_mounts::StaticView;
+        let rewrites = &self.cfg.mountinfo_root_rewrites;
+        let presented_root = |raw_mount_id: u64, root: &[u8]| -> Vec<u8> {
+            if let Some(rewrite) = rewrites.iter().find(|r| r.raw_mount_id == raw_mount_id) {
+                return rewrite.deterministic_root.clone();
+            }
+            for rewrite in rewrites {
+                if let (Some(raw), Some(det)) =
+                    (&rewrite.raw_root_prefix, &rewrite.deterministic_root_prefix)
+                    && let Some(rest) = root.strip_prefix(raw.as_slice())
+                {
+                    let mut out = det.clone();
+                    out.extend_from_slice(rest);
+                    return out;
+                }
+            }
+            root.to_vec()
+        };
+        let unescape = |field: &[u8]| {
+            detcore_model::container_mounts::unescape_mountinfo_path(field)
+                .unwrap_or_else(|| field.to_vec())
+        };
+        let shown = self.cfg.container_mount_table.as_ref().map(|table| {
+            table
+                .mounts
+                .iter()
+                .map(|row| {
+                    (
+                        row.raw_mount_id,
+                        ShownRow {
+                            root: unescape(&presented_root(row.raw_mount_id, &row.root)),
+                            fstype: unescape(&row.fstype),
+                            source: unescape(&row.source),
+                            super_options: row.super_options.clone(),
+                        },
+                    )
+                })
+                .collect()
+        });
+        let view = StaticView {
+            shown,
+            device_rewrites: self.cfg.mountinfo_device_rewrites.iter().copied().collect(),
+        };
+        let presentation = DetPresentation {
+            memory: crate::machine::MachineDescription::of(&self.cfg).memory,
+        };
+        let mut pool = self.mount_ids.lock().unwrap();
+        let mut devices = self.devices.lock().unwrap();
+        self.guest_mounts.lock().unwrap().handle(
+            dtid,
+            rpc,
+            &mut *pool,
+            &mut *devices,
+            &view,
+            &presentation,
+        )
+    }
+
     async fn recv_determinize_device(&self, from: Tid, raw_device: u64) -> u64 {
         let _sched = self.lock_rpc_scheduler(false).await;
         let det_device = self.devices.lock().unwrap().determinize(raw_device);
@@ -8891,8 +9032,9 @@ pub enum SignalScope {
 /// scheduler-managed pipe end keeps its host identity for the reopen check.
 /// 66 adds the requests that keep the record of the namespaces guests make by
 /// unshare (`UnshareNamespaces`, `SetUtsName`, `NamespaceLinks`) and their
-/// responses. 66 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 66;
+/// responses. 67 adds the guest-mount model's requests (`GuestMounts`) and
+/// `MarkPivotedRoot`. 67 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 67;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -9612,6 +9754,13 @@ pub enum GlobalRequest {
     /// The sender's process changed its root with `chroot`
     /// (`ProcessAuxvTable::mark_changed_root`). Appended last.
     MarkChangedRoot,
+    /// A guest mount-family request (`guest_mounts::MountRpc`): the model of
+    /// the guest's own mounts lives with the global state. Appended last.
+    GuestMounts(Box<crate::guest_mounts::MountRpc>),
+    /// The sender's process changed its root with `pivot_root`, which the
+    /// mount model tracks (`ProcessAuxvTable::mark_changed_root`, without
+    /// the chroot note). Appended last.
+    MarkPivotedRoot,
     /// Whether the process a number names has changed its root
     /// (`ProcessAuxvTable::root_changed`). Appended last.
     RootChanged(DetPid),
@@ -10229,6 +10378,10 @@ pub enum GlobalResponse {
     PublishRuntimePrivateMemory(bool),
     /// Appended last.
     MarkChangedRoot(()),
+    /// Answer to `GlobalRequest::GuestMounts`. Appended last.
+    GuestMounts(Box<crate::guest_mounts::MountReply>),
+    /// Appended last.
+    MarkPivotedRoot(()),
     /// Whether the root changed. Appended last.
     RootChanged(bool),
     /// Appended last.
@@ -30215,4 +30368,35 @@ mod replay_departure_tests {
             assert_eq!(written.replay_departed_at(), marker);
         }
     }
+}
+
+/// Send one guest mount-family request to the model (`guest_mounts`).
+pub(crate) async fn guest_mounts<G, T>(
+    guest: &mut G,
+    rpc: crate::guest_mounts::MountRpc,
+) -> crate::guest_mounts::MountReply
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::GuestMounts(Box::new(rpc)))
+        .await
+        .1
+    {
+        GlobalResponse::GuestMounts(reply) => *reply,
+        other => unreachable!("GuestMounts answered with {other:?}"),
+    }
+}
+
+/// Record that the sender's process changed its root with `pivot_root`
+/// (`ProcessAuxvTable::mark_changed_root`), which the mount model tracks.
+pub(crate) async fn mark_pivoted_root<G, T>(guest: &mut G)
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let response = send_and_update_time(guest, GlobalRequest::MarkPivotedRoot)
+        .await
+        .1;
+    assert_eq!(response, GlobalResponse::MarkPivotedRoot(()));
 }

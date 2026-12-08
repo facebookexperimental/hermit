@@ -11196,7 +11196,15 @@ impl<T: RecordOrReplay> Detcore<T> {
             .with_detfd(call.fd(), |detfd| detfd.procfs_rendering_template())?;
         // A process's `mountinfo` or `mounts`, in a run with a container
         // mount table: the table's bytes, whoever opened the file.
-        let mount_table = self.mount_table_snapshot(guest, call.fd())?;
+        // A task whose mount namespace the guest-mount model holds reads the
+        // model's rendering, already numbered for the guest
+        // (`syscalls::guest_mounts`); every other reads the static table.
+        let modeled_mount_table = self.modeled_mount_table_for_fd(guest, call.fd()).await?;
+        let model_rendered = modeled_mount_table.is_some();
+        let mount_table = match modeled_mount_table {
+            Some(bytes) => Some(bytes),
+            None => self.mount_table_snapshot(guest, call.fd())?,
+        };
         // `/proc/locks` where the guest's procfs is not the kernel's: the
         // lock ledger's rows, whoever opened the file (Detcore, or the
         // backend's own procfs through a spelling Detcore does not resolve,
@@ -11356,9 +11364,10 @@ impl<T: RecordOrReplay> Detcore<T> {
         // runtime state, not part of that namespace; exclude the class at
         // capture so snapshot identity assignment and every later read agree
         // on the same membership.
-        let contents = if guest
-            .thread_state()
-            .with_detfd(call.fd(), |detfd| detfd.procfs_needs_mountinfo_identities())?
+        let contents = if !model_rendered
+            && guest
+                .thread_state()
+                .with_detfd(call.fd(), |detfd| detfd.procfs_needs_mountinfo_identities())?
         {
             crate::procfs::exclude_ephemeral_host_seed_mounts(&raw_contents)
         } else {
@@ -11771,9 +11780,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 mapping_identities.insert((raw_dev, raw_inode), (det_dev, det_inode.as_raw()));
             }
         }
-        let mountinfo = if guest
-            .thread_state()
-            .with_detfd(call.fd(), |detfd| detfd.procfs_needs_mountinfo_identities())?
+        let mountinfo = if !model_rendered
+            && guest
+                .thread_state()
+                .with_detfd(call.fd(), |detfd| detfd.procfs_needs_mountinfo_identities())?
         {
             let mut rows = crate::procfs::parse_mountinfo(&contents).ok_or_else(|| {
                 Error::Tool(anyhow::anyhow!(
@@ -11984,6 +11994,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 ProcfsSnapshotContext {
                     mapping_identities: mapping_identities.clone(),
                     mountinfo: mountinfo.clone(),
+                    model_rendered_mounts: model_rendered,
                     virtual_uptime_seconds,
                     virtual_boot_time_seconds,
                     virtual_realtime_seconds,
@@ -12172,6 +12183,36 @@ impl<T: RecordOrReplay> Detcore<T> {
                 table.mounts(&guest.config().mountinfo_root_rewrites)
             }
         }))
+    }
+
+    /// The model's rendering of the process `mountinfo` or `mounts` open as
+    /// `fd`, when the task it names is in a mount namespace the guest-mount
+    /// model holds (`syscalls::guest_mounts`); `None` for every other file
+    /// and task.
+    async fn modeled_mount_table_for_fd<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+    ) -> Result<Option<Vec<u8>>, Errno> {
+        let (rendering, task) = guest.thread_state().with_detfd(fd, |detfd| {
+            (
+                detfd.procfs_mount_table_rendering(),
+                detfd.procfs_bound_task(),
+            )
+        })?;
+        let Some(rendering) = rendering else {
+            return Ok(None);
+        };
+        let task = task.map_or(guest.thread_state().dettid, |task| {
+            crate::types::DetTid::from_raw(task.thread.unwrap_or(task.process))
+        });
+        Ok(self
+            .modeled_mount_table(
+                guest,
+                task,
+                rendering == crate::procfs::MountTableRendering::Mounts,
+            )
+            .await)
     }
 
     /// The runtime of `thread`, its user plus system time, where it is the
@@ -15069,13 +15110,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         };
         let reread = || procfs_inode::procfs_mounts(tid, stat.dev, true);
-        match procfs_inode::path_within(
-            &mounts,
-            mount_id,
-            &canonical,
-            reread,
-            procfs_inode::mount_root,
-        ) {
+        let task = std::path::PathBuf::from(format!("/proc/{tid}"));
+        match procfs_inode::path_within(&mounts, mount_id, &canonical, reread, |point| {
+            procfs_inode::mount_root_in(&task, point)
+        }) {
             Ok(within) => ProcfsEntry::At(within),
             // The guest reached the file through a mount that its mount
             // table, read again, does not list at a mount point where Detcore

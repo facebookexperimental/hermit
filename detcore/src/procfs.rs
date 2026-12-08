@@ -1933,6 +1933,10 @@ pub(crate) struct ProcfsSnapshotContext {
     /// lookup for rendering.
     pub(crate) mapping_identities: BTreeMap<(u64, u64), (u64, u64)>,
     pub(crate) mountinfo: Option<MountInfoSnapshot>,
+    /// Whether a process's `mountinfo` holds the guest-mount model's
+    /// rendering (`syscalls::guest_mounts`), whose identities are already the
+    /// guest's: it is taken as it is, never numbered again.
+    pub(crate) model_rendered_mounts: bool,
     pub(crate) random_uuid: Option<[u8; 16]>,
     /// `/proc/cpuinfo` rendered from the table Detcore answers the guest's
     /// CPUID instruction from, when it does, so that the file describes that
@@ -3398,6 +3402,7 @@ impl ProcfsFile {
             random_uuid,
             mapping_identities,
             mountinfo,
+            model_rendered_mounts,
             virtual_cpuinfo,
             virtual_arch_status,
             machine,
@@ -3641,6 +3646,7 @@ impl ProcfsFile {
             }
             ProcfsKind::ThpCounter => sanitize_thp_counter(&contents),
             ProcfsKind::ModuleRefcnt(module) => sanitize_module_refcnt(&contents, module.as_str()),
+            ProcfsKind::Mountinfo if model_rendered_mounts => contents,
             ProcfsKind::Mountinfo => sanitize_mountinfo(
                 &contents,
                 mountinfo

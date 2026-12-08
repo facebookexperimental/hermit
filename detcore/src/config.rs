@@ -488,6 +488,12 @@ mod tests {
         // unshare (`scheduler::other_namespaces`), so a build at 65 and this
         // one refuse each other. after(65); digest computed at this head.
         (66, "f860063a68b5f10b", "878bf500cb907b38"),
+        // Adds `GuestMounts` (the guest-mount model's requests and answers)
+        // and `MarkPivotedRoot` to the global RPC (plan
+        // 2026-11-19-hermit-guest-mounts, steps M1 and M4b). A build at 66
+        // and this one refuse each other. after(66); digest computed at this
+        // head.
+        (67, "0255b657194e77a5", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
