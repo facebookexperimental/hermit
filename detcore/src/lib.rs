@@ -106,6 +106,7 @@ mod reserved_input;
 mod resources;
 mod scheduler;
 mod secure_exec;
+mod setter_ids;
 mod shared_open_files;
 mod sigalrm_phase1;
 #[cfg(test)]
@@ -8392,13 +8393,30 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     if matches!(call.number(), Sysno::setfsuid | Sysno::setfsgid)
                         && guest.thread_state().in_guest_user_namespace =>
                 {
-                    self.reset_parent_death_on_credential_change(guest, &call)
-                        .await;
-                    let query = Syscall::from_raw(
-                        call.number(),
-                        reverie::syscalls::SyscallArgs::new(u32::MAX as usize, 0, 0, 0, 0, 0),
-                    );
-                    guest.inject(query).await.map_err(Error::from)
+                    // An id the namespace does not map commits nothing
+                    // (`setter_ids`), so it leaves the parent-death signal.
+                    match self.credential_setter_precheck(guest, &call).await {
+                        Err(refusal) => Err(refusal),
+                        Ok(setter_ids::SetterPrecheck::Fails(errno)) => Err(Error::Errno(errno)),
+                        Ok(precheck) => {
+                            if precheck == setter_ids::SetterPrecheck::Proceeds {
+                                self.reset_parent_death_on_credential_change(guest, &call)
+                                    .await;
+                            }
+                            let query = Syscall::from_raw(
+                                call.number(),
+                                reverie::syscalls::SyscallArgs::new(
+                                    u32::MAX as usize,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                ),
+                            );
+                            guest.inject(query).await.map_err(Error::from)
+                        }
+                    }
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
                 // TODO-HUMAN-REVIEW(#787): BATCH 38. The credential-setting family
@@ -8414,12 +8432,25 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // effective or filesystem id also clears the caller's
                 // parent-death signal, as Linux's `commit_creds` does
                 // (`Detcore::reset_parent_death_on_credential_change`).
+                // TODO-HUMAN-REVIEW(nested-containers-setid): before that,
+                // Linux's id checks reach the guest (`setter_ids`): EINVAL for
+                // an id the caller's user namespace does not map (Hermit's
+                // container maps only 0), and setfsuid and setfsgid of one
+                // commit nothing. The virtual root passes every permission
+                // check, setgroups' included, which Hermit's container denies.
                 SyscallClassification::Determinized
                     if is_credential_identity_noop_syscall(call.number()) =>
                 {
-                    self.reset_parent_death_on_credential_change(guest, &call)
-                        .await;
-                    Ok(0)
+                    match self.credential_setter_precheck(guest, &call).await {
+                        Ok(setter_ids::SetterPrecheck::Proceeds) => {
+                            self.reset_parent_death_on_credential_change(guest, &call)
+                                .await;
+                            Ok(0)
+                        }
+                        Ok(setter_ids::SetterPrecheck::CommitsNothing) => Ok(0),
+                        Ok(setter_ids::SetterPrecheck::Fails(errno)) => Err(Error::Errno(errno)),
+                        Err(refusal) => Err(refusal),
+                    }
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
                 // TODO-HUMAN-REVIEW(#1851): The file-ownership mutation family

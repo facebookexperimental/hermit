@@ -48,20 +48,28 @@ cargo test -p hermit-run --test rr_suite -- --ignored # only the known failures
 
 Starting from the fbsource `RR_TEST_TARGETS` minus the tests fbsource already
 disables under Hermit (its `wrap_test_suite(exclude=[...])` list), **217** rr
-programs build against this checkout and have an `rr_test!` case. **192** run in
+programs build against this checkout and have an `rr_test!` case. **193** run in
 validation; the 2026-10-17 test audit deleted one case, listed under
 "Programs with no case". Measured 2026-10-15 at main ec49cdd7, 25 of the then 217 had stopped
 passing while every case was `#[ignore]`d and no validation node ran them.
 Each that still cannot pass carries an `#[ignore = "..."]` naming its reason
 (https://github.com/rrnewton/hermit/issues/4257):
 
-- 19 are refusals by design that an E2E cell or Detcore policy already covers:
+- 17 are refusals by design that an E2E cell or Detcore policy already covers
+  (`setuid` left this list when Detcore began refusing a credential setter's
+  id that the caller's user namespace does not map: in Hermit's container,
+  which maps only 0, its setgid to nobody fails as under `unshare -Ur`, and
+  rr's test then does nothing):
   - `keyctl`;
   - 8 `seccomp_*` cases that need `prctl(PR_SET_NO_NEW_PRIVS)`, and
     `seccomp_desched`;
   - `shm` and `shm_unmap`;
   - `splice` and `vm_readv_writev`;
-  - `prctl_speculation_ctrl`, `rlimit`, `quotactl`, `setgroups` and `setuid`.
+  - `prctl_speculation_ctrl`, `rlimit` and `quotactl`.
+- `setgroups` is a known divergence: in Hermit's container Linux gives
+  setgroups EPERM, as the namespace denies it; Hermit's virtual root passes
+  that permission check, so it gives 0 for mapped groups and EINVAL for
+  unmapped ones, where rr's test expects EPERM.
 - 5 are gaps (`multiple_pending_signals` left this list when Detcore began
   choosing a process-directed signal's receiving thread,
   https://github.com/rrnewton/hermit/issues/4034):

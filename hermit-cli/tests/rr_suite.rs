@@ -638,7 +638,7 @@ rr_test!(rr_self_shebang, "self_shebang", 0, &[]);
 rr_test!(rr_sendfile, "sendfile", 0, &[]);
 rr_test!(rr_setgid, "setgid", 0, &[]);
 rr_test!(
-    #[ignore = "refused by design: setgroups leaves the virtual groups unchanged (policy, no cell); https://github.com/rrnewton/hermit/issues/4257"]
+    #[ignore = "known divergence: in Hermit's container Linux gives setgroups EPERM (the namespace denies it); Hermit's virtual root passes that permission check, so it gives 0 for mapped groups and EINVAL for unmapped ones, and rr's test, which expects EPERM for its unmapped groups, fails; https://github.com/rrnewton/hermit/issues/4257"]
     rr_setgroups,
     "setgroups",
     0,
@@ -646,13 +646,9 @@ rr_test!(
 );
 rr_test!(rr_setitimer, "setitimer", 0, &[]);
 rr_test!(rr_setsid, "setsid", 0, &[]);
-rr_test!(
-    #[ignore = "refused by design: setuid and setgid leave the virtual identity unchanged (policy, no cell); https://github.com/rrnewton/hermit/issues/4257"]
-    rr_setuid,
-    "setuid",
-    0,
-    &[]
-);
+// In Hermit's container, which maps only 0, setgid to nobody fails with
+// EINVAL as under unshare -Ur, and rr's test then does nothing.
+rr_test!(rr_setuid, "setuid", 0, &[]);
 rr_test!(rr_shared_exec, "shared_exec", 0, &[]);
 rr_test!(rr_shared_monitor, "shared_monitor", 0, &[]);
 rr_test!(rr_shared_offset, "shared_offset", 0, &[]);

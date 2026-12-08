@@ -261,6 +261,7 @@ static FUSE_DIRECTORY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static UTS_NAME_PROCFS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCFS_ALIAS_OPATH_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static NAMESPACE_KIND_CALLS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static CREDENTIAL_SETTER_IDS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static FUSE_SERVE_STDIN_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static LAST_BAND_BACKGROUND_CALL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_POLLER_BESIDE_SLEEPERS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -31166,6 +31167,139 @@ fn run_ptrace_a_uts_name_file_shows_the_record_at_every_read_and_spelling() {
          dirfd-relative, read after lseek 0: 6 [after|]\n\
          second procfs, pread at 0: 6 [after|]\n"
     );
+}
+
+/// tests/c/credential_setter_ids.c's output natively in a user namespace that
+/// maps only 0 (`unshare -Ur`, measured with the guest), as Hermit's container
+/// does (it maps the launcher's ids to 0 and denies setgroups).
+const CREDENTIAL_SETTER_IDS_NATIVE: &str = "setuid(99): EINVAL\n\
+     setuid(-1): EINVAL\n\
+     setuid(0): 0\n\
+     setgid(99): EINVAL\n\
+     setgid(0): 0\n\
+     setreuid(-1, 99): EINVAL\n\
+     setreuid(-1, -1): 0\n\
+     setregid(99, -1): EINVAL\n\
+     setresuid(-1, -1, 99): EINVAL\n\
+     setresuid(0, 0, 0): 0\n\
+     setresgid(-1, 99, -1): EINVAL\n\
+     setfsuid(99): 0\n\
+     setfsgid(99): 0\n\
+     setgroups(1, [0]): EPERM\n\
+     setgroups(1, [99]): EPERM\n\
+     setgroups(0, NULL): EPERM\n\
+     ids: uid 0 0 0 gid 0 0 0 fsuid 0 fsgid 0\n";
+
+/// [`CREDENTIAL_SETTER_IDS_NATIVE`] under Hermit, with its one known
+/// divergence pinned: the setgroups lines. In the container Linux gives
+/// setgroups EPERM, as the namespace denies it (`may_setgroups`); Hermit's
+/// virtual root passes that permission check, as it passes the
+/// capability checks, so Hermit gives 0 for mapped groups and EINVAL for an
+/// unmapped one (`groups_from_user`). Container runtimes call setgroups in
+/// Hermit's container: buildah's chroot isolation stopped `podman build`
+/// when Detcore applied the check.
+const CREDENTIAL_SETTER_IDS_HERMIT: &str = "setuid(99): EINVAL\n\
+     setuid(-1): EINVAL\n\
+     setuid(0): 0\n\
+     setgid(99): EINVAL\n\
+     setgid(0): 0\n\
+     setreuid(-1, 99): EINVAL\n\
+     setreuid(-1, -1): 0\n\
+     setregid(99, -1): EINVAL\n\
+     setresuid(-1, -1, 99): EINVAL\n\
+     setresuid(0, 0, 0): 0\n\
+     setresgid(-1, 99, -1): EINVAL\n\
+     setfsuid(99): 0\n\
+     setfsgid(99): 0\n\
+     setgroups(1, [0]): 0\n\
+     setgroups(1, [99]): EINVAL\n\
+     setgroups(0, NULL): 0\n\
+     ids: uid 0 0 0 gid 0 0 0 fsuid 0 fsgid 0\n";
+
+/// Runs tests/c/credential_setter_ids.c natively under `unshare -Ur`, then
+/// under Hermit with `backend_args` at L2, and requires
+/// [`CREDENTIAL_SETTER_IDS_NATIVE`] and [`CREDENTIAL_SETTER_IDS_HERMIT`],
+/// which differ in the setgroups lines alone.
+fn assert_credential_setter_ids_as_on_linux(backend_args: &[&str]) {
+    let differing: Vec<(&str, &str)> = CREDENTIAL_SETTER_IDS_NATIVE
+        .lines()
+        .zip(CREDENTIAL_SETTER_IDS_HERMIT.lines())
+        .filter(|(native, hermit)| native != hermit)
+        .collect();
+    assert!(
+        differing
+            .iter()
+            .all(|(native, hermit)| native.starts_with("setgroups(")
+                && hermit.starts_with("setgroups(")),
+        "only the setgroups lines may differ: {differing:?}"
+    );
+    let guest = futex_c_guest(&CREDENTIAL_SETTER_IDS_GUEST, "credential_setter_ids")
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let native = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--"])
+        .arg(guest)
+        .output()
+        .expect("run credential_setter_ids natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), CREDENTIAL_SETTER_IDS_NATIVE, "natively");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let mut args = backend_args.to_vec();
+    args.extend([
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+    ]);
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_bitwise_parity(report_arg, &format!("{backend_args:?}"));
+    assert_eq!(
+        stdout(&output),
+        CREDENTIAL_SETTER_IDS_HERMIT,
+        "{backend_args:?}: {}",
+        stderr(&output)
+    );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-setid)
+/// A credential setter naming an id the caller's user namespace does not map
+/// fails as on Linux: EINVAL before any permission check (`make_kuid`, then
+/// `uid_valid`, kernel/sys.c), -1 included for setuid and setgid; setfsuid
+/// and setfsgid return the old fs-id; setgroups of an unmapped group is
+/// EINVAL (`groups_from_user`, kernel/groups.c), with the one divergence
+/// [`CREDENTIAL_SETTER_IDS_HERMIT`] names. Hermit's container maps one id, 0,
+/// as `unshare -Ur` does, and no setter changes the caller's ids.
+/// Before, every one returned 0, so LTP's unshare02 and utsname04, which
+/// natively stop at their setuid or setresuid to 99, went on as root and
+/// failed. At L2 (ptrace backend).
+#[test]
+fn run_ptrace_a_credential_setter_naming_an_unmapped_id_fails_as_on_linux() {
+    let _guard = hermit_run_guard();
+    assert_credential_setter_ids_as_on_linux(&["--backend=ptrace"]);
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-setid)
+/// [`run_ptrace_a_credential_setter_naming_an_unmapped_id_fails_as_on_linux`]
+/// at L2 on the KVM backend, whose guest is in the tool's namespace, Hermit's
+/// container's.
+#[test]
+fn run_kvm_a_credential_setter_naming_an_unmapped_id_fails_as_on_linux() {
+    if kvm_unavailable("run_kvm_a_credential_setter_naming_an_unmapped_id_fails_as_on_linux") {
+        return;
+    }
+    let _guard = hermit_run_guard();
+    assert_credential_setter_ids_as_on_linux(&["--backend=kvm"]);
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
@@ -64841,8 +64975,11 @@ fn a_wait_for_a_child_that_cannot_exit_is_a_deadlock() {
 /// as its process's leader, so its children are sent nothing. A creator
 /// thread's exit gives its children to the main thread, whose `__WNOTHREAD`
 /// wait reaps them, and a credential setter that moves an effective or
-/// filesystem id clears the signal (natively as root, under `podman
-/// unshare`). A set-group-ID exec is ordinary here: Hermit's namespace maps
+/// filesystem id clears the signal where the namespace maps the id it names
+/// (natively as root under `podman unshare`, and outside Hermit's
+/// namespaces); in Hermit's namespace, which maps only 0, each setter naming
+/// another id fails (EINVAL) and the signal stays, as under `unshare -Ur`.
+/// A set-group-ID exec is ordinary here: Hermit's namespace maps
 /// no other group, and outside it the ptrace guest has `no_new_privs`, which
 /// also keeps an exec from giving back a dropped capability. A
 /// child whose leader armed the signal and left while a worker lives on
@@ -64874,7 +65011,7 @@ fn a_parent_death_signal_reaches_the_child_when_its_parent_thread_leaves() {
         ("realtime", "realtime: rc 0 errno 0 armed 1\n"),
         ("sigchld", "sigchld: rc 0 errno 0 armed 1\n"),
         ("nothread", "nothread: child exit 7\n"),
-        ("setid", PARENT_DEATH_SETID_OUTPUT),
+        ("setid", PARENT_DEATH_SETID_ONE_ID_OUTPUT),
         ("zombieleader", "zombieleader: child exit 7\n"),
         ("resend", "resend: child exit 2\n"),
         ("threadresend", "threadresend: child exit 2\n"),
@@ -64882,6 +65019,13 @@ fn a_parent_death_signal_reaches_the_child_when_its_parent_thread_leaves() {
     ] {
         assert_parent_death_mode_verifies(&[], &["--timeout", "60"], &guest, &[mode], expected);
     }
+    // Outside Hermit's namespaces the host's namespace maps 1000, so each
+    // setter goes on to the virtual root's permitted change, and one that
+    // moves an effective or filesystem id clears the signal.
+    let (status, log, stdout) =
+        parent_death_outside_namespaces(&[], &guest, &["setid"], &["--timeout", "60"]);
+    assert_eq!(status, Some(0), "{log}");
+    assert_eq!(stdout, PARENT_DEATH_SETID_OUTPUT, "{log}");
     // The ptrace guest has `no_new_privs`, so an exec gives back none of the
     // capabilities it dropped (`cap_bprm_creds_from_file` keeps the permitted
     // set within the old one) and the signal stays, as Linux keeps it for
@@ -65062,13 +65206,25 @@ fn without_addresses(message: &str) -> String {
     String::from_utf8(kept).expect("only ASCII digits were replaced")
 }
 
-/// `parent_death_signal setid`'s output as root gives it, natively under
-/// `podman unshare` and under Hermit's virtual root: a setter that moves an
-/// effective or filesystem id clears the parent-death signal
-/// (`commit_creds`), a move of the real id alone, `setuid(0)` and
-/// `setgroups` keep it.
+/// `parent_death_signal setid`'s output as root gives it in a user namespace
+/// that maps the id 1000 the setters name: natively under `podman unshare`,
+/// and under Hermit's virtual root outside its namespaces (`--no-namespace`),
+/// where the host's namespace maps every id: a setter that moves an effective
+/// or filesystem id clears the parent-death signal (`commit_creds`), a move of
+/// the real id alone, `setuid(0)` and `setgroups` keep it.
 const PARENT_DEATH_SETID_OUTPUT: &str = "setid: setuid 0 setgid 0 setreuid 0 setregid 0 \
      setresuid 0 setresgid 0 setfsuid 0 setfsgid 0 ruid 10 setuid0 10 groups 10\n";
+
+/// `parent_death_signal setid`'s output in a user namespace that maps only 0,
+/// as Hermit's container does (measured natively under `unshare -Ur`): Linux
+/// refuses each setter naming 1000, which that namespace does not map, with
+/// EINVAL, setfsuid and setfsgid of it commit nothing, and setgroups fails
+/// (natively EPERM, as the namespace denies it; under Hermit's virtual root,
+/// which passes that check, EINVAL for the unmapped group), so no setter
+/// commits a change and every child keeps the signal.
+const PARENT_DEATH_SETID_ONE_ID_OUTPUT: &str = "setid: setuid 10 setgid 10 setreuid 10 \
+     setregid 10 setresuid 10 setresgid 10 setfsuid 10 setfsgid 10 ruid 10 setuid0 10 \
+     groups 10\n";
 
 /// A set-group-ID copy of the parent-death guest in `directory`, whose group
 /// is not 0 (the runner's own, or 1 where the runner's is root's), so that
@@ -65101,11 +65257,25 @@ fn parent_death_secure_exec(
     image: &str,
     run_args: &[&str],
 ) -> (Option<i32>, String, String) {
+    parent_death_outside_namespaces(backend_args, guest, &["secure-exec", image], run_args)
+}
+
+/// `parent_death_signal` with `mode_args` (its mode and the mode's
+/// arguments) without Hermit's namespaces (`--no-namespace`, which `--strict`
+/// refuses), with `backend_args` before `run` and `run_args` after it: its
+/// exit code, log and stdout.
+fn parent_death_outside_namespaces(
+    backend_args: &[&str],
+    guest: &str,
+    mode_args: &[&str],
+    run_args: &[&str],
+) -> (Option<i32>, String, String) {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let mut args = backend_args.to_vec();
     args.extend(["run", "--no-namespace", "--epoch=2026-01-01T00:00:00Z"]);
     args.extend(run_args);
-    args.extend(["--", guest, "secure-exec", image]);
+    args.extend(["--", guest]);
+    args.extend(mode_args);
     let (status, log) = run_with_deadline(
         hermit_command(&args),
         directory.path(),
@@ -65179,8 +65349,10 @@ fn assert_parent_death_mode_verifies(
 /// waking the child's pause; a middle process's orphan goes to the subreaper
 /// Detcore names; a creator thread's exit gives its children to the main
 /// thread, whose `__WNOTHREAD` wait reaps them; a credential setter that
-/// moves an effective or filesystem id clears the signal, and so does an
-/// ordinary exec that gives back a capability the task dropped; a zombie
+/// moves an effective or filesystem id clears the signal where the namespace
+/// maps the id it names (outside Hermit's namespaces; in them, which map only
+/// 0, each setter naming another id fails and the signal stays), and so does
+/// an ordinary exec that gives back a capability the task dropped; a zombie
 /// leader's signal is still sent; each exit of an adopting subreaper, or of
 /// the thread that became the parent, sends it again.
 /// Each mode at L2 (KVM), with the guest's native output. One known gap is
@@ -65213,7 +65385,7 @@ fn run_kvm_a_parent_death_signal_reaches_the_child_as_on_linux() {
             "invalid: get 15 einval 1\ninvalid: child signal 15\n",
         ),
         ("nothread", "nothread: child exit 7\n"),
-        ("setid", PARENT_DEATH_SETID_OUTPUT),
+        ("setid", PARENT_DEATH_SETID_ONE_ID_OUTPUT),
         ("zombieleader", "zombieleader: child exit 7\n"),
         ("resend", "resend: child exit 2\n"),
         ("threadresend", "threadresend: child exit 2\n"),
@@ -65260,6 +65432,13 @@ fn run_kvm_a_parent_death_signal_reaches_the_child_as_on_linux() {
     );
     assert_eq!(status, Some(0), "{log}");
     assert_eq!(stdout, "secure-exec: armed 0 at_secure 0\n", "{log}");
+    // Outside Hermit's namespaces the host's namespace maps 1000, so each
+    // setter goes on to the virtual root's permitted change, and one that
+    // moves an effective or filesystem id clears the signal.
+    let (status, log, stdout) =
+        parent_death_outside_namespaces(&["--backend=kvm"], &guest, &["setid"], &[]);
+    assert_eq!(status, Some(0), "{log}");
+    assert_eq!(stdout, PARENT_DEATH_SETID_OUTPUT, "{log}");
     for (mode, reason) in [
         ("stop", "KVM cannot send a stop signal"),
         ("realtime", "KVM cannot send a real-time signal"),
