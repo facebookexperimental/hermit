@@ -4452,6 +4452,17 @@ impl GlobalState {
             }
             return (None, R::RecordHostMutation(()));
         }
+        // Which guest overlays' `work` directories a guest must not read
+        // (`Detcore::refuse_overlay_work_access`): like the observations
+        // above, it reads model state that changes only at mount-family
+        // commits, in their callers' turns, and moves no clock, so a guest's
+        // directory listings and lookups take no extra scheduling point.
+        if let GlobalRequest::GuestMounts(rpc) = &request
+            && matches!(**rpc, crate::guest_mounts::MountRpc::GuardedWorkDirs)
+        {
+            let reply = self.guest_mounts.lock().unwrap().guarded();
+            return (None, R::GuestMounts(Box::new(reply)));
+        }
         // A determinism loss is recorded where verification reads it, and,
         // like the observations above, moves no clock: whether the host made
         // a guest-side handler lose determinism must not change guest time.

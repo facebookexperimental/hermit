@@ -473,6 +473,64 @@ pub enum MountRpc {
         /// The new root, as the performer identifies an operand.
         root: Option<WireFact>,
     },
+    /// Appended last. The caller's committed `mount` created an overlay
+    /// with a work directory: the kernel's unique ID of the new mount, and
+    /// the overlay's `work` directory as the caller identified it right
+    /// after the call, from the root and working directory the kernel
+    /// resolved the `workdir=` option from. Answered with
+    /// [`MountReply::Seeded`], or [`MountReply::Diverged`].
+    TrackOverlay {
+        /// The new overlay mount.
+        kernel_mount_id: u64,
+        /// Its `work` directory.
+        work: DirIdentity,
+        /// The absolute path of that directory from the caller's root, as
+        /// the kernel names it.
+        path: Vec<u8>,
+    },
+    /// Appended last. The `work` directories of guest overlays whose
+    /// temporary names Detcore has not presented, which a guest must not
+    /// read ([`MountReply::GuardedWorkDirs`]). Answered without logical
+    /// time: it changes nothing.
+    GuardedWorkDirs,
+    /// Appended last. Before an unmount: a mount of each guest overlay the
+    /// caller can watch for the kernel's release of its superblock
+    /// ([`MountReply::OverlayWatches`]).
+    OverlayWatches,
+    /// Appended last. After an unmount: the guest overlays whose superblock
+    /// the kernel shut down while it ran (a watch saw `IN_UNMOUNT`),
+    /// answered with where the caller finds each one's `work` directory
+    /// ([`MountReply::OverlaysToPresent`]).
+    OverlaysReleased {
+        /// The superblocks, as [`MountReply::OverlayWatches`] named them.
+        released: Vec<u64>,
+    },
+    /// Appended last. The temporary names of guest overlay `sb` are
+    /// presented (`Ok`: it is forgotten), or cannot be (`Err`, why: its
+    /// `work` directory stays guarded). Answered with
+    /// [`MountReply::Seeded`].
+    OverlayPresentation {
+        /// The superblock, as [`MountReply::OverlaysToPresent`] named it.
+        sb: u64,
+        /// The outcome.
+        outcome: Result<(), String>,
+    },
+}
+
+/// A directory as the performer identified it with `statx`: its device
+/// (`makedev` of `stx_dev_major` and `stx_dev_minor`), its inode number,
+/// and its birth time where the filesystem reports one (`STATX_BTIME`), so
+/// that a directory made later on a reused inode number is not taken for
+/// it. Host facts: never shown to the guest nor written to a compared log
+/// line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirIdentity {
+    /// The device.
+    pub dev: u64,
+    /// The inode number.
+    pub ino: u64,
+    /// The birth time (seconds, nanoseconds), where reported.
+    pub btime: Option<(i64, u32)>,
 }
 
 /// Answers to [`MountRpc`].
@@ -527,6 +585,35 @@ pub enum MountReply {
         /// The numbers.
         numbers: Vec<u64>,
     },
+    /// Appended last. [`MountRpc::GuardedWorkDirs`]: each guarded `work`
+    /// directory, with why its names are not presented.
+    GuardedWorkDirs(Vec<(DirIdentity, String)>),
+    /// Appended last. [`MountRpc::OverlayWatches`]: for each guest overlay
+    /// with a mount the caller reaches, its superblock, the path of that
+    /// mount from the caller's root, and the mount's kernel unique ID (the
+    /// caller checks it reaches that very mount before it watches it).
+    OverlayWatches(Vec<(u64, Vec<u8>, u64)>),
+    /// Appended last. [`MountRpc::OverlaysReleased`]: for each released
+    /// guest overlay, its superblock, its `work` directory's identity, and
+    /// that directory's path from the caller's root (`None`: outside it).
+    OverlaysToPresent(Vec<(u64, DirIdentity, Option<Vec<u8>>)>),
+}
+
+/// An overlay a guest `mount` created that has a work directory, from the
+/// mount until Detcore presents the temporary names in its `work`
+/// directory: until then a guest's reading of that directory is refused by
+/// name (`MountRpc::GuardedWorkDirs`).
+#[derive(Clone, Debug)]
+struct GuestOverlay {
+    /// The `work` directory, as the mounter identified it right after the
+    /// mount.
+    work: DirIdentity,
+    /// That directory's namespace-absolute path in the mounter's namespace
+    /// then.
+    path: Vec<u8>,
+    /// Why its names could not be presented when the kernel released it, if
+    /// they could not.
+    unpresentable: Option<String>,
 }
 
 /// The first number of the run's one sequence of names for overlayfs
@@ -841,6 +928,10 @@ pub(crate) struct GuestMountState {
     /// mounts its operands resolved on, and those mounts' parents and
     /// children (an umount is busy with a child, a bind copies a subtree).
     touched: std::collections::BTreeSet<nsm::MountId>,
+    /// The overlays guest calls created that have a work directory, by
+    /// superblock (every mount of one shares it: binds, copies an unshare
+    /// or propagation made), until their temporary names are presented.
+    guest_overlays: BTreeMap<nsm::SbId, GuestOverlay>,
 }
 
 fn timespec((sec, nsec): (i64, i32)) -> nsm::Timespec {
@@ -1018,7 +1109,173 @@ impl GuestMountState {
                 self.chroot(task, root.as_ref());
                 MountReply::Seeded
             }
+            MountRpc::TrackOverlay {
+                kernel_mount_id,
+                work,
+                path,
+            } => self.track_overlay(task, kernel_mount_id, work, &path),
+            MountRpc::GuardedWorkDirs => MountReply::GuardedWorkDirs(self.guarded_work_dirs()),
+            MountRpc::OverlayWatches => MountReply::OverlayWatches(self.overlay_watches(task)),
+            MountRpc::OverlaysReleased { released } => {
+                MountReply::OverlaysToPresent(self.overlays_to_present(task, &released))
+            }
+            MountRpc::OverlayPresentation { sb, outcome } => {
+                match outcome {
+                    Ok(()) => {
+                        self.guest_overlays.remove(&nsm::SbId(sb));
+                    }
+                    Err(why) => {
+                        if let Some(overlay) = self.guest_overlays.get_mut(&nsm::SbId(sb)) {
+                            overlay.unpresentable = Some(why);
+                        }
+                    }
+                }
+                MountReply::Seeded
+            }
         }
+    }
+
+    /// The caller's root as a namespace-absolute path, when its namespace
+    /// is modeled.
+    fn caller_root_visible(&self, task: DetTid) -> Option<(nsm::NsId, Vec<u8>)> {
+        let ns = self.ns_of(task)?;
+        let caller = self.caller(task, ns)?;
+        Some((ns, self.model.path_visible(&caller.root)?))
+    }
+
+    /// [`MountRpc::TrackOverlay`]: guard the new overlay's `work` directory
+    /// until its names are presented. The mount recreated that directory
+    /// (`ovl_workdir_create` removes an existing one, with what an earlier
+    /// overlay left in it), so an earlier guest overlay recorded at the same
+    /// place guards nothing any more.
+    fn track_overlay(
+        &mut self,
+        task: DetTid,
+        kernel_mount_id: u64,
+        work: DirIdentity,
+        path: &[u8],
+    ) -> MountReply {
+        let diverged = |detail: &str| MountReply::Diverged {
+            detail: format!("tracking a new overlay's work directory: {detail}"),
+        };
+        let Some((_, root_visible)) = self.caller_root_visible(task) else {
+            return diverged("the caller's mount namespace is not modeled");
+        };
+        let Some(sb) = self
+            .model
+            .mount_by_kernel(kernel_mount_id)
+            .and_then(|mount| self.model.mount(mount))
+            .map(|mount| mount.sb)
+        else {
+            return diverged("the new overlay mount is not in the model");
+        };
+        let Some(rel) = below(path, b"/") else {
+            return diverged("the path the kernel named for it is not absolute");
+        };
+        let path = nsm_join(&root_visible, &rel);
+        self.guest_overlays
+            .retain(|_, overlay| overlay.path != path);
+        self.guest_overlays.insert(
+            sb,
+            GuestOverlay {
+                work,
+                path,
+                unpresentable: None,
+            },
+        );
+        MountReply::Seeded
+    }
+
+    /// Whether the model holds a mount of superblock `sb` that is attached
+    /// in a modeled namespace.
+    fn mounted_anywhere(&self, sb: nsm::SbId) -> bool {
+        self.ns_by_kernel.values().any(|ns| {
+            self.model
+                .mounts_in(*ns)
+                .iter()
+                .any(|m| m.sb == sb && m.state == nsm::MountState::Visible)
+        })
+    }
+
+    /// The answer to [`MountRpc::GuardedWorkDirs`], which the global state
+    /// gives without logical time.
+    pub(crate) fn guarded(&self) -> MountReply {
+        MountReply::GuardedWorkDirs(self.guarded_work_dirs())
+    }
+
+    /// [`MountRpc::GuardedWorkDirs`]: every guest overlay's `work`
+    /// directory, with why its names are not presented.
+    fn guarded_work_dirs(&self) -> Vec<(DirIdentity, String)> {
+        self.guest_overlays
+            .iter()
+            .map(|(sb, overlay)| {
+                let why = match &overlay.unpresentable {
+                    Some(why) => format!("the kernel released the overlay, but {why}"),
+                    None if self.mounted_anywhere(*sb) => "the overlay is mounted".to_owned(),
+                    None => "the overlay was not seen released by an unmount Detcore performed: \
+                             it may still be held (lazily detached with a file open in it, or \
+                             mounted in a mount namespace Detcore does not model), or its last \
+                             mount went away with its mount namespace, at a moment the host \
+                             decides"
+                        .to_owned(),
+                };
+                (overlay.work, why)
+            })
+            .collect()
+    }
+
+    /// [`MountRpc::OverlayWatches`]: for each guest overlay, one attached
+    /// mount of it in the caller's namespace that the caller reaches from
+    /// its root (the topmost mount at its place), with its path from that
+    /// root and its kernel ID. A watch on any inode of a superblock sees the
+    /// kernel shut that superblock down (`fsnotify_sb_delete` in
+    /// `generic_shutdown_super`, fs/super.c), whichever mount went last.
+    fn overlay_watches(&self, task: DetTid) -> Vec<(u64, Vec<u8>, u64)> {
+        let Some((ns, root_visible)) = self.caller_root_visible(task) else {
+            return Vec::new();
+        };
+        let mounts = self.model.mounts_in(ns);
+        self.guest_overlays
+            .keys()
+            .filter_map(|sb| {
+                mounts
+                    .iter()
+                    .filter(|m| m.sb == *sb && m.state == nsm::MountState::Visible)
+                    .find_map(|m| {
+                        let kernel = m.kernel_id?;
+                        let path = self.model.visible_path(m.id)?;
+                        if self.model.mount_at_path(ns, &path) != Some(m.id) {
+                            return None;
+                        }
+                        let rel = below(&path, &root_visible)?;
+                        Some((sb.0, nsm_join(b"/", &rel), kernel))
+                    })
+            })
+            .collect()
+    }
+
+    /// [`MountRpc::OverlaysReleased`]: each released guest overlay's `work`
+    /// directory, and its path from the caller's root: where the mounter
+    /// found it, from the caller's root, never the `workdir=` option
+    /// resolved again from the caller's (which can name another
+    /// directory). The caller checks the directory's identity there.
+    fn overlays_to_present(
+        &self,
+        task: DetTid,
+        released: &[u64],
+    ) -> Vec<(u64, DirIdentity, Option<Vec<u8>>)> {
+        let root_visible = self.caller_root_visible(task).map(|(_, root)| root);
+        released
+            .iter()
+            .filter_map(|sb| {
+                let overlay = self.guest_overlays.get(&nsm::SbId(*sb))?;
+                let path = root_visible
+                    .as_deref()
+                    .and_then(|root| below(&overlay.path, root))
+                    .map(|rel| nsm_join(b"/", &rel));
+                Some((*sb, overlay.work, path))
+            })
+            .collect()
     }
 
     /// Place the caller in the namespace the kernel numbers `kernel_ns`
@@ -2655,5 +2912,149 @@ mod tests {
         };
         assert_eq!(reserve(&mut state, 2, vec![]), vec![OVERLAY_TEMP_NAME_LAST]);
         assert_eq!(reserve(&mut state, 1, vec![]), Vec::<u64>::new());
+    }
+
+    /// A guest overlay's `work` directory is guarded from its mount until
+    /// its names are presented; the watch and the presentation find it from
+    /// the caller's own root, as the mounter located it (a caller whose root
+    /// `chroot` moved reaches it below that root, or not at all), never by
+    /// resolving the mount's `workdir=` option again.
+    #[test]
+    fn a_guest_overlays_work_directory_is_guarded_until_presented() {
+        let view = shown_view(&[10, 11]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let mounter = DetTid::from_raw(3);
+        let jailed = DetTid::from_raw(4);
+        let outside = DetTid::from_raw(5);
+        let mut overlay = km(105, 100, 15, "/t/m", 9);
+        overlay.fs_type = b"overlay".to_vec();
+        let mut state = GuestMountState::default();
+        let mut handle = |task: DetTid, rpc: MountRpc| {
+            state.handle(task, rpc, &mut Pool(0), &mut Devs(0), &view, &presentation)
+        };
+        assert_eq!(
+            handle(
+                mounter,
+                MountRpc::Seed {
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: vec![
+                            km(100, 99, 10, "/", 1),
+                            km(103, 100, 11, "/data", 4),
+                            overlay
+                        ],
+                    },
+                    now: (0, 0),
+                }
+            ),
+            MountReply::Seeded
+        );
+        let work = DirIdentity {
+            dev: 0x0801,
+            ino: 4242,
+            btime: Some((1_700_000_000, 5)),
+        };
+        assert_eq!(
+            handle(
+                mounter,
+                MountRpc::TrackOverlay {
+                    kernel_mount_id: 105,
+                    work,
+                    path: b"/t/w/work".to_vec(),
+                }
+            ),
+            MountReply::Seeded
+        );
+        match handle(mounter, MountRpc::GuardedWorkDirs) {
+            MountReply::GuardedWorkDirs(guarded) => {
+                assert_eq!(guarded.len(), 1);
+                assert_eq!(guarded[0].0, work);
+                assert!(guarded[0].1.contains("mounted"), "{guarded:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let sb = match handle(mounter, MountRpc::OverlayWatches) {
+            MountReply::OverlayWatches(watches) => {
+                assert_eq!(watches.len(), 1, "{watches:?}");
+                assert_eq!(watches[0].1, b"/t/m".to_vec());
+                assert_eq!(watches[0].2, 105);
+                watches[0].0
+            }
+            other => panic!("{other:?}"),
+        };
+        // A task whose root is /t finds the work directory at /w/work, not
+        // at /t/w/work from its root; one whose root is /data cannot reach it.
+        let dir = |kernel_mount_id: u64, path: &[u8]| WireFact {
+            kernel_mount_id,
+            path: path.to_vec(),
+            file_type: WireFileType::Directory,
+            is_mount_root: false,
+            final_is_symlink: false,
+        };
+        handle(
+            jailed,
+            MountRpc::Chroot {
+                root: Some(dir(100, b"/t")),
+            },
+        );
+        handle(
+            outside,
+            MountRpc::Chroot {
+                root: Some(WireFact {
+                    is_mount_root: true,
+                    path: b"/".to_vec(),
+                    ..dir(103, b"/")
+                }),
+            },
+        );
+        assert_eq!(
+            handle(jailed, MountRpc::OverlaysReleased { released: vec![sb] }),
+            MountReply::OverlaysToPresent(vec![(sb, work, Some(b"/w/work".to_vec()))])
+        );
+        assert_eq!(
+            handle(mounter, MountRpc::OverlaysReleased { released: vec![sb] }),
+            MountReply::OverlaysToPresent(vec![(sb, work, Some(b"/t/w/work".to_vec()))])
+        );
+        assert_eq!(
+            handle(outside, MountRpc::OverlaysReleased { released: vec![sb] }),
+            MountReply::OverlaysToPresent(vec![(sb, work, None)])
+        );
+        // A superblock the kernel released that is no guest overlay: nothing.
+        assert_eq!(
+            handle(
+                mounter,
+                MountRpc::OverlaysReleased {
+                    released: vec![sb + 1000]
+                }
+            ),
+            MountReply::OverlaysToPresent(vec![])
+        );
+        // Not presentable: it stays guarded, saying why.
+        handle(
+            outside,
+            MountRpc::OverlayPresentation {
+                sb,
+                outcome: Err("its work directory lies outside the unmounting task's root".into()),
+            },
+        );
+        match handle(mounter, MountRpc::GuardedWorkDirs) {
+            MountReply::GuardedWorkDirs(guarded) => {
+                assert_eq!(guarded.len(), 1);
+                assert!(guarded[0].1.contains("outside the unmounting task's root"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Presented: no longer guarded.
+        handle(
+            mounter,
+            MountRpc::OverlayPresentation {
+                sb,
+                outcome: Ok(()),
+            },
+        );
+        assert_eq!(
+            handle(mounter, MountRpc::GuardedWorkDirs),
+            MountReply::GuardedWorkDirs(vec![])
+        );
     }
 }
