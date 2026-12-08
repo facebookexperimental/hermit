@@ -27538,6 +27538,69 @@ fn run_kvm_a_parked_wait_leaves_nothing_to_refuse_an_exec() {
     }
 }
 
+/// A guest's `/proc/self/uid_map`, `gid_map` and `setgroups` on KVM read as
+/// on ptrace, the reference: the user namespace the run's container sets up,
+/// whose maps the kernel prints for a reader inside it
+/// (kernel/user_namespace.c). KVM's Linux provider answered every one with
+/// EACCES, and podman warned that it could not read its user namespace
+/// mappings. The text names the host's ids, so the test compares the two
+/// backends' bytes rather than fixed text, and requires each run to reach
+/// bitwise parity with INFO messages compared.
+#[test]
+fn run_kvm_user_namespace_files_read_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_user_namespace_files_read_as_on_ptrace") {
+        eprintln!("skipping the KVM user-namespace files case: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let mut outputs = Vec::new();
+    for backend in ["--backend=ptrace", "--backend=kvm"] {
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let report = directory.path().join("verify.json");
+        let report_arg = report.to_str().expect("report path should be UTF-8");
+        let args = [
+            backend,
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            report_arg,
+            "--",
+            "/bin/cat",
+            "/proc/self/uid_map",
+            "/proc/self/gid_map",
+            "/proc/self/setgroups",
+        ];
+        let output = hermit(&args);
+        assert_success(&output, &args);
+        let verdict: serde_json::Value = serde_json::from_slice(
+            &fs::read(&report).expect("strict verification wrote no verdict"),
+        )
+        .expect("strict verification verdict is valid JSON");
+        assert_eq!(verdict["bitwise_parity"], true, "{backend}: {verdict}");
+        for side in ["left", "right"] {
+            assert!(
+                verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+                "{backend}: no INFO messages compared: {verdict}"
+            );
+        }
+        outputs.push(stdout(&output));
+    }
+    assert_eq!(
+        outputs[1], outputs[0],
+        "KVM's user-namespace files differ from ptrace's"
+    );
+    assert_eq!(
+        outputs[0].lines().count(),
+        3,
+        "uid_map, gid_map and setgroups: {:?}",
+        outputs[0]
+    );
+}
+
 /// tests/c/clone_pidfd_vfork.c: clone(CLONE_PIDFD) in the shapes Go's
 /// os/exec uses (its checkClonePidfd probe, CLONE_VM|CLONE_VFORK|CLONE_PIDFD
 /// with exit signal 0, and its forkExec spawn with SIGCHLD), a fork with
