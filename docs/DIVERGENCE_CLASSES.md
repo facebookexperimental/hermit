@@ -312,7 +312,10 @@ any detach in a namespace with a chrooted task stops the run). A detach
 inside a tree a lazy detach or a namespace's end left alive is in no
 namespace's table, so the model never sees it (G2); the lock keeps such a
 tree's covers attached, so this concerns only host mounts that were
-reachable there.
+reachable there. And a `pivot_root` from the root the guest started with in
+its first namespace, which Hermit's own processes share and which Linux
+would move with it (`chroot_fs_refs`), is refused by name (dh-5zz8j8); one
+in a namespace of the guest's own is followed.
 
 #### Evidence of what was followed
 

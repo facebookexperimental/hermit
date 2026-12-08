@@ -3064,6 +3064,11 @@ impl GuestMountState {
         if let Some(reason) = self.hidden_bind_source(op, facts) {
             return refuse(reason);
         }
+        // A pivot_root from the root the guest started with in its first
+        // namespace, which Hermit's own processes share (below).
+        let pivots_the_launch_root = matches!(op, MountOp::PivotRoot { .. })
+            && Some(ns) == self.default_ns
+            && self.moved_root(task, ns).is_none();
         match self
             .model
             .admit_with_presentation(&caller, &request, &lookups, presentation)
@@ -3092,6 +3097,22 @@ impl GuestMountState {
                 reason: refusal.reason.name().to_owned(),
                 unsupported: refusal.reason.is_unsupported(),
             },
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(nested-containers-locked-covers): a pivot_root
+            // that would move the root Hermit's own processes share is refused
+            // by name.
+            // Linux moves the root of every task whose root is the caller's
+            // old root (`chroot_fs_refs`, fs/fs_struct.c), and Hermit's own
+            // processes in the container share the root the guest starts with
+            // in its first mount namespace: a pivot_root from that root would
+            // move theirs too, onto the guest's new root, where they no longer
+            // reach the host's `/proc` (dh-5zz8j8). A call Linux refuses is
+            // answered as Linux answers it.
+            Ok(nsm::Decision::Admit(_)) if pivots_the_launch_root => refuse(
+                "pivot_root from the root the guest started with in its first mount namespace \
+                     would move the root of Hermit's own processes, which share it; pivot_root \
+                     in a mount namespace of the guest's own (unshare -m) is followed",
+            ),
             // Dropping the pending transition aborts it: the model is
             // unchanged until the commit re-admits the same inputs.
             Ok(nsm::Decision::Admit(pending)) => MountReply::Admit {
