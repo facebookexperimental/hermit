@@ -45,6 +45,7 @@ mod replayer;
 #[cfg(test)]
 mod reserved_input_tests;
 pub mod runqueue;
+mod serial_boundary;
 mod sigalrm;
 pub mod sigkill_retirement;
 pub(crate) mod signal_control;
@@ -110,6 +111,7 @@ use runqueue::REPLAY_DEFERRED_PRIORITY;
 use runqueue::REPLAY_FOREGROUND_PRIORITY;
 use runqueue::RunQueue;
 pub use runqueue::entropy_to_priority;
+pub(crate) use serial_boundary::finish_selected_turn;
 use serde::Deserialize;
 use serde::Serialize;
 use timed_waiters::SignalTarget;
@@ -5253,75 +5255,6 @@ pub async fn do_a_turn_blocking(
     .await;
     signal_control::flush_signal_failures(&sched);
     result
-}
-
-/// Complete the selected transaction. Keeping the await and post-await checks
-/// together also lets native controls hold the real request wait open while
-/// consuming cleanup races with the daemon.
-pub(crate) async fn finish_selected_turn(
-    sched: Arc<Mutex<Scheduler>>,
-    global_time: Arc<Mutex<GlobalTime>>,
-    next_dtid: DetTid,
-    req: Ivar<SchedRequest>,
-    resp: Ivar<SchedResponse>,
-) -> Result<Resources, SkipTurn> {
-    // Step 1B: wait for the selected thread to make its request.
-    trace!(
-        "[sched-daemon] waiting for next thread (dtid {}) to park...",
-        next_dtid
-    );
-    let rsrcs: Resources = match until_backend_failure(&sched, req.get()).await? {
-        Err(ThreadExited) => {
-            debug!(
-                "[sched-daemon] woke up on request {}, but fizzling because next thread, {}, exited.",
-                &req, &next_dtid
-            );
-            // The selected thread died while we awaited its request, so this turn
-            // is skipped without reaching step4-6. `step3_peek` opened a
-            // tentative_pop for `next_dtid`; close it here (undo, since the turn
-            // did not commit) before returning. Otherwise the tentative selection
-            // outlives the turn, and the next pass's step2 removal drain calls
-            // `remove_tid` while `tentative_selection` is still `Some`, tripping
-            // the run queue's transaction guard -- the "reconnect panic moved one
-            // pass" defect. The dead thread's buffered removal drains
-            // deterministically on the next pass, once this undo has closed the
-            // window.
-            let mut sched = sched.lock().unwrap();
-            if !sched.backend_failed() {
-                sched.run_queue.undo_tentative_pop();
-            }
-            return Err(SkipTurn);
-        }
-        Ok(r) => r,
-    };
-    trace!("[sched-daemon] daemon woke up on {}...", &req);
-
-    // Since the scheduler is asynchronous, we need to check our assumptions.  Polling is
-    // sufficient here because the thread cannot be racing with us to exit since we know
-    // it is *already* parked.
-    let mut mg = sched.lock().unwrap();
-    if mg.backend_failed() {
-        return Err(SkipTurn);
-    }
-    mg.abort_turn_if_thread_vanished(next_dtid)?;
-    // A terminal verdict recorded while the lock was released (for example
-    // by the exec reconnect handler) ends the run after this turn: do not
-    // commit or grant it, so no guest runs concurrently with the exit.
-    if mg.terminal_deadlock.is_some() {
-        mg.run_queue.undo_tentative_pop();
-        return Err(SkipTurn);
-    }
-
-    // The logical COMMIT point for the turn is during step4:
-    mg.step4_resource_block(next_dtid, &rsrcs, &resp)?;
-    mg.step5_guest_unblock(next_dtid, &rsrcs, &resp)?;
-    mg.note_granted_turn(&rsrcs, &global_time);
-    let requeue = mg.requeue_after(&rsrcs);
-    mg.step6_reenquue(next_dtid, requeue);
-    if let Some(call) = rsrcs.as_exit_syscall() {
-        mg.step7_simulate_exit_posthook(next_dtid, call, &global_time);
-    }
-    Ok(rsrcs)
 }
 
 /// How [`Scheduler::step6_reenquue`] requeues the thread whose turn it was
