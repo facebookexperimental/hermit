@@ -15972,7 +15972,10 @@ fn overlay_temporary_names_are_presented_when_the_superblock_is_released() {
     let _guard = hermit_run_guard();
     let test = "overlay_temporary_names_are_presented_when_the_superblock_is_released";
     for (case, lines) in [
-        ("several", &["overlay a: work=['#80000000'] upper=['f']"][..]),
+        (
+            "several",
+            &["overlay a: work=['#80000000'] upper=['f']"][..],
+        ),
         ("detach", &["overlay a: work=['#80000000'] upper=['f']"][..]),
         (
             "chroot",
