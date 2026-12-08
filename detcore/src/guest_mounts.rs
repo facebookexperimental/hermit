@@ -2218,15 +2218,9 @@ impl GuestMountState {
             );
         }
         let dir = std::env::var_os("TMPDIR").unwrap_or_else(|| "/tmp".into());
-        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let path = std::path::Path::new(&dir).join(format!(
-            "hermit-mount-divergence-{}-{}.txt",
-            std::process::id(),
-            COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        ));
-        match std::fs::write(&path, text) {
-            Ok(()) => format!(" (tables: {})", path.display()),
-            Err(_) => String::new(),
+        match write_divergence_table(std::path::Path::new(&dir), &text) {
+            Some(path) => format!(" (tables: {})", path.display()),
+            None => String::new(),
         }
     }
 
@@ -2353,6 +2347,34 @@ fn renumber_peer_groups(tail: &[u8], groups: &mut BTreeMap<u64, u64>) -> Vec<u8>
         out.extend_from_slice(token);
     }
     out
+}
+
+/// Write a divergence table into `dir`, under a name no other run took:
+/// the process ID is the container's, 1 in every run, so runs that share
+/// TMPDIR name their tables alike. A file is created only where none exists
+/// (O_EXCL), and a taken name is skipped. `None` when it cannot be written.
+fn write_divergence_table(dir: &std::path::Path, text: &str) -> Option<std::path::PathBuf> {
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    for _ in 0..10_000 {
+        let path = dir.join(format!(
+            "hermit-mount-divergence-{}-{}.txt",
+            std::process::id(),
+            COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                return file.write_all(text.as_bytes()).ok().map(|()| path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// The mounts whose child set the detach of `detached` (roots first, as
@@ -2666,6 +2688,40 @@ mod tests {
                 unsupported: true, ..
             } => {}
             other => panic!("an unplaced clone child should be refused by name, got {other:?}"),
+        }
+    }
+
+    /// The divergence table of one run never overwrites another's: runs in
+    /// separate containers share the process ID (1), so a name already taken
+    /// in TMPDIR is skipped (O_EXCL).
+    #[test]
+    fn a_divergence_table_never_overwrites_another_runs() {
+        let dir = tempfile::tempdir().expect("scratch");
+        // Another run took every name this process would try first.
+        for n in 0..4 {
+            std::fs::write(
+                dir.path().join(format!(
+                    "hermit-mount-divergence-{}-{n}.txt",
+                    std::process::id()
+                )),
+                "another run's table",
+            )
+            .expect("write");
+        }
+        let first = write_divergence_table(dir.path(), "first").expect("written");
+        let second = write_divergence_table(dir.path(), "second").expect("written");
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(&first).expect("read"), "first");
+        assert_eq!(std::fs::read_to_string(&second).expect("read"), "second");
+        for n in 0..4 {
+            let other = dir.path().join(format!(
+                "hermit-mount-divergence-{}-{n}.txt",
+                std::process::id()
+            ));
+            assert_eq!(
+                std::fs::read_to_string(other).expect("read"),
+                "another run's table"
+            );
         }
     }
 
