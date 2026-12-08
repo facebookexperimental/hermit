@@ -2025,6 +2025,13 @@ pub(crate) struct ProcfsSnapshotContext {
     /// (`OtherNamespaces::uts_names`). Built by the caller, which asks
     /// Detcore's global state; `None` keeps the kernel's bytes.
     pub(crate) uts_name: Option<Vec<u8>>,
+    /// For a status snapshot, the described task's `NoNewPrivs`, `Seccomp`
+    /// and `Seccomp_filters` from Detcore's record of the guest's seccomp
+    /// state (`Detcore::guest_seccomp_status`), in place of the kernel's,
+    /// which show the backend's own interception filter and the
+    /// `no_new_privs` it sets. Built by the caller; `None` keeps the
+    /// kernel's lines.
+    pub(crate) guest_seccomp_status: Option<crate::guest_seccomp::StatusView>,
 }
 
 /// What the `lock:` lines of a descriptor's fdinfo the kernel printed show
@@ -3452,6 +3459,7 @@ impl ProcfsFile {
             fdinfo_rendering,
             fdinfo_locks,
             uts_name,
+            guest_seccomp_status,
         } = context;
         // Linux prints a task's `Cpus_allowed` with `nr_cpu_ids` bits.
         let cpus_allowed = cpus_allowed.map(|cpus| (cpus, machine.cpus));
@@ -3494,6 +3502,7 @@ impl ProcfsFile {
                     status_hides_ignored,
                     status_held_ignored,
                     cpus_allowed,
+                    guest_seccomp_status,
                 ),
                 &mut sanitize_refusal,
             ),
@@ -3518,6 +3527,7 @@ impl ProcfsFile {
                         status_hides_ignored,
                         status_held_ignored,
                         cpus_allowed,
+                        guest_seccomp_status,
                     ),
                     &mut sanitize_refusal,
                 )
@@ -3547,6 +3557,7 @@ impl ProcfsFile {
                         status_hides_ignored,
                         status_held_ignored,
                         cpus_allowed,
+                        guest_seccomp_status,
                     ),
                     &mut sanitize_refusal,
                 );
@@ -5220,6 +5231,7 @@ fn sanitize_status_held(
         hides_ignored,
         held_ignored,
         cpus_allowed,
+        None,
     ) {
         Ok(bytes) => bytes,
         Err(reason) => {
@@ -5236,6 +5248,7 @@ fn sanitize_status_held_checked(
     hides_ignored: bool,
     held_ignored: (u64, u64),
     cpus_allowed: Option<(CpuSet, u32)>,
+    guest_seccomp: Option<crate::guest_seccomp::StatusView>,
 ) -> Result<Vec<u8>, String> {
     // Grammar-backed parse; the rewrite policy below is unchanged.
     // What changes is the failure mode: input the grammar cannot
@@ -5403,6 +5416,17 @@ fn sanitize_status_held_checked(
         StatusLabel::HugetlbPages,
     ] {
         status.set(label, StatusValue::Kb(0));
+    }
+    // The guest's own seccomp state, never the backend's interception
+    // filter or the no_new_privs it sets (`guest_seccomp`).
+    if let Some(view) = guest_seccomp {
+        status.set_decimal(StatusLabel::NoNewPrivs, i64::from(view.no_new_privs));
+        if let Some(mode) = view.mode {
+            status.set_decimal(StatusLabel::Seccomp, i64::from(mode));
+        }
+        if let Some(filters) = view.filters {
+            status.set_decimal(StatusLabel::SeccompFilters, i64::from(filters));
+        }
     }
     Ok(render_status_snapshot(&status))
 }

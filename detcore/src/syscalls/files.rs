@@ -12247,6 +12247,13 @@ impl<T: RecordOrReplay> Detcore<T> {
             detfd.procfs_status_mask_thread(&contents)
         })?;
         let mask_facts = status_published_sigblk(guest, mask_thread).await?;
+        // A status shows the described task's seccomp state from Detcore's
+        // record, not the backend's own interception filter
+        // (`guest_seccomp`).
+        let guest_seccomp_status = mask_thread.and_then(|thread| {
+            let record = std::sync::Arc::clone(&guest.thread_state().guest_seccomp);
+            self.guest_seccomp_status(&record, crate::types::DetTid::from_raw(thread))
+        });
         // Under `--virtual-cpus` a status reports the CPU affinity of the
         // thread it describes. A thread the scheduler no longer knows (one
         // reaped while the file was open) shows every CPU.
@@ -12339,6 +12346,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     task_status: task_status.clone(),
                     fdinfo_rendering: fdinfo_rendering.clone(),
                     fdinfo_locks: fdinfo_locks.clone(),
+                    guest_seccomp_status,
                 },
             );
         })?;

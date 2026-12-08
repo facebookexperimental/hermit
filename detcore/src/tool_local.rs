@@ -6293,6 +6293,13 @@ impl LiveTasks {
         }))
     }
 
+    /// Whether `tid`'s own `exit`, or its process's `exit_group`, was
+    /// granted: Linux's `PF_EXITING`, which a TSYNC skips
+    /// (`GuestSeccomp::install`).
+    pub(crate) fn has_exited(&self, tid: DetTid) -> bool {
+        self.exited.contains(&tid)
+    }
+
     /// `creator` enters a clone, before the child can exist.
     pub(crate) fn begin_clone(&mut self, creator: DetTid) {
         *self.creating.entry(creator).or_default() += 1;
@@ -6923,6 +6930,22 @@ pub struct ThreadState<T> {
     /// alone.
     #[serde(skip, default = "LiveTasks::unknown")]
     pub(crate) live_tasks: Arc<Mutex<LiveTasks>>,
+
+    /// The seccomp filters and `no_new_privs` of every task of the run,
+    /// which Detcore keeps and enforces itself (`guest_seccomp`), shared by
+    /// every task of the run, as `live_tasks` is. Its serialized form says
+    /// only whether it held a filter: a thread state read back from it
+    /// holds none, and refuses by name if filters were dropped.
+    #[serde(
+        with = "crate::guest_seccomp::serde_record",
+        default = "crate::guest_seccomp::GuestSeccomp::unknown"
+    )]
+    pub(crate) guest_seccomp: Arc<crate::guest_seccomp::GuestSeccomp>,
+
+    /// This task's filters as of a generation of `guest_seccomp`, so a
+    /// syscall entry reads the record only after it changed.
+    #[serde(skip)]
+    pub(crate) guest_seccomp_cache: crate::guest_seccomp::FilterCache,
 
     /// Parent process accounting notified when this process leader exits.
     pub(crate) parent_process_cpu_time: Option<Arc<Mutex<ProcessCpuTime>>>,
@@ -8407,6 +8430,8 @@ impl<T> ThreadState<T> {
             guest_clock: Arc::new(Mutex::new(GuestClock::default())),
             unix_connections: Default::default(),
             live_tasks: LiveTasks::of_first_task(pid, pid),
+            guest_seccomp: crate::guest_seccomp::GuestSeccomp::of_first_task(pid, pid),
+            guest_seccomp_cache: Default::default(),
             parent_process_cpu_time: None,
             child_cpu_owners: Default::default(),
             parent_cpu_publication: None,
