@@ -27,9 +27,15 @@
  *   handler  running a loop inside its SIGUSR1 handler;
  *   zombie   exited, and never joined.
  *
- * The main thread then execs this program by its argv[0], so run it by its
- * path, as `after <mode>`, which checks that the exec left one thread, the
- * leader, and prints a second line. Linux prints, for example:
+ * In the last mode the threads change places:
+ *
+ *   worker   the sibling execs while the main thread, the group leader, is
+ *            blocked in pthread_join; the exec kills the leader and makes
+ *            the sibling the leader, with the process's pid as its thread id.
+ *
+ * The thread that execs runs this program again by its argv[0], so run it by
+ * its path, as `after <mode>`, which checks that the exec left one thread,
+ * the leader, and prints a second line. Linux prints, for example:
  *   epoll: exec with the sibling blocked
  *   after epoll: rc=0
  */
@@ -136,6 +142,9 @@ static void* sibling(void* arg) {
   } else if (strcmp(mode, "zombie") == 0) {
     announce();
     return NULL;
+  } else if (strcmp(mode, "worker") == 0) {
+    announce();
+    exec_after("exec from the sibling with the leader blocked");
   } else {
     /* pause, signal and handler. */
     announce();
@@ -158,6 +167,7 @@ static int known_mode(const char* name) {
       "signal",
       "handler",
       "zombie",
+      "worker",
   };
   for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
     if (strcmp(name, modes[i]) == 0) {
@@ -182,7 +192,8 @@ int main(int argc, char** argv) {
   if (argc != 2 || !known_mode(argv[1])) {
     fprintf(
         stderr,
-        "usage: %s epoll|pipe|futex|pause|spin|syscall|signal|handler|zombie\n",
+        "usage: %s "
+        "epoll|pipe|futex|pause|spin|syscall|signal|handler|zombie|worker\n",
         argv[0]);
     return 2;
   }
@@ -206,6 +217,12 @@ int main(int argc, char** argv) {
     return 1;
   }
   await_announcement();
+  if (strcmp(mode, "worker") == 0) {
+    /* Blocked here until the sibling's exec kills this thread. */
+    pthread_join(thread, NULL);
+    printf("worker: the sibling's exec did not kill the leader\n");
+    return 1;
+  }
   if (strcmp(mode, "signal") == 0) {
     /* Exec while the signal is on its way to the sibling. */
     if (pthread_kill(thread, SIGUSR1) != 0) {

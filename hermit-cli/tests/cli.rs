@@ -28504,6 +28504,100 @@ fn run_exec_with_blocked_sibling(backend: &str) {
     }
 }
 
+/// tests/c/exec_with_blocked_sibling.c `worker`: a thread other than the
+/// process's first execs while the first thread, the group leader, is
+/// blocked in `pthread_join`. Linux kills the leader and makes the thread
+/// that execs the leader, with the process's pid as its thread id
+/// (`de_thread`, fs/exec.c), so the new image's one thread passes the
+/// guest's `gettid() == getpid()` check. KVM does not implement that
+/// hand-over: its Linux provider refuses the exec by name after validating
+/// the replacement image (`reverie::UnsupportedOperation::NonLeaderExec`),
+/// Detcore rolls the exec back and stops the run as a policy refusal, after
+/// the guest's first line. The backend's own check behind it,
+/// `reverie_kvm::Error::GuestThreadExecUnsupported`, is a refusal by name
+/// too (`kvm_named_refusals_are_policy_refusals_and_other_errors_stay_failures`).
+#[test]
+fn run_kvm_a_workers_exec_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_a_workers_exec_is_refused_by_name") {
+        eprintln!("skipping the KVM worker-exec refusal case: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let guest = exec_with_blocked_sibling_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let args = [
+        "--backend=kvm",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--",
+        guest,
+        "worker",
+    ];
+    let output = hermit(&args);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{args:?}: {}",
+        stderr(&output)
+    );
+    assert_eq!(
+        stdout(&output),
+        "worker: exec from the sibling with the leader blocked\n"
+    );
+    assert!(
+        stderr(&output)
+            .contains("KVM nonleader exec is unsupported; the replacement image did not run"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// The `worker` case on ptrace, the reference: Linux's two lines at bitwise
+/// parity with INFO messages compared.
+#[test]
+fn run_ptrace_a_workers_exec_makes_it_the_leader() {
+    let _guard = hermit_run_guard();
+    let guest = exec_with_blocked_sibling_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+        "worker",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(
+        stdout(&output),
+        "worker: exec from the sibling with the leader blocked\nafter worker: rc=0\n"
+    );
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+}
+
 #[test]
 fn run_kvm_an_exec_ends_a_blocked_sibling() {
     if kvm_unavailable("run_kvm_an_exec_ends_a_blocked_sibling") {
