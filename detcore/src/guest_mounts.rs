@@ -841,6 +841,18 @@ pub(crate) struct GuestMountState {
     /// mounts its operands resolved on, and those mounts' parents and
     /// children (an umount is busy with a child, a bind copies a subtree).
     touched: std::collections::BTreeSet<nsm::MountId>,
+    /// The number the guest is shown for each peer group, by model group ID:
+    /// one map for the whole run, each number drawn at the group's first
+    /// appearance (at the seed that first holds it, in the order the static
+    /// view numbers groups, else in the first rendering that shows it) and
+    /// kept for the group's life. Linux allocates `mnt_group_id` once, when a
+    /// mount becomes shared (`invent_group_ids`, fs/pnode.c), and every
+    /// member keeps it in every namespace, so `shared:N` stays N across
+    /// readings and a slave in another namespace shows its master's number
+    /// as `master:N`. Model group IDs count hidden host groups too and never
+    /// reach the guest; numbers are not reused, which a guest cannot tell
+    /// from Linux, whose allocator is shared with the rest of the host.
+    peer_numbers: BTreeMap<u64, u64>,
 }
 
 fn timespec((sec, nsec): (i64, i32)) -> nsm::Timespec {
@@ -989,7 +1001,10 @@ impl GuestMountState {
             }
             MountRpc::Seed { table, now } => {
                 match self.seed(task, &table, now, numbering, devices, view) {
-                    Ok(()) => MountReply::Seeded,
+                    Ok(()) => {
+                        self.number_seeded_peer_groups(task);
+                        MountReply::Seeded
+                    }
                     Err(detail) => MountReply::Diverged { detail },
                 }
             }
@@ -1953,19 +1968,62 @@ impl GuestMountState {
     /// `/proc/<task>/mountinfo` or `mounts`, rendered by the model for the
     /// task's namespace and root, presented: the guest's mount numbers and
     /// devices in place of the model's, without the mounts it is never
-    /// shown.
-    fn render(&self, task: DetTid, mounts: bool) -> Option<Vec<u8>> {
+    /// shown, and the run's peer-group numbers (`peer_numbers`).
+    fn render(&mut self, task: DetTid, mounts: bool) -> Option<Vec<u8>> {
         let ns = self.ns_of(task)?;
-        let root_mount = self.model.namespace_root(ns)?;
         let viewer_root = nsm::PathInNs {
-            mount: root_mount,
+            mount: self.model.namespace_root(ns)?,
             below_root: Vec::new(),
         };
-        let info = self.model.render_mountinfo(ns, &viewer_root);
-        let listing = self.model.render_mounts(ns, &viewer_root);
+        self.render_numbered(ns, &viewer_root, mounts)
+    }
+
+    /// Number the peer groups of the namespace `task` was just seeded in, in
+    /// the order its shown rows present them from the namespace's root: the
+    /// order the static view numbered them in, so a group the guest saw
+    /// before the seed keeps its number.
+    fn number_seeded_peer_groups(&mut self, task: DetTid) {
+        let Some(ns) = self.ns_of(task) else {
+            return;
+        };
+        let Some(mount) = self.model.namespace_root(ns) else {
+            return;
+        };
+        let viewer_root = nsm::PathInNs {
+            mount,
+            below_root: Vec::new(),
+        };
+        let _ = self.render_numbered(ns, &viewer_root, false);
+    }
+
+    /// [`Self::render_view`] with the run's peer-group numbering, which it
+    /// extends with any group it shows for the first time.
+    fn render_numbered(
+        &mut self,
+        ns: nsm::NsId,
+        viewer_root: &nsm::PathInNs,
+        mounts: bool,
+    ) -> Option<Vec<u8>> {
+        let mut groups = std::mem::take(&mut self.peer_numbers);
+        let rendered = self.render_view(ns, viewer_root, mounts, &mut groups);
+        self.peer_numbers = groups;
+        rendered
+    }
+
+    /// The presented rendering of namespace `ns` for a reader rooted at
+    /// `viewer_root`, numbering peer groups through `groups`.
+    fn render_view(
+        &self,
+        ns: nsm::NsId,
+        viewer_root: &nsm::PathInNs,
+        mounts: bool,
+        groups: &mut BTreeMap<u64, u64>,
+    ) -> Option<Vec<u8>> {
+        let root_mount = self.model.namespace_root(ns)?;
+        let info = self.model.render_mountinfo(ns, viewer_root);
+        let listing = self.model.render_mounts(ns, viewer_root);
         let listing_lines: Vec<&[u8]> = listing.split_inclusive(|b| *b == b'\n').collect();
         let mut out = Vec::new();
-        let mut peer_groups = BTreeMap::new();
         for (index, line) in info.split_inclusive(|b| *b == b'\n').enumerate() {
             let mut fields = line.splitn(4, |b| *b == b' ');
             let id = fields
@@ -2019,7 +2077,7 @@ impl GuestMountState {
             out.push(b' ');
             out.extend_from_slice(&self.presented_mount_point(point));
             out.push(b' ');
-            out.extend_from_slice(&renumber_peer_groups(tail, &mut peer_groups));
+            out.extend_from_slice(&renumber_peer_groups(tail, groups));
         }
         Some(out)
     }
@@ -2027,10 +2085,11 @@ impl GuestMountState {
 
 /// `tail` (a mountinfo line after its mount point) with each peer-group
 /// number in its optional fields (`shared:`, `master:`, `propagate_from:`)
-/// replaced by that group's number among the groups the guest is shown, in
-/// order of first appearance. The model draws group numbers for hidden host
-/// mounts too, so its own numbers depend on the host. The static view
-/// renumbers the same way (`procfs`).
+/// replaced by that group's number in `groups` (the run's numbering,
+/// `GuestMountState::peer_numbers`), a group not numbered yet taking the
+/// next number. The model draws group numbers for hidden host mounts too,
+/// so its own numbers depend on the host. The static view numbers groups in
+/// order of first appearance as well (`procfs`).
 fn renumber_peer_groups(tail: &[u8], groups: &mut BTreeMap<u64, u64>) -> Vec<u8> {
     const TAGS: [&[u8]; 3] = [b"shared:", b"master:", b"propagate_from:"];
     let mut out = Vec::with_capacity(tail.len());
@@ -2294,6 +2353,180 @@ mod tests {
             .expect("the shown mount");
         assert!(shown.contains(" shared:1 "), "{text}");
         assert!(!text.contains("/hidden"), "{text}");
+    }
+
+    /// Peer-group numbers are the run's (`peer_numbers`): a group keeps its
+    /// number when an earlier shared mount goes away, and a slave in another
+    /// namespace shows its master's number, as the kernel's `mnt_group_id`,
+    /// allocated once per group (`invent_group_ids`, fs/pnode.c), would.
+    #[test]
+    fn peer_group_numbers_last_for_the_group_and_span_namespaces() {
+        let shared = |mut m: KernelMount, group: u64| {
+            m.propagation = MS_SHARED;
+            m.peer_group = group;
+            m
+        };
+        let slave = |mut m: KernelMount, group: u64| {
+            m.propagation = MS_SLAVE;
+            m.master = group;
+            m
+        };
+        // The hidden mount is a copy from the namespace's creation (its ID
+        // is below the ones Hermit installed), so /a and /b are not locked.
+        let root = km(100, 99, 10, "/", 1);
+        let hidden = shared(km(101, 100, 13, "/hidden", 4), 3);
+        let a = shared(km(102, 100, 11, "/a", 2), 5);
+        let b = shared(km(103, 100, 12, "/b", 3), 7);
+        let view = shown_view(&[10, 11, 12]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let (task, child) = (DetTid::from_raw(3), DetTid::from_raw(4));
+        let mut state = GuestMountState::default();
+        let (mut pool, mut devs) = (Pool(0), Devs(0));
+        let mut handle = |state: &mut GuestMountState, task: DetTid, rpc: MountRpc| {
+            state.handle(task, rpc, &mut pool, &mut devs, &view, &presentation)
+        };
+        let row = |state: &mut GuestMountState, task: DetTid, point: &str| -> String {
+            let text = String::from_utf8(state.render(task, false).expect("rendered")).unwrap();
+            text.lines()
+                .find(|line| line.split(' ').nth(4) == Some(point))
+                .unwrap_or_else(|| panic!("no row at {point}:\n{text}"))
+                .to_owned()
+        };
+        let root_fact = |kernel_mount_id: u64| {
+            Ok(WireFact {
+                kernel_mount_id,
+                path: b"/".to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: true,
+                final_is_symlink: false,
+            })
+        };
+        let committed = |reply: MountReply| {
+            assert!(
+                matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+                "{reply:?}"
+            );
+        };
+        let seeded = handle(
+            &mut state,
+            task,
+            MountRpc::Seed {
+                table: KernelTable {
+                    ns_id: 77,
+                    mounts: vec![root.clone(), hidden.clone(), a, b.clone()],
+                },
+                now: (0, 0),
+            },
+        );
+        assert_eq!(seeded, MountReply::Seeded);
+        assert!(row(&mut state, task, "/a").contains(" shared:1 "));
+        assert!(row(&mut state, task, "/b").contains(" shared:2 "));
+        // umount /a: its group is gone, and /b keeps its number.
+        handle(
+            &mut state,
+            task,
+            MountRpc::Prepare {
+                kernel_ns: 77,
+                cap_sys_admin: true,
+            },
+        );
+        committed(handle(
+            &mut state,
+            task,
+            MountRpc::Commit {
+                op: MountOp::Umount {
+                    target: b"/a".to_vec(),
+                    flags: 0,
+                },
+                facts: vec![root_fact(102)],
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: vec![root.clone(), hidden.clone(), b.clone()],
+                    },
+                },
+                now: (0, 0),
+            },
+        ));
+        let b_row = row(&mut state, task, "/b");
+        assert!(b_row.contains(" shared:2 "), "{b_row}");
+        // unshare(CLONE_NEWNS) by another task in the same user namespace:
+        // the copies are peers of the originals (same kernel groups).
+        handle(
+            &mut state,
+            child,
+            MountRpc::Prepare {
+                kernel_ns: 77,
+                cap_sys_admin: true,
+            },
+        );
+        let copies = vec![
+            km(200, 199, 20, "/", 1),
+            shared(km(201, 200, 23, "/hidden", 4), 3),
+            shared(km(202, 200, 22, "/b", 3), 7),
+        ];
+        committed(handle(
+            &mut state,
+            child,
+            MountRpc::Commit {
+                op: MountOp::UnshareMountNs {
+                    flags: nsm::CLONE_NEWNS,
+                },
+                facts: vec![],
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: KernelTable {
+                        ns_id: 78,
+                        mounts: copies.clone(),
+                    },
+                },
+                now: (0, 0),
+            },
+        ));
+        let copy_row = row(&mut state, child, "/b");
+        assert!(copy_row.contains(" shared:2 "), "{copy_row}");
+        // The copy of /b made a slave: it receives from the group the
+        // original still holds, under the same number.
+        handle(
+            &mut state,
+            child,
+            MountRpc::Prepare {
+                kernel_ns: 78,
+                cap_sys_admin: true,
+            },
+        );
+        committed(handle(
+            &mut state,
+            child,
+            MountRpc::Commit {
+                op: MountOp::Mount {
+                    source: None,
+                    target: b"/b".to_vec(),
+                    fstype: None,
+                    flags: MS_SLAVE,
+                    data: None,
+                },
+                facts: vec![root_fact(202)],
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: KernelTable {
+                        ns_id: 78,
+                        mounts: vec![
+                            copies[0].clone(),
+                            copies[1].clone(),
+                            slave(km(202, 200, 22, "/b", 3), 7),
+                        ],
+                    },
+                },
+                now: (0, 0),
+            },
+        ));
+        let slave_row = row(&mut state, child, "/b");
+        assert!(slave_row.contains(" master:2 "), "{slave_row}");
+        assert!(!slave_row.contains(" shared:"), "{slave_row}");
+        let master_row = row(&mut state, task, "/b");
+        assert!(master_row.contains(" shared:2 "), "{master_row}");
     }
 
     /// A recursive bind whose source is a mount root (`mount --rbind /sys
