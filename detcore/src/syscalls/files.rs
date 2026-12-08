@@ -8467,6 +8467,18 @@ impl<T: RecordOrReplay> Detcore<T> {
                 // and every step below follows the type decided there.
                 let (fd_type, host_stat) =
                     self.add_opened_fd(guest, fd, call.flags(), fd_type).await?;
+                // AUTONOMOUS-BOT-IMPLEMENTED
+                // An nsfs file opened by a namespace link names the namespace
+                // the link shows now, which `setns` through it enters
+                // (`Detcore::handle_setns`).
+                if crate::syscalls::namespace::is_namespace_link_spelling(&procfs_spelling) {
+                    let target = Box::pin(self.nsfs_target_of(guest, &procfs_spelling)).await;
+                    if target.is_some() {
+                        let _ = guest
+                            .thread_state()
+                            .with_detfd(fd, |detfd| detfd.set_nsfs_target(target));
+                    }
+                }
                 // A file in the property area the snapshot does not hold,
                 // which this open reached live: one made after the snapshot.
                 let live_read = match property_unknown.take() {

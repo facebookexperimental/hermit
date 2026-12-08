@@ -8069,6 +8069,16 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // (`syscalls::namespace_refusal`; docs/ARCHITECTURE.md
                 // principle 6). Ahead of the privileged-admin and
                 // mount-namespace arms below, which would answer a bare EPERM.
+                // setns(2) through the nsfs files Detcore saw opened
+                // (`syscalls::unshare_namespaces`, `Detcore::handle_setns`),
+                // where the guest runs in hermit-cli's container, whose
+                // namespaces the records start from. In its own box, as the
+                // mount calls are.
+                SyscallClassification::Determinized
+                    if call.number() == Sysno::setns && self.cfg.container_procfs =>
+                {
+                    Box::pin(self.handle_setns(guest, call)).await
+                }
                 SyscallClassification::Determinized
                     if crate::syscalls::namespace_refusal::is_named_namespace_refusal(
                         call.number(),

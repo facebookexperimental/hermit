@@ -3119,7 +3119,8 @@ pub struct ThreadTree {
     /// for `CLONE_NEWPID` (`enter_new_pid_namespace`), or for a creator whose
     /// `unshare(CLONE_NEWPID)` made a namespace for its children
     /// (`other_namespaces`; `join_children_pid_namespace` after its init);
-    /// `setns` is refused. Linux's `find_new_reaper`
+    /// a `setns` into a PID namespace is refused by name
+    /// (`Detcore::handle_setns`). Linux's `find_new_reaper`
     /// looks for a subreaper only among ancestors at the exited process's
     /// own depth (`find_child_reaper`).
     pid_ns_depth: HashMap<DetPid, u32>,
@@ -3995,6 +3996,18 @@ impl ThreadTree {
         other_namespaces::UtsAuthority::decide(
             &self.user_namespaces.chain_of(process),
             &self.other_namespaces.uts_owner(task),
+            |namespace| self.user_namespaces.owner_may_differ(namespace),
+        )
+    }
+
+    /// [`Self::uts_authority`] over the UTS namespace numbered `id`, which a
+    /// `setns` by `task` would enter: Linux's first check there
+    /// (`utsns_install`, `ns_capable(ns->user_ns, CAP_SYS_ADMIN)`).
+    pub fn uts_authority_over(&self, task: DetTid, id: u32) -> other_namespaces::UtsAuthority {
+        let process = self.process_of(task).unwrap_or(task);
+        other_namespaces::UtsAuthority::decide(
+            &self.user_namespaces.chain_of(process),
+            &self.other_namespaces.uts_owner_of(id),
             |namespace| self.user_namespaces.owner_may_differ(namespace),
         )
     }

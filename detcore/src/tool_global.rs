@@ -6482,6 +6482,14 @@ impl GlobalState {
                 let sched = self.lock_rpc_scheduler(false).await;
                 R::UtsAuthority(sched.thread_tree.uts_authority(task))
             }
+            GlobalRequest::UtsAuthorityOver(task, id) => {
+                let sched = self.lock_rpc_scheduler(false).await;
+                R::UtsAuthorityOver(sched.thread_tree.uts_authority_over(task, id))
+            }
+            GlobalRequest::EnterNamespace(kind, id) => {
+                let mut sched = self.lock_rpc_scheduler(false).await;
+                R::EnterNamespace(sched.thread_tree.other_namespaces.enter(dtid, kind, id))
+            }
             GlobalRequest::UtsNames(task) => {
                 let sched = self.lock_rpc_scheduler(false).await;
                 let (hostname, domainname) = sched.thread_tree.other_namespaces.uts_names(task);
@@ -9281,8 +9289,9 @@ pub enum SignalScope {
 /// adds `RecordProcfsInstance` and `ProcfsInstanceTask`, the PID namespace a
 /// guest-mounted procfs instance numbers tasks in. 72 adds
 /// `ExitTeardownsPending`, which a waiting record lock's try asks before it
-/// is made. 72 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 72;
+/// is made. 73 adds `UtsAuthorityOver` and `EnterNamespace`, the records a
+/// `setns` through an nsfs file asks and changes. 73 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 73;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10415,6 +10424,13 @@ pub enum GlobalRequest {
     /// waiting record lock's try (`Detcore::record_lock_attempt`). Appended
     /// last.
     ExitTeardownsPending,
+    /// Whether the task holds `CAP_SYS_ADMIN` over the user namespace that
+    /// owns the UTS namespace with this number, which its `setns` would
+    /// enter (`ThreadTree::uts_authority_over`). Appended last.
+    UtsAuthorityOver(DetTid, u32),
+    /// The sender's `setns` entered the existing namespace of this kind with
+    /// this number (`OtherNamespaces::enter`). Appended last.
+    EnterNamespace(crate::scheduler::other_namespaces::NamespaceKind, u32),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10901,6 +10917,11 @@ pub enum GlobalResponse {
     ProcfsInstanceTask(Option<DetTid>),
     /// The answer to `GlobalRequest::ExitTeardownsPending`. Appended last.
     ExitTeardownsPending(bool),
+    /// The answer to `GlobalRequest::UtsAuthorityOver`. Appended last.
+    UtsAuthorityOver(crate::scheduler::other_namespaces::UtsAuthority),
+    /// The answer to `GlobalRequest::EnterNamespace`: whether the record
+    /// changed. Appended last.
+    EnterNamespace(bool),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -11788,6 +11809,50 @@ where
         GlobalResponse::SetUtsName(namespace) => Some(namespace),
         GlobalResponse::ThreadExited => None,
         other => panic!("unexpected response to SetUtsName: {other:?}"),
+    }
+}
+
+/// Whether `task` holds `CAP_SYS_ADMIN` over the user namespace that owns the
+/// UTS namespace numbered `id` (`GlobalRequest::UtsAuthorityOver`), or `None`
+/// for a sender the scheduler no longer knows.
+pub(crate) async fn uts_authority_over<G, T>(
+    guest: &mut G,
+    task: DetTid,
+    id: u32,
+) -> Option<crate::scheduler::other_namespaces::UtsAuthority>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::UtsAuthorityOver(task, id))
+        .await
+        .1
+    {
+        GlobalResponse::UtsAuthorityOver(authority) => Some(authority),
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to UtsAuthorityOver: {other:?}"),
+    }
+}
+
+/// The sender's `setns` entered the namespace of `kind` numbered `id`
+/// (`GlobalRequest::EnterNamespace`): whether the record changed, or `None`
+/// for a sender the scheduler no longer knows.
+pub(crate) async fn enter_namespace<G, T>(
+    guest: &mut G,
+    kind: crate::scheduler::other_namespaces::NamespaceKind,
+    id: u32,
+) -> Option<bool>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::EnterNamespace(kind, id))
+        .await
+        .1
+    {
+        GlobalResponse::EnterNamespace(changed) => Some(changed),
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to EnterNamespace: {other:?}"),
     }
 }
 

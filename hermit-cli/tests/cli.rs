@@ -206,6 +206,7 @@ static SIGNAL_HERMIT_TASKS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PAUSE_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGCHLD_BUSY_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RECORD_LOCK_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static SETNS_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGKILL_ROBUST_PSHARED_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GUEST_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCESS_SIGNAL_TARGET_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -3573,6 +3574,11 @@ fn pause_sigchld_guest() -> &'static Path {
 /// `tests/c/sigchld_busy_sibling.c`, built once per test process.
 fn sigchld_busy_sibling_guest() -> &'static Path {
     SIGCHLD_BUSY_SIBLING_GUEST.get_or_init(|| compile_c_guest("sigchld_busy_sibling"))
+}
+
+/// `tests/c/setns_rows.c`, built once per test process.
+fn setns_rows_guest() -> &'static Path {
+    SETNS_ROWS_GUEST.get_or_init(|| compile_c_guest("setns_rows"))
 }
 
 /// `tests/c/record_lock_wait.c`, built once per test process.
@@ -27944,6 +27950,74 @@ fn run_ptrace_a_child_exit_settles_before_its_sigchld() {
     }
     expected.push_str("done\n");
     assert_eq!(stdout(&output), expected);
+}
+
+/// tests/c/setns_rows.c: setns(2) through the nsfs files of namespace links
+/// (`Detcore::handle_setns`). In namespaces it first makes for itself, the
+/// guest enters UTS namespaces in turn by their descriptors (Detcore's own
+/// on every backend), from a child too, gets Linux's EINVAL for a wrong
+/// nstype and for a file that is no namespace file, EBADF for a closed
+/// descriptor, EPERM without CAP_SYS_ADMIN, and goes back into its first IPC,
+/// cgroup and network namespaces, which the kernel holds. A strict verify run
+/// must reach bitwise parity with INFO messages compared and print what Linux
+/// prints, as `unshare -Ur` shows natively.
+#[test]
+fn run_ptrace_setns_enters_namespaces_by_their_nsfs_files() {
+    let _guard = hermit_run_guard();
+    let guest = setns_rows_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+    assert_eq!(
+        stdout(&output),
+        "setns(uts0, CLONE_NEWUTS): 0\n\
+         \x20 after it: hostname is the namespace's own: yes\n\
+         setns(uts1, 0): 0\n\
+         \x20 after it: hostname is the namespace's own: yes\n\
+         child setns(uts0, CLONE_NEWUTS): 0\n\
+         \x20 child after it: hostname is the namespace's own: yes\n\
+         child status: 76\n\
+         parent still: hostname is the namespace's own: yes\n\
+         setns(uts1, CLONE_NEWIPC): -1 Invalid argument\n\
+         setns(directory, 0): -1 Invalid argument\n\
+         setns(closed fd, 0): -1 Bad file descriptor\n\
+         without CAP_SYS_ADMIN, setns(uts0, CLONE_NEWUTS): -1 Operation not permitted\n\
+         \x20 still: hostname is the namespace's own: yes\n\
+         setns back into the first ipc namespace: 0\n\
+         \x20 ipc link: new one differs yes, after setns the first again\n\
+         setns back into the first cgroup namespace: 0\n\
+         \x20 cgroup link: new one differs yes, after setns the first again\n\
+         setns back into the first net namespace: 0\n\
+         \x20 net link: new one differs yes, after setns the first again\n\
+         done\n"
+    );
 }
 
 /// tests/c/record_lock_wait.c: waiting record locks (`F_SETLKW`) under

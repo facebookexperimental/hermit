@@ -2831,7 +2831,10 @@ impl<T: RecordOrReplay> Detcore<T> {
     // GNU declares this kernel word as i64, musl as u64; retain its bits in
     // the common signed result, including filesystem magic values with bit 63 set.
     #[allow(clippy::unnecessary_cast)]
-    async fn inject_fstatfs_type<G: Guest<Self>>(guest: &mut G, fd: RawFd) -> Result<i64, Errno> {
+    pub(crate) async fn inject_fstatfs_type<G: Guest<Self>>(
+        guest: &mut G,
+        fd: RawFd,
+    ) -> Result<i64, Errno> {
         let fstatfs = |buf: AddrMut<'_, libc::statfs>| {
             syscalls::Fstatfs::new().with_fd(fd).with_buf(Some(buf))
         };

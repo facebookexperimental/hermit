@@ -525,6 +525,11 @@ mod tests {
         // 71 and this one refuse each other. after(71); digest computed at
         // this head.
         (72, "c71cd84b9073f559", "878bf500cb907b38"),
+        // Adds `UtsAuthorityOver` and `EnterNamespace` and their responses:
+        // setns(2) through the nsfs files Detcore saw opened
+        // (nested-containers). A build at 72 and this one refuse each
+        // other. after(72); digest computed at this head.
+        (73, "2ec2c8122ad93977", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

@@ -2983,6 +2983,12 @@
       "why": "tests/c/setitimer_determinism.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/setns_rows.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/setns_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_setns_enters_namespaces_by_their_nsfs_files compiles this guest, which enters UTS namespaces in turn by their nsfs files, from a child too, gets Linux's EINVAL, EBADF and EPERM rows, and goes back into its first IPC, cgroup and network namespaces, and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output (unshare -Ur natively); it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/shared_file_threads.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (verify on ptrace and KVM; ci=true)",
