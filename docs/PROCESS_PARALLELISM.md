@@ -101,6 +101,22 @@ lifetime boundaries do not recover a native result or authenticate the model's
 clock generation and TID transfer. A passing ordinary signal-restart test does
 not validate the synthetic no-run branch.
 
+Safeptrace also provides an opt-in, Event-local execution interlock. It refuses
+resume, syscall, step, listen and detach requests through the same authoritative
+Event, including retained aliases. Dropping its primary handle leaves named
+abandonment and inhibition; a separately retained original-ptracer recovery
+handle must explicitly release that exact record. Fatal cleanup preserves its
+queued stop on inhibition. Acquisition requires an authenticated registered
+stop and must occur after transferring any FIFO reservation. A closed reaping
+gate is observable, but is not a final-wait or worker-retirement acknowledgment.
+
+This mechanism is not wired to `RunProtocol` and discharges no admission
+obligation by itself. Fatal signals and cross-thread lifecycle changes can
+supersede a physical stop without an execution request. Register/memory writes,
+kernel effects and raw or unbound routes remain outside its contract. The
+runtime must retain lifecycle custody, exclude unsupported routes and collect
+current facts before a wave; an interlock handle is not a census proof.
+
 These are still supplied model observations. The adapter must capture a
 settled serial cut from the actual stopped task and publish staged local
 clocks, global component baselines and CPU accounting exactly once. An ordinary
