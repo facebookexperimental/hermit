@@ -2348,7 +2348,9 @@ impl<T: RecordOrReplay> Detcore<T> {
             return None;
         }
         let entry = entry_view(guest, call);
-        let observed = if matches!(call, Syscall::Readv(_) | Syscall::Recvmsg(_)) {
+        // The observer itself never changes the call's result
+        // (`io_buffers::detlog_io_buffers_with_entry_geometry`).
+        let restored = if matches!(call, Syscall::Readv(_) | Syscall::Recvmsg(_)) {
             let geometry = entry
                 .as_deref()
                 .and_then(|entry| entry.observation_geometry());
@@ -2359,18 +2361,18 @@ impl<T: RecordOrReplay> Detcore<T> {
                 dettid,
                 rng_readv_output,
                 geometry,
-            )
+            );
+            Ok(())
         } else {
             // A write may have sent the restored metadata as payload. Its
             // existing observer contract is outside this read-side repair.
             let view = entry
                 .as_deref()
                 .map(|entry| (entry, entry.reinstate_returned(&mut guest.memory())));
-            let observed =
-                io_buffers::detlog_io_buffers(guest, call, ret, dettid, rng_readv_output);
-            restore_entry_view(guest, view).and(observed)
+            io_buffers::detlog_io_buffers(guest, call, ret, dettid, rng_readv_output);
+            restore_entry_view(guest, view)
         };
-        match observed {
+        match restored {
             Err(error) => Some(
                 self.complete_after_posthook(guest, call, count, Err(error), interrupted)
                     .await,
@@ -4785,11 +4787,16 @@ impl<T: RecordOrReplay> Detcore<T> {
         );
     }
 
-    fn detlog_memory_maps<G: Guest<Self>>(&self, guest: &mut G) -> Result<(), reverie::Error> {
+    ///
+    /// NOTHING HERE CAN CHANGE THE CALL'S RESULT. This runs only while its
+    /// records are read, so anything it decided would differ between a run that
+    /// logs and one that does not: a mapping list or a region it cannot read is
+    /// recorded as unreadable, and the guest keeps its result.
+    fn detlog_memory_maps<G: Guest<Self>>(&self, guest: &mut G) {
         if !(self.cfg.detlog_stack || self.cfg.detlog_heap || self.cfg.detlog_anon.is_some()) {
             // Don't incur the *significant* performance penalty for reading
             // /proc/maps unless one of these flags is enabled.
-            return Ok(());
+            return;
         }
         // ...and don't incur it when nothing would observe the record either.
         //
@@ -4807,7 +4814,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // guest syscall nor advance virtual time, so a run that skips them
         // executes the same guest instruction stream as one that does not.
         if !detlog_observed!() {
-            return Ok(());
+            return;
         }
         // Out-of-process backends (e.g. KVM) report their guest memory regions
         // directly, because `guest.pid()` is the host VMM process there and its
@@ -4832,10 +4839,14 @@ impl<T: RecordOrReplay> Detcore<T> {
                     region.kind,
                     region.start,
                     region.end,
-                    procmaps::compute_hash_range(guest, region.start, region.end)?
+                    digest_or_unreadable(procmaps::compute_hash_range(
+                        guest,
+                        region.start,
+                        region.end
+                    ))
                 )
             }
-            return Ok(());
+            return;
         }
         // Where Detcore answers brk from its model (a launcher run), the
         // kernel's `[heap]` is the launcher's, not the guest's.
@@ -4848,11 +4859,17 @@ impl<T: RecordOrReplay> Detcore<T> {
             .is_some();
         let mut labelled_heap = false;
         let anon = self.cfg.detlog_anon;
-        for mmap in procmaps::from_pid(guest.pid(), |map| match map.pathname {
-            procmaps::MMapPath::Stack if self.cfg.detlog_stack => true,
-            procmaps::MMapPath::Heap if self.cfg.detlog_heap && !modeled_brk => true,
-            _ => anon.is_some() && procmaps::is_hashed_anonymous(map),
-        })? {
+        let Some(mmaps) = listed_or_unreadable(
+            guest.thread_state().dettid,
+            procmaps::from_pid(guest.pid(), |map| match map.pathname {
+                procmaps::MMapPath::Stack if self.cfg.detlog_stack => true,
+                procmaps::MMapPath::Heap if self.cfg.detlog_heap && !modeled_brk => true,
+                _ => anon.is_some() && procmaps::is_hashed_anonymous(map),
+            }),
+        ) else {
+            return;
+        };
+        for mmap in mmaps {
             labelled_heap |= matches!(mmap.pathname, procmaps::MMapPath::Heap);
             let dettid = guest.thread_state().dettid;
             if !procmaps::is_hashed_anonymous(&mmap) {
@@ -4860,13 +4877,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                     "[memory][dtid {}] {}->{}",
                     dettid,
                     procmaps::display(&mmap),
-                    procmaps::compute_hash(guest, &mmap)?
+                    digest_or_unreadable(procmaps::compute_hash(guest, &mmap))
                 );
                 continue;
             }
             // `--detlog-anon`: a mapping another thread of the process unmaps
             // between the listing and the read (threads not sequentialized)
-            // is recorded as unreadable rather than failing the guest's call.
+            // is recorded as unreadable, as every region is.
             let pages = anon == Some(detcore_model::config::DetlogAnon::Pages);
             match procmaps::compute_hash_and_pages(guest, mmap.address.0, mmap.address.1, pages) {
                 Ok(procmaps::AnonHash::Hashed(digest, Some(pages))) => detlog!(
@@ -4904,9 +4921,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         // brk range Detcore observed, which identifies the heap on every backend.
         // Where Detcore models the break, the observed range is the model's.
         if self.cfg.detlog_heap && !labelled_heap {
-            self.detlog_brk_heap(guest)?;
+            self.detlog_brk_heap(guest);
         }
-        Ok(())
     }
 
     /// Emit the `[heap]` record from the observed program break, for backends
@@ -4931,7 +4947,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// The labelled path above hashes its mapping directly, which is correct
     /// there because the kernel defines `[heap]` as exactly `[start_brk, brk)`.
     /// Both paths therefore report the same quantity.
-    fn detlog_brk_heap<G: Guest<Self>>(&self, guest: &mut G) -> Result<(), reverie::Error> {
+    fn detlog_brk_heap<G: Guest<Self>>(&self, guest: &mut G) {
         let Some((start, end)) = guest
             .thread_state()
             .memory_metadata
@@ -4939,7 +4955,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             .expect("memory metadata mutex poisoned")
             .brk_heap_range()
         else {
-            return Ok(());
+            return;
         };
         let modeled = guest
             .thread_state()
@@ -4951,22 +4967,26 @@ impl<T: RecordOrReplay> Detcore<T> {
         if modeled {
             return self.detlog_modeled_brk_heap(guest, start, end);
         }
-        let enclosing = procmaps::from_pid(guest.pid(), |map| {
-            matches!(map.pathname, procmaps::MMapPath::Anonymous)
-                && map.address.0 <= start
-                && end <= map.address.1
-        })?;
-        let Some(mmap) = enclosing.into_iter().next() else {
-            return Ok(());
-        };
         let dettid = guest.thread_state().dettid;
+        let Some(enclosing) = listed_or_unreadable(
+            dettid,
+            procmaps::from_pid(guest.pid(), |map| {
+                matches!(map.pathname, procmaps::MMapPath::Anonymous)
+                    && map.address.0 <= start
+                    && end <= map.address.1
+            }),
+        ) else {
+            return;
+        };
+        let Some(mmap) = enclosing.into_iter().next() else {
+            return;
+        };
         detlog!(
             "[memory][dtid {}] {}->{}",
             dettid,
             procmaps::display_range_as(&mmap, start, end, "[heap]"),
-            procmaps::compute_hash_range(guest, start, end)?
+            digest_or_unreadable(procmaps::compute_hash_range(guest, start, end))
         );
-        Ok(())
     }
 
     /// The heap records where Detcore models the break (a launcher run): one
@@ -4977,34 +4997,56 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// kernel's `[heap]` mappings give where the kernel's break is the
     /// guest's, and a heap whose pages the guest unmapped gives none, as
     /// Linux's label goes with its last page.
-    fn detlog_modeled_brk_heap<G: Guest<Self>>(
-        &self,
-        guest: &mut G,
-        start: u64,
-        end: u64,
-    ) -> Result<(), reverie::Error> {
+    fn detlog_modeled_brk_heap<G: Guest<Self>>(&self, guest: &mut G, start: u64, end: u64) {
         // The page brk(2) rounds the break up to.
         let page_mask = crate::page::page_size() - 1;
         let end = end
             .checked_add(page_mask)
             .map_or(end, |end| end & !page_mask);
-        let pieces = procmaps::from_pid(guest.pid(), |map| {
-            matches!(map.pathname, procmaps::MMapPath::Anonymous)
-                && map.address.0 < end
-                && start < map.address.1
-        })?;
         let dettid = guest.thread_state().dettid;
+        let Some(pieces) = listed_or_unreadable(
+            dettid,
+            procmaps::from_pid(guest.pid(), |map| {
+                matches!(map.pathname, procmaps::MMapPath::Anonymous)
+                    && map.address.0 < end
+                    && start < map.address.1
+            }),
+        ) else {
+            return;
+        };
         for piece in pieces {
             let (from, to) = (piece.address.0.max(start), piece.address.1.min(end));
             detlog!(
                 "[memory][dtid {}] {}->{}",
                 dettid,
                 procmaps::display_range_as(&piece, from, to, "[heap]"),
-                procmaps::compute_hash_range(guest, from, to)?
+                digest_or_unreadable(procmaps::compute_hash_range(guest, from, to))
             );
         }
-        Ok(())
     }
+}
+
+/// How a mapping observer's record shows a region: its digest, or why it has
+/// none. A failed hash is recorded, never returned: the observers run only
+/// while their records are read (`Detcore::detlog_memory_maps`).
+fn digest_or_unreadable(digest: Result<crate::digest::Digest, reverie::Error>) -> String {
+    match digest {
+        Ok(digest) => digest.to_string(),
+        Err(error) => format!("unreadable ({error})"),
+    }
+}
+
+/// The mappings a mapping observer lists, or `None` after recording that the
+/// list could not be read, for the same reason as [`digest_or_unreadable`].
+fn listed_or_unreadable(
+    dettid: DetTid,
+    listed: Result<Vec<procmaps::MemoryMap>, reverie::Error>,
+) -> Option<Vec<procmaps::MemoryMap>> {
+    listed
+        .inspect_err(|error| {
+            detlog!("[memory][dtid {}] mappings unreadable ({error})", dettid);
+        })
+        .ok()
 }
 
 /// A syscall's six argument registers as the access trace records them.
@@ -9583,16 +9625,8 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     .observe_brk(brk as u64);
             }
 
-            if let Err(error) = self.detlog_memory_maps(guest) {
-                return Box::pin(self.complete_after_posthook(
-                    guest,
-                    &call,
-                    new_count,
-                    Err(error),
-                    interrupted,
-                ))
-                .await;
-            }
+            // Never changes the call's result (`Detcore::detlog_memory_maps`).
+            self.detlog_memory_maps(guest);
             // Same control point again, for the bytes this syscall moved through a guest buffer.
             // Unlike the two mapping hashes above, the extent comes from the syscall's OWN
             // arguments, so it does not matter whether the buffer lives on the stack, in the brk

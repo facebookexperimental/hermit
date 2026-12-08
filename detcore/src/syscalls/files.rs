@@ -14650,7 +14650,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // bytes and the cursor were committed. Computing it reads no guest
         // memory.
         if written > 0 && self.cfg.detlog_io_buffers {
-            *rng_output = Some(crate::io_buffers::rng_readv_extents(&iovecs, written)?);
+            *rng_output = Some(crate::io_buffers::rng_readv_extents(&iovecs, written));
         }
         Ok(written as i64)
     }
