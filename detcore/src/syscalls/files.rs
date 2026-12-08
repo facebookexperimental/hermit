@@ -528,6 +528,18 @@ pub(crate) fn reported_pipe_capacity(host: i64) -> i64 {
     host.min(i64::from(deterministic_pipe_capacity_bytes()))
 }
 
+/// Reads now the host settings this module reads once per run from `/proc`
+/// (the pipe floor, `pipe-max-size` or its probe, and the default huge page
+/// size), before any guest code: on a backend that runs this Tool on the
+/// guest task's own host thread, a guest's `pivot_root` can move that
+/// thread's root to one without `/proc`, and a first read after it would
+/// find no setting. The settings are fixed for the run, so reading them
+/// early changes no answer.
+pub(crate) fn read_host_settings_now() {
+    let _ = host_pipe_floor();
+    let _ = default_huge_page_size();
+}
+
 /// Whether two pages is the capacity no host load can change on this host:
 /// whether its `pipe-max-size` is at least two pages, decided once per process.
 /// Linux caps a new unprivileged pipe at `pipe-max-size` and, under

@@ -5293,6 +5293,11 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         // pipe or socket never depends on the tracer's descriptors then. The
         // outcome is kept; a failure is reported only if a guest needs it.
         let _ = syscalls::anonymous_object_devices();
+        // Likewise the host settings read once per run, before a guest's
+        // pivot_root can move the root of the thread a backend runs this
+        // Tool on (`read_host_settings_now`).
+        syscalls::read_host_settings_now();
+        let _ = procfs::memory_map::smaps::host_thp();
         Self {
             detpid,
             cfg: cfg.clone(),

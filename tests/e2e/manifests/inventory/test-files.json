@@ -668,6 +668,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/exit_release_order.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/exit_release_order.c is owned by hermit-cli/tests/cli.rs: run_kvm_an_exit_releases_descriptors_in_linux_order and run_ptrace_an_exit_releases_descriptors_in_linux_order run it from a shell on the KVM and ptrace backends. A child exits holding three pipes' write ends, and the parent's epoll lists the read ends in the order the exit released them: Linux runs each final fput as last-in-first-out task work, so `exit: ready 2 1 0`, which KVM's provider listed as `0 1 2`. Each run requires run --strict --verify --verify-strict with the exact line at bitwise parity on both backends, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/external_signal_interrupt.c",
       "runner": "hermit-cli/tests/external_signal_interrupt.rs",
       "why": "tests/c/external_signal_interrupt.c is owned by hermit-cli/tests/external_signal_interrupt.rs: The dedicated integration suite compiles this guest and signals it from outside Hermit, from a live sibling process or thread, and from ITIMER_REAL while it blocks in FUTEX_WAIT, select, wait4 or waitid, asserting the one RESULT line under both futex modes on the ptrace backend (https://github.com/rrnewton/hermit/issues/3146); its LiteInst cells are restoration targets (https://github.com/rrnewton/hermit/issues/3745). External delivery needs a host-side sender that finds the guest by argv[0], which a manifest cannot express."
@@ -1949,6 +1955,12 @@
       "path": "tests/c/pipe_reader_replay.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/pipe_reader_replay.c is owned by hermit-cli/tests/cli.rs: The Rust CLI integration tests record this pipe reader and its two sleeping writers under --chaos for several seeds and replay each schedule with --replay-schedule-from, asserting that each replay succeeds, prints the recording's line and reports no desync; it remains a guest fixture because a generic manifest cannot compare a recording with its replay."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/pivot_root_without_proc.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/pivot_root_without_proc.c is owned by hermit-cli/tests/cli.rs: run_kvm_pivot_root_into_a_root_without_proc_reads_as_on_ptrace and run_ptrace_pivot_root_into_a_root_without_proc run it from a shell on the KVM and ptrace backends. It pivots into a root it builds with no /proc and then calls getcwd and chdir, a symbolic-link-following linkat, a pipe, an epoll and an exec of a program in the new root, which on KVM went through the supervisor's own /proc and failed once the task's root had none. Each run requires run --strict --verify --verify-strict with the exact seven Linux lines at bitwise parity on both backends, so it remains a guest fixture rather than a manifest cell."
     },
     {
       "disposition": "manifest-test",
