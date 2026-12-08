@@ -1630,13 +1630,14 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// code runs between the probe and the call. Each probed path is first
     /// checked to reach the very mount the model named.
     ///
-    /// The host first finishes every exit the schedule granted
-    /// (`Detcore::await_granted_exit_teardowns`): a task's exit drops its
-    /// working directory, files and mappings on the host's timing
-    /// (`exit_fs`, `exit_files`, `exit_mm`), so without that the busy check,
-    /// and a plain unmount's `EBUSY`, could follow the host's timing. Where
-    /// that cannot be established nothing is presented: the probe answers as
-    /// if every mount were held.
+    /// The host first finishes every exit the schedule granted, waited for
+    /// on the event itself (`Detcore::await_granted_exit_teardowns_or_livelock`):
+    /// a task's exit drops its working directory, files and mappings on the
+    /// host's timing (`exit_fs`, `exit_files`, `exit_mm`), so without that
+    /// the busy check, and a plain unmount's `EBUSY`, could follow the
+    /// host's timing. The wait lasts as long as the host takes; only a
+    /// teardown never reported within [`OVERLAY_TEARDOWN_LIVELOCK`] ends it,
+    /// by stopping the run by name, never by deciding a result.
     async fn probe_overlay_unmount<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -1667,18 +1668,17 @@ impl<T: RecordOrReplay> Detcore<T> {
         if !affected {
             return Ok(None);
         }
-        let settled = self
-            .await_granted_exit_teardowns(
-                guest,
-                "an unmount that can release a guest overlay was made before the host had torn \
-                 down every process whose exit the schedule granted: the backend did not report \
-                 the teardown in time, so whether the unmount frees the overlay's mounts may \
-                 follow the host's timing (its temporary names stay guarded)",
-            )
-            .await;
-        if !settled {
-            // Nothing is known to be free: the model presents nothing.
-            return Ok(Some(Vec::new()));
+        if let Err(livelock) = self
+            .await_granted_exit_teardowns_or_livelock(guest, OVERLAY_TEARDOWN_LIVELOCK)
+            .await
+        {
+            return Err(Transition::Diverged(
+                "overlay temporary names",
+                format!(
+                    "an unmount that can release a guest overlay waited for the host teardown \
+                     of the exits the schedule granted: {livelock}"
+                ),
+            ));
         }
         let mut freed = Vec::new();
         for (path, kernel_mount_id) in probes {
@@ -2107,6 +2107,12 @@ fn statx_dir_identity(stx: &[u8; 256]) -> (DirIdentity, u32, u64) {
         le_u64(stx, 144),
     )
 }
+
+/// The outer bound on the wait for the host teardown of granted exits
+/// before an unmount that can release a guest overlay: generous, since the
+/// host's load decides how long a teardown takes, and reached only by a
+/// teardown never reported (a livelock), which stops the run by name.
+const OVERLAY_TEARDOWN_LIVELOCK: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// `unshare(2)`'s mount-namespace flag.
 pub(crate) const CLONE_NEWNS: u64 = libc::CLONE_NEWNS as u64;
@@ -3196,6 +3202,28 @@ mod tests {
         numbers: Vec<u64>,
         rename: Errno,
         renames: std::sync::Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+        /// The answers to `GlobalRequest::ExitTeardownsPending`, in turn
+        /// (`false` once they run out), and how many were asked.
+        teardowns: std::sync::Mutex<std::collections::VecDeque<bool>>,
+        teardown_queries: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RenameGuest {
+        fn new(config: crate::Config) -> Self {
+            let mut thread =
+                crate::ThreadState::new(detcore_model::pid::DetPid::from_raw(4343), &config, ());
+            thread.detpid = Some(detcore_model::pid::DetPid::from_raw(4343));
+            Self {
+                config,
+                thread,
+                listing: std::sync::Mutex::new(None),
+                numbers: Vec::new(),
+                rename: Errno::EIO,
+                renames: std::sync::Mutex::new(Vec::new()),
+                teardowns: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                teardown_queries: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
     }
 
     #[reverie::tool]
@@ -3215,6 +3243,15 @@ mod tests {
                                 numbers: self.numbers.clone(),
                             },
                         )),
+                    )
+                }
+                crate::tool_global::GlobalRequest::ExitTeardownsPending => {
+                    self.teardown_queries
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let pending = self.teardowns.lock().unwrap().pop_front().unwrap_or(false);
+                    (
+                        None,
+                        crate::tool_global::GlobalResponse::ExitTeardownsPending(pending),
                     )
                 }
                 other => panic!("an unexpected RPC: {other:?}"),
@@ -3328,21 +3365,16 @@ mod tests {
     #[test]
     fn a_failed_rename_stops_the_run_by_name() {
         let config = crate::Config::default();
-        let mut thread =
-            crate::ThreadState::new(detcore_model::pid::DetPid::from_raw(4343), &config, ());
-        thread.detpid = Some(detcore_model::pid::DetPid::from_raw(4343));
         let listing: Vec<u8> = [&b"."[..], b"..", b"#369"]
             .iter()
             .enumerate()
             .flat_map(|(ino, name)| dirent(ino as u64 + 100, name))
             .collect();
         let mut guest = RenameGuest {
-            config: config.clone(),
-            thread,
             listing: std::sync::Mutex::new(Some(listing)),
             numbers: vec![0x8000_0000],
             rename: Errno::EIO,
-            renames: std::sync::Mutex::new(Vec::new()),
+            ..RenameGuest::new(config.clone())
         };
         let tool: Detcore<crate::record_or_replay::NoopTool> =
             <Detcore<crate::record_or_replay::NoopTool> as reverie::Tool>::new(
@@ -3378,5 +3410,72 @@ mod tests {
             }
             _ => panic!("a failed rename after the unmount must stop the run by name"),
         }
+    }
+
+    /// The wait before an unmount that can release a guest overlay lasts as
+    /// long as the host takes to report the teardown of the exits the
+    /// schedule granted; only a teardown never reported within the outer
+    /// bound ends it, and then as a named livelock (which the probe turns
+    /// into a stop by name), never as a result. A backend that reports no
+    /// teardown is not asked: its scheduler holds every turn until a
+    /// physical exit.
+    #[test]
+    fn the_teardown_wait_ends_only_on_the_event_or_a_named_livelock() {
+        let mut reporting = crate::Config::default();
+        reporting.backend.reports_child_exit_publication = true;
+        let tool: Detcore<crate::record_or_replay::NoopTool> =
+            <Detcore<crate::record_or_replay::NoopTool> as reverie::Tool>::new(
+                reverie::Pid::from_raw(4343),
+                &reporting,
+            );
+        // Reported after two polls: the wait ends there, however long.
+        let mut guest = RenameGuest::new(reporting.clone());
+        guest.teardowns.lock().unwrap().extend([true, true, false]);
+        assert_eq!(
+            futures::executor::block_on(tool.await_granted_exit_teardowns_or_livelock(
+                &mut guest,
+                std::time::Duration::from_secs(600),
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            guest
+                .teardown_queries
+                .load(std::sync::atomic::Ordering::SeqCst),
+            3
+        );
+        // Never reported: a named livelock at the outer bound.
+        let mut guest = RenameGuest::new(reporting.clone());
+        guest.teardowns.lock().unwrap().extend([true; 4]);
+        let livelock = futures::executor::block_on(
+            tool.await_granted_exit_teardowns_or_livelock(&mut guest, std::time::Duration::ZERO),
+        )
+        .expect_err("a teardown never reported is a livelock");
+        assert!(livelock.contains("a livelock"), "{livelock}");
+        // A backend that reports no teardown: nothing to wait for.
+        let mut silent = crate::Config::default();
+        silent.backend.reports_child_exit_publication = false;
+        silent.backend.process_exits_complete_asynchronously = false;
+        let tool: Detcore<crate::record_or_replay::NoopTool> =
+            <Detcore<crate::record_or_replay::NoopTool> as reverie::Tool>::new(
+                reverie::Pid::from_raw(4343),
+                &silent,
+            );
+        let mut guest = RenameGuest::new(silent);
+        assert_eq!(
+            futures::executor::block_on(
+                tool.await_granted_exit_teardowns_or_livelock(
+                    &mut guest,
+                    std::time::Duration::ZERO
+                )
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            guest
+                .teardown_queries
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 }
