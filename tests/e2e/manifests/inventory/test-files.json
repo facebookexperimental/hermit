@@ -376,7 +376,7 @@
       "disposition": "guest-fixture",
       "path": "tests/c/container_runtime_rows.c",
       "runner": "hermit-cli/tests/cli.rs",
-      "why": "tests/c/container_runtime_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_container_runtime_calls_read_as_determinized runs it on the ptrace backend and checks three calls container runtimes make, each determinized for the nested-containers S2 stage: setrlimit(RLIMIT_NPROC) to 1048576 read back by getrlimit and prlimit, close_range with CLOSE_RANGE_CLOEXEC marking a range close-on-exec, and a child's exit read as SIGCHLD from a signalfd with Linux's fields and zeroed CPU times after the child burned host CPU. It requires a run --strict --verify --verify-strict run at bitwise parity with exact output, so it remains a guest fixture rather than a manifest cell."
+      "why": "tests/c/container_runtime_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_container_runtime_calls_read_as_determinized runs it on the ptrace backend and checks three calls container runtimes make, each determinized for the nested-containers S2 stage: setrlimit(RLIMIT_NPROC) to 1048576 read back by getrlimit and prlimit, close_range with CLOSE_RANGE_CLOEXEC marking a range close-on-exec, and a child's exit read as SIGCHLD from a signalfd with Linux's fields and the child's CPU times, which agree with times() and getrusage(RUSAGE_CHILDREN) after the reap, as do the siginfo of sigtimedwait and of an SA_SIGINFO handler. It requires a run --strict --verify --verify-strict run at bitwise parity with exact output, so it remains a guest fixture rather than a manifest cell."
     },
     {
       "disposition": "guest-fixture",
@@ -2510,9 +2510,15 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/record_lock_deadlock.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/record_lock_deadlock.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_cycle_of_waiting_record_locks_fails_with_edeadlk_as_on_linux compiles this guest, whose processes form cycles of waiting record locks (a two-process cycle and a three-process ring with F_SETLKW, where the request that closes the cycle fails with EDEADLK, and a two-process cycle of OFD locks, which Linux never checks, ended by a timer's SIGALRM), and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/record_lock_wait.c",
       "runner": "hermit-cli/tests/cli.rs",
-      "why": "tests/c/record_lock_wait.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_signal compiles this guest, whose processes contend for one record lock with F_SETLKW (a child waiting on its parent's lock released after a sleep, a parent waiting on a lock its child releases by exiting, a child whose SIGALRM handler lacks SA_RESTART, and one with SA_RESTART), and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
+      "why": "tests/c/record_lock_wait.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_signal compiles this guest, whose processes contend for one record lock with F_SETLKW (a child waiting on its parent's lock released after a sleep, a parent waiting on a lock its child releases by exiting, a child whose SIGALRM handler lacks SA_RESTART, one with SA_RESTART, a waiter on a holder its parent kills with SIGTERM or SIGKILL, a wait a child's exit SIGCHLD ends with EINTR or restarts under SA_RESTART, and waits a timer's SIGALRM and a sent SIGUSR1 end when they arrive), and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
     },
     {
       "disposition": "guest-fixture",

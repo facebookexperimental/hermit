@@ -2295,6 +2295,25 @@ impl<T: RecordOrReplay> Detcore<T> {
                         guest.thread_state().dettid
                     );
                 }
+                // A SIGCHLD's CPU times are Hermit's logical ones
+                // (`sigchld_info_with_cpu_times`).
+                let info = call.info().map(|info| info.as_raw());
+                if let (Ok(signal), Some(info)) = (&result, info)
+                    && *signal == libc::SIGCHLD as i64
+                    && let Some(bytes) = AddrMut::<GuestSiginfo>::from_raw(info)
+                        .and_then(|at| read_siginfo(guest, at.cast()))
+                {
+                    let timed = sigchld_info_with_cpu_times(guest, bytes).await;
+                    if timed != bytes
+                        && AddrMut::<[u8; 128]>::from_raw(info)
+                            .is_none_or(|at| guest.memory().write_value(at, &timed).is_err())
+                    {
+                        tracing::warn!(
+                            "[dtid {}] rt_sigtimedwait's SIGCHLD siginfo keeps the kernel's CPU times",
+                            guest.thread_state().dettid
+                        );
+                    }
+                }
                 break result;
             }
             if let (Some(info), Some(bytes)) = (call.info(), before.as_ref()) {
@@ -2421,14 +2440,6 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             bytes.extend_from_slice(&piece);
         }
-        // A child-exit SIGCHLD's `ssi_utime` and `ssi_stime` are the child's
-        // host CPU time in clock ticks (`do_notify_parent`): Detcore shows 0,
-        // as it does in the siginfo of its own copy
-        // (`scheduler::child_exit_sigchld`).
-        // AUTONOMOUS-BOT-IMPLEMENTED
-        // TODO-HUMAN-REVIEW(nested-containers-s2): child CPU times in a
-        // signalfd SIGCHLD record shown as 0.
-        let cpu_times_zeroed = zero_signalfd_child_cpu_times(&mut bytes);
         let controls = signalfd_record_controls(&bytes, std::process::id());
         let mut answers = Vec::with_capacity(controls.len());
         for control in controls {
@@ -2463,15 +2474,30 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
             }
         }
-        let rewritten = match apply_signalfd_answers(&bytes, &answers, before) {
-            Ok(Some(rewritten)) => rewritten,
-            Ok(None) if cpu_times_zeroed => RewrittenSignalfdRecords {
-                bytes: bytes.clone(),
-                kept: len,
-            },
-            Ok(None) => return Some(len),
+        let (mut rewritten, answered) = match apply_signalfd_answers(&bytes, &answers, before) {
+            Ok(Some(rewritten)) => (rewritten, true),
+            Ok(None) => (
+                RewrittenSignalfdRecords {
+                    bytes: bytes.clone(),
+                    kept: len,
+                },
+                false,
+            ),
             Err(()) => return None,
         };
+        // A kept SIGCHLD record's `ssi_utime` and `ssi_stime` are the child's
+        // CPU time in clock ticks (`do_notify_parent`,
+        // `do_notify_parent_cldstop`): the kernel's are the host's, and the
+        // scheduler's own copy's are 0, so Detcore writes Hermit's logical
+        // ones (`sigchld_cpu_ticks`), the time getrusage and times report.
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-s2): logical child CPU times in
+        // a signalfd SIGCHLD record.
+        let kept = rewritten.kept;
+        let cpu_times_set = set_signalfd_child_cpu_times(guest, &mut rewritten.bytes[..kept]).await;
+        if !answered && !cpu_times_set {
+            return Some(len);
+        }
         let mut offset = 0;
         for (address, length) in &pieces {
             let written = AddrMut::<u8>::from_raw(*address).map(|address| {
@@ -6042,23 +6068,166 @@ fn signalfd_field(record: &[u8], at: usize) -> u32 {
     u32::from_ne_bytes(record[at..at + 4].try_into().expect("four bytes"))
 }
 
-/// Zero `ssi_utime` (offset 56) and `ssi_stime` (offset 64) of every
-/// child-exit SIGCHLD record in `bytes`: the child's host CPU time, which
-/// Detcore shows as 0 (`scheduler::child_exit_sigchld`). Returns whether any
+/// Whether a `SIGCHLD` with `si_code` `code` carries its child's CPU times:
+/// a child's exit (`do_notify_parent`), stop, continue or ptrace trap
+/// (`do_notify_parent_cldstop`), as opposed to a sender's.
+fn sigchld_reports_cpu_times(code: i32) -> bool {
+    matches!(
+        code,
+        libc::CLD_EXITED
+            | libc::CLD_KILLED
+            | libc::CLD_DUMPED
+            | libc::CLD_TRAPPED
+            | libc::CLD_STOPPED
+            | libc::CLD_CONTINUED
+    )
+}
+
+/// The `si_utime` and `si_stime` Linux puts in the siginfo of a `SIGCHLD`
+/// with `si_code` `code` from the task whose pid, as the receiving thread's
+/// PID namespace numbers it, is `pid`, in clock ticks (`nsec_to_clock_t`),
+/// from Hermit's logical CPU accounting instead of the host's:
+/// - a child's exit (`do_notify_parent`, kernel/signal.c): the time of the
+///   child's threads, exited ones included, without its own reaped children
+///   (`task_cputime` plus `signal->utime`), as its final accounting left it
+///   (`ThreadState::child_exit_cpu_time`, waited for while the child's
+///   publication is pending): the time `getrusage(RUSAGE_CHILDREN)`
+///   and `times` add for that child once it is reaped, besides its own
+///   reaped children's;
+/// - a stop or a continue (`do_notify_parent_cldstop` for the parent, which
+///   takes the group leader's own `task_cputime`): the leader thread's own
+///   time, and for a ptracer's `CLD_TRAPPED` the traced thread's own, as the
+///   scheduler last published it (`Scheduler::publish_cpu_time`), which a
+///   stopped task does not change.
+///
+/// `None` for any other code, a pid the receiver's namespace does not name,
+/// or a child whose exit no accounting here recorded.
+pub(crate) async fn sigchld_cpu_ticks<G, T>(
+    guest: &mut G,
+    code: i32,
+    pid: i32,
+) -> Option<(u64, u64)>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    if !sigchld_reports_cpu_times(code) || pid <= 0 {
+        return None;
+    }
+    let task = if guest.thread_state().nested_pid_namespace {
+        match crate::tool_global::guest_pid(guest, pid).await {
+            crate::scheduler::pid_namespaces::GuestPidAnswer::Task { task, .. } => task,
+            _ => return None,
+        }
+    } else {
+        DetTid::from_raw(pid)
+    };
+    let (user, system) = match code {
+        libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED => {
+            // The child's final accounting is recorded at its exit, before
+            // the kernel queues this SIGCHLD; a copy the scheduler sent may
+            // come first, and then the read waits for that record, so the
+            // answer never follows the host's timing.
+            match guest.thread_state().child_exit_cpu_time(task) {
+                Some(times) => times,
+                None => {
+                    if !guest
+                        .thread_state()
+                        .wait_for_child_cpu_publication(task)
+                        .await
+                    {
+                        return None;
+                    }
+                    guest.thread_state().child_exit_cpu_time(task)?
+                }
+            }
+        }
+        _ => {
+            let facts = crate::tool_global::task_stat_facts(
+                guest,
+                crate::procfs::BoundTask {
+                    process: task.as_raw(),
+                    thread: Some(task.as_raw()),
+                },
+            )
+            .await;
+            facts.process?;
+            (facts.cpu.user, facts.cpu.system)
+        }
+    };
+    Some((
+        crate::syscalls::sysinfo::clock_ticks(user),
+        crate::syscalls::sysinfo::clock_ticks(system),
+    ))
+}
+
+/// `info`, a raw `siginfo_t`, with Hermit's logical CPU times in place of the
+/// kernel's when it is a `SIGCHLD` that carries them (`sigchld_cpu_ticks`):
+/// `si_utime` and `si_stime`, the `clock_t`s at offsets 32 and 40 of
+/// `_sigchld`. A `SIGCHLD` whose times cannot be named keeps 0, never the
+/// host's, and is reported at warning level.
+pub(crate) async fn sigchld_info_with_cpu_times<G, T>(
+    guest: &mut G,
+    mut info: [u8; 128],
+) -> [u8; 128]
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let field = |at: usize| i32::from_ne_bytes(info[at..at + 4].try_into().expect("four bytes"));
+    let (signo, code, pid) = (field(0), field(8), field(16));
+    if signo != libc::SIGCHLD || !sigchld_reports_cpu_times(code) {
+        return info;
+    }
+    let (utime, stime) = sigchld_cpu_ticks(guest, code, pid)
+        .await
+        .unwrap_or_else(|| {
+            tracing::warn!(
+                "[dtid {}] a SIGCHLD (si_code {code}) from pid {pid} names no child whose CPU time \
+             Detcore keeps: its siginfo shows 0",
+                guest.thread_state().dettid
+            );
+            (0, 0)
+        });
+    info[32..40].copy_from_slice(&(utime as libc::clock_t).to_ne_bytes());
+    info[40..48].copy_from_slice(&(stime as libc::clock_t).to_ne_bytes());
+    info
+}
+
+/// Write Hermit's logical CPU times (`sigchld_cpu_ticks`) into `ssi_utime`
+/// (offset 56) and `ssi_stime` (offset 64) of every `SIGCHLD` record in
+/// `bytes` that carries them, in place of the host's. Returns whether any
 /// byte changed.
-fn zero_signalfd_child_cpu_times(bytes: &mut [u8]) -> bool {
+async fn set_signalfd_child_cpu_times<G, T>(guest: &mut G, bytes: &mut [u8]) -> bool
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
     let mut changed = false;
     for record in bytes.chunks_mut(SIGNALFD_RECORD) {
-        if record.len() < SIGNALFD_RECORD
-            || signalfd_field(record, 0) != libc::SIGCHLD as u32
-            || !crate::scheduler::child_exit_sigchld::is_child_exit_code(
-                signalfd_field(record, 8) as i32
-            )
-        {
+        if record.len() < SIGNALFD_RECORD || signalfd_field(record, 0) != libc::SIGCHLD as u32 {
             continue;
         }
-        if record[56..72].iter().any(|byte| *byte != 0) {
-            record[56..72].fill(0);
+        let code = signalfd_field(record, 8) as i32;
+        if !sigchld_reports_cpu_times(code) {
+            continue;
+        }
+        let pid = signalfd_field(record, 12) as i32;
+        let (utime, stime) = sigchld_cpu_ticks(guest, code, pid)
+            .await
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    "[dtid {}] a signalfd SIGCHLD record (ssi_code {code}) from pid {pid} names no \
+                 child whose CPU time Detcore keeps: it shows 0",
+                    guest.thread_state().dettid
+                );
+                (0, 0)
+            });
+        let mut times = [0u8; 16];
+        times[0..8].copy_from_slice(&utime.to_ne_bytes());
+        times[8..16].copy_from_slice(&stime.to_ne_bytes());
+        if record[56..72] != times {
+            record[56..72].copy_from_slice(&times);
             changed = true;
         }
     }
@@ -6171,7 +6340,8 @@ fn apply_signalfd_answers(
                 // The record Linux writes for a child exit (SIL_CHLD) starts
                 // zeroed and fills in only these: nothing of the copy it
                 // replaces is kept, such as the own copy's SI_QUEUE mark in
-                // ssi_int and ssi_ptr. CPU times are 0 (natively, host time).
+                // ssi_int and ssi_ptr. The CPU times are written once the
+                // records are settled (`set_signalfd_child_cpu_times`).
                 let signo = signalfd_field(&record, 0);
                 record.fill(0);
                 record[0..4].copy_from_slice(&signo.to_ne_bytes());

@@ -206,6 +206,7 @@ static SIGNAL_HERMIT_TASKS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PAUSE_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGCHLD_BUSY_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RECORD_LOCK_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static RECORD_LOCK_DEADLOCK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SETNS_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static START_DISPOSITIONS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static UNSHARE_TASK_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -3619,6 +3620,11 @@ fn start_dispositions_guest() -> &'static Path {
 /// `tests/c/record_lock_wait.c`, built once per test process.
 fn record_lock_wait_guest() -> &'static Path {
     RECORD_LOCK_WAIT_GUEST.get_or_init(|| compile_c_guest("record_lock_wait"))
+}
+
+/// `tests/c/record_lock_deadlock.c`, built once per test process.
+fn record_lock_deadlock_guest() -> &'static Path {
+    RECORD_LOCK_DEADLOCK_GUEST.get_or_init(|| compile_c_guest("record_lock_deadlock"))
 }
 
 /// `tests/c/sigkill_robust_pshared.c`, built once per test process.
@@ -13930,7 +13936,7 @@ fn a_recording_from_before_rendered_io_and_arch_status_is_refused_by_version() {
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
     assert_eq!(
-        metadata["version"], 0x1aa,
+        metadata["version"], 0x1b7,
         "RECORD_VERSION moved; point this test at the current version and the one before"
     );
     metadata["version"] = serde_json::json!(0x197);
@@ -28774,14 +28780,15 @@ fn run_kvm_a_parked_wait_leaves_nothing_to_refuse_an_exec() {
 ///   marks the range close-on-exec and leaves the descriptor below it alone.
 ///   At 4a600a44 it was ENOSYS and nothing was marked.
 /// - A child's exit read as SIGCHLD from a signalfd (conmon) has Linux's
-///   signal, code, status and pid, and 0 in `ssi_utime` and `ssi_stime` after
-///   the child burned host CPU time. Zeroing them is a documented divergence
-///   from Linux, which reports the child's real CPU ticks
-///   (`zero_signalfd_child_cpu_times`, as `scheduler::child_exit_sigchld`
-///   shows 0): those ticks are host timing. Open item: getrusage and times
-///   report logical CPU time instead of 0, so the two views disagree. At
+///   signal, code, status and pid, and in `ssi_utime` and `ssi_stime` the
+///   child's CPU time in clock ticks, as Linux's `do_notify_parent` fills
+///   them: Hermit's logical time (`syscalls::signal::sigchld_cpu_ticks`),
+///   nonzero after the child burned CPU, and agreeing with what times() and
+///   getrusage(RUSAGE_CHILDREN) add once it is reaped (Linux's agree to
+///   within its sampling; Hermit's exactly). The same for the siginfo
+///   sigtimedwait returns and the one an SA_SIGINFO handler gets. At
 ///   4a600a44 the record carried the host's ticks, and two runs diverged at
-///   the signalfd read.
+///   the signalfd read; at 98cefe1d it showed 0.
 #[test]
 fn run_ptrace_container_runtime_calls_read_as_determinized() {
     let _guard = hermit_run_guard();
@@ -28820,9 +28827,12 @@ fn run_ptrace_container_runtime_calls_read_as_determinized() {
         stdout(&output),
         "nproc: setrlimit=0 getrlimit=1048576/1048576 prlimit=1048576/1048576\n\
          cloexec: close_range=0 below=0 first=1 last=1\n\
-         sigchld: read=128 signo=17 code=CLD_EXITED status=7 pid=child errno=0 utime=0 \
-         stime=0\n\
-         sigchld: waitpid status=0x700\n"
+         sigchld: read=128 signo=17 code=CLD_EXITED status=7 pid=child errno=0 \
+         utime=nonzero\n\
+         sigchld: waitpid status=0x700 times=agree rusage=agree\n\
+         sigtimedwait: signal=17 code=CLD_EXITED status=8 utime=nonzero times=agree \
+         rusage=agree\n\
+         handler: code=CLD_EXITED status=9 utime=nonzero times=agree rusage=agree\n"
     );
 }
 
@@ -30021,11 +30031,17 @@ fn run_ptrace_a_uts_name_file_shows_the_record_at_every_read_and_spelling() {
 /// (`Detcore::wait_for_record_lock`: tries of `F_SETLK` with virtual-clock
 /// backoff): a child takes the lock its parent releases after a sleep, a
 /// parent takes the lock its child releases by exiting (each try made after
-/// the host teardown of every granted exit, `Detcore::record_lock_attempt`),
-/// a timer's SIGALRM ends a wait with EINTR when its handler lacks
-/// SA_RESTART, and with SA_RESTART the wait restarts and takes the lock. A
-/// strict verify run must reach bitwise parity with INFO messages compared
-/// and print what Linux prints.
+/// the host teardown of every death the schedule fixed,
+/// `Detcore::record_lock_attempt`), a timer's SIGALRM ends a wait with EINTR
+/// when its handler lacks SA_RESTART, with SA_RESTART the wait restarts and
+/// takes the lock, a waiter takes the lock of a holder its parent kills
+/// with SIGTERM (a delivered default-fatal signal) or SIGKILL, a child's
+/// exit SIGCHLD ends a wait whose SA_SIGINFO handler lacks SA_RESTART with
+/// EINTR and restarts one whose handler has it
+/// (`Detcore::record_lock_wait_interrupted`), and a timer's SIGALRM, and a
+/// SIGUSR1 another process sends, end a wait when they arrive rather than at
+/// a later retry. A strict verify run must reach bitwise parity with INFO
+/// messages compared and print what Linux prints.
 #[test]
 fn run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_signal() {
     let _guard = hermit_run_guard();
@@ -30072,6 +30088,78 @@ fn run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_sig
          2 holder exits: parent took the lock, status 0x0\n\
          3 no SA_RESTART: child Interrupted system call, 1 alarm(s), status 0x0\n\
          4 SA_RESTART: child took the lock, 1 alarm(s), status 0x0\n\
+         5 holder killed by SIGTERM: waiter took the lock, holder status 0xf, waiter status 0x0\n\
+         6 holder killed by SIGKILL: waiter took the lock, holder status 0x9, waiter status 0x0\n\
+         7 SIGCHLD without SA_RESTART: waiter Interrupted system call, 1 SIGCHLD(s) \
+         code=CLD_EXITED status=5, holder status 0x9, waiter status 0x0\n\
+         8 SIGCHLD with SA_RESTART: waiter took the lock, 1 SIGCHLD(s) code=CLD_EXITED \
+         status=5, holder status 0x9, waiter status 0x0\n\
+         9 timer: waiter Interrupted system call, within 50 ms of the timer, holder status \
+         0x9, waiter status 0x0\n\
+         10 sent signal: waiter Interrupted system call, within 50 ms of the send, holder \
+         status 0x9, waiter status 0x0\n\
+         done\n"
+    );
+}
+
+/// tests/c/record_lock_deadlock.c: cycles of waiting record locks where
+/// Detcore serializes the guest's threads, decided as Linux's
+/// `posix_locks_deadlock` decides them (`Detcore::record_lock_deadlock_check`,
+/// `record_lock_waits`): in a two-process cycle the second request fails with
+/// EDEADLK and the first waiter takes its lock once the second lets its byte
+/// go; in a three-process ring only the request that closes the ring fails;
+/// and an OFD cycle is never checked, so the parent's wait goes on until a
+/// timer's SIGALRM, whose handler lacks SA_RESTART, ends it with EINTR. A
+/// strict verify run must reach bitwise parity with INFO messages compared
+/// and print what Linux prints.
+#[test]
+fn run_ptrace_a_cycle_of_waiting_record_locks_fails_with_edeadlk_as_on_linux() {
+    let _guard = hermit_run_guard();
+    let guest = record_lock_deadlock_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let lock_directory = directory.path().join("locks");
+    fs::create_dir_all(&lock_directory).expect("failed to create the lock directory");
+    let lock_directory_arg = lock_directory
+        .to_str()
+        .expect("lock directory path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+        lock_directory_arg,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+    assert_eq!(
+        stdout(&output),
+        "1 two-process cycle: parent Resource deadlock avoided, child took the lock, \
+         status 0x0\n\
+         2 three-process cycle: parent Resource deadlock avoided, first child took the lock, \
+         second child took the lock, status 0x0 0x0\n\
+         3 OFD cycle: parent Interrupted system call, 1 alarm(s), child took the lock, \
+         status 0x0\n\
          done\n"
     );
 }
@@ -58287,7 +58375,7 @@ fn the_4505_signal_guests_get_past_their_handlers_under_record() {
     };
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    assert_eq!(metadata["version"], 0x1aa, "RECORD_VERSION moved");
+    assert_eq!(metadata["version"], 0x1b7, "RECORD_VERSION moved");
     metadata["version"] = serde_json::json!(0x17f);
     // Drop the current recorder's CPU profile fields, so the era check does not fire first.
     if let Some(document) = metadata.as_object_mut() {
@@ -70233,7 +70321,7 @@ fn copy_recording(from: &Path, to: &Path) {
 /// A genuine recording made at the current RECORD_VERSION replays bit
 /// for bit. The fixture under tests/fixtures/recordings is the same
 /// static leak-reporting CPUID probe as the pre-split fixture, recorded
-/// with the same recipe at 0x1aa (see its README), on the psABI
+/// with the same recipe at 0x1b7 (see its README), on the psABI
 /// x86-64-v2 table it binds by digest. Its guest prints a FIXED line
 /// for each of the seven bits that table hides and exits 1, so a replay
 /// on another table, or one that loses or reorders a recorded event,
@@ -70243,7 +70331,7 @@ fn copy_recording(from: &Path, to: &Path) {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn a_genuine_current_version_recording_replays_bit_for_bit() {
-    const ID: &str = "8c7a2e4565e34dd8af7eaf087de353bc";
+    const ID: &str = "8c53eceeefc64fd8ba9172e538b86d91";
     let recordings = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recordings");
     let expected =
         fs::read_to_string(recordings.join(format!("{ID}-expected-stdout.txt"))).unwrap();
@@ -70307,7 +70395,7 @@ fn a_genuine_pre_psabi_recording_is_refused_by_its_version() {
     let metadata_path = edited.data().join(ID).join("metadata.json");
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["version"] = 0x1aa.into();
+    metadata["version"] = 0x1b7.into();
     fs::write(&metadata_path, serde_json::to_string(&metadata).unwrap()).unwrap();
     let (status, stdout, stderr) = edited.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
     assert_ne!(status, Some(0), "{stderr}");
@@ -70325,7 +70413,7 @@ fn a_genuine_pre_psabi_recording_is_refused_by_its_version() {
     let metadata_path = forced.data().join(ID).join("metadata.json");
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["version"] = 0x1aa.into();
+    metadata["version"] = 0x1b7.into();
     let digest = detcore::virtual_cpuid_digest(&detcore::Config {
         cpu_profile: detcore_model::cpu_profile::CpuProfile::X86_64V2,
         ..Default::default()
@@ -70521,7 +70609,7 @@ fn the_checked_in_pre_psabi_recording_carries_no_host_environment() {
     // the current version, were made that way.
     for id in [
         "7a1b8833fde348c785270b61161d3a17",
-        "8c7a2e4565e34dd8af7eaf087de353bc",
+        "8c53eceeefc64fd8ba9172e538b86d91",
     ] {
         let metadata: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join(id).join("metadata.json")).unwrap())

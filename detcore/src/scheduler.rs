@@ -6903,6 +6903,54 @@ impl Scheduler {
         self.thread_tree.granted_exits.contains(&detpid)
     }
 
+    /// Whether `tid`'s process is doomed by a committed turn
+    /// (`thread_is_doomed`): its waiting record-lock request, if any, is no
+    /// longer one Linux keeps queued (`record_lock_waits`).
+    pub(crate) fn record_lock_waiter_gone(&self, tid: DetTid) -> bool {
+        self.thread_is_doomed(tid)
+    }
+
+    /// What blocks `caller`'s waiting POSIX record lock, from the holder
+    /// `F_GETLK` named for the same lock in `caller`'s turn
+    /// (`record_lock_waits`). `F_GETLK` reports the holder's thread-group id
+    /// in the caller's PID namespace (`locks_translate_pid`): a pid that
+    /// names no guest task there is a holder outside the guest, and so is an
+    /// unseen holder (0) of a caller in the container's own namespace, where
+    /// every guest process is visible. An unseen holder of a nested caller,
+    /// or a caller whose pids could not be recorded, may be a guest process
+    /// of an outer namespace.
+    pub(crate) fn record_lock_blocker(
+        &self,
+        caller: DetTid,
+        holder: crate::record_lock_waits::RecordLockHolder,
+    ) -> crate::record_lock_waits::Blocker {
+        use pid_namespaces::GuestPidAnswer;
+
+        use crate::record_lock_waits::Blocker;
+        use crate::record_lock_waits::RecordLockHolder;
+        let nested = self
+            .thread_tree
+            .pid_namespaces
+            .namespace_of(caller)
+            .is_some();
+        match holder {
+            RecordLockHolder::Ofd | RecordLockHolder::Free => Blocker::Outside,
+            RecordLockHolder::Unseen if nested => Blocker::Unknown,
+            RecordLockHolder::Unseen => Blocker::Outside,
+            RecordLockHolder::Pid(pid) if pid <= 0 => Blocker::Outside,
+            RecordLockHolder::Pid(pid) => {
+                match self.thread_tree.pid_namespaces.resolve_for(caller, pid) {
+                    GuestPidAnswer::Task { task, .. } => match self.thread_tree.process_of(task) {
+                        Some(process) => Blocker::Process(process),
+                        None => Blocker::Outside,
+                    },
+                    GuestPidAnswer::NoSuchPid => Blocker::Outside,
+                    GuestPidAnswer::Untranslatable(_) => Blocker::Unknown,
+                }
+            }
+        }
+    }
+
     /// Linux's `check_unshare_flags` (kernel/fork.c) for the flags that
     /// unshare no namespace's sharing, decided from the schedule's own
     /// records, never from the host-timed moment the kernel releases a
@@ -6964,14 +7012,26 @@ impl Scheduler {
         UnshareTaskCheck::Admit
     }
 
-    /// Every process whose exit the scheduler granted and whose parent has
-    /// not reaped it, in order: the exits the schedule has fixed whose host
-    /// teardown may still be under way (a reaped one's is done, since Linux
-    /// publishes an exit only after `exit_files`).
+    /// Every process whose death the schedule has fixed and whose parent has
+    /// not reaped it, in order: the deaths whose host teardown may still be
+    /// under way (a reaped one's is done, since Linux publishes an exit only
+    /// after `exit_files`). That is a granted exit (an `exit` or `exit_group`
+    /// that ends its process, or the victims of a SIGKILL retired at the
+    /// sender's turn, `sigkill_retirement`) and the delivery of a signal whose
+    /// default action ends the process (`fatal_signal_doomed`, recorded in the
+    /// delivering thread's own turn by `commit_fatal_delivery`, never for a
+    /// PID namespace's init, which `get_signal` does not end): each is decided
+    /// in a committed turn, while the host tears the process down, and
+    /// releases its record locks in `exit_files`, at a moment of its own.
     pub(crate) fn granted_exit_processes(&self) -> Vec<DetPid> {
-        let mut processes: Vec<DetPid> = self.thread_tree.granted_exits.iter().copied().collect();
-        processes.sort();
-        processes
+        let processes: std::collections::BTreeSet<DetPid> = self
+            .thread_tree
+            .granted_exits
+            .iter()
+            .chain(&self.fatal_signal_doomed)
+            .copied()
+            .collect();
+        processes.into_iter().collect()
     }
 
     /// Record that the scheduler granted `detpid`'s exit, as its final Exit
@@ -25962,6 +26022,20 @@ mod test {
                 DetPid::from_raw(7),
                 DetPid::from_raw(9)
             ]
+        );
+    }
+
+    /// A death the schedule fixed by a delivered fatal signal is waited for
+    /// as a granted exit is, once each (`Detcore::record_lock_attempt`).
+    #[test]
+    fn granted_exit_processes_lists_deaths_by_a_delivered_fatal_signal() {
+        let mut sched = Scheduler::new(&Config::default());
+        sched.grant_exit_for_test(DetPid::from_raw(4));
+        sched.record_committed_fatal_signal(DetPid::from_raw(6));
+        sched.record_committed_fatal_signal(DetPid::from_raw(4));
+        assert_eq!(
+            sched.granted_exit_processes(),
+            vec![DetPid::from_raw(4), DetPid::from_raw(6)]
         );
     }
 
