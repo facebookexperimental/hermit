@@ -375,6 +375,7 @@ static PARKED_WAIT_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXEC_WITH_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PIVOT_ROOT_WITHOUT_PROC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXIT_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static MEMFD_SEALS_FEXECVE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHROOT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4369,6 +4370,32 @@ fn exit_release_order_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "exit-release-order guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn memfd_seals_fexecve_guest() -> &'static Path {
+    MEMFD_SEALS_FEXECVE_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("memfd-seals-fexecve");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the memfd-seals-fexecve guest directory");
+        let guest = build_root.join("memfd_seals_fexecve");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/memfd_seals_fexecve.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the memfd-seals-fexecve guest");
+        assert!(
+            output.status.success(),
+            "memfd-seals-fexecve guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -16445,20 +16472,156 @@ fn run_ptrace_an_exit_releases_descriptors_in_linux_order() {
     run_exit_release_order("--backend=ptrace");
 }
 
-/// On KVM the run's first process runs on the thread that drives the run,
-/// whose mount namespace the supervisor uses, so its own
-/// `unshare(CLONE_NEWNS)` is refused by name (a process it starts may
-/// unshare, `run_kvm_guest_mount_namespace_steps_read_as_on_ptrace`); on
-/// ptrace, the reference, it succeeds as on Linux.
+/// tests/c/memfd_seals_fexecve.c: memfd seals (F_ADD_SEALS, F_GET_SEALS,
+/// a write refused after F_SEAL_WRITE, a memfd that takes no seals), then
+/// execveat of the sealed memfd with AT_EMPTY_PATH, as podman's re-exec of a
+/// sealed copy of itself does, and `/proc/self/exe` in the new image. On KVM
+/// the seal commands were a bare ENOSYS and the descriptor exec ENOTSUP,
+/// which stopped `podman build` (S1). Linux's seven lines on each backend,
+/// at L2.
+fn run_memfd_seals_fexecve(backend: &str) {
+    let guest = memfd_seals_fexecve_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        run_l2_shell_script(backend, &format!("{guest}; echo rc=$?")),
+        "seals before: 0\nadd: 0 seals: 15\nwrite after seal: -1 EPERM\n\
+         add again: -1 EPERM\nunsealable: add -1 EPERM seals 1\nbad flag: -1 EINVAL\n\
+         again: exe=/memfd:copy (deleted)\nrc=0\n",
+        "{backend}"
+    );
+}
+
 #[test]
-fn run_kvm_the_first_process_unshare_of_its_mount_namespace_is_refused_by_name() {
-    if kvm_unavailable(
-        "run_kvm_the_first_process_unshare_of_its_mount_namespace_is_refused_by_name",
-    ) {
+fn run_kvm_memfd_seals_and_fexecve_read_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_memfd_seals_and_fexecve_read_as_on_ptrace") {
+        eprintln!("skipping the KVM memfd seals case: /dev/kvm is unavailable");
+        return;
+    }
+    run_memfd_seals_fexecve("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_memfd_seals_and_fexecve() {
+    run_memfd_seals_fexecve("--backend=ptrace");
+}
+
+/// On KVM the run's first process runs on the thread that drives the run,
+/// whose namespaces the supervisor uses, so its own unshare of a mount or
+/// IPC namespace is refused by name (a process it starts may unshare,
+/// `run_kvm_guest_mount_namespace_steps_read_as_on_ptrace` and
+/// `run_kvm_guest_ipc_and_cgroup_namespaces_read_as_on_ptrace`); on ptrace,
+/// the reference, it succeeds as on Linux.
+#[test]
+fn run_kvm_the_first_process_unshare_of_a_namespace_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_the_first_process_unshare_of_a_namespace_is_refused_by_name") {
         eprintln!("skipping the KVM first-process unshare case: /dev/kvm is unavailable");
         return;
     }
     let _guard = hermit_run_guard();
+    // The mount namespace goes through Detcore's mount model, the IPC one
+    // through its other namespaces; both name the provider's refusal.
+    for (option, flags) in [("-m", "CLONE_NEWNS"), ("--ipc", "CLONE_NEWIPC")] {
+        let args = |backend: &'static str| {
+            [
+                backend,
+                "run",
+                "--strict",
+                "--base-env=minimal",
+                "--epoch=2026-01-01T00:00:00Z",
+                "--",
+                "/usr/bin/unshare",
+                option,
+                "/bin/true",
+            ]
+        };
+        let ptrace = args("--backend=ptrace");
+        assert_success(&hermit(&ptrace), &ptrace);
+        let args = args("--backend=kvm");
+        let output = hermit(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(&format!(
+                "unshare(flags={flags}): the Linux provider declines unshare: KVM: unshare of a \
+                 namespace on a thread the supervisor also uses (the run's first process runs on \
+                 the thread that drives the run) is refused: the namespace would be the \
+                 supervisor's too; a process it starts can unshare"
+            )),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+/// The IPC and cgroup namespaces of `unshare`, made by a shell's child: both
+/// links name new namespaces, the child's cgroup is the new cgroup
+/// namespace's root, and an IPC-only unshare keeps the cgroup namespace. On
+/// KVM the Linux provider makes both the namespaces of the task's own host
+/// thread (reverie-linuxemu's `HOST_THREAD_NAMESPACES`), as Linux keeps them
+/// per task; the links and the cgroup file read Detcore's records on every
+/// backend.
+fn run_guest_ipc_and_cgroup_namespaces(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        set -e
+        ipc=$(readlink /proc/self/ns/ipc)
+        cgroup=$(readlink /proc/self/ns/cgroup)
+        unshare --ipc --cgroup sh -c '
+            test "$(readlink /proc/self/ns/ipc)" = "$1" && echo "ipc: same" || echo "ipc: new"
+            test "$(readlink /proc/self/ns/cgroup)" = "$2" && echo "cgroup: same" || echo "cgroup: new"
+            cat /proc/self/cgroup
+        ' sh "$ipc" "$cgroup"
+        unshare --ipc sh -c '
+            test "$(readlink /proc/self/ns/cgroup)" = "$1" && echo "ipc only: cgroup same" \
+                || echo "ipc only: cgroup new"
+        ' sh "$cgroup"
+        echo done
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        "ipc: new\ncgroup: new\n0::/\nipc only: cgroup same\ndone\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_guest_ipc_and_cgroup_namespaces_read_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_guest_ipc_and_cgroup_namespaces_read_as_on_ptrace") {
+        eprintln!("skipping the KVM IPC and cgroup namespace case: /dev/kvm is unavailable");
+        return;
+    }
+    run_guest_ipc_and_cgroup_namespaces("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_guest_ipc_and_cgroup_namespaces() {
+    run_guest_ipc_and_cgroup_namespaces("--backend=ptrace");
+}
+
+/// A bind of procfs (`mount --rbind /proc DIR`, as buildah binds `/proc`
+/// into a build container) on KVM, where the guest's `/proc` is synthesized
+/// and the Linux provider exposes no procfs file system, is refused by name:
+/// the provider's EACCES for the mount model's lookup of `/proc` is never
+/// handed to the guest as Linux's answer. On ptrace, the reference, the bind
+/// succeeds, as on Linux.
+#[test]
+fn run_kvm_a_bind_of_procfs_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_a_bind_of_procfs_is_refused_by_name") {
+        eprintln!("skipping the KVM procfs bind case: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let script = r#"
+        mkdir -p /tmp/pb/proc
+        unshare -m sh -c 'mount --make-rprivate / && mount --rbind /proc /tmp/pb/proc; echo "rc=$?"'
+        echo done
+    "#;
     let args = |backend: &'static str| {
         [
             backend,
@@ -16467,13 +16630,15 @@ fn run_kvm_the_first_process_unshare_of_its_mount_namespace_is_refused_by_name()
             "--base-env=minimal",
             "--epoch=2026-01-01T00:00:00Z",
             "--",
-            "/usr/bin/unshare",
-            "-m",
-            "/bin/true",
+            "/bin/sh",
+            "-c",
+            script,
         ]
     };
     let ptrace = args("--backend=ptrace");
-    assert_success(&hermit(&ptrace), &ptrace);
+    let output = hermit(&ptrace);
+    assert_success(&output, &ptrace);
+    assert_eq!(stdout(&output), "rc=0\ndone\n");
     let args = args("--backend=kvm");
     let output = hermit(&args);
     assert_eq!(
@@ -16484,14 +16649,14 @@ fn run_kvm_the_first_process_unshare_of_its_mount_namespace_is_refused_by_name()
     );
     assert!(
         stderr(&output).contains(
-            "unshare(flags=CLONE_NEWNS): the Linux provider declines unshare: KVM: \
-             unshare(CLONE_NEWNS) on a thread the supervisor also uses (the run's first process \
-             runs on the thread that drives the run) is refused: the namespace would be the \
-             supervisor's too; a process it starts can unshare"
+            "the Linux provider declines statx: KVM: a lookup that reaches procfs is refused \
+             with EACCES: the guest's /proc is synthesized, and this provider exposes no procfs \
+             file system to identify, bind or mount from"
         ),
         "{}",
         stderr(&output)
     );
+    assert!(!stdout(&output).contains("rc="), "{}", stdout(&output));
 }
 
 /// On KVM a mount in Hermit's container namespace, which the supervisor's
