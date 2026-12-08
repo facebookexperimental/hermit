@@ -17,6 +17,14 @@
 // thread marked a descriptor in its own copy, a single-threaded child
 // (nothing to copy), and Linux's EINVAL rows. Each row prints Linux's
 // answer; no privilege is needed.
+//
+// The "after-join" mode: a process whose only other thread has exited no
+// longer shares its table, so close_range(3, ~0U, UNSHARE) closes in the
+// process's own table, which keeps the capacity descriptor 200 gave it (the
+// end offset of /proc/self/fd's listing: 258, where a copy would show 66).
+// Linux drops the exited thread's reference in its exit (exit_files), just
+// after the wake that ends pthread_join (exit_mm), so a join that wins that
+// race would see a copy; 400 of 400 native runs printed 258.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -118,6 +126,10 @@ static void* close_thread(void* arg) {
   return NULL;
 }
 
+static void* exiting_thread(void* arg) {
+  return arg;
+}
+
 static void* size_thread(void* arg) {
   (void)arg;
   printf(
@@ -133,6 +145,17 @@ int main(int argc, char** argv) {
     // A descriptor marked close-on-exec in another thread's copy only is
     // still open in this image (Detcore renders the listing from its record).
     print_listing("after exec", "/proc/self/fd", 0);
+    return 0;
+  }
+  if (argc == 2 && strcmp(argv[1], "after-join") == 0) {
+    must(dup2(1, 200) == 200 && close(200) == 0, "dup2");
+    pthread_t joined;
+    must(pthread_create(&joined, NULL, exiting_thread, NULL) == 0, "pthread_create");
+    must(pthread_join(joined, NULL) == 0, "pthread_join");
+    printf(
+        "after join close_range(3, ~0U, UNSHARE): %s\n",
+        answer(close_range_(3, ~0U, CLOSE_RANGE_UNSHARE)));
+    print_listing("after join", "/proc/self/fd", 1);
     return 0;
   }
   closed_fd = open("/dev/null", O_RDONLY);
