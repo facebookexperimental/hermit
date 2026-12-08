@@ -668,6 +668,7 @@ impl StartOpts {
         let mut container = namespace_container(self.pins_threads(), None)?;
         network.configure(&mut container, false);
         let (mut identity_mounts, mut identity_guard) = identity_hardening_mounts(None)?;
+        identity_guard.lock_mounts_in_init();
         let dev_shm = private_dev_shm(self.mount.iter().map(Mount::get_target));
         // The caller's mounts below `/dev/shm`, which go into the private one.
         let (into_dev_shm, user_mounts): (Vec<_>, Vec<_>) = self
@@ -962,9 +963,13 @@ impl StartOpts {
                 },
                 None,
                 move |(data, identity)| {
+                    // The plan's record, and the lock of the container's mounts that
+                    // follows it, before tracing starts a thread
+                    // (`IdentityGuard::lock_mounts_if_asked`).
+                    identity.record_plan()?;
+                    identity.lock_mounts_if_asked()?;
                     let _guard = global.init_tracing();
                     options.log_auto_choice();
-                    identity.record_plan()?;
                     let command = options.guest_command()?;
                     let mountinfo = identity.mount_provenance()?;
                     // A deadlocked guest's recording is finished and kept.
@@ -1102,9 +1107,13 @@ impl StartOpts {
                 "record_verify.record",
                 None,
                 move |(data, identity, _, _)| {
+                    // The plan's record, and the lock of the container's mounts that
+                    // follows it, before tracing starts a thread
+                    // (`IdentityGuard::lock_mounts_if_asked`).
+                    identity.record_plan()?;
+                    identity.lock_mounts_if_asked()?;
                     let _guard = record_global.init_tracing();
                     options.log_auto_choice();
-                    identity.record_plan()?;
                     let command = options.guest_command()?;
                     let mountinfo = identity.mount_provenance()?;
                     hermit::SchedulerEndedRun::output_of(match record_timeout {
@@ -1287,8 +1296,12 @@ impl StartOpts {
             "record_verify_run.record",
             None,
             move |identity| {
-                let _guard = record_global.init_tracing();
+                // The plan's record, and the lock of the container's mounts that
+                // follows it, before tracing starts a thread
+                // (`IdentityGuard::lock_mounts_if_asked`).
                 identity.record_plan()?;
+                identity.lock_mounts_if_asked()?;
+                let _guard = record_global.init_tracing();
                 let command = options.guest_command()?;
                 let mountinfo = identity.mount_provenance()?;
                 hermit::SchedulerEndedRun::output_of(match record_timeout {
@@ -1386,8 +1399,12 @@ impl StartOpts {
             "record_verify_debug.record",
             None,
             move |(data, identity)| {
-                let _guard = record_global.init_tracing();
+                // The plan's record, and the lock of the container's mounts that
+                // follows it, before tracing starts a thread
+                // (`IdentityGuard::lock_mounts_if_asked`).
                 identity.record_plan()?;
+                identity.lock_mounts_if_asked()?;
+                let _guard = record_global.init_tracing();
                 let command = options.guest_command()?;
                 let mountinfo = identity.mount_provenance()?;
                 hermit::SchedulerEndedRun::status_of(match record_timeout {

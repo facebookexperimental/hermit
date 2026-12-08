@@ -359,6 +359,20 @@ pub struct ContainerMountTable {
     /// looked up; 0 where [`Self::hidden_unique_ids`] is empty.
     #[serde(default)]
     pub mount_namespace_id: u64,
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-locked-covers): every mount of the
+    // guest's launch namespace is locked, Hermit's own included.
+    /// Whether the namespace is a copy of the container's own, made for a
+    /// user namespace nested in the container's
+    /// (`reverie::process::Container::lock_mounts`), which locks every mount
+    /// of it but its root (`lock_mnt_tree`, fs/namespace.c): each stays
+    /// attached to its parent (`MNT_LOCKED`: the guest cannot unmount, move or
+    /// `pivot_root` onto it, and a lazy unmount of an ancestor leaves it
+    /// attached), and the read-only, `nodev`, `nosuid`, `noexec` and atime
+    /// settings it has are locked. False in a table from before the lock, or
+    /// of a namespace Hermit did not make.
+    #[serde(default)]
+    pub mounts_locked: bool,
 }
 
 /// Only the table's size: Detcore logs its whole configuration, this table
@@ -491,6 +505,7 @@ impl ContainerMountTable {
             hidden_ancestors,
             hidden_unique_ids: Vec::new(),
             mount_namespace_id: 0,
+            mounts_locked: false,
         }
     }
 
@@ -759,6 +774,74 @@ pub fn assign_installed_rows(
         }
     }
     false
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-locked-covers): the correspondence of a
+// mount namespace's rows with those of its copy.
+/// The mount ID in `copy` of each mount of `original`, where `copy` is the
+/// table of a copy of `original`'s namespace (`copy_mnt_ns`): the copy has the
+/// same tree, mount for mount, but new IDs, listed in the order the copy made
+/// them (the tree in preorder) where the original lists its mounts in the
+/// order they were made. Mounts are matched from the roots down: a child of
+/// a matched mount with a child of its copy, by mount point, root, device,
+/// filesystem type and source, in list order among equals. A mount the copy
+/// left out (a mount of a mount-namespace file, which `copy_tree` skips) is
+/// left out with its subtree. `None` where a row of `copy` matches nothing,
+/// so that `copy` is not a copy of `original`.
+pub fn copy_correspondence(
+    original: &[ContainerMount],
+    copy: &[ContainerMount],
+) -> Option<BTreeMap<u64, u64>> {
+    type Key<'a> = (&'a [u8], &'a [u8], u32, u32, &'a [u8], &'a [u8]);
+    fn key(row: &ContainerMount) -> Key<'_> {
+        (
+            &row.mountpoint,
+            &row.root,
+            row.major,
+            row.minor,
+            &row.fstype,
+            &row.source,
+        )
+    }
+    fn tree(rows: &[ContainerMount]) -> (Vec<usize>, BTreeMap<u64, Vec<usize>>) {
+        let ids: BTreeSet<u64> = rows.iter().map(|row| row.raw_mount_id).collect();
+        let mut roots = Vec::new();
+        let mut children: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for (index, row) in rows.iter().enumerate() {
+            if row.raw_parent_id == row.raw_mount_id || !ids.contains(&row.raw_parent_id) {
+                roots.push(index);
+            } else {
+                children.entry(row.raw_parent_id).or_default().push(index);
+            }
+        }
+        (roots, children)
+    }
+    let (original_roots, original_children) = tree(original);
+    let (copy_roots, copy_children) = tree(copy);
+    let mut map = BTreeMap::new();
+    let mut pending = vec![(original_roots, copy_roots)];
+    while let Some((originals, copies)) = pending.pop() {
+        let mut taken = vec![false; copies.len()];
+        for &o in &originals {
+            let Some(slot) = (0..copies.len())
+                .find(|&slot| !taken[slot] && key(&copy[copies[slot]]) == key(&original[o]))
+            else {
+                continue;
+            };
+            taken[slot] = true;
+            let (from, to) = (original[o].raw_mount_id, copy[copies[slot]].raw_mount_id);
+            map.insert(from, to);
+            pending.push((
+                original_children.get(&from).cloned().unwrap_or_default(),
+                copy_children.get(&to).cloned().unwrap_or_default(),
+            ));
+        }
+        if taken.contains(&false) {
+            return None;
+        }
+    }
+    Some(map)
 }
 
 /// Refuse a walk ([`assign_installed_rows`]) whose result does not show the
@@ -1377,6 +1460,7 @@ mod tests {
             hidden_ancestors: vec![(50, 30), (51, 30)],
             hidden_unique_ids: vec![(50, 9000)],
             mount_namespace_id: 4,
+            mounts_locked: false,
         };
         let gone = |unique: u64| -> Result<bool, String> {
             assert_eq!(unique, 9000);
@@ -1437,6 +1521,49 @@ mod tests {
             b"ro,relatime",
             "a writable mount of a read-only superblock is ro"
         );
+    }
+
+    /// The rows of a namespace's copy, listed in the tree's preorder with new
+    /// IDs, match the original's, listed in the order they were made: the
+    /// host's `/proc` and `/run` copies, Hermit's `/proc` and its `/run`
+    /// cover on them, and the host's `/run/user/1` below the cover. A row
+    /// the original lacks matches nothing.
+    #[test]
+    fn a_copys_rows_correspond_to_the_originals_by_the_tree() {
+        let original = parse_container_mounts(
+            b"20 1 0:20 / / rw - btrfs /dev/vda rw\n\
+              21 20 0:21 / /proc rw - proc proc rw\n\
+              22 20 0:22 / /run rw - tmpfs tmpfs rw\n\
+              23 22 0:23 / /run/user/1 rw - tmpfs tmpfs rw\n\
+              30 21 0:30 / /proc rw - proc proc rw\n\
+              31 22 0:31 / /run rw - tmpfs tmpfs rw\n",
+        )
+        .unwrap();
+        let copy = parse_container_mounts(
+            b"100 1 0:20 / / rw - btrfs /dev/vda rw\n\
+              101 100 0:21 / /proc rw - proc proc rw\n\
+              102 101 0:30 / /proc rw - proc proc rw\n\
+              103 100 0:22 / /run rw - tmpfs tmpfs rw\n\
+              104 103 0:23 / /run/user/1 rw - tmpfs tmpfs rw\n\
+              105 103 0:31 / /run rw - tmpfs tmpfs rw\n",
+        )
+        .unwrap();
+        assert_eq!(
+            copy_correspondence(&original, &copy),
+            Some(BTreeMap::from([
+                (20, 100),
+                (21, 101),
+                (22, 103),
+                (23, 104),
+                (30, 102),
+                (31, 105)
+            ]))
+        );
+        let mut extra = copy.clone();
+        extra.extend(
+            parse_container_mounts(b"106 103 0:40 / /run/x rw - tmpfs tmpfs rw\n").unwrap(),
+        );
+        assert_eq!(copy_correspondence(&original, &extra), None);
     }
 
     #[test]

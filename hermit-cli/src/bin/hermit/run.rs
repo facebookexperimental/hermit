@@ -18742,6 +18742,7 @@ impl RunOpts {
                     detcore::race_probe::delay_in_launcher(detcore::race_probe::SETUP_MOUNTS_MADE);
                     identity.record_plan()?;
                     identity.confirm_directory_placeholder();
+                    identity.lock_mounts_if_asked()?;
                 }
                 if let Some(port) = gdbserver_port.take() {
                     port.serve_next_gdbserver();
@@ -20724,6 +20725,7 @@ impl RunOpts {
             mounts,
             mut identity_sources,
         } = self.mounts(tmpfs)?;
+        identity_sources.lock_mounts_in_init();
         // Detcore's placeholder directory, where the backend needs one, right
         // after the container's own `/proc`, which holds its mount point,
         // unless a later mount of the plan covers it, as the setup resolves
@@ -20945,6 +20947,10 @@ impl RunOpts {
         } else if let Some(image) = &self.image {
             let cfg = crate::app::image::read_image_config(image)?;
             command.current_dir(cfg.workdir.as_deref().unwrap_or("/"));
+        } else if !self.no_namespace
+            && let Some(current_dir) = launch_cwd_through_mounts()?
+        {
+            command.current_dir(current_dir);
         }
 
         // With --image, an OCI rootfs is a self-contained filesystem, so
@@ -23091,6 +23097,36 @@ pub(super) fn conclude_verification(
     }
     outcome.host_input_change = host_input_change;
     Ok(outcome)
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-locked-covers): Hermit refuses to run
+// from a working directory a mount it places hides from the guest.
+/// The guest's working directory where Hermit is given none (`--workdir`,
+/// `--image`): the one Hermit runs in, looked up again by its path, so that
+/// the guest starts where its own lookups reach. Inherited as it is, a working
+/// directory below a mount Hermit places for the guest (a `--mount`, `--bind`
+/// or private `/tmp` over one of its parents) is a reference to the host's
+/// directory below that cover, from which the guest could walk to what the
+/// cover hides; Hermit refuses to run there. Called in the guest's container,
+/// where the path is looked up through every mount Hermit placed. `None`
+/// where the working directory has no path (`getcwd` fails: removed, or
+/// longer than it renders), which the guest inherits as before.
+fn launch_cwd_through_mounts() -> Result<Option<PathBuf>, Error> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(path) = std::env::current_dir() else {
+        return Ok(None);
+    };
+    let here = fs::metadata(".").context("Failed to read Hermit's working directory")?;
+    match fs::metadata(&path) {
+        Ok(there) if (there.dev(), there.ino()) == (here.dev(), here.ino()) => Ok(Some(path)),
+        _ => anyhow::bail!(
+            "the working directory {} is below a mount Hermit places for the guest (a --mount, \
+             --bind or private /tmp over one of its parents), which hides it from the guest: run \
+             Hermit from a directory the guest can see, or name one with --workdir",
+            path.display()
+        ),
+    }
 }
 
 /// Represents a tmpfs location. There are different ways to construct `/tmp` for

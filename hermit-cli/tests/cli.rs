@@ -32333,11 +32333,14 @@ fn guest_mount_and_user_namespaces_read_as_on_linux() {
 /// of `/run/user/<uid>` at a logout does under
 /// `--mount type=tmpfs,target=/run`. The host's `covered` stays in the
 /// guest's mount table under the caller's tmpfs, as Linux lists a covered
-/// mount. The vanished mount is neither shown nor an operand of the guest's
-/// next mount call, so Detcore's mount model follows the host's detach (its
-/// reconcile), names it outside the compared output (a
-/// `HERMIT_HOST_MOUNT_FOLLOWED` line on Hermit's stderr and the summary's
-/// `host_mounts_followed`), and the run finishes.
+/// mount. The caller's tmpfs is locked for the guest (lead-449's ruling
+/// (A)), so no route of the guest's reaches what it covers
+/// (`hermits_covers_are_locked_for_the_guest_as_in_a_rootless_container`):
+/// Detcore's mount model applies the host's detach (its reconcile) without
+/// counting it as followed host input, so no `HERMIT_HOST_MOUNT_FOLLOWED`
+/// line and no `host_mounts_followed` entry name it, and the run finishes.
+/// Before the lock the guest could remove the cover, and the detach was
+/// followed and named.
 #[test]
 fn a_host_mount_below_a_callers_covering_mount_may_vanish() {
     let _guard = hermit_run_guard();
@@ -32385,33 +32388,20 @@ echo "exit=$?"
         "fixture: {output:?}\nhermit stderr:\n{guest_stderr}"
     );
     assert_eq!(guest_stdout, "guest-ok\n", "hermit stderr:\n{guest_stderr}");
-    // Followed and named, outside the compared output: one
-    // HERMIT_HOST_MOUNT_FOLLOWED line on Hermit's stderr, and the summary's
-    // record of the covered mount.
+    // Applied, not followed: no line names it, and the summary has no entry.
     assert_eq!(
-        guest_stderr
-            .matches("HERMIT_HOST_MOUNT_FOLLOWED count=1 ")
-            .count(),
-        1,
-        "the host's detach is followed and named; hermit stderr:\n{guest_stderr}"
-    );
-    assert!(
-        guest_stderr.contains(":covered:"),
-        "hermit stderr:\n{guest_stderr}"
+        guest_stderr.matches("HERMIT_HOST_MOUNT_FOLLOWED").count(),
+        0,
+        "a detach below a locked cover is not followed host input; hermit stderr:\n{guest_stderr}"
     );
     let summary: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(directory.path().join("summary.json")).unwrap_or_default(),
     )
     .unwrap_or_else(|error| panic!("the run's summary is not JSON ({error}):\n{guest_stderr}"));
-    let followed = summary["host_mounts_followed"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no host_mounts_followed in the summary: {summary}"));
-    assert_eq!(followed.len(), 1, "{summary}");
-    assert_eq!(followed[0]["reason"], "covered", "{summary}");
     assert!(
-        followed[0]["mount_point"]
-            .as_str()
-            .is_some_and(|point| point.ends_with("/covered/x")),
+        summary["host_mounts_followed"]
+            .as_array()
+            .is_none_or(|followed| followed.is_empty()),
         "{summary}"
     );
 }
@@ -32475,67 +32465,121 @@ open("/flag", "w").close()
     );
 }
 
-/// A guest that removes a caller's covering tmpfs still meets the host's
-/// changes below the host mount it exposes. The outside (an `unshare -Urm`
+/// The guest of [`hermits_covers_are_locked_for_the_guest_as_in_a_rootless_container`]:
+/// six routes by which a process could reach what a mount covers, each
+/// printed with Linux's answer and whether the covered host file is then
+/// in reach (`revealed`) or not (`covered`). `$1` is the covered place,
+/// `$2` a directory to move it to, `$3` the PID of a process in the first
+/// mount namespace (for `nsenter`).
+const COVER_ROUTES_GUEST: &str = r#"
+d=$1; mv=$2; outer=$3
+call() { python3 -c '
+import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+op, args = sys.argv[1], [a.encode() for a in sys.argv[2:]]
+if op == "umount": r = libc.umount2(args[0], 0)
+elif op == "move": r = libc.mount(args[0], args[1], None, 8192, None)
+elif op == "pivot": r = libc.syscall(155, args[0], args[1])
+elif op == "detach": r = libc.umount2(args[0], 2)
+print(0 if r == 0 else ctypes.get_errno(), end="")
+' "$@"; }
+seen() { if [ -e "$1/x/hidden" ]; then echo revealed; else echo covered; fi; }
+echo "r1-umount $(call umount "$d") $(seen "$d")"
+echo "r2-move $(call move "$d" "$mv") $(seen "$d")"
+mkdir -p "$d/old" "$d/nr"
+echo "r3-pivot-onto $(cd "$d" && call pivot . old) $(seen "$d")"
+echo "r4-umount-copy $(unshare -m python3 -c '
+import ctypes, sys, os
+libc = ctypes.CDLL(None, use_errno=True)
+r = libc.umount2(sys.argv[1].encode(), 0)
+print(0 if r == 0 else ctypes.get_errno(), "revealed" if os.path.exists(sys.argv[1] + "/x/hidden") else "covered")
+' "$d")"
+# crun: pivot_root(".", ".") and a lazy detach of the old root, in a copy,
+# while a process keeps its working directory inside the old root.
+echo "r5-pivot-detach $(unshare -m sh -c '
+    d=$1; mount -t tmpfs none "$d/nr" || exit 1
+    sh -c "cd /usr; while [ ! -e /flag ]; do :; done; if [ -e ../${d#/}/x/hidden ]; then echo revealed; else echo covered; fi" &
+    cd "$d/nr" && python3 -c "
+import ctypes
+libc = ctypes.CDLL(None, use_errno=True)
+p = libc.syscall(155, b\".\", b\".\")
+q = libc.umount2(b\".\", 2)
+print(\"pivot=%d detach=%d\" % (p, q), end=\" \", flush=True)
+open(\"/flag\", \"w\").close()
+"
+    wait' sh "$d")"
+# The end of a namespace whose only task kept a descriptor on its root.
+echo "r6-teardown $(unshare -m sh -c 'exec 3< /; exec nsenter -t "$2" -m sh -c "if [ -e /proc/self/fd/3$1/x/hidden ]; then echo revealed; else echo covered; fi"' sh "$d" "$outer")"
+"#;
+
+/// Every mount Hermit places is locked for the guest (lead-449's ruling (A),
+/// 2026-12-08): the guest reaches what a Hermit mount covers by none of the
+/// six routes a process has, and Linux answers each as it answers a
+/// process of a rootless container whose runtime placed that mount before
+/// it entered a nested user namespace. The outside (an `unshare -Urm`
 /// standing in for the host) mounts a tmpfs at `covered` with another at
-/// `covered/x`; the run covers `covered` with its own tmpfs. The guest
-/// unmounts that tmpfs, exposing the host's `covered`, and waits; the
-/// outside unmounts `covered/x` and removes it; the guest then binds
-/// `covered` non-recursively, which Linux refuses while it holds a locked
-/// child and allows once it holds none. The result depends on the host's
-/// timing, so the run stops by name.
+/// `covered/x` holding `hidden`; the run covers `covered` with its own
+/// tmpfs (`--mount`). Natively, a user and mount namespace stands in for
+/// Hermit's container, with the same cover, and a nested user namespace
+/// with a mount namespace copy for the guest's. Both print, per route, the
+/// errno (EINVAL, 22, for each of the first four: the cover is
+/// `MNT_LOCKED`) and that `hidden` stays out of reach: also after crun's
+/// `pivot_root(".", ".")` and lazy detach of the old root (route 5, which
+/// succeeds), from a working directory inside the old root, and after the
+/// end of a namespace, from a descriptor on its root (route 6), since a
+/// locked mount stays attached to its parent.
 #[test]
-fn a_guest_that_uncovers_a_covered_host_mount_still_stops_on_its_host_changes() {
+fn hermits_covers_are_locked_for_the_guest_as_in_a_rootless_container() {
     let _guard = hermit_run_guard();
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let guest = directory.path().join("routes.sh");
+    fs::write(&guest, COVER_ROUTES_GUEST).unwrap();
     let fixture = r#"
-hermit=$1; dir=$2; d=$dir/covered
-mkdir "$d" && mount -t tmpfs none "$d" && mkdir "$d/x" && mount -t tmpfs none "$d/x" \
-    && mkfifo "$dir/ready" "$dir/release" || { echo setup-failed; exit 0; }
-timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z \
-    --mount "type=tmpfs,target=$d" -- /bin/sh -c '
-        umount "$3" && echo uncovered && echo seeded > "$1" && cat "$2" > /dev/null \
-            && mkdir -p /tmp/b && mount --bind "$3" /tmp/b; echo "bind rc=$?"
-    ' guest "$dir/ready" "$dir/release" "$d" > "$dir/out" 2> "$dir/err" &
-run=$!
-if ! timeout 120 cat "$dir/ready" > /dev/null; then
-    kill "$run"; wait "$run"; echo "never-seeded exit=$?"; exit 0
+hermit=$1; dir=$2; guest=$3; mode=$4; d=$dir/covered; mv=$dir/mv
+mkdir -p "$d" "$mv" && mount -t tmpfs none "$d" && mkdir "$d/x" && mount -t tmpfs none "$d/x" \
+    && touch "$d/x/hidden" || { echo setup-failed; exit 0; }
+if [ "$mode" = hermit ]; then
+    timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z --base-env=minimal \
+        --mount "type=tmpfs,target=$d" -- /bin/sh -c '/bin/sh "$1" "$2" "$3" $$' guest \
+        "$guest" "$d" "$mv"
+else
+    unshare --user --map-root-user --mount --propagation private /bin/sh -c '
+        mount -t tmpfs none "$2" && exec unshare --user --map-root-user --mount /bin/sh -c \
+            "/bin/sh \"\$1\" \"\$2\" \"\$3\" \$\$" guest "$1" "$2" "$3"' sh "$guest" "$d" "$mv"
 fi
-umount "$d/x" && rmdir "$d/x" || { echo removal-failed; exit 0; }
-timeout 120 sh -c 'echo released > "$1"' sh "$dir/release" || echo release-timed-out
-wait "$run"
 echo "exit=$?"
 "#;
-    let output = Command::new("unshare")
-        .args([
-            "--user",
-            "--map-root-user",
-            "--mount",
-            "--",
-            "/bin/sh",
-            "-c",
-        ])
-        .arg(fixture)
-        .arg("fixture")
-        .arg(env!("CARGO_BIN_EXE_hermit"))
-        .arg(directory.path())
-        .output()
-        .expect("run the uncovered-mount fixture");
-    let guest_stdout = fs::read_to_string(directory.path().join("out")).unwrap_or_default();
-    let guest_stderr = fs::read_to_string(directory.path().join("err")).unwrap_or_default();
-    assert_eq!(
-        stdout(&output),
-        format!("exit={HERMIT_POLICY_REFUSAL_EXIT}\n"),
-        "fixture: {output:?}\nguest stdout:\n{guest_stdout}\nhermit stderr:\n{guest_stderr}"
-    );
-    assert_eq!(
-        guest_stdout, "uncovered\n",
-        "hermit stderr:\n{guest_stderr}"
-    );
-    assert!(
-        guest_stderr.contains("a bind of it checks the locked children it had"),
-        "the stop names the bind that depends on the host's detach; hermit stderr:\n{guest_stderr}"
-    );
+    let run = |mode: &str| {
+        let output = Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--",
+                "/bin/sh",
+                "-c",
+            ])
+            .arg(fixture)
+            .arg("fixture")
+            .arg(env!("CARGO_BIN_EXE_hermit"))
+            .arg(directory.path())
+            .arg(&guest)
+            .arg(mode)
+            .output()
+            .expect("run the cover-routes fixture");
+        (stdout(&output), stderr(&output))
+    };
+    let expected = "r1-umount 22 covered\n\
+                    r2-move 22 covered\n\
+                    r3-pivot-onto 22 covered\n\
+                    r4-umount-copy 22 covered\n\
+                    r5-pivot-detach pivot=0 detach=0 covered\n\
+                    r6-teardown covered\n\
+                    exit=0\n";
+    let (native, native_err) = run("native");
+    assert_eq!(native, expected, "native stderr:\n{native_err}");
+    let (hermit, hermit_err) = run("hermit");
+    assert_eq!(hermit, expected, "hermit stderr:\n{hermit_err}");
 }
 
 /// The host-`/etc` fixture of the two tests below, run inside an

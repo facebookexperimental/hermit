@@ -982,6 +982,11 @@ fn presented_super_options(fs_type: &[u8], data: &[u8]) -> Vec<u8> {
     out.join(&b","[..])
 }
 
+/// The reason [`GuestMountState::why_a_detach_stops`] gives for a host
+/// detach under a locked mount, which is applied without being followed
+/// (`GuestMountState::covered_by_a_locked_mount`).
+const BENEATH_A_LOCKED_MOUNT: &str = "beneath-a-locked-mount";
+
 /// What the static container table presents for one mount it shows.
 #[derive(Clone, Debug)]
 pub(crate) struct ShownRow {
@@ -1008,6 +1013,10 @@ pub(crate) struct StaticView {
     /// (`MountInfoRootRewrite::raw_mountpoint_prefix`), in `mountinfo`'s
     /// escaped form, longest raw prefix first.
     pub mountpoint_rewrites: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Whether the launch namespace is a copy made for a user namespace
+    /// nested in the container's, every mount of which but its root is
+    /// locked (`ContainerMountTable::mounts_locked`).
+    pub mounts_locked: bool,
 }
 
 impl StaticView {
@@ -1033,9 +1042,15 @@ pub(crate) struct GuestMountState {
     /// The namespace a task without a recorded membership is in: the
     /// launch namespace, once seeded.
     default_ns: Option<nsm::NsId>,
-    /// The user namespace that owns the launch namespace (Hermit's
-    /// container), as a model node.
+    /// The user namespace that owns the launch namespace, as a model node:
+    /// Hermit's container's, or, where the container locks its mounts
+    /// (`StaticView::mounts_locked`), the one nested in it that the guest
+    /// starts in.
     user_ns: Option<nsm::NsId>,
+    /// The user namespace of Hermit's container, which owns the filesystems
+    /// its setup mounted: [`Self::user_ns`] itself, or its parent where the
+    /// container locks its mounts.
+    container_user_ns: Option<nsm::NsId>,
     /// The number the guest is shown for each mount it can see, from the
     /// run's mount-ID pool by classic ID. A model mount with no entry here
     /// is hidden: never rendered. Model IDs themselves never reach the
@@ -1941,6 +1956,12 @@ impl GuestMountState {
         // (an installation's own row, which hermit-cli strips of host-owner
         // options, comes before the copies propagation made of it).
         let mut sb_from_shown: std::collections::BTreeSet<u64> = Default::default();
+        let hidden_devices: std::collections::BTreeSet<u64> = table
+            .mounts
+            .iter()
+            .filter(|m| !shows(m))
+            .map(KernelMount::raw_device)
+            .collect();
         for m in &table.mounts {
             let raw_dev = m.raw_device();
             let row = shown_row(m);
@@ -1977,7 +1998,16 @@ impl GuestMountState {
                 sb_facts.insert(raw_dev, facts);
             }
             sb_owned.entry(raw_dev).or_insert_with(|| {
-                m.unique_id > copies_end && CONTAINER_OWNED_FS.contains(&m.fs_type.as_slice())
+                CONTAINER_OWNED_FS.contains(&m.fs_type.as_slice())
+                    && if view.mounts_locked {
+                        // Every mount of a locked namespace is a copy, so an
+                        // ID no longer tells Hermit's installations from the
+                        // host's: a filesystem Hermit mounted is one that only
+                        // shown rows are on.
+                        shows(m) && !hidden_devices.contains(&raw_dev)
+                    } else {
+                        m.unique_id > copies_end
+                    }
             });
         }
         let user_ns = match self.user_ns {
@@ -1988,19 +2018,41 @@ impl GuestMountState {
                     planned_mounts: VecDeque::new(),
                     planned_minors: VecDeque::new(),
                 };
-                let ns = self
+                let container = self
                     .model
                     .add_namespace(nsm::NsKind::User, None, None, &mut ids);
+                // Where the container locks its mounts, the guest starts in a
+                // user namespace nested in the container's, which owns the
+                // launch namespace (`Container::lock_mounts`).
+                let ns = if view.mounts_locked {
+                    self.model.add_namespace(
+                        nsm::NsKind::User,
+                        Some(container),
+                        Some(container),
+                        &mut ids,
+                    )
+                } else {
+                    container
+                };
+                self.container_user_ns = Some(container);
                 self.user_ns = Some(ns);
                 ns
             }
         };
+        let container_user_ns = self.container_user_ns.unwrap_or(user_ns);
         let rows: Vec<nsm::KernelMount> = table.mounts.iter().map(KernelMount::model_row).collect();
         let by_unique: BTreeMap<u64, &KernelMount> =
             table.mounts.iter().map(|m| (m.unique_id, m)).collect();
         let mut seed_of = |row: &nsm::KernelMount| -> nsm::KernelSeed {
             let m = by_unique[&row.mount_id];
-            let locked = m.unique_id <= copies_end;
+            // In a namespace the container locked, every mount but the
+            // namespace's own root is locked (`lock_mnt_tree`), Hermit's
+            // installations included.
+            let locked = if view.mounts_locked {
+                m.parent_unique_id != m.unique_id
+            } else {
+                m.unique_id <= copies_end
+            };
             nsm::KernelSeed {
                 fs: sb_facts[&row.superblock].clone(),
                 root: shown_row(m).map(|r| r.root.clone()),
@@ -2016,7 +2068,7 @@ impl GuestMountState {
                 } else {
                     nsm::MountLocks::default()
                 },
-                sb_owner: sb_owned[&row.superblock].then_some(user_ns),
+                sb_owner: sb_owned[&row.superblock].then_some(container_user_ns),
                 created: timespec(now),
             }
         };
@@ -2159,6 +2211,7 @@ impl GuestMountState {
                 .filter(|id| self.is_in_subtree(*id, root))
                 .collect();
             match self.why_a_detach_stops(ns, root, &subtree, &operand_mounts, &[]) {
+                Ok(BENEATH_A_LOCKED_MOUNT) => {}
                 Ok(reason) => followed.push((root, reason)),
                 Err((mount, why)) => {
                     decisive = Some((mount, why));
@@ -2224,6 +2277,11 @@ impl GuestMountState {
     /// subtree holds copies a namespace copy made of such hidden host mounts
     /// (`host_copies`) that no later guest call showed, named or consulted
     /// (`untouched-host-copy`): each is exactly as invisible as its original.
+    ///
+    /// A covered subtree under a locked mount ([`BENEATH_A_LOCKED_MOUNT`],
+    /// lead-449's ruling (A), 2026-12-08) is applied without being followed:
+    /// no route of the guest's reaches it (`covered_by_a_locked_mount`), so
+    /// its detach is not host input to the run at all.
     fn why_a_detach_stops(
         &self,
         ns: nsm::NsId,
@@ -2249,6 +2307,9 @@ impl GuestMountState {
             ));
         }
         if !self.location_reachable(ns, root) {
+            if self.covered_by_a_locked_mount(ns, root) {
+                return Ok(BENEATH_A_LOCKED_MOUNT);
+            }
             return Ok("covered");
         }
         let mut reason = "untouched-host-original";
@@ -2387,6 +2448,54 @@ impl GuestMountState {
         true
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-locked-covers): a host detach below a
+    // locked cover is applied without being counted as followed host input.
+    /// Whether a locked mount covers the location of `mount` in `ns`: walking
+    /// up from it to the namespace's root as [`Self::location_reachable`]
+    /// does, some step's location is covered by a sibling locked to its
+    /// parent (`MountLocks::to_parent`, `MNT_LOCKED`). The guest can neither
+    /// unmount, move nor `pivot_root` onto such a mount (EINVAL), and neither
+    /// a lazy unmount of an ancestor nor the end of the namespace detaches it
+    /// from its parent (`disconnect_mount`, `lock_mnt_tree`), so no lookup of
+    /// the guest's reaches the location again, from any root, working
+    /// directory or descriptor: what the host does below it the guest cannot
+    /// observe. Every mount Hermit placed is locked where the container locks
+    /// its mounts (`StaticView::mounts_locked`), and copies of a mount keep
+    /// its lock (`clone_mnt`), except the top of a bind.
+    fn covered_by_a_locked_mount(&self, ns: nsm::NsId, mount: nsm::MountId) -> bool {
+        let covers = |above: &[u8], below: &[u8]| {
+            above.is_empty()
+                || below == above
+                || below
+                    .strip_prefix(above)
+                    .is_some_and(|rest| rest.first() == Some(&b'/'))
+        };
+        let mut at = mount;
+        for _ in 0..=self.model.mounts_in(ns).len() {
+            let Some(m) = self.model.mount(at) else {
+                return false;
+            };
+            if m.parent == at {
+                return false;
+            }
+            let locked_cover = self.model.children(m.parent).into_iter().any(|sibling| {
+                sibling != at
+                    && self.model.mount(sibling).is_some_and(|s| {
+                        s.state == nsm::MountState::Visible
+                            && s.locks.to_parent
+                            && covers(&s.mountpoint_in_parent, &m.mountpoint_in_parent)
+                            && (s.mountpoint_in_parent != m.mountpoint_in_parent || s.seq > m.seq)
+                    })
+            });
+            if locked_cover {
+                return true;
+            }
+            at = m.parent;
+        }
+        false
+    }
+
     /// Hidden mounts the host detached while the call was performed, between
     /// the reading before it and the reading back after it (review W36),
     /// followed as `reconcile` follows them between calls: a vanished
@@ -2439,7 +2548,9 @@ impl GuestMountState {
             if let Ok(reason) = self.why_a_detach_stops(ns, *id, &subtree, &no_operands, &consulted)
             {
                 roots.push(*id);
-                followed.push((*id, reason));
+                if reason != BENEATH_A_LOCKED_MOUNT {
+                    followed.push((*id, reason));
+                }
             }
         }
         if roots.is_empty() {
@@ -3867,6 +3978,7 @@ mod tests {
             shown: Some(shown),
             device_rewrites: BTreeMap::new(),
             mountpoint_rewrites: Vec::new(),
+            mounts_locked: false,
         };
         let presentation = DetPresentation { memory: 1 << 30 };
         let task = DetTid::from_raw(3);
@@ -4596,6 +4708,7 @@ mod tests {
             shown: Some(shown),
             device_rewrites: BTreeMap::new(),
             mountpoint_rewrites: Vec::new(),
+            mounts_locked: false,
         }
     }
 
@@ -4963,6 +5076,7 @@ mod tests {
             shown: Some(shown),
             device_rewrites: BTreeMap::new(),
             mountpoint_rewrites: Vec::new(),
+            mounts_locked: false,
         };
         let presentation = DetPresentation { memory: 1 << 30 };
         let task = DetTid::from_raw(3);
@@ -5309,6 +5423,75 @@ mod tests {
     /// the changed place reachable. A locked mount's umount is refused with
     /// EINVAL for its lock, which the model infers and the kernel confirms
     /// (C2).
+    /// Ruling (A): where the container locks its mounts
+    /// (`StaticView::mounts_locked`), the model seeds every mount but the
+    /// namespace's root as locked, Hermit's `/run` (107) over the host's
+    /// `/run` (101) included, and a host detach below it (the user's runtime
+    /// directory, 102) is applied without being followed: no route of the
+    /// guest's reaches it. Unlocked, the same detach is followed, `covered`.
+    #[test]
+    fn a_host_detach_below_a_locked_cover_is_applied_without_being_followed() {
+        let table = |without: &[u64]| KernelTable {
+            ns_id: 77,
+            mounts: [
+                km(100, 99, 10, "/", 1),
+                km(101, 100, 11, "/run", 2),
+                km(102, 101, 12, "/run/user/7", 3),
+                km(107, 101, 17, "/run", 8),
+            ]
+            .into_iter()
+            .filter(|m| !without.contains(&m.unique_id))
+            .collect(),
+        };
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let task = DetTid::from_raw(3);
+        let followed_after_detach = |mounts_locked: bool| {
+            let view = StaticView {
+                mounts_locked,
+                ..shown_view(&[10, 17])
+            };
+            let mut state = GuestMountState::default();
+            let mut handle = |rpc: MountRpc| {
+                state.handle(
+                    task,
+                    rpc,
+                    &mut Pool(100),
+                    &mut Devs(0),
+                    &view,
+                    &presentation,
+                )
+            };
+            assert_eq!(
+                handle(MountRpc::Seed {
+                    table: table(&[]),
+                    now: (0, 0),
+                }),
+                MountReply::Seeded
+            );
+            handle(MountRpc::Prepare {
+                kernel_ns: 77,
+                cap_sys_admin: true,
+            });
+            assert_eq!(
+                handle(MountRpc::Reconcile {
+                    table: table(&[102]),
+                    operands: Vec::new(),
+                }),
+                MountReply::Seeded
+            );
+            state.followed_host_mounts()
+        };
+        assert_eq!(followed_after_detach(true), Vec::new());
+        assert_eq!(
+            followed_after_detach(false),
+            vec![detcore_model::summary::FollowedHostMount {
+                kernel_id: 102,
+                mount_point: "/run/user/7".to_owned(),
+                reason: "covered".to_owned(),
+            }]
+        );
+    }
+
     #[test]
     fn a_host_detach_stops_wherever_a_guest_result_can_observe_it() {
         // 101 is the host's /run, 102 a user's runtime directory under it,
@@ -6212,6 +6395,7 @@ mod tests {
             shown: None,
             device_rewrites: BTreeMap::new(),
             mountpoint_rewrites: Vec::new(),
+            mounts_locked: false,
         };
         let presentation = DetPresentation { memory: 1 << 30 };
         let task = DetTid::from_raw(3);
