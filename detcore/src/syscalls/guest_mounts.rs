@@ -923,7 +923,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Transition {
         // The parent's namespace, seeded or checked as before any call; a
         // clone leaves it as it was.
-        if let Err(outcome) = self.prepare_transition(guest, scratch, op).await {
+        if let Err(outcome) = self.prepare_transition(guest, scratch, op, &[]).await {
             return outcome;
         }
         let child_ns = match self.mount_ns_id_of(guest, scratch, child_tid).await {
@@ -1062,6 +1062,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         scratch: &Scratch,
         op: &MountOp,
+        facts: &[Result<WireFact, i32>],
     ) -> Result<Option<u64>, Transition> {
         let kernel_ns = match self.kernel_ns_id(guest, scratch).await {
             Ok(id) => id,
@@ -1091,7 +1092,19 @@ impl<T: RecordOrReplay> Detcore<T> {
                     Ok(table) => table,
                     Err(failure) => return Err(failure.before_perform()),
                 };
-                match crate::tool_global::guest_mounts(guest, MountRpc::Reconcile { table }).await {
+                // The operands were identified before this reading: a call
+                // whose operand the host detached in between depends on it.
+                let operands = facts
+                    .iter()
+                    .flatten()
+                    .map(|fact| fact.kernel_mount_id)
+                    .collect();
+                match crate::tool_global::guest_mounts(
+                    guest,
+                    MountRpc::Reconcile { table, operands },
+                )
+                .await
+                {
                     MountReply::Seeded => {}
                     MountReply::Diverged { detail } => {
                         return Err(Transition::Diverged("reconcile", detail));
@@ -1154,7 +1167,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         // Seed the caller's namespace from the kernel at its first
         // transition (step C), or check the model against a fresh reading.
-        let list_from = match self.prepare_transition(guest, scratch, op).await {
+        let list_from = match self.prepare_transition(guest, scratch, op, &facts).await {
             Ok(list_from) => list_from,
             Err(outcome) => return outcome,
         };

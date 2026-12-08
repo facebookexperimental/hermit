@@ -469,11 +469,15 @@ pub enum MountRpc {
     /// Appended last, so the earlier variants keep their wire tags. A reading of the caller's namespace taken before a call, outside
     /// any transition: mounts the host detached meanwhile (a removed mount
     /// point detaches its mounts in every namespace, `detach_mounts`) are
-    /// applied to the model if the guest is never shown them, and stop the
-    /// run by name otherwise.
+    /// applied to the model as host input, and what they change is marked
+    /// (`GuestMountState::host_changed`); a call whose result depends on
+    /// it stops the run by name.
     Reconcile {
         /// The reading.
         table: KernelTable,
+        /// The kernel mount IDs the call's operands resolved on, identified
+        /// before this reading: a call whose operand vanished depends on it.
+        operands: Vec<u64>,
     },
     /// Appended last. Draw `count` numbers from the run's one sequence of
     /// names for overlayfs temporary files, passing over every number in
@@ -852,6 +856,13 @@ pub(crate) struct GuestMountState {
     /// child, and that child's own children, here, with their mount-family
     /// calls refused by name.
     pending_clones: std::collections::BTreeSet<nsm::TaskKey>,
+    /// Mounts whose child set a host detach changed (the parents of the
+    /// subtrees the host detached, and the copies a guest call made of such
+    /// a mount): a non-lazy umount of one that is not locked is busy with the
+    /// vanished child in one run and not in another, and a non-recursive
+    /// bind of one checks the locked children it had. A call whose result
+    /// depends on one stops the run by name (`depends_on_host_change`).
+    host_changed: std::collections::BTreeSet<nsm::MountId>,
     /// The static view's mount-point prefix rewrites
     /// (`StaticView::mountpoint_rewrites`), kept from the first seed.
     mountpoint_rewrites: Vec<(Vec<u8>, Vec<u8>)>,
@@ -1020,7 +1031,7 @@ impl GuestMountState {
                     Err(detail) => MountReply::Diverged { detail },
                 }
             }
-            MountRpc::Reconcile { table } => self.reconcile(task, &table),
+            MountRpc::Reconcile { table, operands } => self.reconcile(task, &table, &operands),
             MountRpc::Decide { op, facts } => self.decide(task, &op, &facts, presentation),
             MountRpc::Commit {
                 op,
@@ -1382,7 +1393,7 @@ impl GuestMountState {
     /// the guest is shown is a guest-visible change the host made: the run
     /// stops by name. The reading must otherwise agree with the model
     /// (`Model::detach_vanished`).
-    fn reconcile(&mut self, task: DetTid, table: &KernelTable) -> MountReply {
+    fn reconcile(&mut self, task: DetTid, table: &KernelTable, operands: &[u64]) -> MountReply {
         let Some(ns) = self.ns_of(task) else {
             return MountReply::Diverged {
                 detail: "the caller's mount namespace is not modeled".to_owned(),
@@ -1399,7 +1410,8 @@ impl GuestMountState {
             };
         }
         let rows: Vec<nsm::KernelMount> = table.mounts.iter().map(KernelMount::model_row).collect();
-        // Check first, on a copy, that every vanished mount is hidden.
+        // Which mounts vanished, found on a copy: the reading must fit a
+        // detach of whole subtrees (`detach_vanished`).
         let mut probe = self.model.clone();
         let detached = match probe.detach_vanished(ns, &rows) {
             Ok(detached) => detached,
@@ -1412,67 +1424,259 @@ impl GuestMountState {
         if detached.is_empty() {
             return MountReply::Seeded;
         }
-        // A vanished hidden mount still decides guest-visible results when
-        // the guest made it (a copy or bind: an umount of its parent is busy
-        // with it), when its parent is a mount the guest is shown (an umount
-        // of that parent is busy with it), or when a guest call named it or
-        // consulted it. Following the kernel there would let two runs give
-        // different results with only a warning between them, so the run
-        // stops by name. Only an untouched original under a hidden parent is
-        // left to the warning below.
-        if let Some(decisive) = detached.iter().find(|id| {
-            let parent = self.model.mount(**id).map(|m| m.parent);
-            !self.presented.contains_key(id)
-                && (!self.seeded.contains(id)
-                    || parent.is_some_and(|p| p != **id && self.presented.contains_key(&p))
-                    || self.touched.contains(id))
-        }) {
+        // The host detached mounts outside the guest's calls. That is host
+        // input, as a host file change is: the model follows it, and marks
+        // what it changed. It stops the run by name only where a result
+        // depends on it now: a mount the guest is shown (its mountinfo row
+        // vanished), or one an operand of the call about to be decided
+        // resolved on (identified before this reading). A later call that
+        // depends on the change stops then (`depends_on_host_change`).
+        let operand_mounts: std::collections::BTreeSet<nsm::MountId> = operands
+            .iter()
+            .filter_map(|k| self.model.mount_by_kernel(*k))
+            .collect();
+        if let Some(decisive) = detached
+            .iter()
+            .find(|id| self.presented.contains_key(id) || operand_mounts.contains(id))
+        {
             let path = self
                 .model
                 .visible_path(*decisive)
                 .map(|p| String::from_utf8_lossy(&p).into_owned())
                 .unwrap_or_default();
-            return MountReply::Diverged {
-                detail: format!(
-                    "a hidden mount at {} vanished outside any of the guest's mount calls (a \
-                     removed mount point detaches its mounts in every namespace), and the guest's \
-                     results depend on it: {}; results that consult it could differ between runs",
-                    String::from_utf8_lossy(&self.presented_mount_point(path.as_bytes())),
-                    if !self.seeded.contains(decisive) {
-                        "a guest call created it"
-                    } else if self.touched.contains(decisive) {
-                        "a guest call named or consulted it"
-                    } else {
-                        "its parent is a mount the guest is shown"
-                    }
-                ),
+            let why = if self.presented.contains_key(decisive) {
+                "the guest is shown it, so its mount table changed"
+            } else {
+                "an operand of the guest's call resolved on it"
             };
-        }
-        if let Some(shown) = detached.iter().find(|id| self.presented.contains_key(id)) {
-            let path = self
-                .model
-                .visible_path(*shown)
-                .map(|p| String::from_utf8_lossy(&p).into_owned())
-                .unwrap_or_default();
             return MountReply::Diverged {
                 detail: format!(
-                    "a mount the guest is shown ({}) vanished outside any of its mount calls: a \
-                     removed mount point detaches its mounts in every namespace, so a host input \
-                     changed during the run",
+                    "a mount at {} vanished outside any of the guest's mount calls (a removed \
+                     mount point detaches its mounts in every namespace), and {why}; results that \
+                     consult it could differ between runs",
                     String::from_utf8_lossy(&self.presented_mount_point(path.as_bytes()))
                 ),
             };
         }
+        let parents = host_detach_parents(&probe, &detached);
+        self.host_changed.extend(parents);
         self.model = probe;
         // Host facts only, and never a compared line: which host mounts
         // vanished depends on the host.
         tracing::warn!(
             "[mounts] the host detached {} hidden mount(s) from model namespace {} (a removed \
-             mount point detaches its mounts in every namespace)",
+             mount point detaches its mounts in every namespace); calls that depend on them stop \
+             by name",
             detached.len(),
             ns.0
         );
         MountReply::Seeded
+    }
+
+    /// Hidden mounts the host detached while the call was performed, between
+    /// the reading before it and the reading back after it (review W36),
+    /// followed as `reconcile` follows them between calls: a vanished
+    /// subtree that the call did not consult and that holds no mount the
+    /// guest is shown is detached in the model, and its parent marked as
+    /// host-changed, before the call is committed. Any other vanished mount,
+    /// the call's own victims among them, is left to the commit's check
+    /// against the reading back, which stops the run by name if the call
+    /// cannot explain it.
+    fn follow_detaches_during_call(
+        &mut self,
+        ns: nsm::NsId,
+        table: &KernelTable,
+        facts: &[Result<WireFact, i32>],
+    ) -> Result<(), String> {
+        let listed: std::collections::BTreeSet<u64> =
+            table.mounts.iter().map(|m| m.unique_id).collect();
+        let vanished: std::collections::BTreeSet<nsm::MountId> = self
+            .model
+            .mounts_in(ns)
+            .into_iter()
+            .filter(|m| m.state == nsm::MountState::Visible)
+            .filter(|m| m.kernel_id.is_some_and(|k| !listed.contains(&k)))
+            .map(|m| m.id)
+            .collect();
+        if vanished.is_empty() {
+            return Ok(());
+        }
+        let consulted = self.consulted_by(facts);
+        let mut roots = Vec::new();
+        for id in &vanished {
+            let parent = self.model.mount(*id).map_or(*id, |m| m.parent);
+            if parent != *id && vanished.contains(&parent) {
+                continue;
+            }
+            let mut subtree = vec![*id];
+            let mut at = 0;
+            while at < subtree.len() {
+                subtree.extend(self.model.children(subtree[at]));
+                at += 1;
+            }
+            if subtree.iter().all(|m| {
+                vanished.contains(m) && !consulted.contains(m) && !self.presented.contains_key(m)
+            }) {
+                roots.push(*id);
+            }
+        }
+        if roots.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<nsm::KernelMount> = table.mounts.iter().map(KernelMount::model_row).collect();
+        let detached = self
+            .model
+            .detach_vanished_during_call(ns, &roots, &rows)
+            .map_err(|divergence| divergence.detail)?;
+        let parents = host_detach_parents(&self.model, &detached);
+        self.host_changed.extend(parents);
+        // Host facts only, and never a compared line.
+        tracing::warn!(
+            "[mounts] the host detached {} hidden mount(s) from model namespace {} during a call \
+             (a removed mount point detaches its mounts in every namespace)",
+            detached.len(),
+            ns.0
+        );
+        Ok(())
+    }
+
+    /// The mounts a call with operands `facts` consults: the mounts its
+    /// operands resolved on, the mounts stacked on them, their parents and
+    /// their children.
+    fn consulted_by(
+        &self,
+        facts: &[Result<WireFact, i32>],
+    ) -> std::collections::BTreeSet<nsm::MountId> {
+        let mut out = std::collections::BTreeSet::new();
+        for fact in facts.iter().flatten() {
+            let Some(mut id) = self.model.mount_by_kernel(fact.kernel_mount_id) else {
+                continue;
+            };
+            loop {
+                out.insert(id);
+                if let Some(parent) = self.model.mount(id).map(|m| m.parent) {
+                    out.insert(parent);
+                }
+                let children = self.model.children(id);
+                out.extend(children.iter().copied());
+                match children.into_iter().find(|c| {
+                    self.model
+                        .mount(*c)
+                        .is_some_and(|m| m.mountpoint_in_parent.is_empty())
+                }) {
+                    Some(above) => id = above,
+                    None => break,
+                }
+            }
+        }
+        out
+    }
+
+    /// Why the call `op`, whose operands resolved as `facts`, depends on a
+    /// host change the model followed (`host_changed`), if it does. A host
+    /// detach changes one thing about the mounts that remain: the child set
+    /// of the detached subtree's parent (and of the copies a call made of
+    /// it). The calls whose admission or result reads a child set, and so
+    /// stop here, are:
+    /// - a non-lazy umount of a host-changed mount that is not locked:
+    ///   `do_umount`'s busy check (`propagate_mount_busy`) counts its
+    ///   children;
+    /// - a non-recursive bind of a host-changed mount: `has_locked_children`;
+    /// - a move of a host-changed mount or of an ancestor of one:
+    ///   `do_move_mount` refuses a tree holding an unbindable mount under a
+    ///   shared parent (`tree_contains_unbindable`).
+    ///
+    /// Calls that do not stop, with the kernel rule that makes their answer
+    /// the same either way:
+    /// - a non-lazy umount of a locked mount: `can_umount` returns EINVAL for
+    ///   MNT_LOCKED before `do_umount` looks at children (mounts copied into
+    ///   the container, which has its own user namespace, are locked, and so
+    ///   are their copies; only a bind's root is not);
+    /// - a lazy umount: MNT_DETACH skips the busy check, and the mounts it
+    ///   removes beyond the guest's shown ones are hidden (never rendered;
+    ///   the compared summary counts shown mounts only);
+    /// - a recursive bind (`copy_tree` reads no child set for its answer;
+    ///   its copies of a host-changed mount are host-changed in turn), a
+    ///   new mount or a remount on a host-changed mount, and a propagation
+    ///   change: none reads the children for its answer, and what they do
+    ///   to hidden mounts is never rendered.
+    fn depends_on_host_change(
+        &self,
+        op: &MountOp,
+        facts: &[Result<WireFact, i32>],
+    ) -> Option<String> {
+        let changed = |fact: Option<&Result<WireFact, i32>>| -> Option<nsm::MountId> {
+            let fact = fact?.as_ref().ok()?;
+            let mount = self.model.mount_by_kernel(fact.kernel_mount_id)?;
+            // `umount2` steps onto the topmost mount stacked on a mount root
+            // (LOOKUP_MOUNTPOINT); any of the stack can be the one.
+            let mut stack = vec![mount];
+            while let Some(above) = self
+                .model
+                .children(*stack.last().expect("non-empty"))
+                .into_iter()
+                .find(|c| {
+                    self.model
+                        .mount(*c)
+                        .is_some_and(|m| m.mountpoint_in_parent.is_empty())
+                })
+            {
+                stack.push(above);
+            }
+            stack.into_iter().find(|m| self.host_changed.contains(m))
+        };
+        let (mount, what) = match op {
+            MountOp::Umount { flags, .. } if flags & nsm::MNT_DETACH == 0 => {
+                let mount = changed(facts.first())?;
+                if self.model.mount(mount).is_some_and(|m| m.locks.to_parent) {
+                    return None;
+                }
+                (
+                    mount,
+                    "an umount of it is busy with the child in one run and not in another",
+                )
+            }
+            MountOp::Mount { flags, .. }
+                if flags & nsm::MS_BIND != 0
+                    && flags & (nsm::MS_REC | nsm::MS_REMOUNT | nsm::MS_MOVE) == 0 =>
+            {
+                let mount = changed(facts.first())?;
+                (mount, "a bind of it checks the locked children it had")
+            }
+            MountOp::Mount { flags, .. } if flags & nsm::MS_MOVE != 0 => {
+                let fact = facts.first()?.as_ref().ok()?;
+                let moved = self.model.mount_by_kernel(fact.kernel_mount_id)?;
+                // The moved tree holds a host-changed mount: the moved mount
+                // itself, or a descendant of it.
+                let mount = self.host_changed.iter().copied().find(|changed| {
+                    let mut at = *changed;
+                    loop {
+                        if at == moved {
+                            return true;
+                        }
+                        match self.model.mount(at).map(|m| m.parent) {
+                            Some(parent) if parent != at => at = parent,
+                            _ => return false,
+                        }
+                    }
+                })?;
+                (
+                    mount,
+                    "a move of the tree holding it checks that tree for unbindable mounts",
+                )
+            }
+            _ => return None,
+        };
+        let path = self
+            .model
+            .visible_path(mount)
+            .map(|p| String::from_utf8_lossy(&p).into_owned())
+            .unwrap_or_default();
+        Some(format!(
+            "the host detached a mount below {} outside any of the guest's mount calls, and the \
+             call depends on it: {what}; results could differ between runs",
+            String::from_utf8_lossy(&self.presented_mount_point(path.as_bytes()))
+        ))
     }
 
     /// Record the mounts a guest call's operands resolved on, with their
@@ -1643,6 +1847,9 @@ impl GuestMountState {
             Err(detail) => return MountReply::Diverged { detail },
         };
         self.note_touched(facts);
+        if let Some(detail) = self.depends_on_host_change(op, facts) {
+            return MountReply::Diverged { detail };
+        }
         match self
             .model
             .admit_with_presentation(&caller, &request, &lookups, presentation)
@@ -1723,6 +1930,12 @@ impl GuestMountState {
                     );
                 }
             }
+        }
+        if !new_ns
+            && !outcome.table.mounts.is_empty()
+            && let Err(detail) = self.follow_detaches_during_call(ns, &outcome.table, facts)
+        {
+            return diverged(detail);
         }
         let Some(caller) = self.caller(task, ns) else {
             return diverged("the caller's mount namespace has no root".to_owned());
@@ -1850,6 +2063,11 @@ impl GuestMountState {
                     }),
                 _ => None,
             };
+            // A copy of a mount whose child set the host changed holds the
+            // copies of what was left: it is host-changed as well.
+            if original.is_some_and(|o| self.host_changed.contains(&o)) {
+                self.host_changed.insert(*created);
+            }
             let hidden = original.is_some_and(|o| !self.presented.contains_key(&o));
             if hidden {
                 continue;
@@ -2135,6 +2353,18 @@ fn renumber_peer_groups(tail: &[u8], groups: &mut BTreeMap<u64, u64>) -> Vec<u8>
         out.extend_from_slice(token);
     }
     out
+}
+
+/// The mounts whose child set the detach of `detached` (roots first, as
+/// `model` now holds them) changed: the parent of each detached subtree.
+fn host_detach_parents(model: &nsm::Model, detached: &[nsm::MountId]) -> Vec<nsm::MountId> {
+    let gone: std::collections::BTreeSet<nsm::MountId> = detached.iter().copied().collect();
+    detached
+        .iter()
+        .filter_map(|id| model.mount(*id).map(|m| (*id, m.parent)))
+        .filter(|(id, parent)| parent != id && !gone.contains(parent))
+        .map(|(_, parent)| parent)
+        .collect()
 }
 
 fn nsm_join(base: &[u8], rel: &[u8]) -> Vec<u8> {
@@ -2707,7 +2937,13 @@ mod tests {
             [b"/".to_vec(), b"/data".to_vec(), b"/data/x".to_vec()]
         );
         assert_eq!(
-            handle(&mut state, MountRpc::Reconcile { table: below_jail }),
+            handle(
+                &mut state,
+                MountRpc::Reconcile {
+                    table: below_jail,
+                    operands: Vec::new(),
+                }
+            ),
             MountReply::Seeded
         );
         // A root taken before the model held the namespace is unplaced.
@@ -2732,11 +2968,17 @@ mod tests {
         }
     }
 
-    /// A hidden mount the host detached is left to a warning only when it is
-    /// an untouched original under a hidden parent; one under a shown parent
-    /// (an umount of the parent would be busy with it) stops the run by name.
+    /// The A4 rule as reworked (third review seat, finding 3): a host detach
+    /// is host input. A hidden mount that vanished is followed, with no stop
+    /// and nothing the guest sees changing, whatever its parent; its parent
+    /// is marked host-changed. A later umount of that parent, a host copy
+    /// and so locked, is refused with EINVAL before Linux looks at children
+    /// (`can_umount`), so its answer is the same either way and the run goes
+    /// on. A mount the guest is shown that vanished, or one the call's own
+    /// operand resolved on (identified before the reading), stops the run by
+    /// name.
     #[test]
-    fn a_vanished_hidden_mount_stops_the_run_when_results_depend_on_it() {
+    fn a_host_detach_is_followed_and_stops_only_what_depends_on_it() {
         let table = |without: &[u64]| KernelTable {
             ns_id: 77,
             mounts: [
@@ -2750,75 +2992,284 @@ mod tests {
             .filter(|m| !without.contains(&m.unique_id))
             .collect(),
         };
-        let mut shown = BTreeMap::new();
-        for classic in [10, 11] {
-            shown.insert(
-                classic,
-                ShownRow {
-                    root: b"/".to_vec(),
-                    fstype: b"btrfs".to_vec(),
-                    source: b"none".to_vec(),
-                    super_options: b"rw".to_vec(),
-                },
-            );
-        }
-        let view = StaticView {
-            shown: Some(shown),
-            device_rewrites: BTreeMap::new(),
-            mountpoint_rewrites: Vec::new(),
-        };
+        let view = shown_view(&[10, 11]);
         let presentation = DetPresentation { memory: 1 << 30 };
         let task = DetTid::from_raw(3);
-        let seeded = || {
-            let mut state = GuestMountState::default();
-            let reply = state.handle(
+        let handle = |state: &mut GuestMountState, rpc: MountRpc| {
+            state.handle(
                 task,
-                MountRpc::Seed {
-                    table: table(&[]),
-                    now: (0, 0),
-                },
-                &mut Pool(0),
+                rpc,
+                &mut Pool(100),
                 &mut Devs(0),
                 &view,
                 &presentation,
+            )
+        };
+        let seeded = || {
+            let mut state = GuestMountState::default();
+            assert_eq!(
+                handle(
+                    &mut state,
+                    MountRpc::Seed {
+                        table: table(&[]),
+                        now: (0, 0),
+                    }
+                ),
+                MountReply::Seeded
             );
-            assert_eq!(reply, MountReply::Seeded);
+            handle(
+                &mut state,
+                MountRpc::Prepare {
+                    kernel_ns: 77,
+                    cap_sys_admin: true,
+                },
+            );
             state
         };
-        // An untouched hidden original under a hidden parent: followed.
-        let mut state = seeded();
-        let reply = state.handle(
-            task,
-            MountRpc::Reconcile {
-                table: table(&[104]),
+        let reconcile = |state: &mut GuestMountState, without: &[u64], operands: Vec<u64>| {
+            handle(
+                state,
+                MountRpc::Reconcile {
+                    table: table(without),
+                    operands,
+                },
+            )
+        };
+        let umount = |kernel: u64, target: &str| MountRpc::Decide {
+            op: MountOp::Umount {
+                target: target.as_bytes().to_vec(),
+                flags: 0,
             },
-            &mut Pool(100),
-            &mut Devs(0),
-            &view,
-            &presentation,
-        );
-        assert_eq!(reply, MountReply::Seeded);
-        // A hidden mount under a shown parent: a stop by name.
+            facts: vec![Ok(WireFact {
+                kernel_mount_id: kernel,
+                path: b"/".to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: true,
+                final_is_symlink: false,
+            })],
+        };
+        // (a) Unrelated hidden detaches, under a hidden and under a shown
+        // parent: followed, no stop; the model no longer holds them.
         let mut state = seeded();
-        let reply = state.handle(
-            task,
-            MountRpc::Reconcile {
-                table: table(&[102]),
-            },
-            &mut Pool(100),
-            &mut Devs(0),
-            &view,
-            &presentation,
+        assert_eq!(
+            reconcile(&mut state, &[104], Vec::new()),
+            MountReply::Seeded
         );
-        match reply {
+        assert_eq!(
+            reconcile(&mut state, &[102, 104], Vec::new()),
+            MountReply::Seeded
+        );
+        let gone = state.model.mount_by_kernel(104).expect("held");
+        assert!(state.model.visible_path(gone).is_none());
+        // The guest then unmounts the hidden parent: EINVAL (locked), the
+        // same answer as with the child there; no stop.
+        match handle(&mut state, umount(103, "/data")) {
+            MountReply::Refuse {
+                errno: libc::EINVAL,
+                unsupported: false,
+                ..
+            } => {}
+            other => panic!("expected Linux's EINVAL for a locked mount, got {other:?}"),
+        }
+        // (c) The call's own operand vanished between its identification and
+        // the reading: a stop by name.
+        let mut state = seeded();
+        match reconcile(&mut state, &[104], vec![104]) {
             MountReply::Diverged { detail } => {
-                assert!(detail.contains("/run/user/7"), "{detail}");
-                assert!(
-                    detail.contains("parent is a mount the guest is shown"),
-                    "{detail}"
-                );
+                assert!(detail.contains("/data/x"), "{detail}");
+                assert!(detail.contains("operand"), "{detail}");
             }
             other => panic!("not stopped: {other:?}"),
+        }
+        // A mount the guest is shown vanished: a stop by name.
+        let mut state = seeded();
+        match reconcile(&mut state, &[101, 102], Vec::new()) {
+            MountReply::Diverged { detail } => {
+                assert!(detail.contains("shown"), "{detail}");
+            }
+            other => panic!("not stopped: {other:?}"),
+        }
+    }
+
+    /// The A4 rule's stop (third review seat, finding 3, case b): a guest's
+    /// recursive bind of `/sys` holds an unlocked root (only a bind's root is
+    /// unlocked) over a copy of a hidden host submount. The host detaches the
+    /// submount (in every namespace, so the copy too). A non-lazy umount of
+    /// the bind's root is then busy in one run and not in another: a stop by
+    /// name. The same umount of the locked original is EINVAL either way,
+    /// and a lazy umount does not look at children: neither stops.
+    #[test]
+    fn an_umount_that_a_host_detach_decides_stops_the_run_by_name() {
+        let mut sys = km(101, 100, 11, "/sys", 2);
+        sys.fs_type = b"sysfs".to_vec();
+        let mut security = km(102, 101, 12, "/sys/kernel/security", 3);
+        security.fs_type = b"securityfs".to_vec();
+        let before = vec![km(100, 99, 10, "/", 1), sys.clone(), security.clone()];
+        let view = shown_view(&[10, 11]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let task = DetTid::from_raw(3);
+        let handle = |state: &mut GuestMountState, rpc: MountRpc| {
+            state.handle(
+                task,
+                rpc,
+                &mut Pool(100),
+                &mut Devs(100),
+                &view,
+                &presentation,
+            )
+        };
+        let mut state = GuestMountState::default();
+        assert_eq!(
+            handle(
+                &mut state,
+                MountRpc::Seed {
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: before.clone(),
+                    },
+                    now: (0, 0),
+                }
+            ),
+            MountReply::Seeded
+        );
+        handle(
+            &mut state,
+            MountRpc::Prepare {
+                kernel_ns: 77,
+                cap_sys_admin: true,
+            },
+        );
+        let mut sys_copy = km(103, 100, 13, "/mnt/sys", 2);
+        sys_copy.fs_type = b"sysfs".to_vec();
+        let mut security_copy = km(104, 103, 14, "/mnt/sys/kernel/security", 3);
+        security_copy.fs_type = b"securityfs".to_vec();
+        let mut after = before.clone();
+        after.extend([sys_copy.clone(), security_copy]);
+        let reply = handle(
+            &mut state,
+            MountRpc::Commit {
+                op: MountOp::Mount {
+                    source: Some(b"/sys".to_vec()),
+                    target: b"/mnt/sys".to_vec(),
+                    fstype: None,
+                    flags: nsm::MS_BIND | nsm::MS_REC,
+                    data: None,
+                },
+                facts: vec![
+                    Ok(WireFact {
+                        kernel_mount_id: 101,
+                        path: b"/".to_vec(),
+                        file_type: WireFileType::Directory,
+                        is_mount_root: true,
+                        final_is_symlink: false,
+                    }),
+                    Ok(WireFact {
+                        kernel_mount_id: 100,
+                        path: b"/mnt/sys".to_vec(),
+                        file_type: WireFileType::Directory,
+                        is_mount_root: false,
+                        final_is_symlink: false,
+                    }),
+                ],
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: after,
+                    },
+                },
+                now: (0, 0),
+            },
+        );
+        assert!(
+            matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+            "{reply:?}"
+        );
+        // The host removes the submount's mount point: both copies vanish.
+        let mut without = before;
+        without.retain(|m| m.unique_id != 102);
+        without.push(sys_copy);
+        assert_eq!(
+            handle(
+                &mut state,
+                MountRpc::Reconcile {
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: without,
+                    },
+                    operands: Vec::new(),
+                }
+            ),
+            MountReply::Seeded
+        );
+        let umount = |kernel: u64, target: &str, flags: u64| MountRpc::Decide {
+            op: MountOp::Umount {
+                target: target.as_bytes().to_vec(),
+                flags,
+            },
+            facts: vec![Ok(WireFact {
+                kernel_mount_id: kernel,
+                path: b"/".to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: true,
+                final_is_symlink: false,
+            })],
+        };
+        match handle(&mut state, umount(103, "/mnt/sys", 0)) {
+            MountReply::Diverged { detail } => {
+                assert!(detail.contains("/mnt/sys"), "{detail}");
+                assert!(detail.contains("busy"), "{detail}");
+            }
+            other => panic!("not stopped: {other:?}"),
+        }
+        match handle(&mut state, umount(101, "/sys", 0)) {
+            MountReply::Refuse {
+                errno: libc::EINVAL,
+                ..
+            } => {}
+            other => panic!("expected EINVAL for the locked original, got {other:?}"),
+        }
+        match handle(&mut state, umount(103, "/mnt/sys", nsm::MNT_DETACH)) {
+            MountReply::Admit { .. } => {}
+            other => panic!("a lazy umount should be admitted, got {other:?}"),
+        }
+        // A non-recursive bind of a host-changed mount reads its locked
+        // children, and a move of the tree holding one reads that tree for
+        // unbindable mounts: both stop by name.
+        let root_fact = |kernel: u64| {
+            Ok(WireFact {
+                kernel_mount_id: kernel,
+                path: b"/".to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: true,
+                final_is_symlink: false,
+            })
+        };
+        let target_fact = Ok(WireFact {
+            kernel_mount_id: 100,
+            path: b"/mnt/b".to_vec(),
+            file_type: WireFileType::Directory,
+            is_mount_root: false,
+            final_is_symlink: false,
+        });
+        for (flags, what) in [
+            (nsm::MS_BIND, "locked children"),
+            (nsm::MS_MOVE, "unbindable"),
+        ] {
+            let call = MountRpc::Decide {
+                op: MountOp::Mount {
+                    source: Some(b"/mnt/sys".to_vec()),
+                    target: b"/mnt/b".to_vec(),
+                    fstype: None,
+                    flags,
+                    data: None,
+                },
+                facts: vec![root_fact(103), target_fact.clone()],
+            };
+            match handle(&mut state, call) {
+                MountReply::Diverged { detail } => assert!(detail.contains(what), "{detail}"),
+                other => panic!("flags {flags:#x}: not stopped: {other:?}"),
+            }
         }
     }
 
