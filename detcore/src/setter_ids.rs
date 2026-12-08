@@ -6,28 +6,37 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Linux's answers to a credential setter that come before its permission
-//! checks, which Detcore's fixed virtual root otherwise passes
-//! (`syscall_classification::is_credential_identity_noop_syscall`): an id
-//! the caller's user namespace does not map, and a `setgroups` that
-//! namespace forbids. Hermit's container maps one id, 0, so there Linux
-//! refuses every other id, as it does in `unshare -Ur`.
+//! Linux's id checks for a credential setter, which Detcore's fixed virtual
+//! root does not pass by its privilege
+//! (`syscall_classification::is_credential_identity_noop_syscall`): an id the
+//! caller's user namespace does not map is refused. Hermit's container maps
+//! one id, 0, so there Linux refuses every other id, as it does in
+//! `unshare -Ur`.
 //!
 //! The rules, from kernel/sys.c and kernel/groups.c (v7.1):
 //!
 //! - `__sys_setuid`, `__sys_setgid`: an id `make_kuid`/`make_kgid` cannot
-//!   map (`uid_valid`/`gid_valid` false), `-1` included, is `EINVAL`;
+//!   map (`uid_valid`/`gid_valid` false), `-1` included, is `EINVAL`, before
+//!   any permission check;
 //! - `__sys_setreuid`, `__sys_setregid`, `__sys_setresuid`,
 //!   `__sys_setresgid`: each id given that the namespace does not map is
-//!   `EINVAL`; `-1` keeps the old id and is not checked;
+//!   `EINVAL`, before any permission check; `-1` keeps the old id and is not
+//!   checked;
 //! - `__sys_setfsuid`, `__sys_setfsgid` never fail: an id the namespace does
 //!   not map returns the old fs-id and commits nothing;
-//! - `setgroups`: `EPERM` unless `may_setgroups` (the namespace's gid map is
-//!   written and its `/proc/<pid>/setgroups` says `allow`,
-//!   `userns_may_setgroups` in kernel/user_namespace.c); then `EINVAL` for a
-//!   size above `NGROUPS_MAX`; then, group by group in order
-//!   (`groups_from_user`), `EFAULT` for one it cannot read and `EINVAL` for
-//!   one the namespace does not map.
+//! - `setgroups`: after its permission check, `EINVAL` for a size above
+//!   `NGROUPS_MAX`, then, group by group in order (`groups_from_user`),
+//!   `EFAULT` for one it cannot read and `EINVAL` for one the namespace does
+//!   not map.
+//!
+//! The virtual root passes every permission check, `setgroups`' included
+//! (`may_setgroups`: `CAP_SETGID`, and the namespace's `setgroups` file
+//! saying `allow` over a written gid map). Hermit's container says `deny`,
+//! as an unprivileged launcher must to write its gid map, and container
+//! runtimes call `setgroups` there: buildah's chroot isolation stopped
+//! `podman build` when Detcore applied the file. So in the container a
+//! `setgroups` of mapped groups succeeds where Linux gives `EPERM`, and one
+//! naming an unmapped group gives `EINVAL`.
 
 use reverie::syscalls::Errno;
 use reverie::syscalls::Sysno;
@@ -37,22 +46,21 @@ use crate::file_owner::IdMap;
 /// `NGROUPS_MAX` (include/uapi/linux/limits.h).
 const NGROUPS_MAX: u64 = 65536;
 
-/// What a credential setter's errors read from the caller's user namespace.
+/// What a credential setter's id checks read from the caller's user
+/// namespace.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SetterNamespace {
     /// Its `uid_map`.
     pub uid: IdMap,
     /// Its `gid_map`.
     pub gid: IdMap,
-    /// Its `setgroups` file says `allow`, not `deny`.
-    pub setgroups_allowed: bool,
 }
 
-/// How Linux answers a credential setter before its permission checks.
+/// How Linux answers a credential setter's id checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SetterPrecheck {
-    /// It goes on to them, which Detcore's virtual root passes: its no-op
-    /// success.
+    /// It passes them, and the virtual root its permission checks: Detcore's
+    /// no-op success.
     Proceeds,
     /// It fails with this errno and commits nothing.
     Fails(Errno),
@@ -62,7 +70,7 @@ pub(crate) enum SetterPrecheck {
 }
 
 /// Linux's answer to credential setter `sysno` with `args` from a caller in
-/// `namespace`, up to its permission checks (the module's rules). `group`
+/// `namespace`, as far as its id checks decide it (the module's rules). `group`
 /// reads the `setgroups` list's element at an index from the guest, `None`
 /// where it cannot (Linux's `EFAULT`); it is asked only as far as Linux
 /// reads.
@@ -93,9 +101,6 @@ pub(crate) fn setter_precheck(
             return SetterPrecheck::CommitsNothing;
         }
         Sysno::setgroups => {
-            if !namespace.setgroups_allowed || namespace.gid.is_empty() {
-                return SetterPrecheck::Fails(Errno::EPERM);
-            }
             // `gidsetsize` is an int, compared unsigned.
             let size = u64::from(id(0));
             if size > NGROUPS_MAX {
@@ -127,22 +132,20 @@ mod tests {
     use super::*;
 
     /// Hermit's container's namespace (and `unshare -Ur`'s): one id, 0,
-    /// mapped to the launcher's, and setgroups denied.
+    /// mapped to the launcher's.
     fn one_id() -> SetterNamespace {
         SetterNamespace {
             uid: IdMap::parse(b"         0     212630          1\n").unwrap(),
             gid: IdMap::parse(b"         0        100          1\n").unwrap(),
-            setgroups_allowed: false,
         }
     }
 
-    /// The initial namespace: every id but -1, and setgroups allowed.
+    /// The initial namespace: every id but -1.
     fn every_id() -> SetterNamespace {
         let all = IdMap::parse(b"         0          0 4294967295\n").unwrap();
         SetterNamespace {
             uid: all.clone(),
             gid: all,
-            setgroups_allowed: true,
         }
     }
 
@@ -158,7 +161,8 @@ mod tests {
     /// In a namespace that maps one id, 0, a setter naming any other id is
     /// EINVAL, -1 included for setuid and setgid, while -1 keeps the old id
     /// for the re- and res- forms; the fs- forms commit nothing; setgroups
-    /// is EPERM before anything else where the namespace denies it.
+    /// of mapped groups goes on, the virtual root passing its permission
+    /// check (`may_setgroups`), and one naming another group is EINVAL.
     #[test]
     fn in_a_one_id_namespace_a_setter_naming_another_id_is_einval() {
         use SetterPrecheck::*;
@@ -200,13 +204,17 @@ mod tests {
         assert_eq!(check(&ns, Sysno::setfsuid, [0, 0, 0]), Proceeds);
         assert_eq!(check(&ns, Sysno::setfsgid, [99, 0, 0]), CommitsNothing);
         assert_eq!(check(&ns, Sysno::setfsgid, [0, 0, 0]), Proceeds);
-        // Denied before its size or list is looked at.
-        assert_eq!(check(&ns, Sysno::setgroups, [0, 0, 0]), Fails(Errno::EPERM));
-        assert_eq!(check(&ns, Sysno::setgroups, [1, 0, 0]), Fails(Errno::EPERM));
-        assert_eq!(
-            check(&ns, Sysno::setgroups, [MINUS_ONE, 0, 0]),
-            Fails(Errno::EPERM)
-        );
+        let setgroups = |list: &[u32]| {
+            setter_precheck(
+                Sysno::setgroups,
+                [list.len() as u64, 0, 0, 0, 0, 0],
+                &ns,
+                |index| list.get(index as usize).copied(),
+            )
+        };
+        assert_eq!(setgroups(&[]), Proceeds);
+        assert_eq!(setgroups(&[0]), Proceeds);
+        assert_eq!(setgroups(&[0, 99]), einval);
     }
 
     /// Where the namespace maps every id, nothing but -1 is refused, and
@@ -252,15 +260,6 @@ mod tests {
         );
         // A negative size is a huge unsigned one.
         assert_eq!(setgroups(MINUS_ONE, &[]), (Fails(Errno::EINVAL), vec![]));
-        // Allowed by its file, but with no gid map written yet: EPERM.
-        let unwritten = SetterNamespace {
-            gid: IdMap::default(),
-            ..every_id()
-        };
-        assert_eq!(
-            check(&unwritten, Sysno::setgroups, [0, 0, 0]),
-            Fails(Errno::EPERM)
-        );
     }
 
     /// A namespace a guest made that maps several ids (rr's unshare test maps
@@ -271,7 +270,6 @@ mod tests {
         let ns = SetterNamespace {
             uid: IdMap::parse(b"7 0 1\n100 1 10\n").unwrap(),
             gid: IdMap::parse(b"8 0 1\n").unwrap(),
-            setgroups_allowed: true,
         };
         assert_eq!(check(&ns, Sysno::setuid, [7, 0, 0]), Proceeds);
         assert_eq!(check(&ns, Sysno::setuid, [109, 0, 0]), Proceeds);

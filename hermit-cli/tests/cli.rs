@@ -30774,7 +30774,7 @@ fn run_ptrace_a_uts_name_file_shows_the_record_at_every_read_and_spelling() {
 /// tests/c/credential_setter_ids.c's output natively in a user namespace that
 /// maps only 0 (`unshare -Ur`, measured with the guest), as Hermit's container
 /// does (it maps the launcher's ids to 0 and denies setgroups).
-const CREDENTIAL_SETTER_IDS_OUTPUT: &str = "setuid(99): EINVAL\n\
+const CREDENTIAL_SETTER_IDS_NATIVE: &str = "setuid(99): EINVAL\n\
      setuid(-1): EINVAL\n\
      setuid(0): 0\n\
      setgid(99): EINVAL\n\
@@ -30788,13 +30788,53 @@ const CREDENTIAL_SETTER_IDS_OUTPUT: &str = "setuid(99): EINVAL\n\
      setfsuid(99): 0\n\
      setfsgid(99): 0\n\
      setgroups(1, [0]): EPERM\n\
+     setgroups(1, [99]): EPERM\n\
      setgroups(0, NULL): EPERM\n\
      ids: uid 0 0 0 gid 0 0 0 fsuid 0 fsgid 0\n";
 
+/// [`CREDENTIAL_SETTER_IDS_NATIVE`] under Hermit, with its one known
+/// divergence pinned: the setgroups lines. In the container Linux gives
+/// setgroups EPERM, as the namespace denies it (`may_setgroups`); Hermit's
+/// virtual root passes that permission check, as it passes the
+/// capability checks, so Hermit gives 0 for mapped groups and EINVAL for an
+/// unmapped one (`groups_from_user`). Container runtimes call setgroups in
+/// Hermit's container: buildah's chroot isolation stopped `podman build`
+/// when Detcore applied the check.
+const CREDENTIAL_SETTER_IDS_HERMIT: &str = "setuid(99): EINVAL\n\
+     setuid(-1): EINVAL\n\
+     setuid(0): 0\n\
+     setgid(99): EINVAL\n\
+     setgid(0): 0\n\
+     setreuid(-1, 99): EINVAL\n\
+     setreuid(-1, -1): 0\n\
+     setregid(99, -1): EINVAL\n\
+     setresuid(-1, -1, 99): EINVAL\n\
+     setresuid(0, 0, 0): 0\n\
+     setresgid(-1, 99, -1): EINVAL\n\
+     setfsuid(99): 0\n\
+     setfsgid(99): 0\n\
+     setgroups(1, [0]): 0\n\
+     setgroups(1, [99]): EINVAL\n\
+     setgroups(0, NULL): 0\n\
+     ids: uid 0 0 0 gid 0 0 0 fsuid 0 fsgid 0\n";
+
 /// Runs tests/c/credential_setter_ids.c natively under `unshare -Ur`, then
-/// under Hermit with `backend_args` at L2, and requires both to print
-/// [`CREDENTIAL_SETTER_IDS_OUTPUT`].
+/// under Hermit with `backend_args` at L2, and requires
+/// [`CREDENTIAL_SETTER_IDS_NATIVE`] and [`CREDENTIAL_SETTER_IDS_HERMIT`],
+/// which differ in the setgroups lines alone.
 fn assert_credential_setter_ids_as_on_linux(backend_args: &[&str]) {
+    let differing: Vec<(&str, &str)> = CREDENTIAL_SETTER_IDS_NATIVE
+        .lines()
+        .zip(CREDENTIAL_SETTER_IDS_HERMIT.lines())
+        .filter(|(native, hermit)| native != hermit)
+        .collect();
+    assert!(
+        differing
+            .iter()
+            .all(|(native, hermit)| native.starts_with("setgroups(")
+                && hermit.starts_with("setgroups(")),
+        "only the setgroups lines may differ: {differing:?}"
+    );
     let guest = futex_c_guest(&CREDENTIAL_SETTER_IDS_GUEST, "credential_setter_ids")
         .to_str()
         .expect("guest path should be UTF-8");
@@ -30804,7 +30844,7 @@ fn assert_credential_setter_ids_as_on_linux(backend_args: &[&str]) {
         .output()
         .expect("run credential_setter_ids natively");
     assert!(native.status.success(), "native: {native:?}");
-    assert_eq!(stdout(&native), CREDENTIAL_SETTER_IDS_OUTPUT, "natively");
+    assert_eq!(stdout(&native), CREDENTIAL_SETTER_IDS_NATIVE, "natively");
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let report = directory.path().join("verify.json");
     let report_arg = report.to_str().expect("report path should be UTF-8");
@@ -30826,7 +30866,7 @@ fn assert_credential_setter_ids_as_on_linux(backend_args: &[&str]) {
     assert_bitwise_parity(report_arg, &format!("{backend_args:?}"));
     assert_eq!(
         stdout(&output),
-        CREDENTIAL_SETTER_IDS_OUTPUT,
+        CREDENTIAL_SETTER_IDS_HERMIT,
         "{backend_args:?}: {}",
         stderr(&output)
     );
@@ -30837,9 +30877,10 @@ fn assert_credential_setter_ids_as_on_linux(backend_args: &[&str]) {
 /// A credential setter naming an id the caller's user namespace does not map
 /// fails as on Linux: EINVAL before any permission check (`make_kuid`, then
 /// `uid_valid`, kernel/sys.c), -1 included for setuid and setgid; setfsuid
-/// and setfsgid return the old fs-id; setgroups is EPERM where the namespace
-/// denies it (`may_setgroups`, kernel/groups.c). Hermit's container maps one
-/// id, 0, as `unshare -Ur` does, and no setter changes the caller's ids.
+/// and setfsgid return the old fs-id; setgroups of an unmapped group is
+/// EINVAL (`groups_from_user`, kernel/groups.c), with the one divergence
+/// [`CREDENTIAL_SETTER_IDS_HERMIT`] names. Hermit's container maps one id, 0,
+/// as `unshare -Ur` does, and no setter changes the caller's ids.
 /// Before, every one returned 0, so LTP's unshare02 and utsname04, which
 /// natively stop at their setuid or setresuid to 99, went on as root and
 /// failed. At L2 (ptrace backend).
@@ -64779,9 +64820,10 @@ const PARENT_DEATH_SETID_OUTPUT: &str = "setid: setuid 0 setgid 0 setreuid 0 set
 /// `parent_death_signal setid`'s output in a user namespace that maps only 0,
 /// as Hermit's container does (measured natively under `unshare -Ur`): Linux
 /// refuses each setter naming 1000, which that namespace does not map, with
-/// EINVAL, setfsuid and setfsgid of it commit nothing, and setgroups is
-/// denied there (EPERM), so no setter commits a change and every child keeps
-/// the signal.
+/// EINVAL, setfsuid and setfsgid of it commit nothing, and setgroups fails
+/// (natively EPERM, as the namespace denies it; under Hermit's virtual root,
+/// which passes that check, EINVAL for the unmapped group), so no setter
+/// commits a change and every child keeps the signal.
 const PARENT_DEATH_SETID_ONE_ID_OUTPUT: &str = "setid: setuid 10 setgid 10 setreuid 10 \
      setregid 10 setresuid 10 setresgid 10 setfsuid 10 setfsgid 10 ruid 10 setuid0 10 \
      groups 10\n";

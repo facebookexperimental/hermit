@@ -8432,11 +8432,11 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // parent-death signal, as Linux's `commit_creds` does
                 // (`Detcore::reset_parent_death_on_credential_change`).
                 // TODO-HUMAN-REVIEW(nested-containers-setid): before that,
-                // Linux's errors that come before the permission checks reach
-                // the guest (`setter_ids`): EINVAL for an id the caller's user
-                // namespace does not map (Hermit's container maps only 0), and
-                // EPERM for a setgroups the namespace denies; setfsuid and
-                // setfsgid of an unmapped id commit nothing.
+                // Linux's id checks reach the guest (`setter_ids`): EINVAL for
+                // an id the caller's user namespace does not map (Hermit's
+                // container maps only 0), and setfsuid and setfsgid of one
+                // commit nothing. The virtual root passes every permission
+                // check, setgroups' included, which Hermit's container denies.
                 SyscallClassification::Determinized
                     if is_credential_identity_noop_syscall(call.number()) =>
                 {

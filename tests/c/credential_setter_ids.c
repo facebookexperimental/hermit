@@ -11,8 +11,8 @@
 // what each returned, then the caller's ids, which none of them changed.
 // Linux refuses an unmapped id with EINVAL before any permission check, -1
 // included for setuid and setgid (kernel/sys.c); setfsuid and setfsgid return
-// the old fs-id; setgroups is EPERM where the namespace denies it
-// (kernel/groups.c).
+// the old fs-id; setgroups is EPERM where the namespace denies it, before its
+// groups are checked (kernel/groups.c).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdio.h>
@@ -45,6 +45,8 @@ int main(void) {
   show("setfsuid(99)", syscall(SYS_setfsuid, 99));
   show("setfsgid(99)", syscall(SYS_setfsgid, 99));
   show("setgroups(1, [0])", syscall(SYS_setgroups, 1, &group));
+  group = 99;
+  show("setgroups(1, [99])", syscall(SYS_setgroups, 1, &group));
   show("setgroups(0, NULL)", syscall(SYS_setgroups, 0, NULL));
   unsigned r, e, s, gr, ge, gs;
   if (syscall(SYS_getresuid, &r, &e, &s) != 0 || syscall(SYS_getresgid, &gr, &ge, &gs) != 0) {

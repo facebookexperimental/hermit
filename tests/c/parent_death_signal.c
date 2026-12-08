@@ -46,8 +46,9 @@
 //             setregid 0 setresuid 0 setresgid 0 setfsuid 0 setfsgid 0 ruid
 //             10 setuid0 10 groups 10". In one that maps only 0 (Hermit's
 //             container, unshare -Ur) each setter naming 1000 fails or
-//             commits nothing and setgroups is denied, so every child keeps
-//             it: "setid: setuid 10 ... groups 10"
+//             commits nothing (setgroups too: natively denied there, under
+//             Hermit's virtual root EINVAL), so every child keeps it:
+//             "setid: setuid 10 ... groups 10"
 //   secure-exec IMAGE  arms SIGUSR1 and execs IMAGE (a copy of this program)
 //             as "after-secure-exec", which prints what it holds and its
 //             AT_SECURE: a set-id IMAGE that changes an effective id runs in

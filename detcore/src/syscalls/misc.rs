@@ -467,8 +467,8 @@ fn fill_canonical_random_iovecs(
 
 impl<T: RecordOrReplay> Detcore<T> {
     /// The calling thread's user namespace, as Linux's credential setters
-    /// read it (`crate::setter_ids::SetterNamespace`): its own `uid_map`, `gid_map`
-    /// and `setgroups`, in its procfs directory where the tool can name guest
+    /// read it (`crate::setter_ids::SetterNamespace`): its own `uid_map` and
+    /// `gid_map`, in its procfs directory where the tool can name guest
     /// threads (`syscalls::namespace::guest_task_objects_procfs`). A backend
     /// where it cannot (KVM) has no user namespace a guest made, its Linux
     /// provider refusing `CLONE_NEWUSER`, so there the guest is in the
@@ -501,26 +501,14 @@ impl<T: RecordOrReplay> Detcore<T> {
             crate::file_owner::IdMap::parse(&read(name)?)
                 .map_err(|error| format!("{}: {}", directory.join(name).display(), error.0))
         };
-        let setgroups_allowed = match read("setgroups")?.trim_ascii() {
-            b"allow" => true,
-            b"deny" => false,
-            other => {
-                return Err(format!(
-                    "{} reads {:?}, neither allow nor deny",
-                    directory.join("setgroups").display(),
-                    String::from_utf8_lossy(other)
-                ));
-            }
-        };
         Ok(crate::setter_ids::SetterNamespace {
             uid: map("uid_map")?,
             gid: map("gid_map")?,
-            setgroups_allowed,
         })
     }
 
-    /// Linux's answer to the guest's credential setter `call` up to its
-    /// permission checks (`crate::setter_ids::setter_precheck`), from the caller's
+    /// Linux's answer to the guest's credential setter `call` as far as its id
+    /// checks decide it (`crate::setter_ids::setter_precheck`), from the caller's
     /// user namespace (`Self::setter_namespace`). `Err` where the namespace
     /// cannot be read, which refuses the call by name: the run stops under
     /// the default fail-closed policy, and with
