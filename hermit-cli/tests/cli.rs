@@ -17671,11 +17671,75 @@ fn run_a_clone_newpid_childs_pids_are_the_same_on_kvm_and_ptrace() {
          rc=0\n",
         "ptrace"
     );
+    // The same init, made by unshare(CLONE_NEWPID) and a plain fork.
+    let unshared_script = format!("{guest} unshare; echo rc=$?");
+    let unshared = run_l2_shell_script("--backend=ptrace", &unshared_script);
+    assert_eq!(
+        unshared,
+        "init: getpid=1 gettid=1 getppid=0\ngrandchild: getpid=2 getppid=1\n\
+         init: fork=2 waited=2 status=0\nparent: getpid=5 fork=7 waited=7 same=1 status=0\n\
+         rc=0\n",
+        "ptrace, unshare"
+    );
     if kvm_unavailable("run_a_clone_newpid_childs_pids_are_the_same_on_kvm_and_ptrace") {
         eprintln!("skipping the KVM half of the CLONE_NEWPID case: /dev/kvm is unavailable");
         return;
     }
     assert_eq!(run_l2_shell_script("--backend=kvm", &script), ptrace, "kvm");
+    assert_eq!(
+        run_l2_shell_script("--backend=kvm", &unshared_script),
+        unshared,
+        "kvm, unshare"
+    );
+}
+
+/// tests/c/clone_newpid.c on the in-guest backends, which carry no child
+/// below the container's PID namespace: their runtime names each task by its
+/// own getpid and gettid, taken inside the task (reverie-inguest's fork
+/// child), which a new namespace renumbers, and they report no pid per
+/// namespace (`Guest::namespace_pids`). So clone(CLONE_NEWPID), and a fork
+/// after unshare(CLONE_NEWPID), end on Detcore's named refusal before any
+/// child is made. Before that refusal the backend itself refused the clone
+/// form, and the unshare form wedged the run: the child never reached
+/// Detcore as the task its parent registered. Nested PID namespaces are in
+/// scope on ptrace and KVM
+/// (`run_a_clone_newpid_childs_pids_are_the_same_on_kvm_and_ptrace`).
+#[cfg(feature = "liteinst")]
+#[test]
+fn run_in_guest_a_nested_pid_namespace_child_is_refused_by_name() {
+    let guest = clone_newpid_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let _guard = hermit_run_guard();
+    for backend in ["liteinst", "in-guest-trap"] {
+        for mode in [None, Some("unshare")] {
+            let mut args = vec![
+                "--backend",
+                backend,
+                "run",
+                "--strict",
+                "--max-timeslice=disabled",
+                "--",
+                guest,
+            ];
+            args.extend(mode);
+            let output = hermit(&args);
+            let stderr = stderr(&output);
+            assert_eq!(
+                output.status.code(),
+                Some(HERMIT_POLICY_REFUSAL_EXIT),
+                "{backend} {mode:?} must end on a refusal\nstderr:\n{stderr}"
+            );
+            assert!(
+                stderr.contains("does not report a task's pid in each PID namespace"),
+                "{backend} {mode:?} refusal must name the missing fact\nstderr:\n{stderr}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&output.stdout).contains("init:"),
+                "{backend} {mode:?}: no child may run"
+            );
+        }
+    }
 }
 
 /// A mount in Hermit's container namespace, the run's first, with no
