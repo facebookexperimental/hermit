@@ -39,6 +39,20 @@ admitting an effect requires another callback round trip. Current clocks still
 follow the serial accounting model; the interaction-based extension is specified
 separately in [virtual-time.md](virtual-time.md).
 
+Opted-in tasks request earlier physical timer notifications, leaving more
+instructions for exact alignment. On the current x86 profiles the final lead
+is 20,000 branches. A long staged request first leaves the greater of eight
+final leads or 1/32 of its requested branches, capped at half the request.
+For a 20-million-branch request that first lead is 625,000. The requested
+branch target, instruction offset and overshoot refusal are unchanged.
+The timer's cancellation point is fixed by the original request, independent
+of staging/halving settings and of which notification arrived. Explicit
+skid-margin fault injection retains control of notification placement.
+These finite leads do not bound arbitrary interrupt delay, and the larger
+alignment tail costs more stepping. Default timers retain their original
+notification formula; added policy bookkeeping still needs host-cost
+measurement.
+
 The conservative mapping check permits physical width greater than one only
 for distinct, single-threaded processes with distinct address spaces, complete
 valid mapping descriptions, and no shared writable mapping. Unknown mappings,
@@ -85,6 +99,10 @@ may execute a mapping-changing syscall while another member computes.
    runs during the repair. General SIGTRAP handling remains unqualified.
 9. The existing model's unresolved obligations remain unresolved. No synthetic
    model permit or caller assertion is used as execution evidence.
+10. Feature-on timer transport trades earlier physical stops and more exact
+    stepping for additional interrupt-delivery headroom. It does not accept a
+    late count or alter virtual-time precision. An unbounded host delay can
+    still cause a named refusal.
 
 The existing work/span report remains this feature's measurement component.
 It estimates work and paths through recognized dependencies; omitted
@@ -118,3 +136,10 @@ physical widths one and N. It requires identical canonical INFO events,
 outputs and final clocks across settings. Until that matrix succeeds the CLI
 prints `parallel-preempted-regions-unvalidated`; the source fixes are not
 validation evidence. The earlier 64-second profile remains a restricted result.
+
+At the first head that retained internal timer transport, nine strict pairs
+agreed across all eight timer/width combinations and one further repetition.
+The tenth pair refused a timer already 7,618 branches past its target before
+precision stepping; fourteen cells were not run. That matrix remains failed
+and incomplete. The earlier-notification policy needs a new complete matrix;
+the accepted prefix is not a substitute for it.
