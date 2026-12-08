@@ -6251,6 +6251,13 @@ impl GlobalState {
                             .bind_user_namespace(named, *id);
                     }
                 }
+                // A new UTS namespace is owned by the sender's user namespace,
+                // the new one if the call made one too.
+                if let Some((_, id)) = made.iter().find(|(kind, _)| *kind == NamespaceKind::Uts) {
+                    let process = sched.thread_tree.process_of(dtid).unwrap_or(dtid);
+                    let owner = sched.thread_tree.user_namespaces.chain_of(process);
+                    sched.thread_tree.other_namespaces.own_uts(*id, owner);
+                }
                 R::UnshareNamespaces(made)
             }
             GlobalRequest::SetUtsName(domain, name) => {
@@ -6265,6 +6272,15 @@ impl GlobalState {
             GlobalRequest::NamespaceLinks(task) => {
                 let sched = self.lock_rpc_scheduler(false).await;
                 R::NamespaceLinks(sched.thread_tree.namespace_links(task))
+            }
+            GlobalRequest::UtsAuthority(task) => {
+                let sched = self.lock_rpc_scheduler(false).await;
+                R::UtsAuthority(sched.thread_tree.uts_authority(task))
+            }
+            GlobalRequest::UtsNames(task) => {
+                let sched = self.lock_rpc_scheduler(false).await;
+                let (hostname, domainname) = sched.thread_tree.other_namespaces.uts_names(task);
+                R::UtsNames(hostname, domainname)
             }
             GlobalRequest::LedgerLockRows => {
                 let sched = self.lock_rpc_scheduler(false).await;
@@ -7324,6 +7340,17 @@ impl GlobalState {
                             .other_namespaces
                             .bind_user_namespace(named, *id);
                     }
+                }
+                // A new UTS namespace is owned by the child's user namespace,
+                // the new one if its clone made one too.
+                if let Some((_, id)) = made.iter().find(|(kind, _)| *kind == NamespaceKind::Uts) {
+                    let process = if is_group_leader {
+                        child_dettid
+                    } else {
+                        parent_detpid
+                    };
+                    let owner = sched.thread_tree.user_namespaces.chain_of(process);
+                    sched.thread_tree.other_namespaces.own_uts(*id, owner);
                 }
                 // A nested task's pid in each namespace is fixed now, in its
                 // creator's turn, before either runs again
@@ -8891,8 +8918,10 @@ pub enum SignalScope {
 /// scheduler-managed pipe end keeps its host identity for the reopen check.
 /// 66 adds the requests that keep the record of the namespaces guests make by
 /// unshare (`UnshareNamespaces`, `SetUtsName`, `NamespaceLinks`) and their
-/// responses. 66 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 66;
+/// responses. 67 adds the UTS namespace Detcore keeps on every backend
+/// (`UtsAuthority`, `UtsNames`, and `ProcfsKind::UtsName` in the procfs open
+/// file model). 67 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 67;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -9978,6 +10007,13 @@ pub enum GlobalRequest {
     /// (`scheduler::other_namespaces::OtherNamespaces::links`). Appended
     /// last.
     NamespaceLinks(DetTid),
+    /// Whether this task holds `CAP_SYS_ADMIN` over the user namespace that
+    /// owns its UTS namespace (`ThreadTree::uts_authority`). Appended last.
+    UtsAuthority(DetTid),
+    /// The host and domain names of this task's UTS namespace
+    /// (`scheduler::other_namespaces::OtherNamespaces::uts_names`). Appended
+    /// last.
+    UtsNames(DetTid),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10440,6 +10476,11 @@ pub enum GlobalResponse {
     SetUtsName(u32),
     /// The answer to `GlobalRequest::NamespaceLinks`. Appended last.
     NamespaceLinks(crate::scheduler::other_namespaces::NamespaceLinks),
+    /// The answer to `GlobalRequest::UtsAuthority`. Appended last.
+    UtsAuthority(crate::scheduler::other_namespaces::UtsAuthority),
+    /// The answer to `GlobalRequest::UtsNames`: the host name, then the
+    /// domain name. Appended last.
+    UtsNames(Vec<u8>, Vec<u8>),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -11327,6 +11368,45 @@ where
         GlobalResponse::SetUtsName(namespace) => Some(namespace),
         GlobalResponse::ThreadExited => None,
         other => panic!("unexpected response to SetUtsName: {other:?}"),
+    }
+}
+
+/// Whether `task` holds `CAP_SYS_ADMIN` over the user namespace that owns its
+/// UTS namespace (`GlobalRequest::UtsAuthority`), or `None` for a sender the
+/// scheduler no longer knows.
+pub(crate) async fn uts_authority<G, T>(
+    guest: &mut G,
+    task: DetTid,
+) -> Option<crate::scheduler::other_namespaces::UtsAuthority>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::UtsAuthority(task))
+        .await
+        .1
+    {
+        GlobalResponse::UtsAuthority(authority) => Some(authority),
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to UtsAuthority: {other:?}"),
+    }
+}
+
+/// The host and domain names of `task`'s UTS namespace
+/// (`GlobalRequest::UtsNames`), or `None` for a sender the scheduler no
+/// longer knows.
+pub(crate) async fn uts_names<G, T>(guest: &mut G, task: DetTid) -> Option<(Vec<u8>, Vec<u8>)>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::UtsNames(task))
+        .await
+        .1
+    {
+        GlobalResponse::UtsNames(hostname, domainname) => Some((hostname, domainname)),
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to UtsNames: {other:?}"),
     }
 }
 

@@ -3262,6 +3262,16 @@ impl<T: RecordOrReplay> Detcore<T> {
         Self::inject_capget(guest, CapabilitySet::Permitted).await
     }
 
+    /// The calling thread's effective capability set (its low 64 bits), as
+    /// an injected `capget` reports it ([`Self::inject_capget`]), for a
+    /// capability check Detcore makes for an operation it performs itself
+    /// (`syscalls::unshare_namespaces`).
+    pub(crate) async fn inject_effective_capabilities<G: Guest<Self>>(
+        guest: &mut G,
+    ) -> Result<Option<u64>, Error> {
+        Self::inject_capget(guest, CapabilitySet::Effective).await
+    }
+
     /// The effective and permitted capability sets (their low 64 bits) of
     /// the task the kernel numbers `pid` in the caller's PID namespace, or of
     /// the calling thread for 0, as `capget` reports them (`cap_capget`, no

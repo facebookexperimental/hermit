@@ -2588,6 +2588,12 @@ impl DetFd {
         self.with_description(|d| d.procfs.as_ref().is_some_and(ProcfsFile::needs_boot_time))
     }
 
+    /// Whether this is `/proc/sys/kernel/hostname` (`Some(false)`) or
+    /// `domainname` (`Some(true)`) (`ProcfsFile::uts_name_kind`).
+    pub(crate) fn procfs_uts_name_kind(&self) -> Option<bool> {
+        self.with_description(|d| d.procfs.as_ref().and_then(ProcfsFile::uts_name_kind))
+    }
+
     /// The kernel process numbers a process's `stat` or `status` named by
     /// number holds in `contents` (`ProcfsFile::kernel_numbers_held`).
     pub(crate) fn procfs_kernel_numbers_held(&self, contents: &[u8]) -> Vec<i32> {

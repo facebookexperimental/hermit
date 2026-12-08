@@ -488,6 +488,11 @@ mod tests {
         // unshare (`scheduler::other_namespaces`), so a build at 65 and this
         // one refuse each other. after(65); digest computed at this head.
         (66, "f860063a68b5f10b", "878bf500cb907b38"),
+        // GlobalRequest::UtsAuthority and UtsNames and their responses, and
+        // ProcfsKind::UtsName in the procfs open file model: the UTS
+        // namespace Detcore keeps on every backend, so a build at 66 and this
+        // one refuse each other. after(66); digest computed at this head.
+        (67, "5e8a9d755410bbe0", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

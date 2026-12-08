@@ -268,6 +268,14 @@ enum ProcfsKind {
     /// never by a path alone. Appended last, so every other kind keeps its
     /// serialized number.
     DeviceNode(DeviceNodeFile),
+    /// `/proc/sys/kernel/hostname` (`false`) or `domainname` (`true`): the
+    /// reader's UTS namespace's name from Detcore's record, which keeps the
+    /// UTS namespace on every backend (`syscalls::unshare_namespaces`),
+    /// where the kernel's file holds the container's. A file the kernel
+    /// opened, its bytes replaced with the record's name and a newline, as
+    /// Linux's `proc_do_uts_string` prints it. Appended last, so every other
+    /// kind keeps its serialized number.
+    UtsName(bool),
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
@@ -2008,6 +2016,11 @@ pub(crate) struct ProcfsSnapshotContext {
     /// any lock line by name, which only a snapshot without the caller's
     /// account of them, or a unit test, gives.
     pub(crate) fdinfo_locks: Option<FdinfoLockLines>,
+    /// For `/proc/sys/kernel/hostname` or `domainname`, the reader's UTS
+    /// namespace's name from Detcore's record
+    /// (`OtherNamespaces::uts_names`). Built by the caller, which asks
+    /// Detcore's global state; `None` keeps the kernel's bytes.
+    pub(crate) uts_name: Option<Vec<u8>>,
 }
 
 /// What the `lock:` lines of a descriptor's fdinfo the kernel printed show
@@ -2094,6 +2107,8 @@ impl ProcfsFile {
             "/proc/mounts" => ProcfsKind::ProcessMounts,
             other if is_process_file_path(other, "mounts") => ProcfsKind::ProcessMounts,
             "/proc/sys/kernel/random/uuid" => ProcfsKind::RandomUuid,
+            "/proc/sys/kernel/hostname" => ProcfsKind::UtsName(false),
+            "/proc/sys/kernel/domainname" => ProcfsKind::UtsName(true),
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-927): Review host-global PTY count normalization.
             "/proc/sys/kernel/pty/nr" => ProcfsKind::PtyNr,
@@ -3383,6 +3398,16 @@ impl ProcfsFile {
         self.kind == ProcfsKind::SystemStat
     }
 
+    /// For `/proc/sys/kernel/hostname` (`Some(false)`) or `domainname`
+    /// (`Some(true)`), whose name the caller supplies from Detcore's record
+    /// (`ProcfsSnapshotContext::uts_name`).
+    pub(crate) fn uts_name_kind(&self) -> Option<bool> {
+        match self.kind {
+            ProcfsKind::UtsName(domain) => Some(domain),
+            _ => None,
+        }
+    }
+
     /// Normalizes and stores a complete snapshot captured from the kernel.
     // TODO-HUMAN-REVIEW(PR-723): Review procfs snapshot identity normalization.
     // TODO-HUMAN-REVIEW(PR-955): Review deterministic UUID snapshot input.
@@ -3411,6 +3436,7 @@ impl ProcfsFile {
             task_status,
             fdinfo_rendering,
             fdinfo_locks,
+            uts_name,
         } = context;
         // Linux prints a task's `Cpus_allowed` with `nr_cpu_ids` bits.
         let cpus_allowed = cpus_allowed.map(|cpus| (cpus, machine.cpus));
@@ -3655,6 +3681,13 @@ impl ProcfsFile {
                 &contents,
                 random_uuid.expect("random UUID snapshot omitted deterministic bytes"),
             ),
+            ProcfsKind::UtsName(_) => match uts_name {
+                Some(mut name) => {
+                    name.push(b'\n');
+                    name
+                }
+                None => contents,
+            },
         });
         self.sanitize_refusal = sanitize_refusal;
         if self.sanitize_refusal.is_some() {
