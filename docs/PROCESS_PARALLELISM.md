@@ -117,6 +117,29 @@ kernel effects and raw or unbound routes remain outside its contract. The
 runtime must retain lifecycle custody, exclude unsupported routes and collect
 current facts before a wave; an interlock handle is not a census proof.
 
+Reverie's optional execution observer now has a ptrace path for
+`ReadyAfterStart`, `ArrivedAtSyscall`, and `ReadyAfterSyscall`. Each callback
+borrows a read-only receipt from an actual stopped generation; its Event-local
+interlock remains held across suspension. Ready grants authorize one classified
+continuation on that same generation. Arrived precedes syscall dispatch. The
+terminal owner retains separate recovery authority; callback cancellation
+publishes a named failure before cleanup revokes the grant and releases the
+interlock. The skipped-syscall transport checks its kernel-return signature and
+registers before a new Ready boundary. Observed queued siginfo refuses Ready and
+user continuation. Empty lists do not prove empty pending-signal bitmaps
+(Linux can retain pending bits without siginfo), and do not exclude later
+signal arrival; signal delivery remains an unclassified stop.
+
+This first backend contract supports emulated intercepted syscalls. Native
+injection, deferred tails, signal/timer stops, exec/fork, unknown-syscall handling
+and other unclassified continuations refuse when opted in. Other backends and
+`IntoGuest` projection report unsupported installation; `NativeOperationGuest`
+forwards it. The backend clock sample is in `Guest::read_clock` units, not an
+exact timer endpoint or authenticated Detcore clock history. No Detcore runtime
+caller installs the observer yet. Neither these local boundaries nor their
+real-process tests discharge any run-wide admission obligation or establish
+parallel guest execution.
+
 These are still supplied model observations. The adapter must capture a
 settled serial cut from the actual stopped task and publish staged local
 clocks, global component baselines and CPU accounting exactly once. An ordinary
