@@ -5523,8 +5523,8 @@
     {
       "disposition": "guest-fixture",
       "path": "tests/nested-containers/repro/sigchld_epoll.c",
-      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
-      "why": "tests/nested-containers/repro/sigchld_epoll.c is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): The minimal reproduction of hermit issue 579 (an epoll_pwait interrupted by SIGCHLD whose answer depended on the host timing of an exiting child's teardown); compiled and run by hand under --verify --verify-strict, not by a manifest cell."
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/nested-containers/repro/sigchld_epoll.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_child_exit_settles_before_its_sigchld runs it on the ptrace backend with the arguments that reproduced hermit issue 579 (50 2 0 1000 0 0 0 1: a parent that catches SIGCHLD epoll_pwaits on two pipes while a non-main thread of its child calls exit_group holding the write ends), and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output round by round (both pipes at EOF, never EINTR). The prototype's manual harness (tests/nested-containers/README.md) also compiles it by hand. It needs exact multi-line output at bitwise parity, so it remains a guest fixture rather than a manifest cell."
     },
     {
       "disposition": "special-driver",

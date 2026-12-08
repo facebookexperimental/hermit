@@ -367,6 +367,7 @@ static EXEC_WITH_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHROOT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static SIGCHLD_EPOLL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_READ_SIGNAL_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static ALARM_RECEIVER_REACH_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_SPINNER_AND_NEW_THREAD_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4030,6 +4031,32 @@ fn signal_permits_per_thread_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "signal-permits-per-thread guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn sigchld_epoll_guest() -> &'static Path {
+    SIGCHLD_EPOLL_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("sigchld-epoll");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the sigchld-epoll guest directory");
+        let guest = build_root.join("sigchld_epoll");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(repository.join("tests/nested-containers/repro/sigchld_epoll.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the sigchld-epoll guest");
+        assert!(
+            output.status.success(),
+            "sigchld-epoll guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -27598,6 +27625,77 @@ fn run_kvm_a_parked_wait_leaves_nothing_to_refuse_an_exec() {
             );
         }
     }
+}
+
+/// tests/nested-containers/repro/sigchld_epoll.c, the reproduction of
+/// https://github.com/facebookexperimental/hermit/issues/579, with the
+/// arguments that reproduced it (`50 2 0 1000 0 0 0 1`): in each of 50
+/// rounds the parent, which catches SIGCHLD, waits in epoll_pwait on the read
+/// ends of two pipes while a non-main thread of its child calls exit_group
+/// holding the write ends. Linux closes the exiting process's descriptors
+/// (`exit_files`) before it notifies the parent (`exit_notify`), and
+/// `ep_poll` checks readiness before signals, so the wait returns both
+/// pipes at EOF, never EINTR. Before the scheduler held the schedule until
+/// the kernel published a child exit whose SIGCHLD the parent catches
+/// (c6b93511), the scheduler's SIGCHLD could pop while the child's
+/// teardown still held the pipes, and the wait answered by host timing: on
+/// 4a600a44, 20 of 20 such runs diverged at an epoll_pwait. The run must
+/// reach bitwise parity with INFO messages compared and print what Linux
+/// prints, round by round.
+#[test]
+fn run_ptrace_a_child_exit_settles_before_its_sigchld() {
+    let _guard = hermit_run_guard();
+    let guest = sigchld_epoll_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+        "50",
+        "2",
+        "0",
+        "1000",
+        "0",
+        "0",
+        "0",
+        "1",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+    let mut expected = String::from(
+        "start iters=50 npipes=2 threaded=0 delay_us=1000 wbytes=0 child_mb=0 child_threads=0 \
+         exit_from_thread=1\n",
+    );
+    for round in 0..50 {
+        expected.push_str(&format!(
+            "{round}: epoll=2 [fd#1 ev=0x10] [fd#0 ev=0x10] chld=1 | repoll=2 [fd#1 ev=0x10] \
+             [fd#0 ev=0x10] read0=0 read1=0\n{round}: waitpid=child status=0x0 chld=1\n"
+        ));
+    }
+    expected.push_str("done\n");
+    assert_eq!(stdout(&output), expected);
 }
 
 /// tests/c/chroot_rows.c: chroot(2) row by row (fs/open.c `ksys_chroot`, and

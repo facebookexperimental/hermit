@@ -2277,13 +2277,18 @@ pub struct Scheduler {
     /// Reporting-backend children whose final physical exit has been observed.
     completed_physical_process_exits: BTreeSet<DetPid>,
 
-    /// Child processes whose exit notification to the parent the scheduler
-    /// classified None or Discard (`ChildExitNotification`), on a backend that
-    /// reports child-exit publication: no synthetic SIGCHLD is sent, and no
-    /// guest turn runs until the backend reports that the kernel has published
-    /// the exit to the parent (`complete_child_exit_publication`). The
-    /// kernel's own notification is then generated at that fixed point in the
-    /// schedule, as KVM's controlled publication queues its SIGCHLD.
+    /// Child processes whose exit grant holds the schedule, on a backend that
+    /// reports child-exit publication, for a grant that ends the named
+    /// process outside a controlled exit: no guest turn runs until the backend
+    /// reports that the kernel has published the exit to the parent
+    /// (`complete_child_exit_publication`). For a None or Discard
+    /// notification (`ChildExitNotification`) no synthetic SIGCHLD is sent,
+    /// and the kernel's own notification is generated at that fixed point in
+    /// the schedule, as KVM's controlled publication queues its SIGCHLD. For a
+    /// Deliver or Undecided one the synthetic SIGCHLD fires after that point,
+    /// once the exit's teardown has closed the process's descriptors, which
+    /// Linux does before it notifies the parent (`exit_files` before
+    /// `exit_notify`; https://github.com/facebookexperimental/hermit/issues/579).
     child_exit_publications_pending: BTreeSet<DetPid>,
 
     /// Process leaders whose exit publication the backend reported before any
@@ -9271,8 +9276,9 @@ impl Scheduler {
         self.exec_incarnations.insert(dettid, mm);
     }
 
-    /// Installs the hold an exit grant places for a None or Discard child-exit
-    /// notification, as `complete_child_exit_publication` releases it.
+    /// Installs the hold an exit grant places until the kernel publishes a
+    /// child's exit (`child_exit_publications_pending`), as
+    /// `complete_child_exit_publication` releases it.
     #[cfg(test)]
     pub(crate) fn install_test_child_exit_publication_hold(&mut self, detpid: DetPid) {
         self.child_exit_publications_pending.insert(detpid);
@@ -10029,9 +10035,10 @@ impl Scheduler {
     /// or `Signaled` wait status. At that lifecycle point the process is physically waitable.
     /// The backend reports that the kernel has published `detpid`'s exit to
     /// its parent (`BackendCapabilities::reports_child_exit_publication`).
-    /// Releases the hold the exit grant placed for a None or Discard
-    /// notification; any other process is ignored. Returns whether a hold was
-    /// released.
+    /// Releases the hold the exit grant placed until this publication, for any
+    /// notification the grant classified (None, Discard, Deliver or
+    /// Undecided; `child_exit_publications_pending`); any other process is
+    /// ignored. Returns whether a hold was released.
     pub(crate) fn complete_child_exit_publication(&mut self, detpid: DetPid) -> bool {
         let released = self.child_exit_publications_pending.remove(&detpid);
         self.note_sigkill_publication(detpid);
@@ -11954,10 +11961,15 @@ impl Scheduler {
             return Err(SkipTurn);
         }
         if !self.child_exit_publications_pending.is_empty() {
-            // A child's exit grant left its notification to the kernel (None
-            // or Discard). Select no turn until the backend reports the kernel
-            // has published the exit to the parent; the report's host timing
-            // decides only how long this lasts, never which turn is next.
+            // A child's exit grant holds the schedule until the kernel has
+            // published the exit to the parent: for a None or Discard
+            // notification, which the grant leaves to the kernel, and for a
+            // Deliver or Undecided one, whose synthetic SIGCHLD then fires
+            // only after the exit's teardown has closed the process's
+            // descriptors (https://github.com/facebookexperimental/hermit/issues/579).
+            // Select no turn until the backend reports the publication; the
+            // report's host timing decides only how long this lasts, never
+            // which turn is next.
             std::thread::yield_now();
             return Err(SkipTurn);
         }
