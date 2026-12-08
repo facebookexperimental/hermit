@@ -369,6 +369,7 @@ static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHROOT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static NAMESPACE_MOUNT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGCHLD_EPOLL_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static CONTAINER_RUNTIME_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_READ_SIGNAL_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static ALARM_RECEIVER_REACH_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_SPINNER_AND_NEW_THREAD_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4032,6 +4033,32 @@ fn signal_permits_per_thread_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "signal-permits-per-thread guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn container_runtime_rows_guest() -> &'static Path {
+    CONTAINER_RUNTIME_ROWS_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("container-runtime-rows");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the container-runtime-rows guest directory");
+        let guest = build_root.join("container_runtime_rows");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/container_runtime_rows.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the container-runtime-rows guest");
+        assert!(
+            output.status.success(),
+            "container-runtime-rows guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -27652,6 +27679,69 @@ fn run_kvm_a_parked_wait_leaves_nothing_to_refuse_an_exec() {
             );
         }
     }
+}
+
+/// tests/c/container_runtime_rows.c: three calls container runtimes make,
+/// each determinized for the nested-containers S2 stage, with the results
+/// the guest sees, on ptrace at L2:
+///
+/// - `setrlimit(RLIMIT_NPROC)` to 1048576 (crun applies podman's rootful
+///   default) succeeds and getrlimit and prlimit read it back from Detcore's
+///   virtual limits. At 4a600a44 it was EPERM and both still read unlimited.
+/// - `close_range(first, last, CLOSE_RANGE_CLOEXEC)` (crun, before exec)
+///   marks the range close-on-exec and leaves the descriptor below it alone.
+///   At 4a600a44 it was ENOSYS and nothing was marked.
+/// - A child's exit read as SIGCHLD from a signalfd (conmon) has Linux's
+///   signal, code, status and pid, and 0 in `ssi_utime` and `ssi_stime` after
+///   the child burned host CPU time. Zeroing them is a documented divergence
+///   from Linux, which reports the child's real CPU ticks
+///   (`zero_signalfd_child_cpu_times`, as `scheduler::child_exit_sigchld`
+///   shows 0): those ticks are host timing. Open item: getrusage and times
+///   report logical CPU time instead of 0, so the two views disagree. At
+///   4a600a44 the record carried the host's ticks, and two runs diverged at
+///   the signalfd read.
+#[test]
+fn run_ptrace_container_runtime_calls_read_as_determinized() {
+    let _guard = hermit_run_guard();
+    let guest = container_runtime_rows_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+    assert_eq!(
+        stdout(&output),
+        "nproc: setrlimit=0 getrlimit=1048576/1048576 prlimit=1048576/1048576\n\
+         cloexec: close_range=0 below=0 first=1 last=1\n\
+         sigchld: read=128 signo=17 code=CLD_EXITED status=7 pid=child errno=0 utime=0 \
+         stime=0\n\
+         sigchld: waitpid status=0x700\n"
+    );
 }
 
 /// `--no-namespace` runs the guest in its launcher's own namespaces, not in
