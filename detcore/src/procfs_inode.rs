@@ -289,6 +289,25 @@ fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
     })
 }
 
+/// The device of the run's own procfs: the procfs mounted at `/proc` in the
+/// host root Detcore started in (`crate::host_fs`), read once. A bind mount
+/// of it, and a mount namespace's copy, have the same device; each new
+/// `mount -t proc` makes an instance with a device of its own (fs/proc/root.c,
+/// `proc_get_tree`: `get_tree_nodev`). `None` where `/proc` there is no
+/// procfs, or cannot be read.
+pub(crate) fn run_procfs_device() -> Option<u64> {
+    static DEVICE: OnceLock<Option<u64>> = OnceLock::new();
+    *DEVICE.get_or_init(|| {
+        let on_procfs = crate::host_fs::statfs("/proc").is_ok_and(|filesystem| {
+            filesystem.f_type as u64 == reverie::syscalls::linux_abi::PROC_SUPER_MAGIC as u64
+        });
+        if !on_procfs {
+            return None;
+        }
+        crate::host_fs::stat("/proc").ok().map(|stat| stat.st_dev)
+    })
+}
+
 /// Whether a stat result can describe a procfs file: procfs has an anonymous
 /// device (major 0) and a 1024-byte block size. Other file systems match too
 /// (devpts does), so a match only means the caller should ask the kernel.

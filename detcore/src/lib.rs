@@ -2119,9 +2119,10 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// A call the backend refused with an errno that is its own, not
     /// Linux's: because it cannot keep the call below the task's changed root
     /// (`reverie::UnsupportedOperation::ChangedRoot`), or because the call's
-    /// path reaches procfs, which the backend exposes no file system of
-    /// (`reverie::UnsupportedOperation::Procfs`, such as a read below a
-    /// procfs the guest mounted). Named, and refused through the
+    /// path reaches a procfs instance other than the run's own, which the
+    /// backend exposes no file system of (`reverie::UnsupportedOperation::Procfs`,
+    /// such as a read below a procfs the guest mounted; see
+    /// [`claims_backend_refusal`]). Named, and refused through the
     /// unsupported-operation policy (the run stops; with
     /// `--allow-unsupported-syscalls` the guest gets the refusal's errno), as
     /// `Detcore::report_backend_refusal` names any other backend refusal.
@@ -9408,20 +9409,19 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
             // A call the backend refused because it cannot keep it below a
             // root the task changed with chroot
             // (`UnsupportedOperation::ChangedRoot`), or because its path
-            // reaches procfs, which the backend exposes no file system of
+            // reaches a procfs instance other than the run's own
             // (`UnsupportedOperation::Procfs`), is refused by name through the
             // unsupported-operation policy, never handed to the guest as
-            // Linux's answer: an EACCES where Linux finds the file is a
-            // silent divergence, and a run that goes on after it is already
-            // wrong. The rule is keyed on the refusal, not on a backend.
+            // Linux's answer ([`claims_backend_refusal`]). The rule is keyed
+            // on the refusal, not on a backend.
             let refusal = guest.take_unsupported_refusal();
             let res = match refusal {
                 Some(refusal)
-                    if matches!(
-                        refusal.operation,
-                        reverie::UnsupportedOperation::ChangedRoot
-                            | reverie::UnsupportedOperation::Procfs
-                    ) && matches!(&res, Err(Error::Errno(errno)) if *errno == refusal.errno) =>
+                    if claims_backend_refusal(
+                        &refusal,
+                        &res,
+                        procfs_inode::run_procfs_device(),
+                    ) =>
                 {
                     self.refuse_backend_declined_call(guest, call.number(), refusal)
                         .await
@@ -10053,6 +10053,119 @@ fn signal_ends_thread_group(status: &ExitStatus) -> bool {
     status
         .signal()
         .is_some_and(|signal| signal != Signal::SIGSYS as i32)
+}
+
+/// Whether the end of a syscall event refuses `refusal`, the typed refusal
+/// the backend recorded for the event, by name
+/// (`Detcore::refuse_backend_declined_call`) rather than handing the guest
+/// its errno as Linux's answer. Only where the event's `result` is that
+/// errno, and only for:
+/// - `ChangedRoot`: a call the backend cannot keep below the root the task
+///   changed with chroot;
+/// - `Procfs` on a procfs instance other than the run's own (`run_procfs`,
+///   `procfs_inode::run_procfs_device`), such as a lookup below a procfs the
+///   guest mounted with `mount -t proc`, which has a device of its own. There
+///   the backend's EACCES stands where Linux finds the file: a silent
+///   divergence, after which a run that goes on is already wrong.
+///
+/// A `Procfs` refusal on the run's own procfs keeps the backend's answer.
+/// That procfs includes its bind mounts and its copies in other mount
+/// namespaces, which have its device. Those are lookups below the guest's own
+/// `/proc` that Detcore does not serve, each a known gap with its own issue
+/// (`chdir("/proc/sys")` is EACCES on KVM,
+/// <https://github.com/rrnewton/hermit/issues/5062>). A refusal that names
+/// no device keeps the backend's answer too, as Detcore cannot tell which
+/// procfs it reached.
+fn claims_backend_refusal(
+    refusal: &reverie::UnsupportedRefusal,
+    result: &Result<i64, Error>,
+    run_procfs: Option<u64>,
+) -> bool {
+    let claimed = match refusal.operation {
+        reverie::UnsupportedOperation::ChangedRoot => true,
+        reverie::UnsupportedOperation::Procfs => refusal
+            .object_device
+            .is_some_and(|reached| run_procfs != Some(reached)),
+        _ => false,
+    };
+    claimed && matches!(result, Err(Error::Errno(errno)) if *errno == refusal.errno)
+}
+
+#[cfg(test)]
+mod backend_refusal_claim_tests {
+    use super::*;
+
+    const RUN_PROCFS: u64 = 0x99;
+
+    fn refusal(operation: reverie::UnsupportedOperation) -> reverie::UnsupportedRefusal {
+        reverie::UnsupportedRefusal::new(operation, Errno::EACCES, "the backend's diagnostic")
+    }
+
+    fn eacces() -> Result<i64, Error> {
+        Err(Error::Errno(Errno::EACCES))
+    }
+
+    /// A chroot refusal is claimed whenever the call ended with its errno.
+    #[test]
+    fn a_changed_root_refusal_is_claimed_at_its_errno() {
+        let changed_root = refusal(reverie::UnsupportedOperation::ChangedRoot);
+        assert!(claims_backend_refusal(
+            &changed_root,
+            &eacces(),
+            Some(RUN_PROCFS)
+        ));
+        assert!(claims_backend_refusal(&changed_root, &eacces(), None));
+        assert!(!claims_backend_refusal(
+            &changed_root,
+            &Ok(0),
+            Some(RUN_PROCFS)
+        ));
+        assert!(!claims_backend_refusal(
+            &changed_root,
+            &Err(Error::Errno(Errno::ENOENT)),
+            Some(RUN_PROCFS)
+        ));
+    }
+
+    /// A procfs refusal is claimed only on another procfs instance than the
+    /// run's own, and only when the call ended with its errno. On the run's
+    /// own procfs (its binds and namespace copies have its device), or with
+    /// no device named, the backend's answer stands.
+    #[test]
+    fn a_procfs_refusal_is_claimed_only_on_another_instance() {
+        let procfs = refusal(reverie::UnsupportedOperation::Procfs);
+        let on = |device| procfs.with_object_device(device);
+        assert!(claims_backend_refusal(
+            &on(0x9a),
+            &eacces(),
+            Some(RUN_PROCFS)
+        ));
+        assert!(claims_backend_refusal(&on(0x9a), &eacces(), None));
+        assert!(!claims_backend_refusal(
+            &on(RUN_PROCFS),
+            &eacces(),
+            Some(RUN_PROCFS)
+        ));
+        assert!(!claims_backend_refusal(
+            &procfs,
+            &eacces(),
+            Some(RUN_PROCFS)
+        ));
+        assert!(!claims_backend_refusal(&procfs, &eacces(), None));
+        assert!(!claims_backend_refusal(&on(0x9a), &Ok(0), Some(RUN_PROCFS)));
+        assert!(!claims_backend_refusal(
+            &on(0x9a),
+            &Err(Error::Errno(Errno::ENOENT)),
+            Some(RUN_PROCFS)
+        ));
+    }
+
+    /// Other refusals are left to `judge_backend_refusal`.
+    #[test]
+    fn other_refusals_are_not_claimed_here() {
+        let other = refusal(reverie::UnsupportedOperation::MountNamespace);
+        assert!(!claims_backend_refusal(&other, &eacces(), Some(RUN_PROCFS)));
+    }
 }
 
 #[cfg(test)]
