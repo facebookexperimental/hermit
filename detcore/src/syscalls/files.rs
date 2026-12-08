@@ -15111,13 +15111,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
         let reread = || procfs_inode::procfs_mounts(tid, stat.dev, true);
         let task = std::path::PathBuf::from(format!("/proc/{tid}"));
-        match procfs_inode::path_within(
-            &mounts,
-            mount_id,
-            &canonical,
-            reread,
-            |point| procfs_inode::mount_root_in(&task, point),
-        ) {
+        match procfs_inode::path_within(&mounts, mount_id, &canonical, reread, |point| {
+            procfs_inode::mount_root_in(&task, point)
+        }) {
             Ok(within) => ProcfsEntry::At(within),
             // The guest reached the file through a mount that its mount
             // table, read again, does not list at a mount point where Detcore

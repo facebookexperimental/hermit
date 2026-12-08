@@ -1834,8 +1834,8 @@ mod event_tests {
             // longer refused: the mount model performs it, which this event
             // guest cannot; the e2e and L2 runs cover it.)
             (0x0002_0001, Err(Errno::EINVAL)),
-            (0x1000_0000, Err(Errno::EPERM)),  // CLONE_NEWUSER
-            (0x0010_0000, Err(Errno::EPERM)),  // UNSHARE_EMPTY_MNTNS
+            (0x1000_0000, Err(Errno::EPERM)), // CLONE_NEWUSER
+            (0x0010_0000, Err(Errno::EPERM)), // UNSHARE_EMPTY_MNTNS
         ] {
             let (_tool, mut guest) = event_guest(FdType::Regular, None);
             let tool = <Detcore as Tool>::new(guest.pid(), &guest.config);

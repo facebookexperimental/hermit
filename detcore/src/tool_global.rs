@@ -8252,12 +8252,7 @@ impl GlobalState {
         mountpoint_rewrites.dedup();
         let view = StaticView {
             shown,
-            device_rewrites: self
-                .cfg
-                .mountinfo_device_rewrites
-                .iter()
-                .copied()
-                .collect(),
+            device_rewrites: self.cfg.mountinfo_device_rewrites.iter().copied().collect(),
             mountpoint_rewrites,
         };
         let presentation = DetPresentation {

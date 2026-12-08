@@ -174,7 +174,6 @@ impl KernelMount {
         }
         out
     }
-
 }
 
 /// A namespace's whole mount table, as the performer read it back.
@@ -858,7 +857,16 @@ impl GuestMountState {
                 facts,
                 outcome,
                 now,
-            } => self.commit(task, &op, &facts, outcome, now, numbering, devices, presentation),
+            } => self.commit(
+                task,
+                &op,
+                &facts,
+                outcome,
+                now,
+                numbering,
+                devices,
+                presentation,
+            ),
             MountRpc::Render { task, mounts } => {
                 let rendered = self.render(task, mounts);
                 // DEBUG(d1): dump each rendering when asked, for triage.
@@ -1071,11 +1079,9 @@ impl GuestMountState {
                 }
             }
         }
-        if let Some(root) = table
-            .mounts
-            .iter()
-            .find(|m| !by_unique.contains_key(&m.parent_unique_id) || m.parent_unique_id == m.unique_id)
-            && root.parent_unique_id != root.unique_id
+        if let Some(root) = table.mounts.iter().find(|m| {
+            !by_unique.contains_key(&m.parent_unique_id) || m.parent_unique_id == m.unique_id
+        }) && root.parent_unique_id != root.unique_id
             && let Some(number) = numbering.number(u64::from(root.classic_parent_id))
         {
             self.root_parent.insert(ns, number);
@@ -1114,9 +1120,12 @@ impl GuestMountState {
                     Ok(fact) => fact,
                     Err(errno) => return Ok(Err(nsm::Errno::from_raw(*errno))),
                 };
-                let mount = self.model.mount_by_kernel(fact.kernel_mount_id).ok_or_else(|| {
-                    "an operand resolved on a mount the model does not hold".to_owned()
-                })?;
+                let mount = self
+                    .model
+                    .mount_by_kernel(fact.kernel_mount_id)
+                    .ok_or_else(|| {
+                        "an operand resolved on a mount the model does not hold".to_owned()
+                    })?;
                 let mount_visible = self
                     .model
                     .visible_path(mount)
@@ -1240,7 +1249,10 @@ impl GuestMountState {
             MountOp::Mount { flags, .. }
                 if flags & nsm::MS_BIND != 0 && flags & nsm::MS_REMOUNT == 0 =>
             {
-                match (facts.first().and_then(absolute), facts.get(1).and_then(absolute)) {
+                match (
+                    facts.first().and_then(absolute),
+                    facts.get(1).and_then(absolute),
+                ) {
                     (Some(source), Some(target)) => Some((source, target)),
                     _ => None,
                 }
@@ -1248,10 +1260,13 @@ impl GuestMountState {
             _ => None,
         };
         let observed = nsm::Observed::Table {
-            result: outcome
-                .result
-                .map_err(nsm::Errno::from_raw),
-            mounts: outcome.table.mounts.iter().map(KernelMount::model_row).collect(),
+            result: outcome.result.map_err(nsm::Errno::from_raw),
+            mounts: outcome
+                .table
+                .mounts
+                .iter()
+                .map(KernelMount::model_row)
+                .collect(),
         };
         let mut ids = DetIds {
             counters: &mut self.counters,
@@ -1267,11 +1282,12 @@ impl GuestMountState {
                     refusal.reason.name()
                 ));
             }
-            Ok(nsm::Decision::Admit(pending)) => match pending.commit(observed, &mut ids, &mut clock)
-            {
-                Ok(committed) => committed,
-                Err(divergence) => return diverged(divergence.detail),
-            },
+            Ok(nsm::Decision::Admit(pending)) => {
+                match pending.commit(observed, &mut ids, &mut clock) {
+                    Ok(committed) => committed,
+                    Err(divergence) => return diverged(divergence.detail),
+                }
+            }
         };
         drop(ids);
         let by_unique: BTreeMap<u64, &KernelMount> = outcome
@@ -1300,8 +1316,8 @@ impl GuestMountState {
                     .find(|m| self.model.visible_path(m.id).as_deref() == Some(path.as_slice()))
                     .map(|m| m.id),
                 // A recursive bind's copy of a submount below the source.
-                (None, Some((source, target)), Some(path)) if path != target => {
-                    below(path, target).and_then(|rel| {
+                (None, Some((source, target)), Some(path)) if path != target => below(path, target)
+                    .and_then(|rel| {
                         let at = nsm_join(source, &rel);
                         self.model
                             .mounts_in(ns)
@@ -1312,10 +1328,11 @@ impl GuestMountState {
                                     && m.sb == sb
                                     && m.root == root
                             })
-                            .find(|m| self.model.visible_path(m.id).as_deref() == Some(at.as_slice()))
+                            .find(|m| {
+                                self.model.visible_path(m.id).as_deref() == Some(at.as_slice())
+                            })
                             .map(|m| m.id)
-                    })
-                }
+                    }),
                 _ => None,
             };
             let hidden = original.is_some_and(|o| !self.presented.contains_key(&o));
@@ -1600,10 +1617,7 @@ mod tests {
         let task = DetTid::from_raw(3);
         let reply = state.handle(
             task,
-            MountRpc::Seed {
-                table,
-                now: (0, 0),
-            },
+            MountRpc::Seed { table, now: (0, 0) },
             &mut Pool(0),
             &mut Devs(0),
             &view,
@@ -1612,7 +1626,10 @@ mod tests {
         assert_eq!(reply, MountReply::Seeded);
         let MountReply::Rendered(Some(text)) = state.handle(
             task,
-            MountRpc::Render { task, mounts: false },
+            MountRpc::Render {
+                task,
+                mounts: false,
+            },
             &mut Pool(100),
             &mut Devs(0),
             &view,

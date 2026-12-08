@@ -184,7 +184,10 @@ fn sm_string(strings: &[u8], offset: u32) -> Vec<u8> {
 }
 
 impl<T: RecordOrReplay> Detcore<T> {
-    async fn map_scratch<G: Guest<Self>>(&self, guest: &mut G) -> Result<Scratch, PerformerFailure> {
+    async fn map_scratch<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+    ) -> Result<Scratch, PerformerFailure> {
         let mapped = guest
             .inject_with_retry(raw(
                 Sysno::mmap,
@@ -244,8 +247,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     ],
                 ))
                 .await
-                .map_err(|e| failed("listmount", "listmount", e))?
-                as usize;
+                .map_err(|e| failed("listmount", "listmount", e))? as usize;
             let mut bytes = vec![0_u8; n * 8];
             guest
                 .memory()
@@ -465,7 +467,10 @@ impl<T: RecordOrReplay> Detcore<T> {
         let path_bytes = if is_mount_root {
             b"/".to_vec()
         } else {
-            match self.kernel_path(guest, scratch, path, follow, file_type).await? {
+            match self
+                .kernel_path(guest, scratch, path, follow, file_type)
+                .await?
+            {
                 Ok(bytes) => bytes,
                 Err(errno) => return Ok(Err(errno)),
             }
@@ -558,7 +563,8 @@ impl<T: RecordOrReplay> Detcore<T> {
                     [scratch.at(PATH_OFFSET), PATH_LEN, 0, 0, 0, 0],
                 ))
                 .await
-                .map_err(|e| failed("getcwd", "getcwd of an operand", e))? as usize;
+                .map_err(|e| failed("getcwd", "getcwd of an operand", e))?
+                as usize;
             let mut bytes = vec![0_u8; n.saturating_sub(1)];
             guest
                 .memory()
@@ -630,11 +636,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         );
         crate::syscalls::helpers::report_refusal_reason(true, &message);
         crate::tool_global::report_policy_refusal(guest, message).await;
-        crate::tool_global::unrecoverable_shutdown(
-            guest,
-            detcore_model::HERMIT_POLICY_REFUSAL_EXIT,
-        )
-        .await
+        crate::tool_global::unrecoverable_shutdown(guest, detcore_model::HERMIT_POLICY_REFUSAL_EXIT)
+            .await
     }
 
     /// A refusal by name (step M1) of a call the model does not cover, or
@@ -721,7 +724,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         let scratch = match self.map_scratch(guest).await {
             Ok(scratch) => scratch,
             Err(failure) => {
-                return self.finish_transition(guest, call, failure.before_perform()).await;
+                return self
+                    .finish_transition(guest, call, failure.before_perform())
+                    .await;
             }
         };
         let outcome = self
@@ -826,7 +831,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                     .memory()
                     .write_exact(scratch.addr_mut(DATA_OFFSET), &bytes)
                 {
-                    return Transition::Refused(format!("staging effective mount options: {errno}"));
+                    return Transition::Refused(format!(
+                        "staging effective mount options: {errno}"
+                    ));
                 }
                 let (sysno, mut args) = call.into_parts();
                 args.arg4 = scratch.at(DATA_OFFSET);
@@ -1076,7 +1083,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 let paths = Self::operand_pointers(&op, [args.arg0, args.arg1]);
                 self.guest_mount_transition(guest, call, op, &paths).await
             }
-            Sysno::unshare => self.handle_unshare_mount_ns(guest, call, args.arg0 as u64).await,
+            Sysno::unshare => {
+                self.handle_unshare_mount_ns(guest, call, args.arg0 as u64)
+                    .await
+            }
             // The new mount API: ENOSYS, as a kernel built without it answers
             // (plan section 2.2), so util-linux falls back to `mount(2)`.
             _ => Err(Errno::ENOSYS.into()),
