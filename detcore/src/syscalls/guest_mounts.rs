@@ -2822,4 +2822,199 @@ mod tests {
         stx[0..4].copy_from_slice(&(0x1_u32 | 0x100).to_le_bytes());
         assert_eq!(statx_dir_identity(&stx).0.btime, None);
     }
+
+    /// A thread whose injected calls answer from a script, for the rename
+    /// steps of `rename_overlay_temp_names`: `getdents64` lists `listing`
+    /// once (into the guest's buffer, which is this process's memory), the
+    /// run's sequence answers `numbers`, and `renameat2` fails with `rename`.
+    struct RenameGuest {
+        config: crate::Config,
+        thread: crate::ThreadState<()>,
+        listing: std::sync::Mutex<Option<Vec<u8>>>,
+        numbers: Vec<u64>,
+        rename: Errno,
+        renames: std::sync::Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+    }
+
+    #[reverie::tool]
+    impl reverie::GlobalRPC<crate::GlobalState> for RenameGuest {
+        async fn send_rpc(
+            &self,
+            message: <crate::GlobalState as reverie::GlobalTool>::Request,
+        ) -> <crate::GlobalState as reverie::GlobalTool>::Response {
+            match message.2 {
+                crate::tool_global::GlobalRequest::GuestMounts(rpc)
+                    if matches!(*rpc, MountRpc::ReserveOverlayTempNames { .. }) =>
+                {
+                    (
+                        None,
+                        crate::tool_global::GlobalResponse::GuestMounts(Box::new(
+                            MountReply::OverlayTempNames {
+                                numbers: self.numbers.clone(),
+                            },
+                        )),
+                    )
+                }
+                other => panic!("an unexpected RPC: {other:?}"),
+            }
+        }
+        fn config(&self) -> &crate::Config {
+            &self.config
+        }
+    }
+
+    #[reverie::tool]
+    impl Guest<Detcore<crate::record_or_replay::NoopTool>> for RenameGuest {
+        type Memory = reverie::syscalls::LocalMemory;
+        type Stack = crate::syscall_hot_path_tests::UnusedStack;
+        fn pid(&self) -> reverie::Pid {
+            reverie::Pid::from_raw(4343)
+        }
+        fn tid(&self) -> reverie::Pid {
+            reverie::Pid::from_raw(4343)
+        }
+        fn ppid(&self) -> Option<reverie::Pid> {
+            None
+        }
+        fn memory(&self) -> reverie::syscalls::LocalMemory {
+            reverie::syscalls::LocalMemory::new()
+        }
+        fn thread_state(&self) -> &crate::ThreadState<()> {
+            &self.thread
+        }
+        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<()> {
+            &mut self.thread
+        }
+        async fn regs(&mut self) -> libc::user_regs_struct {
+            panic!("no registers")
+        }
+        async fn stack(&mut self) -> crate::syscall_hot_path_tests::UnusedStack {
+            panic!("no scratch stack")
+        }
+        async fn daemonize(&mut self) {
+            panic!("no daemonizing")
+        }
+        async fn inject<S: SyscallInfo>(&mut self, call: S) -> Result<i64, Errno> {
+            let (sysno, args) = call.into_parts();
+            match sysno {
+                Sysno::getdents64 => match self.listing.lock().unwrap().take() {
+                    Some(listing) => {
+                        // SAFETY: the buffer is the test's own scratch, at
+                        // least as long as the count passed.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                listing.as_ptr(),
+                                args.arg1 as *mut u8,
+                                listing.len(),
+                            );
+                        }
+                        Ok(listing.len() as i64)
+                    }
+                    None => Ok(0),
+                },
+                Sysno::renameat2 => {
+                    // SAFETY: both names are NUL-terminated in the scratch.
+                    let name = |at: usize| unsafe {
+                        std::ffi::CStr::from_ptr(at as *const libc::c_char)
+                            .to_bytes()
+                            .to_vec()
+                    };
+                    self.renames
+                        .lock()
+                        .unwrap()
+                        .push((name(args.arg1), name(args.arg3)));
+                    Err(self.rename)
+                }
+                other => panic!("an unexpected injection: {other:?}"),
+            }
+        }
+        async fn inject_with_purpose<S: SyscallInfo>(
+            &mut self,
+            call: S,
+            _purpose: reverie::InjectionPurpose,
+        ) -> Result<i64, Error> {
+            self.inject(call).await.map_err(Error::from)
+        }
+        async fn inject_restartable<S: SyscallInfo>(&mut self, call: S) -> Result<i64, Errno> {
+            self.inject(call).await
+        }
+        async fn tail_inject<S: SyscallInfo>(&mut self, _call: S) -> reverie::Never {
+            panic!("no tail injection")
+        }
+        fn injected_syscalls(&self) -> Option<u64> {
+            None
+        }
+        fn pidfd_self_spelling(&self) -> reverie::PidfdSelfSpelling {
+            reverie::PidfdSelfSpelling::Unknown
+        }
+        fn set_timer(&mut self, _: reverie::TimerSchedule) -> Result<(), Error> {
+            panic!("no timer")
+        }
+        fn set_timer_precise(&mut self, _: reverie::TimerSchedule) -> Result<(), Error> {
+            panic!("no timer")
+        }
+        fn read_clock(&mut self) -> Result<u64, Error> {
+            panic!("no clock")
+        }
+    }
+
+    /// A rename of a released overlay's temporary file that fails (fault
+    /// injected: `renameat2` answers `EIO`) is a failure by name, which,
+    /// after the unmount, stops the run as a guest-mount divergence named
+    /// "overlay temporary names", with the directory and both names: never
+    /// the host's name left in place in silence.
+    #[test]
+    fn a_failed_rename_stops_the_run_by_name() {
+        let config = crate::Config::default();
+        let mut thread =
+            crate::ThreadState::new(detcore_model::pid::DetPid::from_raw(4343), &config, ());
+        thread.detpid = Some(detcore_model::pid::DetPid::from_raw(4343));
+        let listing: Vec<u8> = [&b"."[..], b"..", b"#369"]
+            .iter()
+            .enumerate()
+            .flat_map(|(ino, name)| dirent(ino as u64 + 100, name))
+            .collect();
+        let mut guest = RenameGuest {
+            config: config.clone(),
+            thread,
+            listing: std::sync::Mutex::new(Some(listing)),
+            numbers: vec![0x8000_0000],
+            rename: Errno::EIO,
+            renames: std::sync::Mutex::new(Vec::new()),
+        };
+        let tool: Detcore<crate::record_or_replay::NoopTool> =
+            <Detcore<crate::record_or_replay::NoopTool> as reverie::Tool>::new(
+                reverie::Pid::from_raw(4343),
+                &config,
+            );
+        let memory = vec![0_u8; SCRATCH_LEN];
+        let scratch = Scratch {
+            base: memory.as_ptr() as usize,
+        };
+        let failure = futures::executor::block_on(tool.rename_overlay_temp_names(
+            &mut guest,
+            &scratch,
+            9,
+            "/t/w/work",
+        ))
+        .expect_err("a failed rename is a failure");
+        assert_eq!(
+            guest.renames.lock().unwrap().clone(),
+            vec![(b"#369".to_vec(), b"#80000000".to_vec())]
+        );
+        match failure.after_perform("overlay temporary names") {
+            Transition::Diverged(what, detail) => {
+                assert_eq!(what, "overlay temporary names");
+                assert!(
+                    detail.contains("renaming #369 to #80000000 in /t/w/work"),
+                    "{detail}"
+                );
+                assert!(
+                    detail.contains("Input/output error") || detail.contains("EIO"),
+                    "{detail}"
+                );
+            }
+            _ => panic!("a failed rename after the unmount must stop the run by name"),
+        }
+    }
 }

@@ -15767,6 +15767,176 @@ fn guest_mount_namespace() {
     );
 }
 
+/// Overlayfs's temporary names, presented from the run (the guest
+/// tests/nested-containers/guests/overlay-temp-names.py, as root in Hermit's
+/// container, under `--strict`): three overlays in turn, each mounted with
+/// mount(2), given a whiteout through it (which overlayfs links to the
+/// whiteout it keeps in `<workdir>/work`, named from one counter for the
+/// whole host), unmounted with umount2, and its work directory listed. The
+/// unmount releases the superblock, so Detcore renames that file from the
+/// run's own sequence: the listings show `#80000000`, `#80000001` and
+/// `#80000002`, never the host's numbers, and a second run prints the same
+/// bytes. Overlay "b"'s work directory has a comma and a space in its name,
+/// which the kernel shows octal-escaped in the mount's options. A host whose
+/// kernel refuses the guest's overlay mount (no overlayfs, or no overlay
+/// mounts in a user namespace) records a named skip.
+#[test]
+fn overlay_temporary_names_are_presented_from_the_run() {
+    let _guard = hermit_run_guard();
+    let test = "overlay_temporary_names_are_presented_from_the_run";
+    let Some(first) = overlay_temp_names_case(test, "three") else {
+        return;
+    };
+    let stdout = String::from_utf8_lossy(&first.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&first.stderr).into_owned();
+    assert!(
+        first.status.success(),
+        "status {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        first.status
+    );
+    for (overlay, name) in [("a", "#80000000"), ("b", "#80000001"), ("c", "#80000002")] {
+        let line = format!("overlay {overlay}: work=['{name}'] upper=['f']");
+        assert!(
+            stdout.lines().any(|shown| shown == line),
+            "no line {line:?}:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "RESULT overlay-temp-names three done"),
+        "{stdout}"
+    );
+    let second = overlay_temp_names_case(test, "three").expect("the first run was not skipped");
+    assert_eq!(
+        String::from_utf8_lossy(&second.stdout),
+        stdout,
+        "a second run printed other bytes"
+    );
+}
+
+/// One case of the overlay temporary-name guest
+/// (tests/nested-containers/guests/overlay-temp-names.py) under `--strict`,
+/// as root in Hermit's container with a fresh tmpfs at /tmp/w; `None` when
+/// the host kernel refuses the guest's overlay mount, which records a named
+/// skip for `test`.
+fn overlay_temp_names_case(test: &str, case: &str) -> Option<Output> {
+    let guest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("hermit-cli should be inside the repository")
+        .join("tests/nested-containers/guests/overlay-temp-names.py");
+    let output = hermit(&[
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--mount",
+        "type=tmpfs,target=/tmp/w",
+        "--",
+        "/usr/bin/python3",
+        "-I",
+        guest.to_str().expect("a UTF-8 repository path"),
+        "/tmp/w",
+        case,
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success()
+        && [": Operation not permitted", ": No such device"]
+            .iter()
+            .any(|refusal| stderr.contains(&format!("mount /tmp/w/a{refusal}")))
+    {
+        record_test_skip(
+            test,
+            "the host kernel refuses the guest's overlay mount (no overlayfs, or no overlay \
+             mounts in a user namespace)",
+        );
+        return None;
+    }
+    Some(output)
+}
+
+/// A guest overlay's work directory is not read before the kernel has
+/// released the overlay and Detcore has presented its temporary names: a
+/// listing of it while the overlay is mounted, or after a lazy unmount that
+/// left it held by an open file (the kernel releases it later, when the file
+/// is closed, which Detcore does not see), stops the run by name.
+#[test]
+fn an_overlays_work_directory_is_refused_until_its_names_are_presented() {
+    let _guard = hermit_run_guard();
+    let test = "an_overlays_work_directory_is_refused_until_its_names_are_presented";
+    for (case, why) in [
+        ("live", "the overlay is mounted"),
+        ("held", "the overlay was not seen released"),
+    ] {
+        let Some(output) = overlay_temp_names_case(test, case) else {
+            return;
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(122),
+            "case {case}: not a policy refusal\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("reads the work directory of an overlay a guest mounted")
+                && stderr.contains(why),
+            "case {case}: the refusal does not name the work directory and {why:?}:\n{stderr}"
+        );
+        assert!(
+            !stdout.contains("work=["),
+            "case {case}: the guest listed the work directory:\n{stdout}"
+        );
+    }
+}
+
+/// The temporary names are presented when the kernel releases the overlay's
+/// superblock, however its last mount goes: with a bind mount of it, at the
+/// second unmount only (one rename, `#80000000`); with a lazy unmount of a
+/// tmpfs it is mounted on; and from a child whose root `chroot` moved to the
+/// overlay's base, in the overlay's own work directory, never in the
+/// unrelated directory the work directory's absolute path names from that
+/// root.
+#[test]
+fn overlay_temporary_names_are_presented_when_the_superblock_is_released() {
+    let _guard = hermit_run_guard();
+    let test = "overlay_temporary_names_are_presented_when_the_superblock_is_released";
+    for (case, lines) in [
+        ("several", &["overlay a: work=['#80000000'] upper=['f']"][..]),
+        ("detach", &["overlay a: work=['#80000000'] upper=['f']"][..]),
+        (
+            "chroot",
+            &[
+                "child status 0",
+                "overlay a: work=['#80000000'] upper=['f']",
+                "unrelated: ['#5']",
+            ][..],
+        ),
+    ] {
+        let Some(output) = overlay_temp_names_case(test, case) else {
+            return;
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "case {case}: status {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        for line in lines {
+            assert!(
+                stdout.lines().any(|shown| shown == *line),
+                "case {case}: no line {line:?}:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+        assert!(
+            stdout
+                .lines()
+                .any(|shown| shown == format!("RESULT overlay-temp-names {case} done")),
+            "case {case}:\n{stdout}"
+        );
+    }
+}
+
 /// The mountpoints of `mountinfo`'s rows, in order.
 fn mountinfo_mountpoints(mountinfo: &str) -> Vec<String> {
     mountinfo
