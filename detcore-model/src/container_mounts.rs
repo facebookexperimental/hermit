@@ -373,6 +373,18 @@ pub struct ContainerMountTable {
     /// of a namespace Hermit did not make.
     #[serde(default)]
     pub mounts_locked: bool,
+    /// Where [`Self::mounts_locked`]: the kernel's IDs (nsfs inode numbers)
+    /// of the PID, network and IPC namespaces of Hermit's container, which
+    /// stay owned by the container's user namespace, one level above the
+    /// guest's. Linux refuses the guest a new `proc`, `sysfs` or `mqueue`
+    /// instance in one of them (EPERM: each needs CAP_SYS_ADMIN over the
+    /// namespace's owner). 0 where unknown.
+    #[serde(default)]
+    pub container_pid_ns: u64,
+    #[serde(default)]
+    pub container_net_ns: u64,
+    #[serde(default)]
+    pub container_ipc_ns: u64,
 }
 
 /// Only the table's size: Detcore logs its whole configuration, this table
@@ -506,6 +518,9 @@ impl ContainerMountTable {
             hidden_unique_ids: Vec::new(),
             mount_namespace_id: 0,
             mounts_locked: false,
+            container_pid_ns: 0,
+            container_net_ns: 0,
+            container_ipc_ns: 0,
         }
     }
 
@@ -1461,6 +1476,9 @@ mod tests {
             hidden_unique_ids: vec![(50, 9000)],
             mount_namespace_id: 4,
             mounts_locked: false,
+            container_pid_ns: 0,
+            container_net_ns: 0,
+            container_ipc_ns: 0,
         };
         let gone = |unique: u64| -> Result<bool, String> {
             assert_eq!(unique, 9000);

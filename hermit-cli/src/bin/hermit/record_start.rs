@@ -667,8 +667,10 @@ impl StartOpts {
         );
         let mut container = namespace_container(self.pins_threads(), None)?;
         network.configure(&mut container, false);
+        // The init locks the mounts (`IdentityGuard::lock_mounts_in_init`).
+        container.writable_sysfs();
         let (mut identity_mounts, mut identity_guard) = identity_hardening_mounts(None)?;
-        identity_guard.lock_mounts_in_init();
+        identity_guard.lock_mounts_in_init(network.uses_local_namespace(false));
         let dev_shm = private_dev_shm(self.mount.iter().map(Mount::get_target));
         // The caller's mounts below `/dev/shm`, which go into the private one.
         let (into_dev_shm, user_mounts): (Vec<_>, Vec<_>) = self

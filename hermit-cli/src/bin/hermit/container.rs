@@ -199,6 +199,39 @@ fn mount_rows() -> io::Result<Vec<MountRow>> {
         .collect()
 }
 
+/// The ID (nsfs inode number) of this process's namespace of `kind` (`pid`,
+/// `net` or `ipc`), where its owner is not this process's user namespace
+/// (`NS_GET_USERNS`, which answers EPERM for an owner above it); 0 where this
+/// process's user namespace owns it.
+fn namespace_owned_above(kind: &str) -> Result<u64, Error> {
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+    const NS_GET_USERNS: libc::c_ulong = 0xb701;
+    let namespace = fs::File::open(format!("/proc/self/ns/{kind}"))
+        .with_context(|| format!("Failed to open this process's {kind} namespace"))?;
+    // SAFETY: NS_GET_USERNS takes no argument and returns a new descriptor.
+    let owner = unsafe { libc::ioctl(namespace.as_raw_fd(), NS_GET_USERNS) };
+    if owner < 0 {
+        let error = io::Error::last_os_error();
+        // EPERM: the owner is outside this process's user namespace, an
+        // ancestor of it (ioctl_ns(2)).
+        if error.raw_os_error() == Some(libc::EPERM) {
+            return Ok(namespace.metadata()?.ino());
+        }
+        return Err(error).with_context(|| {
+            format!("Failed to find the owner of this process's {kind} namespace")
+        });
+    }
+    // SAFETY: the descriptor the ioctl returned is this function's to own.
+    let owner = unsafe { fs::File::from_raw_fd(owner) };
+    let user = fs::metadata("/proc/self/ns/user")?.ino();
+    Ok(if owner.metadata()?.ino() == user {
+        0
+    } else {
+        namespace.metadata()?.ino()
+    })
+}
+
 /// This process's mount namespace, every row of it (host FUSE seed rows
 /// included).
 fn namespace_rows() -> Result<Vec<detcore_model::container_mounts::ContainerMount>, Error> {
@@ -757,6 +790,10 @@ pub(super) struct IdentityGuard {
     /// Whether the container's init is to lock them, once it has recorded
     /// the plan ([`Self::lock_mounts_if_asked`]).
     lock_in_init: bool,
+    /// Whether the container has a network namespace of its own
+    /// (`Container::local_networking_only`), which the lock makes anew in
+    /// the guest's nested user namespace.
+    local_network: bool,
 }
 
 /// One mount of the container's mount plan.
@@ -845,6 +882,7 @@ impl IdentityGuard {
             image_overlay: None,
             mounts_locked: false,
             lock_in_init: false,
+            local_network: false,
         }
     }
 
@@ -856,9 +894,11 @@ impl IdentityGuard {
 
     /// The container's init is to lock these mounts for the guest, once it
     /// has recorded the plan ([`Self::lock_mounts_if_asked`],
-    /// [`GUEST_MOUNTS_LOCKED`]).
-    pub(super) fn lock_mounts_in_init(&mut self) {
+    /// [`GUEST_MOUNTS_LOCKED`]); `local_network` where the container has a
+    /// network namespace of its own, which the lock makes anew.
+    pub(super) fn lock_mounts_in_init(&mut self, local_network: bool) {
         self.lock_in_init = GUEST_MOUNTS_LOCKED;
+        self.local_network = local_network;
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
@@ -888,10 +928,10 @@ impl IdentityGuard {
             MountPlan::Recorded(_, _, Some(rows)) => rows.clone(),
             _ => namespace_rows()?,
         };
-        reverie::process::lock_mounts_of_current_process().map_err(|errno| {
+        reverie::process::lock_mounts_of_current_process().map_err(|error| {
             anyhow!(
                 "Failed to lock the container's mounts for the guest in a nested user namespace: \
-                 {errno}"
+                 {error}"
             )
         })?;
         let after = namespace_rows()?;
@@ -940,6 +980,17 @@ impl IdentityGuard {
                     None::<&str>,
                 );
             }
+        }
+        // The container's network namespace, made anew in the guest's user
+        // namespace, which then owns it: after the record's restatement,
+        // whose correspondence holds the copy's mounts only.
+        if self.local_network {
+            reverie::process::own_network_namespace_anew().map_err(|error| {
+                anyhow!(
+                    "Failed to make the container's network namespace anew in the guest's user \
+                     namespace: {error}"
+                )
+            })?;
         }
         self.mounts_locked = true;
         Ok(())
@@ -1258,6 +1309,14 @@ impl IdentityGuard {
         let base = hermit::base_mountpoint_mount_ids();
         let mut table = ContainerMountTable::select(&rows, &installed, &base, &never);
         table.mounts_locked = self.mounts_locked;
+        if self.mounts_locked {
+            // This init is in the guest's user namespace and in the PID,
+            // network and IPC namespaces the guest starts in: each that the
+            // user namespace does not own is recorded.
+            table.container_pid_ns = namespace_owned_above("pid")?;
+            table.container_net_ns = namespace_owned_above("net")?;
+            table.container_ipc_ns = namespace_owned_above("ipc")?;
+        }
         // Each hidden mount's unique ID, which the kernel never reuses, read
         // with the table: Detcore checks a hidden mount is still attached
         // before it maps a file on its classic ID, which a later mount can
@@ -2348,6 +2407,7 @@ pub(super) fn identity_hardening_mounts_on(
             image_overlay: None,
             mounts_locked: false,
             lock_in_init: false,
+            local_network: false,
         },
     ))
 }
@@ -9540,6 +9600,7 @@ mod tests {
             image_overlay: None,
             mounts_locked: false,
             lock_in_init: false,
+            local_network: false,
         };
 
         let rewrites = guard.mountinfo_root_rewrites().unwrap();
@@ -9646,6 +9707,7 @@ mod tests {
             image_overlay: None,
             mounts_locked: false,
             lock_in_init: false,
+            local_network: false,
         };
 
         let error = guard.mountinfo_root_rewrites().unwrap_err().to_string();

@@ -1246,6 +1246,101 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-locked-covers): a new proc, sysfs or
+    // mqueue instance in a namespace Hermit's container made is answered
+    // with Linux's EPERM.
+    /// For a new `proc`, `sysfs` or `mqueue` instance (`op`), the kind of the
+    /// namespace it is an instance of (the caller's PID, network or IPC
+    /// namespace), where that namespace is one Hermit's container made and
+    /// the guest's user namespace, nested in the container's, does not own
+    /// (`ContainerMountTable::container_pid_ns` and its siblings): Linux
+    /// refuses the mount with EPERM (`proc_get_tree` through
+    /// `mount_capable`, `sysfs_get_tree`'s `kobj_ns_current_may_mount`,
+    /// `mqueue_init_fs_context`'s `fc->user_ns`). `None` for every other
+    /// call, and for a namespace the guest made, which it owns.
+    fn namespace_the_caller_does_not_own<G: Guest<Self>>(
+        &self,
+        guest: &G,
+        op: &MountOp,
+    ) -> Option<&'static str> {
+        let MountOp::Mount {
+            fstype: Some(fstype),
+            flags,
+            ..
+        } = op
+        else {
+            return None;
+        };
+        let changes = linux_ns_model::MS_BIND
+            | linux_ns_model::MS_REMOUNT
+            | linux_ns_model::MS_MOVE
+            | linux_ns_model::MS_SHARED
+            | linux_ns_model::MS_PRIVATE
+            | linux_ns_model::MS_SLAVE
+            | linux_ns_model::MS_UNBINDABLE;
+        if flags & changes != 0 {
+            return None;
+        }
+        let table = self.cfg.container_mount_table.as_ref()?;
+        let (kind, container) = match fstype.as_slice() {
+            b"proc" => ("pid", table.container_pid_ns),
+            b"sysfs" => ("net", table.container_net_ns),
+            b"mqueue" => ("ipc", table.container_ipc_ns),
+            _ => return None,
+        };
+        if !table.mounts_locked || container == 0 {
+            return None;
+        }
+        let link =
+            crate::host_fs::read_link(format!("/proc/{}/ns/{kind}", guest.tid().as_raw())).ok()?;
+        let link = link.to_string_lossy();
+        let id: u64 = link
+            .rsplit_once('[')
+            .and_then(|(_, rest)| rest.strip_suffix(']'))
+            .and_then(|digits| digits.parse().ok())?;
+        (id == container).then_some(kind)
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-locked-covers): the kernel decides
+    // whether a new proc or sysfs instance is too revealing under the lock.
+    /// Whether the kernel's EPERM decides `op`, a new `proc` or `sysfs`
+    /// instance in a namespace whose mounts the container locked
+    /// (`ContainerMountTable::mounts_locked`). Linux refuses a filesystem
+    /// that a user namespace may mount only where an instance at least as
+    /// revealing is already fully visible in the mount namespace
+    /// (`mount_too_revealing`, `mnt_already_visible`): Hermit's `/sys` is
+    /// read-only, and under the lock its read-only setting is locked, so a
+    /// read-write `sysfs` in a network namespace of the guest's own is
+    /// refused, as in a rootless container whose runtime mounted a read-only
+    /// `/sys`. The model does not hold that rule; the kernel's answer stands,
+    /// and a refused mount changes nothing the model holds.
+    fn kernel_decides_visibility(&self, op: &MountOp) -> bool {
+        let MountOp::Mount {
+            fstype: Some(fstype),
+            flags,
+            ..
+        } = op
+        else {
+            return false;
+        };
+        let changes = linux_ns_model::MS_BIND
+            | linux_ns_model::MS_REMOUNT
+            | linux_ns_model::MS_MOVE
+            | linux_ns_model::MS_SHARED
+            | linux_ns_model::MS_PRIVATE
+            | linux_ns_model::MS_SLAVE
+            | linux_ns_model::MS_UNBINDABLE;
+        flags & changes == 0
+            && matches!(fstype.as_slice(), b"proc" | b"sysfs")
+            && self
+                .cfg
+                .container_mount_table
+                .as_ref()
+                .is_some_and(|table| table.mounts_locked)
+    }
+
     async fn clone_with_scratch<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -1626,6 +1721,23 @@ impl<T: RecordOrReplay> Detcore<T> {
             },
         )
         .await;
+        // The model does not know who owns the caller's PID, network and IPC
+        // namespaces; Linux answers a new instance of a filesystem tied to
+        // one the caller's user namespace does not own with EPERM, which
+        // the kernel's own answer confirms.
+        let decision = match decision {
+            MountReply::Admit { .. } => match self.namespace_the_caller_does_not_own(guest, op) {
+                Some(kind) => MountReply::ConfirmRefusal {
+                    errno: libc::EPERM,
+                    reason: format!(
+                        "the caller's user namespace does not own its {kind} namespace, which \
+                         Hermit's container made"
+                    ),
+                },
+                None => decision,
+            },
+            other => other,
+        };
         match decision {
             MountReply::Admit {
                 effective_data: Some(data),
@@ -1734,6 +1846,16 @@ impl<T: RecordOrReplay> Detcore<T> {
                 Some(diagnostic) => Transition::ProviderDeclined(call.number().name(), diagnostic),
                 None => Transition::ProviderUnsupported(call.number().name()),
             };
+        }
+        if result == Err(Errno::EPERM) && self.kernel_decides_visibility(op) {
+            // A refused mount changes nothing the model holds.
+            crate::detlog!(
+                "[mounts] {} refused by the kernel (errno {}): an instance as revealing as \
+                 this one is not fully visible in the namespace",
+                op.describe(),
+                libc::EPERM
+            );
+            return Transition::Guest(Err(Errno::EPERM.into()));
         }
         let table = match self.read_table(guest, scratch, list_from).await {
             Ok(table) => table,
