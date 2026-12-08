@@ -30115,13 +30115,79 @@ echo "exit=$?"
     );
 }
 
+/// The covered host mount stays out of the guest's mount table only while
+/// it is covered; a guest that removes the cover still meets the host's
+/// changes below it. The outside (an `unshare -Urm` standing in for the
+/// host) mounts a tmpfs at `covered` with another at `covered/x`; the run
+/// covers `covered` with its own tmpfs. The guest unmounts that tmpfs,
+/// exposing the host's `covered`, and waits; the outside unmounts
+/// `covered/x` and removes it; the guest then binds `covered`
+/// non-recursively, which Linux refuses while it holds a locked child and
+/// allows once it holds none. The result depends on the host's timing, so
+/// the run stops by name.
+#[test]
+fn a_guest_that_uncovers_a_hidden_host_mount_still_stops_on_its_host_changes() {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let fixture = r#"
+hermit=$1; dir=$2; d=$dir/covered
+mkdir "$d" && mount -t tmpfs none "$d" && mkdir "$d/x" && mount -t tmpfs none "$d/x" \
+    && mkfifo "$dir/ready" "$dir/release" || { echo setup-failed; exit 0; }
+timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z \
+    --mount "type=tmpfs,target=$d" -- /bin/sh -c '
+        umount "$3" && echo uncovered && echo seeded > "$1" && cat "$2" > /dev/null \
+            && mkdir -p /tmp/b && mount --bind "$3" /tmp/b; echo "bind rc=$?"
+    ' guest "$dir/ready" "$dir/release" "$d" > "$dir/out" 2> "$dir/err" &
+run=$!
+if ! timeout 120 cat "$dir/ready" > /dev/null; then
+    kill "$run"; wait "$run"; echo "never-seeded exit=$?"; exit 0
+fi
+umount "$d/x" && rmdir "$d/x" || { echo removal-failed; exit 0; }
+timeout 120 sh -c 'echo released > "$1"' sh "$dir/release" || echo release-timed-out
+wait "$run"
+echo "exit=$?"
+"#;
+    let output = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--",
+            "/bin/sh",
+            "-c",
+        ])
+        .arg(fixture)
+        .arg("fixture")
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .arg(directory.path())
+        .output()
+        .expect("run the uncovered-mount fixture");
+    let guest_stdout = fs::read_to_string(directory.path().join("out")).unwrap_or_default();
+    let guest_stderr = fs::read_to_string(directory.path().join("err")).unwrap_or_default();
+    assert_eq!(
+        stdout(&output),
+        format!("exit={HERMIT_POLICY_REFUSAL_EXIT}\n"),
+        "fixture: {output:?}\nguest stdout:\n{guest_stdout}\nhermit stderr:\n{guest_stderr}"
+    );
+    assert_eq!(
+        guest_stdout, "uncovered\n",
+        "hermit stderr:\n{guest_stderr}"
+    );
+    assert!(
+        guest_stderr.contains("a bind of it checks the locked children it had"),
+        "the stop names the bind that depends on the host's detach; hermit stderr:\n{guest_stderr}"
+    );
+}
+
 /// The host-`/etc` fixture of the two tests below, run inside an
 /// `unshare -Urm` that stands in for the host: its `/etc` is a directory
 /// this test owns, holding every entry of the real `/etc` as a symbolic
 /// link into an rbind of it, except two regular files (`hosts`, `shells`)
-/// and one directory (`hermit-test.d`, holding `inner`). The guest copies
-/// its mount namespace (`unshare -m`, as podman and buildah do), reads the
-/// three files, and waits; the outside then changes them as `mode` says; the
+/// and two directories (`hermit-test.d` and `hermit-gone.d`, each holding
+/// `inner`). In `caller` mode the run also binds a file of the fixture's
+/// over the guest's `/etc/hosts` (`--bind`). The guest copies its mount
+/// namespace (`unshare -m`, as podman and buildah do), reads the four
+/// files, and waits; the outside then changes them as `mode` says; the
 /// guest copies its mount namespace again and reads them again. Returns the
 /// fixture's own output (`exit=<hermit's status>`), the guest's stdout and
 /// hermit's stderr.
@@ -30137,13 +30203,17 @@ for entry in /etc/* /etc/.[!.]*; do
 done
 rm -f "$etc/hosts" "$etc/shells"
 echo launch-hosts > "$etc/hosts" && echo launch-shells > "$etc/shells" \
-    && mkdir "$etc/hermit-test.d" && echo launch-inner > "$etc/hermit-test.d/inner" \
+    && mkdir "$etc/hermit-test.d" "$etc/hermit-gone.d" \
+    && echo launch-inner > "$etc/hermit-test.d/inner" \
+    && echo launch-gone > "$etc/hermit-gone.d/inner" \
+    && echo caller-hosts > "$dir/caller-hosts" \
     && mount --bind "$etc" /etc && mkfifo "$dir/ready" "$dir/release" \
     || { echo setup-failed; exit 0; }
-timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z -- /bin/sh -c '
-    unshare -m true && cat /etc/hosts /etc/shells /etc/hermit-test.d/inner && echo seeded > "$1" \
-        && cat "$2" > /dev/null && unshare -m true && cat /etc/hosts /etc/shells \
-        && cat /etc/hermit-test.d/inner 2> /dev/null; echo guest-done
+bind=; [ "$mode" = caller ] && bind="--bind=$dir/caller-hosts:/etc/hosts"
+timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z $bind -- /bin/sh -c '
+    read_all() { cat /etc/hosts /etc/shells /etc/hermit-test.d/inner /etc/hermit-gone.d/inner; }
+    unshare -m true && read_all && echo seeded > "$1" && cat "$2" > /dev/null \
+        && unshare -m true && read_all; echo guest-done
 ' guest "$dir/ready" "$dir/release" > "$dir/out" 2> "$dir/err" &
 run=$!
 if ! timeout 120 cat "$dir/ready" > /dev/null; then
@@ -30154,10 +30224,13 @@ files)
     echo rewritten-hosts > "$etc/hosts.new" && mv "$etc/hosts.new" "$etc/hosts" \
         && echo rewritten-shells > "$etc/shells" \
         && echo rewritten-inner > "$etc/hermit-test.d/inner.new" \
-        && mv "$etc/hermit-test.d/inner.new" "$etc/hermit-test.d/inner" || echo change-failed ;;
-directory)
-    rm "$etc/hermit-test.d/inner" && mkdir "$etc/hermit-test.d.new" \
-        && mv -T "$etc/hermit-test.d.new" "$etc/hermit-test.d" || echo change-failed ;;
+        && mv "$etc/hermit-test.d/inner.new" "$etc/hermit-test.d/inner" \
+        && mkdir "$etc/hermit-gone.d.new" && echo rewritten-gone > "$etc/hermit-gone.d.new/inner" \
+        && rm -r "$etc/hermit-gone.d" && mv "$etc/hermit-gone.d.new" "$etc/hermit-gone.d" \
+        || echo change-failed ;;
+caller)
+    echo rewritten-caller > "$dir/caller-hosts.new" \
+        && mv "$dir/caller-hosts.new" "$dir/caller-hosts" || echo change-failed ;;
 esac
 timeout 120 sh -c 'echo released > "$1"' sh "$dir/release" || echo release-timed-out
 wait "$run"
@@ -30184,19 +30257,16 @@ echo "exit=$?"
     (output, guest_stdout, guest_stderr)
 }
 
-/// A host that rewrites its `/etc` files during a run reaches neither the
-/// guest nor the run: the guest reads `hosts` (replaced by rename, as
-/// ldconfig, configuration management and a coredump daemon's state file
-/// are) and `shells` (rewritten in place) as they were at launch, from the
-/// frozen copies the staged `/etc` holds, and the run finishes. Before, the
-/// mirror bound each host file: the rewrite in place reached the guest, and
-/// the rename left the bind on the unlinked old file, whose copy in the
-/// guest's next mount namespace no longer matched the mount model, so the
-/// run stopped by name ("model mount at .../etc/hosts has no counterpart in
-/// the kernel table"; S1's acceptance stopped so on /etc/coredumper.state).
-/// A directory the mirror binds as a unit is not affected by a file
-/// replaced inside it: the run goes on, and the guest reads the directory's
-/// new file, as it reads any host directory's.
+/// A host that changes its `/etc` during a run reaches neither the guest nor
+/// the run: the guest reads `hosts` (replaced by rename, as ldconfig,
+/// configuration management and a coredump daemon's state file are),
+/// `shells` (rewritten in place), a file replaced inside a directory, and a
+/// whole directory replaced by rename, all as they were at launch, from the
+/// staged copy, and the run finishes. Before, the stage bound each top-level
+/// entry of the host's: a rewrite in place, or any change inside a bound
+/// directory, reached the guest mid-run, and a file replaced by rename left
+/// its bind on the unlinked old file, so the guest's next mount namespace
+/// copy no longer matched the mount model and the run stopped by name.
 #[test]
 fn a_host_etc_rewritten_mid_run_reads_as_at_launch() {
     let (output, guest_stdout, guest_stderr) = host_etc_changed_mid_run("files");
@@ -30207,33 +30277,32 @@ fn a_host_etc_rewritten_mid_run_reads_as_at_launch() {
     );
     assert_eq!(
         guest_stdout,
-        "launch-hosts\nlaunch-shells\nlaunch-inner\n\
-         launch-hosts\nlaunch-shells\nrewritten-inner\nguest-done\n",
+        "launch-hosts\nlaunch-shells\nlaunch-inner\nlaunch-gone\n\
+         launch-hosts\nlaunch-shells\nlaunch-inner\nlaunch-gone\nguest-done\n",
         "hermit stderr:\n{guest_stderr}"
     );
 }
 
-/// What still stops: a host change that the guest's reads and mount calls
-/// can still meet. Replacing by rename a directory the staged `/etc` binds
-/// from the host as a unit leaves that bind on the removed directory, so the
-/// guest's next copy of its mount namespace no longer matches the mount
-/// model, and the run stops by name before the guest reads the directory
-/// again.
+/// What the staged copy does not cover still stops: a file the caller binds
+/// into the guest's `/etc` (`--bind`) stays the host's, live, and a host
+/// that replaces it by rename mid-run changes the root of a mount the guest
+/// is shown, so the run stops by name before the guest reads it again.
 #[test]
-fn a_host_etc_directory_replaced_mid_run_still_stops() {
-    let (output, guest_stdout, guest_stderr) = host_etc_changed_mid_run("directory");
+fn a_callers_etc_bind_replaced_mid_run_still_stops() {
+    let (output, guest_stdout, guest_stderr) = host_etc_changed_mid_run("caller");
     assert_eq!(
         stdout(&output),
         format!("exit={HERMIT_POLICY_REFUSAL_EXIT}\n"),
         "fixture: {output:?}\nguest stdout:\n{guest_stdout}\nhermit stderr:\n{guest_stderr}"
     );
     assert_eq!(
-        guest_stdout, "launch-hosts\nlaunch-shells\nlaunch-inner\n",
+        guest_stdout, "caller-hosts\nlaunch-shells\nlaunch-inner\nlaunch-gone\n",
         "hermit stderr:\n{guest_stderr}"
     );
     assert!(
-        guest_stderr.contains("/etc/hermit-test.d has no counterpart in the kernel table"),
-        "the stop names the replaced directory; hermit stderr:\n{guest_stderr}"
+        guest_stderr
+            .contains("the host changed the root of a mount the guest is shown (/etc/hosts)"),
+        "the stop names the replaced bind; hermit stderr:\n{guest_stderr}"
     );
 }
 
