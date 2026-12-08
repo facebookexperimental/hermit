@@ -29285,7 +29285,11 @@ fn run_kvm_unshare_of_a_shared_descriptor_table_is_refused_by_name() {
 
 /// tests/c/setns_refusal_rows.c: the setns(2) calls Detcore refuses by name
 /// (`Detcore::handle_setns`): into a user, PID, mount or time namespace
-/// through the nsfs file of its namespace link, and through a pidfd. With
+/// through the nsfs file of its namespace link, through a pidfd, and through
+/// an nsfs file Detcore did not see opened by a namespace link, which it
+/// cannot name (`Detcore::setns_unrecorded`): one reopened through
+/// `/proc/self/fd`, and one opened through a symlink to the link (natively,
+/// in its own namespaces, both enter: 0). With
 /// `--allow-unsupported-syscalls` each refusal is logged by its reason and the
 /// guest receives EPERM, while an O_PATH namespace descriptor gets Linux's
 /// EBADF first. Without the flag, under `--strict`, the run stops at the
@@ -29316,9 +29320,20 @@ fn run_ptrace_setns_refuses_by_name_what_it_does_not_model() {
          pidfd_open: ok\n\
          setns(pidfd, CLONE_NEWUTS): -1 Operation not permitted\n\
          setns(O_PATH uts, CLONE_NEWUTS): -1 Bad file descriptor\n\
+         reopen uts through /proc/self/fd: ok\n\
+         setns(uts reopened through /proc/self/fd, CLONE_NEWUTS): -1 Operation not permitted\n\
+         open uts through a symlink: ok\n\
+         setns(uts through a symlink, CLONE_NEWUTS): -1 Operation not permitted\n\
          done\n"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .matches("setns through an nsfs file Detcore did not see opened by a namespace link")
+            .count(),
+        2,
+        "the reopened and the symlinked descriptor are each refused by name:\n{stderr}"
+    );
     for reason in [
         "setns into a user namespace: Detcore does not follow a task's move between user namespaces",
         "setns into a PID namespace",
@@ -29357,7 +29372,9 @@ fn run_ptrace_setns_refuses_by_name_what_it_does_not_model() {
 /// tests/c/setns_rows.c: setns(2) through the nsfs files of namespace links
 /// (`Detcore::handle_setns`). In namespaces it first makes for itself, the
 /// guest enters UTS namespaces in turn by their descriptors (Detcore's own
-/// on every backend), from a child too, gets Linux's EINVAL for a wrong
+/// on every backend), from a child too, through a namespace file a child
+/// opened and sent by SCM_RIGHTS (the receipt names the sender's open file
+/// description, which records the namespace), gets Linux's EINVAL for a wrong
 /// nstype and for a file that is no namespace file, EBADF for a closed
 /// descriptor, EPERM without CAP_SYS_ADMIN, and goes back into its first IPC,
 /// cgroup and network namespaces, which the kernel holds. A strict verify run
@@ -29407,6 +29424,8 @@ fn run_ptrace_setns_enters_namespaces_by_their_nsfs_files() {
          \x20 child after it: hostname is the namespace's own: yes\n\
          child status: 76\n\
          parent still: hostname is the namespace's own: yes\n\
+         setns(uts received by SCM_RIGHTS, CLONE_NEWUTS): 0\n\
+         \x20 after it: hostname is the namespace's own: yes\n\
          setns(uts1, CLONE_NEWIPC): -1 Invalid argument\n\
          setns(directory, 0): -1 Invalid argument\n\
          setns(closed fd, 0): -1 Bad file descriptor\n\

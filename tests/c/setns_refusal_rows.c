@@ -10,8 +10,10 @@
 // row, for a run with --allow-unsupported-syscalls, where each refusal is
 // logged by name and the guest receives EPERM: setns into a user, PID,
 // mount or time namespace through the nsfs file of its namespace link, and
-// through a pidfd. Also the rows Linux answers before any refusal: EBADF for
-// an O_PATH namespace descriptor. Natively these calls succeed or fail as
+// through a pidfd, and through an nsfs file Detcore did not see opened by a
+// namespace link (reopened through /proc/self/fd, or opened through a symlink
+// to the link), which it cannot name. Also the rows Linux answers before any
+// refusal: EBADF for an O_PATH namespace descriptor. Natively these calls succeed or fail as
 // Linux decides; under Hermit they are named refusals, which this guest
 // prints as each call's answer.
 #define _GNU_SOURCE
@@ -71,6 +73,32 @@ int main(void) {
   }
   int path_fd = open_ns("uts", O_PATH);
   printf("setns(O_PATH uts, CLONE_NEWUTS): %s\n", answer(setns(path_fd, CLONE_NEWUTS)));
+  int uts = open_ns("uts", O_RDONLY);
+  char path[64];
+  snprintf(path, sizeof path, "/proc/self/fd/%d", uts);
+  int reopened = open(path, O_RDONLY | O_CLOEXEC);
+  printf("reopen uts through /proc/self/fd: %s\n", reopened >= 0 ? "ok" : strerror(errno));
+  printf(
+      "setns(uts reopened through /proc/self/fd, CLONE_NEWUTS): %s\n",
+      answer(setns(reopened, CLONE_NEWUTS)));
+  char dir[] = "/tmp/setns-linkXXXXXX";
+  if (mkdtemp(dir) == NULL) {
+    perror("mkdtemp");
+    exit(1);
+  }
+  char link[64];
+  snprintf(link, sizeof link, "%s/uts", dir);
+  if (symlink("/proc/self/ns/uts", link) != 0) {
+    perror("symlink");
+    exit(1);
+  }
+  int linked = open(link, O_RDONLY | O_CLOEXEC);
+  printf("open uts through a symlink: %s\n", linked >= 0 ? "ok" : strerror(errno));
+  printf(
+      "setns(uts through a symlink, CLONE_NEWUTS): %s\n",
+      answer(setns(linked, CLONE_NEWUTS)));
+  unlink(link);
+  rmdir(dir);
   printf("done\n");
   return 0;
 }
