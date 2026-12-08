@@ -2032,8 +2032,25 @@ mod event_tests {
 
     impl Default for BufferLog {
         fn default() -> Self {
+            keep_a_second_dispatcher_registered();
             Self(Arc::default(), "[iobuf]")
         }
+    }
+
+    /// These tests capture records through a subscriber that is their own
+    /// thread's default, while tracing caches each callsite's interest for
+    /// every thread. While at most one dispatcher is registered, tracing-core
+    /// (0.1.36, `Dispatchers::rebuilder` in src/callsite.rs) computes a
+    /// callsite's interest from the default of the thread that reaches it
+    /// first, alone. So when a test's subscriber is the only registered one,
+    /// a callsite that a test on another thread, with no subscriber, reaches
+    /// first is cached as never, and this thread's subscriber is not asked
+    /// there until another dispatcher is registered. With a second dispatcher
+    /// registered for the rest of the process, interest is always computed
+    /// from every registered dispatcher. It is no thread's default.
+    fn keep_a_second_dispatcher_registered() {
+        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
     }
 
     struct MessageVisitor(Option<String>);
@@ -3430,6 +3447,81 @@ mod event_tests {
                     guest.hb_requests.lock().unwrap().is_empty(),
                     "{name}: a posthook anchor fired on a terminal observer failure"
                 );
+            }
+        }
+    }
+
+    /// Whether an RNG read's observer runs is decided by the observer's own
+    /// target (`observed`, in this module), so the geometry the RNG handler
+    /// committed must not depend on whether INFO is enabled for the handler's
+    /// module. With only this module's records enabled, the observer still
+    /// hashes the committed extents rather than re-reading the iovec array
+    /// the output overwrote, and a failed digest read still ends the tool
+    /// rather than reaching the guest as an errno after its bytes and cursor
+    /// were committed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn rng_readv_event_observer_needs_only_its_own_target() {
+        let observer_only = |logs: &BufferLog| {
+            tracing::subscriber::set_default(TargetBufferLog {
+                messages: logs.clone(),
+                target: "detcore::io_buffers",
+            })
+        };
+        for (name, call, advances) in rng_vector_calls(2) {
+            // The output overwrites the second entry of the array it imported.
+            let logs = BufferLog::default();
+            let subscriber = observer_only(&logs);
+            let (tool, mut guest) = event_guest(FdType::Rng, None);
+            let memory = guest.memory.clone();
+            let second_iovec = IOV + std::mem::size_of::<libc::iovec>();
+            memory.put_iovec(0, second_iovec, 16);
+            memory.put_iovec(1, FIRST_DEST, 4);
+            let result = tool.handle_syscall_event(&mut guest, call).await;
+            assert_eq!(result.unwrap(), 20, "{name}");
+            let messages = logs.0.lock().unwrap().clone();
+            assert_eq!(messages.len(), 2, "{name}: {messages:?}");
+            assert_named_extent(
+                &messages[0],
+                name,
+                second_iovec,
+                &memory.bytes(second_iovec, 16),
+            );
+            assert_named_extent(&messages[1], name, FIRST_DEST, &memory.bytes(FIRST_DEST, 4));
+            drop(subscriber);
+
+            for fault in [Errno::EFAULT, Errno::EIO] {
+                let logs = BufferLog::default();
+                let _subscriber = observer_only(&logs);
+                let (tool, mut guest) = event_guest(FdType::Rng, None);
+                let memory = guest.memory.clone();
+                memory.put_iovec(0, RETRY_DEST, 3);
+                memory.put_iovec(1, FIRST_DEST, 5);
+                {
+                    let mut reads = memory.1.lock().unwrap();
+                    reads.digest_error = Some(fault);
+                    reads.exact_error = Some(fault);
+                }
+                let result = tool.handle_syscall_event(&mut guest, call).await;
+                let Err(Error::Tool(error)) = result else {
+                    panic!(
+                        "completed RNG readv digest failure became guest result: {result:?} ({name}, {fault:?})"
+                    );
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains("RNG vector observation after output commit"),
+                    "{name}: {error:#}"
+                );
+                assert_eq!(
+                    guest
+                        .thread
+                        .with_detfd(FD, |fd| fd.random_device_offset())
+                        .unwrap(),
+                    if advances { 8 } else { 0 },
+                    "{name}"
+                );
+                assert_eq!(logs.0.lock().unwrap().len(), 1, "{name}");
             }
         }
     }
