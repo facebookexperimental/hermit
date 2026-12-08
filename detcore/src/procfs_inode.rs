@@ -308,6 +308,116 @@ pub(crate) fn run_procfs_device() -> Option<u64> {
     })
 }
 
+/// Whether a guest has identified the root of a mount of the run's own
+/// procfs as a mount operand (`syscalls::guest_mounts`): from then on a
+/// guest path can reach that procfs through a mount other than `/proc`, a
+/// bind it made ([`respelled_below_procfs_bind`]). Until then no path can,
+/// and no lookup pays for asking.
+static PROCFS_BIND_OPERANDS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Records that a guest identified the root of a mount of the run's own
+/// procfs as a mount operand ([`PROCFS_BIND_OPERANDS`]).
+pub(crate) fn note_procfs_bind_operand() {
+    PROCFS_BIND_OPERANDS.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The `/proc` spelling of the absolute guest path `path`, where it reaches
+/// an object on the run's own procfs ([`run_procfs_device`]) through a mount
+/// of it other than `/proc`: a bind of `/proc`, or of a directory below it,
+/// that the guest made. Detcore then decides about it as it decides about
+/// that object reached at `/proc` (the files it renders, the `--proc` level),
+/// so a bind of `/proc` reads as `/proc` does, as on Linux. The spelling is
+/// the root of that mount within procfs joined to the path below its mount
+/// point. The mount is the procfs mount whose mount point is the longest
+/// one at or above `path`. Its row comes from the calling thread's own
+/// mount table (`/proc/thread-self`, [`procfs_mounts_at`]), which is the
+/// guest's: the tool shares the guest's mount namespace and root
+/// (`rendered_procfs::GuestProcfs`).
+///
+/// It is `None`:
+/// - for a path already spelled at or below `/proc`;
+/// - before any guest identified such a bind's source
+///   ([`note_procfs_bind_operand`]);
+/// - for a path whose object the kernel's lookup does not find on that
+///   procfs (another mount covers it, or it does not exist);
+/// - where the mount table places the path below no other procfs mount.
+///
+/// The caller does not ask after the guest thread changed its root with
+/// `chroot`, where the two roots differ.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-slice-A): a path through a guest's
+// bind of the run's procfs, decided about as its /proc spelling.
+pub(crate) fn respelled_below_procfs_bind(path: &Path) -> Option<PathBuf> {
+    if !PROCFS_BIND_OPERANDS.load(std::sync::atomic::Ordering::SeqCst)
+        || !path.is_absolute()
+        || path.starts_with("/proc")
+    {
+        return None;
+    }
+    let device = run_procfs_device()?;
+    if kernel_stat_followed(path).ok()?.st_dev != device {
+        return None;
+    }
+    // The table this thread's namespace had when it was last read, and read
+    // again where that places the path below no other procfs mount: a bind
+    // made since then is not in it.
+    let task = Path::new("/proc/thread-self");
+    if let Some(respelled) =
+        respelled_through_mounts(path, &procfs_mounts_at(task, device, false).ok()??)
+    {
+        return Some(respelled);
+    }
+    respelled_through_mounts(path, &procfs_mounts_at(task, device, true).ok()??)
+}
+
+/// The `/proc` spelling of the absolute path `path` through the procfs mount
+/// among `mounts` whose mount point is the longest one at or above it, other
+/// than `/proc` itself: that mount's root within procfs joined to the path
+/// below its mount point ([`respelled_below_procfs_bind`]).
+fn respelled_through_mounts(path: &Path, mounts: &[ProcfsMount]) -> Option<PathBuf> {
+    let mount = mounts
+        .iter()
+        .filter(|mount| {
+            path.starts_with(&mount.mount_point) && mount.mount_point != Path::new("/proc")
+        })
+        .max_by_key(|mount| mount.mount_point.components().count())?;
+    let below = path.strip_prefix(&mount.mount_point).ok()?;
+    let root = mount.root.strip_prefix("/").unwrap_or(&mount.root);
+    let respelled = Path::new("/proc").join(root);
+    Some(if below.as_os_str().is_empty() {
+        respelled
+    } else {
+        respelled.join(below)
+    })
+}
+
+/// The kernel's `stat` of the absolute guest path `path` in the guest's
+/// mount namespace and root, which the tool shares
+/// (`rendered_procfs::GuestProcfs`), following every link and triggering no
+/// automount.
+fn kernel_stat_followed(path: &Path) -> io::Result<libc::stat> {
+    let path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: the path is NUL-terminated and `stat` is writable.
+    crate::util::raw_result(unsafe {
+        crate::util::raw_syscall(
+            libc::SYS_newfstatat,
+            [
+                libc::AT_FDCWD as u64,
+                path.as_ptr() as u64,
+                stat.as_mut_ptr() as u64,
+                libc::AT_NO_AUTOMOUNT as u64,
+                0,
+                0,
+            ],
+        )
+    })?;
+    // SAFETY: the call succeeded and initialized the structure.
+    Ok(unsafe { stat.assume_init() })
+}
+
 /// Whether a stat result can describe a procfs file: procfs has an anonymous
 /// device (major 0) and a 1024-byte block size. Other file systems match too
 /// (devpts does), so a match only means the caller should ask the kernel.
@@ -1445,6 +1555,46 @@ mod tests {
     /// device, carries a task opened at the bind or below it to its
     /// procfs-internal path, while another mount's ID, another device, a
     /// non-proc row and a merely prefixed path name nothing.
+    /// A path through a procfs bind is spelled at `/proc` through the
+    /// longest mount point above it that is not `/proc`: the bind's root
+    /// within procfs, then the path below its mount point. No such mount, or
+    /// only `/proc`, gives none.
+    #[test]
+    fn a_path_through_a_procfs_bind_is_spelled_at_proc() {
+        let mount = |root: &str, point: &str| ProcfsMount {
+            id: 1,
+            root: PathBuf::from(root),
+            mount_point: PathBuf::from(point),
+        };
+        let mounts = [
+            mount("/", "/proc"),
+            mount("/", "/tmp/rootfs/proc"),
+            mount("/sys", "/tmp/rootfs/proc/sys"),
+            mount("/sys/net", "/tmp/netdir"),
+        ];
+        let spelled = |path: &str| respelled_through_mounts(Path::new(path), &mounts);
+        assert_eq!(
+            spelled("/tmp/rootfs/proc/uptime"),
+            Some(PathBuf::from("/proc/uptime"))
+        );
+        assert_eq!(spelled("/tmp/rootfs/proc"), Some(PathBuf::from("/proc")));
+        assert_eq!(
+            spelled("/tmp/rootfs/proc/sys/kernel/ostype"),
+            Some(PathBuf::from("/proc/sys/kernel/ostype"))
+        );
+        assert_eq!(
+            spelled("/tmp/rootfs/proc/sys"),
+            Some(PathBuf::from("/proc/sys"))
+        );
+        assert_eq!(
+            spelled("/tmp/netdir/core"),
+            Some(PathBuf::from("/proc/sys/net/core"))
+        );
+        assert_eq!(spelled("/tmp/rootfs/process"), None);
+        assert_eq!(spelled("/proc/uptime"), None);
+        assert_eq!(spelled("/etc/passwd"), None);
+    }
+
     #[test]
     fn a_mount_internal_path_follows_the_mounts_root() {
         let device = libc::makedev(0, 23);
