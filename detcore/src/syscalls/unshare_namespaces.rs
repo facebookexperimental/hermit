@@ -389,7 +389,8 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// (`FileMetadata::may_be_shared`, Linux's `files->count > 1`), the
     /// kernel gave the caller a copy (`dup_fd`), and so does Detcore's
     /// record, as for a `clone` without `CLONE_FILES`: a copy of the table
-    /// (`FileMetadata::fork_for`) that the caller alone holds, which its
+    /// (`FileMetadata::fork_for`), a new incarnation of it
+    /// (`FilesId::for_unshare`), that the caller alone holds, which its
     /// process's table becomes if the caller leads it, while the shared one
     /// counts one holder fewer. The lock ledger then can no longer tell its
     /// process's tables apart (`LockLedger::mark_private_tables`, as for a
@@ -402,11 +403,15 @@ impl<T: RecordOrReplay> Detcore<T> {
     pub(crate) async fn unshare_descriptor_table<G: Guest<Self>>(&self, guest: &mut G) -> bool {
         let dettid = guest.thread_state().dettid;
         let process = guest.thread_state().detpid.unwrap_or(dettid);
-        let shared = {
-            let state = guest.thread_state();
-            std::sync::Arc::strong_count(&state.file_metadata) > 1
-                || state.file_metadata.lock().unwrap().may_be_shared()
-        };
+        // The holders guest calls counted, not the thread states that hold
+        // the table: the backend drops an exited thread's state at no
+        // particular point of the schedule (`FileMetadata::holders`).
+        let shared = guest
+            .thread_state()
+            .file_metadata
+            .lock()
+            .unwrap()
+            .may_be_shared();
         if !shared {
             return false;
         }
@@ -414,6 +419,10 @@ impl<T: RecordOrReplay> Detcore<T> {
         let copy = {
             let mut table = state.file_metadata.lock().unwrap();
             let mut copy = table.fork_for(dettid);
+            // A new incarnation: `fork_for` names a new task's first table,
+            // which for a leader that unshares its own would be the identity
+            // of the table it copies, still held by its other threads.
+            copy.files_id = table.files_id.for_unshare(dettid);
             copy.hold_alone(process);
             table.leave(process, false);
             copy
