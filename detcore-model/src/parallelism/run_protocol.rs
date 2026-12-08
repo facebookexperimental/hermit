@@ -23,8 +23,11 @@
 //! and backend failure. Compute charges are derived from frozen clock histories,
 //! but the adapter must supply the actual stopped clock, installed factor and
 //! backend counter origin, then publish the entire transaction exactly once.
-//! The model's epoch and arithmetic do not prove those physical obligations.
+//! A later clock cannot fall below this model's own published compute clock
+//! for that task lifetime. This floor excludes serial/effect clocks the model
+//! never receives; its epoch and arithmetic do not prove physical freshness.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
@@ -158,6 +161,8 @@ impl CensusCollector<'_> {
             .clock
             .checked_rcb_advance(0, observation.accounting)
             .map_err(|error| Refusal::Wave(WaveRefusal::ClockProgress { segment, error }))?;
+        self.run
+            .check_published_clock(segment, observation.clock.as_nanos())?;
         self.clocks.push((
             segment,
             FrozenClock {
@@ -353,7 +358,10 @@ pub enum Refusal {
     Active(Custody),
     Aborted(AbortReason),
     ForeignEpoch,
-    StaleEpoch { expected: u64, actual: u64 },
+    StaleEpoch {
+        expected: u64,
+        actual: u64,
+    },
     EpochExhausted,
     Admission(Vec<admission::Refusal>),
     MissingDomain(DetTid),
@@ -366,12 +374,19 @@ pub enum Refusal {
     DuplicateObligation(ExternalObligation),
     UnknownObligation(ExternalObligation),
     ClockOverflow,
+    ClockBelowPublished {
+        segment: SegmentId,
+        observed: LogicalTime,
+        published: LogicalTime,
+    },
 }
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Self::Aborted(reason) = self {
             write!(f, "{}: {reason:?}", reason.name())
+        } else if let Self::ClockBelowPublished { .. } = self {
+            write!(f, "parallel-clock-floor-regression: {self:?}")
         } else {
             write!(f, "parallel run protocol refusal: {self:?}")
         }
@@ -405,6 +420,12 @@ pub struct RunProtocol {
     authority: Authority,
     epoch: u64,
     committed_time: LogicalTime,
+    // Task lifetime, not segment or MM: an exec within the same lifetime must
+    // retain its clock, while a reused TID with a new generation is distinct.
+    // Authenticating generations and transferring a nonleader exec's identity
+    // remain the adapter's ClockProvenance obligation. Retain old lifetimes so
+    // a stale identity cannot erase its already published floor.
+    published_compute_clocks: BTreeMap<(DetTid, u64), LogicalTime>,
     active: Option<Active>,
     aborted: Option<AbortReason>,
 }
@@ -415,6 +436,7 @@ impl RunProtocol {
             authority: Authority(Arc::new(())),
             epoch: 0,
             committed_time,
+            published_compute_clocks: BTreeMap::new(),
             active: None,
             aborted: None,
         }
@@ -510,6 +532,28 @@ impl RunProtocol {
         })
     }
 
+    /// Compare only to clocks returned by successful model compute barriers.
+    /// Serial/effect charges are global caller-supplied numbers; they provide
+    /// no per-task clock update, so this floor cannot certify those histories.
+    fn check_published_clock(
+        &self,
+        segment: SegmentId,
+        observed: LogicalTime,
+    ) -> Result<(), Refusal> {
+        if let Some(&published) = self
+            .published_compute_clocks
+            .get(&(segment.task.tid, segment.task.generation))
+            && observed < published
+        {
+            return Err(Refusal::ClockBelowPublished {
+                segment,
+                observed,
+                published,
+            });
+        }
+        Ok(())
+    }
+
     /// Bind collection before any observer is invoked. The collector's exclusive
     /// borrow excludes this controller's grants until collection finishes.
     /// Actual kernel-map freshness and stopped custody remain unproved.
@@ -592,7 +636,8 @@ impl RunProtocol {
     }
 
     /// Consume a permit without changing its members, domains or budgets.
-    /// Advance the checked epoch before any compute lease can be granted.
+    /// Reject clocks below this model's prior compute publications before
+    /// activation; then advance the epoch before any lease can be granted.
     pub fn begin_wave(&mut self, permit: AdmissionPermit) -> Result<WaveHandle, Refusal> {
         self.require_idle()?;
         self.check_epoch(&permit.epoch)?;
@@ -600,6 +645,9 @@ impl RunProtocol {
         let id = WaveId(epoch);
         let wave =
             ClosedWave::from_admission(permit, id, self.committed_time).map_err(Refusal::Wave)?;
+        for (segment, clock) in wave.initial_clocks() {
+            self.check_published_clock(segment, clock)?;
+        }
         self.epoch = epoch;
         let lifetime = HandleLifetime::new();
         self.active = Some(Active::Wave {
@@ -667,9 +715,20 @@ impl RunProtocol {
     }
 
     pub fn publish_compute(&mut self, handle: &WaveHandle) -> Result<ComputeCommit, Refusal> {
-        self.wave_mut(handle)?
+        let commit = self
+            .wave_mut(handle)?
             .publish_compute()
-            .map_err(Refusal::Wave)
+            .map_err(Refusal::Wave)?;
+        // No floor changes on an incomplete or overflowing barrier. Capture
+        // these publications before returning mutable owned output to callers.
+        // Cancellation of a later effect does not undo its published compute.
+        for (segment, advance) in &commit.clocks {
+            self.published_compute_clocks.insert(
+                (segment.task.tid, segment.task.generation),
+                advance.after().as_nanos(),
+            );
+        }
+        Ok(commit)
     }
 
     /// A wrong selected TID is a recoverable caller error. A changed physical
@@ -963,13 +1022,245 @@ mod tests {
     }
 
     fn stage_one_effect(run: &mut RunProtocol) -> (WaveHandle, ComputeLease, EffectLease) {
-        let permit = synthetic_permit(run, vec![member(1)]);
+        stage_effect_from_clock(run, DetTime::zero().with_multiplier(0.1), 0)
+    }
+
+    fn stage_effect_from_clock(
+        run: &mut RunProtocol,
+        clock: DetTime,
+        backend_counter_origin: u64,
+    ) -> (WaveHandle, ComputeLease, EffectLease) {
+        let mut permit = synthetic_permit(run, vec![member(1)]);
+        permit.clocks[0].1.clock = clock;
+        permit.clocks[0].1.backend_counter_origin = backend_counter_origin;
         let handle = run.begin_wave(permit).unwrap();
         let compute = run.grant_compute(&handle, width(1)).unwrap().remove(0);
-        run.arrive(&handle, &compute, endpoint(37)).unwrap();
+        run.arrive(&handle, &compute, endpoint(backend_counter_origin + 37))
+            .unwrap();
         run.publish_compute(&handle).unwrap();
         let effect = run.grant_effect(&handle, member(1).segment.task).unwrap();
         (handle, compute, effect)
+    }
+
+    #[test]
+    fn a_later_wave_refuses_a_cached_clock_below_its_own_publication() {
+        let mut run = controller();
+        let (handle, _, effect) = stage_one_effect(&mut run);
+        // The first wave published this task's after-clock at 37 ns.
+        run.commit_effect(&handle, &effect, 0).unwrap();
+        run.finish_wave(&handle).unwrap();
+        let mut next = member(1);
+        next.segment.sequence += 1;
+        // This fixture deliberately reuses the cached zero clock despite the
+        // fresh census epoch and fresh segment sequence.
+        let mut cached = synthetic_permit(&run, vec![next]);
+        cached.clocks[0].1.backend_counter_origin = 37;
+        let refusal = Refusal::ClockBelowPublished {
+            segment: next.segment,
+            observed: LogicalTime::ZERO,
+            published: LogicalTime::from_nanos(37),
+        };
+        assert!(
+            refusal
+                .to_string()
+                .starts_with("parallel-clock-floor-regression:")
+        );
+        refuses_without_change(&mut run, refusal, |run| run.begin_wave(cached));
+        assert_eq!(run.custody(), None);
+    }
+
+    #[test]
+    fn public_clock_collection_refuses_regression_and_preserves_equal_or_higher_clocks() {
+        let mut run = controller();
+        let (handle, _, effect) = stage_one_effect(&mut run);
+        run.commit_effect(&handle, &effect, 0).unwrap();
+        run.finish_wave(&handle).unwrap();
+        let mut next = member(1);
+        next.segment.sequence += 1;
+        let before = format!("{run:?}");
+        let mut collector = run.begin_census().unwrap();
+        assert_eq!(
+            collector.observe_clock(next.segment, || ClockObservation {
+                clock: DetTime::zero().with_multiplier(0.1),
+                accounting: RcbAccounting::Uniform,
+                backend_counter: 0,
+            }),
+            Err(Refusal::ClockBelowPublished {
+                segment: next.segment,
+                observed: LogicalTime::ZERO,
+                published: LogicalTime::from_nanos(37),
+            })
+        );
+        let empty = collector.finish(Vec::new);
+        assert!(
+            empty.clocks.is_empty(),
+            "a refused observation must not be retained"
+        );
+        assert_eq!(format!("{run:?}"), before);
+
+        for count in [37, 53] {
+            let mut clock = DetTime::zero().with_multiplier(0.1);
+            clock.add_rcbs(count);
+            let mut collector = run.begin_census().unwrap();
+            collector
+                .observe_clock(next.segment, || ClockObservation {
+                    clock: clock.clone(),
+                    accounting: RcbAccounting::Uniform,
+                    backend_counter: count,
+                })
+                .unwrap();
+            let census = collector.finish(Vec::new);
+            let candidates = [Candidate {
+                segment: next.segment,
+                rcb_budget: next.rcb_budget,
+            }];
+            assert!(
+                matches!(run.admit(&census, &candidates), Err(Refusal::Admission(_))),
+                "an equal or higher scalar floor does not prove fresh physical clocks"
+            );
+            let permit = AdmissionPermit {
+                epoch: census.epoch,
+                members: vec![next],
+                clocks: census.clocks,
+                outstanding: census.outstanding,
+            };
+            let handle = run.begin_wave(permit).unwrap();
+            let compute = run.grant_compute(&handle, width(1)).unwrap().remove(0);
+            run.arrive(&handle, &compute, endpoint(count + 1)).unwrap();
+            let commit = run.publish_compute(&handle).unwrap();
+            assert_eq!(
+                commit.clocks[0].1.after().as_nanos(),
+                LogicalTime::from_nanos(count + 1)
+            );
+            assert_eq!(commit.contributions[0].1.nanos(), 1);
+            let effect = run.grant_effect(&handle, next.segment.task).unwrap();
+            run.commit_effect(&handle, &effect, 0).unwrap();
+            run.finish_wave(&handle).unwrap();
+            next.segment.sequence += 1;
+        }
+    }
+
+    #[test]
+    fn clock_floors_follow_task_lifetimes_across_exec_but_not_other_tasks_or_runs() {
+        let mut run = controller();
+        let (handle, _, effect) = stage_one_effect(&mut run);
+        run.commit_effect(&handle, &effect, 0).unwrap();
+        run.finish_wave(&handle).unwrap();
+        let original = member(1);
+        let mut after_exec = original;
+        after_exec.segment.task.mm = original.segment.task.mm.for_exec(original.segment.task.tid);
+        after_exec.segment.sequence += 1;
+        let permit = synthetic_permit(&run, vec![after_exec]);
+        refuses_without_change(
+            &mut run,
+            Refusal::ClockBelowPublished {
+                segment: after_exec.segment,
+                observed: LogicalTime::ZERO,
+                published: LogicalTime::from_nanos(37),
+            },
+            |run| run.begin_wave(permit),
+        );
+
+        // Distinct task lifetimes may inherit smaller clocks. No authority to
+        // authenticate a new generation is inferred from these model inputs.
+        let mut reused_tid = original;
+        reused_tid.segment.task.generation += 1;
+        for independent in [member(2), reused_tid] {
+            let permit = synthetic_permit(&run, vec![independent]);
+            let handle = run.begin_wave(permit).unwrap();
+            let compute = run.grant_compute(&handle, width(1)).unwrap().remove(0);
+            run.arrive(&handle, &compute, endpoint(1)).unwrap();
+            assert_eq!(
+                run.publish_compute(&handle).unwrap().clocks[0]
+                    .1
+                    .after()
+                    .as_nanos(),
+                LogicalTime::from_nanos(1)
+            );
+            let effect = run.grant_effect(&handle, independent.segment.task).unwrap();
+            run.commit_effect(&handle, &effect, 0).unwrap();
+            run.finish_wave(&handle).unwrap();
+        }
+        // A new holder does not erase the former holder's retained floor.
+        let stale_lifetime = synthetic_permit(&run, vec![original]);
+        refuses_without_change(
+            &mut run,
+            Refusal::ClockBelowPublished {
+                segment: original.segment,
+                observed: LogicalTime::ZERO,
+                published: LogicalTime::from_nanos(37),
+            },
+            |run| run.begin_wave(stale_lifetime),
+        );
+        let mut other_run = controller();
+        let permit = synthetic_permit(&other_run, vec![original]);
+        let handle = other_run.begin_wave(permit).unwrap();
+        assert_eq!(other_run.grant_compute(&handle, width(1)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn only_successful_whole_compute_publications_advance_floors() {
+        let mut run = controller();
+        let members = vec![member(1), member(2)];
+        let permit = synthetic_permit(&run, members.clone());
+        let handle = run.begin_wave(permit).unwrap();
+        let leases = run.grant_compute(&handle, width(2)).unwrap();
+        run.arrive(&handle, &leases[0], endpoint(37)).unwrap();
+        refuses_without_change(
+            &mut run,
+            Refusal::Wave(WaveRefusal::IncompleteBarrier(vec![members[1].segment])),
+            |run| run.publish_compute(&handle),
+        );
+        assert!(run.published_compute_clocks.is_empty());
+        run.arrive(&handle, &leases[1], endpoint(48)).unwrap();
+        let mut commit = run.publish_compute(&handle).unwrap();
+        let floors = run.published_compute_clocks.clone();
+        assert_eq!(
+            floors.get(&(members[0].segment.task.tid, 7)),
+            Some(&LogicalTime::from_nanos(37))
+        );
+        assert_eq!(
+            floors.get(&(members[1].segment.task.tid, 7)),
+            Some(&LogicalTime::from_nanos(48))
+        );
+        commit.clocks.clear();
+        assert_eq!(
+            run.published_compute_clocks, floors,
+            "caller-owned results cannot erase floors"
+        );
+        let effect = run.grant_effect(&handle, members[0].segment.task).unwrap();
+        let cancelled = run
+            .cancel_effect(
+                &handle,
+                &effect,
+                members[1].segment,
+                Cancellation::FatalSignal,
+            )
+            .unwrap();
+        run.complete_external(&handle, &effect, cancelled).unwrap();
+        run.commit_effect(&handle, &effect, 91).unwrap();
+        run.finish_wave(&handle).unwrap();
+        let serial = run.begin_serial(members[0].segment.task).unwrap();
+        run.finish_serial(&serial, 113).unwrap();
+        assert_eq!(
+            run.published_compute_clocks, floors,
+            "global serial/effect charges neither erase nor invent per-task compute clock updates"
+        );
+
+        let mut exhausted = RunProtocol::new(LogicalTime::MAX);
+        let permit = synthetic_permit(&exhausted, vec![member(1)]);
+        let handle = exhausted.begin_wave(permit).unwrap();
+        let compute = exhausted
+            .grant_compute(&handle, width(1))
+            .unwrap()
+            .remove(0);
+        exhausted.arrive(&handle, &compute, endpoint(1)).unwrap();
+        refuses_without_change(
+            &mut exhausted,
+            Refusal::Wave(WaveRefusal::ClockOverflow),
+            |run| run.publish_compute(&handle),
+        );
+        assert!(exhausted.published_compute_clocks.is_empty());
     }
 
     #[test]
@@ -1311,7 +1602,10 @@ mod tests {
             },
             |run| run.begin_wave(stale),
         );
-        let next = synthetic_permit(&run, vec![member(1)]);
+        let mut next = synthetic_permit(&run, vec![member(1)]);
+        // Carry the first wave's known 37-RCB history into this fresh fixture.
+        next.clocks[0].1.clock.add_rcbs(37);
+        next.clocks[0].1.backend_counter_origin = 37;
         let next_handle = run.begin_wave(next).unwrap();
         refuses_without_change(&mut run, Refusal::NoMatchingWave, |run| {
             run.grant_compute(&handle, width(1))
@@ -1383,7 +1677,9 @@ mod tests {
 
         let mut other = controller();
         let foreign_serial = other.begin_serial(member(9).segment.task).unwrap();
-        let (current, _, effect) = stage_one_effect(&mut run);
+        let mut current_clock = DetTime::zero().with_multiplier(0.1);
+        current_clock.add_rcbs(37);
+        let (current, _, effect) = stage_effect_from_clock(&mut run, current_clock, 37);
         let before = format!("{run:?}");
         drop(completed_wave);
         drop(completed_serial);

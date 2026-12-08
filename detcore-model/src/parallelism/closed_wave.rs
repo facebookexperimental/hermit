@@ -460,6 +460,14 @@ impl ClosedWave {
         self.entries.iter().map(|entry| &entry.member)
     }
 
+    /// Validated starting clocks for the owning run's cross-wave floor check.
+    /// Construction checked their projections before creating these entries.
+    pub(super) fn initial_clocks(&self) -> impl Iterator<Item = (SegmentId, LogicalTime)> + '_ {
+        self.entries
+            .iter()
+            .map(|entry| (entry.member.segment, entry.clock.clock.as_nanos()))
+    }
+
     fn require_phase(&self, expected: Phase) -> Result<(), Refusal> {
         if self.phase != expected {
             return Err(Refusal::WrongPhase {

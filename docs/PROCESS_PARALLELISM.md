@@ -62,6 +62,19 @@ RCB-derived path. Counter regression and arithmetic exhaustion refuse without
 staging an endpoint or changing its lease. The full barrier returns exact
 after-clocks with its one sum; it never rounds or divides charges by width.
 
+The controller retains the scalar after-clock of every successful model
+compute publication as a per-task floor. Later collection and wave activation
+refuse `parallel-clock-floor-regression` if a supplied clock is below that
+floor, before any compute grant. Floors follow `(DetTid, lifetime generation)`
+across segment changes and same-lifetime exec (`MmId` changes). A reused TID
+with a new generation is a distinct task; old floors remain retained. The
+adapter must authenticate those generations and any nonleader-exec TID
+transfer. This check does not establish full-history continuity or physical
+freshness: equal or higher scalar clocks can still contain stale or false
+history. Global serial/effect charges supply no per-task after-clocks, so they
+neither advance nor reset this floor. The floor cannot detect unreported
+serial/effect progress between waves.
+
 These are still supplied model observations. The adapter must capture a
 settled serial cut from the actual stopped task and publish staged local
 clocks, global component baselines and CPU accounting exactly once. An ordinary
