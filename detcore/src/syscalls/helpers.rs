@@ -6354,9 +6354,9 @@ pub(crate) fn tool_decided_injection_failure(
 /// reaches the guest as the backend answered.
 ///
 /// The end of a syscall event makes this judgement itself, after it has
-/// named a refusal of a call the backend cannot keep below a changed root
-/// (`Detcore::refuse_changed_root_call`); this wrapper remains for the tests
-/// of the judgement alone.
+/// named a refusal of a call the backend cannot keep below a changed root,
+/// or whose path reaches procfs (`Detcore::refuse_backend_declined_call`);
+/// this wrapper remains for the tests of the judgement alone.
 #[cfg(test)]
 pub(crate) fn fail_on_tool_decided_injection<T, G>(guest: &mut G, sysno: Sysno)
 where

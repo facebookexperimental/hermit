@@ -2116,13 +2116,16 @@ impl<T: RecordOrReplay> Detcore<T> {
             .await
     }
 
-    /// A call the backend refused because it cannot keep it below the
-    /// task's changed root (`reverie::UnsupportedOperation::ChangedRoot`):
-    /// named, and refused through the unsupported-operation policy (the run
-    /// stops; with `--allow-unsupported-syscalls` the guest gets the
-    /// refusal's errno), as `Detcore::report_backend_refusal` names any
-    /// other backend refusal.
-    async fn refuse_changed_root_call<G: Guest<Self>>(
+    /// A call the backend refused with an errno that is its own, not
+    /// Linux's: because it cannot keep the call below the task's changed root
+    /// (`reverie::UnsupportedOperation::ChangedRoot`), or because the call's
+    /// path reaches procfs, which the backend exposes no file system of
+    /// (`reverie::UnsupportedOperation::Procfs`, such as a read below a
+    /// procfs the guest mounted). Named, and refused through the
+    /// unsupported-operation policy (the run stops; with
+    /// `--allow-unsupported-syscalls` the guest gets the refusal's errno), as
+    /// `Detcore::report_backend_refusal` names any other backend refusal.
+    async fn refuse_backend_declined_call<G: Guest<Self>>(
         &self,
         guest: &mut G,
         sysno: Sysno,
@@ -9404,17 +9407,23 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
             //
             // A call the backend refused because it cannot keep it below a
             // root the task changed with chroot
-            // (`UnsupportedOperation::ChangedRoot`) is refused by name through
-            // the unsupported-operation policy, never handed to the guest as
-            // Linux's answer: the rule is keyed on the refusal, not on a
-            // backend.
+            // (`UnsupportedOperation::ChangedRoot`), or because its path
+            // reaches procfs, which the backend exposes no file system of
+            // (`UnsupportedOperation::Procfs`), is refused by name through the
+            // unsupported-operation policy, never handed to the guest as
+            // Linux's answer: an EACCES where Linux finds the file is a
+            // silent divergence, and a run that goes on after it is already
+            // wrong. The rule is keyed on the refusal, not on a backend.
             let refusal = guest.take_unsupported_refusal();
             let res = match refusal {
                 Some(refusal)
-                    if refusal.operation == reverie::UnsupportedOperation::ChangedRoot
-                        && matches!(&res, Err(Error::Errno(errno)) if *errno == refusal.errno) =>
+                    if matches!(
+                        refusal.operation,
+                        reverie::UnsupportedOperation::ChangedRoot
+                            | reverie::UnsupportedOperation::Procfs
+                    ) && matches!(&res, Err(Error::Errno(errno)) if *errno == refusal.errno) =>
                 {
-                    self.refuse_changed_root_call(guest, call.number(), refusal)
+                    self.refuse_backend_declined_call(guest, call.number(), refusal)
                         .await
                 }
                 refusal => {
