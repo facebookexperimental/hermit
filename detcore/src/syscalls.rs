@@ -108,6 +108,7 @@ pub(crate) use threads::host_signal_send_refused;
 pub(crate) use threads::host_signal_state_reads_refused;
 pub(crate) use threads::ignored_at_generation;
 pub(crate) use threads::keep_status_files_open;
+pub(crate) use threads::kernel_delivery_ends_blocked_waits;
 pub(crate) use threads::kernel_sigset_bit;
 pub(crate) use threads::read_guest_group_wait_signal_state;
 pub(crate) use threads::read_guest_signal_state;

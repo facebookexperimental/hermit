@@ -5748,11 +5748,7 @@ where
         guest.thread_state_mut().wait_signal_end = Some(end);
         return Ok(SleepSignal::Pending);
     }
-    if !guest
-        .config()
-        .backend
-        .supports_blocked_wait_signal_interruption
-    {
+    if !crate::syscalls::kernel_delivery_ends_blocked_waits(&guest.config().backend) {
         return Ok(match check {
             SleepCheck::BeforePark => SleepSignal::None,
             SleepCheck::AfterWake(_) => SleepSignal::Held,

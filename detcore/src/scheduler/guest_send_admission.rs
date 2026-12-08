@@ -219,7 +219,9 @@ pub enum SendRefusal {
     /// The receiver is a vfork parent waiting for its child, which no slice
     /// of stage X1 admits as a receiver.
     VforkParent(DetTid),
-    /// The receiver waits on a futex (N8a).
+    /// The receiver waits on a futex, which no slice of stage X1 admits as
+    /// the receiver of a signal another process sends. Since N8a the backend
+    /// ends such a wait for a signal of the waiter's own process.
     Futex(DetTid),
     /// The receiver is in a host call outside the schedule.
     ExternalIo(DetTid),
@@ -291,8 +293,8 @@ impl fmt::Display for SendRefusal {
             ),
             SendRefusal::Futex(thread) => write!(
                 f,
-                "thread {thread}, which takes it, waits on a futex, and KVM cannot interrupt a \
-                 futex wait for a signal (N8a)"
+                "thread {thread}, which takes it, waits on a futex, which KVM does not yet end \
+                 for a signal another process sends (stage X1)"
             ),
             SendRefusal::ExternalIo(thread) => write!(
                 f,

@@ -3410,10 +3410,7 @@ where
     // Under the in-guest delivery gate the private-mask machinery is never
     // taken (A5 step 3c.1c, D50): the helper below decides by the published
     // mask instead (`gated_wait_ends`).
-    if guest
-        .config()
-        .backend
-        .supports_blocked_wait_signal_interruption
+    if crate::syscalls::kernel_delivery_ends_blocked_waits(&guest.config().backend)
         && !guest.config().in_guest_signal_delivery
     {
         return retry_blocking_wait_with_kernel_signal_state(guest, call, rsrc, maybe_tup).await;
@@ -11177,9 +11174,12 @@ pub(crate) mod kernel_signal_wait_failures {
     /// rerun record (`RestartCall::PollRerun`), on a backend that restarts a
     /// woken call only through `ERESTARTSYS` (KVM today), so the rerun ends when
     /// the first call would have (`do_restart_poll`, fs/select.c:1076-1090 at
-    /// v6.17). A backend that hands the delivery a restart errno (ptrace, or
-    /// KVM once N8a declares `supports_blocked_wait_signal_interruption`)
-    /// keeps none: the kernel's restart block holds the end time there.
+    /// v6.17). A backend whose kernel's own delivery takes the restart errno
+    /// (ptrace) keeps none: the kernel's restart block holds the end time
+    /// there. KVM keeps it after N8a too: its
+    /// `supports_blocked_wait_signal_interruption` serves its futex waits, and
+    /// its woken polls keep the `ERESTARTSYS` path
+    /// (`kernel_delivery_ends_blocked_waits`).
     #[cfg(target_arch = "x86_64")]
     #[tokio::test]
     async fn a_woken_poll_keeps_its_end_time_for_its_rerun() {
@@ -11187,7 +11187,7 @@ pub(crate) mod kernel_signal_wait_failures {
         for (label, signal_control, restart_codes, kept) in [
             ("KVM", true, false, true),
             ("ptrace", false, true, false),
-            ("KVM after N8a", true, true, false),
+            ("KVM after N8a", true, true, true),
         ] {
             let (mut guest, _) = WaitGuest::live(0);
             guest.config.backend.provides_process_signal_control = signal_control;

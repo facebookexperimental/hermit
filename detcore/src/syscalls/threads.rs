@@ -1735,14 +1735,38 @@ pub(crate) fn reads_signal_state_from_backend(backend: &BackendCapabilities) -> 
     backend.provides_process_signal_control
 }
 
+/// Whether a blocked wait other than a futex wait may end for a signal through
+/// the paths built for a backend whose kernel delivers the guest's signals
+/// (ptrace, e9patch): the backend hands a restart errno at a syscall stop to
+/// the kernel's signal delivery (`supports_blocked_wait_signal_interruption`),
+/// and that delivery, not the Tool, chooses and wakes the thread that takes a
+/// signal (`provides_process_signal_control` false). Those paths read the
+/// guest's signal state as the kernel's (`KernelSignalWait`,
+/// `retry_blocking_wait_with_kernel_signal_state`) and leave the wake and the
+/// receiver to the kernel.
+///
+/// A backend that owns signal delivery (KVM) reports the first capability
+/// since N8a. Detcore then wakes a futex waiter for a signal itself and the
+/// backend's delivery takes the futex call's restart errno at its return
+/// (`Detcore::futex_wait_signal_watch`, the cross-task drain,
+/// `AlarmReach::FutexWait`), which every futex wait reads from the capability
+/// directly. Its other waits keep the paths built for it (the woken-poll
+/// settlement of [`restarts_woken_calls_only_through_erestartsys`], S2b's
+/// backend-served `rt_sigsuspend`, the masked `ppoll` probes, and a waiting
+/// record lock's named refusal) until each moves onto the backend's restart
+/// handling: switched to the kernel's paths whole, they chose other receivers
+/// than Linux and the record-lock waits hung (measured on KVM at N8a).
+pub(crate) fn kernel_delivery_ends_blocked_waits(backend: &BackendCapabilities) -> bool {
+    backend.supports_blocked_wait_signal_interruption && !backend.provides_process_signal_control
+}
+
 /// Whether a backend with `backend`'s capabilities restarts a guest call that
 /// a signal woke only by running the call again after `ERESTARTSYS`, and
 /// cannot hand the kernel's signal delivery Linux's other restart codes
-/// (`ERESTARTNOHAND`, `ERESTART_RESTARTBLOCK`): it owns signal delivery
+/// (`ERESTARTNOHAND`, `ERESTART_RESTARTBLOCK`) for it: it owns signal delivery
 /// (`provides_process_signal_control`), so no kernel `handle_signal` sees the
-/// call's return, and it does not hand the delivery a restart errno
-/// (`supports_blocked_wait_signal_interruption`, which promises exactly that).
-/// True on KVM alone today.
+/// call's return, and its woken calls do not take the kernel's paths
+/// ([`kernel_delivery_ends_blocked_waits`]). True on KVM alone today.
 ///
 /// Linux turns `ERESTARTNOHAND` and `ERESTART_RESTARTBLOCK` into `EINTR`
 /// whenever a handler runs, whatever `SA_RESTART` says, and restarts the call
@@ -1753,11 +1777,12 @@ pub(crate) fn reads_signal_state_from_backend(backend: &BackendCapabilities) -> 
 /// its return (`woken_poll_errno`) and keeps a `poll`'s end time for its rerun
 /// (`Detcore::keep_deadline_for_rerun`). Every site that decides so reads this
 /// one predicate (the coord7 review of
-/// <https://github.com/rrnewton/hermit/pull/5221>, finding 4). Once KVM can
-/// hand the delivery a restart errno (N8a), it declares
-/// `supports_blocked_wait_signal_interruption` and this turns false there.
+/// <https://github.com/rrnewton/hermit/pull/5221>, finding 4). KVM declares
+/// `supports_blocked_wait_signal_interruption` since N8a, for its futex waits
+/// only; this stays true there until its woken calls move onto the backend's
+/// own restart handling.
 pub(crate) fn restarts_woken_calls_only_through_erestartsys(backend: &BackendCapabilities) -> bool {
-    backend.provides_process_signal_control && !backend.supports_blocked_wait_signal_interruption
+    backend.provides_process_signal_control && !kernel_delivery_ends_blocked_waits(backend)
 }
 
 #[cfg(test)]
@@ -1770,12 +1795,15 @@ mod restarts_woken_calls_tests {
     /// (`provides_process_signal_control` false: ptrace, LiteInst,
     /// InGuestTrap, SaBRe, DBT) hands `handle_signal` the call's own restart
     /// code, so it never restarts only through `ERESTARTSYS`, whether or not
-    /// it also declares restart-errno delivery.
+    /// it also declares restart-errno delivery. A backend that owns delivery
+    /// does, whether or not it declares restart-errno delivery, which since
+    /// N8a serves its futex waits only (`kernel_delivery_ends_blocked_waits`,
+    /// false for both of its rows).
     #[test]
-    fn only_a_backend_owning_delivery_without_restart_codes_restarts_through_erestartsys() {
+    fn only_a_backend_owning_delivery_restarts_through_erestartsys() {
         for (owns_delivery, restart_codes, expected) in [
             (true, false, true),
-            (true, true, false),
+            (true, true, true),
             (false, true, false),
             (false, false, false),
         ] {
@@ -1786,6 +1814,11 @@ mod restarts_woken_calls_tests {
             assert_eq!(
                 super::restarts_woken_calls_only_through_erestartsys(&config.backend),
                 expected,
+                "owns_delivery={owns_delivery} restart_codes={restart_codes}"
+            );
+            assert_eq!(
+                super::kernel_delivery_ends_blocked_waits(&config.backend),
+                !owns_delivery && restart_codes,
                 "owns_delivery={owns_delivery} restart_codes={restart_codes}"
             );
         }
