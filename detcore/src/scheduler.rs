@@ -3114,6 +3114,18 @@ pub struct ThreadTree {
     /// recorded only at its host-timed deregistration (`reparent_orphans`).
     granted_exits: HashSet<DetPid>,
 
+    /// Processes that may share their address space with another process:
+    /// each side of a `clone` with `CLONE_VM` and without `CLONE_THREAD`,
+    /// from that clone for the rest of the process's life (conservatively:
+    /// an exec or the other side's exit is not followed). Read by
+    /// `Scheduler::unshare_task_check` for `unshare(CLONE_VM)`.
+    may_share_mm: BTreeSet<DetPid>,
+
+    /// Processes that may share their signal-handler table with another
+    /// process: each side of a `clone` with `CLONE_SIGHAND` and without
+    /// `CLONE_THREAD`, as [`Self::may_share_mm`].
+    may_share_sighand: BTreeSet<DetPid>,
+
     /// How many PID namespaces below the container's each process lives in;
     /// absent means zero. A child inherits its creator's depth and adds one
     /// for `CLONE_NEWPID` (`enter_new_pid_namespace`), or for a creator whose
@@ -3459,6 +3471,8 @@ impl ThreadTree {
             self.child_subreapers.remove(&child_dettid);
             self.init_orphans.remove(&child_dettid);
             self.granted_exits.remove(&child_dettid);
+            self.may_share_mm.remove(&child_dettid);
+            self.may_share_sighand.remove(&child_dettid);
             // A forked child copies its creator's signal dispositions.
             let inherited = self
                 .thread_to_leader
@@ -3998,6 +4012,21 @@ impl ThreadTree {
             &self.other_namespaces.uts_owner(task),
             |namespace| self.user_namespaces.owner_may_differ(namespace),
         )
+    }
+
+    /// A new process `child`, made by the process `parent` with clone
+    /// `flags` (no `CLONE_THREAD`): with `CLONE_VM` the two may share an
+    /// address space, with `CLONE_SIGHAND` a signal-handler table, for the
+    /// rest of their lives ([`Self::may_share_mm`], [`Self::may_share_sighand`]).
+    pub fn note_process_sharing(&mut self, parent: DetPid, child: DetPid, flags: u64) {
+        if flags & libc::CLONE_VM as u64 != 0 {
+            self.may_share_mm.insert(parent);
+            self.may_share_mm.insert(child);
+        }
+        if flags & libc::CLONE_SIGHAND as u64 != 0 {
+            self.may_share_sighand.insert(parent);
+            self.may_share_sighand.insert(child);
+        }
     }
 
     /// [`Self::uts_authority`] over the UTS namespace numbered `id`, which a
@@ -6811,6 +6840,67 @@ impl Scheduler {
     /// parent has not reaped it: a zombie whose death the schedule fixed.
     pub(crate) fn process_exit_granted(&self, detpid: DetPid) -> bool {
         self.thread_tree.granted_exits.contains(&detpid)
+    }
+
+    /// Linux's `check_unshare_flags` (kernel/fork.c) for the flags that
+    /// unshare no namespace's sharing, decided from the schedule's own
+    /// records, never from the host-timed moment the kernel releases a
+    /// thread that exited (under ptrace, when the tracer reaps it). `flags`
+    /// is the guest's mask; `ksys_unshare`'s implications are applied first
+    /// (`CLONE_NEWUSER` implies `CLONE_THREAD`, `CLONE_VM` implies
+    /// `CLONE_SIGHAND`, which implies `CLONE_THREAD`):
+    /// - `CLONE_THREAD`, `CLONE_SIGHAND`, `CLONE_VM`: EINVAL unless the
+    ///   thread group is empty (`thread_group_empty`): `task` leads its
+    ///   process and no other thread of it is live, one whose own exit was
+    ///   granted counting as gone, as Linux releases a non-leader thread at
+    ///   its exit;
+    /// - `CLONE_SIGHAND`, `CLONE_VM`: a process that may share its
+    ///   signal-handler table with another (`sighand->count > 1`) is refused
+    ///   by name, since the record does not follow the sharer's exit;
+    /// - `CLONE_VM`: likewise for one that may share its address space with
+    ///   another (`current_is_single_threaded`).
+    pub(crate) fn unshare_task_check(
+        &self,
+        task: DetTid,
+        flags: u64,
+    ) -> other_namespaces::UnshareTaskCheck {
+        use other_namespaces::UnshareTaskCheck;
+        const THREAD: u64 = libc::CLONE_THREAD as u64;
+        const SIGHAND: u64 = libc::CLONE_SIGHAND as u64;
+        const VM: u64 = libc::CLONE_VM as u64;
+        let mut flags = flags;
+        if flags & libc::CLONE_NEWUSER as u64 != 0 {
+            flags |= THREAD;
+        }
+        if flags & VM != 0 {
+            flags |= SIGHAND;
+        }
+        if flags & SIGHAND != 0 {
+            flags |= THREAD;
+        }
+        let process = self.thread_tree.process_of(task).unwrap_or(task);
+        if flags & (THREAD | SIGHAND | VM) != 0 {
+            let alone = task == process
+                && !self
+                    .live_process_threads(process)
+                    .any(|thread| thread != task && !self.committed_exits.contains(&thread));
+            if !alone {
+                return UnshareTaskCheck::Einval;
+            }
+        }
+        if flags & (SIGHAND | VM) != 0 && self.thread_tree.may_share_sighand.contains(&process) {
+            return UnshareTaskCheck::Refuse(
+                "the caller may share its signal-handler table with another process (a clone with CLONE_SIGHAND and without CLONE_THREAD), whose exit Detcore's record does not follow"
+                    .to_owned(),
+            );
+        }
+        if flags & VM != 0 && self.thread_tree.may_share_mm.contains(&process) {
+            return UnshareTaskCheck::Refuse(
+                "the caller may share its address space with another process (a clone with CLONE_VM and without CLONE_THREAD), whose exit or exec Detcore's record does not follow"
+                    .to_owned(),
+            );
+        }
+        UnshareTaskCheck::Admit
     }
 
     /// Every process whose exit the scheduler granted and whose parent has
@@ -25488,6 +25578,77 @@ mod test {
                 .guest_state_polled_at
                 .insert(tid, sched.progress_epoch);
         }
+    }
+
+    /// Linux's `check_unshare_flags` from the schedule's records
+    /// (`Scheduler::unshare_task_check`): EINVAL for CLONE_THREAD,
+    /// CLONE_SIGHAND or CLONE_VM (and CLONE_NEWUSER, which implies
+    /// CLONE_THREAD) while another thread of the caller's process is live,
+    /// and for any non-leader; a thread whose own exit was granted counts as
+    /// gone; a refusal by name where the caller may share its signal-handler
+    /// table or address space with another process; CLONE_FILES and the
+    /// namespace flags alone are never refused here.
+    #[test]
+    fn unshare_task_check_follows_the_schedules_thread_group() {
+        use other_namespaces::UnshareTaskCheck;
+        let mut sched = Scheduler::new(&Config::default());
+        let leader = DetTid::from_raw(3);
+        let thread = DetTid::from_raw(4);
+        register_known_thread(&mut sched, leader);
+        sched.thread_tree.set_test_thread_leader(leader, leader);
+        let vm = libc::CLONE_VM as u64;
+        let check = |sched: &Scheduler, task, flags| sched.unshare_task_check(task, flags);
+        assert_eq!(check(&sched, leader, vm), UnshareTaskCheck::Admit);
+        // A live second thread: EINVAL for the leader and for the thread.
+        register_known_thread(&mut sched, thread);
+        sched.thread_tree.set_test_thread_leader(thread, leader);
+        for flags in [
+            libc::CLONE_THREAD as u64,
+            libc::CLONE_SIGHAND as u64,
+            vm,
+            libc::CLONE_NEWUSER as u64,
+        ] {
+            assert_eq!(check(&sched, leader, flags), UnshareTaskCheck::Einval);
+            assert_eq!(check(&sched, thread, flags), UnshareTaskCheck::Einval);
+        }
+        assert_eq!(
+            check(&sched, leader, libc::CLONE_FILES as u64),
+            UnshareTaskCheck::Admit
+        );
+        // Its exit granted: gone for the schedule, whatever the host reaps.
+        sched.commit_own_exit(thread);
+        assert_eq!(check(&sched, leader, vm), UnshareTaskCheck::Admit);
+        assert_eq!(check(&sched, thread, vm), UnshareTaskCheck::Einval);
+        // A clone with CLONE_SIGHAND, and one with CLONE_VM, without
+        // CLONE_THREAD: the record cannot follow the other side.
+        let other = DetPid::from_raw(9);
+        sched
+            .thread_tree
+            .note_process_sharing(leader, other, libc::CLONE_SIGHAND as u64);
+        assert!(matches!(
+            check(&sched, leader, libc::CLONE_SIGHAND as u64),
+            UnshareTaskCheck::Refuse(_)
+        ));
+        assert!(matches!(
+            check(&sched, leader, vm),
+            UnshareTaskCheck::Refuse(_)
+        ));
+        assert_eq!(
+            check(&sched, leader, libc::CLONE_THREAD as u64),
+            UnshareTaskCheck::Admit
+        );
+        let mut sched2 = Scheduler::new(&Config::default());
+        register_known_thread(&mut sched2, leader);
+        sched2.thread_tree.set_test_thread_leader(leader, leader);
+        sched2.thread_tree.note_process_sharing(leader, other, vm);
+        assert!(matches!(
+            check(&sched2, leader, vm),
+            UnshareTaskCheck::Refuse(_)
+        ));
+        assert_eq!(
+            check(&sched2, leader, libc::CLONE_SIGHAND as u64),
+            UnshareTaskCheck::Admit
+        );
     }
 
     /// The exits a waiting record lock's try lets the host finish

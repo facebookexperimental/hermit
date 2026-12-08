@@ -8,17 +8,21 @@
 
 // unshare_task_rows.c: unshare(2) of the flags that unshare no namespace,
 // row by row: CLONE_FILES and CLONE_FS from a thread (its copy is its own),
-// CLONE_SYSVSEM, and CLONE_THREAD, CLONE_SIGHAND and CLONE_VM with and
-// without other threads. Each row prints Linux's answer; no privilege is
-// needed.
+// CLONE_SYSVSEM, and CLONE_THREAD, CLONE_SIGHAND and CLONE_VM beside a live
+// thread, right after a thread was joined, and alone; and Linux's EINVAL
+// before EPERM for a caller without CAP_SYS_ADMIN beside a thread. Each row
+// prints Linux's answer; only the last row needs a capability, and it drops
+// it itself.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/capability.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -71,6 +75,11 @@ static void* idle_thread(void* arg) {
   return NULL;
 }
 
+static void* empty_thread(void* arg) {
+  (void)arg;
+  return NULL;
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   pthread_t thread;
@@ -103,6 +112,11 @@ int main(void) {
   __atomic_store_n(&go, 1, __ATOMIC_RELEASE);
   must(pthread_join(thread, NULL) == 0, "pthread_join");
 
+  // Right after a thread was joined: the group holds the caller alone.
+  must(pthread_create(&thread, NULL, empty_thread, NULL) == 0, "pthread_create");
+  must(pthread_join(thread, NULL) == 0, "pthread_join");
+  printf("unshare(CLONE_VM) right after a join: %s\n", answer(unshare(CLONE_VM)));
+
   // Alone, in a child.
   pid_t child = fork();
   must(child >= 0, "fork");
@@ -118,6 +132,31 @@ int main(void) {
   int status = 0;
   must(waitpid(child, &status, 0) == child, "waitpid");
   printf("child status: %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+
+  // Without CAP_SYS_ADMIN, beside a live thread: Linux's flag checks come
+  // first, so a UTS namespace with CLONE_THREAD is EINVAL, not EPERM.
+  child = fork();
+  must(child >= 0, "fork");
+  if (child == 0) {
+    struct __user_cap_header_struct hdr = {_LINUX_CAPABILITY_VERSION_3, 0};
+    struct __user_cap_data_struct data[2];
+    memset(data, 0, sizeof data);
+    must(syscall(SYS_capget, &hdr, data) == 0, "capget");
+    data[0].effective &= ~(1u << CAP_SYS_ADMIN);
+    must(syscall(SYS_capset, &hdr, data) == 0, "capset");
+    int go2 = 0;
+    must(pthread_create(&thread, NULL, idle_thread, &go2) == 0, "pthread_create");
+    printf(
+        "without CAP_SYS_ADMIN, unshare(CLONE_NEWUTS|CLONE_THREAD) beside a thread: %s\n",
+        answer(unshare(CLONE_NEWUTS | CLONE_THREAD)));
+    printf(
+        "without CAP_SYS_ADMIN, unshare(CLONE_NEWUTS): %s\n",
+        answer(unshare(CLONE_NEWUTS)));
+    __atomic_store_n(&go2, 1, __ATOMIC_RELEASE);
+    must(pthread_join(thread, NULL) == 0, "pthread_join");
+    exit(0);
+  }
+  must(waitpid(child, &status, 0) == child, "waitpid");
   printf("done\n");
   return 0;
 }

@@ -536,6 +536,11 @@ mod tests {
         // ledger. A build at 73 and this one refuse each other. after(73);
         // digest computed at this head.
         (74, "46f2d20580ad9d9d", "878bf500cb907b38"),
+        // Adds `UnshareTaskCheck` and its response: Linux's
+        // check_unshare_flags for CLONE_THREAD, CLONE_SIGHAND and CLONE_VM,
+        // decided from the schedule's records. A build at 74 and this one
+        // refuse each other. after(74); digest computed at this head.
+        (75, "84c06256ba5c37cc", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

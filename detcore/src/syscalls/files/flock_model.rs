@@ -115,10 +115,10 @@ pub(crate) fn flock_changed_no_lock(operation: i32, result: &Result<i64, Error>)
 /// where the backend reports teardowns, and refuses the call by name on DBT,
 /// whose retried mirror kept failing. A backstop, not the mechanism
 /// ([`Detcore::flock_mirror_after_teardown`]).
-pub(super) const TEARDOWN_BACKSTOP: Duration = Duration::from_secs(30);
+pub(crate) const TEARDOWN_BACKSTOP: Duration = Duration::from_secs(30);
 
 /// How often such a mirror looks again.
-pub(super) const TEARDOWN_POLL: Duration = Duration::from_millis(1);
+pub(crate) const TEARDOWN_POLL: Duration = Duration::from_millis(1);
 
 /// The filesystems whose own `f_op->flock` decides a flock, by `fstatfs`
 /// `f_type` (include/uapi/linux/magic.h; GFS2's from

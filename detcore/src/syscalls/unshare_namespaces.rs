@@ -148,8 +148,13 @@ const REFUSED_NAMESPACE_FLAGS: [(u64, &str); 1] = [(
     "unshare(CLONE_NEWTIME): time namespaces are not supported; Detcore's virtual clock is one for the whole run",
 )];
 
-/// The `unshare` flags that unshare no namespace, performed with the rest
-/// (module documentation).
+/// The flags that unshare no namespace whose `unshare` Linux decides from
+/// the caller's thread group, signal-handler table and address space alone
+/// and then performs as nothing (`check_unshare_flags`): decided from the
+/// schedule's records (`Scheduler::unshare_task_check`), never performed.
+const MODELED_TASK_FLAGS: u64 = (libc::CLONE_THREAD | libc::CLONE_SIGHAND | libc::CLONE_VM) as u64;
+
+/// The `unshare` flags that unshare no namespace (module documentation).
 const TASK_SHARING_FLAGS: u64 = (libc::CLONE_THREAD
     | libc::CLONE_FS
     | libc::CLONE_SIGHAND
@@ -221,6 +226,39 @@ impl<T: RecordOrReplay> Detcore<T> {
         if flags & !UNSHARE_FLAGS != 0 {
             return Err(Errno::EINVAL.into());
         }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-unshare-files): Linux's
+        // check_unshare_flags, decided from the schedule's records.
+        // Linux's `check_unshare_flags` comes before every other check
+        // (`ksys_unshare`), the `CAP_SYS_ADMIN` one included. For the flags
+        // that unshare no namespace's sharing it is decided from the
+        // schedule's own records (`Scheduler::unshare_task_check`), never from
+        // the host-timed moment the kernel releases a thread that exited, and
+        // those flags are never performed (`MODELED_TASK_FLAGS`).
+        if flags & (MODELED_TASK_FLAGS | libc::CLONE_NEWUSER as u64) != 0 {
+            use crate::scheduler::other_namespaces::UnshareTaskCheck;
+            match crate::tool_global::unshare_task_check(guest, flags).await {
+                None | Some(UnshareTaskCheck::Admit) => {}
+                Some(UnshareTaskCheck::Einval) => {
+                    detlog!(
+                        "[dtid {}] unshare({:#x}): the caller's thread group is not empty: EINVAL",
+                        dettid,
+                        flags
+                    );
+                    return Err(Errno::EINVAL.into());
+                }
+                Some(UnshareTaskCheck::Refuse(reason)) => {
+                    let reason = format!(
+                        "unshare(flags={}): {reason} (named refusal; with --allow-unsupported-syscalls the guest receives EINVAL)",
+                        crate::syscalls::namespace_refusal::clone_flag_names(flags)
+                    );
+                    detlog!("[dtid {}] {}", dettid, reason);
+                    return Err(self
+                        .refuse_unshare_because(guest, Errno::EINVAL, &reason)
+                        .await);
+                }
+            }
+        }
         for (flag, reason) in REFUSED_NAMESPACE_FLAGS {
             if flags & flag != 0 {
                 detlog!(
@@ -262,9 +300,15 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             self.require_cap_sys_admin(guest, Sysno::unshare).await?;
         }
+        // The kernel makes its own `thread_group_empty` check for a new user
+        // namespace, which the schedule's record already passed: let it catch
+        // up with every thread exit the schedule granted first.
+        if new_user {
+            self.await_kernel_thread_group(guest).await;
+        }
         let plan = OtherNsPlan {
             flags: flags & OTHER_NAMESPACE_FLAGS,
-            performed: flags & !VIRTUAL_NAMESPACE_FLAGS,
+            performed: flags & !(VIRTUAL_NAMESPACE_FLAGS | MODELED_TASK_FLAGS),
             unshares_fs: flags & (libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_FS) as u64
                 != 0,
             unshares_files: flags & libc::CLONE_FILES as u64 != 0,
@@ -381,6 +425,58 @@ impl<T: RecordOrReplay> Detcore<T> {
             );
         }
         Ok(())
+    }
+
+    /// Hold the caller's turn until the kernel's thread group of the caller's
+    /// process counts the caller alone (`Threads:` of its `/proc/<pid>/status`),
+    /// as the schedule's record already does (`Scheduler::unshare_task_check`
+    /// admitted the call): under ptrace a thread that exited stays in the
+    /// kernel's group until the tracer reaps it, at a host-timed moment, and
+    /// the kernel's own `thread_group_empty` check (`CLONE_NEWUSER` implies
+    /// `CLONE_THREAD`) would then answer by host timing. No other guest
+    /// thread runs meanwhile, so the host decides only how long the turn
+    /// lasts. Only where guest task IDs name host tasks the tool can read;
+    /// for at most `flock_model::TEARDOWN_BACKSTOP`, then a determinism loss
+    /// by name.
+    async fn await_kernel_thread_group<G: Guest<Self>>(&self, guest: &mut G) {
+        let backend = &self.cfg.backend;
+        if !crate::procfs_inode::guest_tids_name_host_tasks(backend, None) {
+            return;
+        }
+        let in_guest = backend.tool_shares_guest_descriptor_table
+            || backend.runs_guest_code_between_injections;
+        let path = format!("/proc/{}/status", guest.pid().as_raw());
+        let threads = || {
+            std::fs::read_to_string(&path).ok().and_then(|status| {
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Threads:"))
+                    .and_then(|count| count.trim().parse::<u64>().ok())
+            })
+        };
+        let started = std::time::Instant::now();
+        loop {
+            match threads() {
+                // Nothing to wait for where the count cannot be read.
+                None => return,
+                Some(count) if count <= 1 => return,
+                Some(_) => {}
+            }
+            if started.elapsed() >= crate::syscalls::files::flock_model::TEARDOWN_BACKSTOP {
+                crate::tool_global::report_determinism_loss(
+                    guest,
+                    "unshare(CLONE_NEWUSER) was performed while the kernel still counted a thread the schedule had let exit: the kernel's thread_group_empty check may follow the host's timing"
+                        .to_owned(),
+                )
+                .await;
+                return;
+            }
+            if !in_guest && tokio::runtime::Handle::try_current().is_ok() {
+                tokio::time::sleep(crate::syscalls::files::flock_model::TEARDOWN_POLL).await;
+            } else {
+                std::thread::sleep(crate::syscalls::files::flock_model::TEARDOWN_POLL);
+            }
+        }
     }
 
     /// The calling task's descriptor table was just unshared by the kernel
