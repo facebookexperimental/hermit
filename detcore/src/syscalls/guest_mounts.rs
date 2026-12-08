@@ -913,6 +913,12 @@ impl<T: RecordOrReplay> Detcore<T> {
                 ));
                 Ok(())
             }
+            Transition::ProviderDeclined(call, diagnostic) => {
+                not_followed(format!(
+                    "the Linux provider beneath this backend declined {call}: {diagnostic}"
+                ));
+                Ok(())
+            }
             Transition::Diverged(what, detail) => self
                 .mount_divergence(guest, sysno, what, &detail)
                 .await
