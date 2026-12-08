@@ -132,6 +132,9 @@ fn prlimit_targets_current_process(
     target_pid == 0 || target_pid == deterministic_pid.unwrap_or(physical_pid)
 }
 
+// libc exposes RLIMIT_NPROC as u32 on GNU and i32 on musl, with the same
+// nonnegative Linux value.
+#[allow(clippy::unnecessary_cast)]
 fn validate_resource_limit_mutation(
     resource: u32,
     previous: ResourceLimit,
