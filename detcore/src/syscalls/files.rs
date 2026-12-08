@@ -12847,6 +12847,61 @@ impl<T: RecordOrReplay> Detcore<T> {
         res
     }
 
+    /// The kernel attempt of a `read`, `readv` or `preadv2` of signalfd `fd`,
+    /// as `execute_nonblockable_fd_syscall` makes it: a logically blocking
+    /// read of a signalfd `handle_signalfd4` made physically nonblocking
+    /// waits in Detcore's turns, each attempt a nonblocking read. That wait
+    /// is deterministic only where the schedule fixes when every signal it
+    /// can read is queued (`scheduler::signalfd_wait_order`): ptrace and
+    /// e9patch (the exit-publication hold), LiteInst's in-guest runtime (no
+    /// turn before a physical exit) and KVM (the backend queues signals).
+    /// Elsewhere (DBT and SaBRe today) a `SIGCHLD` the kernel queues at a
+    /// host-timed moment would decide which attempt finds it, so a read that
+    /// would wait is refused by name through the unsupported-operation
+    /// policy (ENOSYS where unsupported operations are allowed), and a read
+    /// that finds a record, or one that may not wait (a logically
+    /// nonblocking descriptor, `RWF_NOWAIT`), is the kernel's one attempt
+    /// (<https://github.com/facebookexperimental/hermit/issues/582>).
+    async fn signalfd_read_attempt<G, C>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+        call: C,
+    ) -> Result<i64, Error>
+    where
+        G: Guest<Self>,
+        C: SyscallInfo + crate::syscalls::helpers::NonblockableSyscall + Into<Syscall> + Copy,
+    {
+        let waits_in_turns = guest
+            .thread_state()
+            .with_detfd(fd, |detfd| {
+                detfd.physically_nonblocking() && !detfd.is_nonblocking()
+            })
+            .unwrap_or(false);
+        let unordered = crate::scheduler::signalfd_wait_order(&self.cfg.backend).err();
+        let Some(unsupported) =
+            unordered.filter(|_| waits_in_turns && !call.flags_forbid_waiting())
+        else {
+            return self.execute_nonblockable_fd_syscall(guest, call).await;
+        };
+        let result = self
+            .record_or_replay_preserving_tool_errors(guest, call.into())
+            .await;
+        if !matches!(result, Err(Error::Errno(Errno::EAGAIN))) {
+            return result;
+        }
+        let reason = format!(
+            "a blocking read of a signalfd that would wait is not supported here: {unsupported}, \
+             completes no process exit before the next turn and does not queue signals itself, \
+             so a SIGCHLD the kernel queues at a host-timed moment would decide which of the \
+             read's attempts in Detcore's turns finds it \
+             (https://github.com/facebookexperimental/hermit/issues/582)"
+        );
+        tracing::error!("[detcore, dtid {}] {}", guest.thread_state().dettid, reason);
+        self.refuse_unserviceable_operation_because(guest, call.number(), Errno::ENOSYS, &reason)
+            .await
+    }
+
     /// One read of signalfd `call`, as the kernel answers it, with each
     /// record put through the child-exit ledger and the discarded-at-send
     /// record (`reconcile_signalfd_records`). A read whose every record was
@@ -12863,7 +12918,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             let extents = [(call.buf().map_or(0, |buf| buf.as_raw()), call.len())];
             let before =
                 crate::syscalls::signal::capture_signalfd_buffer(guest, &extents, call.len());
-            let result = self.execute_nonblockable_fd_syscall(guest, call).await;
+            let result = self.signalfd_read_attempt(guest, call.fd(), call).await;
             // A SIGCHLD read here goes through the child-exit ledger as
             // one delivered to a handler does. A read whose every record
             // was a dropped duplicate reads again, as if those copies had
@@ -14292,10 +14347,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 crate::syscalls::signal::capture_signalfd_buffer(guest, &extents, usize::MAX);
             let result = match call.into() {
                 Syscall::Readv(readv) if polled => {
-                    self.execute_nonblockable_fd_syscall(guest, readv).await
+                    self.signalfd_read_attempt(guest, fd, readv).await
                 }
                 Syscall::Preadv2(preadv2) if polled => {
-                    self.execute_nonblockable_fd_syscall(guest, preadv2).await
+                    self.signalfd_read_attempt(guest, fd, preadv2).await
                 }
                 _ => {
                     self.record_or_replay_preserving_tool_errors(guest, call)
@@ -14637,8 +14692,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         } else if fd_type == FdType::Signalfd && physically_nonblocking {
             // Where no child-exit ledger reconciles the records, a signalfd
             // `handle_signalfd4` made physically nonblocking reads as `read`'s
-            // does: a logically blocking read waits in Detcore's turns.
-            self.execute_nonblockable_fd_syscall(guest, call).await
+            // does: a logically blocking read waits in Detcore's turns where
+            // the backend orders signal queueing (`signalfd_read_attempt`).
+            self.signalfd_read_attempt(guest, call.fd(), call).await
         } else if fd_type == FdType::Inotify {
             // As `read`: a blocking readv with nothing queued waits in
             // Detcore's turns, never in the kernel holding this thread's turn
@@ -14877,8 +14933,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         } else if detfd.ty() == FdType::Signalfd && offset == -1 && detfd.physically_nonblocking() {
             // As `readv` of such a signalfd where no child-exit ledger
             // reconciles its records: a logically blocking read waits in
-            // Detcore's turns.
-            self.execute_nonblockable_fd_syscall(guest, call).await
+            // Detcore's turns where the backend orders signal queueing.
+            self.signalfd_read_attempt(guest, call.fd(), call).await
         } else if detfd.ty() == FdType::Inotify && offset == -1 {
             // At the current offset (-1) an inotify descriptor reads as
             // `readv` does (`do_preadv2` calls `do_readv`), so its rename
@@ -21782,6 +21838,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         // schedule one turn later in some runs of an identical invocation. A
         // call on an existing signalfd (`ufd` not -1) changes only its mask,
         // and record/replay keeps its blocking descriptors, as for an eventfd.
+        // The waiting attempts see a pending set the schedule fixes only on a
+        // backend that orders a child's SIGCHLD before the next turn
+        // (`scheduler::signalfd_wait_order`: ptrace and e9patch by the
+        // exit-publication hold, LiteInst's in-guest runtime, KVM); elsewhere
+        // (DBT, SaBRe) a read that would wait is refused by name
+        // (`signalfd_read_attempt`).
         let internally_nonblocking =
             call.fd() == -1 && self.cfg.use_nonblocking_sockets() && !self.cfg.recordreplay_modes;
         let injected = if internally_nonblocking {

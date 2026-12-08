@@ -1,12 +1,13 @@
 // Repro guest: a parent that blocks SIGCHLD waits on a blocking SIGCHLD
-// signalfd while its children exit, with an optional busy sibling that
-// sleeps 1 ms and then keeps the schedule turning. Each child records the virtual CLOCK_MONOTONIC time
+// signalfd while its children exit, with an optional busy sibling that keeps
+// the schedule turning. Each child records the virtual CLOCK_MONOTONIC time
 // at which it exits; after each wake the parent prints the record's code and
 // status, its own time, and for every child it reaped then, the child's exit
 // code (the busy sibling exits with 100, child i with i+1) and how long after
 // that child's recorded exit the parent woke.
 // usage: sigchld_signalfd [children=8] [busy_iters=4000] [child_step_us=1000] [wait=read|poll|epoll]
-//                         [reader=main|thread|thread-busy|thread-spin]
+//                         [reader=main|thread|thread-busy|thread-spin] [busy_delay_us=0]
+//                         [main_busy_iters=40000]
 //   read:  read(2) on the blocking signalfd;
 //   poll:  poll(2) on it, then read(2);
 //   epoll: epoll_wait(2) on an epoll set holding it, then read(2);
@@ -14,10 +15,11 @@
 //   blocks SIGCHLD too, waits in pthread_join (Linux wakes every signalfd
 //   reader of the process, whichever thread a process-directed signal picks);
 //   thread-busy: as thread, but the main thread keeps making system calls
-//   (getppid, up to 40000) until the reader is done, so it is runnable, not
-//   parked, while the children exit;
+//   (getppid, up to main_busy_iters) until the reader is done, so it is
+//   runnable, not parked, while the children exit;
 //   thread-spin: as thread-busy, but the main thread spins without system
 //   calls (only preemption takes it off the CPU).
+// busy_delay_us: how long the busy sibling sleeps before its loop.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -43,6 +45,7 @@ static long long now_ns(void) {
 
 static int sfd = -1, epfd = -1, live = 0, failed = 0;
 static volatile int reader_done = 0;
+static long busy_delay_us = 0, main_busy_iters = 40000;
 static long long t0, *exit_ns;
 static const char *wait_mode = "read";
 
@@ -91,6 +94,8 @@ int main(int argc, char **argv) {
   long step_us = argc > 3 ? atol(argv[3]) : 1000;
   wait_mode = argc > 4 ? argv[4] : "read";
   const char *reader_mode = argc > 5 ? argv[5] : "main";
+  if (argc > 6) busy_delay_us = atol(argv[6]);
+  if (argc > 7) main_busy_iters = atol(argv[7]);
   if (children < 1 || children > MAXC - 1) children = 8;
   sigset_t mask;
   sigemptyset(&mask);
@@ -115,9 +120,10 @@ int main(int argc, char **argv) {
   if (busy_iters > 0) {
     live++;
     if (fork() == 0) {
-      // Let the parent reach its wait first, then keep the schedule turning.
-      struct timespec pause_ts = {0, 1000000};
-      nanosleep(&pause_ts, NULL);
+      if (busy_delay_us > 0) {
+        struct timespec pause_ts = {busy_delay_us / 1000000, (busy_delay_us % 1000000) * 1000};
+        nanosleep(&pause_ts, NULL);
+      }
       for (int i = 0; i < busy_iters; i++) getppid();
       exit_ns[100 % MAXC] = now_ns() - t0;
       _exit(100);
@@ -136,7 +142,7 @@ int main(int argc, char **argv) {
     pthread_t th;
     if (pthread_create(&th, NULL, wait_loop, NULL) != 0) { perror("pthread_create"); return 1; }
     if (!strcmp(reader_mode, "thread-busy"))
-      for (int i = 0; !reader_done && i < 40000; i++) getppid();
+      for (long i = 0; !reader_done && i < main_busy_iters; i++) getppid();
     else if (!strcmp(reader_mode, "thread-spin"))
       while (!reader_done) {
       }

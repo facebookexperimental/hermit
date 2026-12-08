@@ -29422,6 +29422,132 @@ fn run_ptrace_a_blocking_signalfd_read_waits_in_turns() {
     }
 }
 
+/// One `run --strict --verify --verify-strict` run of
+/// tests/nested-containers/repro/sigchld_signalfd.c with `args`, required at
+/// bitwise parity with INFO messages compared. Returns the guest's stdout.
+fn sigchld_signalfd_at_parity(args: &[&str]) -> String {
+    let guest = sigchld_signalfd_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let mut command = vec![
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+    ];
+    command.extend_from_slice(args);
+    let output = hermit(&command);
+    assert_success(&output, &command);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{args:?}: {verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "{args:?}: no INFO messages compared: {verdict}"
+        );
+    }
+    stdout(&output)
+}
+
+/// The exit codes `printed`'s rounds reaped, sorted, after checking that
+/// every round line has the guest's form and the output ends with `done`.
+fn sigchld_signalfd_reaped(printed: &str) -> Vec<i32> {
+    let mut lines = printed.lines();
+    assert!(
+        lines.next().is_some_and(|line| line.starts_with("start ")),
+        "{printed}"
+    );
+    let mut reaped = Vec::new();
+    let mut done = false;
+    for (round, line) in lines.by_ref().enumerate() {
+        if line == "done" {
+            done = true;
+            break;
+        }
+        assert!(
+            line.starts_with(&format!("round {round}: t=")) && line.contains(" signo=17 code=1 "),
+            "unexpected round line {line:?} in:\n{printed}"
+        );
+        let (_, codes) = line
+            .split_once(" reaped:")
+            .unwrap_or_else(|| panic!("no reaped list in {line:?} in:\n{printed}"));
+        reaped.extend(codes.split_whitespace().filter_map(|entry| {
+            entry
+                .split_once("(exit")
+                .map(|(code, _)| code)
+                .and_then(|code| code.parse::<i32>().ok())
+        }));
+    }
+    assert!(done && lines.next().is_none(), "{printed}");
+    reaped.sort_unstable();
+    reaped
+}
+
+/// tests/nested-containers/repro/sigchld_signalfd.c with `8 4000`, the form
+/// that first exposed the bug: eight children exit while a busy sibling makes
+/// 4000 system calls and the parent reads its blocking SIGCHLD signalfd.
+/// Before Detcore made a new signalfd physically nonblocking (d59c9ef0), the
+/// read ran in the kernel outside the schedule and rejoined it at a turn the
+/// host's timing chose: 6 of 6 verify runs diverged on 4a600a44, and 4 of 6
+/// on 552727e8 built without d59c9ef0 and e3d29f6d. Each of three runs must
+/// reach bitwise parity and reap every child once.
+#[test]
+fn run_ptrace_a_signalfd_read_beside_a_busy_sibling_is_deterministic() {
+    let _guard = hermit_run_guard();
+    for _ in 0..3 {
+        let printed = sigchld_signalfd_at_parity(&["8", "4000"]);
+        assert_eq!(
+            sigchld_signalfd_reaped(&printed),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 100],
+            "{printed}"
+        );
+    }
+}
+
+/// tests/nested-containers/repro/sigchld_signalfd.c with `2 0 5000 read
+/// thread-busy 0 100000`: a second thread reads the SIGCHLD signalfd while
+/// the main thread, which blocks SIGCHLD too, stays runnable making up to
+/// 100000 system calls, so a child's SIGCHLD send does not name the reader.
+/// Linux wakes every signalfd reader of the process (`signalfd_notify`), and
+/// so does the scheduler since e3d29f6d (`Scheduler::ready_signal_pollers`):
+/// the reader runs on the turn after the send and reads child 1's record 7.5
+/// ms of virtual time after child 1's own last clock reading (the child's exit
+/// lands late under the busy thread). Built without e3d29f6d, the reader waited
+/// for its poll backoff and woke 29 ms after it; the bound is 15 ms.
+#[test]
+fn run_ptrace_a_queued_signal_wakes_a_signalfd_reader_it_does_not_name() {
+    let _guard = hermit_run_guard();
+    let printed =
+        sigchld_signalfd_at_parity(&["2", "0", "5000", "read", "thread-busy", "0", "100000"]);
+    assert_eq!(sigchld_signalfd_reaped(&printed), vec![1, 2], "{printed}");
+    let first = printed
+        .lines()
+        .find(|line| line.starts_with("round 0: "))
+        .unwrap_or_else(|| panic!("no first round in:\n{printed}"));
+    let woke: i64 = first
+        .split_once(" 1(exit ")
+        .and_then(|(_, rest)| rest.split_once(" woke +"))
+        .and_then(|(_, rest)| rest.split_once(" us)"))
+        .and_then(|(micros, _)| micros.parse().ok())
+        .unwrap_or_else(|| panic!("no wake delay for child 1 in {first:?}"));
+    assert!(
+        (0..=15_000).contains(&woke),
+        "the reader woke {woke} us after child 1 exited: {first:?}"
+    );
+}
+
 /// tests/nested-containers/repro/pidns_exit.c: after unshare(CLONE_NEWPID),
 /// P forks I, PID 1 of the new namespace, and Z, PID 2 there with P, outside
 /// the namespace, as its parent. Z exits at once and stays a zombie, I exits
