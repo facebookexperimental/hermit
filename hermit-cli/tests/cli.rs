@@ -208,6 +208,7 @@ static SIGCHLD_BUSY_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RECORD_LOCK_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SETNS_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static UNSHARE_TASK_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static CLOSE_RANGE_UNSHARE_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGKILL_ROBUST_PSHARED_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GUEST_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCESS_SIGNAL_TARGET_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -3580,6 +3581,11 @@ fn sigchld_busy_sibling_guest() -> &'static Path {
 /// `tests/c/unshare_task_rows.c`, built once per test process.
 fn unshare_task_rows_guest() -> &'static Path {
     UNSHARE_TASK_ROWS_GUEST.get_or_init(|| compile_c_guest("unshare_task_rows"))
+}
+
+/// `tests/c/close_range_unshare_rows.c`, built once per test process.
+fn close_range_unshare_rows_guest() -> &'static Path {
+    CLOSE_RANGE_UNSHARE_ROWS_GUEST.get_or_init(|| compile_c_guest("close_range_unshare_rows"))
 }
 
 /// `tests/c/setns_rows.c`, built once per test process.
@@ -28025,6 +28031,33 @@ fn run_ptrace_unshare_of_task_sharing_flags_follows_linux() {
          alone unshare(CLONE_FS): 0\n\
          alone fcntl(shared, F_GETFD): 0\n\
          child status: 0\n\
+         done\n"
+    );
+}
+
+/// tests/c/close_range_unshare_rows.c: close_range(2) with
+/// CLOSE_RANGE_UNSHARE, alone and with CLOSE_RANGE_CLOEXEC, from a thread
+/// whose table the main thread shares (the close or marking acts on the
+/// thread's copy alone) and from a single-threaded child, and Linux's EINVAL
+/// rows. Strict verify at bitwise parity, printing what Linux prints.
+#[test]
+fn run_ptrace_close_range_unshare_acts_on_the_callers_copy() {
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        strict_verified_stdout(close_range_unshare_rows_guest()),
+        "thread close_range(closed, closed, UNSHARE): 0\n\
+         thread fcntl(closed, F_GETFD): -1 Bad file descriptor\n\
+         thread close_range(marked, marked, UNSHARE|CLOEXEC): 0\n\
+         thread fcntl(marked, F_GETFD): 1\n\
+         main fcntl(closed, F_GETFD): 0\n\
+         main fcntl(marked, F_GETFD): 0\n\
+         alone close_range(marked, marked, UNSHARE|CLOEXEC): 0\n\
+         alone fcntl(marked, F_GETFD): 1\n\
+         alone close_range(closed, closed, UNSHARE): 0\n\
+         alone fcntl(closed, F_GETFD): -1 Bad file descriptor\n\
+         child status: 0\n\
+         close_range(3, 3, unknown flag): -1 Invalid argument\n\
+         close_range(9, 3, UNSHARE): -1 Invalid argument\n\
          done\n"
     );
 }

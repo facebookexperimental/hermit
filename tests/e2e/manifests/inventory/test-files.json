@@ -343,6 +343,12 @@
       "why": "tests/c/close_range_releases_port.c is owned by hermit-cli/tests/cli.rs: The Rust CLI integration test runs this close_range port-release probe on ptrace and on in-guest LiteInst and requires the same output from both; it remains a guest fixture because a generic manifest cannot express a cross-backend output equality."
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/close_range_unshare_rows.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/close_range_unshare_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_close_range_unshare_acts_on_the_callers_copy compiles this guest, which calls close_range with CLOSE_RANGE_UNSHARE, alone and with CLOSE_RANGE_CLOEXEC, from a thread whose table the main thread shares and from a single-threaded child, plus Linux's EINVAL rows, and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/concurrent_piped_spawns.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (verify mode; ci=true, ptrace and kvm)",

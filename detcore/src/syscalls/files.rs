@@ -9609,9 +9609,15 @@ impl<T: RecordOrReplay> Detcore<T> {
     ///
     /// The pinned Reverie revision exposes close_range as `Syscall::Other`. The
     /// common flags=0 operation cannot block and is deterministic for the
-    /// process-local descriptor table. CLOSE_RANGE_UNSHARE and
-    /// CLOSE_RANGE_CLOEXEC need separate shared-table modeling, so return ENOSYS
-    /// for nonzero flags rather than letting strict execution silently diverge.
+    /// process-local descriptor table. `CLOSE_RANGE_CLOEXEC` marks the range
+    /// close-on-exec instead (`__range_cloexec`). `CLOSE_RANGE_UNSHARE` first
+    /// gives a caller whose table another task shares a copy of its own
+    /// (`dup_fd`, fs/file.c `close_range`), and the close or the marking acts
+    /// on that copy alone: Detcore's record copies the table the same way once
+    /// the call succeeded (`Detcore::unshare_descriptor_table`), then mirrors
+    /// the close or the marking on the copy. The kernel performs every form,
+    /// and answers Linux's checks (`EINVAL` for an unknown flag or `first >
+    /// last`) before anything is unshared.
     pub async fn handle_close_range<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -9630,15 +9636,31 @@ impl<T: RecordOrReplay> Detcore<T> {
         // the interval first (`EINVAL`), which the performed call answers.
         // Container runtimes use it before exec (crun's
         // `mark_or_close_fds_ge_than`), falling back to listing
-        // `/proc/self/fd` otherwise. CLOSE_RANGE_UNSHARE stays a
-        // feature-absence ENOSYS: Detcore would have to split the table.
+        // `/proc/self/fd` otherwise.
+        const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
         const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+        // Linux's checks come before anything is unshared or closed; the
+        // performed call answers them, and nothing changes.
+        if flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 || first > last {
+            return self
+                .record_or_replay(guest, call)
+                .await
+                .map_err(Error::from);
+        }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-unshare-files): close_range with
+        // CLOSE_RANGE_UNSHARE, the caller's table copied first as the kernel
+        // copies it.
+        let unshare = flags & CLOSE_RANGE_UNSHARE != 0;
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(nested-containers-s2): close_range with
         // CLOSE_RANGE_CLOEXEC, performed by the kernel, records followed.
-        if flags == CLOSE_RANGE_CLOEXEC {
+        if flags & CLOSE_RANGE_CLOEXEC != 0 {
             let result = self.record_or_replay(guest, call).await;
             if result.is_ok() {
+                if unshare {
+                    self.unshare_descriptor_table(guest).await;
+                }
                 for fd in guest.thread_state().descriptors_in_range(first, last) {
                     if !guest.thread_state().set_unmodelled_cloexec(fd, true) {
                         let _ = guest
@@ -9648,9 +9670,6 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
             }
             return result.map_err(Error::from);
-        }
-        if flags != 0 {
-            return Err(Errno::ENOSYS.into());
         }
         if first <= last
             && let Some(refusal) = self
@@ -9672,13 +9691,28 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             return refusal;
         }
-        let channel_ends = self.pipe_channel_ends_in(guest, first, last);
+        // With CLOSE_RANGE_UNSHARE, a table another task shares keeps every
+        // descriptor the call closes in the caller's copy: closing a channel
+        // end there readies nothing for its peer.
+        let copies = unshare && {
+            let state = guest.thread_state();
+            std::sync::Arc::strong_count(&state.file_metadata) > 1
+                || state.file_metadata.lock().unwrap().may_be_shared()
+        };
+        let channel_ends = if copies {
+            Vec::new()
+        } else {
+            self.pipe_channel_ends_in(guest, first, last)
+        };
         let lock_tracked = match range {
             Some(range) => self.lock_tracked_descriptions(guest, range),
             None => Vec::new(),
         };
         let result = self.record_or_replay(guest, call).await;
         if result.is_ok() {
+            if unshare {
+                self.unshare_descriptor_table(guest).await;
+            }
             let released = guest.thread_state_mut().remove_fd_range(first, last);
             for open_file_id in released {
                 self.release_port_for_open_file(guest, open_file_id).await;
