@@ -363,6 +363,7 @@ static SIGNAL_THEN_SIBLING_EXIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGNAL_PERMITS_PER_THREAD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GROUP_EXIT_SIGNAL_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_WAIT_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static EXEC_WITH_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_READ_SIGNAL_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static ALARM_RECEIVER_REACH_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_SPINNER_AND_NEW_THREAD_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4026,6 +4027,32 @@ fn signal_permits_per_thread_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "signal-permits-per-thread guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn exec_with_blocked_sibling_guest() -> &'static Path {
+    EXEC_WITH_BLOCKED_SIBLING_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("exec-with-blocked-sibling");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the exec-with-blocked-sibling guest directory");
+        let guest = build_root.join("exec_with_blocked_sibling");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(repository.join("tests/c/exec_with_blocked_sibling.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the exec-with-blocked-sibling guest");
+        assert!(
+            output.status.success(),
+            "exec-with-blocked-sibling guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -27482,6 +27509,74 @@ fn run_kvm_a_parked_wait_leaves_nothing_to_refuse_an_exec() {
             );
         }
     }
+}
+
+/// tests/c/exec_with_blocked_sibling.c: the main thread of a two-thread
+/// process execs while its other thread is blocked in `epoll_wait`, a pipe
+/// read, `pthread_cond_wait` or `pause`. Linux's exec kills that thread
+/// wherever it is blocked (`de_thread`, fs/exec.c) and goes on. On KVM the
+/// blocked thread's Tool callback waits for a turn that the exec, which
+/// holds the turn, never gives up, and reverie-kvm waited for it to finish
+/// before replacing the image, so the run hung after the first line
+/// (dh-g9fxwh; `cargo` through its rustup proxy hung the same way). Every
+/// run must print Linux's two lines and reach bitwise parity with INFO
+/// messages compared, on KVM and on ptrace, the reference.
+fn run_exec_with_blocked_sibling(backend: &str) {
+    let _guard = hermit_run_guard();
+    let guest = exec_with_blocked_sibling_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    for mode in ["epoll", "pipe", "futex", "pause"] {
+        let expected = format!("{mode}: exec with the sibling blocked\nafter {mode}: rc=0\n");
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let report = directory.path().join("verify.json");
+        let report_arg = report.to_str().expect("report path should be UTF-8");
+        let args = [
+            backend,
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            report_arg,
+            "--",
+            guest,
+            mode,
+        ];
+        let output = hermit(&args);
+        assert_success(&output, &args);
+        assert_eq!(stdout(&output), expected, "{backend} {mode}");
+        let verdict: serde_json::Value = serde_json::from_slice(
+            &fs::read(&report).expect("strict verification wrote no verdict"),
+        )
+        .expect("strict verification verdict is valid JSON");
+        assert_eq!(
+            verdict["bitwise_parity"], true,
+            "{backend} {mode}: {verdict}"
+        );
+        for side in ["left", "right"] {
+            assert!(
+                verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+                "{backend} {mode}: no INFO messages compared: {verdict}"
+            );
+        }
+    }
+}
+
+#[test]
+fn run_kvm_an_exec_ends_a_blocked_sibling() {
+    if kvm_unavailable("run_kvm_an_exec_ends_a_blocked_sibling") {
+        eprintln!("skipping the KVM exec-with-blocked-sibling case: /dev/kvm is unavailable");
+        return;
+    }
+    run_exec_with_blocked_sibling("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_an_exec_ends_a_blocked_sibling() {
+    run_exec_with_blocked_sibling("--backend=ptrace");
 }
 
 /// tests/c/parked_read_signal_then_exec.c on KVM: a parked pipe read during

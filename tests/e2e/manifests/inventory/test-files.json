@@ -626,6 +626,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/exec_with_blocked_sibling.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/exec_with_blocked_sibling.c is owned by hermit-cli/tests/cli.rs: run_kvm_an_exec_ends_a_blocked_sibling and run_ptrace_an_exec_ends_a_blocked_sibling run it on the KVM and ptrace backends, where the main thread of a two-thread process execs itself while the other thread is blocked in epoll_wait, a pipe read, pthread_cond_wait or pause. Linux's exec kills that thread wherever it is blocked (de_thread) and goes on; on KVM the blocked thread's Tool callback waited for a turn the exec never gives up, and the run hung after its first line (dh-g9fxwh). Each mode requires a run --strict --verify --verify-strict run with exact two-line output at bitwise parity on both backends, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/exit_reaping_probe.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/exit_reaping_probe.c is owned by hermit-cli/tests/cli.rs: The Rust CLI integration test compiles this auto-reap and SIGCHLD probe and runs its three modes under strict verification on ptrace and on in-guest LiteInst, asserting the same exact output from both; it remains a guest fixture because a generic manifest cannot express one program run in three modes with per-mode expected lines on two backends in one test."
