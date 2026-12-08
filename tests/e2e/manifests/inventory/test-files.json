@@ -5584,7 +5584,7 @@
       "disposition": "guest-fixture",
       "path": "tests/nested-containers/guests/overlay-temp-names.py",
       "runner": "hermit-cli/tests/cli.rs",
-      "why": "tests/nested-containers/guests/overlay-temp-names.py is owned by hermit-cli/tests/cli.rs: The Rust CLI integration tests overlay_temporary_names_are_presented_from_the_run, an_overlays_work_directory_is_refused_until_its_names_are_presented and overlay_temporary_names_are_presented_when_the_superblock_is_released run this root guest script under --strict, one case each (three overlays in turn; a listing of a mounted or lazily detached and still held overlay's work directory; a bind mount, a lazy unmount of a parent tmpfs, and an unmount from a chrooted child), and require the presented temporary names or the named refusal; scripts/guest-l2.sh still runs it by hand at L2."
+      "why": "tests/nested-containers/guests/overlay-temp-names.py is owned by hermit-cli/tests/cli.rs: The Rust CLI integration tests overlay_temporary_names_are_presented_from_the_run, an_overlays_work_directory_is_refused_until_its_names_are_presented and overlay_temporary_names_are_presented_when_the_superblock_is_released run this root guest script under --strict, one case each (three overlays in turn; a listing of a mounted or lazily detached and still held overlay's work directory; a bind mount, a lazy unmount of a parent tmpfs, a listing of a mounted overlay's work directory that holds no temporary name, and an unmount from a chrooted child), and require the presented temporary names or the named refusal; scripts/guest-l2.sh still runs it by hand at L2."
     },
     {
       "disposition": "support-data",
