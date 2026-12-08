@@ -47,6 +47,13 @@ isolation report. It is prototype evidence, not a CI suite.
 - `scripts/guest-l2.sh BIN OUTDIR GUEST [ARGS...]`: one guest, as one
   `run --strict --verify --verify-strict --verify-json` run and one
   `--log info` run, each with a fresh work tmpfs at the guest's `/tmp/w`.
+- `scripts/unshare-mutants.sh [--list] [NAME...]`: the mutants of Detcore's
+  descriptor-table unshare, close_range(CLOSE_RANGE_UNSHARE), the holders an
+  exit leaves, a vfork's shared address space and the unshare checks, each
+  applied in turn and run against the one test that must catch it (KILLED or
+  SURVIVED), then reverted; it exits 1 if any survives. These are the review
+  seat's findings F3, F8 and N1 to N3. It rebuilds Detcore for each mutant;
+  `JOBS` caps cargo's parallelism (default 8).
 - `guests/overlay-temp-names.py /tmp/w`: three overlays in turn, each
   mounted, a lower file removed through it (a whiteout), unmounted with
   umount2, and its `<workdir>/work` listed; the second overlay's work

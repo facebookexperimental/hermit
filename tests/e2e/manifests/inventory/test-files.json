@@ -5659,6 +5659,12 @@
       "why": "tests/nested-containers/scripts/s0-make-base.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It builds the harness's pinned base image from host binaries on the host, outside Hermit; input preparation, not a guest."
     },
     {
+      "disposition": "special-driver",
+      "path": "tests/nested-containers/scripts/unshare-mutants.sh",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/scripts/unshare-mutants.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It applies each mutant of Detcore's descriptor-table unshare in turn and runs the one hermit-detcore or hermit-cli test that must catch it, reporting KILLED or SURVIVED; orchestration, not a guest."
+    },
+    {
       "disposition": "guest-fixture",
       "path": "tests/python/hashseed_order.py",
       "runner": "hermit-cli Python integration targets",
