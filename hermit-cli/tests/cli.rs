@@ -32568,6 +32568,102 @@ fn a_host_detach_of_a_reachable_hidden_mount_stops_the_run() {
     );
 }
 
+/// Under ruling (A) the guest runs in a user namespace nested in Hermit's
+/// container's. The container's network namespace is made anew in that
+/// nested user namespace, which owns it, as a rootless runtime owns its
+/// container's; the PID and IPC namespaces stay owned by the container's.
+/// So Linux refuses the guest a new `proc` or `mqueue` instance of the PID or
+/// IPC namespace it starts in (EPERM: each needs CAP_SYS_ADMIN over the
+/// namespace's owner), and lets it mount a `sysfs` of its network namespace,
+/// writable too, as crun does under `--network host` (S2 with the overlay
+/// driver on the pinned image stopped on that sysfs: "the call failed with
+/// errno 1 but the model predicted success"). A network namespace the guest
+/// makes is its own as well. Natively, a user, mount, PID, network and IPC
+/// namespace with a sysfs at `/sys` stands in for Hermit's container, and a
+/// nested user namespace with a mount namespace copy, a new network
+/// namespace and its sysfs at `/sys`, read-only for that mount, for the
+/// guest's.
+#[test]
+fn a_guest_proc_sysfs_or_mqueue_in_hermits_namespaces_answers_as_linux() {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let guest = r#"
+        d=$1
+        for fs in proc sysfs mqueue; do
+            mkdir -p "$d/$fs"
+            python3 -c '
+import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+fs, target = sys.argv[1].encode(), sys.argv[2].encode()
+r = libc.mount(fs, target, fs, 0, None)
+print(sys.argv[1], 0 if r == 0 else ctypes.get_errno())
+' "$fs" "$d/$fs"
+        done
+        # A network namespace of the guest's own: its sysfs is the guest's to
+        # mount, read-only or writable.
+        mkdir -p "$d/own-ro" "$d/own-rw"
+        unshare --net python3 -c '
+import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+for name, flags, target in (("own-net-sysfs-ro", 1, sys.argv[1]), ("own-net-sysfs-rw", 0, sys.argv[2])):
+    r = libc.mount(b"sysfs", target.encode(), b"sysfs", flags, None)
+    print(name, 0 if r == 0 else ctypes.get_errno())
+' "$d/own-ro" "$d/own-rw"
+    "#;
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--pid",
+            "--fork",
+            "--net",
+            "--ipc",
+            "--",
+            "/bin/sh",
+            "-c",
+            "mount -t sysfs none /sys && exec unshare --user --map-root-user --mount --net -- \
+             /bin/sh -c 'mount -t sysfs none /sys && mount -o remount,bind,ro /sys && exec \
+             /bin/sh -c \"$1\" guest \"$2\"' sh \"$1\" \"$2\"",
+            "sh",
+            guest,
+        ])
+        .arg(directory.path())
+        .output()
+        .expect("run the native leg");
+    let expected = "proc 1\nsysfs 0\nmqueue 1\nown-net-sysfs-ro 0\nown-net-sysfs-rw 0\n";
+    assert_eq!(stdout(&native), expected, "native: {native:?}");
+    let output = Command::new(env!("CARGO_BIN_EXE_hermit"))
+        .args([
+            "run",
+            "--strict",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--base-env=minimal",
+            "--mount",
+            &format!("type=tmpfs,target={}", directory.path().display()),
+            "--",
+            "/bin/sh",
+            "-c",
+            guest,
+            "guest",
+        ])
+        .arg(directory.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run hermit");
+    assert_eq!(
+        stdout(&output),
+        expected,
+        "hermit stderr:\n{}",
+        stderr(&output)
+    );
+    assert!(
+        output.status.success(),
+        "hermit stderr:\n{}",
+        stderr(&output)
+    );
+}
+
 /// The guest of [`hermits_covers_are_locked_for_the_guest_as_in_a_rootless_container`]:
 /// six routes by which a process could reach what a mount covers, each
 /// printed with Linux's answer and whether the covered host file is then
