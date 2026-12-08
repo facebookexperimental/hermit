@@ -269,6 +269,9 @@ pub struct ClosedWave {
     effect: Option<EffectLease>,
     terminal_cleanup_complete: bool,
     obligations: Vec<ExternalObligation>,
+    // Keep completed identities for this wave's lifetime. Otherwise a delayed
+    // duplicate acknowledgement could retire a replacement with the same ID.
+    retired_obligations: Vec<ExternalObligation>,
 }
 
 impl ClosedWave {
@@ -318,6 +321,7 @@ impl ClosedWave {
             effect: None,
             terminal_cleanup_complete: false,
             obligations: Vec::new(),
+            retired_obligations: Vec::new(),
         })
     }
 
@@ -529,13 +533,15 @@ impl ClosedWave {
 
     /// Retain native work initiated under the current exclusive effect lease.
     /// Even a returned-but-not-readmitted operation remains an obligation.
+    /// Completed identities cannot be reused within this wave.
     pub fn retain_external(
         &mut self,
         lease: &EffectLease,
         obligation: ExternalObligation,
     ) -> Result<(), Refusal> {
         self.validate_effect(lease)?;
-        if self.obligations.contains(&obligation) {
+        if self.obligations.contains(&obligation) || self.retired_obligations.contains(&obligation)
+        {
             return Err(Refusal::DuplicateObligation(obligation));
         }
         self.obligations.push(obligation);
@@ -554,6 +560,7 @@ impl ClosedWave {
             .position(|pending| *pending == obligation)
             .ok_or(Refusal::UnknownObligation(obligation))?;
         self.obligations.remove(ordinal);
+        self.retired_obligations.push(obligation);
         Ok(())
     }
 
@@ -624,7 +631,8 @@ impl ClosedWave {
             sequence: 0,
             kind: ObligationKind::CancelledEffect(reason),
         };
-        if self.obligations.contains(&obligation) {
+        if self.obligations.contains(&obligation) || self.retired_obligations.contains(&obligation)
+        {
             return Err(Refusal::DuplicateObligation(obligation));
         }
         self.obligations.push(obligation);
@@ -1118,10 +1126,29 @@ mod tests {
             Err(Refusal::EffectAlreadyRunning(_))
         ));
         wave.complete_external(&first, pending).unwrap();
+        // A late duplicate ACK for the completed operation must never acquire
+        // meaning again by registering a replacement with the same identity.
+        refuses_without_change(&mut wave, Refusal::DuplicateObligation(pending), |wave| {
+            wave.retain_external(&first, pending)
+        });
         assert_eq!(
             wave.complete_external(&first, pending),
             Err(Refusal::UnknownObligation(pending))
         );
+        let next = ExternalObligation {
+            sequence: 6,
+            ..pending
+        };
+        wave.retain_external(&first, next).unwrap();
+        refuses_without_change(&mut wave, Refusal::UnknownObligation(pending), |wave| {
+            wave.complete_external(&first, pending)
+        });
+        refuses_without_change(
+            &mut wave,
+            Refusal::OutstandingObligations(vec![next]),
+            |wave| wave.commit_effect(&first, 7),
+        );
+        wave.complete_external(&first, next).unwrap();
         wave.commit_effect(&first, 7).unwrap();
         let second = wave.grant_effect(member(2).segment.task).unwrap();
         assert_eq!(
