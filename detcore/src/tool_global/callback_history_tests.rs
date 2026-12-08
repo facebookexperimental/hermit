@@ -2706,14 +2706,25 @@ fn unwrapped_request(request: &GlobalRequest) -> &GlobalRequest {
     }
 }
 
+/// Which Guest API armed a timer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TimerApi {
+    /// `Guest::set_timer`: an event at or after the target.
+    Imprecise,
+    /// `Guest::set_timer_precise`: an event exactly at the target.
+    Precise,
+}
+
 /// A [`LegacyDeadlineGuest`] whose runtime answers the SIGALRM mask query
 /// from `virtual_blocked`, as the in-guest runtime answers it from its virtual
 /// mask, on a scratch stack in this process's memory; it logs each query and
-/// each request in order.
+/// each request in order, and each timer it is asked to arm with the API
+/// that armed it.
 struct SigalrmQueryGuest<'a> {
     inner: LegacyDeadlineGuest<'a>,
     virtual_blocked: bool,
     steps: Mutex<Vec<TimerStopStep>>,
+    timers: Vec<(TimerApi, reverie::TimerSchedule)>,
 }
 
 #[reverie::tool]
@@ -2803,13 +2814,15 @@ impl Guest<Detcore> for SigalrmQueryGuest<'_> {
         self.inner.tail_inject(syscall).await
     }
     fn set_timer(&mut self, schedule: reverie::TimerSchedule) -> Result<(), reverie::Error> {
-        self.inner.set_timer(schedule)
+        self.timers.push((TimerApi::Imprecise, schedule));
+        Ok(())
     }
     fn set_timer_precise(
         &mut self,
         schedule: reverie::TimerSchedule,
     ) -> Result<(), reverie::Error> {
-        self.inner.set_timer_precise(schedule)
+        self.timers.push((TimerApi::Precise, schedule));
+        Ok(())
     }
     fn read_clock(&mut self) -> Result<u64, reverie::Error> {
         self.inner.read_clock()
@@ -2837,7 +2850,8 @@ enum GuestCodeStop {
 /// What one stop in guest code did (`guest_code_stop_steps`).
 struct StopOutcome {
     steps: Vec<TimerStopStep>,
-    timers: Vec<reverie::TimerSchedule>,
+    /// Each timer the stop armed, with the API that armed it.
+    timers: Vec<(TimerApi, reverie::TimerSchedule)>,
     /// The thread's pending lone slice end afterwards.
     lone_slice_end: Option<u64>,
 }
@@ -2905,6 +2919,7 @@ async fn guest_code_stop_steps(
         },
         virtual_blocked,
         steps: Mutex::new(Vec::new()),
+        timers: Vec::new(),
     };
     let tool: Detcore = Detcore::new(Tid::from_raw(tid.as_raw()), &config);
     let mut previous = Err(crate::scheduler::SkipTurn);
@@ -2950,7 +2965,7 @@ async fn guest_code_stop_steps(
     StopOutcome {
         lone_slice_end: guest.thread_state().lone_slice_end,
         steps: guest.steps.into_inner().unwrap(),
-        timers: guest.inner.timers,
+        timers: guest.timers,
     }
 }
 
@@ -3026,10 +3041,11 @@ async fn a_timer_event_publishes_a_changed_sigalrm_bit_before_its_pre_hook() {
 // The lone backstop's timer event (`Detcore::handle_timer_event`'s first
 // path: a lone slice end ahead of the clock) makes the same SIGALRM stop and
 // files no turn request. Without a publication the thread still runs alone,
-// and the backstop is armed again (`arm_lone_backstop`). A publication is a
-// request whose reply carries no lone grant, so the thread stops skipping
-// (`send_and_update_time`): the precise timer for its end at branch 1,010
-// replaces the backstop (`stop_skipping_lone_slice_end`).
+// and the imprecise backstop is armed again (`arm_lone_backstop`). A
+// publication is a request whose reply carries no lone grant, so the thread
+// stops skipping (`send_and_update_time`): a precise timer for its end at
+// branch 1,010 replaces the backstop (`stop_skipping_lone_slice_end`), since
+// that end is a slice boundary the schedule takes at its exact branch.
 #[tokio::test]
 async fn a_lone_backstop_timer_event_publishes_a_changed_sigalrm_bit() {
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -3039,17 +3055,27 @@ async fn a_lone_backstop_timer_event_publishes_a_changed_sigalrm_bit() {
                 "no slice ends at the backstop: {:?}",
                 outcome.steps
             );
-            let (rcbs, lone_slice_end) = if publishes {
-                (1_000, None)
+            let (api, rcbs, lone_slice_end) = if publishes {
+                (TimerApi::Precise, 1_000, None)
             } else {
-                (crate::LONE_BACKSTOP_RCBS.max(1_000), Some(1_010))
+                (
+                    TimerApi::Imprecise,
+                    crate::LONE_BACKSTOP_RCBS.max(1_000),
+                    Some(1_010),
+                )
             };
-            assert!(
-                matches!(
-                    outcome.timers.as_slice(),
-                    [reverie::TimerSchedule::Rcbs(armed)] if *armed == rcbs
-                ),
-                "one timer, for {rcbs} RCBs (publishes: {publishes})"
+            let armed: Vec<_> = outcome
+                .timers
+                .iter()
+                .map(|(api, schedule)| match schedule {
+                    reverie::TimerSchedule::Rcbs(rcbs) => (*api, Some(*rcbs)),
+                    _ => (*api, None),
+                })
+                .collect();
+            assert_eq!(
+                armed,
+                vec![(api, Some(rcbs))],
+                "one timer, by its API, for its RCBs (publishes: {publishes})"
             );
             assert_eq!(outcome.lone_slice_end, lone_slice_end);
         }
