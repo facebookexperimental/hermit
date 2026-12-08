@@ -8935,6 +8935,16 @@ impl<T> ThreadState<T> {
         self.metadata().set_unmodelled_cloexec(fd, cloexec)
     }
 
+    /// The descriptors this thread's table knows of, modelled or not, in the
+    /// inclusive interval `first..=last`, ascending (for `close_range`).
+    pub(crate) fn descriptors_in_range(&self, first: u32, last: u32) -> Vec<RawFd> {
+        self.metadata()
+            .descriptor_numbers()
+            .into_iter()
+            .filter(|fd| *fd >= 0 && first <= *fd as u32 && *fd as u32 <= last)
+            .collect()
+    }
+
     /// Record that a receive may have installed descriptors in this thread's
     /// table whose numbers Detcore does not know
     /// (`FileMetadata::unaccounted_receipts`).

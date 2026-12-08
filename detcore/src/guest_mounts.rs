@@ -1111,13 +1111,19 @@ impl GuestMountState {
                     .ok_or_else(|| {
                         "an operand resolved on a mount the model does not hold".to_owned()
                     })?;
-                let mount_visible = self
-                    .model
-                    .visible_path(mount)
-                    .ok_or("an operand resolved on a detached mount")?;
+                // An operand at the root of a mount the model holds as
+                // detached (a working directory on a lazily unmounted tree,
+                // as crun's second `umount2(".", MNT_DETACH)` after its
+                // `pivot_root` has) needs no path: Linux refuses any mount
+                // operation on it (`check_mnt`, EINVAL), which the model
+                // decides from the mount alone (`NotInNamespace`).
                 let below_mount_root = if fact.is_mount_root {
                     Vec::new()
                 } else {
+                    let mount_visible = self
+                        .model
+                        .visible_path(mount)
+                        .ok_or("an operand resolved below the root of a detached mount")?;
                     // The path the kernel named is from the caller's root.
                     let rel = below(&fact.path, b"/")
                         .ok_or("an operand's kernel path is not absolute")?;
@@ -1142,7 +1148,7 @@ impl GuestMountState {
         task: DetTid,
         op: &MountOp,
         facts: &[Result<WireFact, i32>],
-        _presentation: &DetPresentation,
+        presentation: &DetPresentation,
     ) -> MountReply {
         if self.chrooted.contains(&Self::task_key(task)) {
             return MountReply::Refuse {
@@ -1168,7 +1174,10 @@ impl GuestMountState {
             Ok(lookups) => lookups,
             Err(detail) => return MountReply::Diverged { detail },
         };
-        match self.model.admit_lookups(&caller, &request, &lookups) {
+        match self
+            .model
+            .admit_with_presentation(&caller, &request, &lookups, presentation)
+        {
             Err(divergence) => MountReply::Diverged {
                 detail: divergence.detail,
             },
@@ -1195,7 +1204,7 @@ impl GuestMountState {
         now: (i64, i32),
         numbering: &mut dyn MountNumbering,
         devices: &mut dyn DeviceNumbering,
-        _presentation: &DetPresentation,
+        presentation: &DetPresentation,
     ) -> MountReply {
         let diverged = |detail: String| MountReply::Diverged { detail };
         let (Some(ns), Some(user_ns)) = (self.ns_of(task), self.user_ns) else {
@@ -1259,21 +1268,25 @@ impl GuestMountState {
             planned_minors: VecDeque::new(),
         };
         let mut clock = VirtualClock(timespec(now));
-        let committed = match self.model.admit_lookups(&caller, &request, &lookups) {
-            Err(divergence) => return diverged(divergence.detail),
-            Ok(nsm::Decision::Refuse(refusal)) => {
-                return diverged(format!(
-                    "admission changed between decision and commit: now refused ({})",
-                    refusal.reason.name()
-                ));
-            }
-            Ok(nsm::Decision::Admit(pending)) => {
-                match pending.commit(observed, &mut ids, &mut clock) {
-                    Ok(committed) => committed,
-                    Err(divergence) => return diverged(divergence.detail),
+        let committed =
+            match self
+                .model
+                .admit_with_presentation(&caller, &request, &lookups, presentation)
+            {
+                Err(divergence) => return diverged(divergence.detail),
+                Ok(nsm::Decision::Refuse(refusal)) => {
+                    return diverged(format!(
+                        "admission changed between decision and commit: now refused ({})",
+                        refusal.reason.name()
+                    ));
                 }
-            }
-        };
+                Ok(nsm::Decision::Admit(pending)) => {
+                    match pending.commit(observed, &mut ids, &mut clock) {
+                        Ok(committed) => committed,
+                        Err(divergence) => return diverged(divergence.detail),
+                    }
+                }
+            };
         drop(ids);
         let by_unique: BTreeMap<u64, &KernelMount> = outcome
             .table

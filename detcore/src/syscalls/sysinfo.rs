@@ -148,9 +148,16 @@ fn validate_resource_limit_mutation(
     }
     // CORE is virtual compatibility state too: changing it cannot enable host
     // core dumps, while Linux sanitizers routinely lower its soft limit.
+    // NPROC likewise: container runtimes set it for every container (podman's
+    // rootful default is 1048576 for both limits, which crun applies with
+    // setrlimit), and the virtual limit starts unlimited. The kernel's own
+    // count is of every process of the host user, so it is never asked; a
+    // guest is held to far fewer tasks by the run's own limits than any limit
+    // such a runtime sets, and a lowered limit is shown, not enforced.
     if resource != reverie::syscalls::linux_abi::RLIMIT_STACK
         && resource != reverie::syscalls::linux_abi::RLIMIT_NOFILE
         && resource != reverie::syscalls::linux_abi::RLIMIT_CORE
+        && resource != libc::RLIMIT_NPROC as u32
     {
         return Err(Errno::EPERM);
     }

@@ -9605,6 +9605,29 @@ impl<T: RecordOrReplay> Detcore<T> {
         let first = args.arg0 as u32;
         let last = args.arg1 as u32;
         let flags = args.arg2 as u32;
+        // CLOSE_RANGE_CLOEXEC (include/uapi/linux/close_range.h): mark the
+        // interval close-on-exec instead of closing it (`__range_cloexec`).
+        // The kernel sets the flags; Detcore's records follow for every
+        // descriptor it knows in the interval. Linux validates the flags and
+        // the interval first (`EINVAL`), which the performed call answers.
+        // Container runtimes use it before exec (crun's
+        // `mark_or_close_fds_ge_than`), falling back to listing
+        // `/proc/self/fd` otherwise. CLOSE_RANGE_UNSHARE stays a
+        // feature-absence ENOSYS: Detcore would have to split the table.
+        const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+        if flags == CLOSE_RANGE_CLOEXEC {
+            let result = self.record_or_replay(guest, call).await;
+            if result.is_ok() {
+                for fd in guest.thread_state().descriptors_in_range(first, last) {
+                    if !guest.thread_state().set_unmodelled_cloexec(fd, true) {
+                        let _ = guest
+                            .thread_state()
+                            .with_detfd(fd, |detfd| detfd.set_cloexec(true));
+                    }
+                }
+            }
+            return result.map_err(Error::from);
+        }
         if flags != 0 {
             return Err(Errno::ENOSYS.into());
         }
@@ -15094,6 +15117,12 @@ impl<T: RecordOrReplay> Detcore<T> {
                 return match on_procfs {
                     Ok(false) => ProcfsEntry::NotProcfs,
                     Ok(true) => {
+                        tracing::warn!(
+                            "[dtid {}] procfs file outside the guest's procfs mounts: device {:#x}, inode {}",
+                            guest.thread_state().dettid,
+                            stat.dev,
+                            stat.inode
+                        );
                         Self::record_procfs_loss(
                             guest,
                             "a procfs file outside the guest's procfs mounts".into(),
@@ -16156,7 +16185,13 @@ impl<T: RecordOrReplay> Detcore<T> {
             // fdinfo says which locks it holds (`procfs::locks`); the lock
             // itself is the kernel's, as for POSIX locks.
             F_OFD_SETLK(_) | F_OFD_SETLKW(_) => {
-                let result = self.record_or_replay(guest, call).await?;
+                let result = match call.cmd() {
+                    F_OFD_SETLKW(lock) if self.cfg.sequentialize_threads => {
+                        self.wait_for_record_lock(guest, call, F_OFD_SETLK(lock))
+                            .await?
+                    }
+                    _ => self.record_or_replay(guest, call).await?,
+                };
                 self.refresh_description_locks(guest, fd, LockCall::Fcntl, None)
                     .await?;
                 Ok(result)
@@ -16219,12 +16254,54 @@ impl<T: RecordOrReplay> Detcore<T> {
                 self.note_description_lease(guest, fd, lease).await;
                 Ok(result)
             }
+            // A waiting record lock, where the guest's threads are
+            // sequentialized (`Self::wait_for_record_lock`).
+            F_SETLKW(lock) if self.cfg.sequentialize_threads => Ok(self
+                .wait_for_record_lock(guest, call, F_SETLK(lock))
+                .await?),
+            F_SETLKW64(lock) if self.cfg.sequentialize_threads => Ok(self
+                .wait_for_record_lock(guest, call, F_SETLK64(lock))
+                .await?),
             _ => {
                 trace!(
                     "[detcore-finishme]: fcntl unhandled cases: {:?}",
                     call.cmd()
                 );
                 Ok(self.record_or_replay(guest, call).await?)
+            }
+        }
+    }
+
+    /// `F_SETLKW`, `F_SETLKW64` or `F_OFD_SETLKW` where Detcore serializes the
+    /// guest's threads: the call is made as its non-blocking twin
+    /// (`nonblocking`, the same lock), and while another task holds a
+    /// conflicting lock (`EAGAIN` or `EACCES`, `fcntl_setlk`) the caller sleeps
+    /// on the virtual clock and tries again, so the holder, a guest task the
+    /// scheduler runs, can release it. Blocking in the kernel instead would
+    /// keep the caller's turn while the holder could never run: the whole
+    /// container stopped (seen with podman's container-cleanup process waiting
+    /// on the lock its parent `podman run` held). Each try is a scheduling point
+    /// at a virtual time fixed by the run's own schedule, so the outcome is
+    /// deterministic; the wait doubles from 1 ms to 100 ms of virtual time.
+    /// Linux's deadlock detection for a waiting lock (`EDEADLK`, which needs
+    /// the waiter queued in the kernel) is not made: a guest that deadlocks on
+    /// record locks waits as Linux's undetected cycles do.
+    async fn wait_for_record_lock<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Fcntl,
+        nonblocking: reverie::syscalls::FcntlCmd<'_>,
+    ) -> Result<i64, Errno> {
+        let probe = call.with_cmd(nonblocking);
+        let mut delay = std::time::Duration::from_millis(1);
+        loop {
+            match self.record_or_replay(guest, probe).await {
+                Err(Errno::EAGAIN) | Err(Errno::EACCES) => {
+                    let request = Self::sleep_request(guest, delay).await;
+                    crate::tool_global::resource_request(guest, request).await;
+                    delay = (delay * 2).min(std::time::Duration::from_millis(100));
+                }
+                other => return other,
             }
         }
     }
