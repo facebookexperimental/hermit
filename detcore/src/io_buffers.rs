@@ -1839,7 +1839,9 @@ mod event_tests {
             // CLONE_NEWNS with bit 0: validated before the mount model is
             // consulted or anything is injected. (CLONE_NEWNS alone is no
             // longer refused: the mount model performs it, which this event
-            // guest cannot; the e2e and L2 runs cover it.)
+            // guest cannot. CLONE_NEWNS and CLONE_NEWUSER alone are covered
+            // end to end, at L2 and against Linux's output, by hermit-cli's
+            // guest_mount_and_user_namespaces_read_as_on_linux.)
             (0x0002_0001, Err(Errno::EINVAL)),
             (0x0010_0000, Err(Errno::EPERM)), // UNSHARE_EMPTY_MNTNS
             // CLONE_NEWNET with bit 0: validated before anything is injected.
