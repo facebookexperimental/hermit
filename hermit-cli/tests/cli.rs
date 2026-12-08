@@ -28008,9 +28008,11 @@ fn strict_verified_stdout(guest: &Path) -> String {
 /// tests/c/unshare_task_rows.c: unshare(2) of the flags that unshare no
 /// namespace, performed or decided with Linux's semantics (`ksys_unshare`):
 /// a thread's `CLONE_FILES` copy of the descriptor table and `CLONE_FS` copy
-/// of its working directory are its own (`Detcore::unshare_descriptor_table`),
-/// `CLONE_SYSVSEM` succeeds, and `CLONE_THREAD`, `CLONE_SIGHAND` and
-/// `CLONE_VM` are decided from the schedule's records
+/// of its working directory are its own (`Detcore::unshare_descriptor_table`;
+/// rows that differ between a shared and a private table, and the
+/// `/proc/self/fd` and `/proc/thread-self/fd` listings Detcore renders from
+/// its record), `CLONE_SYSVSEM` succeeds, and `CLONE_THREAD`,
+/// `CLONE_SIGHAND` and `CLONE_VM` are decided from the schedule's records
 /// (`Scheduler::unshare_task_check`): EINVAL beside a live thread, 0 alone
 /// and 0 right after a thread was joined (natively that row is racy, EINVAL
 /// in 2 of 8 runs measured on devbig449 while the kernel had not yet
@@ -28023,11 +28025,13 @@ fn run_ptrace_unshare_of_task_sharing_flags_follows_linux() {
     assert_eq!(
         strict_verified_stdout(unshare_task_rows_guest()),
         "thread unshare(CLONE_FILES): 0\n\
-         thread close(shared): 0\n\
-         thread fcntl(shared, F_GETFD): -1 Bad file descriptor\n\
-         thread open: ok\n\
-         main fcntl(shared, F_GETFD): 0\n\
-         main fcntl(thread's descriptor, F_GETFD): 0\n\
+         thread open: a new number\n\
+         thread close(closed): 0\n\
+         thread fcntl(closed, F_GETFD): -1 Bad file descriptor\n\
+         thread /proc/thread-self/fd: 0 1 2 3 5\n\
+         main fcntl(closed, F_GETFD): 0\n\
+         main fcntl(thread's descriptor, F_GETFD): -1 Bad file descriptor\n\
+         main /proc/self/fd: 0 1 2 3 4\n\
          thread unshare(CLONE_FS): 0\n\
          thread chdir(/): 0\n\
          thread cwd: /, main cwd: /tmp\n\
@@ -28041,7 +28045,7 @@ fn run_ptrace_unshare_of_task_sharing_flags_follows_linux() {
          alone unshare(CLONE_VM): 0\n\
          alone unshare(CLONE_FILES): 0\n\
          alone unshare(CLONE_FS): 0\n\
-         alone fcntl(shared, F_GETFD): 0\n\
+         alone fcntl(kept, F_GETFD): 0\n\
          child status: 0\n\
          without CAP_SYS_ADMIN, unshare(CLONE_NEWUTS|CLONE_THREAD) beside a thread: -1 Invalid argument\n\
          without CAP_SYS_ADMIN, unshare(CLONE_NEWUTS): -1 Operation not permitted\n\
@@ -28069,21 +28073,27 @@ fn run_ptrace_setfsuid_in_a_guest_user_namespace_returns_its_fs_id() {
 }
 
 /// tests/c/close_range_unshare_rows.c: close_range(2) with
-/// CLOSE_RANGE_UNSHARE, alone and with CLOSE_RANGE_CLOEXEC, from a thread
-/// whose table the main thread shares (the close or marking acts on the
-/// thread's copy alone) and from a single-threaded child, and Linux's EINVAL
-/// rows. Strict verify at bitwise parity, printing what Linux prints.
+/// CLOSE_RANGE_UNSHARE, alone and with CLOSE_RANGE_CLOEXEC, each from its own
+/// thread whose table the main thread genuinely shares (the close or the
+/// marking acts on the thread's copy alone: rows that differ between a
+/// shared and a private table, the `/proc/thread-self/fd` and `/proc/self/fd`
+/// listings Detcore renders from its record, and a listing after an exec of
+/// a copy of main's table), a single-threaded child, and Linux's EINVAL rows.
+/// Strict verify at bitwise parity, printing what Linux prints.
 #[test]
 fn run_ptrace_close_range_unshare_acts_on_the_callers_copy() {
     let _guard = hermit_run_guard();
     assert_eq!(
         strict_verified_stdout(close_range_unshare_rows_guest()),
-        "thread close_range(closed, closed, UNSHARE): 0\n\
-         thread fcntl(closed, F_GETFD): -1 Bad file descriptor\n\
-         thread close_range(marked, marked, UNSHARE|CLOEXEC): 0\n\
+        "thread close_range(marked, marked, UNSHARE|CLOEXEC): 0\n\
          thread fcntl(marked, F_GETFD): 1\n\
-         main fcntl(closed, F_GETFD): 0\n\
          main fcntl(marked, F_GETFD): 0\n\
+         after exec /proc/self/fd: 0 1 2 3 4 200\n\
+         thread close_range(closed, closed, UNSHARE): 0\n\
+         thread fcntl(closed, F_GETFD): -1 Bad file descriptor\n\
+         thread /proc/thread-self/fd: 0 1 2 4 200\n\
+         main fcntl(closed, F_GETFD): 0\n\
+         main /proc/self/fd: 0 1 2 3 4 200\n\
          alone close_range(marked, marked, UNSHARE|CLOEXEC): 0\n\
          alone fcntl(marked, F_GETFD): 1\n\
          alone close_range(closed, closed, UNSHARE): 0\n\

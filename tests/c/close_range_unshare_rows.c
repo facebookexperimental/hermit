@@ -6,12 +6,18 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// close_range_unshare_rows.c: close_range(2) with CLOSE_RANGE_UNSHARE, alone
-// and with CLOSE_RANGE_CLOEXEC, from a thread whose table the main thread
-// shares (the close or the marking acts on the thread's copy alone) and from
-// a single-threaded child (nothing to copy), and Linux's EINVAL rows. Each
-// row prints Linux's answer; no privilege is needed.
+// close_range_unshare_rows.c: close_range(2) with CLOSE_RANGE_UNSHARE,
+// alone and with CLOSE_RANGE_CLOEXEC, each from its own thread whose table
+// the main thread genuinely shares when it calls (the close or the marking
+// acts on the thread's copy alone; rows that differ between a shared and a
+// private table, and listings of /proc/thread-self/fd and /proc/self/fd,
+// which Detcore renders from its record), an exec of a copy of the main
+// thread's table after another
+// thread marked a descriptor in its own copy, a single-threaded child
+// (nothing to copy), and Linux's EINVAL rows. Each row prints Linux's
+// answer; no privilege is needed.
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -50,14 +56,50 @@ static void must(int ok, const char* what) {
   }
 }
 
-static int closed_fd, marked_fd;
+// The descriptors a listing of `dir` shows, ascending, without the one the
+// listing itself holds; with `end`, also the directory's offset once read
+// to its end.
+static void print_listing(const char* who, const char* dir, int end) {
+  int fds[512];
+  int n = 0;
+  DIR* d = opendir(dir);
+  must(d != NULL, dir);
+  int own = dirfd(d);
+  struct dirent* e;
+  while ((e = readdir(d)) != NULL && n < 512) {
+    if (e->d_name[0] == '.') {
+      continue;
+    }
+    int fd = atoi(e->d_name);
+    if (fd != own) {
+      fds[n++] = fd;
+    }
+  }
+  long offset = telldir(d);
+  closedir(d);
+  for (int i = 0; i < n; i++) {
+    for (int j = i + 1; j < n; j++) {
+      if (fds[j] < fds[i]) {
+        int t = fds[i];
+        fds[i] = fds[j];
+        fds[j] = t;
+      }
+    }
+  }
+  printf("%s %s:", who, dir);
+  for (int i = 0; i < n; i++) {
+    printf(" %d", fds[i]);
+  }
+  if (end) {
+    printf(" (end offset %ld)", offset);
+  }
+  printf("\n");
+}
 
-static void* range_thread(void* arg) {
+static int closed_fd, marked_fd, high_fd;
+
+static void* cloexec_thread(void* arg) {
   (void)arg;
-  printf(
-      "thread close_range(closed, closed, UNSHARE): %s\n",
-      answer(close_range_(closed_fd, closed_fd, CLOSE_RANGE_UNSHARE)));
-  printf("thread fcntl(closed, F_GETFD): %s\n", answer(fcntl(closed_fd, F_GETFD)));
   printf(
       "thread close_range(marked, marked, UNSHARE|CLOEXEC): %s\n",
       answer(close_range_(marked_fd, marked_fd, CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC)));
@@ -65,17 +107,49 @@ static void* range_thread(void* arg) {
   return NULL;
 }
 
-int main(void) {
+static void* close_thread(void* arg) {
+  (void)arg;
+  printf(
+      "thread close_range(closed, closed, UNSHARE): %s\n",
+      answer(close_range_(closed_fd, closed_fd, CLOSE_RANGE_UNSHARE)));
+  printf("thread fcntl(closed, F_GETFD): %s\n", answer(fcntl(closed_fd, F_GETFD)));
+  print_listing("thread", "/proc/thread-self/fd", 0);
+  return NULL;
+}
+
+int main(int argc, char** argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
+  if (argc == 2 && strcmp(argv[1], "after-exec") == 0) {
+    // A descriptor marked close-on-exec in another thread's copy only is
+    // still open in this image (Detcore renders the listing from its record).
+    print_listing("after exec", "/proc/self/fd", 0);
+    return 0;
+  }
   closed_fd = open("/dev/null", O_RDONLY);
   marked_fd = open("/dev/null", O_RDONLY);
-  must(closed_fd >= 0 && marked_fd >= 0, "open");
+  high_fd = dup2(closed_fd, 200);
+  must(closed_fd >= 0 && marked_fd >= 0 && high_fd == 200, "open");
 
   pthread_t thread;
-  must(pthread_create(&thread, NULL, range_thread, NULL) == 0, "pthread_create");
+  // UNSHARE|CLOEXEC first, on the table main shares.
+  must(pthread_create(&thread, NULL, cloexec_thread, NULL) == 0, "pthread_create");
+  must(pthread_join(thread, NULL) == 0, "pthread_join");
+  printf("main fcntl(marked, F_GETFD): %s\n", answer(fcntl(marked_fd, F_GETFD)));
+  // An exec of a copy of main's table: the marking was the thread's alone.
+  pid_t execed = fork();
+  must(execed >= 0, "fork");
+  if (execed == 0) {
+    execl("/proc/self/exe", "close_range_unshare_rows", "after-exec", (char*)NULL);
+    perror("execl");
+    _exit(127);
+  }
+  int exec_status = 0;
+  must(waitpid(execed, &exec_status, 0) == execed, "waitpid");
+  // UNSHARE alone, from a second thread, on the table main shares.
+  must(pthread_create(&thread, NULL, close_thread, NULL) == 0, "pthread_create");
   must(pthread_join(thread, NULL) == 0, "pthread_join");
   printf("main fcntl(closed, F_GETFD): %s\n", answer(fcntl(closed_fd, F_GETFD)));
-  printf("main fcntl(marked, F_GETFD): %s\n", answer(fcntl(marked_fd, F_GETFD)));
+  print_listing("main", "/proc/self/fd", 0);
 
   pid_t child = fork();
   must(child >= 0, "fork");
