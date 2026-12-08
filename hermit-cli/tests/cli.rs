@@ -15786,6 +15786,98 @@ fn the_guest_mount_table_ignores_a_host_mount_made_before_the_run() {
     }
 }
 
+/// Third review seat, finding 3, the locked case, against Linux on this
+/// host's kernel: a hidden mount copied into a namespace that has its own
+/// user namespace is locked (`lock_mnt_tree`), so when the host detaches its
+/// child (a removed mount point detaches its mounts in every namespace) and
+/// the guest then unmounts the copy, Linux answers EINVAL from `can_umount`
+/// before any busy check: the same answer as with the child there. The
+/// native leg makes the locked copy with `unshare -Urm`, the Hermit leg with
+/// Hermit's own container; both answer alike, and Hermit follows the host's
+/// detach without stopping the run (the guest's umount does not depend on
+/// it). The unlocked case, which must stop, is
+/// `an_umount_that_a_host_detach_decides_stops_the_run_by_name` in
+/// detcore's guest_mounts tests. Both legs run inside a rootless user and
+/// mount namespace of the test's own, which plays the host.
+#[test]
+fn a_host_detach_under_a_locked_hidden_mount_answers_as_linux() {
+    let _guard = hermit_run_guard();
+    let scratch = tempfile::Builder::new()
+        .prefix("locked-detach-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the scratch directory");
+    let host = r#"
+        set -eu
+        D=$1; HERMIT=$2
+        guest='mount -t tmpfs seed "$1/seed"; echo ready > "$1/ready"; cat "$1/go" > /dev/null; umount "$1/p" 2>&1 || echo "umount status $?"'
+        # leg NAME COMMAND...: the host mounts P and its child C, COMMAND makes
+        # its copy of them and says so, the host detaches C (umount, then
+        # rmdir of its mount point), and COMMAND unmounts its copy of P.
+        leg() {
+            name=$1; shift
+            mkdir -p "$D/p" "$D/seed"
+            mount -t tmpfs p "$D/p"
+            mkdir "$D/p/c"
+            mount -t tmpfs c "$D/p/c"
+            rm -f "$D/ready" "$D/go"
+            mkfifo "$D/ready" "$D/go"
+            "$@" > "$D/$name.out" 2> "$D/$name.err" &
+            holder=$!
+            cat "$D/ready" > /dev/null
+            umount "$D/p/c"
+            rmdir "$D/p/c"
+            echo go > "$D/go"
+            status=0
+            wait "$holder" || status=$?
+            echo "exit $status" >> "$D/$name.out"
+            umount "$D/p"
+        }
+        leg native unshare -Urm sh -c "$guest" sh "$D"
+        leg hermit "$HERMIT" run --strict --epoch=2026-01-01T00:00:00Z --base-env=minimal -- /bin/sh -c "$guest" sh "$D"
+    "#;
+    let output = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "/bin/sh",
+            "-c",
+            host,
+            "sh",
+        ])
+        .arg(scratch.path())
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .output()
+        .expect("failed to run the host half under unshare");
+    let read = |name: &str| {
+        fs::read_to_string(scratch.path().join(name))
+            .unwrap_or_else(|error| panic!("failed to read {name}: {error}"))
+    };
+    assert!(
+        output.status.success(),
+        "host half failed: {output:?}\nhermit stderr:\n{}",
+        fs::read_to_string(scratch.path().join("hermit.err")).unwrap_or_default()
+    );
+    let native = read("native.out");
+    let hermit = read("hermit.out");
+    // Linux: EINVAL (umount(8) reports a locked mount as not mounted), and
+    // the guest goes on.
+    assert!(native.contains("umount status 32"), "native:\n{native}");
+    assert!(native.ends_with("exit 0\n"), "native:\n{native}");
+    assert_eq!(
+        hermit,
+        native,
+        "Hermit answers as Linux and does not stop\nhermit stderr:\n{}",
+        read("hermit.err")
+    );
+    // The model saw the host's detach before the umount, and followed it.
+    let hermit_stderr = read("hermit.err");
+    assert!(
+        hermit_stderr.contains("the host detached 1 hidden mount(s)"),
+        "hermit stderr:\n{hermit_stderr}"
+    );
+}
+
 /// A guest's own mount namespace, through the mount model (plan
 /// 2026-11-19-hermit-guest-mounts): `unshare -m`, a private tree, a tmpfs
 /// mounted and shown in the guest's mountinfo, then unmounted, under

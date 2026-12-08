@@ -546,6 +546,14 @@ mod tests {
         // `DirIdentity` (the review of 98cefe1d, section 2). A build at 74 and
         // this one refuse each other. after(74); digest computed at this head.
         (75, "bff2766ec387972a", "878bf500cb907b38"),
+        // Adds `MountOp::CloneMountNs` (a clone with CLONE_NEWNS, committed
+        // as the model's copy of the caller's namespace) and the operands
+        // field of `MountRpc::Reconcile` (the kernel mount IDs of the call's
+        // operands, identified before the reading: a call whose operand the
+        // host detached depends on it). Both are guest-mount messages, which
+        // domain 15 (`GUEST_MOUNTS_WIRE`) covers. A build at 75 and this one
+        // refuse each other. after(75); digest computed at this head.
+        (76, "41e054ef1124e7c3", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

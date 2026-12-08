@@ -9316,8 +9316,10 @@ pub enum SignalScope {
 /// task's unshare of its descriptor table. 75 brings the guest-mount model's
 /// messages into the digest (`GUEST_MOUNTS_WIRE`) and adds the guest overlays'
 /// lifetime record (`TrackOverlay`, `GuardedWorkDirs`, `OverlayWatches`,
-/// `OverlaysReleased`, `OverlayPresentation`, `DirIdentity`). 75 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 75;
+/// `OverlaysReleased`, `OverlayPresentation`, `DirIdentity`). 76 adds
+/// `MountOp::CloneMountNs` and the operands of `MountRpc::Reconcile`. 76 is
+/// current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 76;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a

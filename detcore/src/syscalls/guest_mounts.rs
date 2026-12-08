@@ -57,11 +57,23 @@ use crate::guest_mounts::WireFact;
 use crate::guest_mounts::WireFileType;
 use crate::record_or_replay::RecordOrReplay;
 use crate::tool_local::Detcore;
+use crate::types::DetTid;
 
 /// `listmount(2)`: list from the root of the caller's namespace.
 const LSMT_ROOT: u64 = u64::MAX;
 /// `struct mnt_id_req`, first version (no namespace ID: the caller's).
 const MNT_ID_REQ_SIZE_VER0: u32 = 24;
+/// `struct mnt_id_req` with `mnt_ns_id`: the namespace to list or to state
+/// a mount of, by its ID (Linux 6.11).
+const MNT_ID_REQ_SIZE_VER1: u32 = 32;
+/// `PIDFD_GET_MNT_NAMESPACE`, `_IO(PIDFS_IOCTL_MAGIC, 3)`: an nsfs
+/// descriptor of the mount namespace of the task a pidfd names.
+const PIDFD_GET_MNT_NAMESPACE: usize = 0xff03;
+/// `NS_GET_MNTNS_ID`, `_IOR(NSIO, 0x5, __u64)`: the ID of the mount
+/// namespace an nsfs descriptor names.
+const NS_GET_MNTNS_ID: usize = 0x8008_b705;
+/// `PIDFD_THREAD` (`O_EXCL`): a pidfd for any thread, not only a leader.
+const PIDFD_THREAD: usize = 0o200;
 /// `statmount(2)` request mask: superblock and mount basics, propagation
 /// source, root, mount point, filesystem type, namespace ID, filesystem
 /// options and source.
@@ -102,6 +114,8 @@ const DATA_OFFSET: usize = 144 * 1024;
 const DATA_LEN: usize = 16 * 1024;
 /// `capget`'s header (8 bytes) then its two data words (24 bytes).
 const CAP_OFFSET: usize = NAME_OFFSET + 2048;
+/// `NS_GET_MNTNS_ID`'s answer (8 bytes).
+const NS_ID_OFFSET: usize = CAP_OFFSET + 64;
 
 /// A transient private mapping in the calling thread.
 struct Scratch {
@@ -249,9 +263,23 @@ impl<T: RecordOrReplay> Detcore<T> {
         // namespace): the reading is then not one state of the table, so it
         // is taken again, a bounded number of times. What the model makes
         // of the consistent reading is unchanged.
+        self.read_table_in(guest, scratch, list_from, None).await
+    }
+
+    /// [`Self::read_table`] of the namespace the kernel numbers `in_ns`, when
+    /// given, rather than the caller's: listed from that namespace's root
+    /// (`grab_requested_root`), so its mount points are from that root, the
+    /// form every reading of a namespace takes.
+    async fn read_table_in<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        list_from: Option<u64>,
+        in_ns: Option<u64>,
+    ) -> Result<KernelTable, PerformerFailure> {
         let mut attempts = 0;
         loop {
-            match self.read_table_once(guest, scratch, list_from).await {
+            match self.read_table_once(guest, scratch, list_from, in_ns).await {
                 Err(PerformerFailure::Other(detail))
                     if detail.starts_with(VANISHED_DURING_READ) && attempts < 3 =>
                 {
@@ -267,14 +295,29 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         scratch: &Scratch,
         list_from: Option<u64>,
+        in_ns: Option<u64>,
     ) -> Result<KernelTable, PerformerFailure> {
+        // A `struct mnt_id_req`: `mnt_id` and `param`, and the namespace when
+        // it is not the caller's.
+        let request = |mnt_id: u64, param: u64| -> Vec<u8> {
+            let mut req = vec![0_u8; if in_ns.is_some() { 32 } else { 24 }];
+            let size = if in_ns.is_some() {
+                MNT_ID_REQ_SIZE_VER1
+            } else {
+                MNT_ID_REQ_SIZE_VER0
+            };
+            req[0..4].copy_from_slice(&size.to_le_bytes());
+            req[8..16].copy_from_slice(&mnt_id.to_le_bytes());
+            req[16..24].copy_from_slice(&param.to_le_bytes());
+            if let Some(ns) = in_ns {
+                req[24..32].copy_from_slice(&ns.to_le_bytes());
+            }
+            req
+        };
         let mut ids: Vec<u64> = Vec::new();
         let mut last = 0_u64;
         loop {
-            let mut req = [0_u8; 24];
-            req[0..4].copy_from_slice(&MNT_ID_REQ_SIZE_VER0.to_le_bytes());
-            req[8..16].copy_from_slice(&list_from.unwrap_or(LSMT_ROOT).to_le_bytes());
-            req[16..24].copy_from_slice(&last.to_le_bytes());
+            let req = request(list_from.unwrap_or(LSMT_ROOT), last);
             guest
                 .memory()
                 .write_exact(scratch.addr_mut(REQ_OFFSET), &req)
@@ -313,10 +356,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let mut mounts = Vec::with_capacity(ids.len());
         let mut ns_id = 0;
         for id in ids {
-            let mut req = [0_u8; 24];
-            req[0..4].copy_from_slice(&MNT_ID_REQ_SIZE_VER0.to_le_bytes());
-            req[8..16].copy_from_slice(&id.to_le_bytes());
-            req[16..24].copy_from_slice(&STATMOUNT_MASK.to_le_bytes());
+            let req = request(id, STATMOUNT_MASK);
             guest
                 .memory()
                 .write_exact(scratch.addr_mut(REQ_OFFSET), &req)
@@ -821,6 +861,160 @@ impl<T: RecordOrReplay> Detcore<T> {
         self.finish_transition(guest, call, outcome).await
     }
 
+    /// After a clone with CLONE_NEWNS that the kernel made, before the child
+    /// runs: the model makes the child's namespace as Linux made it
+    /// (`copy_mnt_ns`, as for an unshare: propagation of the copies, locks
+    /// only under a less privileged owner, the shown and hidden mounts
+    /// carried over), checked against the child's table, which the parent
+    /// reads now by the namespace's ID (`MountOp::CloneMountNs`). `child_tid`
+    /// is the child as the caller's PID namespace numbers it, `child` as
+    /// Detcore does. A clone the model cannot follow is said by name, and
+    /// the child's mount-family calls are then refused by name
+    /// (`GuestMountState::prepare`); a disagreement stops the run by name.
+    pub(crate) async fn model_clone_mount_ns<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        flags: u64,
+        child_tid: i32,
+        child: DetTid,
+    ) -> Result<(), Error> {
+        let op = MountOp::CloneMountNs {
+            flags,
+            child: child.as_raw(),
+        };
+        let outcome = match self.map_scratch(guest).await {
+            Ok(scratch) => {
+                let outcome = self
+                    .clone_with_scratch(guest, &scratch, &op, child_tid)
+                    .await;
+                self.unmap_scratch(guest, scratch).await;
+                outcome
+            }
+            Err(failure) => failure.before_perform(),
+        };
+        let not_followed = |why: String| {
+            tracing::warn!(
+                "[mounts] {}: the child's mount namespace is not modeled ({why}); its \
+                 mount-family calls are refused by name",
+                op.describe()
+            );
+            crate::detlog!("[mounts] {} not modeled: {}", op.describe(), why);
+        };
+        match outcome {
+            Transition::Guest(_) => Ok(()),
+            Transition::Refused(why) => {
+                not_followed(why);
+                Ok(())
+            }
+            Transition::ProviderUnsupported(call) => {
+                not_followed(format!(
+                    "the Linux provider beneath this backend does not implement {call}"
+                ));
+                Ok(())
+            }
+            Transition::Diverged(what, detail) => self
+                .mount_divergence(guest, sysno, what, &detail)
+                .await
+                .map(|_| ()),
+        }
+    }
+
+    async fn clone_with_scratch<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        op: &MountOp,
+        child_tid: i32,
+    ) -> Transition {
+        // The parent's namespace, seeded or checked as before any call; a
+        // clone leaves it as it was.
+        if let Err(outcome) = self.prepare_transition(guest, scratch, op, &[]).await {
+            return outcome;
+        }
+        let child_ns = match self.mount_ns_id_of(guest, scratch, child_tid).await {
+            Ok(id) => id,
+            Err(failure) => return failure.before_perform(),
+        };
+        let table = match self
+            .read_table_in(guest, scratch, None, Some(child_ns))
+            .await
+        {
+            Ok(table) => table,
+            Err(failure) => return failure.before_perform(),
+        };
+        let now = self.mount_clock(guest);
+        let reply = crate::tool_global::guest_mounts(
+            guest,
+            MountRpc::Commit {
+                op: op.clone(),
+                facts: Vec::new(),
+                outcome: Outcome {
+                    result: Ok(i64::from(child_tid)),
+                    table,
+                },
+                now,
+            },
+        )
+        .await;
+        match reply {
+            MountReply::Committed { summary, .. } => {
+                crate::detlog!("[mounts] committed {}", summary);
+                Transition::Guest(Ok(0))
+            }
+            MountReply::Refuse { reason, .. } => Transition::Refused(reason),
+            MountReply::Diverged { detail } => Transition::Diverged("commit", detail),
+            other => Transition::Diverged("commit", format!("{other:?}")),
+        }
+    }
+
+    /// The kernel's ID of the mount namespace of the task the caller's PID
+    /// namespace numbers `pid`: through a pidfd (`PIDFD_GET_MNT_NAMESPACE`,
+    /// then `NS_GET_MNTNS_ID` on the namespace descriptor), with no procfs.
+    async fn mount_ns_id_of<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        pid: i32,
+    ) -> Result<u64, PerformerFailure> {
+        let pidfd = guest
+            .inject_with_retry(raw(
+                Sysno::pidfd_open,
+                [pid as usize, PIDFD_THREAD, 0, 0, 0, 0],
+            ))
+            .await
+            .map_err(|e| failed("pidfd_open", "pidfd_open of the child", e))?
+            as usize;
+        let nsfd = guest
+            .inject_with_retry(raw(
+                Sysno::ioctl,
+                [pidfd, PIDFD_GET_MNT_NAMESPACE, 0, 0, 0, 0],
+            ))
+            .await;
+        let _ = guest
+            .inject_with_retry(raw(Sysno::close, [pidfd, 0, 0, 0, 0, 0]))
+            .await;
+        let nsfd = nsfd.map_err(|e| failed("ioctl", "PIDFD_GET_MNT_NAMESPACE", e))? as usize;
+        let asked = guest
+            .inject_with_retry(raw(
+                Sysno::ioctl,
+                [nsfd, NS_GET_MNTNS_ID, scratch.at(NS_ID_OFFSET), 0, 0, 0],
+            ))
+            .await;
+        let _ = guest
+            .inject_with_retry(raw(Sysno::close, [nsfd, 0, 0, 0, 0, 0]))
+            .await;
+        asked.map_err(|e| failed("ioctl", "NS_GET_MNTNS_ID", e))?;
+        let mut id = [0_u8; 8];
+        guest
+            .memory()
+            .read_exact(scratch.addr(NS_ID_OFFSET), &mut id)
+            .map_err(|e| {
+                PerformerFailure::Other(format!("reading NS_GET_MNTNS_ID's answer: {e}"))
+            })?;
+        Ok(u64::from_le_bytes(id))
+    }
+
     /// The root a `chroot` of the guest's `path` gives, identified as an
     /// operand is, from the caller's root before the call, for the mount
     /// model (`MountRpc::Chroot`); `None` when it cannot be identified, and
@@ -868,6 +1062,97 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
     }
 
+    /// The start of every transition: the caller's namespace and
+    /// capability for the model (`MountRpc::Prepare`), then a seed of a
+    /// namespace met for the first time, or a check of the model against a
+    /// fresh reading outside any transition. `Ok(list_from)`, the mount to
+    /// list the caller's namespace from (`MountReply::Prepared`), or the
+    /// transition's outcome when it cannot go on.
+    async fn prepare_transition<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        op: &MountOp,
+        facts: &[Result<WireFact, i32>],
+    ) -> Result<Option<u64>, Transition> {
+        let kernel_ns = match self.kernel_ns_id(guest, scratch).await {
+            Ok(id) => id,
+            Err(failure) => return Err(failure.before_perform()),
+        };
+        let cap_sys_admin = match self.caller_holds_cap_sys_admin(guest, scratch).await {
+            Ok(held) => held,
+            Err(failure) => return Err(failure.before_perform()),
+        };
+        let list_from = match crate::tool_global::guest_mounts(
+            guest,
+            MountRpc::Prepare {
+                kernel_ns,
+                cap_sys_admin,
+            },
+        )
+        .await
+        {
+            MountReply::Prepared {
+                needs_seed: false,
+                list_from,
+            } => {
+                // A reading before the call, outside any transition: the
+                // host may have detached hidden mounts since the last one
+                // (a removed mount point detaches its mounts everywhere).
+                let table = match self.read_table(guest, scratch, list_from).await {
+                    Ok(table) => table,
+                    Err(failure) => return Err(failure.before_perform()),
+                };
+                // The operands were identified before this reading: a call
+                // whose operand the host detached in between depends on it.
+                let operands = facts
+                    .iter()
+                    .flatten()
+                    .map(|fact| fact.kernel_mount_id)
+                    .collect();
+                match crate::tool_global::guest_mounts(
+                    guest,
+                    MountRpc::Reconcile { table, operands },
+                )
+                .await
+                {
+                    MountReply::Seeded => {}
+                    MountReply::Diverged { detail } => {
+                        return Err(Transition::Diverged("reconcile", detail));
+                    }
+                    other => return Err(Transition::Diverged("reconcile", format!("{other:?}"))),
+                }
+                list_from
+            }
+            MountReply::Prepared {
+                needs_seed: true,
+                list_from,
+            } => {
+                let table = match self.read_table(guest, scratch, list_from).await {
+                    Ok(table) => table,
+                    Err(failure) => return Err(failure.before_perform()),
+                };
+                let now = self.mount_clock(guest);
+                match crate::tool_global::guest_mounts(guest, MountRpc::Seed { table, now }).await {
+                    MountReply::Seeded => {}
+                    MountReply::Diverged { detail } => {
+                        return Err(Transition::Diverged("seed", detail));
+                    }
+                    other => return Err(Transition::Diverged("seed", format!("{other:?}"))),
+                }
+                list_from
+            }
+            MountReply::Refuse { reason, .. } => {
+                crate::detlog!("[mounts] {} refused: {}", op.describe(), reason);
+                return Err(Transition::Refused(format!(
+                    "the mount model does not cover it ({reason})"
+                )));
+            }
+            other => return Err(Transition::Diverged("prepare", format!("{other:?}"))),
+        };
+        Ok(list_from)
+    }
+
     async fn transition_with_scratch<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -892,69 +1177,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         }
         // Seed the caller's namespace from the kernel at its first
-        // transition (step C).
-        let kernel_ns = match self.kernel_ns_id(guest, scratch).await {
-            Ok(id) => id,
-            Err(failure) => return failure.before_perform(),
-        };
-        let cap_sys_admin = match self.caller_holds_cap_sys_admin(guest, scratch).await {
-            Ok(held) => held,
-            Err(failure) => return failure.before_perform(),
-        };
-        let list_from = match crate::tool_global::guest_mounts(
-            guest,
-            MountRpc::Prepare {
-                kernel_ns,
-                cap_sys_admin,
-            },
-        )
-        .await
-        {
-            MountReply::Prepared {
-                needs_seed: false,
-                list_from,
-            } => {
-                // A reading before the call, outside any transition: the
-                // host may have detached hidden mounts since the last one
-                // (a removed mount point detaches its mounts everywhere).
-                let table = match self.read_table(guest, scratch, list_from).await {
-                    Ok(table) => table,
-                    Err(failure) => return failure.before_perform(),
-                };
-                match crate::tool_global::guest_mounts(guest, MountRpc::Reconcile { table }).await {
-                    MountReply::Seeded => {}
-                    MountReply::Diverged { detail } => {
-                        return Transition::Diverged("reconcile", detail);
-                    }
-                    other => return Transition::Diverged("reconcile", format!("{other:?}")),
-                }
-                list_from
-            }
-            MountReply::Prepared {
-                needs_seed: true,
-                list_from,
-            } => {
-                let table = match self.read_table(guest, scratch, list_from).await {
-                    Ok(table) => table,
-                    Err(failure) => return failure.before_perform(),
-                };
-                let now = self.mount_clock(guest);
-                match crate::tool_global::guest_mounts(guest, MountRpc::Seed { table, now }).await {
-                    MountReply::Seeded => {}
-                    MountReply::Diverged { detail } => {
-                        return Transition::Diverged("seed", detail);
-                    }
-                    other => return Transition::Diverged("seed", format!("{other:?}")),
-                }
-                list_from
-            }
-            MountReply::Refuse { reason, .. } => {
-                crate::detlog!("[mounts] {} refused: {}", op.describe(), reason);
-                return Transition::Refused(format!(
-                    "the mount model does not cover it ({reason})"
-                ));
-            }
-            other => return Transition::Diverged("prepare", format!("{other:?}")),
+        // transition (step C), or check the model against a fresh reading.
+        let list_from = match self.prepare_transition(guest, scratch, op, &facts).await {
+            Ok(list_from) => list_from,
+            Err(outcome) => return outcome,
         };
         let decision = crate::tool_global::guest_mounts(
             guest,
