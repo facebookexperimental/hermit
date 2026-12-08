@@ -150,17 +150,49 @@ real-process tests discharge any run-wide admission obligation or establish
 parallel guest execution.
 
 The observer receipt can also capture every **retained backend task owner**.
-The backend enumerates its actual task, newborn, retirement and retained-group
-inventory; a missing local observer or an owner outside a held boundary refuses
-the transaction. It pins every held callback before rereading maps through the
-original retained proc directory, checks the same generations and membership
-again, and assigns a fresh collection identity. While captured, callback
-completion and ordinary continuation refuse. Explicit release removes only
-the capture's additional restriction; the original callbacks keep their stops.
+The backend enumerates its task and retained-group inventories, rejects pending
+newborn and vfork ownership, and cross-checks the inventories to catch owners
+between registration or retirement steps. A missing local observer or an owner
+outside a held boundary refuses the transaction. It pins every held callback
+before rereading maps through the original retained proc directory, checks the
+same generations and membership again, and assigns a fresh collection identity.
+While captured, callback completion fails the run before it can authorize a
+continuation. Explicit release removes only the capture's additional
+restriction; the original callbacks keep their stops.
 Abandonment or partial-capture failure publishes a named run failure and keeps
 the original terminal recovery authorities. No inventory or custody mutex spans
 map reads or the capture's ptrace observations, and no caller supplies the
 member list or facts.
+
+The release controls let either process initiate capture, then observe the
+other process reach its next real syscall after release while the initiator
+stays held. Refusal controls also cover an installed observer parked outside
+its callback and an execed `CLONE_VFORK` child still retained by the backend.
+The newborn-only and retiring-owner branches remain untested independently.
+
+The mid-capture membership-change branch also lacks a discriminating runtime
+control. Capture is synchronous on the ptracer's LocalSet; each recorded owner
+must already be held, so it cannot start a normal traced clone or exec. A real
+terminal event drops the callback and fails the session before owner retirement;
+that failure wins before the public currentness check reaches membership.
+Physical death during a map read does not itself remove a retained owner.
+Forcing the membership refusal today would require changing the live registry,
+suppressing abandonment failure, or permitting an unsupported lifecycle route.
+None is a test of the existing public transaction. Before a consumer relies on
+this defense, a supported ownership transition must supply the missing control
+or the redundancy argument must be reviewed.
+
+Before any runtime adapter uses this capture, it must resolve readiness and
+failure reentry. A reserved capture currently fails the run even if a transient
+unheld owner is found before any pin is installed. Calling it to poll readiness
+would make run abort depend on host timing; no nonfatal readiness mechanism or
+authenticated all-held barrier exists yet. Failed capture, failed release and
+drop can synchronously report a backend failure into the Tool. In Detcore that
+callback takes the scheduler mutex, so the adapter must not hold that mutex
+across any of these operations, including error unwinding. Member order,
+physical IDs and backing identities depend on the host; a future adapter must
+translate them and order decisions by deterministic task identities, never by
+inventory order or physical TID.
 
 This is not yet the complete physical-run census admission requires. A
 `CLONE_UNTRACED` child can be absent from the backend inventory. Prelaunch,
