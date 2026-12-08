@@ -326,9 +326,21 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/clone_crun_namespaces.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/clone_crun_namespaces.c is owned by hermit-cli/tests/cli.rs: run_crun_s_namespace_clone_reads_the_same_on_kvm_and_ptrace makes the clone crun's container init is made with (clone(CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID | SIGCHLD)) and requires the child's pid, its namespace links and its host name change, and the parent's view after the wait, to read the same on KVM and ptrace, each at L2. It stays a fixture because a generic manifest cannot assert this cross-backend output, and natively it needs a user namespace."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/clone_exit_signal_effective.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/clone_exit_signal_effective.c is owned by hermit-cli/tests/cli.rs: A CLONE_VFORK child created with SIGUSR1 that execs, and a CLONE_PARENT | SIGUSR1 grandchild, must be reaped by a plain waitpid and notify with SIGCHLD, because exec resets and CLONE_PARENT inherits the exit signal (https://github.com/rrnewton/hermit/issues/3895); the integration test runs both modes under run --strict --verify --verify-strict with the timeslice disabled. It remains a fixture because the generic manifest cannot run one guest in two modes with different expected outputs."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/clone_newpid.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/clone_newpid.c is owned by hermit-cli/tests/cli.rs: run_a_clone_newpid_childs_pids_are_the_same_on_kvm_and_ptrace runs a clone(CLONE_NEWPID) init that forks and waits, and requires the pids every task names (getpid, gettid, getppid, fork and wait results) to be the same on KVM and ptrace, each at L2. It stays a fixture because a generic manifest cannot assert this cross-backend output, and natively it needs a user namespace."
     },
     {
       "disposition": "guest-fixture",
@@ -2525,6 +2537,12 @@
       "path": "tests/c/readdir_order_identity.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (portable CI)",
       "why": "tests/c/readdir_order_identity.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (portable CI): pins directory-enumeration order across a double strict run, asserting via --require-small-determinized and --require-large-determinized that both the small (single-buffer) and large (multi-buffer) cases enumerate identically across creation orders, the large one as a single globally sorted stream; it runs under the default 22s CPU and 57s wall bounds (ci/manifest-plan/src/timeouts.rs), not the 90s budget it had before timeouts became manifest-driven, and measured walls are 7.56-17.13s over nine verify runs across ptrace, kvm and liteinst at 2d9b43c4 and 5.1s (4.3s CPU) for one ptrace run at 064da669; the liteinst calibration p90 is 9.5s CPU and 12.4s wall"
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/realtime_sibling_signal.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/realtime_sibling_signal.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_realtime_signal_to_a_sibling_thread and run_kvm_a_realtime_signal_to_a_sibling_thread_reads_as_on_ptrace send SIGRTMIN+2, SIGRTMIN+1 twice and SIGUSR1 with tgkill to a sibling thread that blocks them, and require Linux's delivery order and SI_TKILL siginfo on each backend at L2. It stays a fixture because a generic manifest cannot assert this per-backend output."
     },
     {
       "disposition": "guest-fixture",
