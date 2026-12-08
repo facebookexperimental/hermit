@@ -140,8 +140,12 @@ Native injection, deferred tails, signal/timer stops, exec/fork, unknown-syscall
 handling and other unclassified continuations refuse when opted in. Other backends and
 `IntoGuest` projection report unsupported installation; `NativeOperationGuest`
 forwards it. The backend clock sample is in `Guest::read_clock` units, not an
-exact timer endpoint or authenticated Detcore clock history. No Detcore runtime
-caller installs the observer yet. Neither these local boundaries nor their
+exact timer endpoint or authenticated Detcore clock history. It waits for the
+stopped task to switch out where the counter page requires it, before reading
+the sample. Capture precedes the custody mutex and interlock: absent counters
+and read errnos refuse by name; existing perf descheduling/invariant panics are
+not converted to refusals, but occur before that custody is acquired. No Detcore
+runtime caller installs the observer yet. Neither these local boundaries nor their
 real-process tests discharge any run-wide admission obligation or establish
 parallel guest execution.
 
