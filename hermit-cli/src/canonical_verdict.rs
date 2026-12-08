@@ -217,6 +217,11 @@ pub struct RuntimeStats {
     /// reports written before it was declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_signals: Option<detcore_model::summary::InitialSignals>,
+    /// The host mounts the host detached that the run followed as host
+    /// input, from its summary (`RunSummary::host_mounts_followed`). Absent
+    /// when none was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_mounts_followed: Vec<detcore_model::summary::FollowedHostMount>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

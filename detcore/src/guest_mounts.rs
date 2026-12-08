@@ -37,6 +37,21 @@
 //!   needs them to predict recursive binds, propagation and pivots), but a
 //!   hidden mount, and every copy of one, is never rendered.
 //!
+//! - **Host detaches**: removing a mount point on the host detaches the
+//!   copies of its mounts in every namespace (`detach_mounts`), outside any
+//!   guest call. The model stops the run by name wherever a guest result can
+//!   observe such a detach (a shown mount, the call's operand, a mount a
+//!   guest call made, copied, named or consulted, any mount under a moved
+//!   chroot root, and later calls that read or uncover the changed place).
+//!   It follows two classes as host input: a mount no guest root reaches,
+//!   because another mount covers it, and a hidden host mount no guest call
+//!   made, copied, touched or was shown (lead-449 ruling on seat C finding 1,
+//!   2026-12-08, (B); owner informed, may overrule). For those, L2
+//!   determinism is relative to an unchanging host filesystem, like every
+//!   other host-file input; each is named in a `HERMIT_HOST_MOUNT_FOLLOWED`
+//!   WARN line and in the run summary's `host_mounts_followed`
+//!   (docs/DIVERGENCE_CLASSES.md).
+//!
 //! Nothing here runs for a guest that never makes a mount-family call: the
 //! state is created lazily by the first seed.
 
@@ -967,6 +982,14 @@ pub(crate) struct GuestMountState {
     /// bind of one checks the locked children it had. A call whose result
     /// depends on one stops the run by name (`depends_on_host_change`).
     host_changed: std::collections::BTreeSet<nsm::MountId>,
+    /// The mounts a guest call copied (an unshare's or clone's whole table,
+    /// a bind's source, a recursive bind's submounts): a host detach of one
+    /// that a guest lookup reaches stops the run by name (lead-449 ruling on
+    /// seat C finding 1).
+    copied: std::collections::BTreeSet<nsm::MountId>,
+    /// The host mounts the host detached that the model followed as host
+    /// input, for the run's summary (`RunSummary::host_mounts_followed`).
+    followed: Vec<detcore_model::summary::FollowedHostMount>,
     /// The static view's mount-point prefix rewrites
     /// (`StaticView::mountpoint_rewrites`), kept from the first seed.
     mountpoint_rewrites: Vec<(Vec<u8>, Vec<u8>)>,
@@ -1791,22 +1814,25 @@ impl GuestMountState {
             .filter_map(|k| self.model.mount_by_kernel(*k))
             .collect();
         let gone: std::collections::BTreeSet<nsm::MountId> = detached.iter().copied().collect();
-        let decisive = detached.iter().copied().find_map(|id| {
-            if self.presented.contains_key(&id) {
-                Some((id, "the guest is shown it, so its mount table changed"))
-            } else if operand_mounts.contains(&id) {
-                Some((id, "an operand of the guest's call resolved on it"))
-            } else {
-                // A subtree root: its location decides for the whole subtree.
-                let parent = self.model.mount(id).map_or(id, |m| m.parent);
-                let root = parent == id || !gone.contains(&parent);
-                (root && self.location_reachable(ns, id)).then_some((
-                    id,
-                    "a guest path lookup reaches its location, and answers differently once it is \
-                     gone",
-                ))
+        let mut followed: Vec<(nsm::MountId, &'static str)> = Vec::new();
+        let mut decisive = None;
+        for root in detached.iter().copied().filter(|id| {
+            let parent = self.model.mount(*id).map_or(*id, |m| m.parent);
+            parent == *id || !gone.contains(&parent)
+        }) {
+            let subtree: Vec<nsm::MountId> = detached
+                .iter()
+                .copied()
+                .filter(|id| self.is_in_subtree(*id, root))
+                .collect();
+            match self.why_a_detach_stops(ns, root, &subtree, &operand_mounts, &[]) {
+                Ok(reason) => followed.push((root, reason)),
+                Err((mount, why)) => {
+                    decisive = Some((mount, why));
+                    break;
+                }
             }
-        });
+        }
         if let Some((decisive, why)) = decisive {
             let path = self
                 .model
@@ -1824,17 +1850,150 @@ impl GuestMountState {
         }
         let parents = host_detach_parents(&probe, &detached);
         self.host_changed.extend(parents);
+        self.record_followed(ns, &followed);
         self.model = probe;
-        // Host facts only, and never a compared line: which host mounts
-        // vanished depends on the host.
-        tracing::warn!(
-            "[mounts] the host detached {} hidden mount(s) that no guest root reaches from model \
-             namespace {} (a removed mount point detaches its mounts in every namespace); calls \
-             that depend on them stop by name",
-            detached.len(),
-            ns.0
-        );
         MountReply::Seeded
+    }
+
+    /// Whether the mount `id` is `root` or below it.
+    fn is_in_subtree(&self, id: nsm::MountId, root: nsm::MountId) -> bool {
+        let mut at = id;
+        for _ in 0..1_000_000 {
+            if at == root {
+                return true;
+            }
+            match self.model.mount(at).map(|m| m.parent) {
+                Some(parent) if parent != at => at = parent,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether the host's detach of `subtree` (rooted at `root`, in `ns`) is
+    /// followed (`Ok`, with the reason no guest result can observe it) or
+    /// stops the run by name (`Err`, with the mount and why).
+    ///
+    /// It stops for a mount the guest is shown; for one an operand of the
+    /// call resolved on (`operands`, identified before the reading, or
+    /// `consulted` by the call being committed); for any task of `ns` whose
+    /// root chroot moved; and, where a guest lookup reaches the subtree's
+    /// location, for a mount a guest call made, copied, named or consulted.
+    ///
+    /// It follows a subtree no guest root reaches (`covered`) and, by the
+    /// lead-449 ruling on seat C finding 1 (2026-12-08, (B); owner informed,
+    /// may overrule), a reachable subtree of hidden host mounts that no guest
+    /// call made, copied, touched or was shown (`untouched-host-original`):
+    /// its change comes only through the host filesystem, which Hermit's
+    /// stated scope leaves out, so L2 determinism is relative to an
+    /// unchanging host filesystem for it, as for every other host-file input.
+    fn why_a_detach_stops(
+        &self,
+        ns: nsm::NsId,
+        root: nsm::MountId,
+        subtree: &[nsm::MountId],
+        operands: &std::collections::BTreeSet<nsm::MountId>,
+        consulted: &[nsm::MountId],
+    ) -> Result<&'static str, (nsm::MountId, &'static str)> {
+        if let Some(shown) = subtree.iter().find(|m| self.presented.contains_key(m)) {
+            return Err((*shown, "the guest is shown it, so its mount table changed"));
+        }
+        if let Some(operand) = subtree
+            .iter()
+            .find(|m| operands.contains(m) || consulted.contains(m))
+        {
+            return Err((*operand, "an operand of the guest's call resolved on it"));
+        }
+        if self.chroot_in_namespace(ns) {
+            return Err((
+                root,
+                "a task of the namespace has a root chroot moved, from which a lookup can reach any \
+                 place",
+            ));
+        }
+        if !self.location_reachable(ns, root) {
+            return Ok("covered");
+        }
+        for mount in subtree {
+            if !self.seeded.contains(mount) {
+                return Err((
+                    *mount,
+                    "a guest call made it, and a guest path lookup reaches its location",
+                ));
+            }
+            if self.copied.contains(mount) {
+                return Err((
+                    *mount,
+                    "a guest call copied it, and a guest path lookup reaches its location",
+                ));
+            }
+            if self.touched.contains(mount) {
+                return Err((
+                    *mount,
+                    "a guest call named or consulted it, and a guest path lookup reaches its \
+                     location",
+                ));
+            }
+        }
+        Ok("untouched-host-original")
+    }
+
+    /// Record, for the run's evidence, the host detaches followed as host
+    /// input (each subtree root and why no guest result can observe it), and
+    /// say so in one machine-readable WARN line with a stable prefix. Host
+    /// facts only, and never a compared line: which host mounts vanished
+    /// depends on the host.
+    fn record_followed(&mut self, ns: nsm::NsId, followed: &[(nsm::MountId, &'static str)]) {
+        if followed.is_empty() {
+            return;
+        }
+        let mut listed = Vec::new();
+        for (mount, reason) in followed {
+            let entry = detcore_model::summary::FollowedHostMount {
+                kernel_id: self
+                    .model
+                    .mount(*mount)
+                    .and_then(|m| m.kernel_id)
+                    .unwrap_or_default(),
+                mount_point: self
+                    .model
+                    .visible_path(*mount)
+                    .map(|p| String::from_utf8_lossy(&p).into_owned())
+                    .unwrap_or_default(),
+                reason: (*reason).to_owned(),
+            };
+            listed.push(format!(
+                "{}:{}:{}",
+                entry.kernel_id, entry.reason, entry.mount_point
+            ));
+            self.followed.push(entry);
+        }
+        tracing::warn!(
+            "HERMIT_HOST_MOUNT_FOLLOWED count={} namespace={} mounts=[{}] (host mounts the host \
+             detached, followed as host input: L2 holds relative to an unchanging host \
+             filesystem for them)",
+            followed.len(),
+            ns.0,
+            listed.join(" ")
+        );
+    }
+
+    /// The host mounts the host detached that the model followed as host
+    /// input, for the run's summary.
+    pub(crate) fn followed_host_mounts(&self) -> Vec<detcore_model::summary::FollowedHostMount> {
+        self.followed.clone()
+    }
+
+    /// Whether a task of `ns` has a root `chroot` moved, placed or not: a
+    /// lookup from it can start inside a covered place.
+    fn chroot_in_namespace(&self, ns: nsm::NsId) -> bool {
+        self.roots
+            .values()
+            .any(|root| self.model.mount(root.mount).is_some_and(|m| m.ns == ns))
+            || self
+                .chrooted
+                .iter()
+                .any(|task| self.model.task_mount_ns(*task).or(self.default_ns) == Some(ns))
     }
 
     /// Whether a guest path lookup can reach the location of `mount` in
@@ -1849,15 +2008,7 @@ impl GuestMountState {
     /// open directory inside a place covered after the fact are not
     /// followed.
     fn location_reachable(&self, ns: nsm::NsId, mount: nsm::MountId) -> bool {
-        let chrooted_here = self
-            .roots
-            .values()
-            .any(|root| self.model.mount(root.mount).is_some_and(|m| m.ns == ns))
-            || self
-                .chrooted
-                .iter()
-                .any(|task| self.model.task_mount_ns(*task).or(self.default_ns) == Some(ns));
-        if chrooted_here {
+        if self.chroot_in_namespace(ns) {
             return true;
         }
         let covers = |above: &[u8], below: &[u8]| {
@@ -1919,8 +2070,10 @@ impl GuestMountState {
         if vanished.is_empty() {
             return Ok(());
         }
-        let consulted = self.consulted_by(facts);
+        let consulted: Vec<nsm::MountId> = self.consulted_by(facts).into_iter().collect();
+        let no_operands = std::collections::BTreeSet::new();
         let mut roots = Vec::new();
+        let mut followed = Vec::new();
         for id in &vanished {
             let parent = self.model.mount(*id).map_or(*id, |m| m.parent);
             if parent != *id && vanished.contains(&parent) {
@@ -1932,16 +2085,22 @@ impl GuestMountState {
                 subtree.extend(self.model.children(subtree[at]));
                 at += 1;
             }
-            if subtree.iter().all(|m| {
-                vanished.contains(m) && !consulted.contains(m) && !self.presented.contains_key(m)
-            }) && !self.location_reachable(ns, *id)
+            // A subtree only part of which vanished, or one the rule does not
+            // follow, is left to the commit's check, which stops by name.
+            if !subtree.iter().all(|m| vanished.contains(m)) {
+                continue;
+            }
+            if let Ok(reason) = self.why_a_detach_stops(ns, *id, &subtree, &no_operands, &consulted)
             {
                 roots.push(*id);
+                followed.push((*id, reason));
             }
         }
         if roots.is_empty() {
             return Ok(());
         }
+        // The identities, before the detach makes the mounts invisible.
+        self.record_followed(ns, &followed);
         let rows: Vec<nsm::KernelMount> = table.mounts.iter().map(KernelMount::model_row).collect();
         let detached = self
             .model
@@ -1949,13 +2108,6 @@ impl GuestMountState {
             .map_err(|divergence| divergence.detail)?;
         let parents = host_detach_parents(&self.model, &detached);
         self.host_changed.extend(parents);
-        // Host facts only, and never a compared line.
-        tracing::warn!(
-            "[mounts] the host detached {} hidden mount(s) from model namespace {} during a call \
-             (a removed mount point detaches its mounts in every namespace)",
-            detached.len(),
-            ns.0
-        );
         Ok(())
     }
 
@@ -2619,6 +2771,15 @@ impl GuestMountState {
             .collect();
         // Which created mounts the guest is shown: a copy of a hidden mount
         // stays hidden, everything else is shown.
+        // A bind copies its source mount (its submounts' copies are matched
+        // below): a host detach of the source then stops the run by name.
+        if let (MountOp::Mount { flags, .. }, Some(Ok(source))) = (op, facts.first())
+            && flags & nsm::MS_BIND != 0
+            && flags & (nsm::MS_REMOUNT | nsm::MS_MOVE) == 0
+            && let Some(mount) = self.model.mount_by_kernel(source.kernel_mount_id)
+        {
+            self.copied.insert(mount);
+        }
         let mut shown_created = 0usize;
         for created in &committed.created {
             let Some(mount) = self.model.mount(*created) else {
@@ -2660,6 +2821,11 @@ impl GuestMountState {
             // copies of what was left: it is host-changed as well.
             if original.is_some_and(|o| self.host_changed.contains(&o)) {
                 self.host_changed.insert(*created);
+            }
+            // A host detach of a mount a guest call copied stops the run by
+            // name (`why_a_detach_stops`).
+            if let Some(original) = original {
+                self.copied.insert(original);
             }
             let hidden = original.is_some_and(|o| !self.presented.contains_key(&o));
             if hidden {
@@ -4556,19 +4722,61 @@ mod tests {
                 final_is_symlink: false,
             })],
         };
-        // A hidden original a path lookup reaches: a stop at detection.
+        // Ruling (B), lead-449 on seat C finding 1: a hidden host original a
+        // path lookup reaches, which no guest call made, copied, touched or
+        // was shown, is followed as host input, with the WARN and the run's
+        // record; so is one under a shown parent.
+        for (vanished, point) in [(104, "/data/x"), (106, "/srv/x")] {
+            let mut state = seeded();
+            assert_eq!(
+                reconcile(&mut state, &[vanished], Vec::new()),
+                MountReply::Seeded,
+                "{point}"
+            );
+            assert_eq!(
+                state.followed_host_mounts(),
+                vec![detcore_model::summary::FollowedHostMount {
+                    kernel_id: vanished,
+                    mount_point: point.to_owned(),
+                    reason: "untouched-host-original".to_owned(),
+                }]
+            );
+        }
+        // The same mount, once a guest call consulted it (an operand on its
+        // parent): a stop at detection.
         let mut state = seeded();
+        let private_data = MountRpc::Decide {
+            op: MountOp::Mount {
+                source: None,
+                target: b"/data".to_vec(),
+                fstype: None,
+                flags: nsm::MS_PRIVATE,
+                data: None,
+            },
+            facts: vec![Ok(WireFact {
+                kernel_mount_id: 103,
+                path: b"/".to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: true,
+                final_is_symlink: false,
+            })],
+        };
+        handle(&mut state, private_data);
         stopped(
             reconcile(&mut state, &[104], Vec::new()),
             "/data/x",
-            "path lookup",
+            "named or consulted",
         );
-        // A hidden child of a shown mount: the same.
+        // The same mount with a task of the namespace whose root chroot
+        // moved, from which a lookup can reach any place: a stop.
         let mut state = seeded();
+        state
+            .chrooted
+            .insert(GuestMountState::task_key(DetTid::from_raw(9)));
         stopped(
-            reconcile(&mut state, &[106], Vec::new()),
-            "/srv/x",
-            "path lookup",
+            reconcile(&mut state, &[104], Vec::new()),
+            "/data/x",
+            "chroot",
         );
         // A mount the guest is shown: a stop.
         let mut state = seeded();
@@ -4610,6 +4818,174 @@ mod tests {
             } => assert_eq!(reason, "locked-mount"),
             other => panic!("expected the kernel-confirmed EINVAL of a lock, got {other:?}"),
         }
+    }
+
+    /// Ruling (B)'s boundary for copies (lead-449 on seat C finding 1): a
+    /// guest's recursive bind of the shown /srv copies it and its hidden
+    /// child /srv/x. A host detach of the original child, which a guest call
+    /// copied, stops the run by name; so does one of the copy, which a guest
+    /// call made. A reachable hidden original no call copied or touched,
+    /// detached while a call is performed, is followed (and recorded) as
+    /// between calls.
+    #[test]
+    fn a_host_detach_of_what_a_guest_call_copied_stops_the_run_by_name() {
+        let base = vec![
+            km(100, 99, 10, "/", 1),
+            km(103, 100, 13, "/data", 4),
+            km(104, 103, 14, "/data/x", 5),
+            km(105, 100, 15, "/srv", 6),
+            km(106, 105, 16, "/srv/x", 7),
+        ];
+        let view = shown_view(&[10, 15]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let task = DetTid::from_raw(3);
+        let handle = |state: &mut GuestMountState, rpc: MountRpc| {
+            state.handle(
+                task,
+                rpc,
+                &mut Pool(100),
+                &mut Devs(100),
+                &view,
+                &presentation,
+            )
+        };
+        let fact = |kernel: u64, path: &str, root: bool| {
+            Ok(WireFact {
+                kernel_mount_id: kernel,
+                path: path.as_bytes().to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: root,
+                final_is_symlink: false,
+            })
+        };
+        let table = |mounts: Vec<KernelMount>| KernelTable { ns_id: 77, mounts };
+        let seeded = || {
+            let mut state = GuestMountState::default();
+            assert_eq!(
+                handle(
+                    &mut state,
+                    MountRpc::Seed {
+                        table: table(base.clone()),
+                        now: (0, 0),
+                    }
+                ),
+                MountReply::Seeded
+            );
+            handle(
+                &mut state,
+                MountRpc::Prepare {
+                    kernel_ns: 77,
+                    cap_sys_admin: true,
+                },
+            );
+            state
+        };
+        let stopped = |reply: MountReply, why: &str| match reply {
+            MountReply::Diverged { detail } => assert!(detail.contains(why), "{detail}"),
+            other => panic!("{why}: not stopped: {other:?}"),
+        };
+        let mut srv_copy = km(108, 100, 18, "/mnt/s", 6);
+        srv_copy.fs_type = base[3].fs_type.clone();
+        let x_copy = km(109, 108, 19, "/mnt/s/x", 7);
+        let mut after = base.clone();
+        after.extend([srv_copy, x_copy]);
+        let rbind = |state: &mut GuestMountState| {
+            let reply = handle(
+                state,
+                MountRpc::Commit {
+                    op: MountOp::Mount {
+                        source: Some(b"/srv".to_vec()),
+                        target: b"/mnt/s".to_vec(),
+                        fstype: None,
+                        flags: nsm::MS_BIND | nsm::MS_REC,
+                        data: None,
+                    },
+                    facts: vec![fact(105, "/", true), fact(100, "/mnt/s", false)],
+                    outcome: Outcome {
+                        result: Ok(0),
+                        table: table(after.clone()),
+                    },
+                    now: (0, 0),
+                },
+            );
+            assert!(
+                matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+                "{reply:?}"
+            );
+        };
+        let without = |gone: u64| {
+            table(
+                after
+                    .iter()
+                    .filter(|m| m.unique_id != gone)
+                    .cloned()
+                    .collect(),
+            )
+        };
+        // The original child, which the rbind copied: a stop.
+        let mut state = seeded();
+        rbind(&mut state);
+        stopped(
+            handle(
+                &mut state,
+                MountRpc::Reconcile {
+                    table: without(106),
+                    operands: Vec::new(),
+                },
+            ),
+            "copied",
+        );
+        // The copy, which the rbind made: a stop.
+        let mut state = seeded();
+        rbind(&mut state);
+        stopped(
+            handle(
+                &mut state,
+                MountRpc::Reconcile {
+                    table: without(109),
+                    operands: Vec::new(),
+                },
+            ),
+            "made it",
+        );
+        // An untouched hidden original detached while a call is performed:
+        // followed, the call commits, and the run's record names it.
+        let mut state = seeded();
+        let reply = handle(
+            &mut state,
+            MountRpc::Commit {
+                op: MountOp::Mount {
+                    source: None,
+                    target: b"/".to_vec(),
+                    fstype: None,
+                    flags: nsm::MS_PRIVATE,
+                    data: None,
+                },
+                facts: vec![fact(100, "/", true)],
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: table(
+                        base.iter()
+                            .filter(|m| m.unique_id != 104)
+                            .cloned()
+                            .collect(),
+                    ),
+                },
+                now: (0, 0),
+            },
+        );
+        assert!(
+            matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+            "{reply:?}"
+        );
+        assert_eq!(
+            state.followed_host_mounts(),
+            vec![detcore_model::summary::FollowedHostMount {
+                kernel_id: 104,
+                mount_point: "/data/x".to_owned(),
+                reason: "untouched-host-original".to_owned(),
+            }]
+        );
     }
 
     /// The A4 rule's later-call stops (third review seat, finding 3, case b,

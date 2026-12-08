@@ -3267,6 +3267,7 @@ impl GlobalState {
         // since its recording. Like `preemption`, outside the INFO view.
         summary.host_inputs = host_inputs;
         summary.initial_signals = self.initial_signals();
+        summary.host_mounts_followed = self.guest_mounts.lock().unwrap().followed_host_mounts();
         if let Some(replay) = &self.replay_host_inputs {
             summary.host_inputs_changed = replay.lock().unwrap().changes().to_vec();
         }

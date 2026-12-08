@@ -15918,7 +15918,7 @@ fn a_host_detach_under_a_locked_hidden_mount_answers_as_linux() {
             umount "$D/p"
         }
         leg native unshare -Urm sh -c "$guest" sh "$D"
-        leg hermit "$HERMIT" run --strict --epoch=2026-01-01T00:00:00Z --base-env=minimal -- /bin/sh -c "$guest" sh "$D"
+        leg hermit "$HERMIT" run --strict --epoch=2026-01-01T00:00:00Z --base-env=minimal --summary-json "$D/summary.json" -- /bin/sh -c "$guest" sh "$D"
     "#;
     let output = Command::new("unshare")
         .args([
@@ -15955,11 +15955,27 @@ fn a_host_detach_under_a_locked_hidden_mount_answers_as_linux() {
         "Hermit answers as Linux and does not stop\nhermit stderr:\n{}",
         read("hermit.err")
     );
-    // The model saw the host's detach before the umount, and followed it.
+    // The model saw the host's detach before the umount, and followed it:
+    // the machine-readable WARN names it, covered by the holder's mount.
     let hermit_stderr = read("hermit.err");
     assert!(
-        hermit_stderr.contains("the host detached 1 hidden mount(s)"),
+        hermit_stderr.contains("HERMIT_HOST_MOUNT_FOLLOWED count=1")
+            && hermit_stderr.contains(":covered:"),
         "hermit stderr:\n{hermit_stderr}"
+    );
+    // And the run's summary records it, for the evidence.
+    let summary: serde_json::Value =
+        serde_json::from_str(&read("summary.json")).expect("the summary is JSON");
+    let followed = summary["host_mounts_followed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no host_mounts_followed in the summary: {summary}"));
+    assert_eq!(followed.len(), 1, "{summary}");
+    assert_eq!(followed[0]["reason"], "covered", "{summary}");
+    assert!(
+        followed[0]["mount_point"]
+            .as_str()
+            .is_some_and(|point| point.ends_with("/p/d/c")),
+        "{summary}"
     );
 }
 
