@@ -1349,6 +1349,9 @@ mod event_tests {
         unshare_injections: Option<Vec<usize>>,
         /// How many `GlobalRequest::PrivateTable` reports arrived.
         private_tables: Mutex<usize>,
+        /// What this fake scheduler answers to `GlobalRequest::UnshareTaskCheck`:
+        /// whether another thread of the caller's process is live.
+        other_live_thread: bool,
     }
 
     impl EventGuest {
@@ -1506,6 +1509,13 @@ mod event_tests {
                 GlobalRequest::PrivateTable => {
                     *self.private_tables.lock().unwrap() += 1;
                     GlobalResponse::PrivateTable(())
+                }
+                GlobalRequest::UnshareTaskCheck(_) => {
+                    GlobalResponse::UnshareTaskCheck(if self.other_live_thread {
+                        crate::scheduler::other_namespaces::UnshareTaskCheck::Einval
+                    } else {
+                        crate::scheduler::other_namespaces::UnshareTaskCheck::Admit
+                    })
                 }
                 request => panic!("unexpected readv event RPC: {request:?}"),
             };
@@ -1828,6 +1838,7 @@ mod event_tests {
             pairing_probe: None,
             unshare_injections: None,
             private_tables: Mutex::new(0),
+            other_live_thread: false,
         };
         (tool, guest)
     }
@@ -1916,10 +1927,14 @@ mod event_tests {
     ///   (`GlobalRequest::PrivateTable`), and the copy is an INFO event;
     /// - a leader whose table no other task holds keeps it, as Linux keeps
     ///   it, with no report and no event;
-    /// - a leader whose table other threads of its process hold is refused by
-    ///   name (`Detcore::leader_table_unshare_refusal`; this fixture allows
-    ///   unsupported operations, so the refusal is `EPERM`), before anything
-    ///   is performed.
+    /// - a leader whose table another live thread of its process holds is
+    ///   refused by name (`Detcore::leader_table_unshare_refusal`; this
+    ///   fixture allows unsupported operations, so the refusal is `EPERM`),
+    ///   before anything is performed;
+    /// - a leader whose holder count still names a thread whose exit the
+    ///   schedule granted (this fixture's scheduler answers that no other
+    ///   thread is live) is not refused: its table is copied, and becomes its
+    ///   process's.
     /// This restores the coverage of the row that pinned the old bare `EPERM`.
     #[tokio::test(flavor = "current_thread")]
     async fn unshare_files_copies_a_shared_descriptor_table() {
@@ -1928,11 +1943,13 @@ mod event_tests {
             SharingThread,
             LoneLeader,
             SharingLeader,
+            StaleLeader,
         }
         for caller in [
             Caller::SharingThread,
             Caller::LoneLeader,
             Caller::SharingLeader,
+            Caller::StaleLeader,
         ] {
             let (_tool, mut guest) = event_guest(FdType::Regular, None);
             guest.unshare_injections = Some(Vec::new());
@@ -1942,9 +1959,12 @@ mod event_tests {
                 guest.thread.dettid = DetTid::from_raw(2);
             }
             if caller != Caller::LoneLeader {
-                // A second thread of the process holds the table.
+                // A second thread of the process holds the table: live, but
+                // for the stale leader's, whose holder count names a thread
+                // whose exit the schedule granted.
                 guest.thread.file_metadata.lock().unwrap().join_holder(pid);
             }
+            guest.other_live_thread = caller == Caller::SharingLeader;
             let before = Arc::clone(&guest.thread.file_metadata);
             let old_table = before.lock().unwrap().files_id;
             let old_process_files = guest.thread.process_files;
@@ -1985,11 +2005,20 @@ mod event_tests {
                 Some(&[libc::CLONE_FILES as usize][..]),
                 "the call is performed, with the guest's mask"
             );
-            let shared = caller == Caller::SharingThread;
+            // The counted holders decide the copy, the schedule the refusal:
+            // the stale leader's table is copied, and becomes its process's.
+            let shared = matches!(caller, Caller::SharingThread | Caller::StaleLeader);
             assert_eq!(copied, shared, "a copy exactly where the table was shared");
             assert_eq!(copy_event, shared, "{text}");
             assert_eq!(*guest.private_tables.lock().unwrap(), usize::from(shared));
-            assert_eq!(guest.thread.process_files, old_process_files, "{caller:?}");
+            if caller == Caller::StaleLeader {
+                assert_eq!(
+                    guest.thread.process_files,
+                    Some(guest.thread.file_metadata.lock().unwrap().files_id)
+                );
+            } else {
+                assert_eq!(guest.thread.process_files, old_process_files, "{caller:?}");
+            }
             if shared {
                 let table = guest.thread.file_metadata.lock().unwrap();
                 assert_ne!(table.files_id, old_table, "a new incarnation");

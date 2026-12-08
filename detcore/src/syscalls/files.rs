@@ -9652,7 +9652,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // CLOSE_RANGE_UNSHARE, the caller's table copied first as the kernel
         // copies it.
         let unshare = flags & CLOSE_RANGE_UNSHARE != 0;
-        if unshare && let Some(reason) = Self::leader_table_unshare_refusal(guest) {
+        if unshare && let Some(reason) = Self::leader_table_unshare_refusal(guest).await {
             let reason = format!("close_range(CLOSE_RANGE_UNSHARE): {reason}");
             crate::syscalls::helpers::report_refusal_reason(
                 self.cfg.panic_on_unsupported_syscalls,

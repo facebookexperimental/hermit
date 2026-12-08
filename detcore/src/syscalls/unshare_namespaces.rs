@@ -260,7 +260,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         }
         if flags & libc::CLONE_FILES as u64 != 0
-            && let Some(reason) = Self::leader_table_unshare_refusal(guest)
+            && let Some(reason) = Self::leader_table_unshare_refusal(guest).await
         {
             let reason = format!(
                 "unshare(flags={}): {reason}",
@@ -442,24 +442,40 @@ impl<T: RecordOrReplay> Detcore<T> {
 
     /// Why Detcore refuses an unshare of the calling task's descriptor table
     /// (`unshare(CLONE_FILES)`, `close_range(CLOSE_RANGE_UNSHARE)`), or
-    /// `None`. A process's leader whose table other threads of its process
-    /// hold too is refused: each thread's record of its process's table
-    /// (`ThreadState::process_files`) would go on naming the table those
+    /// `None`. A process's leader whose table another live thread of its
+    /// process holds too is refused: each thread's record of its process's
+    /// table (`ThreadState::process_files`) would go on naming the table those
     /// threads keep, while Linux's `/proc/<pid>/fd` shows the leader's copy.
-    pub(crate) fn leader_table_unshare_refusal<G: Guest<Self>>(guest: &G) -> Option<String> {
-        let state = guest.thread_state();
-        let process = state.detpid.unwrap_or(state.dettid);
-        if state.dettid != process {
+    /// The holders guest calls counted can still name threads that exited (a
+    /// thread's exit leaves the table only where the run pairs `AF_UNIX`
+    /// sockets, `Detcore::release_table_at_exit`), so a live other thread is
+    /// asked of the schedule (`Scheduler::unshare_task_check` with
+    /// `CLONE_THREAD`), as `check_unshare_flags` asks it.
+    pub(crate) async fn leader_table_unshare_refusal<G: Guest<Self>>(
+        guest: &mut G,
+    ) -> Option<String> {
+        let (dettid, process) = {
+            let state = guest.thread_state();
+            (state.dettid, state.detpid.unwrap_or(state.dettid))
+        };
+        if dettid != process {
             return None;
         }
-        let threads = state
+        let threads = guest
+            .thread_state()
             .file_metadata
             .lock()
             .unwrap()
             .holding_threads_of(process);
-        (threads > 1).then(|| {
-            "a process's leader unshares the descriptor table other threads of its process still hold: Detcore keeps each thread's record of its process's table, which would then name the table those threads keep, not the leader's copy that /proc/<pid>/fd shows (named refusal; with --allow-unsupported-syscalls the guest receives EPERM)".to_owned()
-        })
+        if threads <= 1 {
+            return None;
+        }
+        match crate::tool_global::unshare_task_check(guest, libc::CLONE_THREAD as u64).await {
+            None | Some(crate::scheduler::other_namespaces::UnshareTaskCheck::Admit) => None,
+            Some(_) => Some(
+                "a process's leader unshares the descriptor table another live thread of its process still holds: Detcore keeps each thread's record of its process's table, which would then name the table those threads keep, not the leader's copy that /proc/<pid>/fd shows (named refusal; with --allow-unsupported-syscalls the guest receives EPERM)".to_owned(),
+            ),
+        }
     }
 
     /// Hold the caller's turn until the kernel's thread group of the caller's
