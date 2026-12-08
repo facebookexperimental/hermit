@@ -27756,14 +27756,15 @@ fn run_kvm_a_parked_wait_leaves_nothing_to_refuse_an_exec() {
 ///   marks the range close-on-exec and leaves the descriptor below it alone.
 ///   At 4a600a44 it was ENOSYS and nothing was marked.
 /// - A child's exit read as SIGCHLD from a signalfd (conmon) has Linux's
-///   signal, code, status and pid, and 0 in `ssi_utime` and `ssi_stime` after
-///   the child burned host CPU time. Zeroing them is a documented divergence
-///   from Linux, which reports the child's real CPU ticks
-///   (`zero_signalfd_child_cpu_times`, as `scheduler::child_exit_sigchld`
-///   shows 0): those ticks are host timing. Open item: getrusage and times
-///   report logical CPU time instead of 0, so the two views disagree. At
+///   signal, code, status and pid, and in `ssi_utime` and `ssi_stime` the
+///   child's CPU time in clock ticks, as Linux's `do_notify_parent` fills
+///   them: Hermit's logical time (`syscalls::signal::sigchld_cpu_ticks`),
+///   nonzero after the child burned CPU, and agreeing with what times() and
+///   getrusage(RUSAGE_CHILDREN) add once it is reaped (Linux's agree to
+///   within its sampling; Hermit's exactly). The same for the siginfo
+///   sigtimedwait returns and the one an SA_SIGINFO handler gets. At
 ///   4a600a44 the record carried the host's ticks, and two runs diverged at
-///   the signalfd read.
+///   the signalfd read; at 98cefe1d it showed 0.
 #[test]
 fn run_ptrace_container_runtime_calls_read_as_determinized() {
     let _guard = hermit_run_guard();
@@ -27802,9 +27803,12 @@ fn run_ptrace_container_runtime_calls_read_as_determinized() {
         stdout(&output),
         "nproc: setrlimit=0 getrlimit=1048576/1048576 prlimit=1048576/1048576\n\
          cloexec: close_range=0 below=0 first=1 last=1\n\
-         sigchld: read=128 signo=17 code=CLD_EXITED status=7 pid=child errno=0 utime=0 \
-         stime=0\n\
-         sigchld: waitpid status=0x700\n"
+         sigchld: read=128 signo=17 code=CLD_EXITED status=7 pid=child errno=0 \
+         utime=nonzero\n\
+         sigchld: waitpid status=0x700 times=agree rusage=agree\n\
+         sigtimedwait: signal=17 code=CLD_EXITED status=8 utime=nonzero times=agree \
+         rusage=agree\n\
+         handler: code=CLD_EXITED status=9 utime=nonzero times=agree rusage=agree\n"
     );
 }
 

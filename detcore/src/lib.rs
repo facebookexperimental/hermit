@@ -2977,6 +2977,11 @@ impl<T: RecordOrReplay> Detcore<T> {
             self.normalize_reported_itimer_real(guest).await;
         }
         if signal.signal() == Some(Signal::SIGCHLD)
+            && !self.cfg.backend.reports_kernel_child_exit_signals
+        {
+            self.sigchld_delivered_with_cpu_times(guest).await;
+        }
+        if signal.signal() == Some(Signal::SIGCHLD)
             && self.cfg.backend.reports_kernel_child_exit_signals
             && !self.child_exit_sigchld_delivers(guest).await
         {
@@ -3566,22 +3571,46 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
         // A delivery stop: a kept copy's `InboundSignal` request follows.
         let control = scheduler::child_exit_sigchld::taken_control(&info, true);
-        match tool_global::child_exit_sigchld(guest, control).await {
-            ChildExitSigchldAnswer::Claimed(dropped) => !dropped,
-            ChildExitSigchldAnswer::OwnCopy(OwnCopy::Duplicate) => false,
+        let delivered = match tool_global::child_exit_sigchld(guest, control).await {
+            ChildExitSigchldAnswer::Claimed(true)
+            | ChildExitSigchldAnswer::OwnCopy(OwnCopy::Duplicate) => return false,
             ChildExitSigchldAnswer::OwnCopy(OwnCopy::Deliver(own))
-            | ChildExitSigchldAnswer::ClaimedFor(own) => {
-                if let Err(errno) = guest.set_signal_info(own.to_bytes()) {
-                    warn!(
-                        "[dtid {}] the SIGCHLD for child {} keeps its siginfo: {}",
-                        guest.thread_state().dettid,
-                        own.pid,
-                        errno
-                    );
-                }
-                true
-            }
-            _ => true,
+            | ChildExitSigchldAnswer::ClaimedFor(own) => own.to_bytes(),
+            _ => info,
+        };
+        // Its CPU times are Hermit's logical ones, never the host's
+        // (`syscalls::signal::sigchld_info_with_cpu_times`).
+        let delivered = crate::syscalls::sigchld_info_with_cpu_times(guest, delivered).await;
+        if delivered != info
+            && let Err(errno) = guest.set_signal_info(delivered)
+        {
+            warn!(
+                "[dtid {}] a SIGCHLD keeps its siginfo: {}",
+                guest.thread_state().dettid,
+                errno
+            );
+        }
+        true
+    }
+
+    /// A `SIGCHLD` delivered on a backend whose kernel copy of a child's exit
+    /// does not reach the child-exit ledger
+    /// (`BackendCapabilities::reports_kernel_child_exit_signals`), with
+    /// Hermit's logical CPU times in its siginfo, as the ledger's deliveries
+    /// get them (`Self::child_exit_sigchld_delivers`).
+    async fn sigchld_delivered_with_cpu_times<G: Guest<Self>>(&self, guest: &mut G) {
+        let Some(info) = guest.signal_info() else {
+            return;
+        };
+        let delivered = crate::syscalls::sigchld_info_with_cpu_times(guest, info).await;
+        if delivered != info
+            && let Err(errno) = guest.set_signal_info(delivered)
+        {
+            warn!(
+                "[dtid {}] a SIGCHLD keeps the kernel's CPU times: {}",
+                guest.thread_state().dettid,
+                errno
+            );
         }
     }
 

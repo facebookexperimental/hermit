@@ -358,7 +358,7 @@
       "disposition": "guest-fixture",
       "path": "tests/c/container_runtime_rows.c",
       "runner": "hermit-cli/tests/cli.rs",
-      "why": "tests/c/container_runtime_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_container_runtime_calls_read_as_determinized runs it on the ptrace backend and checks three calls container runtimes make, each determinized for the nested-containers S2 stage: setrlimit(RLIMIT_NPROC) to 1048576 read back by getrlimit and prlimit, close_range with CLOSE_RANGE_CLOEXEC marking a range close-on-exec, and a child's exit read as SIGCHLD from a signalfd with Linux's fields and zeroed CPU times after the child burned host CPU. It requires a run --strict --verify --verify-strict run at bitwise parity with exact output, so it remains a guest fixture rather than a manifest cell."
+      "why": "tests/c/container_runtime_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_container_runtime_calls_read_as_determinized runs it on the ptrace backend and checks three calls container runtimes make, each determinized for the nested-containers S2 stage: setrlimit(RLIMIT_NPROC) to 1048576 read back by getrlimit and prlimit, close_range with CLOSE_RANGE_CLOEXEC marking a range close-on-exec, and a child's exit read as SIGCHLD from a signalfd with Linux's fields and the child's CPU times, which agree with times() and getrusage(RUSAGE_CHILDREN) after the reap, as do the siginfo of sigtimedwait and of an SA_SIGINFO handler. It requires a run --strict --verify --verify-strict run at bitwise parity with exact output, so it remains a guest fixture rather than a manifest cell."
     },
     {
       "disposition": "guest-fixture",
