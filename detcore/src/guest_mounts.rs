@@ -440,6 +440,15 @@ pub enum MountRpc {
         /// `mounts` rather than `mountinfo`.
         mounts: bool,
     },
+    /// Appended last, so the earlier variants keep their wire tags. A reading of the caller's namespace taken before a call, outside
+    /// any transition: mounts the host detached meanwhile (a removed mount
+    /// point detaches its mounts in every namespace, `detach_mounts`) are
+    /// applied to the model if the guest is never shown them, and stop the
+    /// run by name otherwise.
+    Reconcile {
+        /// The reading.
+        table: KernelTable,
+    },
 }
 
 /// Answers to [`MountRpc`].
@@ -851,6 +860,7 @@ impl GuestMountState {
                     Err(detail) => MountReply::Diverged { detail },
                 }
             }
+            MountRpc::Reconcile { table } => self.reconcile(task, &table),
             MountRpc::Decide { op, facts } => self.decide(task, &op, &facts, presentation),
             MountRpc::Commit {
                 op,
@@ -1087,6 +1097,69 @@ impl GuestMountState {
         Ok(())
     }
 
+    /// [`MountRpc::Reconcile`]: apply the host's detaches of mounts the
+    /// guest is never shown. A namespace's copies of host mounts share
+    /// their mount points' dentries with the host, so a host that removes
+    /// such a directory detaches the copies in the guest's namespaces too,
+    /// whatever their propagation (`detach_mounts`); no guest call caused
+    /// it and no prediction can include it. Hidden mounts (the host mounts
+    /// the static rule hides, and their copies) change nothing the guest
+    /// observes, so the model follows the kernel there. A detached mount
+    /// the guest is shown is a guest-visible change the host made: the run
+    /// stops by name. The reading must otherwise agree with the model
+    /// (`Model::detach_vanished`).
+    fn reconcile(&mut self, task: DetTid, table: &KernelTable) -> MountReply {
+        let Some(ns) = self.ns_of(task) else {
+            return MountReply::Diverged {
+                detail: "the caller's mount namespace is not modeled".to_owned(),
+            };
+        };
+        if self.ns_by_kernel.get(&table.ns_id) != Some(&ns) {
+            return MountReply::Diverged {
+                detail: "the reading is of another mount namespace than the caller's".to_owned(),
+            };
+        }
+        let rows: Vec<nsm::KernelMount> = table.mounts.iter().map(KernelMount::model_row).collect();
+        // Check first, on a copy, that every vanished mount is hidden.
+        let mut probe = self.model.clone();
+        let detached = match probe.detach_vanished(ns, &rows) {
+            Ok(detached) => detached,
+            Err(divergence) => {
+                return MountReply::Diverged {
+                    detail: format!("a reading outside any transition: {}", divergence.detail),
+                };
+            }
+        };
+        if detached.is_empty() {
+            return MountReply::Seeded;
+        }
+        if let Some(shown) = detached.iter().find(|id| self.presented.contains_key(id)) {
+            let path = self
+                .model
+                .visible_path(*shown)
+                .map(|p| String::from_utf8_lossy(&p).into_owned())
+                .unwrap_or_default();
+            return MountReply::Diverged {
+                detail: format!(
+                    "a mount the guest is shown ({}) vanished outside any of its mount calls: a \
+                     removed mount point detaches its mounts in every namespace, so a host input \
+                     changed during the run",
+                    String::from_utf8_lossy(&self.presented_mount_point(path.as_bytes()))
+                ),
+            };
+        }
+        self.model = probe;
+        // Host facts only, and never a compared line: which host mounts
+        // vanished depends on the host.
+        tracing::warn!(
+            "[mounts] the host detached {} hidden mount(s) from model namespace {} (a removed \
+             mount point detaches its mounts in every namespace)",
+            detached.len(),
+            ns.0
+        );
+        MountReply::Seeded
+    }
+
     /// Convert the guest half's lookups into the model's, relative to the
     /// model's view of the caller's namespace.
     fn lookups(
@@ -1283,7 +1356,11 @@ impl GuestMountState {
                 Ok(nsm::Decision::Admit(pending)) => {
                     match pending.commit(observed, &mut ids, &mut clock) {
                         Ok(committed) => committed,
-                        Err(divergence) => return diverged(divergence.detail),
+                        Err(divergence) => {
+                            drop(ids);
+                            let dump = self.divergence_dump(ns, op, &outcome);
+                            return diverged(format!("{}{dump}", divergence.detail));
+                        }
                     }
                 }
             };
@@ -1433,6 +1510,65 @@ impl GuestMountState {
             }
         }
         point.to_vec()
+    }
+
+    /// For a commit that diverged: the kernel table the performer read and
+    /// the model's view of the same namespace, written to a file in the
+    /// run's temporary directory for triage, and the file named in the
+    /// divergence. Host facts go only to that file, never to the guest or
+    /// to a compared log line. Nothing is written unless the run is already
+    /// stopping.
+    fn divergence_dump(&self, ns: nsm::NsId, op: &MountOp, outcome: &Outcome) -> String {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        let _ = writeln!(
+            text,
+            "call: {} result: {:?}\nkernel namespace {} ({} rows):",
+            op.describe(),
+            outcome.result,
+            outcome.table.ns_id,
+            outcome.table.mounts.len()
+        );
+        for m in &outcome.table.mounts {
+            let _ = writeln!(
+                text,
+                "  {} parent {} {} {} prop {:#x} peer {} master {}",
+                m.unique_id,
+                m.parent_unique_id,
+                String::from_utf8_lossy(&m.mount_point),
+                String::from_utf8_lossy(&m.fs_type),
+                m.propagation,
+                m.peer_group,
+                m.master
+            );
+        }
+        let _ = writeln!(text, "model namespace {}:", ns.0);
+        for m in self.model.mounts_in(ns) {
+            let _ = writeln!(
+                text,
+                "  model {} kernel {:?} {:?} {} {:?} shown {}",
+                m.id.0,
+                m.kernel_id,
+                m.state,
+                self.model.visible_path(m.id).map_or_else(
+                    || "-".to_owned(),
+                    |p| String::from_utf8_lossy(&p).into_owned()
+                ),
+                m.propagation,
+                self.presented.contains_key(&m.id)
+            );
+        }
+        let dir = std::env::var_os("TMPDIR").unwrap_or_else(|| "/tmp".into());
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::path::Path::new(&dir).join(format!(
+            "hermit-mount-divergence-{}-{}.txt",
+            std::process::id(),
+            COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        match std::fs::write(&path, text) {
+            Ok(()) => format!(" (tables: {})", path.display()),
+            Err(_) => String::new(),
+        }
     }
 
     /// The nearest mount above `id` the guest is shown.

@@ -74,6 +74,10 @@ const STATMOUNT_SB_SOURCE: u64 = 0x200;
 /// The fixed part of `struct statmount`; strings follow.
 const STATMOUNT_HEADER: usize = 512;
 
+/// The start of a read-back failure that a retry of the whole reading can
+/// cure: a listed mount was detached before its statmount.
+const VANISHED_DURING_READ: &str = "a listed mount vanished during the reading";
+
 /// `statx(2)` mask and attribute bits.
 const STATX_TYPE: u32 = 0x1;
 const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
@@ -223,6 +227,29 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         scratch: &Scratch,
     ) -> Result<KernelTable, PerformerFailure> {
+        // A mount the listing names can be detached before its statmount (a
+        // host that removes a mount point detaches its mounts in every
+        // namespace): the reading is then not one state of the table, so it
+        // is taken again, a bounded number of times. What the model makes
+        // of the consistent reading is unchanged.
+        let mut attempts = 0;
+        loop {
+            match self.read_table_once(guest, scratch).await {
+                Err(PerformerFailure::Other(detail))
+                    if detail.starts_with(VANISHED_DURING_READ) && attempts < 3 =>
+                {
+                    attempts += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn read_table_once<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+    ) -> Result<KernelTable, PerformerFailure> {
         let mut ids: Vec<u64> = Vec::new();
         let mut last = 0_u64;
         loop {
@@ -283,7 +310,15 @@ impl<T: RecordOrReplay> Detcore<T> {
                     ],
                 ))
                 .await
-                .map_err(|e| failed("statmount", "statmount of a listed mount", e))?;
+                .map_err(|e| {
+                    if e == Errno::ENOENT {
+                        PerformerFailure::Other(format!(
+                            "{VANISHED_DURING_READ}: statmount of a listed mount: {e}"
+                        ))
+                    } else {
+                        failed("statmount", "statmount of a listed mount", e)
+                    }
+                })?;
             let mut head = [0_u8; 4];
             guest
                 .memory()
@@ -762,7 +797,22 @@ impl<T: RecordOrReplay> Detcore<T> {
             Err(failure) => return failure.before_perform(),
         };
         match crate::tool_global::guest_mounts(guest, MountRpc::Prepare { kernel_ns }).await {
-            MountReply::Prepared { needs_seed: false } => {}
+            MountReply::Prepared { needs_seed: false } => {
+                // A reading before the call, outside any transition: the
+                // host may have detached hidden mounts since the last one
+                // (a removed mount point detaches its mounts everywhere).
+                let table = match self.read_table(guest, scratch).await {
+                    Ok(table) => table,
+                    Err(failure) => return failure.before_perform(),
+                };
+                match crate::tool_global::guest_mounts(guest, MountRpc::Reconcile { table }).await {
+                    MountReply::Seeded => {}
+                    MountReply::Diverged { detail } => {
+                        return Transition::Diverged("reconcile", detail);
+                    }
+                    other => return Transition::Diverged("reconcile", format!("{other:?}")),
+                }
+            }
             MountReply::Prepared { needs_seed: true } => {
                 let table = match self.read_table(guest, scratch).await {
                     Ok(table) => table,
