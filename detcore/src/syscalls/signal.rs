@@ -2425,6 +2425,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         // host CPU time in clock ticks (`do_notify_parent`): Detcore shows 0,
         // as it does in the siginfo of its own copy
         // (`scheduler::child_exit_sigchld`).
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-s2): child CPU times in a
+        // signalfd SIGCHLD record shown as 0.
         let cpu_times_zeroed = zero_signalfd_child_cpu_times(&mut bytes);
         let controls = signalfd_record_controls(&bytes, std::process::id());
         let mut answers = Vec::with_capacity(controls.len());
