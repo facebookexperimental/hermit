@@ -60,6 +60,12 @@ pub enum UnprovenMechanism {
     /// Observers reread current backend facts under physical stopped custody;
     /// binding their invocation to a model epoch cannot exclude cached facts.
     CensusFreshness,
+    /// Captured clocks, installed Q32 modes and backend counter origins belong
+    /// to the stopped segment and exclude uncommitted earlier serial work.
+    ClockProvenance,
+    /// The barrier publishes staged local clocks and global/CPU component
+    /// baselines exactly once, without an ordinary RPC charging them again.
+    ClockPublication,
     /// Every effect/instruction/signal boundary stops before publication.
     Interception,
     /// RDPID and LSL do not expose physical CPU placement. Hiding CPUID's
@@ -99,6 +105,8 @@ impl UnprovenMechanism {
     pub fn name(self) -> &'static str {
         match self {
             Self::CensusFreshness => "parallel-census-freshness-unproven",
+            Self::ClockProvenance => "parallel-clock-provenance-unproven",
+            Self::ClockPublication => "parallel-clock-publication-unproven",
             Self::Interception => "parallel-effect-interception-unproven",
             Self::CpuIdentity => "parallel-raw-cpu-identity-unmediated",
             Self::BootstrapReferences => "parallel-bootstrap-references-unclassified",
@@ -121,6 +129,8 @@ impl UnprovenMechanism {
 /// rather than remove it because a benchmark does not exercise the hazard.
 pub const UNPROVEN_MECHANISMS: &[UnprovenMechanism] = &[
     UnprovenMechanism::CensusFreshness,
+    UnprovenMechanism::ClockProvenance,
+    UnprovenMechanism::ClockPublication,
     UnprovenMechanism::Interception,
     UnprovenMechanism::CpuIdentity,
     UnprovenMechanism::BootstrapReferences,
@@ -493,6 +503,8 @@ mod tests {
             .chain(
                 [
                     UnprovenMechanism::CensusFreshness,
+                    UnprovenMechanism::ClockProvenance,
+                    UnprovenMechanism::ClockPublication,
                     UnprovenMechanism::Interception,
                     UnprovenMechanism::CpuIdentity,
                     UnprovenMechanism::BootstrapReferences,

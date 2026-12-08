@@ -23,6 +23,11 @@ use tracing::trace;
 use crate::config::Config;
 use crate::pid::DetTid;
 
+mod rcb_progress;
+pub use rcb_progress::RcbAccounting;
+pub use rcb_progress::RcbAdvance;
+pub use rcb_progress::RcbProgressError;
+
 // Time conversion constants from https://doc.rust-lang.org/stable/src/core/time.rs.html#26-30
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 const NANOS_PER_MILLI: u64 = 1_000_000;

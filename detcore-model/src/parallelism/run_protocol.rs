@@ -20,9 +20,10 @@
 //! observers and excludes model grants until collection finishes. Observers
 //! can still return cached facts; physical freshness remains unproved. The
 //! adapter must retain every task and external writer, report missing endpoints
-//! and backend failure, and derive nanoseconds from deterministic guest progress
-//! under the run's time policy. Neither an epoch nor a caller-supplied duration proves
-//! those physical or time-policy obligations.
+//! and backend failure. Compute charges are derived from frozen clock histories,
+//! but the adapter must supply the actual stopped clock, installed factor and
+//! backend counter origin, then publish the entire transaction exactly once.
+//! The model's epoch and arithmetic do not prove those physical obligations.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -41,8 +42,9 @@ use super::closed_wave::ComputeCommit;
 use super::closed_wave::ComputeLease;
 use super::closed_wave::DomainId;
 use super::closed_wave::EffectLease;
-use super::closed_wave::Endpoint;
+use super::closed_wave::EndpointObservation;
 use super::closed_wave::ExternalObligation;
+use super::closed_wave::FrozenClock;
 use super::closed_wave::Member;
 use super::closed_wave::Phase;
 use super::closed_wave::Refusal as WaveRefusal;
@@ -50,7 +52,9 @@ use super::closed_wave::SegmentId;
 use super::closed_wave::TaskIncarnation;
 use super::closed_wave::WaveId;
 use crate::pid::DetTid;
+use crate::time::DetTime;
 use crate::time::LogicalTime;
+use crate::time::RcbAccounting;
 
 /// Host-only authority. Its address never enters a schedule, log or recording.
 #[derive(Clone)]
@@ -91,6 +95,7 @@ pub struct Candidate {
 pub struct CensusSnapshot {
     epoch: CensusEpoch,
     tasks: Vec<admission::TaskCensus>,
+    clocks: Vec<(SegmentId, FrozenClock)>,
     outstanding: Vec<ExternalObligation>,
 }
 
@@ -109,6 +114,18 @@ pub struct CensusCollector<'run> {
     run: &'run mut RunProtocol,
     epoch: CensusEpoch,
     tasks: Vec<admission::TaskCensus>,
+    clocks: Vec<(SegmentId, FrozenClock)>,
+}
+
+/// Caller-supplied model observation of a settled serial boundary. The backend
+/// counter starts independently of inherited logical history. The observer must
+/// supply the installed accounting mode, including Disabled for no_rcb_time.
+/// ClockProvenance still refuses physical freshness and settled-cut claims.
+#[derive(Clone, Debug)]
+pub struct ClockObservation {
+    pub clock: DetTime,
+    pub accounting: RcbAccounting,
+    pub backend_counter: u64,
 }
 
 impl CensusCollector<'_> {
@@ -125,6 +142,33 @@ impl CensusCollector<'_> {
         });
     }
 
+    /// Capture the clock after binding this collection to the run epoch and
+    /// before any compute lease exists. Duplicate segment captures are refused;
+    /// neither a later observation nor a different incarnation can replace it.
+    pub fn observe_clock(
+        &mut self,
+        segment: SegmentId,
+        observe: impl FnOnce() -> ClockObservation,
+    ) -> Result<(), Refusal> {
+        if self.clocks.iter().any(|(observed, _)| *observed == segment) {
+            return Err(Refusal::Wave(WaveRefusal::DuplicateClock(segment)));
+        }
+        let observation = observe();
+        observation
+            .clock
+            .checked_rcb_advance(0, observation.accounting)
+            .map_err(|error| Refusal::Wave(WaveRefusal::ClockProgress { segment, error }))?;
+        self.clocks.push((
+            segment,
+            FrozenClock {
+                clock: observation.clock,
+                accounting: observation.accounting,
+                backend_counter_origin: observation.backend_counter,
+            },
+        ));
+        Ok(())
+    }
+
     /// Invoke the mandatory external-work observer before releasing collection
     /// custody. The resulting snapshot has no public restamping operation.
     pub fn finish(
@@ -133,11 +177,17 @@ impl CensusCollector<'_> {
     ) -> CensusSnapshot {
         // Keep the exclusive borrow through the final observer invocation.
         let outstanding = observe_external();
-        let Self { run, epoch, tasks } = self;
+        let Self {
+            run,
+            epoch,
+            tasks,
+            clocks,
+        } = self;
         let _retained_custody = run;
         CensusSnapshot {
             epoch,
             tasks,
+            clocks,
             outstanding,
         }
     }
@@ -169,12 +219,19 @@ impl CensusInspection {
 pub struct AdmissionPermit {
     epoch: CensusEpoch,
     members: Vec<Member>,
+    clocks: Vec<(SegmentId, FrozenClock)>,
     outstanding: Vec<ExternalObligation>,
 }
 
 impl AdmissionPermit {
-    pub(super) fn into_parts(self) -> (Vec<Member>, Vec<ExternalObligation>) {
-        (self.members, self.outstanding)
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        Vec<Member>,
+        Vec<(SegmentId, FrozenClock)>,
+        Vec<ExternalObligation>,
+    ) {
+        (self.members, self.clocks, self.outstanding)
     }
 }
 
@@ -462,6 +519,7 @@ impl RunProtocol {
             run: self,
             epoch,
             tasks: Vec::new(),
+            clocks: Vec::new(),
         })
     }
 
@@ -528,6 +586,7 @@ impl RunProtocol {
         Ok(AdmissionPermit {
             epoch: census.epoch.clone(),
             members,
+            clocks: census.clocks.clone(),
             outstanding: census.outstanding.clone(),
         })
     }
@@ -600,10 +659,10 @@ impl RunProtocol {
         &mut self,
         handle: &WaveHandle,
         lease: &ComputeLease,
-        endpoint: Endpoint,
+        observation: EndpointObservation,
     ) -> Result<(), Refusal> {
         self.wave_mut(handle)?
-            .arrive(lease, endpoint)
+            .arrive(lease, observation)
             .map_err(Refusal::Wave)
     }
 
@@ -776,7 +835,6 @@ mod tests {
     use super::*;
     use crate::futex::MmId;
     use crate::parallelism::admission::UnprovenMechanism;
-    use crate::parallelism::closed_wave::ComputeProgress;
     use crate::parallelism::closed_wave::EndpointKind;
     use crate::parallelism::closed_wave::ObligationKind;
 
@@ -805,6 +863,19 @@ mod tests {
     fn synthetic_permit(run: &RunProtocol, members: Vec<Member>) -> AdmissionPermit {
         AdmissionPermit {
             epoch: run.current_epoch().unwrap(),
+            clocks: members
+                .iter()
+                .map(|member| {
+                    (
+                        member.segment,
+                        FrozenClock {
+                            clock: DetTime::zero().with_multiplier(0.1),
+                            accounting: RcbAccounting::Uniform,
+                            backend_counter_origin: 0,
+                        },
+                    )
+                })
+                .collect(),
             members,
             outstanding: Vec::new(),
         }
@@ -841,6 +912,8 @@ mod tests {
     fn mechanisms() -> Vec<admission::Refusal> {
         [
             UnprovenMechanism::CensusFreshness,
+            UnprovenMechanism::ClockProvenance,
+            UnprovenMechanism::ClockPublication,
             UnprovenMechanism::Interception,
             UnprovenMechanism::CpuIdentity,
             UnprovenMechanism::BootstrapReferences,
@@ -864,10 +937,10 @@ mod tests {
         NonZeroUsize::new(n).unwrap()
     }
 
-    fn endpoint(nanos: u64) -> Endpoint {
-        Endpoint {
+    fn endpoint(backend_counter: u64) -> EndpointObservation {
+        EndpointObservation {
             kind: EndpointKind::Syscall,
-            progress: ComputeProgress { rcbs: 11, nanos },
+            backend_counter,
         }
     }
 
@@ -897,6 +970,93 @@ mod tests {
         run.publish_compute(&handle).unwrap();
         let effect = run.grant_effect(&handle, member(1).segment.task).unwrap();
         (handle, compute, effect)
+    }
+
+    #[test]
+    fn captured_clocks_retain_the_census_epoch_segment_and_counter_origin() {
+        use crate::time::RcbProgressError;
+        use crate::time::RcbTimeMultiplier;
+
+        let mut run = controller();
+        let selected = member(8);
+        let mut parent = DetTime::zero().with_multiplier(0.15);
+        parent.add_rcbs_with_multiplier(127, RcbTimeMultiplier::from_f64(0.7));
+        let mut clock = parent.clone_for_child();
+        let initial = clock.clone();
+        let mut collector = run.begin_census().unwrap();
+        let task = anonymous_task(selected);
+        collector.observe_task(task.owner, || task.map);
+        assert_eq!(
+            collector.observe_clock(selected.segment, || ClockObservation {
+                clock: initial.clone(),
+                accounting: RcbAccounting::Disabled,
+                backend_counter: 0,
+            }),
+            Err(Refusal::Wave(WaveRefusal::ClockProgress {
+                segment: selected.segment,
+                error: RcbProgressError::DisabledAccounting,
+            }))
+        );
+        collector
+            .observe_clock(selected.segment, || ClockObservation {
+                clock: clock.clone(),
+                accounting: RcbAccounting::Uniform,
+                backend_counter: 0,
+            })
+            .unwrap();
+        assert_eq!(
+            collector.observe_clock(selected.segment, || panic!(
+                "duplicate capture must not invoke observer"
+            )),
+            Err(Refusal::Wave(WaveRefusal::DuplicateClock(selected.segment)))
+        );
+        let census = collector.finish(Vec::new);
+        // Caller changes after collection cannot replace the owned snapshot.
+        clock.add_rcbs(99);
+        let candidates = [Candidate {
+            segment: selected.segment,
+            rcb_budget: selected.rcb_budget,
+        }];
+        assert!(
+            matches!(run.admit(&census, &candidates), Err(Refusal::Admission(_))),
+            "collected model clocks do not discharge physical admission obligations"
+        );
+        // Only the remaining admission evidence is synthetic. Exercise the
+        // clock observations captured by the production collector unchanged.
+        let permit = AdmissionPermit {
+            epoch: census.epoch.clone(),
+            members: vec![selected],
+            clocks: census.clocks.clone(),
+            outstanding: vec![],
+        };
+        let handle = run.begin_wave(permit).unwrap();
+        let compute = run.grant_compute(&handle, width(1)).unwrap().remove(0);
+        run.arrive(&handle, &compute, endpoint(14)).unwrap();
+        let commit = run.publish_compute(&handle).unwrap();
+        let expected = initial
+            .checked_rcb_advance(14, RcbAccounting::Uniform)
+            .unwrap();
+        assert_eq!(commit.clocks, vec![(selected.segment, expected)]);
+        assert_eq!(
+            commit.contributions[0].1.rcbs(),
+            14,
+            "a child's backend origin is unrelated to its inherited logical RCB count"
+        );
+        let effect = run.grant_effect(&handle, selected.segment.task).unwrap();
+        run.commit_effect(&handle, &effect, 0).unwrap();
+        run.finish_wave(&handle).unwrap();
+        assert_eq!(
+            run.inspect_census(&census, &candidates).unwrap_err(),
+            Refusal::StaleEpoch {
+                expected: 1,
+                actual: 0
+            }
+        );
+        let other = controller();
+        assert_eq!(
+            other.inspect_census(&census, &candidates).unwrap_err(),
+            Refusal::ForeignEpoch
+        );
     }
 
     #[test]

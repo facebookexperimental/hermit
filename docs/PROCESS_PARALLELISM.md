@@ -51,10 +51,23 @@ in a new observer does not satisfy those obligations.
 
 The runtime still must associate exactly one controller with a physical run,
 collect facts under retained stops, and route all execution paths through it.
-The model accepts exact compute nanoseconds separately from the branch count;
-deriving those values through the existing deterministic clock policy remains
-an adapter obligation. The serial deadline phase is not implemented by this
-model: it remains a named admission obligation below.
+The collector also captures each selected segment's logical clock, installed
+RCB accounting mode and backend counter origin. A wave retains those histories
+before granting any member, including members delayed by physical width.
+Endpoints supply absolute backend counter samples, not nanoseconds. Checked
+subtraction from the retained origin and the existing cumulative clock
+projection derive each charge. Uniform and weighted Q32 updates preserve
+fractional and inherited history; `no_rcb_time` is explicitly refused by this
+RCB-derived path. Counter regression and arithmetic exhaustion refuse without
+staging an endpoint or changing its lease. The full barrier returns exact
+after-clocks with its one sum; it never rounds or divides charges by width.
+
+These are still supplied model observations. The adapter must capture a
+settled serial cut from the actual stopped task and publish staged local
+clocks, global component baselines and CPU accounting exactly once. An ordinary
+RPC must not charge the same work again. Those physical provenance and
+publication obligations remain named refusals. The serial deadline phase is
+also not implemented by this model.
 
 ## Admission
 
@@ -93,6 +106,8 @@ boolean or by a benchmark avoiding the relevant operation:
 | Obligation | Evidence still required before overlap |
 | --- | --- |
 | Census freshness | Backend observations are current and collected under physical stopped custody; an epoch-bound observer invocation alone cannot prove this |
+| Clock provenance | Actual stopped clocks, installed accounting modes and precise backend counter origins match each segment and contain no unsettled earlier serial work |
+| Clock publication | Atomically publish staged local clocks and global/CPU component baselines once; ordinary RPC accounting cannot charge the work again |
 | Interception | Stop before every syscall effect, clock/instruction result, signal delivery and lifecycle effect; no passthrough escape |
 | Native CPU identity | Mediate raw RDPID and LSL; masking CPUID advertisement does not prevent either instruction |
 | Bootstrap state | Complete provenance for inherited mappings, descriptors and native registrations |

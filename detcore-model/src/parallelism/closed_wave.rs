@@ -27,7 +27,11 @@ use std::sync::Arc;
 
 use crate::futex::MmId;
 use crate::pid::DetTid;
+use crate::time::DetTime;
 use crate::time::LogicalTime;
+use crate::time::RcbAccounting;
+use crate::time::RcbAdvance;
+use crate::time::RcbProgressError;
 
 /// A run-owned, monotonically allocated logical wave identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,15 +65,50 @@ pub struct Member {
     pub rcb_budget: NonZeroU64,
 }
 
-/// New compute work only: neither inherited clock history nor effect charges.
-/// Nanoseconds are kept exactly; publication never rounds or divides by width.
-/// The future runtime adapter must derive them from deterministic guest progress
-/// using the run's time policy; this model does not certify that derivation.
+/// New compute work derived from the frozen clock's cumulative projections.
+/// No caller can supply nanoseconds independently of branch progress.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ComputeProgress {
-    pub rcbs: u64,
-    pub nanos: u64,
+    rcbs: u64,
+    nanos: u64,
 }
+
+impl ComputeProgress {
+    pub fn rcbs(self) -> u64 {
+        self.rcbs
+    }
+    pub fn nanos(self) -> u64 {
+        self.nanos
+    }
+}
+
+/// A backend counter sample at a pre-effect stop. This is the backend's
+/// absolute counter, not DetTime's cumulative (possibly inherited) RCB count.
+/// The future adapter must authenticate that the sample is precise and belongs
+/// to the lease. This model binds the supplied number to the retained origin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EndpointObservation {
+    pub kind: EndpointKind,
+    pub backend_counter: u64,
+}
+
+/// Immutable model input captured under the census epoch. Its caller-supplied
+/// provenance remains an admission obligation, not a physical stop receipt.
+#[derive(Clone, Debug)]
+pub(super) struct FrozenClock {
+    pub clock: DetTime,
+    pub accounting: RcbAccounting,
+    pub backend_counter_origin: u64,
+}
+
+impl PartialEq for FrozenClock {
+    fn eq(&self, other: &Self) -> bool {
+        self.clock.same_history(&other.clock)
+            && self.accounting == other.accounting
+            && self.backend_counter_origin == other.backend_counter_origin
+    }
+}
+impl Eq for FrozenClock {}
 
 /// Why a member stopped before it could perform another observable effect.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -167,6 +206,10 @@ pub struct ComputeCommit {
     pub wave: WaveId,
     pub time: LogicalTime,
     pub contributions: Vec<(SegmentId, ComputeProgress)>,
+    /// Exact after-clocks corresponding to the charges. The physical adapter
+    /// must publish these and global/CPU component baselines once, atomically;
+    /// returning this model transaction does not perform that publication.
+    pub clocks: Vec<(SegmentId, RcbAdvance)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -204,6 +247,17 @@ pub enum Refusal {
     TerminalCannotBeCancelled(SegmentId),
     IncompleteBarrier(Vec<SegmentId>),
     ClockOverflow,
+    MissingClock(SegmentId),
+    DuplicateClock(SegmentId),
+    CounterRegression {
+        segment: SegmentId,
+        origin: u64,
+        observed: u64,
+    },
+    ClockProgress {
+        segment: SegmentId,
+        error: RcbProgressError,
+    },
     EffectAlreadyRunning(SegmentId),
     NoEffectReady,
     WrongEffectOwner {
@@ -261,6 +315,8 @@ enum State {
 struct Entry {
     member: Member,
     state: State,
+    clock: FrozenClock,
+    staged: Option<RcbAdvance>,
 }
 
 /// One frozen wave. This value owns all its leases; it is not `Clone` because
@@ -287,8 +343,8 @@ impl ClosedWave {
         id: WaveId,
         committed_time: LogicalTime,
     ) -> Result<Self, Refusal> {
-        let (members, outstanding) = permit.into_parts();
-        Self::build(id, members, committed_time, &outstanding)
+        let (members, clocks, outstanding) = permit.into_parts();
+        Self::build(id, members, clocks, committed_time, &outstanding)
     }
 
     /// Explicit synthetic fixture for this module's protocol tests only.
@@ -299,7 +355,20 @@ impl ClosedWave {
         committed_time: LogicalTime,
         outstanding: &[ExternalObligation],
     ) -> Result<Self, Refusal> {
-        Self::build(id, members, committed_time, outstanding)
+        let clocks = members
+            .iter()
+            .map(|member| {
+                (
+                    member.segment,
+                    FrozenClock {
+                        clock: DetTime::zero().with_multiplier(1.25),
+                        accounting: RcbAccounting::Uniform,
+                        backend_counter_origin: 0,
+                    },
+                )
+            })
+            .collect();
+        Self::build(id, members, clocks, committed_time, outstanding)
     }
 
     /// `members` is already in scheduler order. Neither callback readiness nor
@@ -310,6 +379,7 @@ impl ClosedWave {
     fn build(
         id: WaveId,
         members: Vec<Member>,
+        clocks: Vec<(SegmentId, FrozenClock)>,
         committed_time: LogicalTime,
         outstanding: &[ExternalObligation],
     ) -> Result<Self, Refusal> {
@@ -334,16 +404,35 @@ impl ClosedWave {
                 }
             }
         }
+        let mut entries = Vec::with_capacity(members.len());
+        for member in members {
+            let mut matching = clocks
+                .iter()
+                .filter(|(segment, _)| *segment == member.segment);
+            let (_, clock) = matching
+                .next()
+                .ok_or(Refusal::MissingClock(member.segment))?;
+            if matching.next().is_some() {
+                return Err(Refusal::DuplicateClock(member.segment));
+            }
+            clock
+                .clock
+                .checked_rcb_advance(0, clock.accounting)
+                .map_err(|error| Refusal::ClockProgress {
+                    segment: member.segment,
+                    error,
+                })?;
+            entries.push(Entry {
+                member,
+                clock: clock.clone(),
+                state: State::Waiting,
+                staged: None,
+            });
+        }
         Ok(Self {
             authority: Authority(Arc::new(())),
             id,
-            entries: members
-                .into_iter()
-                .map(|member| Entry {
-                    member,
-                    state: State::Waiting,
-                })
-                .collect(),
+            entries,
             phase: Phase::Compute,
             committed_time,
             effect: None,
@@ -437,7 +526,11 @@ impl ClosedWave {
     /// A terminal endpoint must be stopped before physical cleanup starts. A
     /// backend unable to provide that stop cannot participate in the protocol.
     /// Its cleanup receives an exclusive effect lease after this whole barrier.
-    pub fn arrive(&mut self, lease: &ComputeLease, endpoint: Endpoint) -> Result<(), Refusal> {
+    pub fn arrive(
+        &mut self,
+        lease: &ComputeLease,
+        observation: EndpointObservation,
+    ) -> Result<(), Refusal> {
         self.require_phase(Phase::Compute)?;
         let ordinal = self.validate_compute_lease(lease)?;
         match self.entries[ordinal].state {
@@ -445,7 +538,15 @@ impl ClosedWave {
             State::Waiting => return Err(Refusal::SegmentNotRunning(lease.member.segment)),
             _ => return Err(Refusal::DuplicateEndpoint(lease.member.segment)),
         }
-        let rcbs = endpoint.progress.rcbs;
+        let clock = &self.entries[ordinal].clock;
+        let rcbs = observation
+            .backend_counter
+            .checked_sub(clock.backend_counter_origin)
+            .ok_or(Refusal::CounterRegression {
+                segment: lease.member.segment,
+                origin: clock.backend_counter_origin,
+                observed: observation.backend_counter,
+            })?;
         let budget = lease.member.rcb_budget.get();
         if rcbs > budget {
             return Err(Refusal::BudgetExceeded {
@@ -454,13 +555,28 @@ impl ClosedWave {
                 budget,
             });
         }
-        if endpoint.kind == EndpointKind::Quantum && rcbs != budget {
+        if observation.kind == EndpointKind::Quantum && rcbs != budget {
             return Err(Refusal::InexactQuantum {
                 segment: lease.member.segment,
                 rcbs,
                 budget,
             });
         }
+        let staged = clock
+            .clock
+            .checked_rcb_advance(rcbs, clock.accounting)
+            .map_err(|error| Refusal::ClockProgress {
+                segment: lease.member.segment,
+                error,
+            })?;
+        let endpoint = Endpoint {
+            kind: observation.kind,
+            progress: ComputeProgress {
+                rcbs: staged.rcbs(),
+                nanos: staged.nanos(),
+            },
+        };
+        self.entries[ordinal].staged = Some(staged);
         self.entries[ordinal].state = State::Arrived(endpoint);
         Ok(())
     }
@@ -493,6 +609,7 @@ impl ClosedWave {
         }
         let mut nanos = self.committed_time.as_nanos();
         let mut contributions = Vec::with_capacity(self.entries.len());
+        let mut clocks = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
             let State::Arrived(endpoint) = entry.state else {
                 unreachable!("all named members stopped");
@@ -501,6 +618,13 @@ impl ClosedWave {
                 .checked_add(endpoint.progress.nanos)
                 .ok_or(Refusal::ClockOverflow)?;
             contributions.push((entry.member.segment, endpoint.progress));
+            clocks.push((
+                entry.member.segment,
+                entry
+                    .staged
+                    .clone()
+                    .expect("arrived endpoint has checked clock"),
+            ));
         }
         self.committed_time = LogicalTime::from_nanos(nanos);
         self.phase = Phase::Effects;
@@ -508,6 +632,7 @@ impl ClosedWave {
             wave: self.id,
             time: self.committed_time,
             contributions,
+            clocks,
         })
     }
 
@@ -714,14 +839,11 @@ mod tests {
         ClosedWave::new(WaveId(9), members, LogicalTime::from_nanos(1_003), &[]).unwrap()
     }
 
-    fn endpoint(lease: &ComputeLease) -> Endpoint {
+    fn endpoint(lease: &ComputeLease) -> EndpointObservation {
         // Different, non-round contributions expose partial sums and rounding.
-        Endpoint {
+        EndpointObservation {
             kind: EndpointKind::Syscall,
-            progress: ComputeProgress {
-                rcbs: 3 + lease.ordinal as u64,
-                nanos: 37 + 11 * lease.ordinal as u64,
-            },
+            backend_counter: 3 + lease.ordinal as u64,
         }
     }
 
@@ -854,7 +976,7 @@ mod tests {
                         .collect::<Vec<_>>()
                 );
                 let publication = wave.publish_compute().unwrap();
-                assert_eq!(publication.time, LogicalTime::from_nanos(1_217));
+                assert_eq!(publication.time, LogicalTime::from_nanos(1_227));
                 let mut effects = Vec::new();
                 while let Some(segment) = wave.next_effect() {
                     let lease = wave.grant_effect(segment.task).unwrap();
@@ -980,7 +1102,7 @@ mod tests {
         wave.arrive(&second, endpoint(&second)).unwrap();
         assert_eq!(
             wave.publish_compute().unwrap().time,
-            LogicalTime::from_nanos(1_088)
+            LogicalTime::from_nanos(1_090)
         );
     }
 
@@ -999,7 +1121,7 @@ mod tests {
         ));
         wave.arrive(
             &terminal,
-            Endpoint {
+            EndpointObservation {
                 kind: EndpointKind::Terminal,
                 ..endpoint(&terminal)
             },
@@ -1045,7 +1167,7 @@ mod tests {
             Err(Refusal::TerminalCleanupNotPending(_))
         ));
         wave.commit_effect(&effect, 7).unwrap();
-        assert_eq!(wave.committed_time(), LogicalTime::from_nanos(1_098));
+        assert_eq!(wave.committed_time(), LogicalTime::from_nanos(1_100));
         assert_eq!(wave.phase(), Phase::Complete);
     }
 
@@ -1092,7 +1214,7 @@ mod tests {
             Err(Refusal::WrongEffectLease)
         );
         wave.commit_effect(&second, 13).unwrap();
-        assert_eq!(wave.committed_time(), LogicalTime::from_nanos(1_112));
+        assert_eq!(wave.committed_time(), LogicalTime::from_nanos(1_114));
     }
 
     #[test]
@@ -1212,36 +1334,40 @@ mod tests {
         let mut wave = ClosedWave::new(
             WaveId(1),
             vec![member(1)],
-            LogicalTime::from_nanos(u64::MAX - 3),
+            LogicalTime::from_nanos(u64::MAX - 1_251),
             &[],
         )
         .unwrap();
         let lease = wave.grant_compute(width(1)).unwrap()[0].clone();
-        let too_far = Endpoint {
+        let too_far = EndpointObservation {
             kind: EndpointKind::Quantum,
-            progress: ComputeProgress {
+            backend_counter: 101,
+        };
+        refuses_without_change(
+            &mut wave,
+            Refusal::BudgetExceeded {
+                segment: lease.member.segment,
                 rcbs: 101,
-                nanos: 1,
+                budget: 100,
             },
-        };
-        assert!(matches!(
-            wave.arrive(&lease, too_far),
-            Err(Refusal::BudgetExceeded { .. })
-        ));
-        let too_early = Endpoint {
+            |wave| wave.arrive(&lease, too_far),
+        );
+        let too_early = EndpointObservation {
             kind: EndpointKind::Quantum,
-            progress: ComputeProgress { rcbs: 99, nanos: 1 },
+            backend_counter: 99,
         };
-        assert!(matches!(
-            wave.arrive(&lease, too_early),
-            Err(Refusal::InexactQuantum { .. })
-        ));
-        let exact = Endpoint {
-            kind: EndpointKind::Quantum,
-            progress: ComputeProgress {
-                rcbs: 100,
-                nanos: 2,
+        refuses_without_change(
+            &mut wave,
+            Refusal::InexactQuantum {
+                segment: lease.member.segment,
+                rcbs: 99,
+                budget: 100,
             },
+            |wave| wave.arrive(&lease, too_early),
+        );
+        let exact = EndpointObservation {
+            kind: EndpointKind::Quantum,
+            backend_counter: 100,
         };
         wave.arrive(&lease, exact).unwrap();
         wave.publish_compute().unwrap();
@@ -1268,5 +1394,219 @@ mod tests {
             LogicalTime::from_nanos(u64::MAX - 50)
         );
         assert_eq!(wave.publish_compute(), Err(Refusal::ClockOverflow));
+    }
+
+    #[test]
+    fn frozen_histories_and_counter_origins_follow_segments_at_every_width() {
+        use crate::time::RcbTimeMultiplier;
+
+        let members = vec![member(8), member(3), member(12), member(5)];
+        let mut ancestor = DetTime::zero().with_multiplier(0.15);
+        ancestor.add_rcbs_with_multiplier(17, RcbTimeMultiplier::from_f64(0.7));
+        ancestor.add_syscall_with_cost(71);
+        ancestor.add_rdtsc();
+        let clocks: Vec<_> = members
+            .iter()
+            .enumerate()
+            .map(|(index, member)| {
+                let mut clock = ancestor.clone_for_child();
+                clock.add_rcbs(index as u64);
+                (
+                    member.segment,
+                    FrozenClock {
+                        clock,
+                        accounting: if index % 2 == 0 {
+                            RcbAccounting::Uniform
+                        } else {
+                            RcbAccounting::Weighted(RcbTimeMultiplier::from_f64(1.3))
+                        },
+                        // A child's backend starts at zero despite inherited RCBs.
+                        backend_counter_origin: index as u64 * 101,
+                    },
+                )
+            })
+            .collect();
+        let expected: Vec<_> = clocks
+            .iter()
+            .enumerate()
+            .map(|(index, (segment, clock))| {
+                (
+                    *segment,
+                    clock
+                        .clock
+                        .checked_rcb_advance(1 + index as u64, clock.accounting)
+                        .unwrap(),
+                )
+            })
+            .collect();
+        for physical_width in [1, 2, 4] {
+            for reverse in [false, true] {
+                // Clock observation order is deliberately different from the
+                // frozen membership; association uses the exact SegmentId.
+                let mut reordered = clocks.clone();
+                reordered.reverse();
+                let mut wave = ClosedWave::build(
+                    WaveId(1),
+                    members.clone(),
+                    reordered,
+                    LogicalTime::from_nanos(1_003),
+                    &[],
+                )
+                .unwrap();
+                let mut finished = 0;
+                while finished < members.len() {
+                    let mut grants = wave.grant_compute(width(physical_width)).unwrap();
+                    if reverse {
+                        grants.reverse();
+                    }
+                    for lease in grants {
+                        let index = lease.ordinal;
+                        wave.arrive(
+                            &lease,
+                            EndpointObservation {
+                                kind: EndpointKind::Syscall,
+                                backend_counter: clocks[index].1.backend_counter_origin
+                                    + 1
+                                    + index as u64,
+                            },
+                        )
+                        .unwrap();
+                        finished += 1;
+                        assert_eq!(wave.committed_time(), LogicalTime::from_nanos(1_003));
+                    }
+                }
+                let commit = wave.publish_compute().unwrap();
+                assert_eq!(commit.clocks, expected);
+                assert_eq!(
+                    commit.time.as_nanos(),
+                    1_003
+                        + expected
+                            .iter()
+                            .map(|(_, advance)| advance.nanos())
+                            .sum::<u64>()
+                );
+                assert_eq!(
+                    commit
+                        .contributions
+                        .iter()
+                        .map(|(_, progress)| progress.rcbs())
+                        .collect::<Vec<_>>(),
+                    vec![1, 2, 3, 4]
+                );
+                assert!(matches!(
+                    wave.publish_compute(),
+                    Err(Refusal::WrongPhase { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn counter_regression_and_local_clock_exhaustion_preserve_unstaged_custody() {
+        let selected = member(1);
+        let mut clock = FrozenClock {
+            clock: DetTime::zero().with_multiplier(1e18),
+            accounting: RcbAccounting::Uniform,
+            backend_counter_origin: 31,
+        };
+        // Capture itself is representable; advancing two RCBs is not.
+        let mut wave = ClosedWave::build(
+            WaveId(1),
+            vec![selected],
+            vec![(selected.segment, clock.clone())],
+            LogicalTime::ZERO,
+            &[],
+        )
+        .unwrap();
+        let lease = wave.grant_compute(width(1)).unwrap().remove(0);
+        refuses_without_change(
+            &mut wave,
+            Refusal::CounterRegression {
+                segment: selected.segment,
+                origin: 31,
+                observed: 30,
+            },
+            |wave| {
+                wave.arrive(
+                    &lease,
+                    EndpointObservation {
+                        kind: EndpointKind::Syscall,
+                        backend_counter: 30,
+                    },
+                )
+            },
+        );
+        refuses_without_change(
+            &mut wave,
+            Refusal::ClockProgress {
+                segment: selected.segment,
+                error: RcbProgressError::ProjectionOverflow,
+            },
+            |wave| {
+                wave.arrive(
+                    &lease,
+                    EndpointObservation {
+                        kind: EndpointKind::Syscall,
+                        backend_counter: 33,
+                    },
+                )
+            },
+        );
+        wave.arrive(
+            &lease,
+            EndpointObservation {
+                kind: EndpointKind::Syscall,
+                backend_counter: 31,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            wave.publish_compute().unwrap().contributions[0].1.nanos(),
+            0
+        );
+
+        let mut stale = selected.segment;
+        stale.sequence += 1;
+        assert_eq!(
+            ClosedWave::build(
+                WaveId(1),
+                vec![selected],
+                vec![(stale, clock.clone())],
+                LogicalTime::ZERO,
+                &[]
+            ),
+            Err(Refusal::MissingClock(selected.segment))
+        );
+        assert_eq!(
+            ClosedWave::build(
+                WaveId(1),
+                vec![selected],
+                vec![
+                    (selected.segment, clock.clone()),
+                    (selected.segment, clock.clone())
+                ],
+                LogicalTime::ZERO,
+                &[]
+            ),
+            Err(Refusal::DuplicateClock(selected.segment))
+        );
+        clock.accounting = RcbAccounting::Disabled;
+        assert_eq!(
+            ClosedWave::build(
+                WaveId(1),
+                vec![selected],
+                vec![(selected.segment, clock)],
+                LogicalTime::ZERO,
+                &[]
+            ),
+            Err(Refusal::ClockProgress {
+                segment: selected.segment,
+                error: RcbProgressError::DisabledAccounting
+            })
+        );
+        assert_eq!(
+            ClosedWave::build(WaveId(1), vec![selected], vec![], LogicalTime::ZERO, &[]),
+            Err(Refusal::MissingClock(selected.segment))
+        );
     }
 }
