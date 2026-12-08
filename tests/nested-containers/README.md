@@ -79,6 +79,20 @@ Every Hermit run goes through `$SAFEHERMIT` (default `safehermit` on PATH).
   moved S2's output times. Equal options hold that input fixed across the
   scripts. Hermit itself should not show the launcher's cgroup to the guest;
   that is an open defect, not a pin it can rely on.
+- The working directory: every run starts from `/` (the scripts make their
+  paths absolute and `cd /` before safehermit). The guest inherits Hermit's
+  working directory, and its length changes how much work the guest's shell
+  does at start-up. Measured on S1: started from one directory, 32 of 32
+  runs gave image `13dd1920...`; started from another, 9 of 9 gave
+  `2a242230...`, with the first step already 930 ns later.
+- Signal dispositions: as safehermit's transient unit leaves them. The guest
+  starts with `SigIgn: 0000000180300000`: SIGTTIN and SIGTTOU, which Hermit
+  sets, and signals 32 and 33, which the unit leaves ignored. The value was
+  identical whether the script ran plain, under `env --default-signal`, or
+  under `nohup`, so the scripts' own dispositions do not reach the guest
+  through safehermit. Hermit passes inherited dispositions through on
+  purpose (`nohup hermit run prog` keeps SIGHUP ignored), so they are a
+  launch input and must be declared, not reset.
 
 ## Results measured at hermit 7224039f, reverie d2010d5 (devbig449)
 

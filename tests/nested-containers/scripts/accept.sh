@@ -9,6 +9,8 @@
 set -u
 S2_ENV=()
 BIN=$1; WHICH=$2; OUT=$3; BACKEND=${4:-ptrace}
+# Absolute paths, so every run can start from / (the guest inherits Hermit's working directory: a declared input).
+BIN=$(realpath "$BIN"); mkdir -p "$OUT"; OUT=$(realpath "$OUT"); [ -z "${S2_IMAGE:-}" ] || S2_IMAGE=$(realpath "$S2_IMAGE")
 TOP=${NC_TOP:-$(cd "$(dirname "$0")/.." && pwd)}
 SAFE=${SAFEHERMIT:-safehermit}
 export TMPDIR=${TMPDIR:-$TOP/tmp}; mkdir -p "$TMPDIR"
@@ -30,8 +32,8 @@ COMMON=(run --strict --epoch=2026-11-04T21:23:39Z --base-env=minimal --bind $TOP
 run() { # run NAME EXTRA...
   local name=$1; shift
   local t0=$(date +%s)
-  "$SAFE" --sh-deadline 5400 --sh-resource-report "$OUT/$name.resources" --sh-memory-max-bytes 68719476736 --sh-tasks-max 8192 --sh-cpu-cores 8 --sh-cpu-timeout 18000 "$BIN" "${BACKEND_ARGS[@]}" "${COMMON[@]}" "${S2_ENV[@]}" "$@" \
-    -- "$SCRIPT" /tmp/w/work ${S2_IMAGE:-} < /dev/null 2>&1 | cat > "$OUT/$name.out"
+  ( cd / && exec "$SAFE" --sh-deadline 5400 --sh-resource-report "$OUT/$name.resources" --sh-memory-max-bytes 68719476736 --sh-tasks-max 8192 --sh-cpu-cores 8 --sh-cpu-timeout 18000 "$BIN" "${BACKEND_ARGS[@]}" "${COMMON[@]}" "${S2_ENV[@]}" "$@" \
+    -- "$SCRIPT" /tmp/w/work ${S2_IMAGE:-} ) < /dev/null 2>&1 | cat > "$OUT/$name.out"
   local rc=${PIPESTATUS[0]}
   echo "$name rc=$rc wall_s=$(( $(date +%s) - t0 )) $(uptime | sed 's/.*load/load/')" >> "$OUT/meta.txt"
   return $rc
