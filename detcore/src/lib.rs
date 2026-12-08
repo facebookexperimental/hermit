@@ -740,6 +740,17 @@ pub fn is_deterministically_refused_syscall(sysno: Sysno) -> bool {
     syscall_classification::is_deterministically_refused_syscall(sysno)
 }
 
+/// Returns whether Detcore answers `sysno` from state it keeps itself rather
+/// than from the kernel (the UTS namespace's host and domain names). A
+/// backend that executes a guest syscall outside `handle_syscall_event`
+/// cannot reach that state, so it must fail closed for these, whatever the
+/// policy: the only consumer is the DBT copied pre-exec child policy, as for
+/// [`is_deterministically_refused_syscall`]. The ptrace and KVM backends
+/// deliver them to `handle_syscall_event`.
+pub fn is_detcore_kept_state_syscall(sysno: Sysno) -> bool {
+    syscall_classification::is_detcore_kept_state_syscall(sysno)
+}
+
 /// Returns whether `sysno` is refused by the default fail-closed policy but
 /// forwarded under the explicit compatibility opt-out. The legacy
 /// `strict_only` name is retained for API compatibility.
@@ -8085,7 +8096,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // (`syscalls::unshare_namespaces`). Untyped (Syscall::Other)
                 // in the pinned Reverie.
                 SyscallClassification::Determinized
-                    if matches!(call.number(), Sysno::sethostname | Sysno::setdomainname) =>
+                    if syscall_classification::is_detcore_kept_state_syscall(call.number()) =>
                 {
                     self.handle_set_uts_name(guest, call).await
                 }
