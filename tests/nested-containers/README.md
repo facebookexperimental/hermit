@@ -74,8 +74,11 @@ Every Hermit run goes through `$SAFEHERMIT` (default `safehermit` on PATH).
   CPU probe values, whose length varies per run), that size reached the guest:
   podman read 2595 bytes in one run and 2596 in another. The scripts therefore
   pipe the guest's output through `cat` into the result file, and take the exit
-  status from `PIPESTATUS[0]`. This holds an input fixed; it relaxes nothing in
-  Hermit.
+  status from `PIPESTATUS[0]`. This pin AVOIDS a real Hermit defect rather
+  than declaring a legitimate input: the host size of an inherited
+  regular-file stdio reaching the guest through `fstat` is against Hermit's
+  own stdio contract. Filed as bead dh-1g4sn8; the pin stays only until
+  that is fixed.
 - safehermit's resource options: `fresh-tally.sh` uses the same ones as
   `accept.sh` (`--sh-cpu-cores 8` and the memory, task and CPU-time bounds). A
   cgroup2 filesystem the guest mounts shows the launcher's cgroup limits, and
@@ -83,7 +86,7 @@ Every Hermit run goes through `$SAFEHERMIT` (default `safehermit` on PATH).
   under a plain launch against `800000 100000` under `--sh-cpu-cores 8`, which
   moved S2's output times. Equal options hold that input fixed across the
   scripts. Hermit itself should not show the launcher's cgroup to the guest;
-  that is an open defect, not a pin it can rely on.
+  that is an open defect, filed as bead dh-h8nceo, not a pin it can rely on.
 - The working directory: every run starts from `/` (the scripts make their
   paths absolute and `cd /` before safehermit). The guest inherits Hermit's
   working directory, and its length changes how much work the guest's shell
