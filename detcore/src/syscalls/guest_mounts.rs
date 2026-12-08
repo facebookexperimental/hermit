@@ -762,7 +762,22 @@ impl<T: RecordOrReplay> Detcore<T> {
             Err(failure) => return failure.before_perform(),
         };
         match crate::tool_global::guest_mounts(guest, MountRpc::Prepare { kernel_ns }).await {
-            MountReply::Prepared { needs_seed: false } => {}
+            MountReply::Prepared { needs_seed: false } => {
+                // A reading before the call, outside any transition: the
+                // host may have detached hidden mounts since the last one
+                // (a removed mount point detaches its mounts everywhere).
+                let table = match self.read_table(guest, scratch).await {
+                    Ok(table) => table,
+                    Err(failure) => return failure.before_perform(),
+                };
+                match crate::tool_global::guest_mounts(guest, MountRpc::Reconcile { table }).await {
+                    MountReply::Seeded => {}
+                    MountReply::Diverged { detail } => {
+                        return Transition::Diverged("reconcile", detail);
+                    }
+                    other => return Transition::Diverged("reconcile", format!("{other:?}")),
+                }
+            }
             MountReply::Prepared { needs_seed: true } => {
                 let table = match self.read_table(guest, scratch).await {
                     Ok(table) => table,
