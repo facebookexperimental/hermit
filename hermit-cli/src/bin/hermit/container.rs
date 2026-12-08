@@ -659,6 +659,73 @@ impl EtcStage {
     }
 }
 
+impl Drop for EtcStage {
+    /// The stage keeps each mirrored directory's host mode, because the guest
+    /// stats them through its `/etc`, and a read-only one (a read-only host
+    /// `/etc`, or a read-only directory on a host-submount path) leaves its
+    /// owner unable to unlink the entries inside it. `TempDir`'s own removal
+    /// then fails, ignores the error and leaks the tree into the temp
+    /// directory (https://github.com/facebookexperimental/hermit/issues/584).
+    /// So give the owner its access back first, then remove the tree here and
+    /// report, by path, a removal that still fails. [`frozen_etc_stage`]
+    /// builds this guard before it stages anything, so a failed setup is
+    /// removed the same way.
+    fn drop(&mut self) {
+        let root = self._dir.path();
+        if let Ok(root) = CString::new(root.as_os_str().as_bytes()) {
+            restore_owner_access(libc::AT_FDCWD, &root);
+        }
+        if let Err(error) = fs::remove_dir_all(root) {
+            tracing::warn!(
+                "Failed to remove the staged guest /etc at {}: {error}",
+                root.display()
+            );
+        }
+    }
+}
+
+/// Add owner read, write and search to the directory `name` (relative to the
+/// directory descriptor `parent`) and to every directory below it, each
+/// before it is listed, so one its owner could neither list nor search opens
+/// up too. Each directory is opened `O_PATH | O_DIRECTORY | O_NOFOLLOW`
+/// relative to its parent's descriptor and changed through its own
+/// descriptor, so a symbolic link is never followed or changed, even one that
+/// replaces a directory during the walk. Errors are left to the removal that
+/// follows, which reports them.
+fn restore_owner_access(parent: libc::c_int, name: &std::ffi::CStr) {
+    // SAFETY: a plain `openat`; a returned descriptor is owned just below.
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return;
+    }
+    // SAFETY: `openat` returned a new owned descriptor above.
+    let dir = unsafe { File::from_raw_fd(fd) };
+    let Ok(metadata) = dir.metadata() else {
+        return;
+    };
+    // `fchmod` refuses an `O_PATH` descriptor; its `/proc/self/fd` link names
+    // exactly the directory opened above.
+    let by_fd = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let _ = fs::set_permissions(
+        &by_fd,
+        fs::Permissions::from_mode((metadata.mode() & 0o7777) | 0o700),
+    );
+    let Ok(entries) = fs::read_dir(&by_fd) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Ok(child) = CString::new(entry.file_name().as_bytes()) {
+            restore_owner_access(dir.as_raw_fd(), &child);
+        }
+    }
+}
+
 pub(super) struct IdentityGuard {
     _etc_stage: Option<EtcStage>,
     ld_so_cache_origin: Option<HostInputSnapshot>,
@@ -1765,12 +1832,31 @@ fn frozen_etc_stage(
     group: Option<(&[u8], &[u8])>,
     cache: Option<(&CapturedLdSoCache, &[u8])>,
 ) -> Result<Option<FrozenEtcStage>, Error> {
+    frozen_etc_stage_in(&tempfile::env::temp_dir(), etc, group, cache)
+}
+
+/// [`frozen_etc_stage`], creating its private temp directory in `temp`.
+fn frozen_etc_stage_in(
+    temp: &Path,
+    etc: &Path,
+    group: Option<(&[u8], &[u8])>,
+    cache: Option<(&CapturedLdSoCache, &[u8])>,
+) -> Result<Option<FrozenEtcStage>, Error> {
     if group.is_none() && cache.is_none() {
         return Ok(None);
     }
     require_guest_etc_stage(etc)?;
-    let dir = tempfile::TempDir::new().context("Failed to create the private staged guest /etc")?;
-    let stage = dir.path().join("etc");
+    let dir = tempfile::TempDir::new_in(temp)
+        .context("Failed to create the private staged guest /etc")?;
+    // The guard owns the stage from here on, so every return below -- an
+    // error after a read-only mode is applied included -- removes the stage
+    // through its Drop. The frozen files are recorded once they are staged.
+    let mut guard = EtcStage {
+        stage: dir.path().join("etc"),
+        _dir: dir,
+        _frozen: Vec::new(),
+    };
+    let stage = guard.stage.clone();
     fs::create_dir(&stage).context("Failed to create the staged guest /etc")?;
     // The staged root keeps the host `/etc` mode, so the guest's `/etc`
     // directory stats as the host's does rather than as a temp directory.
@@ -1815,13 +1901,10 @@ fn frozen_etc_stage(
         roots.push(MountInfoRootSource::new(file, guest, root)?);
         mounts.push(PlannedMount::hermit(Mount::bind(file, guest).readonly()));
     }
+    guard._frozen = frozen.iter().map(|(file, _, _)| file.clone()).collect();
     Ok(Some(FrozenEtcStage {
         mounts,
-        stage: EtcStage {
-            _dir: dir,
-            stage,
-            _frozen: frozen.iter().map(|(file, _, _)| file.clone()).collect(),
-        },
+        stage: guard,
         roots,
     }))
 }
@@ -8588,6 +8671,353 @@ mod tests {
                 true
             ),
             "(first read, read after the host rename, frozen write errno, saw the go signal)"
+        );
+    }
+
+    // The staged /etc keeps host directory modes, and a read-only one must not
+    // stop its removal: not when the guard drops, and not when setup fails
+    // after a read-only directory is staged. Without the guard's own cleanup,
+    // TempDir's removal fails inside such a directory, ignores the error and
+    // leaks the whole stage into the temp directory. Root ignores directory
+    // modes, so the leak exists only for a non-root owner: each such test
+    // first checks that precondition and says by name when it cannot be
+    // exercised. A leaked tree is removed by the test itself before it fails,
+    // so no run leaves one.
+    fn etc_stage_leaked(root: PathBuf) -> Option<PathBuf> {
+        fn grant_owner(path: &Path) {
+            if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+                    grant_owner(&entry.path());
+                }
+            }
+        }
+        if !root.exists() {
+            return None;
+        }
+        grant_owner(&root);
+        let _ = fs::remove_dir_all(&root);
+        Some(root)
+    }
+
+    /// Whether this process is refused unlinking an entry inside its own
+    /// read-only directory, which the leak needs. When it is not (root, or
+    /// CAP_DAC_OVERRIDE), say so naming `test`, which then shows nothing.
+    fn owner_is_refused_by_read_only_directories(test: &str) -> bool {
+        let probe = tempfile::tempdir().unwrap();
+        let dir = probe.path().join("read-only");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("entry"), b"").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let refused = fs::remove_file(dir.join("entry"))
+            .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        if !refused {
+            eprintln!(
+                "NOT EXERCISED: {test}: this process may unlink inside a read-only \
+                 directory (root or CAP_DAC_OVERRIDE), so the staged /etc cannot leak here"
+            );
+        }
+        refused
+    }
+
+    // (a) Through the real builder: the staged root takes the host /etc mode,
+    // here 0555, and holds the frozen file and a mirrored entry.
+    #[test]
+    fn etc_stage_drop_removes_a_read_only_root() {
+        if !owner_is_refused_by_read_only_directories("etc_stage_drop_removes_a_read_only_root") {
+            return;
+        }
+        let sandbox = tempfile::tempdir().unwrap();
+        let etc = sandbox.path().join("etc");
+        fs::create_dir(&etc).unwrap();
+        fs::write(etc.join("hosts"), b"HOSTS").unwrap();
+        fs::set_permissions(&etc, fs::Permissions::from_mode(0o555)).unwrap();
+        let built = frozen_etc_stage(
+            &etc,
+            Some((b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT)),
+            None,
+        );
+        fs::set_permissions(&etc, fs::Permissions::from_mode(0o755)).unwrap();
+        let staged = built
+            .unwrap()
+            .expect("a frozen group builds a staged /etc")
+            .stage;
+        assert_eq!(fs::metadata(&staged.stage).unwrap().mode() & 0o777, 0o555);
+        let root = staged._dir.path().to_path_buf();
+        drop(staged);
+        let leaked = etc_stage_leaked(root);
+        assert!(
+            leaked.is_none(),
+            "the staged /etc outlived its guard: {leaked:?}"
+        );
+    }
+
+    // (b) A nested read-only directory, as a host submount path is mirrored
+    // entry by entry with its host mode.
+    #[test]
+    fn etc_stage_drop_removes_a_nested_read_only_directory() {
+        if !owner_is_refused_by_read_only_directories(
+            "etc_stage_drop_removes_a_nested_read_only_directory",
+        ) {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let stage = dir.path().join("etc");
+        let deep = stage.join("pki/ca-trust/extracted/pem/directory-hash");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("cert.pem"), b"CERT").unwrap();
+        fs::set_permissions(&deep, fs::Permissions::from_mode(0o555)).unwrap();
+        let root = dir.path().to_path_buf();
+        drop(EtcStage {
+            _dir: dir,
+            stage,
+            _frozen: Vec::new(),
+        });
+        let leaked = etc_stage_leaked(root);
+        assert!(
+            leaked.is_none(),
+            "the staged /etc outlived its guard: {leaked:?}"
+        );
+    }
+
+    // (c) A setup error after a read-only directory is staged. A 0444 host
+    // /etc can be listed but not searched, so staging it succeeds and the
+    // staged root takes its mode; pinning the frozen group file inside that
+    // root then needs search permission and fails. The failed setup must not
+    // leave its stage behind.
+    #[test]
+    fn etc_stage_setup_error_removes_a_read_only_stage() {
+        if !owner_is_refused_by_read_only_directories(
+            "etc_stage_setup_error_removes_a_read_only_stage",
+        ) {
+            return;
+        }
+        let sandbox = tempfile::tempdir().unwrap();
+        let etc = sandbox.path().join("etc");
+        fs::create_dir(&etc).unwrap();
+        fs::write(etc.join("hosts"), b"HOSTS").unwrap();
+        let temp = sandbox.path().join("tmp");
+        fs::create_dir(&temp).unwrap();
+        fs::set_permissions(&etc, fs::Permissions::from_mode(0o444)).unwrap();
+        let built = frozen_etc_stage_in(
+            &temp,
+            &etc,
+            Some((b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT)),
+            None,
+        );
+        fs::set_permissions(&etc, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            built.is_err(),
+            "pinning a frozen file inside a 0444 staged root must fail"
+        );
+        let leaked: Vec<PathBuf> = fs::read_dir(&temp)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| etc_stage_leaked(entry.path()))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "the failed setup left its staged /etc behind: {leaked:?}"
+        );
+    }
+
+    // (d) Directories their owner can neither list nor search (0000), one
+    // inside the other: each must be opened up before it is listed, or the
+    // inner one is never reached.
+    #[test]
+    fn etc_stage_drop_removes_nested_unlistable_directories() {
+        if !owner_is_refused_by_read_only_directories(
+            "etc_stage_drop_removes_nested_unlistable_directories",
+        ) {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let stage = dir.path().join("etc");
+        let outer = stage.join("outer");
+        let inner = outer.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("entry"), b"ENTRY").unwrap();
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o000)).unwrap();
+        let root = dir.path().to_path_buf();
+        drop(EtcStage {
+            _dir: dir,
+            stage,
+            _frozen: Vec::new(),
+        });
+        let leaked = etc_stage_leaked(root);
+        assert!(
+            leaked.is_none(),
+            "the staged /etc outlived its guard: {leaked:?}"
+        );
+    }
+
+    // (e) A symbolic link in the stage to a directory outside it is removed
+    // as a link: the walk never follows it, so that directory keeps its mode.
+    #[test]
+    fn etc_stage_drop_leaves_a_linked_directory_alone() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o555)).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let stage = dir.path().join("etc");
+        fs::create_dir(&stage).unwrap();
+        std::os::unix::fs::symlink(&target, stage.join("link")).unwrap();
+        let root = dir.path().to_path_buf();
+        drop(EtcStage {
+            _dir: dir,
+            stage,
+            _frozen: Vec::new(),
+        });
+        let target_mode = fs::metadata(&target).unwrap().mode() & 0o7777;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let leaked = etc_stage_leaked(root);
+        assert!(
+            leaked.is_none(),
+            "the staged /etc outlived its guard: {leaked:?}"
+        );
+        assert_eq!(
+            target_mode, 0o555,
+            "removing the stage changed a directory outside it through a link"
+        );
+    }
+
+    /// A host `/etc` under `root` holding read-only directories at two
+    /// depths, which the full copy (`mirror_etc_dir`) stages with their host
+    /// modes: `read-only` (0555) holding `inner` (0500), and `sealed` (0500),
+    /// each holding a file. Returns the `/etc` and its read-only directories
+    /// with their modes, still owner-writable: [`set_fixture_modes`] applies
+    /// the modes and gives them back.
+    fn read_only_etc_fixture(root: &Path) -> (PathBuf, [(PathBuf, u32); 3]) {
+        let etc = root.join("etc");
+        let read_only = etc.join("read-only");
+        let inner = read_only.join("inner");
+        let sealed = etc.join("sealed");
+        fs::create_dir_all(&inner).unwrap();
+        fs::create_dir(&sealed).unwrap();
+        fs::write(etc.join("hosts"), b"HOSTS").unwrap();
+        fs::write(read_only.join("a.conf"), b"A").unwrap();
+        fs::write(inner.join("b.conf"), b"B").unwrap();
+        fs::write(sealed.join("c.conf"), b"C").unwrap();
+        (etc, [(inner, 0o500), (read_only, 0o555), (sealed, 0o500)])
+    }
+
+    /// Apply the fixture's read-only modes, or (`applied` false) give its
+    /// owner write access back so that its sandbox can be removed.
+    fn set_fixture_modes(dirs: &[(PathBuf, u32)], applied: bool) {
+        for (dir, mode) in dirs {
+            let mode = if applied { *mode } else { 0o755 };
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    // (f) Through the real builder, the full copy of every directory Hermit
+    // can list (`mirror_etc_dir`, 79c9bca1): read-only host directories
+    // inside /etc are staged with their host modes, so the stage holds
+    // read-only directories at two depths, and the guard's drop at the end of
+    // a run still removes all of it.
+    #[test]
+    fn etc_stage_drop_removes_read_only_directories_inside_the_full_copy() {
+        if !owner_is_refused_by_read_only_directories(
+            "etc_stage_drop_removes_read_only_directories_inside_the_full_copy",
+        ) {
+            return;
+        }
+        let sandbox = tempfile::tempdir().unwrap();
+        let (etc, dirs) = read_only_etc_fixture(sandbox.path());
+        set_fixture_modes(&dirs, true);
+        let built = frozen_etc_stage(
+            &etc,
+            Some((b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT)),
+            None,
+        );
+        set_fixture_modes(&dirs, false);
+        let staged = built
+            .unwrap()
+            .expect("a frozen group builds a staged /etc")
+            .stage;
+        let mode =
+            |relative: &str| fs::metadata(staged.stage.join(relative)).unwrap().mode() & 0o777;
+        assert_eq!(
+            (mode("read-only"), mode("read-only/inner"), mode("sealed")),
+            (0o555, 0o500, 0o500),
+            "the copy keeps each host directory's mode"
+        );
+        assert_eq!(
+            fs::read(staged.stage.join("read-only/inner/b.conf")).unwrap(),
+            b"B",
+            "the copy holds the files below the read-only directories"
+        );
+        let root = staged._dir.path().to_path_buf();
+        drop(staged);
+        let leaked = etc_stage_leaked(root);
+        assert!(
+            leaked.is_none(),
+            "the staged /etc outlived its guard: {leaked:?}"
+        );
+    }
+
+    // (g) A setup error after the full copy staged read-only directories. The
+    // stage's temp directory is about 1500 bytes deeper than the host
+    // fixture, and `z-deep`, sorted after the read-only directories, is a
+    // chain of directories whose host paths stay below PATH_MAX while their
+    // staged paths do not: copying it fails (ENAMETOOLONG) once the read-only
+    // directories are staged with their host modes, and staging refuses by
+    // name. The failed setup must not leave its stage behind.
+    #[test]
+    fn etc_stage_setup_error_removes_read_only_directories_inside_the_full_copy() {
+        if !owner_is_refused_by_read_only_directories(
+            "etc_stage_setup_error_removes_read_only_directories_inside_the_full_copy",
+        ) {
+            return;
+        }
+        const PATH_MAX: usize = libc::PATH_MAX as usize;
+        let sandbox = tempfile::tempdir().unwrap();
+        let (etc, dirs) = read_only_etc_fixture(sandbox.path());
+        let component = "d".repeat(250);
+        let mut temp = sandbox.path().join("tmp");
+        for _ in 0..6 {
+            temp.push(&component);
+        }
+        fs::create_dir_all(&temp).unwrap();
+        let mut deep = etc.join("z-deep");
+        while deep.as_os_str().len() + component.len() + 1 < PATH_MAX - 100 {
+            deep.push(&component);
+        }
+        fs::create_dir_all(&deep).unwrap();
+        // `temp/.tmpXXXXXX/etc` followed by the chain's path inside `etc`.
+        let staged_len = temp.as_os_str().len()
+            + "/.tmpXXXXXX/etc".len()
+            + (deep.as_os_str().len() - etc.as_os_str().len());
+        assert!(
+            staged_len > PATH_MAX,
+            "the chain's staged path ({staged_len} bytes) must exceed PATH_MAX"
+        );
+        set_fixture_modes(&dirs, true);
+        let built = frozen_etc_stage_in(
+            &temp,
+            &etc,
+            Some((b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT)),
+            None,
+        );
+        set_fixture_modes(&dirs, false);
+        let error = built
+            .err()
+            .expect("staging a path longer than PATH_MAX must fail");
+        assert!(
+            format!("{error:#}").contains("z-deep"),
+            "the refusal names the entry it could not stage: {error:#}"
+        );
+        let leaked: Vec<PathBuf> = fs::read_dir(&temp)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| etc_stage_leaked(entry.path()))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "the failed setup left its staged /etc behind: {leaked:?}"
         );
     }
 
