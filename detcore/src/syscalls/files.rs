@@ -12290,7 +12290,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         &self,
         guest: &mut G,
         fd: RawFd,
-    ) -> Result<Option<Vec<u8>>, Errno> {
+    ) -> Result<Option<Vec<u8>>, Error> {
         let (rendering, task) = guest.thread_state().with_detfd(fd, |detfd| {
             (
                 detfd.procfs_mount_table_rendering(),
@@ -12303,13 +12303,22 @@ impl<T: RecordOrReplay> Detcore<T> {
         let task = task.map_or(guest.thread_state().dettid, |task| {
             crate::types::DetTid::from_raw(task.thread.unwrap_or(task.process))
         });
-        Ok(self
+        match self
             .modeled_mount_table(
                 guest,
                 task,
                 rendering == crate::procfs::MountTableRendering::Mounts,
             )
-            .await)
+            .await
+        {
+            Ok(table) => Ok(table),
+            // The model holds the task's namespace but cannot place its root:
+            // refused by name through the unsupported-operation policy, as a
+            // rendered `smaps` it cannot describe is (`refuse_address_space_file`).
+            Err(reason) => Err(self
+                .refuse_address_space_file(guest, format!("its mount table: {reason}"))
+                .await),
+        }
     }
 
     /// The runtime of `thread`, its user plus system time, where it is the
