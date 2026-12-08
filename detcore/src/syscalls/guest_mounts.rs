@@ -332,31 +332,6 @@ impl<T: RecordOrReplay> Detcore<T> {
                 "statmount reported no mount namespace ID".to_owned(),
             ));
         }
-        // DEBUG(d1): dump each read-back when asked, for divergence triage.
-        if let Some(dir) = std::env::var_os("HERMIT_D1_DUMP_TABLES") {
-            use std::io::Write;
-            static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let path = std::path::Path::new(&dir).join(format!("table-{n:03}-ns{ns_id}.txt"));
-            if let Ok(mut file) = std::fs::File::create(path) {
-                for m in &mounts {
-                    let _ = writeln!(
-                        file,
-                        "{} {} {} {} {} prop={:#x} peer={} master={} attr={:#x} root={}",
-                        m.unique_id,
-                        m.parent_unique_id,
-                        String::from_utf8_lossy(&m.mount_point),
-                        String::from_utf8_lossy(&m.fs_type),
-                        m.classic_id,
-                        m.propagation,
-                        m.peer_group,
-                        m.master,
-                        m.mnt_attr,
-                        String::from_utf8_lossy(&m.root)
-                    );
-                }
-            }
-        }
         Ok(KernelTable { ns_id, mounts })
     }
 
