@@ -337,16 +337,13 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Result<i64, Error> {
         let (sysno, args) = call.into_parts();
         let domain = sysno == Sysno::setdomainname;
-        let result = self.passthrough(guest, call).await;
-        if result.is_err() {
-            return result;
-        }
+        let result = self.passthrough(guest, call).await?;
         // The kernel copied exactly `len` bytes, at most `__NEW_UTS_LEN`
         // (64), from the guest's buffer before it succeeded.
-        let len = args.arg1 as usize;
+        let len = args.arg1;
         let mut name = vec![0u8; len];
         if len > 0 {
-            let address = Addr::<u8>::from_raw(args.arg0 as usize).ok_or(Errno::EFAULT)?;
+            let address = Addr::<u8>::from_raw(args.arg0).ok_or(Errno::EFAULT)?;
             guest.memory().read_exact(address, &mut name)?;
         }
         let dettid = guest.thread_state().dettid;
@@ -361,6 +358,6 @@ impl<T: RecordOrReplay> Detcore<T> {
                 String::from_utf8_lossy(&name)
             );
         }
-        result
+        Ok(result)
     }
 }

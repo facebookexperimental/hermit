@@ -2455,6 +2455,26 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         clone_family: syscalls::family::CloneFamily,
     ) -> Result<i64, Error> {
+        // After this task's unshare(CLONE_NEWPID) its children go to a PID
+        // namespace that is not its own: Linux refuses a thread there
+        // (`copy_process`: CLONE_THREAD with `pid_ns_for_children` not the
+        // active namespace) and a further new namespace (`copy_pid_ns`), both
+        // with EINVAL before it creates anything, and before it looks at a
+        // clone3's `set_tid` (`alloc_pid`) (`scheduler::other_namespaces`). A
+        // clone3 whose flags cannot be read is left to the checks below.
+        if guest.thread_state().pid_for_children_unshared {
+            let flags = match &clone_family {
+                syscalls::family::CloneFamily::Clone3(clone) => {
+                    clone3_field(&guest.memory(), clone, 0).map(CloneFlags::from_bits_truncate)
+                }
+                _ => Some(clone_family.flags(&guest.memory())),
+            };
+            if flags.is_some_and(|flags| {
+                flags.intersects(CloneFlags::CLONE_THREAD | CloneFlags::CLONE_NEWPID)
+            }) {
+                return Err(Errno::EINVAL.into());
+            }
+        }
         if let syscalls::family::CloneFamily::Clone3(clone) = &clone_family
             && let Some(refusal) = self.clone3_set_tid_refusal(guest, clone).await
         {
@@ -2497,17 +2517,6 @@ impl<T: RecordOrReplay> Detcore<T> {
                 clone_family.child_tid(&guest.memory()),
             ),
         };
-        // After this task's unshare(CLONE_NEWPID) its children go to a PID
-        // namespace that is not its own: Linux refuses a thread there
-        // (`copy_process`: CLONE_THREAD with `pid_ns_for_children` not the
-        // active namespace) and a further new namespace (`copy_pid_ns`), both
-        // with EINVAL, before it creates anything
-        // (`scheduler::other_namespaces`).
-        if guest.thread_state().pid_for_children_unshared
-            && flags.intersects(CloneFlags::CLONE_THREAD | CloneFlags::CLONE_NEWPID)
-        {
-            return Err(Errno::EINVAL.into());
-        }
         let ctid = child_tid_clear_address(flags, child_tid);
         // Without sequentialized threads a sibling can run while this call
         // does, and rewrite the clone's arguments after they are read here or

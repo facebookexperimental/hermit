@@ -407,6 +407,16 @@ impl OtherNamespaces {
         }
     }
 
+    /// A successful exec by the non-leader thread `former` gave it its
+    /// process's number `current` (Linux's `de_thread`): its namespaces go
+    /// with it, as the task keeps its `nsproxy`, and the old leader's are
+    /// gone with the old leader.
+    pub fn transfer(&mut self, former: DetTid, current: DetTid) {
+        let namespaces = self.of(former);
+        self.tasks.remove(&former);
+        self.set(current, namespaces);
+    }
+
     /// `task` set its UTS namespace's host name (`domain` false) or domain
     /// name to `name`. Returns the namespace's number.
     pub fn set_uts_name(&mut self, task: DetTid, domain: bool, name: Vec<u8>) -> u32 {
@@ -528,6 +538,18 @@ mod tests {
         );
         assert_eq!(record.pid_namespace_id(Some(t(9))), 2);
         assert_eq!(record.pid_namespace_id(None), 0);
+    }
+
+    #[test]
+    fn an_exec_by_a_thread_moves_its_namespaces_to_the_leaders_number() {
+        let mut record = OtherNamespaces::default();
+        record.inherit(t(3), None, 0);
+        record.inherit(t(4), Some(t(3)), THREAD);
+        record.unshare(t(4), (libc::CLONE_NEWUTS | libc::CLONE_NEWPID) as u64);
+        record.transfer(t(4), t(3));
+        assert_eq!(record.of(t(3)).uts, 1);
+        assert_eq!(record.children_of(t(3)), ChildPidNamespace::InitOf(2));
+        assert_eq!(record.of(t(4)), TaskNamespaces::default());
     }
 
     #[test]
