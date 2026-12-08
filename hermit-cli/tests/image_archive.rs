@@ -2042,3 +2042,61 @@ fn an_overlay_root_the_host_cannot_give_stops_at_setup_by_name() {
     );
     assert_guest_ran(&read_only);
 }
+
+/// `--strict` admits the same image run on the KVM backend as on ptrace, on a
+/// host that offers no binder (bead dh-tgbpge). Under `--strict`, KVM refuses
+/// a run on a host that offers binder in any form
+/// (`detcore::syscalls::binder::kvm_strict_binder_admission`), a question
+/// about the host: its `/proc/filesystems`, its `/proc/misc` and its
+/// `/sys/module`. KVM asks it in the VMM process, which runs after the guest
+/// root is entered, and an image root has no sysfs, so every strict KVM image
+/// run was refused with "/sys/module cannot be inspected". The run on ptrace,
+/// which does not take that admission, is the control. A host that does
+/// offer binder still refuses the KVM run, by a reason that names what it
+/// offers; that is recorded as a skip, not a pass.
+#[test]
+fn a_strict_image_run_starts_on_kvm_as_on_ptrace() {
+    let test = "a_strict_image_run_starts_on_kvm_as_on_ptrace";
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cache = tmp.path().join("cache");
+    let image_dir = tmp.path().join("oci-image");
+    write_valid_oci_dir(&image_dir);
+    let run = |backend: &str| {
+        run_hermit(
+            &cache,
+            &[
+                "--backend".to_string(),
+                backend.to_string(),
+                "run".to_string(),
+                format!("--image=oci-dir:{}", image_dir.display()),
+                "--strict".to_string(),
+                "--".to_string(),
+                "/bin/guest".to_string(),
+            ],
+        )
+    };
+    assert_guest_ran(&run("ptrace"));
+    if !Path::new("/dev/kvm").exists() {
+        assert!(
+            std::env::var_os("HERMIT_REQUIRE_KVM").is_none(),
+            "HERMIT_REQUIRE_KVM is set, but this host has no /dev/kvm, so {test} cannot \
+             exercise the backend it claims to cover."
+        );
+        hermit_test::test_skip::record_test_skip(test, "no /dev/kvm on this host");
+        return;
+    }
+    let kvm = run("kvm");
+    let stderr = stderr_of(&kvm);
+    assert!(
+        !stderr.contains("/sys/module cannot be inspected"),
+        "the host's binder admission read /sys/module inside the image root\nstderr:\n{stderr}"
+    );
+    if stderr.contains("--strict refuses binder:") {
+        hermit_test::test_skip::record_test_skip(
+            test,
+            "this host offers binder, which --strict refuses on KVM",
+        );
+        return;
+    }
+    assert_guest_ran(&kvm);
+}

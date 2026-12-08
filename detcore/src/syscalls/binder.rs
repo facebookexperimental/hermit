@@ -617,8 +617,9 @@ pub(crate) fn kvm_strict_binder_refusal(
 pub(crate) fn kvm_strict_binder_admission(
     config: &detcore_model::config::Config,
 ) -> Option<String> {
-    kvm_strict_binder_admission_with(
+    kvm_strict_binder_admission_from(
         config,
+        HOST_BINDER_MODULES.get(),
         |path| crate::host_fs::read_to_string(path),
         host_sys_module_binder_modules,
         || {
@@ -629,6 +630,89 @@ pub(crate) fn kvm_strict_binder_admission(
             )
         },
     )
+}
+
+/// The host's `/sys/module` as [`kvm_strict_binder_admission`] reads it,
+/// taken by [`capture_host_binder_modules`] while Hermit still sees the
+/// host's sysfs. The admission asks about the host's binder driver, but on
+/// KVM it runs in the VMM process after the guest root is entered, and an
+/// image run's root has no sysfs: read there, `/sys/module` could only be
+/// missing, and every strict KVM image run was refused (bead dh-tgbpge).
+/// Unset (a run that captured nothing), the admission reads the host's
+/// `/sys/module` itself, as a host-root run sees it.
+static HOST_BINDER_MODULES: std::sync::OnceLock<HostBinderModules> = std::sync::OnceLock::new();
+
+/// What [`kvm_strict_binder_admission`] reads under `/sys/module`: which of
+/// [`BINDER_MODULES`] it lists ([`sys_module_binder_modules`]), and each one's
+/// `devices` parameter as reading it ended (its contents, or the kind of
+/// error), for [`binder_devices_parameter_state`].
+#[derive(Clone, Debug)]
+struct HostBinderModules {
+    sys_module: Result<Vec<&'static str>, String>,
+    parameters: Vec<(String, Result<String, std::io::ErrorKind>)>,
+}
+
+impl HostBinderModules {
+    /// The host's `/sys/module`, read now.
+    fn read_now() -> Self {
+        Self {
+            sys_module: host_sys_module_binder_modules(),
+            parameters: BINDER_MODULES
+                .into_iter()
+                .map(|module| {
+                    let path = format!("/sys/module/{module}/parameters/devices");
+                    let read = crate::host_fs::read_to_string(&path).map_err(|error| error.kind());
+                    (path, read)
+                })
+                .collect(),
+        }
+    }
+
+    /// `path` as it read when captured; a path the capture did not read is
+    /// not found.
+    fn read(&self, path: &str) -> std::io::Result<String> {
+        match self
+            .parameters
+            .iter()
+            .find(|(captured, _)| captured == path)
+        {
+            Some((_, Ok(contents))) => Ok(contents.clone()),
+            Some((_, Err(kind))) => Err(std::io::Error::from(*kind)),
+            None => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        }
+    }
+}
+
+/// Take the host's `/sys/module` for the KVM `--strict` binder admission
+/// ([`HOST_BINDER_MODULES`]) now. Call it before entering a guest root that
+/// may not show the host's sysfs, in the process that, or whose forked
+/// descendants, will launch the guest. The first capture stands.
+pub fn capture_host_binder_modules() {
+    HOST_BINDER_MODULES.get_or_init(HostBinderModules::read_now);
+}
+
+/// [`kvm_strict_binder_admission_with`] with `/sys/module` taken from
+/// `captured` where a capture was made, and from `host_read` and
+/// `host_sys_module` otherwise. `/proc/filesystems`, `/proc/misc` and the
+/// descriptors are read when the admission runs: they are the kernel's
+/// global lists and Hermit's own table, the same from inside any root that
+/// shows a procfs.
+fn kvm_strict_binder_admission_from(
+    config: &detcore_model::config::Config,
+    captured: Option<&HostBinderModules>,
+    host_read: impl Fn(&str) -> std::io::Result<String>,
+    host_sys_module: impl FnOnce() -> Result<Vec<&'static str>, String>,
+    held: impl FnOnce() -> std::io::Result<Option<(RawFd, Identity)>>,
+) -> Option<String> {
+    let read = |path: &str| match captured {
+        Some(modules) if path.starts_with("/sys/module/") => modules.read(path),
+        _ => host_read(path),
+    };
+    let sys_module = || match captured {
+        Some(modules) => modules.sys_module.clone(),
+        None => host_sys_module(),
+    };
+    kvm_strict_binder_admission_with(config, read, sys_module, held)
 }
 
 /// [`kvm_strict_binder_admission`] with the host's files read by `read` and
@@ -1767,6 +1851,80 @@ mod tests {
                 None
             );
         }
+    }
+
+    /// Inside an image root, where `/sys/module` cannot be read
+    /// (bead dh-tgbpge), the admission takes `/sys/module` from the host's
+    /// capture ([`capture_host_binder_modules`]) and still refuses exactly
+    /// where the host offers binder:
+    /// - captured without a binder module, the run is admitted;
+    /// - with no capture, `/sys/module` proves nothing and the run is refused,
+    ///   as before;
+    /// - captured listing `binder` with no `devices` parameter, or with one
+    ///   naming a misc device the host has, the run is refused by name;
+    /// - a captured parameter that could not be read is refused.
+    #[test]
+    fn a_strict_kvm_run_inside_an_image_root_judges_the_hosts_captured_modules() {
+        let image_root = |path: &str| match path {
+            "/proc/filesystems" => Ok("nodev\tsysfs\nnodev\ttmpfs\n\text4\n".to_owned()),
+            "/proc/misc" => Ok("229 fuse\n 60 ipc0\n".to_owned()),
+            _ => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        };
+        let missing_sys = || {
+            sys_module_binder_modules(
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            )
+        };
+        let kvm = detcore_model::config::Config {
+            strict_binder: true,
+            backend: reverie::BackendCapabilities::KVM,
+            ..Default::default()
+        };
+        let captured =
+            |sys_module: Vec<&'static str>, devices: Option<Result<String, std::io::ErrorKind>>| {
+                HostBinderModules {
+                    sys_module: Ok(sys_module),
+                    parameters: BINDER_MODULES
+                        .into_iter()
+                        .map(|module| {
+                            let path = format!("/sys/module/{module}/parameters/devices");
+                            let read = match (&devices, module) {
+                                (Some(read), "binder") => read.clone(),
+                                _ => Err(std::io::ErrorKind::NotFound),
+                            };
+                            (path, read)
+                        })
+                        .collect(),
+                }
+            };
+        let admit = |modules: Option<&HostBinderModules>| {
+            kvm_strict_binder_admission_from(&kvm, modules, image_root, missing_sys, || Ok(None))
+        };
+        assert_eq!(admit(Some(&captured(Vec::new(), None))), None);
+        let refusal = admit(None).unwrap();
+        assert!(
+            refusal.contains("/sys/module cannot be inspected"),
+            "{refusal}"
+        );
+        let refusal = admit(Some(&captured(vec!["binder"], None))).unwrap();
+        assert!(refusal.starts_with("--strict refuses binder:"), "{refusal}");
+        assert!(!refusal.contains("cannot be inspected"), "{refusal}");
+        let refusal = admit(Some(&captured(
+            vec!["binder"],
+            Some(Ok("ipc0\n".to_owned())),
+        )))
+        .unwrap();
+        assert!(
+            refusal.contains("the host kernel has a binder device (/proc/misc: \"60 ipc0\")"),
+            "{refusal}"
+        );
+        let refusal = admit(Some(&captured(
+            vec!["binder"],
+            Some(Err(std::io::ErrorKind::PermissionDenied)),
+        )))
+        .unwrap();
+        assert!(refusal.starts_with("--strict refuses binder:"), "{refusal}");
     }
 
     /// The admission's own reader, with `/sys/module` listed by the

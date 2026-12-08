@@ -3078,6 +3078,14 @@ pub(super) fn image_container(
             .flags(MountFlags::MS_NOSUID | MountFlags::MS_NOEXEC),
     );
 
+    // The image root shows no sysfs, but the KVM `--strict` binder admission
+    // asks about the host's binder driver, partly through `/sys/module`, and
+    // KVM takes it in the VMM process inside this root. Read the host's
+    // `/sys/module` here, while this process still sees it; the container
+    // child that launches the guest is forked from it and inherits the
+    // capture (bead dh-tgbpge).
+    detcore::capture_host_binder_modules();
+
     // Enter the image root last, mirroring the replay chroot ordering
     // (mounts first, then chroot).
     container.chroot(rootfs);
