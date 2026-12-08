@@ -204,7 +204,8 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// (`scheduler::other_namespaces`), and with `CLONE_NEWPID` its next
     /// child becomes that namespace's init. A failure records nothing. A
     /// success Linux would have refused (a second `CLONE_NEWPID`) is a named
-    /// divergence, which ends a fail-closed run.
+    /// divergence, and an `ENOSYS`, which Linux never answers, a named
+    /// refusal of the performer; either ends a fail-closed run.
     pub(crate) async fn commit_other_namespaces<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -215,6 +216,27 @@ impl<T: RecordOrReplay> Detcore<T> {
             return Ok(());
         }
         let dettid = guest.thread_state().dettid;
+        // Linux always has unshare(2), so ENOSYS is never its answer: it is a
+        // Linux provider beneath the backend that does not perform the call
+        // (KVM's LinuxEmu has no unshare), which is refused by name rather
+        // than handed to the guest as if Linux had answered.
+        if matches!(result, Err(Error::Errno(Errno::ENOSYS))) {
+            let reason = format!(
+                "unshare of namespaces [{}]: the Linux provider beneath this backend does not perform unshare(2) (it answered ENOSYS, which Linux never does)",
+                kinds_named(plan.flags)
+            );
+            detlog!("[dtid {}] {}", dettid, reason);
+            syscall_histogram::mark_refused::<T, _>(guest);
+            return self
+                .refuse_unserviceable_operation_because(
+                    guest,
+                    Sysno::unshare,
+                    Errno::ENOSYS,
+                    &reason,
+                )
+                .await
+                .map(|_| ());
+        }
         if let Err(error) = result {
             detlog!(
                 "[dtid {}] unshare of namespaces [{}] failed ({:?}): nothing recorded",
