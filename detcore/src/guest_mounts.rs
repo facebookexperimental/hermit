@@ -1827,6 +1827,7 @@ impl GuestMountState {
                 self.model.register_task(Self::task_key(task), new_ns);
             }
         }
+        self.apply_root_retargets(&committed.retargets);
         let mut removed_shown = 0usize;
         for removed in &committed.removed {
             if self.presented.contains_key(removed) {
@@ -1862,6 +1863,30 @@ impl GuestMountState {
                 Err(errno) => Err(errno.code()),
             },
             summary,
+        }
+    }
+
+    /// Apply the root changes a committed transition implies
+    /// (`nsm::Committed::retargets`) to the roots `chroot` recorded
+    /// (`roots`): `pivot_root` moves the root of every task whose root was
+    /// the caller's (`chroot_fs_refs`, fs/fs_struct.c), and `unshare` moves
+    /// the caller's to its copy (`copy_mnt_ns`, fs/namespace.c). A task with
+    /// no recorded root is at its namespace's root, which the model already
+    /// moved. Working directories are not recorded here (operands arrive
+    /// identified from the caller's root), and a clone's child is placed by
+    /// its own first call.
+    fn apply_root_retargets(&mut self, retargets: &[nsm::FsRetarget]) {
+        for retarget in retargets.iter().filter(|retarget| retarget.roots) {
+            for (task, root) in self.roots.iter_mut() {
+                let in_scope = match retarget.scope {
+                    nsm::RetargetScope::Task(caller) => *task == caller,
+                    nsm::RetargetScope::AllTasks => true,
+                    nsm::RetargetScope::NewChild => false,
+                };
+                if in_scope && *root == retarget.from {
+                    *root = retarget.to.clone();
+                }
+            }
         }
     }
 
@@ -2914,6 +2939,126 @@ mod tests {
             } => {}
             reply => panic!("expected a refusal by name, got {reply:?}"),
         }
+    }
+
+    /// `pivot_root` moves the root of every task whose root was the caller's
+    /// (`chroot_fs_refs`): a task that `chroot`ed to `/` before the caller's
+    /// `pivot_root(".", ".")` is at the new root after it, and its mount
+    /// table is shown from there.
+    #[test]
+    fn pivot_root_moves_the_roots_chroot_recorded() {
+        let view = shown_view(&[10, 11]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let (jailed, pivoter) = (DetTid::from_raw(3), DetTid::from_raw(5));
+        let mut state = GuestMountState::default();
+        let handle = |state: &mut GuestMountState, sender: DetTid, rpc: MountRpc| {
+            state.handle(
+                sender,
+                rpc,
+                &mut Pool(0),
+                &mut Devs(0),
+                &view,
+                &presentation,
+            )
+        };
+        let root_fact = |kernel_mount_id: u64| WireFact {
+            kernel_mount_id,
+            path: b"/".to_vec(),
+            file_type: WireFileType::Directory,
+            is_mount_root: true,
+            final_is_symlink: false,
+        };
+        assert_eq!(
+            handle(
+                &mut state,
+                pivoter,
+                MountRpc::Seed {
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: vec![km(100, 99, 10, "/", 1), km(101, 100, 11, "/new", 2)],
+                    },
+                    now: (0, 0),
+                }
+            ),
+            MountReply::Seeded
+        );
+        // The jailed task's chroot("/") is recorded at the old root.
+        assert_eq!(
+            handle(
+                &mut state,
+                jailed,
+                MountRpc::Chroot {
+                    root: Some(root_fact(100))
+                }
+            ),
+            MountReply::Seeded
+        );
+        let old_root = state.model.mount_by_kernel(100).expect("seeded");
+        let new_root = state.model.mount_by_kernel(101).expect("seeded");
+        assert_eq!(
+            state.roots.get(&GuestMountState::task_key(jailed)),
+            Some(&nsm::PathInNs {
+                mount: old_root,
+                below_root: Vec::new(),
+            })
+        );
+        // fchdir(/new); pivot_root(".", "."): the old root is stacked on the
+        // new one, which takes its place.
+        handle(
+            &mut state,
+            pivoter,
+            MountRpc::Prepare {
+                kernel_ns: 77,
+                cap_sys_admin: true,
+            },
+        );
+        let reply = handle(
+            &mut state,
+            pivoter,
+            MountRpc::Commit {
+                op: MountOp::PivotRoot {
+                    new_root: b".".to_vec(),
+                    put_old: b".".to_vec(),
+                },
+                facts: vec![Ok(root_fact(101)), Ok(root_fact(101))],
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: vec![km(101, 99, 11, "/", 2), km(100, 101, 10, "/", 1)],
+                    },
+                },
+                now: (0, 0),
+            },
+        );
+        assert!(
+            matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+            "{reply:?}"
+        );
+        assert_eq!(
+            state.model.namespace_root(state.ns_of(pivoter).unwrap()),
+            Some(new_root)
+        );
+        assert_eq!(
+            state.roots.get(&GuestMountState::task_key(jailed)),
+            Some(&nsm::PathInNs {
+                mount: new_root,
+                below_root: Vec::new(),
+            })
+        );
+        // Shown from the new root: it, and the old root stacked on it.
+        let MountReply::Rendered(Some(text)) = handle(
+            &mut state,
+            pivoter,
+            MountRpc::Render {
+                task: jailed,
+                mounts: false,
+            },
+        ) else {
+            panic!("not rendered");
+        };
+        let text = String::from_utf8(text).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
     }
 
     /// A hidden mount the host detached is left to a warning only when it is
