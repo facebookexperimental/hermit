@@ -340,6 +340,20 @@ impl<T: RecordOrReplay> Detcore<T> {
         plan: OtherNsPlan,
         result: &Result<i64, Error>,
     ) -> Result<(), Error> {
+        // Linux has implemented unshare since 2.6.16, so ENOSYS from the
+        // performed call means the Linux provider beneath this backend does
+        // not implement it: a named refusal, not a Linux answer
+        // (docs/ARCHITECTURE.md principle 6), whatever the performed mask
+        // asked, a mask of the flags that unshare no namespace included.
+        if plan.performed != 0 && matches!(result, Err(Error::Errno(Errno::ENOSYS))) {
+            let reason = format!(
+                "unshare(flags={}): the Linux provider beneath this backend does not implement it (ENOSYS); named refusal, with --allow-unsupported-syscalls the guest receives ENOSYS",
+                crate::syscalls::namespace_refusal::clone_flag_names(plan.performed)
+            );
+            return Err(self
+                .refuse_unshare_because(guest, Errno::ENOSYS, &reason)
+                .await);
+        }
         if result.is_ok() && plan.unshares_fs {
             // `unshare_fs` gave the caller a copy of its filesystem
             // information if another task shared it: the flag that tells
@@ -364,19 +378,6 @@ impl<T: RecordOrReplay> Detcore<T> {
                 kinds_named(plan.flags),
                 error
             );
-            // Linux has implemented unshare since 2.6.16, so ENOSYS from the
-            // performed call means the Linux provider beneath this backend
-            // does not implement it: a named refusal, not a Linux answer
-            // (docs/ARCHITECTURE.md principle 6).
-            if plan.flags != 0 && matches!(error, Error::Errno(Errno::ENOSYS)) {
-                let reason = format!(
-                    "unshare(flags={}): the Linux provider beneath this backend does not implement it (ENOSYS); named refusal, with --allow-unsupported-syscalls the guest receives ENOSYS",
-                    crate::syscalls::namespace_refusal::clone_flag_names(plan.performed)
-                );
-                return Err(self
-                    .refuse_unshare_because(guest, Errno::ENOSYS, &reason)
-                    .await);
-            }
             return Ok(());
         }
         if plan.flags & libc::CLONE_NEWPID as u64 != 0 && plan.children_differed {
