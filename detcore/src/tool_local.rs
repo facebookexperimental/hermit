@@ -6647,6 +6647,14 @@ pub struct ThreadState<T> {
     #[serde(default)]
     pub(crate) namespaces_differ: bool,
 
+    /// This task's network namespace, as far as it knows without asking
+    /// Detcore's record (`scheduler::other_namespaces::TaskNetNamespace`).
+    /// A socket it makes lives there for good (`DetFd::net_namespace`). Per
+    /// task, as Linux keeps it in the task's `nsproxy`: a thread's
+    /// `unshare(CLONE_NEWNET)` moves that thread alone.
+    #[serde(default)]
+    pub(crate) net_namespace: crate::scheduler::other_namespaces::TaskNetNamespace,
+
     /// This task's root directory may not be the container's: a task it shares
     /// its root with (`CLONE_FS`), or one it inherited the root from, changed
     /// it with `chroot`. Detcore then leaves whether a procfs file exists to
@@ -8177,6 +8185,7 @@ impl<T> ThreadState<T> {
             nested_pid_namespace: false,
             pid_for_children_unshared: false,
             namespaces_differ: false,
+            net_namespace: Default::default(),
             changed_root: Default::default(),
             fs_apart_from_leader: false,
             exe: None,

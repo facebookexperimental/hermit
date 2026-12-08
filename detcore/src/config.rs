@@ -483,6 +483,15 @@ mod tests {
         // in a `SharedOpenFile` model, so a build at 64 and this one refuse
         // each other. after(64); digest computed at this head.
         (65, "00de14fceff36d40", "878bf500cb907b38"),
+        // Appends the namespace record's requests and responses
+        // (`UnshareNamespaces`, `SetUtsName`, `NamespaceLinks`, which landed
+        // on this base without a row of their own) and the network
+        // namespace ones (`RequestNamespacePort`, `AddNamespaceUsedPort`,
+        // `OwnNetNamespace`), and adds `net_namespace` to the open file
+        // description the shared open-file model encodes
+        // (`OPEN_FILE_MODEL_WIRE`): a socket keeps the network namespace it
+        // was made in. after(65); digest computed at this head.
+        (66, "09a3d9c94b6b012f", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

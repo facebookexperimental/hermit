@@ -972,12 +972,12 @@ impl<T: RecordOrReplay> Detcore<T> {
 
     /// The target Detcore shows for the namespace link spelled `path`, or
     /// `None` for a spelling that names no namespace link. The kinds Detcore
-    /// records (user, UTS, IPC, PID, PID for children, cgroup;
+    /// records (user, UTS, IPC, PID, PID for children, cgroup, network;
     /// `scheduler::other_namespaces`) show the subject task's namespace by
     /// Detcore's number; a children PID namespace without its init yet has
     /// no target (`ENOENT`, as `pidns_for_children_get` gives none). The
-    /// others (mount, network, time) and every link of a task whose links
-    /// cannot differ from the container's keep the fixed names Detcore always
+    /// others (mount, time) and every link of a task whose links cannot
+    /// differ from the container's keep the fixed names Detcore always
     /// showed, so a run that makes no namespace sees exactly those names.
     async fn namespace_link_target<G: Guest<Self>>(
         &self,

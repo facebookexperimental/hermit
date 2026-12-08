@@ -45,6 +45,7 @@ pub(crate) mod memory;
 mod misc;
 mod namespace;
 pub(crate) mod namespace_refusal;
+pub(crate) mod net_namespaces;
 pub(crate) use namespace::anonymous_object_devices;
 pub(crate) use namespace::guest_task_procfs;
 pub(crate) mod binder;

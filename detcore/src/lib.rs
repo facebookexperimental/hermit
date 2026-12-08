@@ -78,6 +78,7 @@ pub mod logdiff;
 pub mod machine;
 mod memory;
 pub mod native_exec;
+mod net_binding;
 pub mod netlink_audit;
 pub mod netlink_route;
 pub mod nonwaiting_write;
@@ -6422,8 +6423,16 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                                 | CloneFlags::CLONE_NEWIPC
                                 | CloneFlags::CLONE_NEWPID
                                 | CloneFlags::CLONE_NEWCGROUP
+                                | CloneFlags::CLONE_NEWNET
                                 | CloneFlags::CLONE_NEWUSER,
                         ),
+                    // A new task lives in its creator's network namespace,
+                    // or in the new one its clone makes, which the record
+                    // numbers in the creator's turn.
+                    net_namespace: pts
+                        .1
+                        .net_namespace
+                        .for_child(u64::from(clone_flags.bits() as u32)),
                     // A new task starts in its creator's root, and with
                     // CLONE_FS keeps sharing it.
                     changed_root: if clone_flags.contains(CloneFlags::CLONE_FS) {

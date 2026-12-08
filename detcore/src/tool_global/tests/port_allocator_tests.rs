@@ -291,3 +291,98 @@ async fn the_last_free_port_of_a_tiny_range_is_reachable() {
     };
     assert_eq!(assigned, 65535);
 }
+
+/// A socket of a guest-made network namespace draws from that namespace's
+/// binding space, which starts afresh at the range's first port, and its
+/// release frees the port there and nowhere else
+/// (`crate::net_binding`). Mutation "one run-wide ledger": the guest-made
+/// namespace's first port is the container's second, and the container's
+/// next port skips one the other namespace holds.
+#[tokio::test]
+async fn each_network_namespace_draws_from_its_own_binding_space() {
+    let mut config = config();
+    config.ephemeral_port_range_override = Some((41000, 41009));
+    let state = GlobalState::initialize(&config, false);
+    register_root(&state).await;
+    let GlobalResponse::RequestPort(container_first) = request_port(&state, &config, file(0)).await
+    else {
+        panic!("request refused");
+    };
+    assert_eq!(container_first, 41000);
+    assert_eq!(
+        rpc(
+            &state,
+            &config,
+            PARENT,
+            GlobalRequest::RequestNamespacePort(2, file(1))
+        )
+        .await,
+        GlobalResponse::RequestPort(41000),
+    );
+    // The guest named 41001 in namespace 2: the container's ledger does not
+    // hold it.
+    assert_eq!(
+        rpc(
+            &state,
+            &config,
+            PARENT,
+            GlobalRequest::AddNamespaceUsedPort(2, 41001, file(2))
+        )
+        .await,
+        GlobalResponse::AddUsedPort,
+    );
+    assert_eq!(
+        request_port(&state, &config, file(3)).await,
+        GlobalResponse::RequestPort(41001),
+    );
+    assert_eq!(
+        rpc(
+            &state,
+            &config,
+            PARENT,
+            GlobalRequest::RequestNamespacePort(2, file(4))
+        )
+        .await,
+        GlobalResponse::RequestPort(41002),
+    );
+    // Releasing a guest-made namespace's socket frees its number there.
+    assert_eq!(
+        rpc(&state, &config, PARENT, GlobalRequest::ReleasePort(file(1))).await,
+        GlobalResponse::ReleasePort(Some(41000)),
+    );
+    assert!(state.used_ports.lock().unwrap().contains(&41000));
+    assert_eq!(
+        rpc(&state, &config, PARENT, GlobalRequest::ReleasePort(file(0))).await,
+        GlobalResponse::ReleasePort(Some(41000)),
+    );
+    assert!(!state.used_ports.lock().unwrap().contains(&41000));
+    // The container's ledger never saw the other namespace's numbers.
+    assert_eq!(
+        state
+            .used_ports
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![41001]
+    );
+}
+
+/// A run that makes no network namespace releases from the container's
+/// ledger alone: the guest-made namespaces' ledger is never consulted
+/// (`GlobalState::nested_binding_in_use`).
+#[tokio::test]
+async fn a_run_without_network_namespaces_consults_only_the_containers_ledger() {
+    let config = config();
+    let state = GlobalState::initialize(&config, false);
+    register_root(&state).await;
+    let GlobalResponse::RequestPort(_) = request_port(&state, &config, file(0)).await else {
+        panic!("request refused");
+    };
+    assert_eq!(
+        rpc(&state, &config, PARENT, GlobalRequest::ReleasePort(file(5))).await,
+        GlobalResponse::ReleasePort(None),
+    );
+    assert!(!state.nested_binding_in_use.load(SeqCst));
+}

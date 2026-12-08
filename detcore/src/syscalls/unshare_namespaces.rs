@@ -24,8 +24,9 @@
 //! The mount part (`CLONE_NEWNS`) is decided and committed by the mount model,
 //! not here; this module ignores that bit.
 //!
-//! **Kinds.** `CLONE_NEWUTS`, `CLONE_NEWIPC` and `CLONE_NEWCGROUP` give the
-//! caller a new namespace of the kind, numbered by the record. `CLONE_NEWPID`
+//! **Kinds.** `CLONE_NEWUTS`, `CLONE_NEWIPC`, `CLONE_NEWCGROUP` and
+//! `CLONE_NEWNET` give the caller a new namespace of the kind, numbered by the
+//! record. `CLONE_NEWPID`
 //! does not move the caller: its next child is the init, pid 1, of a new PID
 //! namespace, and its later children join that namespace, recorded at every
 //! level as a `clone(CLONE_NEWPID)` child is (`scheduler::pid_namespaces`).
@@ -33,10 +34,13 @@
 //! V IPC and POSIX message queues (`is_unsupported_async_ipc_syscall`), so it
 //! keeps no IPC state to key by namespace, and it renders every
 //! `/proc/<pid>/cgroup` relative to the root (`0::/`), which a new cgroup
-//! namespace's root is.
+//! namespace's root is. A new network namespace gets its own binding space
+//! and `SO_NETNS_COOKIE` for the sockets made in it, while sockets the caller
+//! made before keep the namespace they were made in
+//! (`syscalls::net_namespaces`); the kernel gives it its own loopback
+//! interface, down, which the guest's own `ioctl` or rtnetlink brings up.
 //!
 //! **Refused by name** ([`Detcore::refuse_unserviceable_operation_because`]):
-//! `CLONE_NEWNET` (Detcore keys ports and its socket cookie run-wide),
 //! `CLONE_NEWTIME` (Detcore's virtual clock is one for the run) and
 //! `CLONE_NEWUSER` (Detcore's credential view and user-namespace record follow
 //! only `clone`). A mask naming any of the flags that unshare no namespace
@@ -67,21 +71,20 @@ use crate::syscall_histogram;
 use crate::tool_local::Detcore;
 
 /// The namespace flags this module records once an `unshare` performs them.
-pub(crate) const OTHER_NAMESPACE_FLAGS: u64 =
-    (libc::CLONE_NEWUTS | libc::CLONE_NEWIPC | libc::CLONE_NEWPID | libc::CLONE_NEWCGROUP) as u64;
+pub(crate) const OTHER_NAMESPACE_FLAGS: u64 = (libc::CLONE_NEWUTS
+    | libc::CLONE_NEWIPC
+    | libc::CLONE_NEWPID
+    | libc::CLONE_NEWCGROUP
+    | libc::CLONE_NEWNET) as u64;
 
 /// `CLONE_NEWTIME`, which the libc crate does not name.
 const CLONE_NEWTIME: u64 = 0x80;
 
 /// The namespace flags refused by name, with the reason each names.
-const REFUSED_NAMESPACE_FLAGS: [(u64, &str); 3] = [
+const REFUSED_NAMESPACE_FLAGS: [(u64, &str); 2] = [
     (
         libc::CLONE_NEWUSER as u64,
         "unshare(CLONE_NEWUSER): a guest-made user namespace by unshare is not supported; Detcore's credential view and user-namespace record follow only clone(CLONE_NEWUSER)",
-    ),
-    (
-        libc::CLONE_NEWNET as u64,
-        "unshare(CLONE_NEWNET): network namespaces are not supported; Detcore keys ports and socket cookies run-wide (run the guest with host networking)",
     ),
     (
         CLONE_NEWTIME,
@@ -242,6 +245,14 @@ impl<T: RecordOrReplay> Detcore<T> {
         if plan.flags & libc::CLONE_NEWPID as u64 != 0 {
             state.pid_for_children_unshared = true;
         }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-X2): the caller moves to the new
+        // network namespace; sockets it made before stay in theirs
+        // (`syscalls::net_namespaces`). Its view is asked of the record the
+        // next time it makes a socket.
+        if plan.flags & libc::CLONE_NEWNET as u64 != 0 {
+            state.net_namespace = crate::scheduler::other_namespaces::TaskNetNamespace::AskRecord;
+        }
         for (kind, id) in made {
             detlog!(
                 "[dtid {}] unshare made {} namespace {} ({}:[{}])",
@@ -297,16 +308,13 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Result<i64, Error> {
         let (sysno, args) = call.into_parts();
         let domain = sysno == Sysno::setdomainname;
-        let result = self.passthrough(guest, call).await;
-        if result.is_err() {
-            return result;
-        }
+        let result = self.passthrough(guest, call).await?;
         // The kernel copied exactly `len` bytes, at most `__NEW_UTS_LEN`
         // (64), from the guest's buffer before it succeeded.
-        let len = args.arg1 as usize;
+        let len = args.arg1;
         let mut name = vec![0u8; len];
         if len > 0 {
-            let address = Addr::<u8>::from_raw(args.arg0 as usize).ok_or(Errno::EFAULT)?;
+            let address = Addr::<u8>::from_raw(args.arg0).ok_or(Errno::EFAULT)?;
             guest.memory().read_exact(address, &mut name)?;
         }
         let dettid = guest.thread_state().dettid;
@@ -321,6 +329,6 @@ impl<T: RecordOrReplay> Detcore<T> {
                 String::from_utf8_lossy(&name)
             );
         }
-        result
+        Ok(result)
     }
 }
