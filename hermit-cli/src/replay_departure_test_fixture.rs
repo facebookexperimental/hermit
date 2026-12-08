@@ -120,7 +120,7 @@ pub(crate) async fn receiver_cleanup(
     let state = <GlobalState as GlobalTool>::init_global_state(&config).await;
     let registration = request(
         &thread,
-        json!({"CreateChildThread": [tid, tid, 0, null, libc::SIGCHLD, null, null]}),
+        json!({"CreateChildThread": [tid, tid, 0, null, libc::SIGCHLD, null, null, null]}),
     );
     let reply = state.receive_rpc(from, registration).await;
     assert_eq!(
