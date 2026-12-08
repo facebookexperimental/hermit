@@ -9694,11 +9694,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         // With CLOSE_RANGE_UNSHARE, a table another task shares keeps every
         // descriptor the call closes in the caller's copy: closing a channel
         // end there readies nothing for its peer.
-        let copies = unshare && {
-            let state = guest.thread_state();
-            std::sync::Arc::strong_count(&state.file_metadata) > 1
-                || state.file_metadata.lock().unwrap().may_be_shared()
-        };
+        let copies = unshare
+            && guest
+                .thread_state()
+                .file_metadata
+                .lock()
+                .unwrap()
+                .may_be_shared();
         let channel_ends = if copies {
             Vec::new()
         } else {
