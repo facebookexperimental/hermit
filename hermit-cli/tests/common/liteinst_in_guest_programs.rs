@@ -3715,11 +3715,15 @@ fn liteinst_in_guest_serves_its_own_userfaultfd_and_exits_registered() {
 /// another guest's exit-time flush waits for, which can never be answered
 /// while Hermit holds every turn until that exit completes. In-guest LiteInst
 /// refuses the open by name, before the guest's next line runs; ptrace runs
-/// the same program. Skipped, with the reason printed, without /dev/fuse.
+/// the same program. Without a /dev/fuse it can open, the test is a named
+/// skip (`record_test_skip`), never a pass.
 #[test]
 fn liteinst_in_guest_refuses_a_guest_that_opens_dev_fuse() {
     if let Err(error) = fs::File::open("/dev/fuse") {
-        eprintln!("skipping: /dev/fuse cannot be opened on this host ({error})");
+        super::record_test_skip(
+            "liteinst_in_guest_refuses_a_guest_that_opens_dev_fuse",
+            &format!("/dev/fuse cannot be opened on this host ({error})"),
+        );
         return;
     }
     let _guard = hermit_run_guard();
@@ -3768,8 +3772,8 @@ fn liteinst_in_guest_refuses_a_guest_that_opens_dev_fuse() {
 
 /// The other half of ruling A: a plain file on a FUSE filesystem is not
 /// refused. Its server is outside the guest set, so no exit waits for a guest.
-/// Uses the first regular file at the root of a FUSE mount this host has;
-/// skipped, with the reason printed, on a host with none.
+/// Uses the first regular file at the root of a FUSE mount this host has; a
+/// named skip (`record_test_skip`) on a host with none, never a pass.
 #[test]
 fn liteinst_in_guest_reads_a_plain_file_on_a_fuse_filesystem() {
     let mounts = fs::read_to_string("/proc/self/mounts").expect("reading /proc/self/mounts");
@@ -3790,7 +3794,10 @@ fn liteinst_in_guest_reads_a_plain_file_on_a_fuse_filesystem() {
             })
         });
     let Some(file) = file else {
-        eprintln!("skipping: this host has no readable regular file at a FUSE mount's root");
+        super::record_test_skip(
+            "liteinst_in_guest_reads_a_plain_file_on_a_fuse_filesystem",
+            "this host has no readable regular file at a FUSE mount's root",
+        );
         return;
     };
     let mut expected = vec![0u8; 16];

@@ -59,6 +59,7 @@ for k,v in d.items():
     if 'message' in k or 'count' in k or 'info' in k.lower():
         print("   %s=%s" % (k, json.dumps(v)[:200]))
 EOF
+  "$(dirname "$0")/l2-claim.sh" "$OUT/verify.json"
 fi
 echo "== digest agreement across the three invocations (verify run prints once):"
 grep -h "RESULT" "$OUT/verify.out" "$OUT/fresh-a.out" "$OUT/fresh-b.out" | sort | uniq -c

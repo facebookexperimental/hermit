@@ -32,3 +32,4 @@ print("verify.json: verified=%s bitwise_parity=%s verdict=%s comparator=%s compa
     d.get('verified'), d.get('bitwise_parity'), d.get('verdict'), c.get('display_name'),
     d.get('compared_log_messages')))
 PY
+[ -s "$OUT/verify.json" ] && "$(dirname "$0")/l2-claim.sh" "$OUT/verify.json"

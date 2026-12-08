@@ -546,20 +546,29 @@ fn stat_fields<M: MemoryAccess>(memory: &M, call: &Syscall, ret: i64) -> Option<
     if ret != 0 {
         return None;
     }
-    let stat: crate::stat::DetStat = match call {
+    // A statx result also carries its mount ID and attribute words, which a
+    // `stat` does not have: decoded too, so that a record differing in one of
+    // them names it (an S2 verify run once diverged in a statx whose other
+    // fields all agreed).
+    let (stat, statx_words): (crate::stat::DetStat, String) = match call {
         Syscall::Statx(c) => {
             let addr = c.statx()?.0;
-            (&memory.read_value(addr).ok()?).into()
+            let raw: reverie::syscalls::linux_abi::Statx = memory.read_value(addr).ok()?;
+            let words = format!(
+                " mnt_id={} attributes={:#x} attributes_mask={:#x}",
+                raw.stx_mnt_id, raw.stx_attributes, raw.stx_attributes_mask
+            );
+            ((&raw).into(), words)
         }
         _ => {
             let (addr, _) = stat_buffer(call)?;
             let addr = AddrMut::<libc::stat>::from_raw(addr? as usize)?;
-            (&memory.read_value(addr).ok()?).into()
+            ((&memory.read_value(addr).ok()?).into(), String::new())
         }
     };
     let time = |t: &reverie::syscalls::Timespec| format!("{}.{:09}", t.tv_sec, t.tv_nsec);
     Some(format!(
-        "mask={:#x} dev={:#x} ino={} mode={:#o} nlink={} uid={} gid={} rdev={:#x} size={} blksize={} blocks={} atime={} mtime={} ctime={} btime={}",
+        "mask={:#x} dev={:#x} ino={} mode={:#o} nlink={} uid={} gid={} rdev={:#x} size={} blksize={} blocks={} atime={} mtime={} ctime={} btime={}{statx_words}",
         stat.mask.bits(),
         stat.dev,
         stat.inode,
@@ -4408,7 +4417,8 @@ mod event_tests {
     }
 
     /// The same for a `statx` result, whose layout differs from `stat`'s and
-    /// which also carries a mask, a birth time and split device numbers.
+    /// which also carries a mask, a birth time, split device numbers, a mount
+    /// ID and attribute words.
     #[test]
     fn every_field_of_a_statx_result_is_decoded_from_its_own_place() {
         let logs = BufferLog::default();
@@ -4437,6 +4447,9 @@ mod event_tests {
         statx.stx_rdev_minor = 0x78;
         statx.stx_dev_major = 0x12;
         statx.stx_dev_minor = 0x34;
+        statx.stx_mnt_id = 77;
+        statx.stx_attributes = 0x2000;
+        statx.stx_attributes_mask = 0x3074;
         // SAFETY: Statx is plain old data; viewing it as bytes is sound.
         let bytes = unsafe {
             std::slice::from_raw_parts(
@@ -4459,7 +4472,8 @@ mod event_tests {
         let expected = format!(
             " mask=0xfff dev={dev:#x} ino=1001 mode=0o100640 nlink=3 uid=11 gid=22 \
              rdev={rdev:#x} size=4444 blksize=512 blocks=9 atime=101.000000001 \
-             mtime=202.000000002 ctime=303.000000003 btime=404.000000004"
+             mtime=202.000000002 ctime=303.000000003 btime=404.000000004 mnt_id=77 \
+             attributes=0x2000 attributes_mask=0x3074"
         );
         assert!(
             messages[0].contains(&expected),

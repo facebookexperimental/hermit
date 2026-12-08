@@ -410,7 +410,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         } else {
             Self::inject_statx_mount_id(guest, target).await?
         };
-        let mnt_id = self.fdinfo_mount_id(guest, raw_mount_id).await;
+        let mnt_id = self.fdinfo_mount_id(guest, raw_mount_id).await?;
         // The inode, as the descriptor's `fstat` numbers it, and what the
         // object is, which its type lines are keyed on (`file_kind`): from the
         // descriptor's own `fstat` where Detcore's model has no stat of it, or

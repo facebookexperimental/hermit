@@ -2624,6 +2624,30 @@ fn comparison_evidence_line(comparison: &ComparisonSpec) -> Option<String> {
     })
 }
 
+/// The count of the host mounts each run followed as host input
+/// (`HERMIT_HOST_MOUNT_FOLLOWED`), when either run followed any. The follow
+/// lines are outside the compared output (a line on Hermit's stderr and the
+/// summary's report metadata), so the human report states the counts here
+/// and a follow is never silent. A run whose summary was unreadable counts as
+/// unknown.
+fn host_mounts_followed_line(runtime: Option<&VerificationRuntime>) -> Option<String> {
+    let runtime = runtime?;
+    let count = |run: Option<&RuntimeStats>| run.map(|stats| stats.host_mounts_followed.len());
+    let (first, second) = (count(runtime.run1.as_ref()), count(runtime.run2.as_ref()));
+    if first.unwrap_or(0) == 0 && second.unwrap_or(0) == 0 {
+        return None;
+    }
+    let shown =
+        |count: Option<usize>| count.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+    Some(format!(
+        ":: host mounts followed as host input (HERMIT_HOST_MOUNT_FOLLOWED), outside the \
+         comparison: run 1: {}, run 2: {}; L2 holds only relative to an unchanging host \
+         filesystem for them",
+        shown(first),
+        shown(second)
+    ))
+}
+
 /// Announce a verification verdict only after its machine-readable report has
 /// been published.
 ///
@@ -2692,6 +2716,9 @@ fn write_verification_announcement(
     // internal log and therefore must not claim a comparison policy.
     if let Some(evidence) = comparison_evidence_line(&outcome.comparison) {
         writeln!(out, "{evidence}")?;
+    }
+    if let Some(followed) = host_mounts_followed_line(outcome.runtime.as_ref()) {
+        writeln!(out, "{followed}")?;
     }
     match outcome.verdict {
         Verdict::Matched => {
@@ -4689,6 +4716,67 @@ mod tests {
         assert!(path2.exists(), "divergent run-2 log must be retained");
         fs::remove_file(path1).unwrap();
         fs::remove_file(path2).unwrap();
+    }
+
+    // The host mounts each run followed are outside the compared output, so
+    // the announcement states their per-run counts: a follow is never silent,
+    // and a pair without one prints nothing more.
+    #[test]
+    fn the_announcement_states_the_host_mounts_each_run_followed() {
+        let announce = |outcome: &VerificationOutcome| {
+            let mut bytes = Vec::new();
+            write_verification_announcement(
+                &mut bytes,
+                outcome,
+                SecondRun::Rerun,
+                "Success: deterministic. Determinism verified.",
+                "Failure: nondeterministic.",
+            )
+            .unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        let out = output(0, b"hello\n", b"");
+        let (log1, log2) = empty_logs();
+        fs::write(&log1, detlog_with_value(100)).unwrap();
+        fs::write(&log2, detlog_with_value(100)).unwrap();
+        let mut outcome =
+            compare_with(&out, log1, &out, log2, LogCompareStrictness::Canonical).unwrap();
+        assert_eq!(outcome.verdict, Verdict::Matched);
+        let stats = |followed: u64| RuntimeStats {
+            scheduler_turns: 1,
+            virtual_nanoseconds: 1,
+            syscalls: None,
+            dispatch: None,
+            syscall_histogram: None,
+            initial_signals: None,
+            host_mounts_followed: (0..followed)
+                .map(|n| detcore_model::summary::FollowedHostMount {
+                    kernel_id: 100 + n,
+                    mount_point: "/run/user/1".to_owned(),
+                    reason: "covered".to_owned(),
+                })
+                .collect(),
+        };
+        let runtime = |run1: Option<u64>, run2: Option<u64>| VerificationRuntime {
+            run1: run1.map(stats),
+            run2: run2.map(stats),
+        };
+        outcome.runtime = Some(runtime(Some(0), Some(0)));
+        let text = announce(&outcome);
+        assert!(!text.contains("HERMIT_HOST_MOUNT_FOLLOWED"), "{text}");
+        outcome.runtime = Some(runtime(Some(0), Some(1)));
+        let text = announce(&outcome);
+        assert!(
+            text.contains(
+                ":: host mounts followed as host input (HERMIT_HOST_MOUNT_FOLLOWED), outside the \
+                 comparison: run 1: 0, run 2: 1; L2 holds only relative to an unchanging host \
+                 filesystem for them\n"
+            ),
+            "{text}"
+        );
+        outcome.runtime = Some(runtime(None, Some(2)));
+        let text = announce(&outcome);
+        assert!(text.contains("run 1: unknown, run 2: 2;"), "{text}");
     }
 
     // A plain `--verify` (Stripped) and `--verify-strict` (Canonical) print the

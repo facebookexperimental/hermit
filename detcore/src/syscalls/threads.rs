@@ -2477,14 +2477,16 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         // Outside hermit-cli's container (`DetConfig::in_hermit_container`:
         // `--no-namespace`, a library caller) a clone that makes a namespace
-        // is refused by name, as such an unshare is: the child's namespaces
-        // would be made below the launcher's, while Detcore's records of the
-        // guest's namespaces assume Hermit's container (seat A review of
-        // 5a89de11, finding 7). Where Linux refuses the flags with EINVAL the
-        // guest gets that instead, and a clone3 whose flags cannot be read,
-        // or name a bit clone3 does not know, is left to the checks below.
+        // whose records assume that container (user, mount, time) is refused
+        // by name, as such an unshare is: one decision,
+        // `unshare_namespaces::refused_outside_hermit_container` (seat A,
+        // round 2, G1); the PID, UTS, IPC, cgroup and network kinds go on.
+        // Where Linux refuses the flags with EINVAL the guest gets that
+        // instead, and a clone3 whose flags cannot be read, or name a bit
+        // clone3 does not know, is left to the checks below.
         if !self.cfg.in_hermit_container
             && let Some(namespaces) = clone_namespace_flags(&guest.memory(), &clone_family)
+            && super::unshare_namespaces::refused_outside_hermit_container(namespaces) != 0
         {
             let user_limit = matches!(clone_family, syscalls::family::CloneFamily::Clone3(_))
                 .then(|| guest.user_address_limit().ok().map(|limit| limit.max_end))

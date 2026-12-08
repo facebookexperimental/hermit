@@ -1151,9 +1151,22 @@ impl IdentityGuard {
             .chain(backend)
             .collect();
         let base = hermit::base_mountpoint_mount_ids();
-        Ok(Some(ContainerMountTable::select(
-            &rows, &installed, &base, &never,
-        )))
+        let mut table = ContainerMountTable::select(&rows, &installed, &base, &never);
+        // Each hidden mount's unique ID, which the kernel never reuses, read
+        // with the table: Detcore checks a hidden mount is still attached
+        // before it maps a file on its classic ID, which a later mount can
+        // take (`ContainerMountTable::shown_mount_id_checked`).
+        if let Some((namespace, unique_ids)) = mount_unique_ids() {
+            table.hidden_unique_ids = table
+                .hidden_ancestors
+                .iter()
+                .filter_map(|(classic, _)| {
+                    unique_ids.get(classic).map(|unique| (*classic, *unique))
+                })
+                .collect();
+            table.mount_namespace_id = namespace;
+        }
+        Ok(Some(table))
     }
 
     /// Include an automatically-created private `/tmp` in mountinfo provenance.
@@ -1427,7 +1440,22 @@ fn frozen_group_contents() -> Result<Vec<u8>, Error> {
 /// Write one frozen file into the staged `/etc`, with the mode the frozen
 /// file binds used (0644: what the host files carry). Returns the staged
 /// file's path.
-fn write_frozen_etc_file(stage: &Path, guest_path: &Path, bytes: &[u8]) -> Result<PathBuf, Error> {
+fn write_frozen_etc_file(
+    stage: &Path,
+    guest_path: &Path,
+    bytes: &[u8],
+    file_size_limit: Option<u64>,
+) -> Result<PathBuf, Error> {
+    // Hermit's own content (the group database it renders, the cache it
+    // captured), which no live host file can stand in for.
+    if let Some(limit) = file_size_limit.filter(|limit| bytes.len() as u64 > *limit) {
+        anyhow::bail!(Error::new(PolicyRefusal).context(format!(
+            "refusing the staged guest /etc: the frozen guest file for {} is {} bytes, more \
+             than this process's RLIMIT_FSIZE of {limit} bytes lets Hermit write",
+            guest_path.display(),
+            bytes.len()
+        )));
+    }
     let path = stage.join(guest_path.file_name().unwrap_or_default());
     let mut file = File::create(&path).with_context(|| {
         format!(
@@ -1477,7 +1505,12 @@ fn require_guest_etc_stage(etc: &Path) -> Result<(), Error> {
 /// neither either), a FIFO, socket or device (a copy would not be that
 /// object), and an autofs mountpoint (walking into it would mount it). The
 /// cover bind over the guest's `/etc` is read-only ([`frozen_etc_stage`]),
-/// so the copies are too. Entries named in `skip` (the frozen identity
+/// so the copies are too. A file larger than `file_size_limit`, the
+/// invoking process's own `RLIMIT_FSIZE` ([`file_size_limit`]), stays a
+/// live bind too: Hermit cannot write it, and its setup must not be refused
+/// (or ended by `SIGXFSZ`) by a limit the run was given. Only such a file
+/// can then change under the guest during the run; the count is returned
+/// and logged. Entries named in `skip` (the frozen identity
 /// files, already staged as regular files) get no mirror entry. Entry order
 /// is sorted, so the staged tree -- and the mount plan -- is a
 /// deterministic function of the host directory at launch: nothing the host
@@ -1490,7 +1523,8 @@ fn mirror_etc_stage(
     stage: &Path,
     skip: &[&std::ffi::OsStr],
     mounts: &mut Vec<PlannedMount>,
-) -> Result<(), Error> {
+    file_size_limit: Option<u64>,
+) -> Result<usize, Error> {
     use std::os::unix::ffi::OsStringExt;
     let autofs: std::collections::BTreeSet<PathBuf> = namespace_rows()
         .context("Failed to read the host mount table for the staged guest /etc")?
@@ -1508,7 +1542,7 @@ fn mirror_etc_stage(
                 })
         })
         .collect::<Result<_, _>>()?;
-    mirror_etc_dir(etc, stage, &autofs, skip, mounts)
+    mirror_etc_dir(etc, stage, &autofs, skip, mounts, file_size_limit)
 }
 
 /// What [`freeze_etc_file`] made of one host `/etc` regular file.
@@ -1526,6 +1560,32 @@ enum FrozenEtcFile {
     /// FIFO, socket or device the host mounted over it): it stays a live
     /// bind, as such entries are, since a copy would not be that object.
     NotRegular,
+    /// It is larger than the invoking process's own `RLIMIT_FSIZE` soft
+    /// limit lets Hermit write ([`file_size_limit`]): Linux refuses the
+    /// write past the limit with `EFBIG`, raising `SIGXFSZ` first, whose
+    /// default action ends Hermit, so no copy is attempted. It stays a live
+    /// bind of the host file, as one Hermit cannot read does.
+    OverFileSizeLimit,
+}
+
+/// The invoking process's `RLIMIT_FSIZE` soft limit, in bytes, or `None`
+/// where it is unlimited: the largest file Hermit's own setup can write
+/// (`generic_write_check_limits`, mm/filemap.c, which refuses a write
+/// starting at or past it with `EFBIG` after sending `SIGXFSZ`, and cuts a
+/// write that would cross it short). A limit given to the run (`ulimit -f`,
+/// a test that cuts a recording stream) applies to Hermit itself, which
+/// cannot raise its hard limit, so the staged `/etc` copies only what fits
+/// under it ([`FrozenEtcFile::OverFileSizeLimit`]).
+fn file_size_limit() -> Option<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: getrlimit writes one rlimit through the pointer.
+    if unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) } != 0 {
+        return None;
+    }
+    (limit.rlim_cur != libc::RLIM_INFINITY).then_some(limit.rlim_cur)
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
@@ -1556,10 +1616,16 @@ enum FrozenEtcFile {
 /// still changing after a few reads, the setup is typed
 /// [`hermit::SetupDetached`], which the launcher retries with a fresh
 /// stage. A file Hermit may not read ([`FrozenEtcFile::Unreadable`]), one
-/// that vanished after the listing ([`FrozenEtcFile::Vanished`]) and a name
-/// that reaches no regular file ([`FrozenEtcFile::NotRegular`]) are not
+/// that vanished after the listing ([`FrozenEtcFile::Vanished`]), a name
+/// that reaches no regular file ([`FrozenEtcFile::NotRegular`]) and a file
+/// larger than `file_size_limit` ([`FrozenEtcFile::OverFileSizeLimit`],
+/// decided from its size before anything is read or written) are not
 /// copied; any other failure refuses by name, as the stage does.
-fn freeze_etc_file(source: &Path, target: &Path) -> Result<FrozenEtcFile, Error> {
+fn freeze_etc_file(
+    source: &Path,
+    target: &Path,
+    file_size_limit: Option<u64>,
+) -> Result<FrozenEtcFile, Error> {
     use std::os::unix::fs::OpenOptionsExt;
     const ATTEMPTS: u32 = 3;
     let refuse = |what: String| {
@@ -1604,6 +1670,9 @@ fn freeze_etc_file(source: &Path, target: &Path) -> Result<FrozenEtcFile, Error>
             .map_err(|errno| refuse(format!("it cannot be inspected: {errno}")))?;
         if before.st_mode & libc::S_IFMT != libc::S_IFREG {
             break;
+        }
+        if file_size_limit.is_some_and(|limit| before.st_size as u64 > limit) {
+            return Ok(FrozenEtcFile::OverFileSizeLimit);
         }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
@@ -1662,14 +1731,17 @@ fn freeze_etc_file(source: &Path, target: &Path) -> Result<FrozenEtcFile, Error>
 }
 
 /// One directory of [`mirror_etc_stage`]: `stage` already exists. `skip`
-/// applies at the top only, where the frozen identity files are.
+/// applies at the top only, where the frozen identity files are. Returns
+/// how many files below it were left live binds because they are larger
+/// than `file_size_limit` ([`FrozenEtcFile::OverFileSizeLimit`]).
 fn mirror_etc_dir(
     host: &Path,
     stage: &Path,
     autofs: &std::collections::BTreeSet<PathBuf>,
     skip: &[&std::ffi::OsStr],
     mounts: &mut Vec<PlannedMount>,
-) -> Result<(), Error> {
+    file_size_limit: Option<u64>,
+) -> Result<usize, Error> {
     let refuse = |path: &Path, what: &str| {
         Error::new(PolicyRefusal).context(format!(
             "refusing the staged guest /etc: cannot stage host /etc entry {} ({what}); \
@@ -1700,6 +1772,7 @@ fn mirror_etc_dir(
         .collect::<Result<_, _>>()
         .map_err(|_| refuse(host, "a directory entry cannot be read"))?;
     entries.sort_by_key(|entry| entry.file_name());
+    let mut over_limit = 0;
     for entry in entries {
         let name = entry.file_name();
         if skip.contains(&name.as_os_str()) {
@@ -1732,7 +1805,7 @@ fn mirror_etc_dir(
                 Err(_) => return Err(refuse(&source, "its metadata cannot be read")),
             };
             fs::create_dir(&target).map_err(|_| refuse(&source, "its copy"))?;
-            mirror_etc_dir(&source, &target, autofs, &[], mounts)?;
+            over_limit += mirror_etc_dir(&source, &target, autofs, &[], mounts, file_size_limit)?;
             // Mode and times once filled: a read-only host mode (0555) must
             // not refuse staging its own contents, and filling it moved its
             // modification time.
@@ -1758,12 +1831,16 @@ fn mirror_etc_dir(
                 return Err(refuse(&source, "its copy's times"));
             }
         } else if file_type.is_file() {
-            match freeze_etc_file(&source, &target)? {
+            match freeze_etc_file(&source, &target, file_size_limit)? {
                 // Read-only through the cover bind, as the frozen identity
                 // files are.
                 FrozenEtcFile::Frozen | FrozenEtcFile::Vanished => {}
                 FrozenEtcFile::Unreadable | FrozenEtcFile::NotRegular => {
                     live(&source, &target, false, mounts)?;
+                }
+                FrozenEtcFile::OverFileSizeLimit => {
+                    live(&source, &target, false, mounts)?;
+                    over_limit += 1;
                 }
             }
         } else if file_type.is_fifo()
@@ -1779,7 +1856,7 @@ fn mirror_etc_dir(
             ));
         }
     }
-    Ok(())
+    Ok(over_limit)
 }
 
 /// The guest's `etc` as private mounts no host rename can detach: a staged
@@ -1825,6 +1902,22 @@ struct FrozenEtcStage {
     mounts: Vec<PlannedMount>,
     stage: EtcStage,
     roots: Vec<MountInfoRootSource>,
+    /// How many host files are bound live because they are larger than the
+    /// process's `RLIMIT_FSIZE` soft limit, and that limit, when any is
+    /// ([`FrozenEtcFile::OverFileSizeLimit`]): what the one warning names
+    /// ([`over_file_size_limit_warning`]).
+    over_file_size_limit: Option<(usize, u64)>,
+}
+
+/// The one warning a stage with `count` host files over the process's
+/// `RLIMIT_FSIZE` soft limit `limit` gives
+/// ([`FrozenEtcFile::OverFileSizeLimit`]).
+fn over_file_size_limit_warning(count: usize, limit: u64) -> String {
+    format!(
+        "WARNING: {count} host /etc file(s) are larger than this process's RLIMIT_FSIZE \
+         ({limit} bytes) lets Hermit copy, so the guest's /etc binds them live from the host: \
+         a change the host makes to one of them during the run reaches the guest."
+    )
 }
 
 fn frozen_etc_stage(
@@ -1841,6 +1934,20 @@ fn frozen_etc_stage_in(
     etc: &Path,
     group: Option<(&[u8], &[u8])>,
     cache: Option<(&CapturedLdSoCache, &[u8])>,
+) -> Result<Option<FrozenEtcStage>, Error> {
+    frozen_etc_stage_within(temp, etc, group, cache, file_size_limit())
+}
+
+/// [`frozen_etc_stage_in`] for a process whose `RLIMIT_FSIZE` soft limit is
+/// `limit` ([`file_size_limit`]): a host file larger than it stays a live
+/// bind ([`FrozenEtcFile::OverFileSizeLimit`]), one WARN gives their count,
+/// and a frozen identity file larger than it is refused by name.
+fn frozen_etc_stage_within(
+    temp: &Path,
+    etc: &Path,
+    group: Option<(&[u8], &[u8])>,
+    cache: Option<(&CapturedLdSoCache, &[u8])>,
+    limit: Option<u64>,
 ) -> Result<Option<FrozenEtcStage>, Error> {
     if group.is_none() && cache.is_none() {
         return Ok(None);
@@ -1869,12 +1976,12 @@ fn frozen_etc_stage_in(
     let mut frozen: Vec<(PathBuf, PathBuf, &[u8])> = Vec::new();
     if let Some((group, root)) = group {
         let guest = etc.join("group");
-        let file = write_frozen_etc_file(&stage, &guest, group)?;
+        let file = write_frozen_etc_file(&stage, &guest, group, limit)?;
         frozen.push((file, guest, root));
     }
     if let Some((cache, root)) = cache {
         let guest = etc.join("ld.so.cache");
-        let file = write_frozen_etc_file(&stage, &guest, &cache.bytes)?;
+        let file = write_frozen_etc_file(&stage, &guest, &cache.bytes, limit)?;
         frozen.push((file, guest, root));
     }
     let mut mounts = Vec::new();
@@ -1882,7 +1989,10 @@ fn frozen_etc_stage_in(
         .iter()
         .filter_map(|(_, guest, _)| guest.file_name())
         .collect();
-    mirror_etc_stage(etc, &stage, &skip, &mut mounts)?;
+    let over_limit = mirror_etc_stage(etc, &stage, &skip, &mut mounts, limit)?;
+    let over_file_size_limit = limit
+        .filter(|_| over_limit > 0)
+        .map(|limit| (over_limit, limit));
     fs::set_permissions(&stage, fs::Permissions::from_mode(etc_mode))
         .context("Failed to set permissions on the staged guest /etc")?;
     // Read-only: the stage's copies are the guest's view of the host's files
@@ -1906,6 +2016,7 @@ fn frozen_etc_stage_in(
         mounts,
         stage: guard,
         roots,
+        over_file_size_limit,
     }))
 }
 
@@ -2064,7 +2175,16 @@ pub(super) fn identity_hardening_mounts_on(
             mounts: etc_mounts,
             stage,
             roots,
+            over_file_size_limit,
         }) => {
+            if let Some((count, limit)) = over_file_size_limit {
+                // Staging runs before the run's logger exists, so this goes
+                // to stderr directly, as `warn_unrewritten_bind` does.
+                crate::app::tracing::diagnostic_eprintln!(
+                    "{}",
+                    over_file_size_limit_warning(count, limit)
+                );
+            }
             mounts.extend(etc_mounts);
             mountinfo_roots.extend(roots);
             Some(stage)
@@ -7023,10 +7143,122 @@ pub fn classify_container_result<T>(
 #[path = "../../../tests/common/readonly_proc.rs"]
 mod readonly_proc;
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-statx-mnt-id): the unique IDs of the
+// container namespace's mounts, for the container mount table.
+/// The kernel's ID of this process's mount namespace, and the 64-bit unique
+/// mount ID of each of its mounts by classic mount ID: one `listmount(2)`
+/// from the namespace's root (paged), then one `statmount(2)` of each
+/// mount's basic facts and namespace ID. `None` where the kernel has
+/// neither call (before Linux 6.8) or one fails: the container mount table
+/// then records no unique IDs, and Detcore keeps its static mapping of
+/// hidden mounts.
+fn mount_unique_ids() -> Option<(u64, std::collections::BTreeMap<u64, u64>)> {
+    const SYS_STATMOUNT: libc::c_long = 457;
+    const SYS_LISTMOUNT: libc::c_long = 458;
+    const LSMT_ROOT: u64 = u64::MAX;
+    const MNT_ID_REQ_SIZE_VER0: u32 = 24;
+    const STATMOUNT_MNT_BASIC: u64 = 0x2;
+    const STATMOUNT_MNT_NS_ID: u64 = 0x40;
+    let request = |mnt_id: u64, param: u64| {
+        let mut req = [0_u8; 24];
+        req[0..4].copy_from_slice(&MNT_ID_REQ_SIZE_VER0.to_le_bytes());
+        req[8..16].copy_from_slice(&mnt_id.to_le_bytes());
+        req[16..24].copy_from_slice(&param.to_le_bytes());
+        req
+    };
+    let mut ids: Vec<u64> = Vec::new();
+    let mut last = 0_u64;
+    loop {
+        let req = request(LSMT_ROOT, last);
+        let mut page = [0_u64; 512];
+        // SAFETY: listmount reads `req` and writes at most `page.len()` IDs
+        // into `page`, both live for the call.
+        let count = unsafe {
+            libc::syscall(
+                SYS_LISTMOUNT,
+                req.as_ptr(),
+                page.as_mut_ptr(),
+                page.len(),
+                0,
+            )
+        };
+        let count = usize::try_from(count).ok()?;
+        ids.extend_from_slice(&page[..count.min(page.len())]);
+        if count < page.len() {
+            break;
+        }
+        last = *ids.last()?;
+    }
+    let mut namespace = 0_u64;
+    let mut unique_ids = std::collections::BTreeMap::new();
+    for unique in ids {
+        let req = request(unique, STATMOUNT_MNT_BASIC | STATMOUNT_MNT_NS_ID);
+        let mut answer = [0_u8; 512];
+        // SAFETY: statmount reads `req` and writes at most `answer.len()`
+        // bytes into `answer`, both live for the call.
+        let result = unsafe {
+            libc::syscall(
+                SYS_STATMOUNT,
+                req.as_ptr(),
+                answer.as_mut_ptr(),
+                answer.len(),
+                0,
+            )
+        };
+        if result != 0 {
+            // A mount detached between the listing and its statmount names
+            // no mount the table holds; any other failure leaves no record.
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                continue;
+            }
+            return None;
+        }
+        let u64_at = |at: usize| u64::from_le_bytes(answer[at..at + 8].try_into().unwrap());
+        let u32_at = |at: usize| u32::from_le_bytes(answer[at..at + 4].try_into().unwrap());
+        // `struct statmount`: `mnt_id` at 40, `mnt_id_old` at 56, `mnt_ns_id`
+        // at 112 (include/uapi/linux/mount.h).
+        unique_ids.insert(u64::from(u32_at(56)), u64_at(40));
+        namespace = u64_at(112);
+    }
+    (namespace != 0).then_some((namespace, unique_ids))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::container_clone::CheckedClone;
+
+    /// `mount_unique_ids` reads this process's own mount namespace: one
+    /// unique ID for every classic ID its `mountinfo` lists, and the
+    /// namespace's ID. On a kernel without listmount and statmount it reads
+    /// nothing, which the table then records as no unique IDs.
+    #[test]
+    fn mount_unique_ids_cover_every_mount_this_namespace_lists() {
+        let Some((namespace, unique_ids)) = mount_unique_ids() else {
+            eprintln!(
+                "mount_unique_ids_cover_every_mount_this_namespace_lists: NOT RUN: no \
+                 listmount and statmount on this kernel"
+            );
+            return;
+        };
+        assert_ne!(namespace, 0);
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let classic = mountinfo
+            .lines()
+            .filter_map(|line| line.split(' ').next()?.parse::<u64>().ok())
+            .collect::<std::collections::BTreeSet<_>>();
+        let listed = unique_ids
+            .keys()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(listed, classic);
+        let distinct = unique_ids
+            .values()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(distinct.len(), unique_ids.len(), "unique IDs are distinct");
+    }
 
     /// The `uid=` and `gid=` options go; every other option stays, in order.
     #[test]
@@ -7512,6 +7744,7 @@ mod tests {
             &std::collections::BTreeSet::new(),
             &[],
             &mut mounts,
+            None,
         )
         .unwrap();
         let bound = |source: PathBuf, target: PathBuf| {
@@ -8612,6 +8845,7 @@ mod tests {
                     mounts,
                     stage,
                     roots: _roots,
+                    over_file_size_limit: _,
                 } = frozen_etc_stage(
                     &guest_etc,
                     Some((b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT)),
@@ -9018,6 +9252,82 @@ mod tests {
         assert!(
             leaked.is_empty(),
             "the failed setup left its staged /etc behind: {leaked:?}"
+        );
+    }
+
+    // A host /etc file larger than the process's RLIMIT_FSIZE soft limit is
+    // decided from its size before anything is written (no EFBIG, no
+    // SIGXFSZ): it stays a live bind of the host file, a smaller one is still
+    // copied, and the stage counts them for its one warning. A frozen
+    // identity file larger than the limit, Hermit's own content, is refused
+    // by name.
+    #[test]
+    fn etc_files_over_the_file_size_limit_stay_live_binds() {
+        const LIMIT: u64 = 64;
+        let sandbox = tempfile::tempdir().unwrap();
+        let etc = sandbox.path().join("etc");
+        fs::create_dir_all(etc.join("udev")).unwrap();
+        fs::write(etc.join("hosts"), b"HOSTS").unwrap();
+        fs::write(etc.join("udev/hwdb.bin"), vec![7_u8; 4096]).unwrap();
+        fs::write(etc.join("services"), vec![b's'; 65]).unwrap();
+        let built = frozen_etc_stage_within(
+            sandbox.path(),
+            &etc,
+            Some((b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT)),
+            None,
+            Some(LIMIT),
+        )
+        .unwrap()
+        .expect("a frozen group builds a staged /etc");
+        let stage = &built.stage.stage;
+        assert_eq!(
+            fs::read(stage.join("hosts")).unwrap(),
+            b"HOSTS",
+            "a file within the limit is copied"
+        );
+        for name in ["udev/hwdb.bin", "services"] {
+            let placeholder = stage.join(name);
+            assert_eq!(
+                fs::metadata(&placeholder).unwrap().len(),
+                0,
+                "{name}: nothing is written for a file over the limit"
+            );
+            assert!(
+                built.mounts.iter().any(|planned| {
+                    planned.backend
+                        && planned.mount == Mount::bind(etc.join(name), &placeholder).optional()
+                }),
+                "{name}: a file over the limit is bound live from the host"
+            );
+        }
+        assert_eq!(
+            built.over_file_size_limit,
+            Some((2, LIMIT)),
+            "the warning's count and limit"
+        );
+        assert!(
+            over_file_size_limit_warning(2, LIMIT).starts_with(
+                "WARNING: 2 host /etc file(s) are larger than this process's RLIMIT_FSIZE \
+                 (64 bytes)"
+            ),
+            "the warning names the count and the limit"
+        );
+        drop(built);
+
+        let error = frozen_etc_stage_within(
+            sandbox.path(),
+            &etc,
+            Some((&[b'g'; 65], DETERMINISTIC_GROUP_ROOT)),
+            None,
+            Some(LIMIT),
+        )
+        .err()
+        .expect("a frozen group larger than the limit is refused");
+        assert!(error.downcast_ref::<PolicyRefusal>().is_some(), "{error:#}");
+        assert!(
+            format!("{error:#}")
+                .contains("is 65 bytes, more than this process's RLIMIT_FSIZE of 64 bytes"),
+            "{error:#}"
         );
     }
 
