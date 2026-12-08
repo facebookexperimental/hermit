@@ -209,6 +209,8 @@ static RECORD_LOCK_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SETNS_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static UNSHARE_TASK_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLOSE_RANGE_UNSHARE_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static USER_NS_FSID_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static SETNS_REFUSAL_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGKILL_ROBUST_PSHARED_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GUEST_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCESS_SIGNAL_TARGET_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -3583,6 +3585,16 @@ fn sigchld_busy_sibling_guest() -> &'static Path {
 /// `tests/c/unshare_task_rows.c`, built once per test process.
 fn unshare_task_rows_guest() -> &'static Path {
     UNSHARE_TASK_ROWS_GUEST.get_or_init(|| compile_c_guest("unshare_task_rows"))
+}
+
+/// `tests/c/setns_refusal_rows.c`, built once per test process.
+fn setns_refusal_rows_guest() -> &'static Path {
+    SETNS_REFUSAL_ROWS_GUEST.get_or_init(|| compile_c_guest("setns_refusal_rows"))
+}
+
+/// `tests/c/user_ns_fsid_rows.c`, built once per test process.
+fn user_ns_fsid_rows_guest() -> &'static Path {
+    USER_NS_FSID_ROWS_GUEST.get_or_init(|| compile_c_guest("user_ns_fsid_rows"))
 }
 
 /// `tests/c/close_range_unshare_rows.c`, built once per test process.
@@ -28621,11 +28633,18 @@ fn strict_verified_stdout(guest: &Path) -> String {
 }
 
 /// tests/c/unshare_task_rows.c: unshare(2) of the flags that unshare no
-/// namespace, performed with Linux's semantics (`ksys_unshare`): a thread's
-/// `CLONE_FILES` copy of the descriptor table and `CLONE_FS` copy of its
-/// working directory are its own (`Detcore::unshare_descriptor_table`),
-/// `CLONE_SYSVSEM` succeeds, and `CLONE_THREAD`, `CLONE_SIGHAND` and
-/// `CLONE_VM` are EINVAL beside another thread and 0 alone. Strict verify at
+/// namespace, performed or decided with Linux's semantics (`ksys_unshare`):
+/// a thread's `CLONE_FILES` copy of the descriptor table and `CLONE_FS` copy
+/// of its working directory are its own (`Detcore::unshare_descriptor_table`;
+/// rows that differ between a shared and a private table, and the
+/// `/proc/self/fd` and `/proc/thread-self/fd` listings Detcore renders from
+/// its record), `CLONE_SYSVSEM` succeeds, and `CLONE_THREAD`,
+/// `CLONE_SIGHAND` and `CLONE_VM` are decided from the schedule's records
+/// (`Scheduler::unshare_task_check`): EINVAL beside a live thread, 0 alone
+/// and 0 right after a thread was joined (natively that row is racy, EINVAL
+/// in 2 of 8 runs measured on devbig449 while the kernel had not yet
+/// released the thread; Hermit gives Linux's usual 0 every time), and
+/// EINVAL before EPERM for a caller without CAP_SYS_ADMIN. Strict verify at
 /// bitwise parity, printing what Linux prints.
 #[test]
 fn run_ptrace_unshare_of_task_sharing_flags_follows_linux() {
@@ -28633,11 +28652,13 @@ fn run_ptrace_unshare_of_task_sharing_flags_follows_linux() {
     assert_eq!(
         strict_verified_stdout(unshare_task_rows_guest()),
         "thread unshare(CLONE_FILES): 0\n\
-         thread close(shared): 0\n\
-         thread fcntl(shared, F_GETFD): -1 Bad file descriptor\n\
-         thread open: ok\n\
-         main fcntl(shared, F_GETFD): 0\n\
-         main fcntl(thread's descriptor, F_GETFD): 0\n\
+         thread open: a new number\n\
+         thread close(closed): 0\n\
+         thread fcntl(closed, F_GETFD): -1 Bad file descriptor\n\
+         thread /proc/thread-self/fd: 0 1 2 3 5\n\
+         main fcntl(closed, F_GETFD): 0\n\
+         main fcntl(thread's descriptor, F_GETFD): -1 Bad file descriptor\n\
+         main /proc/self/fd: 0 1 2 3 4\n\
          thread unshare(CLONE_FS): 0\n\
          thread chdir(/): 0\n\
          thread cwd: /, main cwd: /tmp\n\
@@ -28645,33 +28666,66 @@ fn run_ptrace_unshare_of_task_sharing_flags_follows_linux() {
          unshare(CLONE_SIGHAND) beside a thread: -1 Invalid argument\n\
          unshare(CLONE_VM) beside a thread: -1 Invalid argument\n\
          unshare(CLONE_SYSVSEM) beside a thread: 0\n\
+         unshare(CLONE_VM) right after a join: 0\n\
          alone unshare(CLONE_THREAD): 0\n\
          alone unshare(CLONE_SIGHAND): 0\n\
          alone unshare(CLONE_VM): 0\n\
          alone unshare(CLONE_FILES): 0\n\
          alone unshare(CLONE_FS): 0\n\
-         alone fcntl(shared, F_GETFD): 0\n\
+         alone fcntl(kept, F_GETFD): 0\n\
          child status: 0\n\
+         without CAP_SYS_ADMIN, unshare(CLONE_NEWUTS|CLONE_THREAD) beside a thread: -1 Invalid argument\n\
+         without CAP_SYS_ADMIN, unshare(CLONE_NEWUTS): -1 Operation not permitted\n\
+         done\n"
+    );
+}
+
+/// tests/c/user_ns_fsid_rows.c: in a user namespace the guest makes and maps
+/// (uid 7, gid 8, as rr's unshare test maps them), setfsuid and setfsgid
+/// return the previous filesystem id, the kernel's there: Detcore answers
+/// them from the kernel's current fs-id and changes nothing, as the identity
+/// queries are already the kernel's there. Strict verify at bitwise parity,
+/// printing what Linux prints.
+#[test]
+fn run_ptrace_setfsuid_in_a_guest_user_namespace_returns_its_fs_id() {
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        strict_verified_stdout(user_ns_fsid_rows_guest()),
+        "getuid: 7, getgid: 8\n\
+         setfsuid(7): 7\n\
+         setfsgid(8): 8\n\
+         setfsuid(-1): 7\n\
          done\n"
     );
 }
 
 /// tests/c/close_range_unshare_rows.c: close_range(2) with
-/// CLOSE_RANGE_UNSHARE, alone and with CLOSE_RANGE_CLOEXEC, from a thread
-/// whose table the main thread shares (the close or marking acts on the
-/// thread's copy alone) and from a single-threaded child, and Linux's EINVAL
-/// rows. Strict verify at bitwise parity, printing what Linux prints.
+/// CLOSE_RANGE_UNSHARE, alone and with CLOSE_RANGE_CLOEXEC, each from its own
+/// thread whose table the main thread genuinely shares (the close or the
+/// marking acts on the thread's copy alone: rows that differ between a
+/// shared and a private table, the `/proc/thread-self/fd` and `/proc/self/fd`
+/// listings Detcore renders from its record, and a listing after an exec of
+/// a copy of main's table), the size of a copy whose range covers the
+/// highest descriptor (its listing's end offset), a single-threaded child,
+/// and Linux's EINVAL rows. Strict verify at bitwise parity, printing what
+/// Linux prints.
 #[test]
 fn run_ptrace_close_range_unshare_acts_on_the_callers_copy() {
     let _guard = hermit_run_guard();
     assert_eq!(
         strict_verified_stdout(close_range_unshare_rows_guest()),
-        "thread close_range(closed, closed, UNSHARE): 0\n\
-         thread fcntl(closed, F_GETFD): -1 Bad file descriptor\n\
-         thread close_range(marked, marked, UNSHARE|CLOEXEC): 0\n\
+        "thread close_range(marked, marked, UNSHARE|CLOEXEC): 0\n\
          thread fcntl(marked, F_GETFD): 1\n\
-         main fcntl(closed, F_GETFD): 0\n\
          main fcntl(marked, F_GETFD): 0\n\
+         after exec /proc/self/fd: 0 1 2 3 4 200\n\
+         thread close_range(closed, closed, UNSHARE): 0\n\
+         thread fcntl(closed, F_GETFD): -1 Bad file descriptor\n\
+         thread /proc/thread-self/fd: 0 1 2 4 200\n\
+         main fcntl(closed, F_GETFD): 0\n\
+         main /proc/self/fd: 0 1 2 3 4 200\n\
+         thread close_range(3, ~0U, UNSHARE): 0\n\
+         thread /proc/thread-self/fd: 0 1 2 (end offset 66)\n\
+         main /proc/self/fd: 0 1 2 3 4 200 (end offset 258)\n\
          alone close_range(marked, marked, UNSHARE|CLOEXEC): 0\n\
          alone fcntl(marked, F_GETFD): 1\n\
          alone close_range(closed, closed, UNSHARE): 0\n\
@@ -28680,6 +28734,77 @@ fn run_ptrace_close_range_unshare_acts_on_the_callers_copy() {
          close_range(3, 3, unknown flag): -1 Invalid argument\n\
          close_range(9, 3, UNSHARE): -1 Invalid argument\n\
          done\n"
+    );
+}
+
+/// tests/c/setns_refusal_rows.c: the setns(2) calls Detcore refuses by name
+/// (`Detcore::handle_setns`): into a user, PID, mount or time namespace
+/// through the nsfs file of its namespace link, and through a pidfd. With
+/// `--allow-unsupported-syscalls` each refusal is logged by its reason and the
+/// guest receives EPERM, while an O_PATH namespace descriptor gets Linux's
+/// EBADF first. Without the flag, under `--strict`, the run stops at the
+/// first refusal with the policy-refusal exit, naming it.
+#[test]
+fn run_ptrace_setns_refuses_by_name_what_it_does_not_model() {
+    let _guard = hermit_run_guard();
+    let guest = setns_refusal_rows_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--allow-unsupported-syscalls",
+        "--",
+        guest,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(
+        stdout(&output),
+        "setns(user, its type): -1 Operation not permitted\n\
+         setns(pid, its type): -1 Operation not permitted\n\
+         setns(mnt, its type): -1 Operation not permitted\n\
+         setns(time, its type): -1 Operation not permitted\n\
+         pidfd_open: ok\n\
+         setns(pidfd, CLONE_NEWUTS): -1 Operation not permitted\n\
+         setns(O_PATH uts, CLONE_NEWUTS): -1 Bad file descriptor\n\
+         done\n"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for reason in [
+        "setns into a user namespace: Detcore does not follow a task's move between user namespaces",
+        "setns into a PID namespace",
+        "setns into a mount namespace: the mount model does not follow",
+        "setns into a time namespace: Detcore's virtual clock is one for the run",
+        "setns through a pidfd",
+    ] {
+        assert!(
+            stderr.contains(reason),
+            "missing refusal {reason:?}:\n{stderr}"
+        );
+    }
+    let strict = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--",
+        guest,
+    ];
+    let output = hermit(&strict);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("setns into a user namespace"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 

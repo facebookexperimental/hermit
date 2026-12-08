@@ -9652,15 +9652,101 @@ impl<T: RecordOrReplay> Detcore<T> {
         // CLOSE_RANGE_UNSHARE, the caller's table copied first as the kernel
         // copies it.
         let unshare = flags & CLOSE_RANGE_UNSHARE != 0;
+        if unshare && let Some(reason) = Self::leader_table_unshare_refusal(guest).await {
+            let reason = format!("close_range(CLOSE_RANGE_UNSHARE): {reason}");
+            crate::syscalls::helpers::report_refusal_reason(
+                self.cfg.panic_on_unsupported_syscalls,
+                &format!("[dtid {}] {reason}", guest.thread_state().dettid),
+            );
+            return self
+                .refuse_unserviceable_operation_because(
+                    guest,
+                    Sysno::close_range,
+                    Errno::EPERM,
+                    &reason,
+                )
+                .await;
+        }
+        let cloexec = flags & CLOSE_RANGE_CLOEXEC != 0;
+        let range = match (i32::try_from(first), i32::try_from(last)) {
+            (Ok(first), Ok(last)) => Some(first..=last),
+            (Ok(first), Err(_)) => Some(first..=RawFd::MAX),
+            _ => None,
+        };
+        if !cloexec {
+            if let Some(refusal) = self
+                .refuse_close_of_waited_listener(guest, Sysno::close_range, first..=last)
+                .await
+            {
+                return refusal;
+            }
+            if let Some(range) = range.clone()
+                && let Some(refusal) = self
+                    .refuse_flock_close(guest, Sysno::close_range, range)
+                    .await
+            {
+                return refusal;
+            }
+        }
+        // A table another task shares is split first, by the kernel's own
+        // `unshare(CLONE_FILES)` (`unshare_fd`, the `dup_fd` Linux's
+        // close_range also makes first), and Detcore's record with it
+        // (`Self::unshare_descriptor_table`); the call is then performed
+        // without CLOSE_RANGE_UNSHARE, on the caller's copy alone. A Linux
+        // provider that does not implement that unshare (ENOSYS) refuses the
+        // call by name: it is never performed on the shared table.
+        let copies = unshare
+            && guest
+                .thread_state()
+                .file_metadata
+                .lock()
+                .unwrap()
+                .may_be_shared();
+        let mut copied = false;
+        let call = if copies {
+            let split = Syscall::from_raw(
+                Sysno::unshare,
+                reverie::syscalls::SyscallArgs::new(libc::CLONE_FILES as usize, 0, 0, 0, 0, 0),
+            );
+            match guest.inject(split).await {
+                Ok(_) => copied = self.unshare_descriptor_table(guest).await,
+                Err(Errno::ENOSYS) => {
+                    let reason = "close_range(CLOSE_RANGE_UNSHARE) on a descriptor table another task shares: the Linux provider beneath this backend does not implement unshare(CLONE_FILES) (ENOSYS), by which Detcore splits the table first (named refusal; with --allow-unsupported-syscalls the guest receives ENOSYS)";
+                    crate::syscalls::helpers::report_refusal_reason(
+                        self.cfg.panic_on_unsupported_syscalls,
+                        &format!("[dtid {}] {reason}", guest.thread_state().dettid),
+                    );
+                    return self
+                        .refuse_unserviceable_operation_because(
+                            guest,
+                            Sysno::close_range,
+                            Errno::ENOSYS,
+                            reason,
+                        )
+                        .await;
+                }
+                Err(errno) => return Err(errno.into()),
+            }
+            Syscall::from_raw(
+                Sysno::close_range,
+                reverie::syscalls::SyscallArgs::new(
+                    first as usize,
+                    last as usize,
+                    (flags & !CLOSE_RANGE_UNSHARE) as usize,
+                    0,
+                    0,
+                    0,
+                ),
+            )
+        } else {
+            call
+        };
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(nested-containers-s2): close_range with
         // CLOSE_RANGE_CLOEXEC, performed by the kernel, records followed.
-        if flags & CLOSE_RANGE_CLOEXEC != 0 {
+        if cloexec {
             let result = self.record_or_replay(guest, call).await;
             if result.is_ok() {
-                if unshare {
-                    self.unshare_descriptor_table(guest).await;
-                }
                 for fd in guest.thread_state().descriptors_in_range(first, last) {
                     if !guest.thread_state().set_unmodelled_cloexec(fd, true) {
                         let _ = guest
@@ -9671,36 +9757,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             return result.map_err(Error::from);
         }
-        if first <= last
-            && let Some(refusal) = self
-                .refuse_close_of_waited_listener(guest, Sysno::close_range, first..=last)
-                .await
-        {
-            return refusal;
-        }
-
-        let range = match (i32::try_from(first), i32::try_from(last)) {
-            (Ok(first), Ok(last)) => Some(first..=last),
-            (Ok(first), Err(_)) => Some(first..=RawFd::MAX),
-            _ => None,
-        };
-        if let Some(range) = range.clone()
-            && let Some(refusal) = self
-                .refuse_flock_close(guest, Sysno::close_range, range)
-                .await
-        {
-            return refusal;
-        }
-        // With CLOSE_RANGE_UNSHARE, a table another task shares keeps every
-        // descriptor the call closes in the caller's copy: closing a channel
-        // end there readies nothing for its peer.
-        let copies = unshare
-            && guest
-                .thread_state()
-                .file_metadata
-                .lock()
-                .unwrap()
-                .may_be_shared();
+        // A copy's closes ready nothing for a channel end's peer: the shared
+        // table keeps every descriptor the call closes in the copy.
         let channel_ends = if copies {
             Vec::new()
         } else {
@@ -9712,10 +9770,15 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
         let result = self.record_or_replay(guest, call).await;
         if result.is_ok() {
-            if unshare {
-                self.unshare_descriptor_table(guest).await;
-            }
             let released = guest.thread_state_mut().remove_fd_range(first, last);
+            if copied {
+                guest
+                    .thread_state()
+                    .file_metadata
+                    .lock()
+                    .unwrap()
+                    .size_as_unshared_copy();
+            }
             for open_file_id in released {
                 self.release_port_for_open_file(guest, open_file_id).await;
             }
