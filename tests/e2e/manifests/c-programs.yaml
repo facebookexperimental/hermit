@@ -22492,8 +22492,8 @@ test:
         backends_disabled:
           dbt: Reverie BackendCapabilities::DBT delivers_preemption_timer_events=false and its Guest refuses set_timer, so a pure-userspace spin is never preempted and this guest can only reach its starvation cap (https://github.com/facebookexperimental/hermit/issues/119)
           sabre: Reverie BackendCapabilities::SABRE delivers_preemption_timer_events=false, so a pure-userspace spin is never preempted and this guest can only reach its starvation cap (https://github.com/facebookexperimental/hermit/issues/119)
-          liteinst: Reverie BackendCapabilities::LITEINST_IN_GUEST delivers_preemption_timer_events=false and the in-guest host refuses set_timer with ENOSYS, so a pure-userspace spin runs unpreempted to its next syscall (https://github.com/facebookexperimental/hermit/issues/119)
-          in-guest-trap: The in-guest trap host shares LiteInst's set_timer ENOSYS refusal (delivers_preemption_timer_events=false), so a pure-userspace spin is never preempted (https://github.com/facebookexperimental/hermit/issues/119)
+          liteinst: Reverie BackendCapabilities::LITEINST_IN_GUEST delivers_preemption_timer_events=false, so Detcore arms no timer (its runtime, with patched syscall sites, also answers set_timer and set_timer_precise with ENOSYS), and a pure-userspace spin runs unpreempted to its next syscall (https://github.com/facebookexperimental/hermit/issues/119)
+          in-guest-trap: Reverie BackendCapabilities::LITEINST_IN_GUEST_TRAP delivers_preemption_timer_events=false, so Detcore arms no timer (its runtime delivers set_timer on x86-64 but answers set_timer_precise with ENOSYS), and a pure-userspace spin is never preempted (https://github.com/facebookexperimental/hermit/issues/119)
       naked:
         ci: false
         ci_disabled_reason: 'NOT-EXERCISED: this cell asserts strict verification under Hermit preemption; native scheduling also preempts and would pass without testing the gap, so there is no naked oracle to run.'

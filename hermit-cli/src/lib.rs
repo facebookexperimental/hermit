@@ -1354,11 +1354,11 @@ impl std::error::Error for LiteinstInGuestRefusal {}
 ///
 /// - A maximum timeslice, while the backend's capability row says it does not
 ///   deliver preemption timer events ([`backend_delivers_preemption_timer`]):
-///   patched LiteInst's `set_timer` refuses with `ENOSYS`, and the trap
-///   route's `set_timer_precise` does, and Detcore treats a failed timer
-///   request as fatal (`.expect("Failed to set timer")`), so the guest would
-///   panic at its first scheduling point. The CLI refuses `--max-timeslice`
-///   earlier, on the same capability; this covers library callers.
+///   Detcore then arms no timer, so a thread that makes no syscall would run
+///   past the maximum until its next one ([`in_guest_max_timeslice_refusal`]
+///   names what each route's runtime lacks). The CLI refuses
+///   `--max-timeslice` earlier, on the same capability; this covers library
+///   callers.
 /// - A kernel older than Linux 6.5 ([`in_guest_liteinst_kernel_gap`]).
 /// - A guest program that would run code before, or without, the runtime's
 ///   constructor ([`in_guest_liteinst_program_gap`]).
@@ -1383,12 +1383,7 @@ fn refuse_in_guest_liteinst_run(
     } else if config.max_timeslice.is_some() && !backend_delivers_preemption_timer(backend) {
         // Keyed on the backend's stated capability, not on its name: a
         // timeslice needs the preemption timer delivered.
-        Some(
-            "it cannot deliver Detcore's preemption timer yet (the in-guest Tool host refuses \
-             set_timer with ENOSYS), so the run would fail at its first timeslice; pass \
-             --max-timeslice=disabled"
-                .to_owned(),
-        )
+        Some(in_guest_max_timeslice_refusal(backend).to_owned())
     } else if let Some(gap) = in_guest_liteinst_kernel_gap(&running_kernel_release()) {
         Some(gap)
     } else {
@@ -4161,9 +4156,40 @@ pub fn backend_capabilities(backend: Backend) -> reverie::BackendCapabilities {
 /// events, so `--max-timeslice` really preempts a thread that makes no syscall:
 /// the backend's stated `delivers_preemption_timer_events`. ptrace (and e9patch
 /// preprocessing, which runs on it) and KVM do. SaBRe accepts a timer request
-/// and delivers nothing; DBT and in-guest LiteInst refuse it.
+/// and delivers nothing; DBT refuses it, and in-guest LiteInst refuses the
+/// precise one ([`in_guest_max_timeslice_refusal`]).
 pub fn backend_delivers_preemption_timer(backend: Backend) -> bool {
     backend_capabilities(backend).delivers_preemption_timer_events
+}
+
+/// Why in-guest LiteInst `backend` refuses a maximum timeslice while its
+/// capability row claims no preemption timer
+/// ([`backend_delivers_preemption_timer`]): Detcore then arms no timer at
+/// all, so the maximum would not bound a thread that makes no syscall. Each
+/// route names what its runtime lacks: the trap route's paused guest clock
+/// delivers the imprecise `set_timer` on x86-64 (a timeslice keeps the
+/// signal-delivery gate, which excludes that clock, off:
+/// [`in_guest_signal_delivery_gate`]), and only `set_timer_precise` returns
+/// `ENOSYS`; with patched sites the runtime keeps no paused clock and
+/// returns `ENOSYS` for both. Shared by `hermit run`'s option check and
+/// `refuse_in_guest_liteinst_run`.
+pub fn in_guest_max_timeslice_refusal(backend: Backend) -> &'static str {
+    match backend {
+        Backend::InGuestTrap => {
+            "its runtime delivers only the imprecise set_timer (on x86-64) and answers \
+             set_timer_precise, the timer Detcore arms for a slice end, with ENOSYS; its \
+             capability row therefore claims no preemption timer, so Detcore arms none, and a \
+             thread that makes no syscall would run past the maximum timeslice until its next \
+             one; pass --max-timeslice=disabled"
+        }
+        _ => {
+            "its runtime keeps no paused guest clock under patched syscall sites and answers \
+             both set_timer and set_timer_precise with ENOSYS; its capability row therefore \
+             claims no preemption timer, so Detcore arms none, and a thread that makes no \
+             syscall would run past the maximum timeslice until its next one; pass \
+             --max-timeslice=disabled"
+        }
+    }
 }
 
 /// The backend prerequisite of `DetConfig::untrap_passthrough_syscalls`: the
