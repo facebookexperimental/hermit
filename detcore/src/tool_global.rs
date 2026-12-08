@@ -6151,6 +6151,7 @@ impl GlobalState {
                 // without CLONE_FS has its own root.
                 let _sched = self.lock_rpc_scheduler(false).await;
                 self.process_auxv.lock().unwrap().mark_changed_root(dtid);
+                self.guest_mounts.lock().unwrap().note_chroot(dtid);
                 R::MarkChangedRoot(())
             }
             GlobalRequest::GuestMounts(rpc) => {

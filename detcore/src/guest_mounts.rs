@@ -649,6 +649,9 @@ pub(crate) struct GuestMountState {
     root_parent: BTreeMap<nsm::NsId, u64>,
     /// The device shown for each superblock, from the run's device pool.
     presented_dev: BTreeMap<nsm::SbId, (u32, u32)>,
+    /// Tasks whose root `chroot` changed: their root is not tracked as a
+    /// model location yet, so their mount-family calls are refused by name.
+    chrooted: std::collections::BTreeSet<nsm::TaskKey>,
 }
 
 fn timespec((sec, nsec): (i64, i32)) -> nsm::Timespec {
@@ -753,6 +756,9 @@ impl GuestMountState {
     /// its first stop). Nothing is recorded for a parent in the launch
     /// namespace, or before the model exists.
     pub(crate) fn fork(&mut self, parent: DetTid, child: DetTid, new_mount_ns: bool) {
+        if self.chrooted.contains(&Self::task_key(parent)) {
+            self.chrooted.insert(Self::task_key(child));
+        }
         if let Some(ns) = self.ns_of(parent)
             && !new_mount_ns
             && self.default_ns != Some(ns)
@@ -764,6 +770,13 @@ impl GuestMountState {
     /// A thread left (from Detcore's exit bookkeeping).
     pub(crate) fn forget(&mut self, task: DetTid) {
         self.model.forget_task(Self::task_key(task));
+        self.chrooted.remove(&Self::task_key(task));
+    }
+
+    /// `task` changed its root with `chroot` (from the chroot arm's
+    /// bookkeeping).
+    pub(crate) fn note_chroot(&mut self, task: DetTid) {
+        self.chrooted.insert(Self::task_key(task));
     }
 
     /// Seed the caller's namespace (step C of the brief): every mount of the
@@ -994,6 +1007,15 @@ impl GuestMountState {
         facts: &[Result<WireFact, i32>],
         _presentation: &DetPresentation,
     ) -> MountReply {
+        if self.chrooted.contains(&Self::task_key(task)) {
+            return MountReply::Refuse {
+                errno: libc::EPERM,
+                reason: "the caller changed its root with chroot, which the mount model does not \
+                         track yet"
+                    .to_owned(),
+                unsupported: true,
+            };
+        }
         let (Some(ns), Some(user_ns)) = (self.ns_of(task), self.user_ns) else {
             return MountReply::Diverged {
                 detail: "the caller's mount namespace is not modeled".to_owned(),

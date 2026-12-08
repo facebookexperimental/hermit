@@ -632,19 +632,6 @@ impl<T: RecordOrReplay> Detcore<T> {
         paths: &[(usize, bool)],
     ) -> Result<i64, Error> {
         let sysno = call.number();
-        if guest
-            .thread_state()
-            .changed_root
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return self
-                .refuse_mount_by_name(
-                    guest,
-                    call,
-                    "the caller changed its root with chroot, which the mount model does not track yet",
-                )
-                .await;
-        }
         let scratch = match self.map_scratch(guest).await {
             Ok(scratch) => scratch,
             Err(PerformerFailure(detail)) => {
@@ -793,6 +780,16 @@ impl<T: RecordOrReplay> Detcore<T> {
         match reply {
             MountReply::Committed { result, summary } => {
                 crate::detlog!("[mounts] committed {}", summary);
+                // A pivot moved this task's root: the guest's `/` is no
+                // longer the launch namespace's, so Detcore treats its root
+                // as changed, as after chroot (the model, not the static
+                // table, renders its mount table).
+                if matches!(op, MountOp::PivotRoot { .. }) && result.is_ok() {
+                    guest
+                        .thread_state()
+                        .changed_root
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 Transition::Guest(result.map_err(|errno| Errno::new(errno).into()))
             }
             MountReply::Diverged { detail } => Transition::Diverged("commit", detail),
