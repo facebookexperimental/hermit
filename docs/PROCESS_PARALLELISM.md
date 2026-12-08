@@ -167,13 +167,17 @@ member list or facts.
 
 `try_capture_retained_tasks` first derives readiness from those inventories,
 held callbacks and native-work records. An incomplete inventory, an unheld
-owner, retained vfork ownership or unsettled native work returns `NotReady`
+owner (including one retained during its normal exit hook), retained vfork
+ownership or unsettled native work returns `NotReady`
 without changing custody, pins, the collection sequence or active reservation,
 or publishing a run failure. The backend checks all member states before
 installing any pin. Custody mutexes use a private address order solely to avoid
 deadlock; that order is not a scheduling priority. Successful attempts use the
-same map reads and original-generation checks as strict capture. Identity or
-stop failures are errors, and any failure after pinning still fails the run.
+same map reads and original-generation checks as strict capture. Detected owner
+or stop invariant failures publish a named run failure even before pinning,
+outside all inventory, custody and native-work locks. Unsupported capture, an
+already-held collection and checked identity exhaustion refuse without failing
+the run or reserving a new collection. Any failure after pinning fails the run.
 The strict `capture_retained_tasks` operation continues to abort on not-ready
 owners; it must not be used to poll readiness.
 
@@ -181,12 +185,18 @@ The release controls let either process initiate capture, then observe the
 other process reach its next real syscall after release while the initiator
 stays held. Refusal controls also cover an installed observer parked outside
 its callback and an execed `CLONE_VFORK` child still retained by the backend.
-The newborn-only and retiring-owner branches remain untested independently.
+The newborn-only branch remains untested independently.
 Retry controls cover an actual Effect owner becoming held at its next Ready
 boundary, and an already-returned native operation becoming closed. Each first
 attempt returns its exact not-ready reason; the first successful capture keeps
 collection sequence one, records current facts and releases for actual guest
-progress. Retry-specific newborn, retiring and vfork controls remain open.
+progress. The retiring-owner controls hold a real child's normal exit hook
+open: an attempt returns `OwnerNotHeld`, then captures the remaining owner with
+sequence one after the hook finishes and releases it for guest progress.
+Strict capture during the same exit hook publishes its named run failure
+before returning. Retry-specific newborn and vfork controls remain open.
+Pre-pin owner/stop invariant failure publication still lacks a discriminating
+real-process control; malformed private state is not a lifecycle fixture.
 
 Vfork exclusion lasts until the retained child's final retirement, including
 after a successful exec. Since glibc `posix_spawn` uses vfork, this prevents
