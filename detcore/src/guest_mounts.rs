@@ -1688,6 +1688,9 @@ impl GuestMountState {
                 detail: "the reading is of another mount namespace than the caller's".to_owned(),
             };
         }
+        if let Err(detail) = self.follow_root_changes(ns, table) {
+            return MountReply::Diverged { detail };
+        }
         let rows: Vec<nsm::KernelMount> = table.mounts.iter().map(KernelMount::model_row).collect();
         // Which mounts vanished, found on a copy: the reading must fit a
         // detach of whole subtrees (`detach_vanished`).
@@ -1816,6 +1819,52 @@ impl GuestMountState {
             detached.len(),
             ns.0
         );
+        Ok(())
+    }
+
+    /// Roots the host renamed, outside the guest's calls, on mounts the model
+    /// holds in `ns`: when the host replaces or removes the file or directory
+    /// a bind's root is (a service refreshing a bound file under /etc by a
+    /// rename over it), the mount stays attached on the old dentry and Linux
+    /// names its root `<path>//deleted` from then on. That is host input, as
+    /// a host file change is. A hidden mount's new root name is followed: no
+    /// row the guest is shown carries it, and no call the guest can make
+    /// reads a hidden mount's root (a bind of a hidden source is refused by
+    /// name; a recursive bind's copies of it are hidden too). A mount the
+    /// guest is shown whose root changed stops the run by name.
+    fn follow_root_changes(&mut self, ns: nsm::NsId, table: &KernelTable) -> Result<(), String> {
+        for row in &table.mounts {
+            let Some(id) = self.model.mount_by_kernel(row.unique_id) else {
+                continue;
+            };
+            let changed = self.model.mount(id).is_some_and(|m| {
+                m.ns == ns && m.state == nsm::MountState::Visible && m.kernel_root != row.root
+            });
+            if !changed {
+                continue;
+            }
+            if self.presented.contains_key(&id) {
+                let path = self
+                    .model
+                    .visible_path(id)
+                    .map(|p| String::from_utf8_lossy(&p).into_owned())
+                    .unwrap_or_default();
+                return Err(format!(
+                    "the host changed the root of a mount the guest is shown ({}) outside any of \
+                     its mount calls: the file or directory it binds was replaced or removed",
+                    String::from_utf8_lossy(&self.presented_mount_point(path.as_bytes()))
+                ));
+            }
+            self.model
+                .follow_kernel_root(id, row.root.clone())
+                .map_err(|divergence| divergence.detail)?;
+            // Host facts only, and never a compared line.
+            tracing::warn!(
+                "[mounts] the host changed the root of a hidden mount in model namespace {} (a \
+                 bound file or directory was replaced or removed)",
+                ns.0
+            );
+        }
         Ok(())
     }
 
@@ -2238,11 +2287,13 @@ impl GuestMountState {
                 }
             }
         }
-        if !new_ns
-            && !outcome.table.mounts.is_empty()
-            && let Err(detail) = self.follow_detaches_during_call(ns, &outcome.table, facts)
-        {
-            return diverged(detail);
+        if !new_ns && !outcome.table.mounts.is_empty() {
+            if let Err(detail) = self.follow_root_changes(ns, &outcome.table) {
+                return diverged(detail);
+            }
+            if let Err(detail) = self.follow_detaches_during_call(ns, &outcome.table, facts) {
+                return diverged(detail);
+            }
         }
         let Some(caller) = self.caller(task, ns) else {
             return diverged("the caller's mount namespace has no root".to_owned());
@@ -3204,6 +3255,105 @@ mod tests {
         match handle(&mut state, bind(102, "/tmp/w")) {
             MountReply::Admit { .. } => {}
             other => panic!("a bind of a shown mount should be admitted, got {other:?}"),
+        }
+    }
+
+    /// A bound file the host replaced (its root is then named `//deleted`):
+    /// a hidden mount's new root name is followed, between calls and in a
+    /// call's reading back, with no stop; a mount the guest is shown whose
+    /// root changed stops the run by name.
+    #[test]
+    fn a_root_the_host_replaced_is_followed_when_hidden() {
+        let table = |state_root: &str, shown_root: &str| {
+            let mut state = km(102, 100, 12, "/etc/state", 3);
+            state.root = state_root.as_bytes().to_vec();
+            let mut hosts = km(101, 100, 11, "/etc/hosts", 2);
+            hosts.root = shown_root.as_bytes().to_vec();
+            KernelTable {
+                ns_id: 77,
+                mounts: vec![km(100, 99, 10, "/", 1), hosts, state],
+            }
+        };
+        let view = shown_view(&[10, 11]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let task = DetTid::from_raw(3);
+        let handle = |state: &mut GuestMountState, rpc: MountRpc| {
+            state.handle(task, rpc, &mut Pool(0), &mut Devs(0), &view, &presentation)
+        };
+        let seeded = || {
+            let mut state = GuestMountState::default();
+            assert_eq!(
+                handle(
+                    &mut state,
+                    MountRpc::Seed {
+                        table: table("/etc/state", "/etc/hosts"),
+                        now: (0, 0),
+                    }
+                ),
+                MountReply::Seeded
+            );
+            handle(
+                &mut state,
+                MountRpc::Prepare {
+                    kernel_ns: 77,
+                    cap_sys_admin: true,
+                },
+            );
+            state
+        };
+        // The hidden bind's file was replaced: followed, between calls and
+        // in a call's reading back.
+        let mut state = seeded();
+        assert_eq!(
+            handle(
+                &mut state,
+                MountRpc::Reconcile {
+                    table: table("/etc/state//deleted", "/etc/hosts"),
+                    operands: Vec::new(),
+                }
+            ),
+            MountReply::Seeded
+        );
+        let mut state = seeded();
+        let private_root = MountRpc::Commit {
+            op: MountOp::Mount {
+                source: None,
+                target: b"/".to_vec(),
+                fstype: None,
+                flags: nsm::MS_PRIVATE,
+                data: None,
+            },
+            facts: vec![Ok(WireFact {
+                kernel_mount_id: 100,
+                path: b"/".to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: true,
+                final_is_symlink: false,
+            })],
+            outcome: Outcome {
+                result: Ok(0),
+                table: table("/etc/state//deleted", "/etc/hosts"),
+            },
+            now: (0, 0),
+        };
+        assert!(
+            matches!(
+                handle(&mut state, private_root),
+                MountReply::Committed { result: Ok(0), .. }
+            ),
+            "a followed root change lets the call commit"
+        );
+        // A shown bind's file was replaced: a stop by name.
+        let mut state = seeded();
+        match handle(
+            &mut state,
+            MountRpc::Reconcile {
+                table: table("/etc/state", "/etc/hosts//deleted"),
+                operands: Vec::new(),
+            },
+        ) {
+            MountReply::Diverged { detail } => assert!(detail.contains("shown"), "{detail}"),
+            other => panic!("not stopped: {other:?}"),
         }
     }
 
