@@ -209,6 +209,8 @@ static RECORD_LOCK_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SETNS_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static UNSHARE_TASK_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLOSE_RANGE_UNSHARE_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static USER_NS_FSID_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static SETNS_REFUSAL_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGKILL_ROBUST_PSHARED_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GUEST_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCESS_SIGNAL_TARGET_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -3587,6 +3589,16 @@ fn sigchld_busy_sibling_guest() -> &'static Path {
 /// `tests/c/unshare_task_rows.c`, built once per test process.
 fn unshare_task_rows_guest() -> &'static Path {
     UNSHARE_TASK_ROWS_GUEST.get_or_init(|| compile_c_guest("unshare_task_rows"))
+}
+
+/// `tests/c/setns_refusal_rows.c`, built once per test process.
+fn setns_refusal_rows_guest() -> &'static Path {
+    SETNS_REFUSAL_ROWS_GUEST.get_or_init(|| compile_c_guest("setns_refusal_rows"))
+}
+
+/// `tests/c/user_ns_fsid_rows.c`, built once per test process.
+fn user_ns_fsid_rows_guest() -> &'static Path {
+    USER_NS_FSID_ROWS_GUEST.get_or_init(|| compile_c_guest("user_ns_fsid_rows"))
 }
 
 /// `tests/c/close_range_unshare_rows.c`, built once per test process.
@@ -16557,6 +16569,187 @@ fn run_kvm_a_mount_in_the_first_namespace_is_refused_by_name() {
     );
 }
 
+/// Signal 33's bit in a signal set (`SigIgn`, `InitialSignals::ignored`).
+const SIGNAL_33: u64 = 1 << 32;
+
+/// `hermit_command(args)`, run with signal 33 ignored in hermit's own process
+/// when `ignore` holds and at its default action when not, as two launchers
+/// leave it: safehermit's systemd-run service ignores it, an interactive
+/// shell does not. A raw `rt_sigaction`, because glibc refuses signals 32
+/// and 33.
+fn hermit_with_signal_33(args: &[&str], ignore: bool) -> Output {
+    let mut command = hermit_command(args);
+    let handler = if ignore { libc::SIG_IGN } else { libc::SIG_DFL };
+    // SAFETY: the callback makes one rt_sigaction system call with a value on
+    // its own stack; it allocates nothing and is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            // The kernel's sigaction: handler, flags, restorer and mask.
+            let action: [u64; 4] = [handler as u64, 0, 0, 0];
+            if libc::syscall(
+                libc::SYS_rt_sigaction,
+                33,
+                action.as_ptr(),
+                std::ptr::null_mut::<u64>(),
+                8,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let action = if ignore { "ignored" } else { "at its default" };
+    hermit_test::hermit_output(
+        &format!("hermit {args:?} with signal 33 {action}"),
+        &mut command,
+    )
+}
+
+/// The `SigIgn` mask a guest printed from its `/proc/self/status`.
+fn printed_sigign(stdout: &str) -> u64 {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("SigIgn:"))
+        .map(|mask| u64::from_str_radix(mask.trim(), 16).expect("SigIgn is hexadecimal"))
+        .unwrap_or_else(|| panic!("the guest printed no SigIgn line:\n{stdout}"))
+}
+
+/// The signal state a guest starts with is a declared input of the run.
+/// Hermit leaves what its launcher gave (a guest inherits ignored signals
+/// across `execve`, as `nohup` relies on) and declares it in the run's
+/// summary (`initial_signals`). Two launchers, one ignoring signal 33 and one
+/// not, give guests that see different `SigIgn` masks, and summaries that
+/// declare exactly what each guest saw, so the differing input is visible.
+#[test]
+fn the_launchers_signal_state_is_a_declared_input() {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let run = |ignore: bool| {
+        let summary = directory.path().join(format!("summary-{ignore}.json"));
+        let summary_arg = summary.to_str().expect("summary path is UTF-8").to_owned();
+        let args = [
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--summary-json",
+            summary_arg.as_str(),
+            "--",
+            "/bin/sh",
+            "-c",
+            "grep '^SigIgn:' /proc/self/status",
+        ];
+        let output = hermit_with_signal_33(&args, ignore);
+        assert_success(&output, &args);
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&summary).unwrap()).unwrap();
+        let declared = json["initial_signals"]["ignored"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("the summary declares no initial_signals: {json}"));
+        (printed_sigign(&stdout(&output)), declared)
+    };
+    let (seen_default, declared_default) = run(false);
+    let (seen_ignored, declared_ignored) = run(true);
+    assert_eq!(
+        seen_default & SIGNAL_33,
+        0,
+        "a launcher that leaves signal 33 at its default gave a guest that ignores it"
+    );
+    assert_eq!(
+        seen_ignored & SIGNAL_33,
+        SIGNAL_33,
+        "Hermit must leave a signal its launcher ignored ignored in the guest"
+    );
+    assert_eq!(
+        declared_default, seen_default,
+        "the summary declares what the guest saw"
+    );
+    assert_eq!(
+        declared_ignored, seen_ignored,
+        "the summary declares what the guest saw"
+    );
+    assert_eq!(
+        declared_default ^ declared_ignored,
+        SIGNAL_33,
+        "the two declared inputs must differ in signal 33 alone"
+    );
+}
+
+/// A replay starts its guest with the signal state its recording declared
+/// (`hermit::guest_signals::start_with`), as it replays the recorded
+/// arguments and environment, not with what the replay's own launcher left.
+/// Recorded under a launcher that ignores signal 33 and replayed under one
+/// that does not, the replay's guest starts with signal 33 ignored, as
+/// Detcore's declaration in the replay's log shows (the guest's own read of
+/// `/proc/self/status` is replayed from the recording either way).
+#[test]
+fn a_replay_starts_its_guest_with_the_recorded_signal_state() {
+    let _guard = hermit_run_guard();
+    let data = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let directory = data.path().to_str().expect("data path is UTF-8").to_owned();
+    let record_args = [
+        "record",
+        "start",
+        "--data-dir",
+        directory.as_str(),
+        "--base-env=minimal",
+        "--",
+        "/bin/sh",
+        "-c",
+        "grep '^SigIgn:' /proc/self/status",
+    ];
+    let record = hermit_with_signal_33(&record_args, true);
+    assert_success(&record, &record_args);
+    let metadata_path = fs::read_dir(data.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("metadata.json"))
+        .find(|candidate| candidate.is_file())
+        .expect("no recording metadata.json");
+    let metadata: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
+    let recorded = &metadata["initial_signals"];
+    let (ignored, blocked) = (
+        recorded["ignored"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("the recording declares no initial_signals: {recorded}")),
+        recorded["blocked"].as_u64().expect("a declared mask"),
+    );
+    assert_eq!(ignored & SIGNAL_33, SIGNAL_33, "{recorded}");
+    let log = data.path().join("replay.log");
+    let log_arg = log.to_str().expect("log path is UTF-8").to_owned();
+    let replay_args = [
+        "--log",
+        "info",
+        "--log-file",
+        log_arg.as_str(),
+        "replay",
+        "--autopilot",
+        "--data-dir",
+        directory.as_str(),
+    ];
+    let replay = hermit_with_signal_33(&replay_args, false);
+    assert_success(&replay, &replay_args);
+    assert_eq!(
+        printed_sigign(&stdout(&replay)),
+        printed_sigign(&stdout(&record)),
+        "the replay's guest printed another SigIgn"
+    );
+    let declared = format!(
+        "the guest starts with signal state SigIgn {ignored:016x}, SigBlk {blocked:016x} (a \
+         declared input)"
+    );
+    let replayed = fs::read_to_string(&log).unwrap();
+    assert!(
+        replayed.contains(&declared),
+        "the replay's guest did not start with the recorded signal state ({declared}); its \
+         declarations: {:?}",
+        replayed
+            .lines()
+            .filter(|line| line.contains("signal state"))
+            .collect::<Vec<_>>()
+    );
+}
+
 /// The mountpoints of `mountinfo`'s rows, in order.
 fn mountinfo_mountpoints(mountinfo: &str) -> Vec<String> {
     mountinfo
@@ -28940,11 +29133,18 @@ fn strict_verified_stdout(guest: &Path) -> String {
 }
 
 /// tests/c/unshare_task_rows.c: unshare(2) of the flags that unshare no
-/// namespace, performed with Linux's semantics (`ksys_unshare`): a thread's
-/// `CLONE_FILES` copy of the descriptor table and `CLONE_FS` copy of its
-/// working directory are its own (`Detcore::unshare_descriptor_table`),
-/// `CLONE_SYSVSEM` succeeds, and `CLONE_THREAD`, `CLONE_SIGHAND` and
-/// `CLONE_VM` are EINVAL beside another thread and 0 alone. Strict verify at
+/// namespace, performed or decided with Linux's semantics (`ksys_unshare`):
+/// a thread's `CLONE_FILES` copy of the descriptor table and `CLONE_FS` copy
+/// of its working directory are its own (`Detcore::unshare_descriptor_table`;
+/// rows that differ between a shared and a private table, and the
+/// `/proc/self/fd` and `/proc/thread-self/fd` listings Detcore renders from
+/// its record), `CLONE_SYSVSEM` succeeds, and `CLONE_THREAD`,
+/// `CLONE_SIGHAND` and `CLONE_VM` are decided from the schedule's records
+/// (`Scheduler::unshare_task_check`): EINVAL beside a live thread, 0 alone
+/// and 0 right after a thread was joined (natively that row is racy, EINVAL
+/// in 2 of 8 runs measured on devbig449 while the kernel had not yet
+/// released the thread; Hermit gives Linux's usual 0 every time), and
+/// EINVAL before EPERM for a caller without CAP_SYS_ADMIN. Strict verify at
 /// bitwise parity, printing what Linux prints.
 #[test]
 fn run_ptrace_unshare_of_task_sharing_flags_follows_linux() {
@@ -28952,11 +29152,13 @@ fn run_ptrace_unshare_of_task_sharing_flags_follows_linux() {
     assert_eq!(
         strict_verified_stdout(unshare_task_rows_guest()),
         "thread unshare(CLONE_FILES): 0\n\
-         thread close(shared): 0\n\
-         thread fcntl(shared, F_GETFD): -1 Bad file descriptor\n\
-         thread open: ok\n\
-         main fcntl(shared, F_GETFD): 0\n\
-         main fcntl(thread's descriptor, F_GETFD): 0\n\
+         thread open: a new number\n\
+         thread close(closed): 0\n\
+         thread fcntl(closed, F_GETFD): -1 Bad file descriptor\n\
+         thread /proc/thread-self/fd: 0 1 2 3 5\n\
+         main fcntl(closed, F_GETFD): 0\n\
+         main fcntl(thread's descriptor, F_GETFD): -1 Bad file descriptor\n\
+         main /proc/self/fd: 0 1 2 3 4\n\
          thread unshare(CLONE_FS): 0\n\
          thread chdir(/): 0\n\
          thread cwd: /, main cwd: /tmp\n\
@@ -28964,33 +29166,66 @@ fn run_ptrace_unshare_of_task_sharing_flags_follows_linux() {
          unshare(CLONE_SIGHAND) beside a thread: -1 Invalid argument\n\
          unshare(CLONE_VM) beside a thread: -1 Invalid argument\n\
          unshare(CLONE_SYSVSEM) beside a thread: 0\n\
+         unshare(CLONE_VM) right after a join: 0\n\
          alone unshare(CLONE_THREAD): 0\n\
          alone unshare(CLONE_SIGHAND): 0\n\
          alone unshare(CLONE_VM): 0\n\
          alone unshare(CLONE_FILES): 0\n\
          alone unshare(CLONE_FS): 0\n\
-         alone fcntl(shared, F_GETFD): 0\n\
+         alone fcntl(kept, F_GETFD): 0\n\
          child status: 0\n\
+         without CAP_SYS_ADMIN, unshare(CLONE_NEWUTS|CLONE_THREAD) beside a thread: -1 Invalid argument\n\
+         without CAP_SYS_ADMIN, unshare(CLONE_NEWUTS): -1 Operation not permitted\n\
+         done\n"
+    );
+}
+
+/// tests/c/user_ns_fsid_rows.c: in a user namespace the guest makes and maps
+/// (uid 7, gid 8, as rr's unshare test maps them), setfsuid and setfsgid
+/// return the previous filesystem id, the kernel's there: Detcore answers
+/// them from the kernel's current fs-id and changes nothing, as the identity
+/// queries are already the kernel's there. Strict verify at bitwise parity,
+/// printing what Linux prints.
+#[test]
+fn run_ptrace_setfsuid_in_a_guest_user_namespace_returns_its_fs_id() {
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        strict_verified_stdout(user_ns_fsid_rows_guest()),
+        "getuid: 7, getgid: 8\n\
+         setfsuid(7): 7\n\
+         setfsgid(8): 8\n\
+         setfsuid(-1): 7\n\
          done\n"
     );
 }
 
 /// tests/c/close_range_unshare_rows.c: close_range(2) with
-/// CLOSE_RANGE_UNSHARE, alone and with CLOSE_RANGE_CLOEXEC, from a thread
-/// whose table the main thread shares (the close or marking acts on the
-/// thread's copy alone) and from a single-threaded child, and Linux's EINVAL
-/// rows. Strict verify at bitwise parity, printing what Linux prints.
+/// CLOSE_RANGE_UNSHARE, alone and with CLOSE_RANGE_CLOEXEC, each from its own
+/// thread whose table the main thread genuinely shares (the close or the
+/// marking acts on the thread's copy alone: rows that differ between a
+/// shared and a private table, the `/proc/thread-self/fd` and `/proc/self/fd`
+/// listings Detcore renders from its record, and a listing after an exec of
+/// a copy of main's table), the size of a copy whose range covers the
+/// highest descriptor (its listing's end offset), a single-threaded child,
+/// and Linux's EINVAL rows. Strict verify at bitwise parity, printing what
+/// Linux prints.
 #[test]
 fn run_ptrace_close_range_unshare_acts_on_the_callers_copy() {
     let _guard = hermit_run_guard();
     assert_eq!(
         strict_verified_stdout(close_range_unshare_rows_guest()),
-        "thread close_range(closed, closed, UNSHARE): 0\n\
-         thread fcntl(closed, F_GETFD): -1 Bad file descriptor\n\
-         thread close_range(marked, marked, UNSHARE|CLOEXEC): 0\n\
+        "thread close_range(marked, marked, UNSHARE|CLOEXEC): 0\n\
          thread fcntl(marked, F_GETFD): 1\n\
-         main fcntl(closed, F_GETFD): 0\n\
          main fcntl(marked, F_GETFD): 0\n\
+         after exec /proc/self/fd: 0 1 2 3 4 200\n\
+         thread close_range(closed, closed, UNSHARE): 0\n\
+         thread fcntl(closed, F_GETFD): -1 Bad file descriptor\n\
+         thread /proc/thread-self/fd: 0 1 2 4 200\n\
+         main fcntl(closed, F_GETFD): 0\n\
+         main /proc/self/fd: 0 1 2 3 4 200\n\
+         thread close_range(3, ~0U, UNSHARE): 0\n\
+         thread /proc/thread-self/fd: 0 1 2 (end offset 66)\n\
+         main /proc/self/fd: 0 1 2 3 4 200 (end offset 258)\n\
          alone close_range(marked, marked, UNSHARE|CLOEXEC): 0\n\
          alone fcntl(marked, F_GETFD): 1\n\
          alone close_range(closed, closed, UNSHARE): 0\n\
@@ -28999,6 +29234,77 @@ fn run_ptrace_close_range_unshare_acts_on_the_callers_copy() {
          close_range(3, 3, unknown flag): -1 Invalid argument\n\
          close_range(9, 3, UNSHARE): -1 Invalid argument\n\
          done\n"
+    );
+}
+
+/// tests/c/setns_refusal_rows.c: the setns(2) calls Detcore refuses by name
+/// (`Detcore::handle_setns`): into a user, PID, mount or time namespace
+/// through the nsfs file of its namespace link, and through a pidfd. With
+/// `--allow-unsupported-syscalls` each refusal is logged by its reason and the
+/// guest receives EPERM, while an O_PATH namespace descriptor gets Linux's
+/// EBADF first. Without the flag, under `--strict`, the run stops at the
+/// first refusal with the policy-refusal exit, naming it.
+#[test]
+fn run_ptrace_setns_refuses_by_name_what_it_does_not_model() {
+    let _guard = hermit_run_guard();
+    let guest = setns_refusal_rows_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--allow-unsupported-syscalls",
+        "--",
+        guest,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(
+        stdout(&output),
+        "setns(user, its type): -1 Operation not permitted\n\
+         setns(pid, its type): -1 Operation not permitted\n\
+         setns(mnt, its type): -1 Operation not permitted\n\
+         setns(time, its type): -1 Operation not permitted\n\
+         pidfd_open: ok\n\
+         setns(pidfd, CLONE_NEWUTS): -1 Operation not permitted\n\
+         setns(O_PATH uts, CLONE_NEWUTS): -1 Bad file descriptor\n\
+         done\n"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for reason in [
+        "setns into a user namespace: Detcore does not follow a task's move between user namespaces",
+        "setns into a PID namespace",
+        "setns into a mount namespace: the mount model does not follow",
+        "setns into a time namespace: Detcore's virtual clock is one for the run",
+        "setns through a pidfd",
+    ] {
+        assert!(
+            stderr.contains(reason),
+            "missing refusal {reason:?}:\n{stderr}"
+        );
+    }
+    let strict = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--",
+        guest,
+    ];
+    let output = hermit(&strict);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("setns into a user namespace"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
@@ -50581,6 +50887,7 @@ fn run_with_post_publication_stall(stall_ms: u64, budget_ms: Option<&str>) -> (O
             stall_ms.to_string(),
         )
         .env_remove("HERMIT_FINALIZE_BUDGET_MS")
+        .env_remove("HERMIT_FINALIZE_CPU_BUDGET_MS")
         .stdin(Stdio::null());
     if let Some(budget) = budget_ms {
         command.env("HERMIT_FINALIZE_BUDGET_MS", budget);
@@ -50614,12 +50921,24 @@ fn a_teardown_stall_after_publication_completes_within_the_default_budget() {
 
 /// A child that does not exit within the finalize budget is cancelled, and the
 /// error says so and names the budget, so it cannot be mistaken for a guest
-/// killed by SIGKILL. The override bounds the wait: a 10 s stall under a
-/// 500 ms budget ends long before the stall would.
+/// killed by SIGKILL. The override bounds the wait: a 30 s stall under a
+/// 500 ms budget is cancelled while the child is still in the stall.
+///
+/// No assertion depends on how long anything took (dh-0bspvp). The stall is
+/// 60 times the budget, so the backstop fires first on any host where the
+/// parent runs at all. That it fired during the stall is read from what it
+/// observed: the error is the cancellation's, and its report shows the child
+/// still in user code ("not in exit"), sampled before the SIGKILL. The child's
+/// observation after the SIGKILL is not asserted: the post-cancel wait is the
+/// same 500 ms, so a slow kernel teardown leaves it Pending rather than
+/// Reaped. That a child exiting within its budget completes normally is
+/// checked by
+/// `a_teardown_stall_after_publication_completes_within_the_default_budget`,
+/// through the same budget code an override uses.
 #[test]
 fn a_child_that_outlives_the_finalize_budget_is_cancelled_with_the_budget_named() {
     let _lock = HERMIT_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (output, elapsed) = run_with_post_publication_stall(10_000, Some("500"));
+    let (output, _) = run_with_post_publication_stall(30_000, Some("500"));
     let stderr = stderr(&output);
     // EXIT-CLASS: hermit
     assert_eq!(output.status.code(), Some(125), "{stderr}");
@@ -50631,23 +50950,14 @@ fn a_child_that_outlives_the_finalize_budget_is_cancelled_with_the_budget_named(
         stderr.contains("this error reports a teardown stall"),
         "{stderr}"
     );
-    assert!(
-        elapsed < Duration::from_secs(8),
-        "cancellation waited for the stall instead of the budget: {elapsed:?}"
-    );
-
     // The wall backstop reports what the child's threads were doing, so a
     // stall in the kernel's teardown names its wait (dh-0bspvp). This child
-    // sleeps in user code.
+    // was still sleeping in its stall, in user code.
     assert!(
         stderr.contains("child threads before the cancellation: thread "),
         "{stderr}"
     );
     assert!(stderr.contains(" not in exit"), "{stderr}");
-
-    // Within the overridden budget, the same kind of stall completes.
-    let (output, _) = run_with_post_publication_stall(200, Some("5000"));
-    assert!(output.status.success(), "{}", self::stderr(&output));
 }
 
 /// dh-0bspvp: the inner tier of the finalize wait is CPU time, which load

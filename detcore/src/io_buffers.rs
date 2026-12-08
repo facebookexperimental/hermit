@@ -1349,6 +1349,9 @@ mod event_tests {
         unshare_injections: Option<Vec<usize>>,
         /// How many `GlobalRequest::PrivateTable` reports arrived.
         private_tables: Mutex<usize>,
+        /// What this fake scheduler answers to `GlobalRequest::UnshareTaskCheck`:
+        /// whether another thread of the caller's process is live.
+        other_live_thread: bool,
     }
 
     impl EventGuest {
@@ -1506,6 +1509,13 @@ mod event_tests {
                 GlobalRequest::PrivateTable => {
                     *self.private_tables.lock().unwrap() += 1;
                     GlobalResponse::PrivateTable(())
+                }
+                GlobalRequest::UnshareTaskCheck(_) => {
+                    GlobalResponse::UnshareTaskCheck(if self.other_live_thread {
+                        crate::scheduler::other_namespaces::UnshareTaskCheck::Einval
+                    } else {
+                        crate::scheduler::other_namespaces::UnshareTaskCheck::Admit
+                    })
                 }
                 request => panic!("unexpected readv event RPC: {request:?}"),
             };
@@ -1828,6 +1838,7 @@ mod event_tests {
             pairing_probe: None,
             unshare_injections: None,
             private_tables: Mutex::new(0),
+            other_live_thread: false,
         };
         (tool, guest)
     }
@@ -1907,27 +1918,56 @@ mod event_tests {
 
     /// `unshare(CLONE_FILES)` is performed, as Linux's `ksys_unshare`
     /// applies it (`unshare_fd`), and Detcore's record follows: this fixture
-    /// answers the injected `unshare` with the kernel's 0. Where another
-    /// thread of the process holds the descriptor table too, the caller gets
-    /// a copy of its own (`Detcore::unshare_descriptor_table`): a new table
-    /// holding the same descriptors, which the caller alone holds and which
-    /// its process's table becomes (it leads the process), while the shared
-    /// one counts one holder fewer; the lock ledger is told
-    /// (`GlobalRequest::PrivateTable`), and the copy is an INFO event. Where
-    /// no other task holds the table, it is kept, as Linux keeps it. This
-    /// restores the coverage of the row that pinned the old bare `EPERM`.
+    /// answers the injected `unshare` with the kernel's 0. Three callers:
+    /// - a thread of the process (not its leader) whose table another thread
+    ///   holds too gets a copy of its own (`Detcore::unshare_descriptor_table`):
+    ///   a new table holding the same descriptors, a new incarnation, which it
+    ///   alone holds, while the shared one counts one holder fewer and stays
+    ///   its process's table (`process_files`); the lock ledger is told
+    ///   (`GlobalRequest::PrivateTable`), and the copy is an INFO event;
+    /// - a leader whose table no other task holds keeps it, as Linux keeps
+    ///   it, with no report and no event;
+    /// - a leader whose table another live thread of its process holds is
+    ///   refused by name (`Detcore::leader_table_unshare_refusal`; this
+    ///   fixture allows unsupported operations, so the refusal is `EPERM`),
+    ///   before anything is performed;
+    /// - a leader whose holder count still names a thread whose exit the
+    ///   schedule granted (this fixture's scheduler answers that no other
+    ///   thread is live) is not refused: its table is copied, and becomes its
+    ///   process's.
+    /// This restores the coverage of the row that pinned the old bare `EPERM`.
     #[tokio::test(flavor = "current_thread")]
     async fn unshare_files_copies_a_shared_descriptor_table() {
-        for shared in [true, false] {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Caller {
+            SharingThread,
+            LoneLeader,
+            SharingLeader,
+            StaleLeader,
+        }
+        for caller in [
+            Caller::SharingThread,
+            Caller::LoneLeader,
+            Caller::SharingLeader,
+            Caller::StaleLeader,
+        ] {
             let (_tool, mut guest) = event_guest(FdType::Regular, None);
             guest.unshare_injections = Some(Vec::new());
             let pid = guest.thread.detpid.unwrap();
-            if shared {
-                // A second thread of the process holds the table.
+            if caller == Caller::SharingThread {
+                // A thread of process 1 that is not its leader.
+                guest.thread.dettid = DetTid::from_raw(2);
+            }
+            if caller != Caller::LoneLeader {
+                // A second thread of the process holds the table: live, but
+                // for the stale leader's, whose holder count names a thread
+                // whose exit the schedule granted.
                 guest.thread.file_metadata.lock().unwrap().join_holder(pid);
             }
+            guest.other_live_thread = caller == Caller::SharingLeader;
             let before = Arc::clone(&guest.thread.file_metadata);
             let old_table = before.lock().unwrap().files_id;
+            let old_process_files = guest.thread.process_files;
             let output = InfoCapture(Arc::new(Mutex::new(Vec::new())));
             let subscriber = tracing_subscriber::fmt()
                 .without_time()
@@ -1945,30 +1985,48 @@ mod event_tests {
                 .handle_syscall_event(&mut guest, call)
                 .await
                 .map_err(|error| error.into_errno().expect("an errno"));
-            assert_eq!(result, Ok(0), "shared: {shared}");
+            let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+            let copied = !Arc::ptr_eq(&before, &guest.thread.file_metadata);
+            let copy_event = text.contains("unshared its descriptor table: a copy of its own");
+            if caller == Caller::SharingLeader {
+                assert_eq!(result, Err(Errno::EPERM), "{caller:?}");
+                assert_eq!(
+                    guest.unshare_injections.as_deref(),
+                    Some(&[][..]),
+                    "nothing is performed"
+                );
+                assert!(!copied && !copy_event, "{caller:?}: {text}");
+                assert_eq!(*guest.private_tables.lock().unwrap(), 0);
+                continue;
+            }
+            assert_eq!(result, Ok(0), "{caller:?}");
             assert_eq!(
                 guest.unshare_injections.as_deref(),
                 Some(&[libc::CLONE_FILES as usize][..]),
                 "the call is performed, with the guest's mask"
             );
-            let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
-            let copied = !Arc::ptr_eq(&before, &guest.thread.file_metadata);
+            // The counted holders decide the copy, the schedule the refusal:
+            // the stale leader's table is copied, and becomes its process's.
+            let shared = matches!(caller, Caller::SharingThread | Caller::StaleLeader);
             assert_eq!(copied, shared, "a copy exactly where the table was shared");
-            assert_eq!(
-                text.contains("unshared its descriptor table: a copy of its own"),
-                shared,
-                "{text}"
-            );
+            assert_eq!(copy_event, shared, "{text}");
             assert_eq!(*guest.private_tables.lock().unwrap(), usize::from(shared));
+            if caller == Caller::StaleLeader {
+                assert_eq!(
+                    guest.thread.process_files,
+                    Some(guest.thread.file_metadata.lock().unwrap().files_id)
+                );
+            } else {
+                assert_eq!(guest.thread.process_files, old_process_files, "{caller:?}");
+            }
             if shared {
                 let table = guest.thread.file_metadata.lock().unwrap();
-                assert_ne!(table.files_id, old_table);
+                assert_ne!(table.files_id, old_table, "a new incarnation");
                 assert!(
                     table.file_handles.contains_key(&FD),
                     "the copy keeps the descriptor"
                 );
                 assert!(!table.may_be_shared(), "the caller alone holds its copy");
-                assert_eq!(guest.thread.process_files, Some(table.files_id));
                 drop(table);
                 assert!(
                     !before.lock().unwrap().may_be_shared(),
@@ -2032,8 +2090,25 @@ mod event_tests {
 
     impl Default for BufferLog {
         fn default() -> Self {
+            keep_a_second_dispatcher_registered();
             Self(Arc::default(), "[iobuf]")
         }
+    }
+
+    /// These tests capture records through a subscriber that is their own
+    /// thread's default, while tracing caches each callsite's interest for
+    /// every thread. While at most one dispatcher is registered, tracing-core
+    /// (0.1.36, `Dispatchers::rebuilder` in src/callsite.rs) computes a
+    /// callsite's interest from the default of the thread that reaches it
+    /// first, alone. So when a test's subscriber is the only registered one,
+    /// a callsite that a test on another thread, with no subscriber, reaches
+    /// first is cached as never, and this thread's subscriber is not asked
+    /// there until another dispatcher is registered. With a second dispatcher
+    /// registered for the rest of the process, interest is always computed
+    /// from every registered dispatcher. It is no thread's default.
+    fn keep_a_second_dispatcher_registered() {
+        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
     }
 
     struct MessageVisitor(Option<String>);
@@ -3430,6 +3505,81 @@ mod event_tests {
                     guest.hb_requests.lock().unwrap().is_empty(),
                     "{name}: a posthook anchor fired on a terminal observer failure"
                 );
+            }
+        }
+    }
+
+    /// Whether an RNG read's observer runs is decided by the observer's own
+    /// target (`observed`, in this module), so the geometry the RNG handler
+    /// committed must not depend on whether INFO is enabled for the handler's
+    /// module. With only this module's records enabled, the observer still
+    /// hashes the committed extents rather than re-reading the iovec array
+    /// the output overwrote, and a failed digest read still ends the tool
+    /// rather than reaching the guest as an errno after its bytes and cursor
+    /// were committed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn rng_readv_event_observer_needs_only_its_own_target() {
+        let observer_only = |logs: &BufferLog| {
+            tracing::subscriber::set_default(TargetBufferLog {
+                messages: logs.clone(),
+                target: "detcore::io_buffers",
+            })
+        };
+        for (name, call, advances) in rng_vector_calls(2) {
+            // The output overwrites the second entry of the array it imported.
+            let logs = BufferLog::default();
+            let subscriber = observer_only(&logs);
+            let (tool, mut guest) = event_guest(FdType::Rng, None);
+            let memory = guest.memory.clone();
+            let second_iovec = IOV + std::mem::size_of::<libc::iovec>();
+            memory.put_iovec(0, second_iovec, 16);
+            memory.put_iovec(1, FIRST_DEST, 4);
+            let result = tool.handle_syscall_event(&mut guest, call).await;
+            assert_eq!(result.unwrap(), 20, "{name}");
+            let messages = logs.0.lock().unwrap().clone();
+            assert_eq!(messages.len(), 2, "{name}: {messages:?}");
+            assert_named_extent(
+                &messages[0],
+                name,
+                second_iovec,
+                &memory.bytes(second_iovec, 16),
+            );
+            assert_named_extent(&messages[1], name, FIRST_DEST, &memory.bytes(FIRST_DEST, 4));
+            drop(subscriber);
+
+            for fault in [Errno::EFAULT, Errno::EIO] {
+                let logs = BufferLog::default();
+                let _subscriber = observer_only(&logs);
+                let (tool, mut guest) = event_guest(FdType::Rng, None);
+                let memory = guest.memory.clone();
+                memory.put_iovec(0, RETRY_DEST, 3);
+                memory.put_iovec(1, FIRST_DEST, 5);
+                {
+                    let mut reads = memory.1.lock().unwrap();
+                    reads.digest_error = Some(fault);
+                    reads.exact_error = Some(fault);
+                }
+                let result = tool.handle_syscall_event(&mut guest, call).await;
+                let Err(Error::Tool(error)) = result else {
+                    panic!(
+                        "completed RNG readv digest failure became guest result: {result:?} ({name}, {fault:?})"
+                    );
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains("RNG vector observation after output commit"),
+                    "{name}: {error:#}"
+                );
+                assert_eq!(
+                    guest
+                        .thread
+                        .with_detfd(FD, |fd| fd.random_device_offset())
+                        .unwrap(),
+                    if advances { 8 } else { 0 },
+                    "{name}"
+                );
+                assert_eq!(logs.0.lock().unwrap().len(), 1, "{name}");
             }
         }
     }
