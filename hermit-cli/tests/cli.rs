@@ -17705,6 +17705,74 @@ fn run_a_clone_newpid_childs_pids_are_the_same_on_kvm_and_ptrace() {
 /// Detcore as the task its parent registered. Nested PID namespaces are in
 /// scope on ptrace and KVM
 /// (`run_a_clone_newpid_childs_pids_are_the_same_on_kvm_and_ptrace`).
+/// stat(2) follows a namespace link (`/proc/<pid>/ns/<name>`) to the nsfs
+/// file of the namespace it names: a 0444 regular file with one link and no
+/// size (fs/nsfs.c `__ns_get_path`, fs/proc/namespaces.c
+/// `proc_ns_get_link`). On ptrace the kernel answers. On KVM a task's mount,
+/// IPC and cgroup namespaces are its host thread's and its PID namespaces
+/// are the Linux provider's (`pid_ns`), and reverie-linuxemu presents each
+/// link's file (`proc_ns`), where it gave ELOOP (crun's stat of
+/// /proc/self/ns/user, S2). Detcore numbers inodes and devices on both
+/// backends, so they print the same lines: each link's type, mode, links,
+/// size and owner, whether other spellings and new namespaces show the same
+/// inode, and the errors of a name that is no link and of a trailing slash.
+/// Each backend at L2.
+fn run_namespace_link_stat(backend: &str) -> String {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        for n in user uts ipc pid pid_for_children mnt cgroup net time time_for_children; do
+            stat -L -c "$n %F %a %h %s %u %g" /proc/self/ns/$n
+        done
+        same() { if [ "$1" = "$2" ]; then echo "$3 same"; else echo "$3 differs"; fi; }
+        mnt=$(stat -L -c %i /proc/self/ns/mnt)
+        ipc=$(stat -L -c %i /proc/self/ns/ipc)
+        pid=$(stat -L -c %i /proc/self/ns/pid)
+        same "$mnt" "$(stat -L -c %i /proc/thread-self/ns/mnt)" thread-self
+        same "$mnt" "$(sh -c 'exec stat -L -c %i /proc/$$/ns/mnt')" own-pid
+        same "$pid" "$(stat -L -c %i /proc/self/ns/pid_for_children)" pid_for_children
+        same "$ipc" "$(unshare --ipc stat -L -c %i /proc/self/ns/ipc)" new-ipc
+        same "$mnt" "$(unshare --mount --propagation unchanged stat -L -c %i /proc/self/ns/mnt)" new-mnt
+        same "$pid" "$(unshare --pid --fork stat -L -c %i /proc/self/ns/pid)" new-pid
+        stat -L /proc/self/ns/nonesuch 2>&1 | sed 's/^stat: //'
+        stat -L /proc/self/ns/user/ 2>&1 | sed 's/^stat: //'
+    "#;
+    run_l2_shell_script(backend, script)
+}
+
+#[test]
+fn run_kvm_a_namespace_link_stats_as_on_ptrace() {
+    let ptrace = run_namespace_link_stat("--backend=ptrace");
+    let mut expected = String::new();
+    for name in [
+        "user",
+        "uts",
+        "ipc",
+        "pid",
+        "pid_for_children",
+        "mnt",
+        "cgroup",
+        "net",
+        "time",
+        "time_for_children",
+    ] {
+        // Owned by the initial user namespace's root, which Hermit's
+        // container does not map: the overflow ids.
+        expected.push_str(&format!("{name} regular empty file 444 1 0 65534 65534\n"));
+    }
+    expected.push_str(
+        "thread-self same\nown-pid same\npid_for_children same\nnew-ipc differs\n\
+         new-mnt differs\nnew-pid differs\n\
+         cannot statx '/proc/self/ns/nonesuch': No such file or directory\n\
+         cannot statx '/proc/self/ns/user/': Not a directory\n",
+    );
+    assert_eq!(ptrace, expected, "ptrace");
+    if kvm_unavailable("run_kvm_a_namespace_link_stats_as_on_ptrace") {
+        eprintln!("skipping the KVM half of the namespace link stat: /dev/kvm is unavailable");
+        return;
+    }
+    assert_eq!(run_namespace_link_stat("--backend=kvm"), ptrace, "kvm");
+}
+
 #[cfg(feature = "liteinst")]
 #[test]
 fn run_in_guest_a_nested_pid_namespace_child_is_refused_by_name() {
