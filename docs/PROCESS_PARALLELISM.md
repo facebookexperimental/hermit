@@ -149,6 +149,29 @@ runtime caller installs the observer yet. Neither these local boundaries nor the
 real-process tests discharge any run-wide admission obligation or establish
 parallel guest execution.
 
+The observer receipt can also capture every **retained backend task owner**.
+The backend enumerates its actual task, newborn, retirement and retained-group
+inventory; a missing local observer or an owner outside a held boundary refuses
+the transaction. It pins every held callback before rereading maps through the
+original retained proc directory, checks the same generations and membership
+again, and assigns a fresh collection identity. While captured, callback
+completion and ordinary continuation refuse. Explicit release removes only
+the capture's additional restriction; the original callbacks keep their stops.
+Abandonment or partial-capture failure publishes a named run failure and keeps
+the original terminal recovery authorities. No inventory or custody mutex spans
+map reads or the capture's ptrace observations, and no caller supplies the
+member list or facts.
+
+This is not yet the complete physical-run census admission requires. A
+`CLONE_UNTRACED` child can be absent from the backend inventory. Prelaunch,
+imported and observerless native-work histories remain unproved; an empty
+native ledger is not absence of such work. Known incomplete native work refuses
+capture. Raw Tool capabilities, external writers and fatal kernel transitions
+can still invalidate memory facts. The first `ReadyAfterStart` also does not
+certify completion of launcher setup or installation of its seccomp filter.
+No admission obligation is discharged by this narrower capture, and there is
+still no runtime adapter from it to `RunProtocol`.
+
 These are still supplied model observations. The adapter must capture a
 settled serial cut from the actual stopped task and publish staged local
 clocks, global component baselines and CPU accounting exactly once. An ordinary
