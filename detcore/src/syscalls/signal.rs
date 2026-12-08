@@ -2421,6 +2421,11 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             bytes.extend_from_slice(&piece);
         }
+        // A child-exit SIGCHLD's `ssi_utime` and `ssi_stime` are the child's
+        // host CPU time in clock ticks (`do_notify_parent`): Detcore shows 0,
+        // as it does in the siginfo of its own copy
+        // (`scheduler::child_exit_sigchld`).
+        let cpu_times_zeroed = zero_signalfd_child_cpu_times(&mut bytes);
         let controls = signalfd_record_controls(&bytes, std::process::id());
         let mut answers = Vec::with_capacity(controls.len());
         for control in controls {
@@ -2457,6 +2462,10 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         let rewritten = match apply_signalfd_answers(&bytes, &answers, before) {
             Ok(Some(rewritten)) => rewritten,
+            Ok(None) if cpu_times_zeroed => RewrittenSignalfdRecords {
+                bytes: bytes.clone(),
+                kept: len,
+            },
             Ok(None) => return Some(len),
             Err(()) => return None,
         };
@@ -6028,6 +6037,29 @@ pub(crate) fn signalfd_mask(pid: i32, fd: i32) -> Option<u64> {
 
 fn signalfd_field(record: &[u8], at: usize) -> u32 {
     u32::from_ne_bytes(record[at..at + 4].try_into().expect("four bytes"))
+}
+
+/// Zero `ssi_utime` (offset 56) and `ssi_stime` (offset 64) of every
+/// child-exit SIGCHLD record in `bytes`: the child's host CPU time, which
+/// Detcore shows as 0 (`scheduler::child_exit_sigchld`). Returns whether any
+/// byte changed.
+fn zero_signalfd_child_cpu_times(bytes: &mut [u8]) -> bool {
+    let mut changed = false;
+    for record in bytes.chunks_mut(SIGNALFD_RECORD) {
+        if record.len() < SIGNALFD_RECORD
+            || signalfd_field(record, 0) != libc::SIGCHLD as u32
+            || !crate::scheduler::child_exit_sigchld::is_child_exit_code(
+                signalfd_field(record, 8) as i32
+            )
+        {
+            continue;
+        }
+        if record[56..72].iter().any(|byte| *byte != 0) {
+            record[56..72].fill(0);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// For each `signalfd_siginfo` record in `bytes`, the child-exit ledger
