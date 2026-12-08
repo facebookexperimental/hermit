@@ -368,7 +368,39 @@ struct PendingExecState {
     caller: DetTid,
     process: DetPid,
     mm: MmId,
+    /// Also holds the old image's descriptor-table identity
+    /// (`ExecFdState::exec_cut_files`), recorded here at `PrepareExec`.
     fd_blocking: ExecFdState,
+}
+
+/// What in an exec handoff's claim the coordinator's own sources contradict
+/// (attach-around-exec, decision D-7): the caller, process and memory
+/// incarnation its `PrepareExec` recorded (`prepared`), the descriptor table it
+/// recorded with them, and the digest of the coordinator's own Config. `None`
+/// when every field of the claim holds.
+fn exec_cut_claim_mismatch(
+    prepared: Option<&PendingExecState>,
+    dtid: DetTid,
+    request_mm: MmId,
+    claim: &crate::native_exec::ExecCutClaim,
+    own_config_digest: Option<[u8; 32]>,
+) -> Option<&'static str> {
+    let Some(prepared) = prepared else {
+        return Some("no exec of this process was prepared");
+    };
+    if prepared.caller != dtid || prepared.process != dtid {
+        return Some("the prepared exec belongs to another thread or process");
+    }
+    if prepared.mm != claim.old_mm || prepared.mm.for_exec(dtid) != request_mm {
+        return Some("its memory incarnation is not the prepared exec's");
+    }
+    if prepared.fd_blocking.exec_cut_files != Some(claim.old_files) {
+        return Some("its descriptor table is not the prepared exec's");
+    }
+    if own_config_digest != Some(claim.config_digest) {
+        return Some("its configuration digest is not the coordinator's");
+    }
+    None
 }
 
 /// Separate terminal cleanup outcomes; neither replaces the backend failure.
@@ -1782,7 +1814,13 @@ impl ProcessExitCleanup {
             crate::detlog::record_determinism_loss(&reason);
             reason
         });
-        self.pending_exec_states.lock().unwrap().remove(&process);
+        // A process that exited without deregistering while an exec is
+        // pending (decision D-3): its exec teardown ends with it, so no
+        // ExecTeardown outlives the process to refuse a later PrepareExec
+        // under the same number. Correct on every backend, so not gated.
+        if let Some(prepared) = self.pending_exec_states.lock().unwrap().remove(&process) {
+            sched.finish_exec_teardown(prepared.caller, process, prepared.mm, false);
+        }
         self.completed_exec_transfers
             .lock()
             .unwrap()
@@ -4981,8 +5019,28 @@ impl GlobalState {
                 signal_identity,
                 unprepared_exe,
                 kernel_image,
+                exec_cut_claim,
             ) => {
                 let mut sched = self.lock_rpc_scheduler(false).await;
+                // An image restored from an exec handoff (attach-around-exec)
+                // claims the cut it continues: every field is checked here,
+                // against the coordinator's own sources, before the image
+                // takes a turn (decision D-7). A mismatch ends the run by name.
+                if let Some(claim) = exec_cut_claim {
+                    let prepared = self.pending_exec_states.lock().unwrap().get(&dtid).cloned();
+                    if let Some(mismatch) = exec_cut_claim_mismatch(
+                        prepared.as_ref(),
+                        dtid,
+                        request_mm,
+                        &claim,
+                        crate::native_exec::native_exec_config_digest(&self.cfg).ok(),
+                    ) {
+                        crate::scheduler::exit_on_scheduler_refusal(&format!(
+                            "hermit: [dtid {dtid}] the image an exec started claims a cut the \
+                             coordinator did not prepare: {mismatch}"
+                        ));
+                    }
+                }
                 // The exec leaves its process's descriptor table
                 // (`LockLedger::exec`), and the flock waits of the threads it
                 // killed end with them; `TableExec` names what survived. A
@@ -5219,6 +5277,9 @@ impl GlobalState {
                         report_host_input_change(change);
                     }
                 }
+                // The preparation's table identity is the coordinator's own record,
+                // never part of a response.
+                overrides.exec_cut_files = None;
                 R::MarkPastFirstExecve(Box::new(overrides))
             }
             // Requested by the parent thread:
@@ -8798,8 +8859,11 @@ pub enum SignalScope {
 /// model an exec carries in digest: `ProcfsFile`'s fdinfo fields, which
 /// `PrepareExec` and `MarkPastFirstExecve` encode by position, and the shared
 /// open-file model; a runtime built at 63 did not digest them, so the two
-/// refuse each other. 64 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 64;
+/// refuse each other. 65 adds the exec handoff (attach-around-exec, WIP Stage
+/// 1): `ExecFdState::exec_cut_files`, which `PrepareExec` records, and the
+/// claim `MarkPastFirstExecve` carries (`crate::native_exec::ExecCutClaim`).
+/// 65 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 65;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -8982,6 +9046,10 @@ pub enum GlobalRequest {
         Option<reverie::SignalTaskIdentity>,
         Option<crate::exec_record::ExecRecord>,
         Option<(u64, u64)>,
+        // An image restored from an exec handoff (attach-around-exec): the cut
+        // it claims to continue, which the coordinator checks against its own
+        // sources before the image takes a turn.
+        Option<crate::native_exec::ExecCutClaim>,
     ),
 
     /// The parent is adding a child-thread to the round-robin pool.  Contains the dettid
@@ -10514,6 +10582,9 @@ pub async fn prepare_exec<G, T>(
         open_file_namespace: None,
         random_device_sequence: guest.thread_state().random_device_sequence_for_exec(),
         exe,
+        // The old image's table, which the coordinator keeps for an exec
+        // handoff's check (`crate::native_exec::ExecCutClaim`).
+        exec_cut_files: Some(guest.thread_state().files_id()),
     };
     // `--pipe-wake-latency` on a backend that rediscovers its descriptors
     // after exec: carry the channels, and reserve the old numbering at every
@@ -10576,9 +10647,18 @@ pub async fn mark_past_first_execve<G, T>(
         use std::os::unix::fs::MetadataExt;
         (meta.dev(), meta.ino())
     });
+    // An image restored from an exec handoff sends, once, the cut it claims
+    // (`crate::native_exec::restore_exec_handoff`).
+    let exec_cut_claim = guest.thread_state_mut().exec_cut_claim.take();
     let (_, response) = send_and_update_time(
         guest,
-        GlobalRequest::MarkPastFirstExecve(detpid, signal_identity, unprepared_exe, kernel_image),
+        GlobalRequest::MarkPastFirstExecve(
+            detpid,
+            signal_identity,
+            unprepared_exe,
+            kernel_image,
+            exec_cut_claim,
+        ),
     )
     .await;
     let mut overrides = match response {
@@ -18273,7 +18353,7 @@ mod tests {
                 (
                     DetTime::new(&config),
                     initial,
-                    GlobalRequest::MarkPastFirstExecve(root, None, None, None),
+                    GlobalRequest::MarkPastFirstExecve(root, None, None, None, None),
                 ),
             )
             .await
@@ -18286,7 +18366,7 @@ mod tests {
                 (
                     DetTime::new(&config),
                     current,
-                    GlobalRequest::MarkPastFirstExecve(root, None, None, None),
+                    GlobalRequest::MarkPastFirstExecve(root, None, None, None, None),
                 ),
             )
             .await
@@ -18345,7 +18425,7 @@ mod tests {
                 (
                     DetTime::new(&config),
                     new_mm,
-                    GlobalRequest::MarkPastFirstExecve(process, None, None, None),
+                    GlobalRequest::MarkPastFirstExecve(process, None, None, None, None),
                 ),
             )
             .await;
@@ -18717,7 +18797,7 @@ mod tests {
                     (
                         DetTime::new(&config),
                         mm,
-                        GlobalRequest::MarkPastFirstExecve(detpid, None, None, None),
+                        GlobalRequest::MarkPastFirstExecve(detpid, None, None, None, None),
                     ),
                 )
                 .await
@@ -18736,7 +18816,7 @@ mod tests {
                 (
                     DetTime::new(&config),
                     root_mm.for_exec(root),
-                    GlobalRequest::MarkPastFirstExecve(root, None, None, None),
+                    GlobalRequest::MarkPastFirstExecve(root, None, None, None, None),
                 ),
             )
             .await
@@ -18756,7 +18836,7 @@ mod tests {
                 (
                     DetTime::new(&config),
                     root_mm,
-                    GlobalRequest::MarkPastFirstExecve(root, None, None, None),
+                    GlobalRequest::MarkPastFirstExecve(root, None, None, None, None),
                 ),
             )
             .await
@@ -18772,7 +18852,7 @@ mod tests {
                 (
                     DetTime::new(&config),
                     root_mm,
-                    GlobalRequest::MarkPastFirstExecve(root, None, None, None),
+                    GlobalRequest::MarkPastFirstExecve(root, None, None, None, None),
                 ),
             )
             .await
@@ -24885,6 +24965,7 @@ mod tests {
             open_file_namespace: None,
             random_device_sequence: 0,
             exe: None,
+            exec_cut_files: None,
         };
         state.pending_exec_states.lock().unwrap().insert(
             detpid,
@@ -25078,7 +25159,7 @@ mod tests {
                 (
                     worker_clock,
                     old_mm.for_exec(detpid),
-                    GlobalRequest::MarkPastFirstExecve(detpid, None, None, None),
+                    GlobalRequest::MarkPastFirstExecve(detpid, None, None, None, None),
                 ),
             )
             .await;
@@ -25972,7 +26053,7 @@ mod tests {
                     (
                         clock,
                         mm.for_exec(detpid),
-                        GlobalRequest::MarkPastFirstExecve(detpid, None, None, Some(kernel)),
+                        GlobalRequest::MarkPastFirstExecve(detpid, None, None, Some(kernel), None),
                     ),
                 )
                 .await;
@@ -26033,7 +26114,7 @@ mod tests {
                     (
                         clock.clone(),
                         MmId::initial(process),
-                        GlobalRequest::MarkPastFirstExecve(process, None, None, None),
+                        GlobalRequest::MarkPastFirstExecve(process, None, None, None, None),
                     ),
                 )
             };
@@ -26113,7 +26194,13 @@ mod tests {
                     (
                         clock,
                         mm.for_exec(detpid),
-                        GlobalRequest::MarkPastFirstExecve(detpid, None, unprepared.clone(), None),
+                        GlobalRequest::MarkPastFirstExecve(
+                            detpid,
+                            None,
+                            unprepared.clone(),
+                            None,
+                            None,
+                        ),
                     ),
                 )
                 .await;
@@ -26173,7 +26260,7 @@ mod tests {
                     (
                         clock,
                         mm.for_exec(process),
-                        GlobalRequest::MarkPastFirstExecve(process, None, None, None),
+                        GlobalRequest::MarkPastFirstExecve(process, None, None, None, None),
                     ),
                 )
                 .await;
@@ -26219,7 +26306,13 @@ mod tests {
                     (
                         DetTime::new(&config),
                         MmId::initial(process),
-                        GlobalRequest::MarkPastFirstExecve(process, None, unprepared.clone(), None),
+                        GlobalRequest::MarkPastFirstExecve(
+                            process,
+                            None,
+                            unprepared.clone(),
+                            None,
+                            None,
+                        ),
                     ),
                 )
                 .await;
@@ -26297,7 +26390,7 @@ mod tests {
                 (
                     clock,
                     mm.for_exec(detpid),
-                    GlobalRequest::MarkPastFirstExecve(detpid, None, None, None),
+                    GlobalRequest::MarkPastFirstExecve(detpid, None, None, None, None),
                 ),
             )
             .await;

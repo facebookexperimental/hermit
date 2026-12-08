@@ -468,6 +468,16 @@ where
         self.inner.take_unsupported_refusal()
     }
 
+    // The exec handoff (attach-around-exec) is the backend's: forwarded, or
+    // Detcore below this wrapper would see the defaults (no route).
+    fn exec_handoff_supported(&self) -> Option<reverie::ExecHandoffSite> {
+        self.inner.exec_handoff_supported()
+    }
+
+    fn set_exec_handoff(&mut self, bytes: Vec<u8>) -> Result<(), reverie::syscalls::Errno> {
+        self.inner.set_exec_handoff(bytes)
+    }
+
     fn injected_syscalls(&self) -> Option<u64> {
         self.inner.injected_syscalls()
     }

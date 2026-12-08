@@ -433,6 +433,14 @@ pub struct ExecFdState {
     /// kernel's link. `None` leaves the new image without a record.
     #[serde(default)]
     pub(crate) exe: Option<crate::exec_record::ExecRecord>,
+    /// The descriptor-table identity of the image that prepares the exec,
+    /// which the coordinator records at `PrepareExec` (in its
+    /// `PendingExecState`): its own source for the table an exec handoff
+    /// claims at the successor's `MarkPastFirstExecve` edge
+    /// (`crate::native_exec::ExecCutClaim`). Never set in a response; not
+    /// traced.
+    #[serde(default)]
+    pub(crate) exec_cut_files: Option<detcore_model::fd::FilesId>,
 }
 
 /// Written out, not derived, so that the `--pipe-wake-latency` fields are
@@ -6321,6 +6329,14 @@ pub struct ThreadState<T> {
     #[serde(default)]
     pub physical_tid: Option<i32>,
 
+    /// Set only on the root of an image restored from an exec handoff
+    /// (attach-around-exec, `crate::native_exec::restore_exec_handoff`): the
+    /// cut it claims to continue, which its `MarkPastFirstExecve` carries for
+    /// the coordinator to check against its own sources. Never serialized: a
+    /// snapshot never carries it.
+    #[serde(skip)]
+    pub(crate) exec_cut_claim: Option<crate::native_exec::ExecCutClaim>,
+
     /// Backend lifetime retained for consuming signal effects after retirement.
     #[serde(default)]
     pub(crate) signal_task_identity: Option<reverie::SignalTaskIdentity>,
@@ -8014,6 +8030,7 @@ impl<T> ThreadState<T> {
             thread_start_entered: false,
             vfork_origin: None, // The root thread.
             physical_tid: None,
+            exec_cut_claim: None,
             signal_task_identity: None,
             open_file_creator: None,
             receive_geometry: None,

@@ -7789,6 +7789,12 @@ impl Scheduler {
         true
     }
 
+    /// Whether an exec teardown is in flight in `process`.
+    #[cfg(test)]
+    pub(crate) fn exec_teardown_pending_for_test(&self, process: DetPid) -> bool {
+        self.exec_teardowns.contains_key(&process)
+    }
+
     /// Account a physical exit without letting host callback order mutate the
     /// scheduler. The hook must return promptly: ptrace awaits the displaced
     /// leader's hook before invoking the survivor's successful exec callback.

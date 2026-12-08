@@ -88,7 +88,7 @@ async fn subsequent_leader_exec_cancellation_consumes_prepared_incarnation() {
         ),
         (
             mm1,
-            GlobalRequest::MarkPastFirstExecve(LEADER, None, None, None),
+            GlobalRequest::MarkPastFirstExecve(LEADER, None, None, None, None),
             GlobalResponse::MarkPastFirstExecve(Default::default()),
         ),
         (
@@ -307,7 +307,7 @@ async fn inherited_terminal_initialization_is_once_only_across_failed_exec_retry
             (
                 time.clone(),
                 mm0,
-                GlobalRequest::MarkPastFirstExecve(LEADER, None, None, None),
+                GlobalRequest::MarkPastFirstExecve(LEADER, None, None, None, None),
             ),
         )
         .await;
@@ -334,7 +334,7 @@ async fn inherited_terminal_initialization_is_once_only_across_failed_exec_retry
         ),
         (
             mm1,
-            GlobalRequest::MarkPastFirstExecve(LEADER, None, None, None),
+            GlobalRequest::MarkPastFirstExecve(LEADER, None, None, None, None),
             GlobalResponse::MarkPastFirstExecve(Default::default()),
         ),
     ] {
@@ -348,4 +348,139 @@ async fn inherited_terminal_initialization_is_once_only_across_failed_exec_retry
     }
     assert!(state.pending_exec_states.lock().unwrap().is_empty());
     assert!(state.post_exec_fd_blocking.lock().unwrap().is_empty());
+}
+
+/// Decision D-3: a process that exits without deregistering while an exec is
+/// pending leaves no ExecTeardown and no pending exec state behind, so a
+/// later PrepareExec under the same number is not refused.
+#[tokio::test]
+async fn a_death_with_a_pending_exec_leaves_no_exec_teardown() {
+    let (state, time) = state(&[LEADER]);
+    let mm0 = MmId::initial(LEADER);
+    let sender = Tid::from_raw(LEADER.as_raw());
+    assert_eq!(
+        state
+            .receive_rpc(
+                sender,
+                (
+                    time.clone(),
+                    mm0,
+                    GlobalRequest::PrepareExec(LEADER, mm0, Default::default())
+                )
+            )
+            .await,
+        (None, GlobalResponse::PrepareExec(()))
+    );
+    assert!(
+        state
+            .sched
+            .lock()
+            .unwrap()
+            .exec_teardown_pending_for_test(LEADER)
+    );
+    state.complete_physical_process_exit(LEADER.as_raw());
+    assert!(
+        !state
+            .sched
+            .lock()
+            .unwrap()
+            .exec_teardown_pending_for_test(LEADER)
+    );
+    assert!(
+        !state
+            .pending_exec_states
+            .lock()
+            .unwrap()
+            .contains_key(&LEADER)
+    );
+}
+
+/// Decision D-7: every field of an exec handoff's claim is checked against
+/// the coordinator's own sources, and each contradiction names itself.
+#[test]
+fn exec_cut_claim_mismatch_names_every_contradicted_field() {
+    use crate::native_exec::ExecCutClaim;
+    use crate::tool_global::exec_cut_claim_mismatch;
+    let mm0 = MmId::initial(LEADER);
+    let new_mm = mm0.for_exec(LEADER);
+    let files = detcore_model::fd::FilesId::initial(LEADER);
+    let digest = [7_u8; 32];
+    let prepared = PendingExecState {
+        caller: LEADER,
+        process: LEADER,
+        mm: mm0,
+        fd_blocking: ExecFdState {
+            exec_cut_files: Some(files),
+            ..Default::default()
+        },
+    };
+    let claim = ExecCutClaim {
+        old_mm: mm0,
+        old_files: files,
+        config_digest: digest,
+    };
+    let check = |prepared: Option<&PendingExecState>,
+                 dtid: DetTid,
+                 request_mm: MmId,
+                 claim: &ExecCutClaim,
+                 own: Option<[u8; 32]>| {
+        exec_cut_claim_mismatch(prepared, dtid, request_mm, claim, own)
+    };
+    assert_eq!(
+        check(Some(&prepared), LEADER, new_mm, &claim, Some(digest)),
+        None
+    );
+    assert_eq!(
+        check(None, LEADER, new_mm, &claim, Some(digest)),
+        Some("no exec of this process was prepared")
+    );
+    let another = Some("the prepared exec belongs to another thread or process");
+    assert_eq!(
+        check(Some(&prepared), WORKER, new_mm, &claim, Some(digest)),
+        another
+    );
+    let other_process = PendingExecState {
+        process: WORKER,
+        ..prepared.clone()
+    };
+    assert_eq!(
+        check(Some(&other_process), LEADER, new_mm, &claim, Some(digest)),
+        another
+    );
+    let memory = Some("its memory incarnation is not the prepared exec's");
+    assert_eq!(
+        check(Some(&prepared), LEADER, mm0, &claim, Some(digest)),
+        memory
+    );
+    let other_mm = ExecCutClaim {
+        old_mm: new_mm,
+        ..claim
+    };
+    assert_eq!(
+        check(Some(&prepared), LEADER, new_mm, &other_mm, Some(digest)),
+        memory
+    );
+    let table = Some("its descriptor table is not the prepared exec's");
+    let other_files = ExecCutClaim {
+        old_files: files.for_exec(LEADER),
+        ..claim
+    };
+    assert_eq!(
+        check(Some(&prepared), LEADER, new_mm, &other_files, Some(digest)),
+        table
+    );
+    let unrecorded = PendingExecState {
+        fd_blocking: Default::default(),
+        ..prepared.clone()
+    };
+    assert_eq!(
+        check(Some(&unrecorded), LEADER, new_mm, &claim, Some(digest)),
+        table
+    );
+    let config = Some("its configuration digest is not the coordinator's");
+    assert_eq!(
+        check(Some(&prepared), LEADER, new_mm, &claim, Some([8; 32])),
+        config
+    );
+    assert_eq!(check(Some(&prepared), LEADER, new_mm, &claim, None), config);
 }

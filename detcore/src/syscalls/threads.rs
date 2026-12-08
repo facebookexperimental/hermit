@@ -5192,6 +5192,76 @@ impl<T: RecordOrReplay> Detcore<T> {
         ))
     }
 
+    /// m1 and m3 at the old cut (attach-around-exec): bind the exec to the
+    /// thread that runs it and to the state it leaves, and check that the
+    /// snapshot can carry that state.
+    ///
+    /// The binding takes every field from the live exec: the thread's own IDs,
+    /// the physical task the backend names through its trusted gate (`site`;
+    /// on a direct-ID backend the guest's ID, which the cut's identity rule
+    /// checks), the old memory and descriptor-table incarnations, and the
+    /// digest of this Tool's own Config. The native exec control
+    /// (`crate::tool_global::native_exec`) is not used: it serves one watched
+    /// process with catalogued targets, and an exec here comes from any
+    /// process of the run; the coordinator checks the successor's claim of
+    /// this binding at its `MarkPastFirstExecve` edge instead.
+    ///
+    /// m3: a serialized ThreadState never carries another process's
+    /// accounting Arc (<https://github.com/rrnewton/hermit/issues/4266>), so
+    /// the parent's process CPU time is taken aside here and put back if the
+    /// exec fails. The new image runs without it: its CPU time does not reach
+    /// the parent's `times()` (a tracked gap).
+    ///
+    /// The caller obligations of the snapshot module (`crate::native_exec`)
+    /// hold here: the exec caller holds its turn from this point through the
+    /// exec, so no other guest thread of the run changes this state; the
+    /// payload is bounded and decoded exactly by the successor
+    /// (`crate::native_exec::restore_exec_handoff`); and serde-skipped
+    /// capabilities are refused by the cut's own checks before preparation.
+    fn begin_exec_handoff<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        site: reverie::ExecHandoffSite,
+    ) -> Result<ExecHandoffCut, String> {
+        let refused = |error: &dyn std::fmt::Display| {
+            format!(
+                "execveat: the exec cannot hand its Detcore state to the new image ({error}), so \
+                 the new image would run without it"
+            )
+        };
+        let thread = guest.thread_state();
+        let detpid = thread
+            .detpid
+            .ok_or_else(|| refused(&"the thread has no process"))?;
+        let old_files = thread
+            .file_metadata
+            .lock()
+            .map_err(|_| refused(&"the descriptor table is poisoned"))?
+            .files_id;
+        let binding = crate::native_exec::NativeExecCutBinding {
+            dettid: thread.dettid,
+            detpid,
+            physical_tid: site.physical_tid.as_raw(),
+            old_mm: thread.mm_id,
+            old_files,
+            config_digest: crate::native_exec::native_exec_config_digest(&self.cfg)
+                .map_err(|error| refused(&error))?,
+        };
+        let parent_process_cpu_time = guest.thread_state_mut().parent_process_cpu_time.take();
+        match crate::native_exec::validate_old_native_exec_cut(self, guest.thread_state(), &binding)
+        {
+            Ok(receipt) => Ok(ExecHandoffCut {
+                binding,
+                receipt,
+                parent_process_cpu_time,
+            }),
+            Err(error) => {
+                guest.thread_state_mut().parent_process_cpu_time = parent_process_cpu_time;
+                Err(refused(&error))
+            }
+        }
+    }
+
     /// Execveat system call.  Doesn't return if successful.
     pub async fn handle_execveat<G: Guest<Self>>(
         &self,
@@ -5199,6 +5269,26 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: syscalls::Execveat,
     ) -> Result<i64, Error> {
         self.promote_before_native_lifecycle(guest);
+        // m1 (attach-around-exec): where the backend can hand this exec's
+        // state to the new image (`Guest::exec_handoff_supported`), the old
+        // cut is checked now, before anything prepares the exec, so that a
+        // cut the snapshot cannot carry refuses by name and changes nothing.
+        let handoff = match guest.exec_handoff_supported() {
+            None => None,
+            Some(site) => match self.begin_exec_handoff(guest, site) {
+                Ok(cut) => Some(cut),
+                Err(reason) => {
+                    return self
+                        .refuse_unserviceable_operation_because(
+                            guest,
+                            call.number(),
+                            Errno::EOPNOTSUPP,
+                            &reason,
+                        )
+                        .await;
+                }
+            },
+        };
         let (old_metadata, old_memory_metadata, table_is_shared, dettid, detpid, old_mm_id) = {
             let thread_state = guest.thread_state();
             (
@@ -5345,11 +5435,42 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         }
 
+        // m1, second half: the prepared state, complete now, goes to the
+        // backend before the exec. The old image records nothing after this
+        // (its last counted request was prepare_exec's): a record now would
+        // reach no count, as the exec does not return.
+        let handoff_refusal = handoff.as_ref().and_then(|cut| {
+            match crate::native_exec::encode_exec_handoff(
+                self,
+                guest.thread_state(),
+                &cut.binding,
+                &cut.receipt,
+            ) {
+                Ok(bytes) => guest.set_exec_handoff(bytes).err().map(|errno| {
+                    format!(
+                        "execveat: the backend did not take the exec's Detcore state ({errno}), \
+                         so the new image would run without it"
+                    )
+                }),
+                Err(error) => Some(format!(
+                    "execveat: the exec cannot hand its Detcore state to the new image \
+                     ({error}), so the new image would run without it"
+                )),
+            }
+        });
         // execve(2) doesn't return upon success.
-        let errno = self.record_or_replay(guest, call).await.unwrap_err();
+        let errno = if handoff_refusal.is_some() {
+            Errno::EOPNOTSUPP
+        } else {
+            self.record_or_replay(guest, call).await.unwrap_err()
+        };
         // Ask before anything else is injected: the next injection replaces
         // the backend's record.
-        let refusal = guest.take_unsupported_refusal();
+        let refusal = if handoff_refusal.is_some() {
+            None
+        } else {
+            guest.take_unsupported_refusal()
+        };
 
         {
             let thread_state = guest.thread_state_mut();
@@ -5360,6 +5481,11 @@ impl<T: RecordOrReplay> Detcore<T> {
             thread_state.restore_robust_list_after_failed_exec(old_robust_list_head);
             // The old image runs on, and so do its robust-mutex owners.
             thread_state.take_robust_list_wakes_for_exec();
+            // m3: the parent's CPU accounting, taken aside at the cut, goes
+            // back with the rest of the old image.
+            if let Some(cut) = handoff {
+                thread_state.parent_process_cpu_time = cut.parent_process_cpu_time;
+            }
         }
         // A failed exec never reached its point of no return, so the walk it
         // would have owed is dropped unmade, as Linux makes none. One that is
@@ -5375,6 +5501,14 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest.thread_state_mut().exec_permitted_before = None;
         for (open_file_id, port) in released_ports {
             self.restore_port_for_open_file(guest, open_file_id, port)
+                .await;
+        }
+
+        // A prepared state the handoff could not carry: refused by name after
+        // the rollback, and no exec was attempted.
+        if let Some(reason) = handoff_refusal {
+            return self
+                .refuse_unserviceable_operation_because(guest, call.number(), errno, &reason)
                 .await;
         }
 
@@ -7800,6 +7934,16 @@ impl FutexWakeOp {
     }
 }
 
+/// An exec's checked old cut (attach-around-exec), from m1 at the start of
+/// `handle_execveat` to the handoff before the exec, or to the rollback.
+struct ExecHandoffCut {
+    binding: crate::native_exec::NativeExecCutBinding,
+    /// Holds the old descriptor table alive and checked until the capture.
+    receipt: crate::native_exec::NativeExecPreparationReceipt,
+    /// m3: the parent's CPU accounting, taken aside at the cut.
+    parent_process_cpu_time: Option<Arc<Mutex<crate::tool_local::ProcessCpuTime>>>,
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -8422,6 +8566,11 @@ mod tests {
         refusal_takes: usize,
         injections: usize,
         requests: Mutex<Vec<GlobalRequest>>,
+        /// The exec handoff site the backend offers (attach-around-exec);
+        /// `None` is the default every other backend gives.
+        handoff_site: Option<reverie::ExecHandoffSite>,
+        /// Every handoff Detcore set, in order.
+        handoffs: Vec<Vec<u8>>,
     }
 
     #[reverie::tool]
@@ -8478,6 +8627,12 @@ mod tests {
                 self.old_mm.for_exec(self.thread.detpid.unwrap())
             );
             assert_eq!(self.thread.robust_list_head, None);
+            if self.handoff_site.is_some() {
+                // m1 handed the prepared state over before the exec, and m3
+                // took the parent's accounting out of it.
+                assert_eq!(self.handoffs.len(), self.injections + 1);
+                assert!(self.thread.parent_process_cpu_time.is_none());
+            }
             self.injections += 1;
             // As reverie-kvm does, every injection replaces the record.
             self.refusal = self.backend_refuses.then(|| {
@@ -8497,6 +8652,17 @@ mod tests {
             );
             self.refusal_takes += 1;
             self.refusal.take()
+        }
+        fn exec_handoff_supported(&self) -> Option<reverie::ExecHandoffSite> {
+            self.handoff_site
+        }
+        fn set_exec_handoff(&mut self, bytes: Vec<u8>) -> Result<(), Errno> {
+            assert!(
+                self.handoff_site.is_some(),
+                "no handoff where none is offered"
+            );
+            self.handoffs.push(bytes);
+            Ok(())
         }
         async fn tail_inject<S: SyscallInfo>(&mut self, _: S) -> reverie::Never {
             panic!("failed exec must not retire a live guest")
@@ -8578,10 +8744,16 @@ mod tests {
                 refusal_takes: 0,
                 injections: 0,
                 requests: Mutex::new(Vec::new()),
+                handoff_site: None,
+                handoffs: Vec::new(),
             };
             let result = tool
                 .handle_execveat(&mut guest, syscalls::Execveat::new())
                 .await;
+            assert!(
+                guest.handoffs.is_empty(),
+                "no handoff where none is offered"
+            );
             match result {
                 Err(Error::Tool(error)) if refused => assert_eq!(
                     error
@@ -8617,6 +8789,86 @@ mod tests {
             report.read_to_string(&mut aggregate).unwrap();
             assert_eq!(aggregate, if reported { "execveat\n" } else { "" });
         }
+    }
+
+    /// m1 and m3 (attach-around-exec), with the exec failing in the backend:
+    /// where the backend offers the handoff, Detcore checks the cut, takes
+    /// the parent's CPU accounting out, hands the prepared state over once
+    /// before the exec (a state the successor restores exactly), and on the
+    /// failure puts the accounting back with the rest of the rollback.
+    #[tokio::test]
+    async fn exec_handoff_is_handed_over_before_the_exec_and_rolled_back_after_a_failure() {
+        let process = DetPid::from_raw(17);
+        let config = Config {
+            sequentialize_threads: false,
+            no_rcb_time: true,
+            max_timeslice: None,
+            target_timeslice: None,
+            ..Config::default()
+        };
+        let global = GlobalState::init_global_state(&config).await;
+        let tool = Detcore::new(Tid::from_raw(process.as_raw()), &config);
+        let mut thread = crate::ThreadState::new(process, &config, ());
+        thread.detpid = Some(process);
+        thread.mm_id = MmId::initial(process);
+        thread.thread_start_entered = true;
+        thread.past_global_first_execve = true;
+        thread.uncharged_bootstrap_syscalls = 0;
+        let parent = Arc::new(Mutex::new(crate::tool_local::ProcessCpuTime::default()));
+        thread.parent_process_cpu_time = Some(Arc::clone(&parent));
+        let old_files = Arc::clone(&thread.file_metadata);
+        let old_mm = thread.mm_id;
+        let mut guest = FailedExecGuest {
+            config: &config,
+            global: &global,
+            thread,
+            sender: Tid::from_raw(process.as_raw()),
+            process: Tid::from_raw(process.as_raw()),
+            old_mm,
+            errno: Errno::ENOENT,
+            backend_refuses: false,
+            refusal: None,
+            refusal_takes: 0,
+            injections: 0,
+            requests: Mutex::new(Vec::new()),
+            handoff_site: Some(reverie::ExecHandoffSite::new(Pid::from_raw(
+                process.as_raw(),
+            ))),
+            handoffs: Vec::new(),
+        };
+        let result = tool
+            .handle_execveat(&mut guest, syscalls::Execveat::new())
+            .await;
+        assert!(
+            matches!(result, Err(Error::Errno(Errno::ENOENT))),
+            "{result:?}"
+        );
+        assert_eq!(guest.injections, 1);
+        assert_eq!(guest.handoffs.len(), 1);
+        // The rollback restored the old image, the parent's accounting too.
+        assert_eq!(guest.thread.mm_id, old_mm);
+        assert!(Arc::ptr_eq(&guest.thread.file_metadata, &old_files));
+        assert!(
+            guest
+                .thread
+                .parent_process_cpu_time
+                .as_ref()
+                .is_some_and(|restored| Arc::ptr_eq(restored, &parent))
+        );
+        // The handoff is the prepared state, which a successor of this task
+        // restores, claiming the old incarnations.
+        let mut successor = crate::ThreadState::new(process, &config, ());
+        let claim = crate::native_exec::restore_exec_handoff(
+            &guest.handoffs[0],
+            &config,
+            process.as_raw(),
+            process.as_raw(),
+            &mut successor,
+        )
+        .unwrap();
+        assert_eq!(claim.old_mm, old_mm);
+        assert_eq!(successor.mm_id, old_mm.for_exec(process));
+        assert!(successor.parent_process_cpu_time.is_none());
     }
 
     /// A guest whose backend fails every clone with `errno`, recording a typed

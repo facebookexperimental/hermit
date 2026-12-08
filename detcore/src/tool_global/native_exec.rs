@@ -1843,7 +1843,7 @@ mod control_tests {
                                 (
                                     mark_time,
                                     mm,
-                                    Q::MarkPastFirstExecve(owner, None, None, None),
+                                    Q::MarkPastFirstExecve(owner, None, None, None, None),
                                 ),
                             )
                             .await;
@@ -1994,7 +1994,7 @@ mod control_tests {
                                 (
                                     mark_time,
                                     mm,
-                                    Q::MarkPastFirstExecve(owner, None, None, None),
+                                    Q::MarkPastFirstExecve(owner, None, None, None, None),
                                 ),
                             )
                             .await;
