@@ -2067,7 +2067,10 @@ impl ProcfsFile {
         let path = normalize_observed_path(path)?;
         let path_text = path.to_str()?;
         let target_fd = parse_fdinfo_target(path_text);
-        let kind = match path_text {
+        // A task's `net/<file>` is `/proc/net/<file>` of that task's network
+        // namespace, in the same format (`proc_net_alias`).
+        let net_alias = proc_net_alias(path_text);
+        let kind = match net_alias.as_deref().unwrap_or(path_text) {
             other if let Some(file) = FixedProcfsFile::from_path(other) => ProcfsKind::Fixed(file),
             "/proc/self/stat" => ProcfsKind::Stat,
             "/proc/self/status" => ProcfsKind::Status,
@@ -3973,6 +3976,32 @@ fn normalize_observed_path(path: &Path) -> Option<PathBuf> {
         }
     }
     Some(normalized)
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-X2): every spelling of a task's
+// network files takes the sanitizer of `/proc/net/<file>`.
+/// `/proc/net/<file>` for a spelling of a task's network files:
+/// `/proc/<task>/net/<file>` (`self`, `thread-self` or a number) or
+/// `/proc/<process>/task/<tid>/net/<file>`. Linux serves each from the network
+/// namespace of the task it names (`proc_net`; `/proc/net` itself is the link
+/// `self/net`), in the format of `/proc/net/<file>`, so each takes that file's
+/// sanitizer; the namespace is the kernel's, whichever one the task lives in.
+/// `None` for any other path.
+fn proc_net_alias(path: &str) -> Option<String> {
+    let relative = path.strip_prefix("/proc/")?;
+    let components = relative.split('/').collect::<Vec<_>>();
+    let rest = match components.as_slice() {
+        [task, "net", rest @ ..] if is_proc_task_name(task) => rest,
+        [process, "task", thread, "net", rest @ ..]
+            if is_proc_process_name(process) && is_numeric_id(thread) =>
+        {
+            rest
+        }
+        _ => return None,
+    };
+    (!rest.is_empty() && rest.iter().all(|part| !part.is_empty()))
+        .then(|| format!("/proc/net/{}", rest.join("/")))
 }
 
 fn is_process_file_path(path: &str, filename: &str) -> bool {
@@ -7925,6 +7954,48 @@ mod tests {
             bincode::serde::decode_from_slice(&encode(&named), bincode::config::legacy()).unwrap();
         assert_eq!(decoded.link_name(), None);
         assert_eq!(decoded, plain);
+    }
+
+    /// A task's network files are `/proc/net`'s, by every spelling Linux
+    /// gives them, so each takes the same sanitizer: the file's network
+    /// namespace is whichever the named task lives in.
+    #[test]
+    fn a_tasks_network_files_take_the_proc_net_sanitizers() {
+        for (path, alias) in [
+            ("/proc/self/net/unix", Some("/proc/net/unix")),
+            ("/proc/thread-self/net/netlink", Some("/proc/net/netlink")),
+            ("/proc/12/net/tcp6", Some("/proc/net/tcp6")),
+            (
+                "/proc/self/task/14/net/sockstat",
+                Some("/proc/net/sockstat"),
+            ),
+            (
+                "/proc/12/task/14/net/dev_snmp6/lo",
+                Some("/proc/net/dev_snmp6/lo"),
+            ),
+            ("/proc/net/unix", None),
+            ("/proc/self/net", None),
+            ("/proc/self/net/", None),
+            ("/proc/thread-self/task/14/net/unix", None),
+            ("/proc/self/fd/3", None),
+        ] {
+            assert_eq!(proc_net_alias(path).as_deref(), alias, "{path}");
+        }
+        for path in [
+            "/proc/self/net/unix",
+            "/proc/thread-self/net/unix",
+            "/proc/7/task/9/net/unix",
+        ] {
+            assert_eq!(
+                ProcfsFile::from_path(Path::new(path)).map(|file| file.kind),
+                ProcfsFile::from_path(Path::new("/proc/net/unix")).map(|file| file.kind),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            ProcfsFile::from_path(Path::new("/proc/self/net/tcp")).map(|file| file.kind),
+            Some(ProcfsKind::InetSockets)
+        );
     }
 
     #[test]
