@@ -7122,6 +7122,37 @@ mod tests {
     use super::*;
     use crate::app::container_clone::CheckedClone;
 
+    /// `mount_unique_ids` reads this process's own mount namespace: one
+    /// unique ID for every classic ID its `mountinfo` lists, and the
+    /// namespace's ID. On a kernel without listmount and statmount it reads
+    /// nothing, which the table then records as no unique IDs.
+    #[test]
+    fn mount_unique_ids_cover_every_mount_this_namespace_lists() {
+        let Some((namespace, unique_ids)) = mount_unique_ids() else {
+            eprintln!(
+                "mount_unique_ids_cover_every_mount_this_namespace_lists: NOT RUN: no \
+                 listmount and statmount on this kernel"
+            );
+            return;
+        };
+        assert_ne!(namespace, 0);
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let classic = mountinfo
+            .lines()
+            .filter_map(|line| line.split(' ').next()?.parse::<u64>().ok())
+            .collect::<std::collections::BTreeSet<_>>();
+        let listed = unique_ids
+            .keys()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(listed, classic);
+        let distinct = unique_ids
+            .values()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(distinct.len(), unique_ids.len(), "unique IDs are distinct");
+    }
+
     /// The `uid=` and `gid=` options go; every other option stays, in order.
     #[test]
     fn superblock_options_leave_out_the_owner() {
