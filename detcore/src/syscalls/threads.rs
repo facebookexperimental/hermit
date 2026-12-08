@@ -2475,6 +2475,25 @@ impl<T: RecordOrReplay> Detcore<T> {
                 return Err(Errno::EINVAL.into());
             }
         }
+        // Outside hermit-cli's container (`DetConfig::in_hermit_container`:
+        // `--no-namespace`, a library caller) a clone that makes a namespace
+        // is refused by name, as such an unshare is: the child's namespaces
+        // would be made below the launcher's, while Detcore's records of the
+        // guest's namespaces assume Hermit's container (seat A review of
+        // 5a89de11, finding 7). Where Linux refuses the flags with EINVAL the
+        // guest gets that instead, and a clone3 whose flags cannot be read,
+        // or name a bit clone3 does not know, is left to the checks below.
+        if !self.cfg.in_hermit_container
+            && let Some(namespaces) = clone_namespace_flags(&guest.memory(), &clone_family)
+        {
+            let user_limit = matches!(clone_family, syscalls::family::CloneFamily::Clone3(_))
+                .then(|| guest.user_address_limit().ok().map(|limit| limit.max_end))
+                .flatten();
+            if !linux_refuses_clone_flags(&guest.memory(), &clone_family, user_limit) {
+                let sysno = Syscall::from(clone_family).number();
+                return self.refuse_namespace_clone(guest, sysno, namespaces).await;
+            }
+        }
         if let syscalls::family::CloneFamily::Clone3(clone) = &clone_family
             && let Some(refusal) = self.clone3_set_tid_refusal(guest, clone).await
         {
@@ -10493,6 +10512,46 @@ mod clone3_signal_fields_tests {
         }
         assert!(!super::clone3_signal_fields_valid(0, 65));
     }
+}
+
+/// The namespace-making flags of a clone, or `None` for one that makes no
+/// namespace, for a clone3 whose flags cannot be read, and for a clone3
+/// whose flags name a bit clone3 does not know, which Linux refuses whatever
+/// else the call asks (`clone3_args_valid`: EINVAL, or EFAULT first for an
+/// unreadable `set_tid`), so the checks after the gate answer it: `clone`'s
+/// `CLONE_NEW*` bits (its low byte is the exit signal, where `CLONE_NEWTIME`
+/// would sit), and a clone3's, `CLONE_NEWTIME` among them. `fork` and
+/// `vfork` make none.
+fn clone_namespace_flags<M: MemoryAccess>(
+    memory: &M,
+    clone_family: &syscalls::family::CloneFamily,
+) -> Option<u64> {
+    const CLONE_NAMESPACES: u64 = (libc::CLONE_NEWNS
+        | libc::CLONE_NEWUTS
+        | libc::CLONE_NEWIPC
+        | libc::CLONE_NEWUSER
+        | libc::CLONE_NEWPID
+        | libc::CLONE_NEWNET
+        | libc::CLONE_NEWCGROUP) as u32 as u64;
+    /// `CLONE_NEWTIME`, which only clone3 can carry.
+    const CLONE_NEWTIME: u64 = 0x80;
+    let namespaces = match clone_family {
+        syscalls::family::CloneFamily::Clone(clone) => {
+            u64::from(clone.flags().bits() as u32) & CLONE_NAMESPACES
+        }
+        syscalls::family::CloneFamily::Clone3(clone) => {
+            const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
+            const CLONE_INTO_CGROUP: u64 = 1 << 33;
+            let flags = clone3_field(memory, clone, 0)?;
+            if flags & !(0xffff_ffff | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP) != 0 {
+                return None;
+            }
+            flags & (CLONE_NAMESPACES | CLONE_NEWTIME)
+        }
+        #[allow(unreachable_patterns)]
+        _ => 0,
+    };
+    (namespaces != 0).then_some(namespaces)
 }
 
 /// Whether Linux refuses `clone_family` with EINVAL, from its flags and its

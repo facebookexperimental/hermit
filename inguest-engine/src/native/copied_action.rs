@@ -84,14 +84,17 @@ fn copied_child_reads_clock_or_limit(sysno: Sysno, args: *const u64) -> bool {
     }
 }
 
-/// The descriptor a read-family call reads from, from its argument array:
-/// `read`, `readv`, `pread64`, `preadv` and `preadv2` read their first
-/// argument, `sendfile` its second. `None` for every other call, and for a
-/// missing array.
+/// The descriptor a call that reads a file's bytes reads from, from its
+/// argument array: `read`, `readv`, `pread64`, `preadv` and `preadv2` read
+/// their first argument, `sendfile` its second, and `splice` and
+/// `copy_file_range` their first (the input descriptor; procfs's sysctl
+/// files implement `splice_read`). `None` for every other call, and for a
+/// missing array. `tee` and `vmsplice` move only pipe buffers.
 fn copied_child_read_descriptor(sysno: Sysno, args: *const u64) -> Option<i32> {
     let index = match sysno {
         Sysno::read | Sysno::readv | Sysno::pread64 | Sysno::preadv | Sysno::preadv2 => 0,
         Sysno::sendfile => 1,
+        Sysno::splice | Sysno::copy_file_range => 0,
         _ => return None,
     };
     if args.is_null() {
@@ -418,7 +421,10 @@ pub(super) unsafe fn copied_action(
     // sys/kernel/hostname or domainname (the open family never runs
     // natively here), but it can read a descriptor its parent opened, which
     // names the kernel's file, whose bytes Detcore replaces only in a call
-    // it handles. Strict-only, as the reads of Detcore's state above.
+    // it handles. Strict-only, as the reads of Detcore's state above. A splice
+    // or copy_file_range from such a descriptor is named the same way, before
+    // the zero-copy and copy refusals below would refuse it without a reason
+    // (seat A review of 5a89de11, finding 8).
     if strict && detcore::is_detcore_kept_state_read_syscall(sysno) {
         emit(b"detcore-dynamorio: refusing uname in copied child: Detcore answers it from its record of the UTS namespace, which a copied child cannot reach\n");
         return COPIED_ACTION_FAIL_CLOSED;
@@ -1308,6 +1314,51 @@ mod tests {
                     );
                 }
             }
+        }
+        COPIED_PANIC_ON_UNSUPPORTED.store(saved, Ordering::Release);
+    }
+
+    /// A splice or copy_file_range out of a descriptor its parent opened on
+    /// procfs's sys/kernel/hostname or domainname is refused in a strict
+    /// copied child with the same named diagnostic as a read of it: procfs's
+    /// sysctl files implement splice_read, so the call would move the kernel's
+    /// name into a pipe or file. Of any other descriptor, both stay refused as
+    /// before (the zero-copy pipe refusal and the copy refusal), with no
+    /// such diagnostic. Non-strict: a splice runs natively, as a read does,
+    /// and copy_file_range stays refused under either policy.
+    #[test]
+    fn copied_child_names_a_splice_or_copy_of_a_uts_name_file_in_strict_mode() {
+        use std::os::fd::AsRawFd;
+        let _guard = COPIED_CHILD_POLICY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let saved = COPIED_PANIC_ON_UNSUPPORTED.load(Ordering::Acquire);
+        let hostname = std::fs::File::open("/proc/sys/kernel/hostname").unwrap();
+        let null = std::fs::File::open("/dev/null").unwrap();
+        for (strict, sysno, file, expected, named) in [
+            (true, Sysno::splice, &hostname, 1, true),
+            (true, Sysno::copy_file_range, &hostname, 1, true),
+            (true, Sysno::splice, &null, 1, false),
+            (true, Sysno::copy_file_range, &null, 1, false),
+            (false, Sysno::splice, &hostname, 0, false),
+            (false, Sysno::copy_file_range, &hostname, 1, false),
+        ] {
+            COPIED_PANIC_ON_UNSUPPORTED.store(strict, Ordering::Release);
+            let mut args = [u64::MAX; 6];
+            args[0] = file.as_raw_fd() as u64;
+            let _ = take_diagnostics();
+            assert_eq!(
+                copied_child_action_with_args(sysno.id() as i64, args),
+                expected,
+                "{sysno} of descriptor {}, strict={strict}",
+                file.as_raw_fd()
+            );
+            assert_eq!(
+                take_diagnostics().contains("refusing a read of procfs"),
+                named,
+                "{sysno} of descriptor {}, strict={strict}",
+                file.as_raw_fd()
+            );
         }
         COPIED_PANIC_ON_UNSUPPORTED.store(saved, Ordering::Release);
     }
