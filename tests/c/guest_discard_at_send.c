@@ -151,6 +151,13 @@
  *       blocking signalfd for both; main sends it SIGUSR1 while SIG_IGN,
  *       installs a handler, waits 100 ms and sends SIGUSR2: the read returns
  *       SIGUSR2's record.
+ *   inwait-futex
+ *       As signalfd-inread, with a FUTEX_WAIT for the read: a thread leaves
+ *       SIGUSR1 unblocked and waits in FUTEX_WAIT; main sends it SIGUSR1 while
+ *       SIG_IGN, installs a handler, waits 100 ms, sets the word and wakes it:
+ *       the thread sees the word set and no handler ran. (It waits again on
+ *       EAGAIN or a spurious wake, so the line does not depend on when the
+ *       wait reaches the kernel.)
  */
 
 #define _GNU_SOURCE
@@ -504,6 +511,12 @@ static void *waiter(void *unused) {
     error = got < 0 ? errno : 0;
     printf("%s: read %ld %s, usr2 handled %d, changed %d\n", mode, got,
            errno_name(error), atomic_load(&handled_usr2), changed_bytes(buffer, size));
+  } else if (is("inwait-futex")) {
+    atomic_store(&ready, 1);
+    while (atomic_load(&futex_word) == 0) {
+      syscall(SYS_futex, &futex_word, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
+    }
+    printf("%s: woken, handled %d\n", mode, atomic_load(&handled));
   } else if (is("signalfd-inread") || is("signalfd-fault-inread")) {
     mask(SIG_BLOCK, SIGUSR2);
     sigset_t set;
@@ -1051,7 +1064,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (strstr(mode, "-ign") || starts("sigpipe") || is("blocked-keeps") ||
-      is("kept-after-discard") || is("signalfd-inread") ||
+      is("kept-after-discard") || is("signalfd-inread") || is("inwait-futex") ||
       is("kept-timer-after-discard") || is("signalfd-fault-inread") ||
       fault_discarded() || signalfd_eintr()) {
     set_action(starts("sigpipe") ? SIGPIPE : SIGUSR1, SIG_IGN);
@@ -1109,6 +1122,13 @@ int main(int argc, char **argv) {
     set_action(SIGUSR2, on_signal);
     sleep_ms(100);
     syscall(SYS_tgkill, getpid(), target_tid, SIGUSR2);
+  } else if (is("inwait-futex")) {
+    wait_until_ready();
+    syscall(SYS_tgkill, getpid(), target_tid, SIGUSR1);
+    set_action(SIGUSR1, on_signal);
+    sleep_ms(100);
+    atomic_store(&futex_word, 1);
+    syscall(SYS_futex, &futex_word, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
   } else if (is("signalfd-inread") || is("signalfd-fault-inread")) {
     wait_until_ready();
     syscall(SYS_tgkill, getpid(), target_tid, SIGUSR1);

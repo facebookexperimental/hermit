@@ -79236,11 +79236,15 @@ fn assert_discard_at_send_rows_on(backend: Option<&str>, rows: &[(&str, &str, Op
 /// rejoined the run queue, and a replay of it readmits the call there, however
 /// the host times it.
 ///
-/// `signalfd-inread` is the row of the test above whose readmission is
-/// host-timed (https://github.com/rrnewton/hermit/issues/4359): the worker's
-/// backgrounded signalfd read is woken by main's signal, and the scheduler
-/// readmits it at whatever pass first finds it finished, before or after it
-/// skips global time ahead during main's sleep. A race probe makes the
+/// The guest's worker waits in FUTEX_WAIT under `--debug-futex-mode=external`
+/// (`inwait-futex`), so the wait runs in the kernel outside the schedule; main
+/// wakes it after its 100 ms sleep, and the scheduler readmits it at whatever
+/// pass first finds it finished, before or after it skips global time ahead.
+/// Until d59c9ef0 this was the signalfd read of `signalfd-inread`, whose
+/// readmission was host-timed (https://github.com/rrnewton/hermit/issues/4359);
+/// a blocking signalfd read now waits in Detcore's turns and is never
+/// readmitted, and an external futex wait is the guest-internal call that
+/// Hermit still runs outside the schedule. A race probe makes the
 /// scheduler miss a finished call at half its checks, an order host timing
 /// alone can produce (docs/RACE_PROBES.md), and each run draws its own probe
 /// seed. The recording must store its readmissions, and every replay must
@@ -79265,9 +79269,10 @@ fn a_preemption_replay_readmits_a_backgrounded_call_where_its_recording_did() {
             "--base-env=minimal",
             &epoch,
             &record_flag,
+            "--debug-futex-mode=external",
         ];
         args.extend(replay_flag.as_deref());
-        args.extend(["--", guest.as_str(), "signalfd-inread"]);
+        args.extend(["--", guest.as_str(), "inwait-futex"]);
         let output = hermit_test::hermit_output(
             &format!("hermit {args:?} under probe seed {probe_seed}"),
             hermit_command(&args)
@@ -79277,7 +79282,7 @@ fn a_preemption_replay_readmits_a_backgrounded_call_where_its_recording_did() {
                 .stdin(Stdio::null()),
         );
         assert_success(&output, &args);
-        assert_eq!(stdout(&output), "signalfd-inread: read 128 0, signal 12\n");
+        assert_eq!(stdout(&output), "inwait-futex: woken, handled 0\n");
         output
     };
     // The readmissions and time skips of a run, in order.
@@ -79522,9 +79527,14 @@ fn a_schedule_replay_that_leaves_its_readmissions_ends_there_strict_by_default()
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let epoch = format!("--epoch={}", detcore_model::config::CANONICAL_TEST_EPOCH);
     let run = |extra: &[&str]| {
-        let mut args = vec!["run", "--base-env=minimal", &epoch];
+        let mut args = vec![
+            "run",
+            "--base-env=minimal",
+            &epoch,
+            "--debug-futex-mode=external",
+        ];
         args.extend(extra);
-        args.extend(["--", guest.as_str(), "signalfd-inread"]);
+        args.extend(["--", guest.as_str(), "inwait-futex"]);
         let output = hermit_test::hermit_output(
             &format!("hermit {args:?}"),
             hermit_command(&args)
@@ -79613,9 +79623,14 @@ fn a_preemption_replay_that_leaves_its_readmissions_is_marked_or_ends_strict_by_
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let epoch = format!("--epoch={}", detcore_model::config::CANONICAL_TEST_EPOCH);
     let run = |extra: &[&str]| {
-        let mut args = vec!["run", "--base-env=minimal", &epoch];
+        let mut args = vec![
+            "run",
+            "--base-env=minimal",
+            &epoch,
+            "--debug-futex-mode=external",
+        ];
         args.extend(extra);
-        args.extend(["--", guest.as_str(), "signalfd-inread"]);
+        args.extend(["--", guest.as_str(), "inwait-futex"]);
         let output = hermit_test::hermit_output(
             &format!("hermit {args:?}"),
             hermit_command(&args)
