@@ -839,6 +839,14 @@ pub struct Config {
     #[clap(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=8))]
     pub experimental_parallel_processes: u16,
 
+    /// In experimental process mode, let a creator finish a bounded burst of
+    /// forks before releasing its children's compute regions. A non-fork
+    /// continuation, block, exit, or 64 successful forks ends the burst.
+    /// This changes the logical schedule; it is independent of physical width.
+    #[serde(default)]
+    #[clap(long)]
+    pub experimental_parallel_spawn_burst: bool,
+
     /// Choose which side of an ordinary fork/clone runs first after the child is registered.
     /// Random choices are deterministic under `--sched-seed`.
     #[serde(default)]
@@ -2242,6 +2250,11 @@ impl Config {
     /// This does not establish mapping independence or backend support.
     pub fn experimental_parallel_refusal(&self) -> Option<&'static str> {
         if self.experimental_parallel_processes == 0 {
+            if self.experimental_parallel_spawn_burst {
+                return Some(
+                    "--experimental-parallel-spawn-burst requires --experimental-parallel-processes",
+                );
+            }
             return None;
         }
         if self.experimental_parallel_processes > 8 {

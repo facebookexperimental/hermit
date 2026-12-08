@@ -53,11 +53,25 @@ struct Wave {
     members: Vec<Member>,
 }
 
+/// A successful fork buys its creator one more compute continuation before
+/// newborns run. This fixed policy budget is independent of physical width;
+/// even an endless fork loop must eventually release the held population.
+const MAX_SPAWN_BURST: u32 = 64;
+
+#[derive(Debug)]
+struct SpawnBurst {
+    creator: DetTid,
+    successful_forks: u32,
+    fresh_spawn: bool,
+}
+
 /// Owned by the same scheduler as all ordinary resource grants. Dropping an
 /// RPC future does not remove its member or release a compute/effect turn.
 #[derive(Debug)]
 pub(crate) struct ParallelRuntime {
     width: usize,
+    spawn_burst_enabled: bool,
+    spawn_burst: Option<SpawnBurst>,
     sequence: u64,
     ready: BTreeMap<DetTid, Ready>,
     wave: Option<Wave>,
@@ -69,9 +83,11 @@ pub(crate) struct ParallelRuntime {
 }
 
 impl ParallelRuntime {
-    pub(super) fn new(width: usize) -> Self {
+    pub(super) fn new(width: usize, spawn_burst_enabled: bool) -> Self {
         Self {
             width: width.max(1),
+            spawn_burst_enabled,
+            spawn_burst: None,
             sequence: 0,
             ready: BTreeMap::new(),
             wave: None,
@@ -80,6 +96,80 @@ impl ParallelRuntime {
             final_clocks: BTreeMap::new(),
             failed: None,
             changed: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Called only for a newly registered, successful ordinary fork, from
+    /// its authenticated creator's exclusive effect. Registration retries,
+    /// root/exec startup, shared-VM clones and vfork do not supply credit.
+    pub(crate) fn note_spawn(&mut self, creator: DetTid) {
+        if !self.spawn_burst_enabled {
+            return;
+        }
+        // No child is made runnable by this policy while another member is
+        // computing. The ordinary fork effect already owns that exclusion.
+        if self.computing() {
+            self.fail("parallel-spawn-burst-fork-during-compute");
+            return;
+        }
+        match &mut self.spawn_burst {
+            Some(burst) if burst.creator == creator => {
+                burst.successful_forks += 1;
+                if burst.successful_forks >= MAX_SPAWN_BURST {
+                    self.spawn_burst = None;
+                } else {
+                    burst.fresh_spawn = true;
+                }
+            }
+            Some(_) => {
+                // Two creators in one frozen effect pass do not inherit each
+                // other's credit. Release the existing held population.
+                self.spawn_burst = None;
+            }
+            None => {
+                self.spawn_burst = Some(SpawnBurst {
+                    creator,
+                    successful_forks: 1,
+                    fresh_spawn: true,
+                });
+            }
+        }
+    }
+
+    fn note_ready_for_spawn_burst(&mut self, tid: DetTid) {
+        if let Some(burst) = &mut self.spawn_burst
+            && burst.creator == tid
+        {
+            if burst.fresh_spawn {
+                burst.fresh_spawn = false;
+            } else {
+                // A non-spawning syscall or a precise PMU continuation ends
+                // the burst. This is event-driven, not a host-time window.
+                self.spawn_burst = None;
+            }
+        }
+    }
+
+    fn end_spawn_burst_for(&mut self, tid: DetTid) {
+        if self
+            .spawn_burst
+            .as_ref()
+            .is_some_and(|burst| burst.creator == tid)
+        {
+            self.spawn_burst = None;
+        }
+    }
+
+    fn choose_cohort(&mut self, queued: &mut Vec<DetTid>) {
+        if let Some(burst) = &self.spawn_burst {
+            if queued.contains(&burst.creator) {
+                // Every excluded Ready keeps its original callback/Ivar.
+                // Newborn setup still gets ordinary serial grants before
+                // selection; the child never joins an active compute wave.
+                queued.retain(|tid| *tid == burst.creator);
+            } else {
+                self.spawn_burst = None;
+            }
         }
     }
 
@@ -221,6 +311,7 @@ impl ParallelRuntime {
             return Err("parallel-compute-ready-during-another-effect".into());
         }
         self.serial_owner = None;
+        self.note_ready_for_spawn_burst(tid);
         let reply = Ivar::new();
         self.ready.insert(
             tid,
@@ -317,6 +408,7 @@ impl ParallelRuntime {
     }
 
     fn retire_or_park_effect(&mut self, tid: DetTid) {
+        self.end_spawn_burst_for(tid);
         if let Some(wave) = &mut self.wave {
             if let Some(member) = wave
                 .members
@@ -477,6 +569,7 @@ impl Scheduler {
                 return Action::Selected(tid, turn.req, turn.resp);
             }
             if !queued.is_empty() {
+                runtime.choose_cohort(&mut queued);
                 queued.sort();
                 let single_threaded = queued.iter().all(|tid| {
                     let process = runtime.ready[tid].process;
@@ -527,5 +620,75 @@ pub(super) async fn do_parallel_turn(
             }
             Action::Failed(reason) => exit_on_scheduler_refusal(&reason),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tid(value: i32) -> DetTid {
+        DetTid::from_raw(value)
+    }
+
+    #[test]
+    fn spawn_burst_credit_holds_children_then_releases_without_another_spawn() {
+        for width in [1, 2, 4, 8] {
+            let mut runtime = ParallelRuntime::new(width, true);
+            runtime.note_spawn(tid(3));
+            runtime.note_ready_for_spawn_burst(tid(3));
+            let mut queued = vec![tid(3), tid(5), tid(7)];
+            runtime.choose_cohort(&mut queued);
+            assert_eq!(queued, [tid(3)]);
+            runtime.note_ready_for_spawn_burst(tid(5));
+            assert!(
+                runtime.spawn_burst.is_some(),
+                "newborn Ready spends no creator credit"
+            );
+            runtime.note_ready_for_spawn_burst(tid(3));
+            let mut queued = vec![tid(3), tid(5), tid(7)];
+            runtime.choose_cohort(&mut queued);
+            assert_eq!(queued, [tid(3), tid(5), tid(7)]);
+        }
+    }
+
+    #[test]
+    fn spawn_burst_fork_budget_is_fixed_across_physical_widths() {
+        for width in [1, 2, 4, 8] {
+            let mut runtime = ParallelRuntime::new(width, true);
+            for _ in 1..MAX_SPAWN_BURST {
+                runtime.note_spawn(tid(3));
+                runtime.note_ready_for_spawn_burst(tid(3));
+                assert!(runtime.spawn_burst.is_some());
+            }
+            runtime.note_spawn(tid(3));
+            assert!(
+                runtime.spawn_burst.is_none(),
+                "the64th birth releases the held population"
+            );
+            let mut queued = vec![tid(3), tid(5)];
+            runtime.choose_cohort(&mut queued);
+            assert_eq!(queued, [tid(3), tid(5)]);
+        }
+    }
+
+    #[test]
+    fn spawn_burst_block_or_exit_releases_and_disabled_policy_keeps_all_members() {
+        let mut runtime = ParallelRuntime::new(2, true);
+        runtime.note_spawn(tid(3));
+        runtime.note_ready_for_spawn_burst(tid(3));
+        runtime.retire_or_park_effect(tid(5));
+        assert!(
+            runtime.spawn_burst.is_some(),
+            "another task cannot end creator credit"
+        );
+        runtime.retire_or_park_effect(tid(3));
+        assert!(runtime.spawn_burst.is_none());
+        let mut disabled = ParallelRuntime::new(2, false);
+        disabled.note_spawn(tid(3));
+        disabled.note_ready_for_spawn_burst(tid(3));
+        let mut queued = vec![tid(3), tid(5)];
+        disabled.choose_cohort(&mut queued);
+        assert_eq!(queued, [tid(3), tid(5)]);
     }
 }

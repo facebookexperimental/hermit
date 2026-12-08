@@ -7291,6 +7291,8 @@ impl GlobalState {
             // no mask.
             sched.forget_committed_exit(child_dettid);
             sched.published_masks.remove(&child_dettid);
+            // Registration retries must not renew experimental creator credit.
+            let fresh_child_registration = !sched.next_turns.contains_key(&child_dettid);
             // Don't fill in the request, as the child will do it:
             let _entry = sched
                 .next_turns
@@ -7522,6 +7524,18 @@ impl GlobalState {
                 AdmitIntent::Fixed(AdmitSide::Back)
             };
             sched.admit_to_run_queue(child_dettid, intent);
+            if registered_parent_creation
+                && fresh_child_registration
+                && !parent_is_kernel_blocked
+                && flags.is_some_and(|flags| {
+                    !flags.intersects(
+                        CloneFlags::CLONE_THREAD | CloneFlags::CLONE_VM | CloneFlags::CLONE_VFORK,
+                    )
+                })
+                && let Some(runtime) = &mut sched.parallel_runtime
+            {
+                runtime.note_spawn(parent_dettid);
+            }
             debug!(
                 "[detcore] CreateChildThread with dtid {}: admit child via {:?}.",
                 child_dettid, intent,

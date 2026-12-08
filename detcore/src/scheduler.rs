@@ -5039,12 +5039,19 @@ pub async fn do_a_turn_blocking(
     global_time: Arc<Mutex<GlobalTime>>,
     last_turn: &Result<Resources, SkipTurn>,
 ) -> Result<Resources, SkipTurn> {
-    if sched.lock().unwrap().parallel_runtime.is_some() {
+    // Select both optional paths under the lock the serial path already took.
+    let (parallel, controlled) = {
+        let state = sched.lock().unwrap();
+        (
+            state.parallel_runtime.is_some(),
+            state.signal_control_installed(),
+        )
+    };
+    if parallel {
         return parallel_runtime::do_parallel_turn(sched, global_time, last_turn).await;
     }
     // Installed before the first guest thread registers, so every turn of a
     // run takes the same branch.
-    let controlled = sched.lock().unwrap().signal_control_installed();
     if !controlled {
         return do_ordinary_turn_blocking(sched, global_time, last_turn).await;
     }
@@ -6263,9 +6270,10 @@ impl Scheduler {
             ),
             turn: 0,
             parallel_runtime: (cfg.experimental_parallel_processes != 0).then(|| {
-                parallel_runtime::ParallelRuntime::new(usize::from(
-                    cfg.experimental_parallel_processes,
-                ))
+                parallel_runtime::ParallelRuntime::new(
+                    usize::from(cfg.experimental_parallel_processes),
+                    cfg.experimental_parallel_spawn_burst,
+                )
             }),
             reserved_input_control: None,
             reserved_input_operations: None,

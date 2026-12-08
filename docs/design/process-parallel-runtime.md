@@ -7,6 +7,16 @@ one through eight. Width one exercises the same cohort policy without physical
 compute concurrency; zero retains the existing scheduler path. This is a rapid
 prototype, not a general non-interference guarantee.
 
+`--experimental-parallel-spawn-burst` selects a second scheduling policy
+within this runtime. A creator that successfully forks can continue alone while
+its new children remain stopped. Another successful fork renews that preference;
+a continuation without a new fork, a block, an exit, or 64 successful forks
+ends the burst and releases the ready cohort. The fixed budget is independent
+of physical width. Shared-MM/thread/vfork creation does not earn this preference.
+This allows a fork-join creator to start its children before their long compute
+regions begin. It changes scheduling, not mapping independence or effect ordering.
+Both policies retain finite precise timeslices and fine-grained branch accounting.
+
 ## Execution policy
 
 Reverie's `Tool::handle_compute_region_ready` callback holds a real backend stop
@@ -79,3 +89,13 @@ report wall and CPU time, actual overlap observations, and three strict repeat
 comparisons of outputs, logged event order, and final virtual times. Then run
 independent compiler invocations writing disjoint files. Successful arithmetic
 does not establish general shared-memory, asynchronous-I/O, or signal support.
+
+The first successful arithmetic profile uses fork-prefill scheduling and
+`--max-timeslice=64000000000`: a finite, precisely counted quantum large enough
+for each child's arithmetic region to finish before preemption. The same
+quantum applies to its feature-off performance control. This changes preemption
+frequency, not the charge per retired branch or the continuity of virtual time.
+An earlier trial at the default quantum failed strict repeat verification with
+PMU skid overshoot and different event order. Deterministic preempted parallel
+compute therefore remains unvalidated; the arithmetic profile does not close
+that gap or establish arbitrary-program determinism.
