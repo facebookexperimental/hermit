@@ -1094,10 +1094,9 @@ pub(crate) struct GuestMountState {
     /// The copies a namespace copy (an unshare or a clone with
     /// `CLONE_NEWNS`) made of hidden mounts that came from the host: seeded
     /// originals, or such copies themselves. Each is exactly as invisible
-    /// as its original, so a host detach of one is followed as for an
-    /// untouched host original, while no guest call shows, names or
-    /// consults it (`untouched-host-copy`; lead-449's extension of ruling
-    /// (B), 2026-12-08).
+    /// as its original: a host detach of one is applied or followed where
+    /// no lookup reaches it, and stops the run where one does, as for its
+    /// original (`why_a_detach_stops`), and none is shown.
     host_copies: std::collections::BTreeSet<nsm::MountId>,
     /// The host mounts the host detached that the model followed as host
     /// input, for the run's summary (`RunSummary::host_mounts_followed`).
@@ -2266,17 +2265,12 @@ impl GuestMountState {
     /// root chroot moved; and, where a guest lookup reaches the subtree's
     /// location, for a mount a guest call made, copied, named or consulted.
     ///
-    /// It follows a subtree no guest root reaches (`covered`) and, by the
-    /// lead-449 ruling on seat C finding 1 (2026-12-08, (B); owner informed,
-    /// may overrule), a reachable subtree of hidden host mounts that no guest
-    /// call made, copied, touched or was shown (`untouched-host-original`):
-    /// its change comes only through the host filesystem, which Hermit's
-    /// stated scope leaves out, so L2 determinism is relative to an
-    /// unchanging host filesystem for it, as for every other host-file input.
-    /// By the lead's extension of (B) (2026-12-08), the same holds where the
-    /// subtree holds copies a namespace copy made of such hidden host mounts
-    /// (`host_copies`) that no later guest call showed, named or consulted
-    /// (`untouched-host-copy`): each is exactly as invisible as its original.
+    /// It follows only a subtree no guest root reaches (`covered`), by the
+    /// lead-449 ruling on seat C finding 1 (2026-12-08, (B)): its change comes
+    /// only through the host filesystem, which Hermit's stated scope leaves
+    /// out, so L2 determinism is relative to an unchanging host filesystem
+    /// for it. A subtree a guest lookup reaches stops the run, whoever made
+    /// it (milestone seat A, finding A-M1).
     ///
     /// A covered subtree under a locked mount ([`BENEATH_A_LOCKED_MOUNT`],
     /// lead-449's ruling (A), 2026-12-08) is applied without being followed:
@@ -2312,11 +2306,15 @@ impl GuestMountState {
             }
             return Ok("covered");
         }
-        let mut reason = "untouched-host-original";
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-A-M1): a reachable subtree's
+        // detach stops the run, whoever made it.
+        // A subtree a guest lookup reaches: a lookup through it answers
+        // differently once it is gone, so its detach stops the run by name
+        // (ruling (B) as milestone seat A restated it, finding A-M1), naming
+        // what the guest did with it where it did anything.
         for mount in subtree {
-            if self.host_copies.contains(mount) {
-                reason = "untouched-host-copy";
-            } else if !self.seeded.contains(mount) {
+            if !self.seeded.contains(mount) && !self.host_copies.contains(mount) {
                 return Err((
                     *mount,
                     "a guest call made it, and a guest path lookup reaches its location",
@@ -2336,7 +2334,7 @@ impl GuestMountState {
                 ));
             }
         }
-        Ok(reason)
+        Err((root, "a guest path lookup reaches its location"))
     }
 
     /// Record, for the run's evidence, the host detaches followed as host
@@ -5596,25 +5594,18 @@ mod tests {
                 final_is_symlink: false,
             })],
         };
-        // Ruling (B), lead-449 on seat C finding 1: a hidden host original a
-        // path lookup reaches, which no guest call made, copied, touched or
-        // was shown, is followed as host input, with the WARN and the run's
-        // record; so is one under a shown parent.
+        // Ruling (B) as milestone seat A restated it (finding A-M1): a hidden
+        // host original a path lookup reaches stops the run by name, though no
+        // guest call made, copied, touched or was shown it; so does one under
+        // a shown parent. Nothing is followed.
         for (vanished, point) in [(104, "/data/x"), (106, "/srv/x")] {
             let mut state = seeded();
-            assert_eq!(
+            stopped(
                 reconcile(&mut state, &[vanished], Vec::new()),
-                MountReply::Seeded,
-                "{point}"
+                point,
+                "a guest path lookup reaches its location",
             );
-            assert_eq!(
-                state.followed_host_mounts(),
-                vec![detcore_model::summary::FollowedHostMount {
-                    kernel_id: vanished,
-                    mount_point: point.to_owned(),
-                    reason: "untouched-host-original".to_owned(),
-                }]
-            );
+            assert!(state.followed_host_mounts().is_empty(), "{point}");
         }
         // The same mount, once a guest call consulted it (an operand on its
         // parent): a stop at detection.
@@ -5822,8 +5813,9 @@ mod tests {
             ),
             "made it",
         );
-        // An untouched hidden original detached while a call is performed:
-        // followed, the call commits, and the run's record names it.
+        // An untouched hidden original detached while a call is performed: a
+        // lookup reaches it, so the commit stops the run by name and nothing is
+        // followed (ruling (B) as milestone seat A restated it, A-M1).
         let mut state = seeded();
         let reply = handle(
             &mut state,
@@ -5848,30 +5840,19 @@ mod tests {
                 now: (0, 0),
             },
         );
-        assert!(
-            matches!(reply, MountReply::Committed { result: Ok(0), .. }),
-            "{reply:?}"
-        );
-        assert_eq!(
-            state.followed_host_mounts(),
-            vec![detcore_model::summary::FollowedHostMount {
-                kernel_id: 104,
-                mount_point: "/data/x".to_owned(),
-                reason: "untouched-host-original".to_owned(),
-            }]
-        );
+        assert!(matches!(reply, MountReply::Diverged { .. }), "{reply:?}");
+        assert!(state.followed_host_mounts().is_empty());
     }
 
-    /// The lead's extension of ruling (B) (2026-12-08): an unshare with
-    /// CLONE_NEWNS copies the whole table, hidden host mounts included, and
-    /// names none of them. (a) A host detach of the copy of a hidden host
-    /// mount that no later guest call showed, named or consulted is followed
-    /// (`untouched-host-copy`), and so is one of its original, of which the
-    /// copy observed nothing (`untouched-host-original`). (b) Every other
-    /// stop stays: the copy of a mount the guest is shown stops, and so does
-    /// a hidden copy that a later guest call named.
+    /// An unshare with CLONE_NEWNS copies the whole table, hidden host
+    /// mounts included, and names none of them; a host detach of a copy a
+    /// lookup reaches stops the run all the same, as one of its original does
+    /// (ruling (B) as milestone seat A restated it, finding A-M1; before, both
+    /// were followed, `untouched-host-copy` and `untouched-host-original`).
+    /// The stops for a copy of a mount the guest is shown, and for a hidden
+    /// copy a later guest call named, say so.
     #[test]
-    fn a_namespace_copy_of_a_hidden_host_mount_is_followed_until_a_guest_call_sees_it() {
+    fn a_host_detach_of_a_reachable_namespace_copy_stops_the_run() {
         let base = vec![
             km(100, 99, 10, "/", 1),
             km(103, 100, 13, "/data", 4),
@@ -5954,42 +5935,36 @@ mod tests {
             MountReply::Diverged { detail } => assert!(detail.contains(why), "{detail}"),
             other => panic!("{why}: not stopped: {other:?}"),
         };
-        let followed = |state: &GuestMountState, kernel_id: u64, reason: &str| {
-            assert_eq!(
-                state.followed_host_mounts(),
-                vec![detcore_model::summary::FollowedHostMount {
-                    kernel_id,
-                    mount_point: "/data/x".to_owned(),
-                    reason: reason.to_owned(),
-                }]
-            );
-        };
         // (a) The hidden copy, which no later call showed, named or
-        // consulted: followed.
+        // consulted: a lookup reaches it, so a stop, nothing followed.
         let mut state = unshared();
-        let reply = handle(
-            &mut state,
-            caller,
-            MountRpc::Reconcile {
-                table: copied(without(&copies, 204)),
-                operands: Vec::new(),
-            },
+        stopped(
+            handle(
+                &mut state,
+                caller,
+                MountRpc::Reconcile {
+                    table: copied(without(&copies, 204)),
+                    operands: Vec::new(),
+                },
+            ),
+            "a guest path lookup reaches its location",
         );
-        assert_eq!(reply, MountReply::Seeded);
-        followed(&state, 204, "untouched-host-copy");
+        assert!(state.followed_host_mounts().is_empty());
         // (a) Its original, seen from the namespace the copy was made from:
-        // the copy observed nothing of it, so it is followed as before.
+        // a stop too.
         let mut state = unshared();
-        let reply = handle(
-            &mut state,
-            stayer,
-            MountRpc::Reconcile {
-                table: launch(without(&base, 104)),
-                operands: Vec::new(),
-            },
+        stopped(
+            handle(
+                &mut state,
+                stayer,
+                MountRpc::Reconcile {
+                    table: launch(without(&base, 104)),
+                    operands: Vec::new(),
+                },
+            ),
+            "a guest path lookup reaches its location",
         );
-        assert_eq!(reply, MountReply::Seeded);
-        followed(&state, 104, "untouched-host-original");
+        assert!(state.followed_host_mounts().is_empty());
         // (b) The copy of the shown /srv: a stop.
         let mut state = unshared();
         stopped(

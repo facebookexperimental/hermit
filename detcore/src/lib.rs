@@ -8987,6 +8987,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     Syscall::Uname(s) => self.handle_uname(guest, s).await,
                     Syscall::ExitGroup(s) => {
                         self.note_record_lock_activity(guest).await;
+                        self.reconcile_mounts_at_exit(guest).await?;
                         self.handle_exit_group(guest, s).await
                     }
                     Syscall::Exit(s) => {

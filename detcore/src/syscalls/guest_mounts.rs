@@ -1165,6 +1165,87 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-A-M1): the first process's mount
+    // namespace is reconciled once more at its exit.
+    /// At the exit of the guest's first process, which ends the run: its
+    /// mount namespace, where the model holds it, is read once more and
+    /// reconciled as before a call ([`MountRpc::Reconcile`], with no
+    /// operand). A host detach after the guest's last mount-family call is
+    /// then applied, followed or stops the run by name as one before a call
+    /// is (milestone seat A, finding A-M1), so the run's count of followed
+    /// host mounts is complete. A namespace only other processes are in is
+    /// reconciled at their own calls. Nothing outside Hermit's container,
+    /// where no guest mount is modeled, or where the model holds no
+    /// namespace yet.
+    pub(crate) async fn reconcile_mounts_at_exit<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+    ) -> Result<(), Error> {
+        if !guest.is_root_process() || !self.cfg.in_hermit_container {
+            return Ok(());
+        }
+        let Ok(scratch) = self.map_scratch(guest).await else {
+            return Ok(());
+        };
+        let outcome = self.reconcile_at_exit_with(guest, &scratch).await;
+        self.unmap_scratch(guest, scratch).await;
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(detail) => self
+                .mount_divergence(guest, Sysno::exit_group, "reconcile at exit", &detail)
+                .await
+                .map(|_| ()),
+        }
+    }
+
+    /// [`Self::reconcile_mounts_at_exit`] with a scratch page: `Err` with the
+    /// reason the run stops.
+    async fn reconcile_at_exit_with<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+    ) -> Result<(), String> {
+        // A reading the caller cannot take is not a divergence the model
+        // found: the namespace is left as the last call left it.
+        let Ok(kernel_ns) = self.kernel_ns_id(guest, scratch).await else {
+            return Ok(());
+        };
+        let Ok(cap_sys_admin) = self.caller_holds_cap_sys_admin(guest, scratch).await else {
+            return Ok(());
+        };
+        let list_from = match crate::tool_global::guest_mounts(
+            guest,
+            MountRpc::Prepare {
+                kernel_ns,
+                cap_sys_admin,
+            },
+        )
+        .await
+        {
+            MountReply::Prepared {
+                needs_seed: false,
+                list_from,
+            } => list_from,
+            _ => return Ok(()),
+        };
+        let Ok(table) = self.read_table(guest, scratch, list_from).await else {
+            return Ok(());
+        };
+        match crate::tool_global::guest_mounts(
+            guest,
+            MountRpc::Reconcile {
+                table,
+                operands: Vec::new(),
+            },
+        )
+        .await
+        {
+            MountReply::Diverged { detail } => Err(detail),
+            _ => Ok(()),
+        }
+    }
+
     async fn clone_with_scratch<G: Guest<Self>>(
         &self,
         guest: &mut G,

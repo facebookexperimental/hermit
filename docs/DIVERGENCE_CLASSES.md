@@ -230,36 +230,25 @@ mounts the guest is never shown. Removing a mount point on the host (a login
 manager tearing down `/run/user/<uid>`, another tool unmounting under
 `/data`) detaches the copies of the mounts there in every namespace,
 whatever their propagation (`detach_mounts`). The guest-mount model sees the
-detach at its next reading of the namespace, and decides:
+detach at its next reading of the namespace, before each guest mount-family
+call and once more at the exit of the guest's first process (milestone seat
+A, finding A-M1), and decides:
 
 - It applies the detach without counting it, when a mount locked for the
   guest covers the mount's location (ruling (A), below): no route of the
   guest's reaches it, so it is not host input to the run at all.
-- It stops the run by name wherever a guest result can observe the detach:
-  a mount the guest is shown, one the guest's call is about to use, one a
-  guest call made, copied, named or consulted, any mount when a task of the
-  namespace has its root moved by `chroot`, and a later call that reads the
-  changed place (an umount of its unlocked parent, a non-recursive bind or a
-  move of it, an umount or move of a mount that covered it).
-- It follows the detach as host input, without stopping, in three cases: a
-  mount whose location no guest root reaches, because a mount the guest
-  could remove covers it (one the guest made over a host directory); a hidden
-  host mount that no guest call made, copied, touched or was shown, whose
-  change comes only through the host filesystem (lead-449 ruling on seat C
-  finding 1, 2026-12-08, (B); the owner may overrule); and the copy that a
-  namespace copy (an `unshare` or a `clone` with `CLONE_NEWNS`) made of such
-  a hidden host mount, as long as no later guest call shows, names or
-  consults that copy (the lead's extension of (B), 2026-12-08). A namespace
-  copy copies the whole table without naming any mount, so the copy is
-  exactly as invisible as its original, and the copying observes nothing of
-  the original, which stays as followable as before. A copy of a mount the
-  guest is shown is shown too, and a copy that a later guest call names (its
-  operand resolves on the copy, or the call consults it) stops as any
-  touched mount does. Reading `/proc/self/mountinfo` does not show such a
-  copy: Detcore presents no hidden mount there. Measured case: crun's
-  `unshare` copied another agent's worktree mount, hidden under `/data`,
-  into the container's namespace; when the host removed that mount during
-  an S2 run, the run stopped by name until this extension.
+- It follows the detach as host input, without stopping, when a mount the
+  guest could remove covers its location (a mount the guest made itself
+  over a host directory). Its parent is marked as changed, and a later call
+  that reads that parent's children stops then.
+- It stops the run by name wherever a guest lookup or result can observe
+  the detach: a mount the guest is shown, one the guest's call is about to
+  use, any mount when a task of the namespace has its root moved by
+  `chroot`, and every mount a guest path lookup reaches, whoever made it
+  (ruling (B) as milestone seat A restated it, finding A-M1; until then a
+  reachable host mount no guest call had touched, and a namespace copy's
+  copy of one, were followed). The stop names what the guest did with it
+  where it did anything (made, copied, named or consulted it).
 
 #### Ruling (A): every mount Hermit places is locked for the guest
 
@@ -327,9 +316,8 @@ is in what `--verify` compares:
 
 - a line on Hermit's own stderr with the stable prefix
   `HERMIT_HOST_MOUNT_FOLLOWED`, with the count, the model namespace and, for
-  each mount, its kernel mount ID, why it was followed (`covered`,
-  `untouched-host-original` or `untouched-host-copy`) and its mount point. It is not a log record,
-  and no log level hides it;
+  each mount, its kernel mount ID, why it was followed (`covered`) and its
+  mount point. It is not a log record, and no log level hides it;
 - the run summary's `host_mounts_followed` (`--summary-json`), and the
   full `--summary` report's line "The host detached N host mount(s) ...",
   report metadata outside the INFO view;
