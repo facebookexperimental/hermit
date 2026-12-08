@@ -1200,6 +1200,14 @@ pub struct Metadata {
     /// recording made before 0x16d, whose replay keeps the kernel's bytes.
     #[serde(default)]
     pub container_mount_table: Option<detcore_model::container_mounts::ContainerMountTable>,
+    /// The signal state the recording's guest started with, as Detcore
+    /// declared it at its first image (`InitialSignals`): a declared input,
+    /// which a replay restores for its guest before the guest's program
+    /// starts (`crate::guest_signals`). `None` in a recording made before it
+    /// was recorded, or whose backend could not report it; the replay's
+    /// guest then starts with whatever its launcher left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_signals: Option<detcore_model::summary::InitialSignals>,
     /// Whether the recording ran in an isolated network namespace with only
     /// loopback (`record start --network local`). `None` means the recorder
     /// did not say, which is every recording made before this field existed;
@@ -1299,6 +1307,8 @@ impl Metadata {
             mountinfo_mount_ids_captured: false,
             mount_id_assignment_order: Vec::new(),
             container_mount_table: None,
+            // Set from Detcore's declaration when the recording completes.
+            initial_signals: None,
             local_networking: None,
             proc_level: None,
             cpu_profile: Default::default(),
@@ -1350,6 +1360,10 @@ impl Metadata {
         let mut command = Command::new(&self.exe);
         command.arg0(&self.arg0);
         command.args(&self.args);
+        // The recording's declared starting signal state, replayed.
+        if let Some(initial) = self.initial_signals {
+            crate::guest_signals::start_with(&mut command, initial);
+        }
         command.env_clear();
         command.envs(&self.envs);
         command.current_dir(&self.current_dir);

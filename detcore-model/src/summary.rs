@@ -244,6 +244,32 @@ impl fmt::Display for PropertySnapshotSummary {
     }
 }
 
+/// The signal state a run's guest started with: what its first image
+/// inherited from the process that started Hermit, as the backend left it
+/// (bit `n - 1` stands for signal `n`, as in `/proc/<pid>/status`). Linux
+/// keeps both across `execve`, so a program can see them (`SigIgn` and
+/// `SigBlk` in `/proc/self/status`, a `sigaction` or `sigprocmask` query, a
+/// signal discarded instead of delivered). Hermit does not change them: they
+/// are an input of the run, declared here, in the run's log, and in a
+/// recording, whose replay starts its guest with the recorded state.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub struct InitialSignals {
+    /// The signals whose action was `SIG_IGN` (`SigIgn`).
+    pub ignored: u64,
+    /// The signal mask (`SigBlk`).
+    pub blocked: u64,
+}
+
+impl fmt::Display for InitialSignals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "SigIgn {:016x}, SigBlk {:016x}",
+            self.ignored, self.blocked
+        )
+    }
+}
+
 /// The determinism losses of a run, as [`RunSummary::determinism_loss`]
 /// reports them.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -513,6 +539,14 @@ pub struct RunSummary {
     /// human-readable summary.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stdio_changed: Vec<StdioChange>,
+
+    /// The signal state the guest's first image started with
+    /// ([`InitialSignals`]), a declared input of the run: two launchers that
+    /// leave different signals ignored or blocked give different values.
+    /// Shown in both views of the human-readable summary. Absent where the
+    /// backend could not report it, and in older summaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_signals: Option<InitialSignals>,
 
     /// Skid-overshoot events of the run's precise PMU timers: preemption
     /// points that took effect past the branch count they were programmed
@@ -956,6 +990,7 @@ impl RunSummary {
             seed_reproducible: _,
             watch,
             stdio_changed: _,
+            initial_signals,
             exclusive_rewrite_unmarked,
         } = self;
         if let Some(bound) = run_timeout_secs {
@@ -972,6 +1007,12 @@ impl RunSummary {
         )?;
         if let Some(syscalls) = syscalls {
             writeln!(f, "Guest threads completed {syscalls} syscalls.")?;
+        }
+        if let Some(initial) = initial_signals {
+            writeln!(
+                f,
+                "The guest started with signal state {initial} (a declared input)."
+            )?;
         }
         if *guest_deadlock {
             writeln!(

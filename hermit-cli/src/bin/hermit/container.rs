@@ -1153,9 +1153,17 @@ impl IdentityGuard {
                 // TODO-HUMAN-REVIEW(nested-containers-M3): the overlay root's
                 // row as presented: its superblock options name the run's
                 // layers by host path.
+                // Without an overlay (`--image-root=read-only`), the root
+                // is the cached tree bound read-only, whose row names the
+                // cache's host path and the host filesystem's device and
+                // options: shown without them.
                 if self.image_overlay.is_some() {
                     for row in current.iter_mut().filter(|row| row.is_image_overlay_root()) {
                         row.present_as_image_overlay_root();
+                    }
+                } else {
+                    for row in current.iter_mut().filter(|row| row.mountpoint == b"/") {
+                        row.present_as_image_read_only_root();
                     }
                 }
                 (current, installed, placeholder, fresh)
@@ -1488,24 +1496,25 @@ fn require_guest_etc_stage(etc: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Stage a mirror of the host `etc` directory at `stage`, appending the
-/// backend mounts that fill it to `mounts`. A regular file Hermit can read
-/// is a frozen copy of the host file at launch ([`freeze_etc_file`]), bound
-/// read-only onto itself; any other entry is bound from the host as one
-/// unit and stays live: a directory (a rename inside it neither detaches nor
-/// moves the bind, and its files are host inputs like those of `/usr`), a
-/// file Hermit cannot read (whose content the guest cannot read either) and
-/// a FIFO, socket or device (which a copy would not be). Paths that hold
-/// host submounts are mirrored entry by entry instead (a bind of a tree
-/// holding locked submounts fails `EINVAL` in a user namespace). Symbolic
-/// links are recreated as links. Entries named in `skip` (the frozen
-/// identity files, already staged as regular files) get no mirror entry.
-/// Entry order is sorted, so the staged entry set -- and the mount plan --
-/// is a deterministic function of the host directory at setup: a host entry
-/// created mid-run does not appear, which is the setup snapshot the frozen
-/// files already are. Staging failures refuse by name: this mirror is the
-/// only `/etc` the guest may be given, and there is no fallback to host
-/// dentries.
+/// Stage a frozen copy of the host `etc` directory at `stage`, as it is at
+/// launch, appending to `mounts` the backend binds of the entries Hermit
+/// cannot copy. Every regular file and directory Hermit can read is copied,
+/// at every depth: a file with its bytes, mode and times
+/// ([`freeze_etc_file`]), a directory with its mode and times once filled.
+/// Symbolic links are recreated as links. Bound from the host as one unit,
+/// live, stays only what Hermit cannot copy, each for its reason: a file it
+/// cannot read and a directory it cannot list or search (the guest can read
+/// neither either), a FIFO, socket or device (a copy would not be that
+/// object), and an autofs mountpoint (walking into it would mount it). The
+/// cover bind over the guest's `/etc` is read-only ([`frozen_etc_stage`]),
+/// so the copies are too. Entries named in `skip` (the frozen identity
+/// files, already staged as regular files) get no mirror entry. Entry order
+/// is sorted, so the staged tree -- and the mount plan -- is a
+/// deterministic function of the host directory at launch: nothing the host
+/// does to its `/etc` afterwards, a file rewritten in place or replaced by
+/// rename, an entry created, removed or renamed at any depth, reaches the
+/// guest. Staging failures refuse by name: this stage is the only `/etc`
+/// the guest may be given, and there is no fallback to host dentries.
 fn mirror_etc_stage(
     etc: &Path,
     stage: &Path,
@@ -1513,29 +1522,23 @@ fn mirror_etc_stage(
     mounts: &mut Vec<PlannedMount>,
 ) -> Result<(), Error> {
     use std::os::unix::ffi::OsStringExt;
-    let mountpoints: std::collections::BTreeSet<PathBuf> = mount_rows()
+    let autofs: std::collections::BTreeSet<PathBuf> = namespace_rows()
         .context("Failed to read the host mount table for the staged guest /etc")?
         .into_iter()
+        .filter(|row| row.fstype.as_slice() == b"autofs")
         .map(|row| {
             detcore_model::container_mounts::unescape_mountinfo_path(&row.mountpoint)
                 .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)))
                 .ok_or_else(|| {
                     Error::new(PolicyRefusal).context(
                         "refusing the staged guest /etc: a host mountpoint in mountinfo \
-                         is malformed, so the staged /etc mirror cannot be proven complete \
+                         is malformed, so the staged /etc cannot be proven complete \
                          (https://github.com/rrnewton/hermit/issues/4799)",
                     )
                 })
         })
         .collect::<Result<_, _>>()?;
-    mirror_etc_dir(etc, stage, &mountpoints, skip, mounts)
-}
-
-/// Whether any host mountpoint lies strictly below `path`.
-fn etc_has_submount(path: &Path, mountpoints: &std::collections::BTreeSet<PathBuf>) -> bool {
-    mountpoints
-        .iter()
-        .any(|mountpoint| mountpoint != path && mountpoint.starts_with(path))
+    mirror_etc_dir(etc, stage, &autofs, skip, mounts)
 }
 
 /// What [`freeze_etc_file`] made of one host `/etc` regular file.
@@ -1560,21 +1563,23 @@ enum FrozenEtcFile {
 // of the host's /etc files.
 /// Stage the host `/etc` file `source` at `target` as a copy of its bytes,
 /// with its mode and its access and modification times, taken at launch:
-/// what every readable regular file of the staged `/etc` is, as
-/// `/etc/group` and `/etc/ld.so.cache` already were ([`frozen_etc_stage`]).
+/// what every regular file Hermit can read in the staged `/etc` is, at any
+/// depth ([`mirror_etc_stage`]), as `/etc/group` and `/etc/ld.so.cache`
+/// already were ([`frozen_etc_stage`]).
 ///
-/// Why not bind the host file, as the mirror did: hosts rewrite `/etc` files
+/// Why not bind the host's entries, as the mirror did: hosts rewrite `/etc`
 /// all through a run (a coredump daemon's state file, configuration
 /// management, `motd`, ldconfig), mostly by writing a new file and renaming
-/// it over the old one. Through a bind, a rewrite in place reaches the guest
-/// mid-run, and a replacement by rename leaves the bind on the unlinked old
-/// file, whose mountinfo root the kernel then shows with `//deleted`
-/// appended: the next mount namespace a guest call copies (podman's and
-/// buildah's `unshare`) holds a copy whose root no longer matches the one the
-/// mount model recorded, and the run stopped by name ("model mount at
-/// .../etc/coredumper.state has no counterpart in the kernel table", S1
-/// acceptance at 08ac3163). A copy is the guest's own file: nothing the host
-/// does to its `/etc` reaches the guest after launch.
+/// it over the old one. Through a bind of a file, a rewrite in place reached
+/// the guest mid-run, and a replacement by rename left the bind on the
+/// unlinked old file, whose mountinfo root the kernel then shows with
+/// `//deleted` appended; the next mount namespace a guest call copied
+/// (podman's and buildah's `unshare`) no longer matched the mount model,
+/// and the run stopped by name ("model mount at .../etc/coredumper.state
+/// has no counterpart in the kernel table", S1 acceptance at 08ac3163).
+/// Through a bind of a directory, every change to a file in it reached the
+/// guest mid-run. A copy is the guest's own file: nothing the host does to
+/// its `/etc` reaches the guest after launch.
 ///
 /// The bytes are read through one descriptor, checked unchanged around the
 /// read (device, inode, size, change and modification time) and retried;
@@ -1583,14 +1588,14 @@ enum FrozenEtcFile {
 /// stage. A file Hermit may not read ([`FrozenEtcFile::Unreadable`]), one
 /// that vanished after the listing ([`FrozenEtcFile::Vanished`]) and a name
 /// that reaches no regular file ([`FrozenEtcFile::NotRegular`]) are not
-/// copied; any other failure refuses by name, as the mirror does.
+/// copied; any other failure refuses by name, as the stage does.
 fn freeze_etc_file(source: &Path, target: &Path) -> Result<FrozenEtcFile, Error> {
     use std::os::unix::fs::OpenOptionsExt;
     const ATTEMPTS: u32 = 3;
     let refuse = |what: String| {
         Error::new(PolicyRefusal).context(format!(
             "refusing the staged guest /etc: cannot freeze host /etc file {} ({what}); \
-             the staged mirror is the only /etc the guest may be given \
+             the staged copy is the only /etc the guest may be given \
              (https://github.com/rrnewton/hermit/issues/4799)",
             source.display()
         ))
@@ -1686,23 +1691,39 @@ fn freeze_etc_file(source: &Path, target: &Path) -> Result<FrozenEtcFile, Error>
     )))
 }
 
-/// One directory of [`mirror_etc_stage`]: `stage` already exists with the
-/// host directory's mode. `skip` applies at every level (the frozen names
-/// occur only at the top, where the upper serves them).
+/// One directory of [`mirror_etc_stage`]: `stage` already exists. `skip`
+/// applies at the top only, where the frozen identity files are.
 fn mirror_etc_dir(
     host: &Path,
     stage: &Path,
-    mountpoints: &std::collections::BTreeSet<PathBuf>,
+    autofs: &std::collections::BTreeSet<PathBuf>,
     skip: &[&std::ffi::OsStr],
     mounts: &mut Vec<PlannedMount>,
 ) -> Result<(), Error> {
     let refuse = |path: &Path, what: &str| {
         Error::new(PolicyRefusal).context(format!(
             "refusing the staged guest /etc: cannot stage host /etc entry {} ({what}); \
-             the staged mirror is the only /etc the guest may be given \
+             the staged copy is the only /etc the guest may be given \
              (https://github.com/rrnewton/hermit/issues/4799)",
             path.display()
         ))
+    };
+    // A live bind of what Hermit cannot copy, onto a placeholder of its kind.
+    // Optional: an entry that vanishes after the listing is simply absent.
+    let live = |source: &Path,
+                target: &Path,
+                directory: bool,
+                mounts: &mut Vec<PlannedMount>|
+     -> Result<(), Error> {
+        if directory {
+            fs::create_dir(target).map_err(|_| refuse(source, "its placeholder directory"))?;
+        } else {
+            File::create(target).map_err(|_| refuse(source, "its placeholder file"))?;
+        }
+        mounts.push(PlannedMount::backend(
+            Mount::bind(source, target).optional(),
+        ));
+        Ok(())
     };
     let mut entries: Vec<_> = fs::read_dir(host)
         .map_err(|_| refuse(host, "the directory cannot be listed"))?
@@ -1716,8 +1737,7 @@ fn mirror_etc_dir(
         }
         let source = entry.path();
         let target = stage.join(&name);
-        // The link itself decides: a dangling symbolic link mirrors as one,
-        // so metadata (which follows links) is read only for directories.
+        // The entry itself decides: a dangling symbolic link stages as one.
         let file_type = entry
             .file_type()
             .map_err(|_| refuse(&source, "its type cannot be read"))?;
@@ -1726,53 +1746,62 @@ fn mirror_etc_dir(
             std::os::unix::fs::symlink(&link, &target)
                 .map_err(|_| refuse(&source, "its symbolic link cannot be recreated"))?;
         } else if file_type.is_dir() {
-            let metadata = entry
-                .metadata()
-                .map_err(|_| refuse(&source, "its metadata cannot be read"))?;
-            fs::create_dir(&target).map_err(|_| refuse(&source, "its mirror directory"))?;
-            if etc_has_submount(&source, mountpoints) {
-                // Fill before chmod: a read-only host mode (0555) must not
-                // refuse staging its own contents.
-                mirror_etc_dir(&source, &target, mountpoints, &[], mounts)?;
-                fs::set_permissions(
-                    &target,
-                    fs::Permissions::from_mode(metadata.mode() & 0o7777),
+            let copyable = !autofs.contains(&source)
+                && nix::unistd::access(
+                    &source,
+                    nix::unistd::AccessFlags::R_OK | nix::unistd::AccessFlags::X_OK,
                 )
-                .map_err(|_| refuse(&source, "its mirror directory mode"))?;
-            } else {
-                // Writable, like the host view it mirrors: the guest's
-                // writes meet the host file's own permissions, as today.
-                // Optional: an entry that vanishes after this listing is
-                // simply absent from the setup snapshot.
-                mounts.push(PlannedMount::backend(
-                    Mount::bind(&source, &target).optional(),
-                ));
+                .is_ok();
+            if !copyable {
+                live(&source, &target, true, mounts)?;
+                continue;
+            }
+            let metadata = match fs::symlink_metadata(&source) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(refuse(&source, "its metadata cannot be read")),
+            };
+            fs::create_dir(&target).map_err(|_| refuse(&source, "its copy"))?;
+            mirror_etc_dir(&source, &target, autofs, &[], mounts)?;
+            // Mode and times once filled: a read-only host mode (0555) must
+            // not refuse staging its own contents, and filling it moved its
+            // modification time.
+            fs::set_permissions(
+                &target,
+                fs::Permissions::from_mode(metadata.mode() & 0o7777),
+            )
+            .map_err(|_| refuse(&source, "its copy's mode"))?;
+            let times = [
+                libc::timespec {
+                    tv_sec: metadata.atime(),
+                    tv_nsec: metadata.atime_nsec(),
+                },
+                libc::timespec {
+                    tv_sec: metadata.mtime(),
+                    tv_nsec: metadata.mtime_nsec(),
+                },
+            ];
+            let copy = File::open(&target).map_err(|_| refuse(&source, "its copy"))?;
+            // SAFETY: `copy` is a live descriptor and `times` holds two
+            // timespecs.
+            if unsafe { libc::futimens(copy.as_raw_fd(), times.as_ptr()) } != 0 {
+                return Err(refuse(&source, "its copy's times"));
             }
         } else if file_type.is_file() {
             match freeze_etc_file(&source, &target)? {
-                // Read-only, as the frozen identity files are: no write of
-                // the guest's reaches the copy or the host.
-                FrozenEtcFile::Frozen => mounts.push(PlannedMount::backend(
-                    Mount::bind(&target, &target).readonly(),
-                )),
+                // Read-only through the cover bind, as the frozen identity
+                // files are.
+                FrozenEtcFile::Frozen | FrozenEtcFile::Vanished => {}
                 FrozenEtcFile::Unreadable | FrozenEtcFile::NotRegular => {
-                    File::create(&target).map_err(|_| refuse(&source, "its mirror file"))?;
-                    mounts.push(PlannedMount::backend(
-                        Mount::bind(&source, &target).optional(),
-                    ));
+                    live(&source, &target, false, mounts)?;
                 }
-                FrozenEtcFile::Vanished => {}
             }
         } else if file_type.is_fifo()
             || file_type.is_char_device()
             || file_type.is_block_device()
             || file_type.is_socket()
         {
-            // Live: a copy would not be the same object.
-            File::create(&target).map_err(|_| refuse(&source, "its mirror file"))?;
-            mounts.push(PlannedMount::backend(
-                Mount::bind(&source, &target).optional(),
-            ));
+            live(&source, &target, false, mounts)?;
         } else {
             return Err(refuse(
                 &source,
@@ -1784,12 +1813,13 @@ fn mirror_etc_dir(
 }
 
 /// The guest's `etc` as private mounts no host rename can detach: a staged
-/// mirror of the host directory ([`mirror_etc_stage`]: its readable regular
-/// files frozen copies, its other entries binds of the host's, all backend
-/// mounts hidden from the guest's mount table) bound recursively over
-/// `etc`, with Hermit's frozen identity files staged as regular files in
-/// the mirror and then each bind-mounted read-only over its guest path, as
-/// the frozen binds were read-only before. `None` when there is nothing to freeze. Returns the
+/// copy of the host directory as it is at launch ([`mirror_etc_stage`]:
+/// what Hermit can read copied at every depth, what it cannot bound from the
+/// host by backend mounts hidden from the guest's mount table) bound
+/// recursively and read-only over `etc`, with Hermit's frozen identity files
+/// staged as regular files in it and then each bind-mounted read-only over
+/// its guest path, as the frozen binds were read-only before. `None` when
+/// there is nothing to freeze. Returns the
 /// mounts in install order, the stage to keep alive, and the mountinfo
 /// provenance of the cover bind and each frozen bind. Each frozen input
 /// pairs its bytes with the deterministic mountinfo root its bind shows.
@@ -1805,20 +1835,20 @@ fn mirror_etc_dir(
 /// setup was already caught and retried, but no setup check can cover the
 /// run itself).
 ///
-/// Why the staged mirror instead of serving the host directory itself:
+/// Why a staged copy instead of serving the host directory itself:
 /// measured in a private namespace on this kernel class, a bind of a tree
 /// holding locked submounts fails `EINVAL`, an overlay will not clone such
 /// a lower ("failed to clone lowerpath"), and the locked mounts cannot be
 /// unmounted either -- and production hosts carry them inside `/etc` (a
-/// tmpfs cert bundle, configuration-injection binds). The mirror's binds
-/// are Hermit's own, never locked, so the recursive cover bind copies
-/// them cleanly while every guest-visible mountpoint dentry belongs to
-/// the private stage, never to the host filesystem: the cover's
-/// mountpoint is the `/etc` directory, which no package manager renames
-/// over, and the frozen binds sit inside it. The rebinds keep the frozen
-/// files read-only to the guest exactly as the direct binds did; the
-/// entry set is the setup snapshot, so a host entry created mid-run does
-/// not appear.
+/// tmpfs cert bundle, configuration-injection binds). The copy reads
+/// through them, and the stage's few binds are Hermit's own, never locked,
+/// so the recursive cover bind copies them cleanly while every
+/// guest-visible mountpoint dentry belongs to the private stage, never to
+/// the host filesystem: the cover's mountpoint is the `/etc` directory,
+/// which no package manager renames over, and the frozen binds sit inside
+/// it. The rebinds keep the frozen files read-only to the guest exactly as
+/// the direct binds did; the tree is the launch snapshot, so a host entry
+/// created mid-run does not appear.
 /// What [`frozen_etc_stage`] builds: the mounts in install order, the
 /// stage to keep alive, and the mountinfo provenance of its binds.
 struct FrozenEtcStage {
@@ -1866,7 +1896,12 @@ fn frozen_etc_stage(
     mirror_etc_stage(etc, &stage, &skip, &mut mounts)?;
     fs::set_permissions(&stage, fs::Permissions::from_mode(etc_mode))
         .context("Failed to set permissions on the staged guest /etc")?;
-    mounts.push(PlannedMount::hermit(Mount::bind(&stage, etc).rprivate()));
+    // Read-only: the stage's copies are the guest's view of the host's files
+    // at launch, which no write of the guest's may change, as the frozen
+    // identity files' binds are read-only.
+    mounts.push(PlannedMount::hermit(
+        Mount::bind(&stage, etc).rprivate().readonly(),
+    ));
     let mut roots = Vec::with_capacity(frozen.len() + 1);
     roots.push(MountInfoRootSource::new(
         &stage,
@@ -2545,22 +2580,24 @@ impl ImageOverlay {
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
-    // TODO-HUMAN-REVIEW(nested-containers-M3): the overlay root falls back to
-    // the read-only root, by name, where the kernel refuses it.
-    /// The run's writable layer over the cached tree `rootfs`, or `None`,
-    /// after a WARN line that names why, where this host cannot have one:
-    /// the layer's directories cannot be made beside the cached tree (a
-    /// read-only cache), or the kernel refuses the overlay in a user
-    /// namespace of Hermit's own (an upper layer on overlayfs is EINVAL, as
-    /// is a kernel without `userxattr`; a seccomp or LSM policy, or an outer
-    /// container, may refuse the mount). The run then gets the read-only root
-    /// every image run had before the overlay ([`image_root_choice`]), so no
-    /// image run that worked before stops at setup. The kernel is asked by
-    /// mounting the same overlay, with the same options, in a throwaway
-    /// user and mount namespace ([`Self::kernel_accepts`]).
-    pub(super) fn for_run(rootfs: &Path) -> Option<Self> {
+    // TODO-HUMAN-REVIEW(nested-containers-M3): a run that asked for the
+    // overlay root and cannot have it stops at setup, by name.
+    /// The run's writable layer over the cached tree `rootfs`
+    /// (`--image-root=overlay`), or an error that names why this host cannot
+    /// give the run one, which stops the run at setup: the layer's
+    /// directories cannot be made beside the cached tree (a read-only cache),
+    /// or the kernel refuses the overlay in a user namespace of Hermit's own
+    /// (an upper layer on overlayfs is EINVAL, as is a kernel without
+    /// `userxattr`; a seccomp or LSM policy, or an outer container, may
+    /// refuse the mount). The run never falls back to another root: which
+    /// root the guest gets, and so whether its writes to `/` succeed, is the
+    /// run's input (`--image-root`), never a host capability. The kernel is
+    /// asked by mounting the same overlay, with the same options, in a
+    /// throwaway user and mount namespace ([`Self::kernel_accepts`]), so the
+    /// error names the errno before the run's container exists.
+    pub(super) fn for_run(rootfs: &Path) -> Result<Self, Error> {
         let made = Self::create(rootfs);
-        let choice = image_root_choice(
+        let refusal = image_overlay_refusal(
             made.as_ref()
                 .map(|_| ())
                 .map_err(|error| format!("{error:#}")),
@@ -2569,16 +2606,11 @@ impl ImageOverlay {
                 Err(_) => Ok(()),
             },
         );
-        match choice {
-            Ok(()) => made.ok(),
-            Err(warning) => {
-                // On stderr whatever the log level, as Hermit's other setup
-                // warnings are: the run's root is not what --image gives
-                // where the overlay works.
-                crate::app::tracing::diagnostic_eprintln!("{warning}");
-                tracing::warn!("{warning}");
-                None
-            }
+        match refusal {
+            None => made,
+            // A refusal, by name, not a failure of Hermit's: the run asked
+            // for a root this host cannot give it.
+            Some(refusal) => Err(Error::new(PolicyRefusal).context(refusal)),
         }
     }
 
@@ -2717,23 +2749,25 @@ fn remove_dead_overlay_layers(parent: &Path) {
 /// The decision behind [`ImageOverlay::for_run`], apart from its effects:
 /// given whether the run's layers could be made (`made`, the error's text if
 /// not) and, only once they were, whether the kernel accepts the overlay
-/// (`accepts`), `Ok` to give the run the overlay root, or `Err` with the WARN
-/// line that names why the run gets the read-only root instead.
-pub(super) fn image_root_choice(
+/// (`accepts`), `None` to give the run its overlay root, or the error that
+/// stops the run at setup, naming why and the input that asks for the
+/// read-only root instead.
+pub(super) fn image_overlay_refusal(
     made: Result<(), String>,
     accepts: impl FnOnce() -> Result<(), i32>,
-) -> Result<(), String> {
-    const READ_ONLY: &str = "the image's root is read-only for this run, as before the per-run \
-                             overlay: the guest's writes outside /tmp and its mounts fail";
+) -> Option<String> {
+    const INSTEAD: &str = "the run stops here rather than give the guest another root; pass \
+                           --image-root=read-only for the image's root read-only, where the \
+                           guest's writes outside /tmp fail with EROFS";
     match made {
-        Err(reason) => Err(format!(
-            "WARNING: no writable overlay root for --image: its layers cannot be made beside \
-             the image tree ({reason}); {READ_ONLY}"
+        Err(reason) => Some(format!(
+            "--image-root=overlay: this run's writable overlay root cannot be had: its layers \
+             cannot be made beside the image tree ({reason}); {INSTEAD}"
         )),
-        Ok(()) => accepts().map_err(|raw| {
+        Ok(()) => accepts().err().map(|raw| {
             format!(
-                "WARNING: no writable overlay root for --image: the kernel refused the overlay \
-                 mount in Hermit's user namespace ({}); {READ_ONLY}",
+                "--image-root=overlay: this run's writable overlay root cannot be had: the \
+                 kernel refused the overlay mount in Hermit's user namespace ({}); {INSTEAD}",
                 nix::errno::Errno::from_raw(raw)
             )
         }),
@@ -7441,11 +7475,13 @@ mod tests {
         }
     }
 
-    /// The staged `/etc` freezes every regular file Hermit can read as a copy
-    /// of its bytes, mode and times, bound read-only onto itself, so a host
-    /// that later replaces or rewrites the file changes nothing the guest
-    /// reads; a directory, a FIFO and a file Hermit cannot read stay live
-    /// binds of the host's, and a symbolic link is recreated.
+    /// The staged `/etc` is a copy of the host's at launch, at every depth:
+    /// each regular file Hermit can read with its bytes, mode and times, each
+    /// directory it can list with its mode and times, links recreated, and no
+    /// mount for any of them (the cover bind makes them read-only), so a host
+    /// that later rewrites, replaces or removes any of them changes nothing
+    /// the guest reads. A FIFO, a file Hermit cannot read and a directory it
+    /// cannot list stay live binds of the host's.
     #[test]
     fn the_staged_etc_freezes_readable_files_and_binds_the_rest() {
         let scratch = tempfile::tempdir().unwrap();
@@ -7453,25 +7489,33 @@ mod tests {
         let stage = scratch.path().join("stage");
         fs::create_dir(&host).unwrap();
         fs::create_dir(&stage).unwrap();
+        let set_times = |path: &Path, sec: i64, nsec: i64| {
+            let time = libc::timespec {
+                tv_sec: sec,
+                tv_nsec: nsec,
+            };
+            let file = File::open(path).unwrap();
+            // SAFETY: `file` is a live descriptor and the array holds two
+            // timespecs.
+            assert_eq!(
+                unsafe { libc::futimens(file.as_raw_fd(), [time, time].as_ptr()) },
+                0
+            );
+        };
         fs::write(host.join("hosts"), b"launch").unwrap();
         fs::set_permissions(host.join("hosts"), fs::Permissions::from_mode(0o640)).unwrap();
-        let mtime = libc::timespec {
-            tv_sec: 1_700_000_000,
-            tv_nsec: 123_456_789,
-        };
-        let times = [mtime, mtime];
-        let hosts = File::open(host.join("hosts")).unwrap();
-        // SAFETY: `hosts` is a live descriptor and `times` holds two timespecs.
-        assert_eq!(
-            unsafe { libc::futimens(hosts.as_raw_fd(), times.as_ptr()) },
-            0
-        );
-        drop(hosts);
+        set_times(&host.join("hosts"), 1_700_000_000, 123_456_789);
+        fs::create_dir_all(host.join("containers/registries.d")).unwrap();
+        fs::write(host.join("containers/policy.json"), b"{}").unwrap();
+        fs::write(host.join("containers/registries.d/a.yaml"), b"a").unwrap();
+        fs::set_permissions(host.join("containers"), fs::Permissions::from_mode(0o751)).unwrap();
+        set_times(&host.join("containers"), 1_600_000_000, 7);
         fs::write(host.join("shadow"), b"secret").unwrap();
         fs::set_permissions(host.join("shadow"), fs::Permissions::from_mode(0o000)).unwrap();
-        // A process that may read anything (root) freezes it like any file.
-        let shadow_readable = File::open(host.join("shadow")).is_ok();
-        fs::create_dir(host.join("containers")).unwrap();
+        fs::create_dir(host.join("sudoers.d")).unwrap();
+        fs::set_permissions(host.join("sudoers.d"), fs::Permissions::from_mode(0o000)).unwrap();
+        // A process that may read anything (root) copies these like the rest.
+        let privileged = File::open(host.join("shadow")).is_ok();
         std::os::unix::fs::symlink("../usr/share/zoneinfo/UTC", host.join("localtime")).unwrap();
         nix::unistd::mkfifo(&host.join("initctl"), nix::sys::stat::Mode::S_IRWXU).unwrap();
 
@@ -7484,10 +7528,10 @@ mod tests {
             &mut mounts,
         )
         .unwrap();
-        let backend_mount = |mount: Mount| {
-            mounts
-                .iter()
-                .any(|planned| planned.backend && planned.mount == mount)
+        let bound = |source: PathBuf, target: PathBuf| {
+            mounts.iter().any(|planned| {
+                planned.backend && planned.mount == Mount::bind(&source, &target).optional()
+            })
         };
 
         let frozen = stage.join("hosts");
@@ -7499,38 +7543,47 @@ mod tests {
             (metadata.mtime(), metadata.mtime_nsec()),
             (1_700_000_000, 123_456_789)
         );
-        assert!(backend_mount(Mount::bind(&frozen, &frozen).readonly()));
-        assert!(
-            !mounts
-                .iter()
-                .any(|planned| planned.mount.get_source() == Some(host.join("hosts").as_path())),
-            "a frozen file is no bind of the host's"
+        let copied = stage.join("containers");
+        let metadata = fs::symlink_metadata(&copied).unwrap();
+        assert!(metadata.file_type().is_dir());
+        assert_eq!(metadata.mode() & 0o7777, 0o751);
+        assert_eq!(
+            (metadata.mtime(), metadata.mtime_nsec()),
+            (1_600_000_000, 7)
         );
-
-        if shadow_readable {
-            assert_eq!(fs::read(stage.join("shadow")).unwrap(), b"secret");
-        } else {
-            assert_eq!(fs::read(stage.join("shadow")).unwrap(), b"");
-            assert!(backend_mount(
-                Mount::bind(host.join("shadow"), stage.join("shadow")).optional()
-            ));
-        }
-        assert!(stage.join("containers").is_dir());
-        assert!(backend_mount(
-            Mount::bind(host.join("containers"), stage.join("containers")).optional()
-        ));
+        assert_eq!(fs::read(copied.join("policy.json")).unwrap(), b"{}");
+        assert_eq!(fs::read(copied.join("registries.d/a.yaml")).unwrap(), b"a");
         assert_eq!(
             fs::read_link(stage.join("localtime")).unwrap(),
             Path::new("../usr/share/zoneinfo/UTC")
         );
-        assert!(backend_mount(
-            Mount::bind(host.join("initctl"), stage.join("initctl")).optional()
-        ));
+        assert!(bound(host.join("initctl"), stage.join("initctl")));
+        if privileged {
+            assert_eq!(fs::read(stage.join("shadow")).unwrap(), b"secret");
+            assert_eq!(mounts.len(), 1, "only the FIFO is bound: {mounts:?}");
+        } else {
+            assert_eq!(fs::read(stage.join("shadow")).unwrap(), b"");
+            assert!(bound(host.join("shadow"), stage.join("shadow")));
+            assert!(stage.join("sudoers.d").is_dir());
+            assert!(bound(host.join("sudoers.d"), stage.join("sudoers.d")));
+            assert_eq!(
+                mounts.len(),
+                3,
+                "the FIFO, shadow and sudoers.d: {mounts:?}"
+            );
+        }
 
-        // The host replaces the file by rename after launch: the copy stays.
+        // The host rewrites, replaces and removes after launch: the copy stays.
         fs::write(host.join("hosts.new"), b"rewritten").unwrap();
         fs::rename(host.join("hosts.new"), host.join("hosts")).unwrap();
+        fs::write(host.join("containers/policy.json"), b"rewritten").unwrap();
+        fs::remove_dir_all(host.join("containers/registries.d")).unwrap();
         assert_eq!(fs::read(&frozen).unwrap(), b"launch");
+        assert_eq!(fs::read(copied.join("policy.json")).unwrap(), b"{}");
+        assert_eq!(fs::read(copied.join("registries.d/a.yaml")).unwrap(), b"a");
+        if !privileged {
+            fs::set_permissions(host.join("sudoers.d"), fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 
     /// A host mount a caller's own mount covers at its mountpoint is never
@@ -7992,32 +8045,34 @@ mod tests {
         );
     }
 
-    /// The fallback decision of an image run's root: the overlay where its
-    /// layers are made and the kernel accepts it; otherwise the read-only
-    /// root, with a WARN line that names why (the error, or the kernel's
-    /// errno) and that the root is read-only for this run. The kernel is not
-    /// asked when the layers could not be made.
+    /// A run that asks for the overlay root (`--image-root=overlay`) and
+    /// cannot have it stops at setup with an error that names why (the
+    /// layers' error, or the kernel's errno) and the input that gives the
+    /// read-only root instead; it never runs with another root. The kernel is
+    /// not asked when the layers could not be made.
     #[test]
-    fn an_image_root_falls_back_to_read_only_by_name() {
-        assert_eq!(image_root_choice(Ok(()), || Ok(())), Ok(()));
-        let refused = image_root_choice(Ok(()), || Err(libc::EINVAL)).unwrap_err();
+    fn an_overlay_root_that_cannot_be_had_stops_the_run_by_name() {
+        assert_eq!(image_overlay_refusal(Ok(()), || Ok(())), None);
+        let refused = image_overlay_refusal(Ok(()), || Err(libc::EINVAL)).unwrap();
         assert!(refused.contains("EINVAL"), "{refused}");
         assert!(refused.contains("kernel refused the overlay"), "{refused}");
-        assert!(refused.contains("read-only for this run"), "{refused}");
-        let perm = image_root_choice(Ok(()), || Err(libc::EPERM)).unwrap_err();
+        assert!(refused.contains("--image-root=read-only"), "{refused}");
+        assert!(refused.contains("stops here"), "{refused}");
+        let perm = image_overlay_refusal(Ok(()), || Err(libc::EPERM)).unwrap();
         assert!(perm.contains("EPERM"), "{perm}");
         let mut asked = false;
-        let unmade = image_root_choice(Err("Read-only file system (os error 30)".into()), || {
-            asked = true;
-            Ok(())
-        })
-        .unwrap_err();
+        let unmade =
+            image_overlay_refusal(Err("Read-only file system (os error 30)".into()), || {
+                asked = true;
+                Ok(())
+            })
+            .unwrap();
         assert!(
             !asked,
             "the kernel was asked about layers that were never made"
         );
         assert!(unmade.contains("Read-only file system"), "{unmade}");
-        assert!(unmade.contains("read-only for this run"), "{unmade}");
+        assert!(unmade.contains("--image-root=read-only"), "{unmade}");
     }
 
     /// A run's overlay directory is proved live by the lock its run holds,

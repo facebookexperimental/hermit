@@ -1152,6 +1152,16 @@ impl FileMetadata {
         }
     }
 
+    /// This table is the copy `close_range(CLOSE_RANGE_UNSHARE)` made, with
+    /// its range already closed: Linux sizes such a copy from the highest
+    /// descriptor below the range when the range covers the highest one open
+    /// (`dup_fd` with its `punch_hole`, `sane_fdtable_size`), which is the
+    /// highest descriptor the copy still holds, rounded as a fork's copy is
+    /// (`Self::forked_descriptor_capacity`).
+    pub(crate) fn size_as_unshared_copy(&mut self) {
+        self.descriptor_capacity = self.forked_descriptor_capacity();
+    }
+
     /// Note the run's `--proc` level ([`Self::proc_level`]).
     pub(crate) fn note_proc_level(&mut self, level: detcore_model::config::ProcLevel) {
         self.proc_level = Some(level);
@@ -1425,6 +1435,12 @@ impl FileMetadata {
     /// counted ([`Self::holders`]), or the holders are not known.
     pub(crate) fn may_be_shared(&self) -> bool {
         self.holders.is_empty() || self.holders.values().sum::<usize>() > 1
+    }
+
+    /// How many threads of `process` hold this table ([`Self::holders`]): 0
+    /// where none is counted, or the holders are not known.
+    pub(crate) fn holding_threads_of(&self, process: DetPid) -> usize {
+        self.holders.get(&process).copied().unwrap_or(0)
     }
 
     /// A thread of `process` that holds this table exits, with its whole

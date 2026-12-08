@@ -1971,3 +1971,74 @@ fn run_help_documents_local_image_forms_without_buildah() {
         "help must state that --mount/--bind compose with --image:\n{help}"
     );
 }
+
+/// `--image-root` is the run's input, never a host capability. Where the
+/// host cannot give a run the writable overlay root, here a cache whose
+/// entry directory the run cannot write (so the overlay's layers cannot be
+/// made beside the tree, as on a read-only cache), the default `overlay`
+/// stops at setup and says why and which input asks for the read-only root,
+/// where it used to warn and run with the read-only root; and
+/// `--image-root=read-only` runs on the same cache. The cache directory's
+/// mode is the forced failure, which is deterministic for an invoking user
+/// without `CAP_DAC_OVERRIDE`; as root, which writes a mode-0555 directory
+/// anyway, the case skips by name.
+#[test]
+fn an_overlay_root_the_host_cannot_give_stops_at_setup_by_name() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid takes no argument and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!(
+            "SKIPPED (named): an_overlay_root_the_host_cannot_give_stops_at_setup_by_name \
+             forces the failure with a mode-0555 cache directory, which root writes anyway"
+        );
+        return;
+    }
+    let tmp = tempfile::Builder::new()
+        .prefix("image-root-kind-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let image_dir = tmp.path().join("oci");
+    write_valid_oci_dir(&image_dir);
+    let image = format!("oci-dir:{}", image_dir.display());
+    let cache = tmp.path().join("cache");
+
+    // A first run materializes the tree in the cache, with the overlay root.
+    assert_guest_ran(&run_image(&cache, &image));
+    let rootfs = find_rootfs(&cache);
+    let entry = rootfs.parent().unwrap().to_path_buf();
+
+    // The entry, where a run's overlay layers go, made unwritable.
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let refused = run_image(&cache, &image);
+    let read_only = run_hermit(
+        &cache,
+        &[
+            "run".to_string(),
+            format!("--image={image}"),
+            "--image-root=read-only".to_string(),
+            "--strict".to_string(),
+            "--".to_string(),
+            "/bin/guest".to_string(),
+        ],
+    );
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let stderr = stderr_of(&refused);
+    assert!(
+        !refused.status.success()
+            && stderr
+                .contains("--image-root=overlay: this run's writable overlay root cannot be had")
+            && stderr.contains("Permission denied")
+            && stderr.contains("--image-root=read-only"),
+        "an image run whose overlay root cannot be had did not stop at setup by name\n\
+         status: {}\nstdout:\n{}\nstderr:\n{stderr}",
+        refused.status,
+        stdout_of(&refused)
+    );
+    assert!(
+        !stdout_of(&refused).contains("GUEST_MARKER=") && !stderr.contains("WARNING: no writable"),
+        "the guest ran with another root\nstdout:\n{}\nstderr:\n{stderr}",
+        stdout_of(&refused)
+    );
+    assert_guest_ran(&read_only);
+}

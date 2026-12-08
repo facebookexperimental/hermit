@@ -1438,6 +1438,42 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
     }
 
+    /// Declares the signal state the run's first image starts with: the
+    /// signals whose action is `SIG_IGN` and the signal mask, which Linux
+    /// keeps across `execve` from whatever started Hermit
+    /// (`detcore_model::summary::InitialSignals`). Hermit does not change
+    /// them. They are an input of the run, so they are declared, as read
+    /// before the guest runs an instruction: in the compared log, in the
+    /// run's summary, and in a recording's metadata, whose replay starts its
+    /// guest with the recorded state. Reverie's preemption signal is Hermit's,
+    /// not the guest's, and is left out. A backend that cannot report the
+    /// state declares it unreadable.
+    async fn declare_initial_signals<G: Guest<Self>>(&self, guest: &mut G) {
+        let dettid = guest.thread_state().dettid;
+        let hermits = crate::signal_state::sigbit(reverie::PERF_EVENT_SIGNAL as i32);
+        match crate::syscalls::read_guest_thread_signal_state(guest) {
+            Ok(state) => {
+                let initial = detcore_model::summary::InitialSignals {
+                    ignored: state.ignored & !hermits,
+                    blocked: state.blocked & !hermits,
+                };
+                detlog!(
+                    "[detcore, dtid {}] the guest starts with signal state {} (a declared input)",
+                    dettid,
+                    initial
+                );
+                tool_global::declare_initial_signals(guest, initial).await;
+            }
+            Err(errno) => {
+                debug!("[detcore, dtid {dettid}] the guest's starting signal state: {errno}");
+                detlog!(
+                    "[detcore, dtid {}] the guest's starting signal state is unreadable",
+                    dettid
+                );
+            }
+        }
+    }
+
     /// Give this image's descriptor table the session's answer to whether it
     /// renders `/proc/cpuinfo` ([`Self::rendered_files`]), at the image's
     /// first guest callback and before guest code runs, so that a placeholder
@@ -5323,6 +5359,11 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         // pipe or socket never depends on the tracer's descriptors then. The
         // outcome is kept; a failure is reported only if a guest needs it.
         let _ = syscalls::anonymous_object_devices();
+        // Likewise the host settings read once per run, before a guest's
+        // pivot_root can move the root of the thread a backend runs this
+        // Tool on (`read_host_settings_now`).
+        syscalls::read_host_settings_now();
+        let _ = procfs::memory_map::smaps::host_thp();
         Self {
             detpid,
             cfg: cfg.clone(),
@@ -7030,6 +7071,11 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         // the execve, `handle_execveat` already installed it; a backend that
         // runs execve natively, as DBT does, reaches only this callback.)
         guest.thread_state_mut().adopt_process_files();
+        // The run's first image declares the signal state it starts with,
+        // before the guest runs an instruction (`Self::declare_initial_signals`).
+        if !guest.thread_state().past_global_first_execve {
+            self.declare_initial_signals(guest).await;
+        }
         // The guest's first image is entered by an execve. A backend that traces
         // the guest from before it (ptrace) intercepts that execve and counts it
         // as the guest's first syscall. A backend that starts the guest already
@@ -8327,6 +8373,26 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // identical across --verify and record/replay.
                 SyscallClassification::Determinized if call.number() == Sysno::openat2 => {
                     Err(Error::Errno(Errno::ENOSYS))
+                }
+                // AUTONOMOUS-BOT-IMPLEMENTED
+                // In a user namespace the guest made, the identity queries are
+                // the kernel's answers there (`ThreadState::in_guest_user_namespace`),
+                // so `setfsuid` and `setfsgid`, still no-ops, return the
+                // kernel's current fs-id there, as their previous one: an
+                // injected setfsuid(-1) or setfsgid(-1) reports it and changes
+                // nothing (`__sys_setfsuid`: an id the namespace does not map
+                // returns the old fs-id). Elsewhere the virtual root's 0, below.
+                SyscallClassification::Determinized
+                    if matches!(call.number(), Sysno::setfsuid | Sysno::setfsgid)
+                        && guest.thread_state().in_guest_user_namespace =>
+                {
+                    self.reset_parent_death_on_credential_change(guest, &call)
+                        .await;
+                    let query = Syscall::from_raw(
+                        call.number(),
+                        reverie::syscalls::SyscallArgs::new(u32::MAX as usize, 0, 0, 0, 0, 0),
+                    );
+                    guest.inject(query).await.map_err(Error::from)
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
                 // TODO-HUMAN-REVIEW(#787): BATCH 38. The credential-setting family

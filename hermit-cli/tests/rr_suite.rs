@@ -236,6 +236,19 @@ fn no_host_core_dumps(command: &mut Command) {
 
 /// Compiles and runs one rr test program under Hermit, asserting `expected_exit`.
 fn run_rr_test(basename: &str, expected_exit: i32, args: &[&str], success_marker: Option<&str>) {
+    run_rr_test_logged(basename, expected_exit, args, success_marker, None);
+}
+
+/// [`run_rr_test`], with `--log info` where `required_log` names an INFO
+/// record the run must emit (on standard error): the evidence that a path of
+/// the program ran which its own output does not tell apart from another.
+fn run_rr_test_logged(
+    basename: &str,
+    expected_exit: i32,
+    args: &[&str],
+    success_marker: Option<&str>,
+    required_log: Option<&str>,
+) {
     let binary = compile_test(basename);
 
     let _guard = hermit_run_lock();
@@ -253,7 +266,11 @@ fn run_rr_test(basename: &str, expected_exit: i32, args: &[&str], success_marker
         command
             .current_dir(scratch.path())
             .args(["--kill-after", RR_TEST_KILL_AFTER, RR_TEST_TIMEOUT])
-            .arg(env!("CARGO_BIN_EXE_hermit"))
+            .arg(env!("CARGO_BIN_EXE_hermit"));
+        if required_log.is_some() {
+            command.args(["--log", "info"]);
+        }
+        command
             .args([
                 "run",
                 "--base-env=minimal",
@@ -276,12 +293,34 @@ fn run_rr_test(basename: &str, expected_exit: i32, args: &[&str], success_marker
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
+    // rr's test_assert prints "FAILED at <file>:<line>: ..." and then raises
+    // SIGABRT (util.h `atomic_assert`). A process that does not die of it, a
+    // PID namespace's init among them, which ignores the signal, carries on,
+    // so the exit status alone can hide a failed assertion: any such line
+    // fails the test.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let failed: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("FAILED at "))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "rr test {basename} printed failed assertions: {rendered}\n{}\nstdout:\n{stdout}\nstderr:\n{}",
+        failed.join("\n"),
+        String::from_utf8_lossy(&output.stderr),
+    );
     if let Some(marker) = success_marker {
-        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             stdout.lines().any(|line| line == marker),
             "rr test {basename} did not print success marker {marker:?}: {rendered}\nstdout:\n{stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stderr),
+        );
+    }
+    if let Some(record) = required_log {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(record),
+            "rr test {basename} did not emit the INFO record {record:?}: {rendered}\nstdout:\n{stdout}"
         );
     }
     scratch
@@ -755,15 +794,26 @@ rr_test!(
     &[]
 );
 rr_test!(rr_unjoined_thread, "unjoined_thread", 0, &[]);
-/// rr's `unshare` test must also print its `EXIT-SUCCESS` marker. Its later
-/// steps run in a PID namespace's init, which ignores the `raise(SIGABRT)`
-/// of rr's failed assertions, so the exit status alone hides a failed step.
-/// The marker is written last, through the standard output a thread of that
-/// process closed after its `unshare(CLONE_FILES)` (`start_thread`): only
-/// when the thread's table was its own copy does the write succeed.
+/// rr's `unshare` test must print its `EXIT-SUCCESS` marker, no failed
+/// assertion (`run_rr_test_logged` rejects every "FAILED at" line: its later
+/// steps run in a PID namespace's init, which ignores the `raise(SIGABRT)` of
+/// rr's failed assertions), and must take its full path, which its output
+/// does not tell apart from the early bail-outs that also print the marker
+/// (unshare.c, where `unshare(CLONE_NEWUSER)` or `unshare(CLONE_NEWPID)`
+/// fails): the run must emit the INFO record of `test_setns`'s entry into its
+/// parent's UTS namespace (`Detcore::handle_setns`). The marker itself is
+/// written last, through the standard output a thread of that process closed
+/// after its `unshare(CLONE_FILES)` (`start_thread`): only when the thread's
+/// table was its own copy does the write succeed.
 #[test]
 fn rr_unshare() {
-    run_rr_test("unshare", 0, &[], Some("EXIT-SUCCESS"));
+    run_rr_test_logged(
+        "unshare",
+        0,
+        &[],
+        Some("EXIT-SUCCESS"),
+        Some("setns entered uts namespace"),
+    );
 }
 rr_test!(
     rr_vdso_clock_gettime_stack,

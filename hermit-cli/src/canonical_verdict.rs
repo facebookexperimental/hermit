@@ -212,6 +212,11 @@ pub struct RuntimeStats {
     /// histogram existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub syscall_histogram: Option<detcore_model::syscall_histogram::CompactSyscallHistogram>,
+    /// The signal state the run's guest started with, a declared input, from
+    /// its summary. Absent where the backend could not report it and in
+    /// reports written before it was declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_signals: Option<detcore_model::summary::InitialSignals>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

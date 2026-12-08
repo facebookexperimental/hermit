@@ -183,6 +183,8 @@ impl Record {
             .mount_identity_provenance()
             .map(|value| value.map(|p| (p.mountinfo_order, p.assignment_order)))
             .map_err(Error::msg);
+        // The starting signal state the guest's first image declared.
+        metadata.initial_signals = global_state.initial_signals();
         let finalized = global_state.clean_up(false, &None).await;
         // Publish completed metadata only after provenance and finalization succeed.
         Self::finish_completed_metadata(&mut metadata, &metadata_path, provenance, finalized)?;
@@ -207,6 +209,8 @@ impl Record {
             .mount_identity_provenance()
             .map(|value| value.map(|p| (p.mountinfo_order, p.assignment_order)))
             .map_err(Error::msg);
+        // The starting signal state the guest's first image declared.
+        metadata.initial_signals = global_state.initial_signals();
         let finalized = global_state.clean_up(false, &None).await;
         // Publish completed metadata only after provenance and finalization succeed.
         Self::finish_completed_metadata(&mut metadata, &metadata_path, provenance, finalized)?;

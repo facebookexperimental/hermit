@@ -91,6 +91,7 @@ use crate::config::Config;
 use crate::consts::ROOT_DETPID;
 use crate::fd::SharedOpenFileError;
 use crate::file_owner::FileOwner;
+use crate::file_owner::KnownOwner;
 use crate::file_owner::OwnerChange;
 use crate::file_owner::OwnerRequest;
 use crate::ivar::Ivar;
@@ -178,15 +179,23 @@ struct InodePool {
     /// [`Self::set_mtime`]), so they must not consume counter values. The
     /// file's first numbering request takes the pending mtime.
     pending_mtimes: HashMap<RawInode, LogicalTime>,
+    /// Owners a guest's `chown` family gave host inodes that have no
+    /// deterministic number yet (`crate::file_owner`), as `pending_mtimes`
+    /// keeps mtimes: an ownership change never numbers a file, since whether
+    /// it reaches the pool with an entry follows the owner the kernel shows
+    /// (host state, see [`Self::change_owner`]), so it must not consume a
+    /// counter value. The file's first numbering request takes the owner.
+    pending_owners: HashMap<RawInode, FileOwner>,
     /// Mappings whose file lost its last name (see [`Self::retire`]), kept
     /// for the descriptors that can still reach it.
     retired: HashMap<RawInode, DetInode>,
     /// Files that lost their last name before anything numbered them, with
-    /// the virtual mtime a write through a remaining descriptor set, if any.
-    /// A descriptor sighting numbers such a file as retired, and a later name
-    /// is another file (see [`Self::forget_retired`]), so the next file the
-    /// host gives the inode inherits neither the number nor the mtime.
-    retired_unnumbered: HashMap<RawInode, Option<LogicalTime>>,
+    /// the virtual mtime a write through a remaining descriptor set and the
+    /// owner a `chown` gave it, if any. A descriptor sighting numbers such a
+    /// file as retired, and a later name is another file (see
+    /// [`Self::forget_retired`]), so the next file the host gives the inode
+    /// inherits neither the number nor the mtime nor the owner.
+    retired_unnumbered: HashMap<RawInode, Unnumbered>,
     /// When each retired inode, numbered or not, was retired: the value of
     /// `retirements` then. A directory snapshot taken before that cannot show
     /// a new file under the inode (see [`InodeSighting::Listed`]).
@@ -276,6 +285,18 @@ struct Generation {
     retired: Option<u64>,
     /// The mtime a write left on it before anything numbered it.
     pending: Option<LogicalTime>,
+    /// The owner a `chown` gave it before anything numbered it.
+    pending_owner: Option<FileOwner>,
+}
+
+/// What a file that lost its last name before anything numbered it keeps
+/// for its first numbering (see `InodePool::retired_unnumbered`).
+#[derive(Debug, Default, Clone, Copy)]
+struct Unnumbered {
+    /// The mtime a write through a remaining descriptor set, if any.
+    mtime: Option<LogicalTime>,
+    /// The owner a `chown` gave it, if any.
+    owner: Option<FileOwner>,
 }
 
 /// Everything we know (globally) about a DetInode.
@@ -417,6 +438,7 @@ impl InodePool {
             // pooled number can never collide with one of them.
             next_inode: crate::consts::DET_INODE_OFFSET.as_raw(),
             pending_mtimes: HashMap::new(),
+            pending_owners: HashMap::new(),
             retired: HashMap::new(),
             retired_unnumbered: HashMap::new(),
             retired_at: HashMap::new(),
@@ -572,6 +594,12 @@ impl InodePool {
         {
             self.set_mtime(key, mtime);
         }
+        // So did a chown nothing had numbered.
+        if key != host
+            && let Some(owner) = self.pending_owners.remove(&host)
+        {
+            self.put_owner(key, true, owner);
+        }
         key
     }
 
@@ -699,8 +727,8 @@ impl InodePool {
                 let new = DetInode::mint(ordinal);
                 // A file whose last name went away before it was numbered,
                 // reached through a descriptor, is numbered as retired.
-                let mtime = match self.retired_unnumbered.remove(&raw_inode) {
-                    Some(mtime) => {
+                let Unnumbered { mtime, owner } = match self.retired_unnumbered.remove(&raw_inode) {
+                    Some(unnumbered) => {
                         self.retired.insert(raw_inode, new);
                         if let Some(last) = self
                             .generations
@@ -709,7 +737,7 @@ impl InodePool {
                         {
                             last.number = Some(new);
                         }
-                        mtime
+                        unnumbered
                     }
                     None => {
                         assert!(self.inodes.insert(raw_inode, new).is_none());
@@ -720,13 +748,17 @@ impl InodePool {
                                 number: Some(new),
                                 retired: None,
                                 pending: None,
+                                pending_owner: None,
                             });
-                        self.pending_mtimes.remove(&raw_inode)
+                        Unnumbered {
+                            mtime: self.pending_mtimes.remove(&raw_inode),
+                            owner: self.pending_owners.remove(&raw_inode),
+                        }
                     }
                 };
                 let prev = self
                     .detinodes_info
-                    .insert(new, DetInodeInfo { mtime, owner: None });
+                    .insert(new, DetInodeInfo { mtime, owner });
                 assert!(prev.is_none()); // Should not have been previously used.
                 new
             }
@@ -763,17 +795,23 @@ impl InodePool {
     /// Apply a guest's ownership change `request` to the file at host inode
     /// `raw_inode`, whose owner the kernel reports as `kernel` and whose link
     /// count is nonzero with `linked`, and return the change, or `None` when
-    /// the file needs no entry (`file_owner::entry_after`).
+    /// the file needs no entry (`file_owner::entry_after`). Every id is in
+    /// the container's namespace's ids (`crate::file_owner`).
     ///
     /// The file is the one a numbering request with the matching sighting
     /// finds ([`Self::add_sighted_inode`]): a linked file is never one that a
     /// retired mapping describes, while a file without a link, reached
-    /// through a descriptor, can be. A change that stores an entry numbers the
-    /// file, consuming one counter value as every numbering request does,
-    /// whether or not it mints: the entry lives with the number, and the
-    /// change's log record names it. A change that stores nothing consumes
-    /// none, so a run that never gives a file an owner other than the one it
-    /// shows numbers its files exactly as before the table existed.
+    /// through a descriptor, can be. The entry lives with the file's number;
+    /// a file nothing has numbered yet keeps it pending, as an mtime is
+    /// ([`Self::set_mtime`]), until its first numbering request takes it.
+    ///
+    /// **Never consumes a counter value.** Whether a change stores an entry
+    /// at all follows the owner the kernel shows, which is host state (a
+    /// host file reads as the invoking user's, 0 in the container, or as the
+    /// overflow id), so a change that numbered the file would number it at
+    /// different points on two hosts and shift every later inode number:
+    /// the hazard `set_mtime` avoids the same way. Numbering is the
+    /// numbering requests' alone, which are the guest's.
     ///
     /// Inode reuse needs nothing here: the guest's removal of a file's last
     /// name retires its number with its entry ([`Self::retire`]), and the next
@@ -784,34 +822,81 @@ impl InodePool {
         &mut self,
         raw_inode: RawInode,
         linked: bool,
-        kernel: FileOwner,
+        kernel: KnownOwner,
         request: OwnerRequest,
-        epoch: LogicalTime,
     ) -> Option<OwnerChange> {
-        let key = self.key(raw_inode);
-        let number = if linked {
-            self.inodes.get(&key)
-        } else {
-            self.inodes.get(&key).or_else(|| self.retired.get(&key))
-        };
-        let entry = number.and_then(|number| self.owner(*number));
+        let entry = self.owner_entry(raw_inode, linked);
         let after = crate::file_owner::entry_after(entry, kernel, request)?;
-        let sighting = if linked {
-            InodeSighting::Name
-        } else {
-            InodeSighting::Descriptor
-        };
-        let (inode, _) =
-            self.add_sighted_inode(raw_inode, ObservedMtime::Unobserved, epoch, sighting);
-        self.detinodes_info
-            .get_mut(&inode)
-            .expect("Internal invariant broken, det_ino missing entry")
-            .owner = Some(after);
+        let inode = self.put_owner(self.key(raw_inode), linked, after);
         Some(OwnerChange {
             inode,
-            before: entry.unwrap_or(kernel),
+            before: entry.map_or(kernel, KnownOwner::known),
             after,
         })
+    }
+
+    /// The number a numbering request with the matching sighting would find
+    /// for the file at pool key `key` (see [`Self::change_owner`]), without
+    /// numbering anything: `None` for a file nothing has numbered yet.
+    fn number_of(&self, key: RawInode, linked: bool) -> Option<DetInode> {
+        if linked {
+            self.inodes.get(&key).copied()
+        } else {
+            self.inodes
+                .get(&key)
+                .or_else(|| self.retired.get(&key))
+                .copied()
+        }
+    }
+
+    /// The entry Detcore's ownership table holds for the file at host inode
+    /// `raw_inode`, whose link count is nonzero with `linked` (see
+    /// [`Self::change_owner`]), numbered or pending. Consumes no counter
+    /// value.
+    fn owner_entry(&self, raw_inode: RawInode, linked: bool) -> Option<FileOwner> {
+        let key = self.key(raw_inode);
+        match self.number_of(key, linked) {
+            Some(number) => self.owner(number),
+            None => match self.retired_unnumbered.get(&key) {
+                Some(retired) if !linked => retired.owner,
+                _ => self.pending_owners.get(&key).copied(),
+            },
+        }
+    }
+
+    /// Give the file at pool key `key` the entry `owner`: with its number,
+    /// which this returns, or pending until its first numbering request.
+    /// Consumes no counter value.
+    fn put_owner(&mut self, key: RawInode, linked: bool, owner: FileOwner) -> Option<DetInode> {
+        match self.number_of(key, linked) {
+            Some(number) => {
+                self.detinodes_info
+                    .get_mut(&number)
+                    .expect("Internal invariant broken, det_ino missing entry")
+                    .owner = Some(owner);
+                Some(number)
+            }
+            None => {
+                match self.retired_unnumbered.get_mut(&key) {
+                    Some(retired) if !linked => {
+                        retired.owner = Some(owner);
+                        // Also in its history record, which a directory
+                        // snapshot consults, as `set_mtime` keeps a mtime.
+                        if let Some(last) = self
+                            .generations
+                            .get_mut(&key)
+                            .and_then(|generations| generations.last_mut())
+                        {
+                            last.pending_owner = Some(owner);
+                        }
+                    }
+                    _ => {
+                        self.pending_owners.insert(key, owner);
+                    }
+                }
+                None
+            }
+        }
     }
 
     // Set a file's virtual mtime, replacing whatever the first-seen policy
@@ -840,7 +925,7 @@ impl InodePool {
             }
             None => match self.retired_unnumbered.get_mut(&raw_inode) {
                 Some(retired) => {
-                    *retired = Some(mtime);
+                    retired.mtime = Some(mtime);
                     // Also in its history record, which a directory snapshot
                     // consults once the host has reused the inode (claude
                     // re-check of https://github.com/rrnewton/hermit/pull/3849).
@@ -882,6 +967,7 @@ impl InodePool {
                         number: Some(dino),
                         retired: Some(stamp),
                         pending: None,
+                        pending_owner: None,
                     }),
                 }
             }
@@ -890,11 +976,19 @@ impl InodePool {
             // https://github.com/rrnewton/hermit/pull/3849, P2-2).
             None => {
                 let pending = self.pending_mtimes.remove(&raw_inode);
-                self.retired_unnumbered.insert(raw_inode, pending);
+                let pending_owner = self.pending_owners.remove(&raw_inode);
+                self.retired_unnumbered.insert(
+                    raw_inode,
+                    Unnumbered {
+                        mtime: pending,
+                        owner: pending_owner,
+                    },
+                );
                 generations.push(Generation {
                     number: None,
                     retired: Some(stamp),
                     pending,
+                    pending_owner,
                 });
             }
         }
@@ -958,15 +1052,17 @@ impl InodePool {
         let new = DetInode::mint(ordinal);
         generation.number = Some(new);
         let mut mtime = generation.pending;
+        let mut owner = generation.pending_owner;
         // The latest holder, still retired and reached first by this entry, is
         // numbered as a descriptor would number it.
         if current && let Some(pending) = self.retired_unnumbered.remove(&raw_inode) {
             self.retired.insert(raw_inode, new);
-            mtime = pending;
+            mtime = pending.mtime;
+            owner = pending.owner;
         }
         let prev = self
             .detinodes_info
-            .insert(new, DetInodeInfo { mtime, owner: None });
+            .insert(new, DetInodeInfo { mtime, owner });
         assert!(prev.is_none()); // Should not have been previously used.
         Some(new)
     }
@@ -1402,6 +1498,12 @@ pub struct GlobalState {
     // `detcore_model::host_input::HostMutationRecord`). Written beside
     // `host_inputs`.
     host_mutations: Mutex<BTreeSet<String>>,
+
+    // The signal state the run's guest started with, a declared input
+    // (`GlobalRequest::DeclareInitialSignals`): the first declaration of the
+    // run, from its first image. `None` until then, and where the backend
+    // could not report it.
+    initial_signals: Mutex<Option<detcore_model::summary::InitialSignals>>,
 
     // When this run replays a schedule whose recording names the host files
     // its run opened, and `Config::record_host_inputs` is set: the comparison
@@ -2216,6 +2318,7 @@ impl GlobalState {
             pidfd_self_qualification_refusal: Mutex::new(None),
             host_inputs: Mutex::new(Vec::new()),
             host_mutations: Mutex::new(BTreeSet::new()),
+            initial_signals: Mutex::new(None),
             replay_host_inputs,
             host_input_sources: Mutex::new(Vec::new()),
             host_inputs_settled: AtomicBool::new(false),
@@ -2885,6 +2988,16 @@ impl GlobalState {
         crate::combine_finalization(summary, flushed)
     }
 
+    /// The signal state this run's guest started with, as its first image
+    /// declared it (`GlobalRequest::DeclareInitialSignals`); `None` before
+    /// that, and where the backend could not report it.
+    pub fn initial_signals(&self) -> Option<detcore_model::summary::InitialSignals> {
+        *self
+            .initial_signals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The host files this run's guest opened (`crate::host_inputs::input_set`),
     /// when `Config::record_host_inputs` is set.
     fn host_input_set(&self) -> Option<HostInputSet> {
@@ -3153,6 +3266,7 @@ impl GlobalState {
         // The host files the guest opened, and those a replay found changed
         // since its recording. Like `preemption`, outside the INFO view.
         summary.host_inputs = host_inputs;
+        summary.initial_signals = self.initial_signals();
         if let Some(replay) = &self.replay_host_inputs {
             summary.host_inputs_changed = replay.lock().unwrap().changes().to_vec();
         }
@@ -4499,6 +4613,18 @@ impl GlobalState {
             let reply = self.guest_mounts.lock().unwrap().guarded();
             return (None, R::GuestMounts(Box::new(reply)));
         }
+        // The signal state the guest's first image started with, a declared
+        // input (`crate::Detcore::declare_initial_signals`): like the
+        // observations above it moves no clock and its answer carries none.
+        // The run's first declaration is kept; there is one per run.
+        if let GlobalRequest::DeclareInitialSignals(initial) = request {
+            let mut kept = self
+                .initial_signals
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            kept.get_or_insert(initial);
+            return (None, R::DeclareInitialSignals(()));
+        }
         // A determinism loss is recorded where verification reads it, and,
         // like the observations above, moves no clock: whether the host made
         // a guest-side handler lose determinism must not change guest time.
@@ -4998,6 +5124,9 @@ impl GlobalState {
             }
             GlobalRequest::RecordDeterminismLoss(_) => {
                 unreachable!("determinism loss answered before clock accounting")
+            }
+            GlobalRequest::DeclareInitialSignals(_) => {
+                unreachable!("a declared initial signal state is answered before clock accounting")
             }
             GlobalRequest::CallbackCheckpointMismatch { .. } => {
                 unreachable!("callback mismatch answered before clock accounting")
@@ -5896,6 +6025,10 @@ impl GlobalState {
                 self.recv_change_file_owner(from, ino, linked, kernel, request)
                     .await,
             ),
+            GlobalRequest::FileOwnerEntry(ino, linked) => {
+                let _sched = self.lock_rpc_scheduler(false).await;
+                R::FileOwnerEntry(self.inodes.lock().unwrap().owner_entry(ino, linked))
+            }
             GlobalRequest::GlobalTimeLowerBound => {
                 let ns = self.global_time.lock().unwrap().as_nanos();
                 R::GlobalTimeLowerBound(ns)
@@ -6559,6 +6692,10 @@ impl GlobalState {
             GlobalRequest::EnterNamespace(kind, id) => {
                 let mut sched = self.lock_rpc_scheduler(false).await;
                 R::EnterNamespace(sched.thread_tree.other_namespaces.enter(dtid, kind, id))
+            }
+            GlobalRequest::UnshareTaskCheck(flags) => {
+                let sched = self.lock_rpc_scheduler(false).await;
+                R::UnshareTaskCheck(sched.unshare_task_check(dtid, flags))
             }
             GlobalRequest::PrivateTable => {
                 // The ledger is locked after `sched`, never before it.
@@ -7745,6 +7882,16 @@ impl GlobalState {
                         child_dettid,
                         flags.is_some_and(|flags| flags.contains(CloneFlags::CLONE_FILES)),
                     );
+                    // A process made with CLONE_VM or CLONE_SIGHAND may share
+                    // its address space or signal-handler table with its
+                    // creator (`Scheduler::unshare_task_check`).
+                    if let Some(flags) = flags {
+                        sched.thread_tree.note_process_sharing(
+                            parent_detpid,
+                            child_dettid,
+                            flags.bits(),
+                        );
+                    }
                 }
                 // A thread with a table of its own: the ledger counts its
                 // calls as its process's, so that process's tables can no
@@ -8490,16 +8637,15 @@ impl GlobalState {
         from: Tid,
         ino: RawInode,
         linked: bool,
-        kernel: FileOwner,
+        kernel: KnownOwner,
         request: OwnerRequest,
     ) -> Option<OwnerChange> {
         let _sched = self.lock_rpc_scheduler(false).await;
-        let epoch = self.epoch_logical_time();
         let change = self
             .inodes
             .lock()
             .unwrap()
-            .change_owner(ino, linked, kernel, request, epoch);
+            .change_owner(ino, linked, kernel, request);
         trace!(
             "[detcore, dtid {}] ownership change {:?} of (raw) inode {:?}, shown as {}: {:?}",
             from, request, ino, kernel, change
@@ -9383,9 +9529,15 @@ pub enum SignalScope {
 /// `MountOp::CloneMountNs` and the operands of `MountRpc::Reconcile`. 77 adds
 /// `Resources::signal_wake_mask`, by which the scheduler readies a signalfd
 /// reader or an `rt_sigtimedwait` waiter at the send that queues one of its
-/// signals. 78 adds `RecordLockWait`, the waiting POSIX record locks kept for
-/// Linux's deadlock check. 78 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 78;
+/// signals. 78 adds `UnshareTaskCheck`, the schedule's answer to Linux's
+/// check_unshare_flags. 79 adds `DeclareInitialSignals`, the signal state the guest's first
+/// image starts with. 80 makes `ChangeFileOwner` carry the kernel's owner as a
+/// `KnownOwner`, in the container's namespace's ids, adds `FileOwnerEntry`,
+/// which a chown from a guest-made user namespace asks before it changes
+/// anything, and makes the `ChangeFileOwner` response's file number optional
+/// (a change numbers no file). 81 adds `RecordLockWait`, the waiting POSIX
+/// record locks kept for Linux's deadlock check. 81 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 81;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -9752,9 +9904,18 @@ pub enum GlobalRequest {
     // TODO-HUMAN-REVIEW(nested-containers-M8): the ownership-table change RPC.
     /// A guest's `chown`-family call changed the owner of the file at this
     /// host inode: whether its link count is nonzero, the owner the kernel
-    /// reports for it, and the ids the call names (see
-    /// `InodePool::change_owner`).
-    ChangeFileOwner(RawInode, bool, FileOwner, OwnerRequest),
+    /// reports for it and the ids the call names, in the container's
+    /// namespace's ids (see `InodePool::change_owner`).
+    ChangeFileOwner(RawInode, bool, KnownOwner, OwnerRequest),
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-M8): the ownership table's entry,
+    // read for a caller in a guest-made user namespace.
+    /// The entry the ownership table holds for the file at this host inode,
+    /// whether its link count is nonzero (see `InodePool::owner_entry`),
+    /// which a `chown`-family call from a guest-made user namespace checks
+    /// before it changes anything. Consumes no counter value.
+    FileOwnerEntry(RawInode, bool),
 
     /// Retrieve global time.
     GlobalTimeLowerBound,
@@ -10529,6 +10690,14 @@ pub enum GlobalRequest {
     /// with a table of its own (`procfs::locks::LockLedger::mark_private_tables`,
     /// `Detcore::unshare_descriptor_table`). Appended last.
     PrivateTable,
+    /// The schedule's answer to Linux's `check_unshare_flags` for the
+    /// sender's `unshare` of this mask (`Scheduler::unshare_task_check`).
+    /// Appended last.
+    UnshareTaskCheck(u64),
+    /// The signal state the guest's first image started with, a declared
+    /// input of the run (`Detcore::declare_initial_signals`). Answered before
+    /// any clock or scheduler accounting. Appended last.
+    DeclareInitialSignals(detcore_model::summary::InitialSignals),
     /// A change to the guest's waiting POSIX record-lock requests, for
     /// Linux's deadlock check (`record_lock_waits`). Appended last.
     RecordLockWait(crate::record_lock_waits::RecordLockWaitOp),
@@ -10640,6 +10809,8 @@ pub enum GlobalResponse {
     /// The change to the ownership table, or `None` when the file needs no
     /// entry.
     ChangeFileOwner(Option<OwnerChange>),
+    /// The file's entry in the ownership table, if it has one.
+    FileOwnerEntry(Option<FileOwner>),
     GlobalTimeLowerBound(LogicalTime),
     TraceSchedEvent(TraceSchedEventResponse),
     // AUTONOMOUS-BOT-IMPLEMENTED
@@ -11025,6 +11196,10 @@ pub enum GlobalResponse {
     EnterNamespace(bool),
     /// The answer to `GlobalRequest::PrivateTable`. Appended last.
     PrivateTable(()),
+    /// The answer to `GlobalRequest::UnshareTaskCheck`. Appended last.
+    UnshareTaskCheck(crate::scheduler::other_namespaces::UnshareTaskCheck),
+    /// The answer to `GlobalRequest::DeclareInitialSignals`. Appended last.
+    DeclareInitialSignals(()),
     /// The answer to `GlobalRequest::RecordLockWait`. Appended last.
     RecordLockWait(crate::record_lock_waits::Verdict),
 }
@@ -11917,6 +12092,27 @@ where
     }
 }
 
+/// The schedule's answer to Linux's `check_unshare_flags` for the sender's
+/// `unshare(flags)` (`GlobalRequest::UnshareTaskCheck`), or `None` for a
+/// sender the scheduler no longer knows.
+pub(crate) async fn unshare_task_check<G, T>(
+    guest: &mut G,
+    flags: u64,
+) -> Option<crate::scheduler::other_namespaces::UnshareTaskCheck>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::UnshareTaskCheck(flags))
+        .await
+        .1
+    {
+        GlobalResponse::UnshareTaskCheck(answer) => Some(answer),
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to UnshareTaskCheck: {other:?}"),
+    }
+}
+
 /// The sender unshared its descriptor table (`GlobalRequest::PrivateTable`).
 pub(crate) async fn mark_private_table<G, T>(guest: &mut G)
 where
@@ -12305,6 +12501,27 @@ where
         GlobalResponse::PublishSignalDispositions(answer) => answer,
         _ => None,
     }
+}
+
+/// Declares the signal state the guest's first image started with
+/// (`Detcore::declare_initial_signals`) to the global state, which keeps the
+/// run's first declaration for its summary and a recording's metadata. Sent
+/// like [`publish_signal_dispositions`]: no logical time, nothing consumed.
+pub(crate) async fn declare_initial_signals<G, T>(
+    guest: &mut G,
+    initial: detcore_model::summary::InitialSignals,
+) where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let state = guest.thread_state();
+    let message = (
+        state.thread_logical_time.clone(),
+        state.mm_id,
+        GlobalRequest::DeclareInitialSignals(initial),
+    );
+    let response = guest.send_rpc(message).await.1;
+    assert_eq!(response, GlobalResponse::DeclareInitialSignals(()));
 }
 
 /// A post-crash step from the calling thread (`crate::post_crash`), answered
@@ -13781,14 +13998,14 @@ where
 // TODO-HUMAN-REVIEW(nested-containers-M8): the ownership-table change RPC.
 /// A guest's `chown`-family call `request` succeeded on the file at host
 /// inode `inode`, whose owner the kernel reports as `kernel` and whose link
-/// count is nonzero with `linked`: apply it to Detcore's ownership table, and
-/// return the change, `None` when the file needs no entry (see
-/// `InodePool::change_owner`).
+/// count is nonzero with `linked`, in the container's namespace's ids: apply
+/// it to Detcore's ownership table, and return the change, `None` when the
+/// file needs no entry (see `InodePool::change_owner`).
 pub async fn change_file_owner<G, T>(
     guest: &mut G,
     inode: RawInode,
     linked: bool,
-    kernel: FileOwner,
+    kernel: KnownOwner,
     request: OwnerRequest,
 ) -> Option<OwnerChange>
 where
@@ -13802,6 +14019,28 @@ where
     .await;
     match resp.1 {
         GlobalResponse::ChangeFileOwner(change) => change,
+        _ => unreachable!(),
+    }
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-M8): the ownership table's entry, read
+// for a caller in a guest-made user namespace.
+/// The entry Detcore's ownership table holds for the file at host inode
+/// `inode`, whose link count is nonzero with `linked`, in the container's
+/// namespace's ids (see `InodePool::owner_entry`). Changes nothing.
+pub async fn file_owner_entry<G, T>(
+    guest: &mut G,
+    inode: RawInode,
+    linked: bool,
+) -> Option<FileOwner>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let resp = send_and_update_time(guest, GlobalRequest::FileOwnerEntry(inode, linked)).await;
+    match resp.1 {
+        GlobalResponse::FileOwnerEntry(entry) => entry,
         _ => unreachable!(),
     }
 }
@@ -28587,11 +28826,15 @@ mod tests {
         use super::InodeSighting::Descriptor;
         use super::InodeSighting::Name;
         use crate::file_owner::FileOwner;
+        use crate::file_owner::KnownOwner;
         use crate::file_owner::OwnerChange;
         use crate::file_owner::OwnerRequest;
         use crate::types::RawInode;
 
-        const ROOT: FileOwner = FileOwner { uid: 0, gid: 0 };
+        const ROOT: KnownOwner = KnownOwner {
+            uid: Some(0),
+            gid: Some(0),
+        };
         let t = LogicalTime::from_nanos(0);
         let seen = super::ObservedMtime::Unobserved;
         let raw = RawInode::new(2049, 12);
@@ -28599,21 +28842,21 @@ mod tests {
         let (number, _) = pool.add_sighted_inode(raw, seen, t, Name);
         assert_eq!(pool.owner(number), None, "a file starts without an entry");
 
-        let change = pool.change_owner(raw, true, ROOT, OwnerRequest::from_call(42, 42), t);
+        let change = pool.change_owner(raw, true, ROOT, OwnerRequest::from_call(42, 42));
         assert_eq!(
             change,
             Some(OwnerChange {
-                inode: number,
+                inode: Some(number),
                 before: ROOT,
                 after: FileOwner { uid: 42, gid: 42 },
             })
         );
         // Through another name of the same host inode, a group-only change.
-        let change = pool.change_owner(raw, true, ROOT, OwnerRequest::from_call(u32::MAX, 7), t);
+        let change = pool.change_owner(raw, true, ROOT, OwnerRequest::from_call(u32::MAX, 7));
         assert_eq!(
             change.map(|change| (change.before, change.after)),
             Some((
-                FileOwner { uid: 42, gid: 42 },
+                KnownOwner::known(FileOwner { uid: 42, gid: 42 }),
                 FileOwner { uid: 42, gid: 7 }
             ))
         );
@@ -28624,8 +28867,8 @@ mod tests {
         let (reached, _) = pool.add_sighted_inode(raw, seen, t, Descriptor);
         assert_eq!(reached, number);
         assert_eq!(pool.owner(reached), Some(FileOwner { uid: 42, gid: 7 }));
-        let change = pool.change_owner(raw, false, ROOT, OwnerRequest::from_call(5, u32::MAX), t);
-        assert_eq!(change.map(|change| change.inode), Some(number));
+        let change = pool.change_owner(raw, false, ROOT, OwnerRequest::from_call(5, u32::MAX));
+        assert_eq!(change.map(|change| change.inode), Some(Some(number)));
 
         // The host gives the inode to a new file: a new number, no entry.
         let (reused, _) = pool.add_sighted_inode(raw, seen, t, Name);
@@ -28633,11 +28876,11 @@ mod tests {
         assert_eq!(pool.owner(reused), None);
         // And a change through a name now reaches the new file, starting
         // from the owner the kernel shows for it.
-        let change = pool.change_owner(raw, true, ROOT, OwnerRequest::from_call(u32::MAX, 9), t);
+        let change = pool.change_owner(raw, true, ROOT, OwnerRequest::from_call(u32::MAX, 9));
         assert_eq!(
             change,
             Some(OwnerChange {
-                inode: reused,
+                inode: Some(reused),
                 before: ROOT,
                 after: FileOwner { uid: 0, gid: 9 },
             })
@@ -28645,60 +28888,85 @@ mod tests {
         assert_eq!(pool.owner(number), Some(FileOwner { uid: 5, gid: 7 }));
     }
 
-    /// A change that stores no entry (it names the owner the file shows, or
-    /// no id) numbers nothing, so the files numbered after it keep the
-    /// numbers they had without it. One that stores an entry numbers the file
-    /// with one request, as a stat would, and only that request.
+    /// No ownership change numbers a file, whether it stores an entry or
+    /// not: whether it stores one follows the owner the kernel shows, which
+    /// is host state (0 for a file the invoking user owns, the overflow id
+    /// for another host user's), so a change that numbered the file would
+    /// number it at different points on two hosts and shift every later
+    /// number (review of 98cefe1d, section 3). The same calls on a host
+    /// whose kernel shows the file as 0:0 and on one that shows it as
+    /// 65534:65534 number every file alike, and a stat shows the same owner
+    /// on both: the entry waits, pending, for the file's first numbering.
     #[test]
-    fn only_a_stored_owner_takes_a_number() {
+    fn no_ownership_change_takes_a_number_whatever_the_kernel_shows() {
         use super::InodeSighting::Name;
         use crate::file_owner::FileOwner;
+        use crate::file_owner::KnownOwner;
         use crate::file_owner::OwnerRequest;
         use crate::types::RawInode;
 
-        const ROOT: FileOwner = FileOwner { uid: 0, gid: 0 };
         let t = LogicalTime::from_nanos(0);
         let seen = super::ObservedMtime::Unobserved;
         let file = RawInode::new(2049, 12);
         let later = RawInode::new(2049, 13);
+        let root = KnownOwner::known(FileOwner { uid: 0, gid: 0 });
+        let overflow = KnownOwner::known(FileOwner {
+            uid: 65534,
+            gid: 65534,
+        });
 
-        let numbers = |requests: &[OwnerRequest]| {
+        // The calls, on a pool whose kernel shows the file as `kernel`; then
+        // a stat of the file and of a later one. The owner a stat shows is
+        // the entry, or the kernel's without one.
+        let run = |kernel: KnownOwner, requests: &[OwnerRequest]| {
             let mut pool = super::InodePool::new();
-            let changes: Vec<_> = requests
+            let stored: Vec<bool> = requests
                 .iter()
-                .map(|request| pool.change_owner(file, true, ROOT, *request, t))
+                .map(|request| pool.change_owner(file, true, kernel, *request).is_some())
                 .collect();
             let file_number = pool.add_sighted_inode(file, seen, t, Name).0;
             let later_number = pool.add_sighted_inode(later, seen, t, Name).0;
-            (changes, file_number, later_number, pool.owner(file_number))
+            let shown = pool.owner(file_number).or(kernel.owner());
+            (stored, file_number, later_number, shown)
         };
 
-        let untouched = numbers(&[]);
-        let shown = numbers(&[
-            OwnerRequest::from_call(0, 0),
-            OwnerRequest::from_call(u32::MAX, u32::MAX),
-            OwnerRequest::from_call(0, u32::MAX),
-        ]);
-        assert_eq!(shown.0, vec![None, None, None]);
+        let untouched = run(root, &[]);
+        for requests in [
+            vec![OwnerRequest::from_call(0, 0)],
+            vec![OwnerRequest::from_call(42, 42)],
+            vec![
+                OwnerRequest::from_call(0, 0),
+                OwnerRequest::from_call(u32::MAX, 7),
+                OwnerRequest::from_call(u32::MAX, u32::MAX),
+            ],
+        ] {
+            let on_root = run(root, &requests);
+            let on_overflow = run(overflow, &requests);
+            assert_eq!(
+                (on_root.1, on_root.2),
+                (untouched.1, untouched.2),
+                "{requests:?} moved a number where the kernel shows 0:0"
+            );
+            assert_eq!(
+                (on_overflow.1, on_overflow.2),
+                (untouched.1, untouched.2),
+                "{requests:?} moved a number where the kernel shows 65534:65534"
+            );
+            assert_eq!(
+                on_root.3, on_overflow.3,
+                "{requests:?}: the two hosts show different owners"
+            );
+        }
+        // The first call stores an entry on one host and not on the other,
+        // and that is all it changes.
+        assert_eq!(run(root, &[OwnerRequest::from_call(0, 0)]).0, vec![false]);
         assert_eq!(
-            (shown.1, shown.2, shown.3),
-            (untouched.1, untouched.2, untouched.3),
-            "a change to the shown owner moved a number"
+            run(overflow, &[OwnerRequest::from_call(0, 0)]).0,
+            vec![true]
         );
-
-        let stored = numbers(&[OwnerRequest::from_call(42, 42)]);
-        let change = stored.0[0].expect("a foreign owner is stored");
         assert_eq!(
-            change.inode, stored.1,
-            "the stat finds the file the change numbered"
-        );
-        assert_eq!(stored.3, Some(FileOwner { uid: 42, gid: 42 }));
-        // The change was one numbering request: the stat of the file is
-        // another, so the later file's number moved by exactly one.
-        assert_eq!(
-            stored.2.as_raw(),
-            untouched.2.as_raw() + 1,
-            "the stored change took one counter value"
+            run(root, &[OwnerRequest::from_call(42, 42)]).3,
+            Some(FileOwner { uid: 42, gid: 42 })
         );
     }
 
@@ -28710,23 +28978,37 @@ mod tests {
         use super::InodeSighting::Descriptor;
         use super::InodeSighting::Name;
         use crate::file_owner::FileOwner;
+        use crate::file_owner::KnownOwner;
         use crate::file_owner::OwnerRequest;
         use crate::types::RawInode;
 
-        const ROOT: FileOwner = FileOwner { uid: 0, gid: 0 };
+        const ROOT: KnownOwner = KnownOwner {
+            uid: Some(0),
+            gid: Some(0),
+        };
         let t = LogicalTime::from_nanos(0);
         let seen = super::ObservedMtime::Unobserved;
         let raw = RawInode::new(2049, 12);
         let mut pool = super::InodePool::new();
         pool.retire(raw);
         let change = pool
-            .change_owner(raw, false, ROOT, OwnerRequest::from_call(21, 22), t)
+            .change_owner(raw, false, ROOT, OwnerRequest::from_call(21, 22))
             .expect("stored");
+        assert_eq!(change.inode, None, "the change numbered nothing");
         let (reached, _) = pool.add_sighted_inode(raw, seen, t, Descriptor);
-        assert_eq!(reached, change.inode);
         assert_eq!(pool.owner(reached), Some(FileOwner { uid: 21, gid: 22 }));
         let (named, _) = pool.add_sighted_inode(raw, seen, t, Name);
-        assert_ne!(named, change.inode);
+        assert_ne!(named, reached);
+        assert_eq!(pool.owner(named), None);
+        // The same when the owner came first and the last name after: the
+        // pending entry goes with the file into its retirement.
+        let mut pool = super::InodePool::new();
+        pool.change_owner(raw, true, ROOT, OwnerRequest::from_call(31, 32));
+        pool.retire(raw);
+        let (reached, _) = pool.add_sighted_inode(raw, seen, t, Descriptor);
+        assert_eq!(pool.owner(reached), Some(FileOwner { uid: 31, gid: 32 }));
+        let (named, _) = pool.add_sighted_inode(raw, seen, t, Name);
+        assert_ne!(named, reached);
         assert_eq!(pool.owner(named), None);
     }
 
