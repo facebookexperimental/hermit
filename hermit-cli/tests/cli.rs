@@ -18166,10 +18166,11 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
 /// (`newpid-set-tid`). Commit 163fe384 moved the only guest-level case of
 /// this refusal, chosen_guest_ids' `nested`, to Linux's earlier EINVAL (a
 /// CLONE_NEWPID clone after unshare(CLONE_NEWPID), `copy_pid_ns`), which
-/// stays asserted here and in the `--no-namespace` test above (cold review
-/// of 98cefe1d, item 4 finding 2). Hermit's own namespaces, so neither a
-/// chosen-ID rule nor `--no-namespace`'s refusal of a guest's unshare comes
-/// first.
+/// stays asserted here, in Hermit's own namespaces (cold review of
+/// 98cefe1d, item 4 finding 2), where neither a chosen-ID rule nor a
+/// refusal of the guest's unshare comes first. Under `--no-namespace` the
+/// guest's unshare(CLONE_NEWPID) is itself refused by name since 3fa72535,
+/// which the `--no-namespace` test above asserts instead.
 #[test]
 fn clone3_set_tid_in_a_guest_made_pid_namespace_is_refused_by_name() {
     let guest = chosen_guest_ids_guest()
