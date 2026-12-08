@@ -1348,7 +1348,12 @@ impl Metadata {
         let mut command = Command::new(&self.exe);
         command.arg0(&self.arg0);
         command.args(&self.args);
-        // The recording's declared starting signal state, replayed.
+        // The replay's guest starts from its launcher's signal dispositions,
+        // not from whatever Hermit's own threads left in this process
+        // (`detcore::launcher_signals`), and then the recording's declared
+        // starting signal state is put in place over them, so the recording
+        // wins: the two callbacks run in the order they are added here.
+        detcore::launcher_signals::install(&mut command);
         if let Some(initial) = self.initial_signals {
             crate::guest_signals::start_with(&mut command, initial);
         }

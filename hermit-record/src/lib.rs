@@ -50,6 +50,8 @@ pub type SpawnTracer = Pin<Box<dyn Future<Output = Result<Tracer, reverie::Error
 pub fn spawn_tracer(command: Command, config: detcore::Config) -> SpawnTracer {
     Box::pin(async move {
         detcore::admit_chosen_input_stream(&config, reverie::ToolStreamRole::BinaryRecord);
+        let mut command = command;
+        detcore::launcher_signals::install(&mut command);
         reverie_ptrace::TracerBuilder::<detcore::Detcore<Recorder>>::new(command)
             .config(config)
             .spawn()

@@ -73,6 +73,7 @@ mod io_buffers;
 mod iovecs;
 #[allow(unused)]
 mod ivar;
+pub mod launcher_signals;
 // Its refusal runs only where CPU profiles do (x86-64).
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 mod loader_cpu_abort;
