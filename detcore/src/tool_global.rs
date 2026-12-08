@@ -4452,6 +4452,17 @@ impl GlobalState {
             }
             return (None, R::RecordHostMutation(()));
         }
+        // Which guest overlays' `work` directories a guest must not read
+        // (`Detcore::refuse_overlay_work_access`): like the observations
+        // above, it reads model state that changes only at mount-family
+        // commits, in their callers' turns, and moves no clock, so a guest's
+        // directory listings and lookups take no extra scheduling point.
+        if let GlobalRequest::GuestMounts(rpc) = &request
+            && matches!(**rpc, crate::guest_mounts::MountRpc::GuardedWorkDirs)
+        {
+            let reply = self.guest_mounts.lock().unwrap().guarded();
+            return (None, R::GuestMounts(Box::new(reply)));
+        }
         // A determinism loss is recorded where verification reads it, and,
         // like the observations above, moves no clock: whether the host made
         // a guest-side handler lose determinism must not change guest time.
@@ -9302,8 +9313,11 @@ pub enum SignalScope {
 /// `ExitTeardownsPending`, which a waiting record lock's try asks before it
 /// is made. 73 adds `UtsAuthorityOver` and `EnterNamespace`, the records a
 /// `setns` through an nsfs file asks and changes. 74 adds `PrivateTable`, a
-/// task's unshare of its descriptor table. 74 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 74;
+/// task's unshare of its descriptor table. 75 brings the guest-mount model's
+/// messages into the digest (`GUEST_MOUNTS_WIRE`) and adds the guest overlays'
+/// lifetime record (`TrackOverlay`, `GuardedWorkDirs`, `OverlayWatches`,
+/// `OverlaysReleased`, `OverlayPresentation`, `DirIdentity`). 75 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 75;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a

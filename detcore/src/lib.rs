@@ -7764,6 +7764,19 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
             } else {
                 None
             };
+            // A guest overlay's work directory, where overlayfs names files from a
+            // host-wide counter, is not read until Detcore presents its names
+            // (`refuse_overlay_work_access`). The test reads the syscall number
+            // only; the check sends one query, which moves no clock, and only for
+            // a listing or a name that can be a temporary one.
+            let overlay_work_refusal = if sigalrm_refusal.is_none()
+                && rendered_procfs_answer.is_none()
+                && crate::syscalls::guest_mounts::may_read_overlay_work(call.number())
+            {
+                Box::pin(self.refuse_overlay_work_access(guest, &call)).await
+            } else {
+                None
+            };
             // This handler's future is as large as the largest future it awaits,
             // and every syscall moves the whole of it once, into the box the Tool
             // trait returns it in, whichever arm runs. `handle_openat`'s future is
@@ -7780,6 +7793,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     syscall_histogram::mark_refused::<T, _>(guest);
                     Err(sigalrm_refusal.expect("checked").into())
                 }
+                _ if overlay_work_refusal.is_some() => overlay_work_refusal.expect("checked"),
                 _ if rendered_procfs_answer.is_some() => rendered_procfs_answer.expect("checked"),
                 SyscallClassification::PassThrough if call.number() == Sysno::chroot => {
                     // The new root, identified from the old one before the
