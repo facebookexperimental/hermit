@@ -206,7 +206,9 @@ static SIGNAL_HERMIT_TASKS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PAUSE_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGCHLD_BUSY_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RECORD_LOCK_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static RECORD_LOCK_DEADLOCK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SETNS_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static START_DISPOSITIONS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static UNSHARE_TASK_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLOSE_RANGE_UNSHARE_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static USER_NS_FSID_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -373,6 +375,7 @@ static PARKED_WAIT_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXEC_WITH_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PIVOT_ROOT_WITHOUT_PROC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXIT_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static MEMFD_SEALS_FEXECVE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHROOT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -3610,9 +3613,19 @@ fn setns_rows_guest() -> &'static Path {
     SETNS_ROWS_GUEST.get_or_init(|| compile_c_guest("setns_rows"))
 }
 
+/// `tests/c/start_dispositions.c`, built once per test process.
+fn start_dispositions_guest() -> &'static Path {
+    START_DISPOSITIONS_GUEST.get_or_init(|| compile_c_guest("start_dispositions"))
+}
+
 /// `tests/c/record_lock_wait.c`, built once per test process.
 fn record_lock_wait_guest() -> &'static Path {
     RECORD_LOCK_WAIT_GUEST.get_or_init(|| compile_c_guest("record_lock_wait"))
+}
+
+/// `tests/c/record_lock_deadlock.c`, built once per test process.
+fn record_lock_deadlock_guest() -> &'static Path {
+    RECORD_LOCK_DEADLOCK_GUEST.get_or_init(|| compile_c_guest("record_lock_deadlock"))
 }
 
 /// `tests/c/sigkill_robust_pshared.c`, built once per test process.
@@ -4357,6 +4370,32 @@ fn exit_release_order_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "exit-release-order guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn memfd_seals_fexecve_guest() -> &'static Path {
+    MEMFD_SEALS_FEXECVE_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("memfd-seals-fexecve");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the memfd-seals-fexecve guest directory");
+        let guest = build_root.join("memfd_seals_fexecve");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/memfd_seals_fexecve.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the memfd-seals-fexecve guest");
+        assert!(
+            output.status.success(),
+            "memfd-seals-fexecve guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -13924,7 +13963,7 @@ fn a_recording_from_before_rendered_io_and_arch_status_is_refused_by_version() {
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
     assert_eq!(
-        metadata["version"], 0x1aa,
+        metadata["version"], 0x1b7,
         "RECORD_VERSION moved; point this test at the current version and the one before"
     );
     metadata["version"] = serde_json::json!(0x197);
@@ -15860,12 +15899,17 @@ fn the_guest_mount_table_ignores_a_host_mount_made_before_the_run() {
 /// the guest then unmounts the copy, Linux answers EINVAL from `can_umount`
 /// before any busy check: the same answer as with the child there. The
 /// native leg makes the locked copy with `unshare -Urm`, the Hermit leg with
-/// Hermit's own container; both answer alike, and Hermit follows the host's
-/// detach without stopping the run (the guest's umount does not depend on
-/// it). The unlocked case, which must stop, is
-/// `an_umount_that_a_host_detach_decides_stops_the_run_by_name` in
-/// detcore's guest_mounts tests. Both legs run inside a rootless user and
-/// mount namespace of the test's own, which plays the host.
+/// Hermit's own container; both answer alike. The holder covers the child's
+/// place with a mount of its own first (the child is at `p/d/c`, the cover
+/// at `p/d`), so no lookup of the holder's reaches the child: Hermit follows
+/// the host's detach without stopping the run, since neither a lookup nor
+/// the umount (EINVAL for the lock, which the kernel confirms) can observe
+/// it. A child a lookup can reach stops the run by name at detection, and
+/// an unlocked parent's umount stops too: detcore's guest_mounts tests
+/// `a_host_detach_stops_wherever_a_guest_result_can_observe_it` and
+/// `an_umount_that_a_host_detach_decides_stops_the_run_by_name`. Both legs
+/// run inside a rootless user and mount namespace of the test's own, which
+/// plays the host.
 #[test]
 fn a_host_detach_under_a_locked_hidden_mount_answers_as_linux() {
     let _guard = hermit_run_guard();
@@ -15876,23 +15920,24 @@ fn a_host_detach_under_a_locked_hidden_mount_answers_as_linux() {
     let host = r#"
         set -eu
         D=$1; HERMIT=$2
-        guest='mount -t tmpfs seed "$1/seed"; echo ready > "$1/ready"; cat "$1/go" > /dev/null; umount "$1/p" 2>&1 || echo "umount status $?"'
+        guest='mount -t tmpfs seed "$1/seed"; mount -t tmpfs cover "$1/p/d"; echo ready > "$1/ready"; cat "$1/go" > /dev/null; umount "$1/p" 2>&1 || echo "umount status $?"'
         # leg NAME COMMAND...: the host mounts P and its child C, COMMAND makes
-        # its copy of them and says so, the host detaches C (umount, then
-        # rmdir of its mount point), and COMMAND unmounts its copy of P.
+        # its copy of them, covers C's place with a mount of its own and says
+        # so, the host detaches C (umount, then rmdir of its mount point), and
+        # COMMAND unmounts its copy of P.
         leg() {
             name=$1; shift
             mkdir -p "$D/p" "$D/seed"
             mount -t tmpfs p "$D/p"
-            mkdir "$D/p/c"
-            mount -t tmpfs c "$D/p/c"
+            mkdir -p "$D/p/d/c"
+            mount -t tmpfs c "$D/p/d/c"
             rm -f "$D/ready" "$D/go"
             mkfifo "$D/ready" "$D/go"
             "$@" > "$D/$name.out" 2> "$D/$name.err" &
             holder=$!
             cat "$D/ready" > /dev/null
-            umount "$D/p/c"
-            rmdir "$D/p/c"
+            umount "$D/p/d/c"
+            rmdir "$D/p/d/c"
             echo go > "$D/go"
             status=0
             wait "$holder" || status=$?
@@ -15900,7 +15945,7 @@ fn a_host_detach_under_a_locked_hidden_mount_answers_as_linux() {
             umount "$D/p"
         }
         leg native unshare -Urm sh -c "$guest" sh "$D"
-        leg hermit "$HERMIT" run --strict --epoch=2026-01-01T00:00:00Z --base-env=minimal -- /bin/sh -c "$guest" sh "$D"
+        leg hermit "$HERMIT" run --strict --epoch=2026-01-01T00:00:00Z --base-env=minimal --summary-json "$D/summary.json" -- /bin/sh -c "$guest" sh "$D"
     "#;
     let output = Command::new("unshare")
         .args([
@@ -15937,11 +15982,27 @@ fn a_host_detach_under_a_locked_hidden_mount_answers_as_linux() {
         "Hermit answers as Linux and does not stop\nhermit stderr:\n{}",
         read("hermit.err")
     );
-    // The model saw the host's detach before the umount, and followed it.
+    // The model saw the host's detach before the umount, and followed it:
+    // the machine-readable WARN names it, covered by the holder's mount.
     let hermit_stderr = read("hermit.err");
     assert!(
-        hermit_stderr.contains("the host detached 1 hidden mount(s)"),
+        hermit_stderr.contains("HERMIT_HOST_MOUNT_FOLLOWED count=1")
+            && hermit_stderr.contains(":covered:"),
         "hermit stderr:\n{hermit_stderr}"
+    );
+    // And the run's summary records it, for the evidence.
+    let summary: serde_json::Value =
+        serde_json::from_str(&read("summary.json")).expect("the summary is JSON");
+    let followed = summary["host_mounts_followed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no host_mounts_followed in the summary: {summary}"));
+    assert_eq!(followed.len(), 1, "{summary}");
+    assert_eq!(followed[0]["reason"], "covered", "{summary}");
+    assert!(
+        followed[0]["mount_point"]
+            .as_str()
+            .is_some_and(|point| point.ends_with("/p/d/c")),
+        "{summary}"
     );
 }
 
@@ -16411,20 +16472,156 @@ fn run_ptrace_an_exit_releases_descriptors_in_linux_order() {
     run_exit_release_order("--backend=ptrace");
 }
 
-/// On KVM the run's first process runs on the thread that drives the run,
-/// whose mount namespace the supervisor uses, so its own
-/// `unshare(CLONE_NEWNS)` is refused by name (a process it starts may
-/// unshare, `run_kvm_guest_mount_namespace_steps_read_as_on_ptrace`); on
-/// ptrace, the reference, it succeeds as on Linux.
+/// tests/c/memfd_seals_fexecve.c: memfd seals (F_ADD_SEALS, F_GET_SEALS,
+/// a write refused after F_SEAL_WRITE, a memfd that takes no seals), then
+/// execveat of the sealed memfd with AT_EMPTY_PATH, as podman's re-exec of a
+/// sealed copy of itself does, and `/proc/self/exe` in the new image. On KVM
+/// the seal commands were a bare ENOSYS and the descriptor exec ENOTSUP,
+/// which stopped `podman build` (S1). Linux's seven lines on each backend,
+/// at L2.
+fn run_memfd_seals_fexecve(backend: &str) {
+    let guest = memfd_seals_fexecve_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        run_l2_shell_script(backend, &format!("{guest}; echo rc=$?")),
+        "seals before: 0\nadd: 0 seals: 15\nwrite after seal: -1 EPERM\n\
+         add again: -1 EPERM\nunsealable: add -1 EPERM seals 1\nbad flag: -1 EINVAL\n\
+         again: exe=/memfd:copy (deleted)\nrc=0\n",
+        "{backend}"
+    );
+}
+
 #[test]
-fn run_kvm_the_first_process_unshare_of_its_mount_namespace_is_refused_by_name() {
-    if kvm_unavailable(
-        "run_kvm_the_first_process_unshare_of_its_mount_namespace_is_refused_by_name",
-    ) {
+fn run_kvm_memfd_seals_and_fexecve_read_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_memfd_seals_and_fexecve_read_as_on_ptrace") {
+        eprintln!("skipping the KVM memfd seals case: /dev/kvm is unavailable");
+        return;
+    }
+    run_memfd_seals_fexecve("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_memfd_seals_and_fexecve() {
+    run_memfd_seals_fexecve("--backend=ptrace");
+}
+
+/// On KVM the run's first process runs on the thread that drives the run,
+/// whose namespaces the supervisor uses, so its own unshare of a mount or
+/// IPC namespace is refused by name (a process it starts may unshare,
+/// `run_kvm_guest_mount_namespace_steps_read_as_on_ptrace` and
+/// `run_kvm_guest_ipc_and_cgroup_namespaces_read_as_on_ptrace`); on ptrace,
+/// the reference, it succeeds as on Linux.
+#[test]
+fn run_kvm_the_first_process_unshare_of_a_namespace_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_the_first_process_unshare_of_a_namespace_is_refused_by_name") {
         eprintln!("skipping the KVM first-process unshare case: /dev/kvm is unavailable");
         return;
     }
     let _guard = hermit_run_guard();
+    // The mount namespace goes through Detcore's mount model, the IPC one
+    // through its other namespaces; both name the provider's refusal.
+    for (option, flags) in [("-m", "CLONE_NEWNS"), ("--ipc", "CLONE_NEWIPC")] {
+        let args = |backend: &'static str| {
+            [
+                backend,
+                "run",
+                "--strict",
+                "--base-env=minimal",
+                "--epoch=2026-01-01T00:00:00Z",
+                "--",
+                "/usr/bin/unshare",
+                option,
+                "/bin/true",
+            ]
+        };
+        let ptrace = args("--backend=ptrace");
+        assert_success(&hermit(&ptrace), &ptrace);
+        let args = args("--backend=kvm");
+        let output = hermit(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(&format!(
+                "unshare(flags={flags}): the Linux provider declines unshare: KVM: unshare of a \
+                 namespace on a thread the supervisor also uses (the run's first process runs on \
+                 the thread that drives the run) is refused: the namespace would be the \
+                 supervisor's too; a process it starts can unshare"
+            )),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+/// The IPC and cgroup namespaces of `unshare`, made by a shell's child: both
+/// links name new namespaces, the child's cgroup is the new cgroup
+/// namespace's root, and an IPC-only unshare keeps the cgroup namespace. On
+/// KVM the Linux provider makes both the namespaces of the task's own host
+/// thread (reverie-linuxemu's `HOST_THREAD_NAMESPACES`), as Linux keeps them
+/// per task; the links and the cgroup file read Detcore's records on every
+/// backend.
+fn run_guest_ipc_and_cgroup_namespaces(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        set -e
+        ipc=$(readlink /proc/self/ns/ipc)
+        cgroup=$(readlink /proc/self/ns/cgroup)
+        unshare --ipc --cgroup sh -c '
+            test "$(readlink /proc/self/ns/ipc)" = "$1" && echo "ipc: same" || echo "ipc: new"
+            test "$(readlink /proc/self/ns/cgroup)" = "$2" && echo "cgroup: same" || echo "cgroup: new"
+            cat /proc/self/cgroup
+        ' sh "$ipc" "$cgroup"
+        unshare --ipc sh -c '
+            test "$(readlink /proc/self/ns/cgroup)" = "$1" && echo "ipc only: cgroup same" \
+                || echo "ipc only: cgroup new"
+        ' sh "$cgroup"
+        echo done
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        "ipc: new\ncgroup: new\n0::/\nipc only: cgroup same\ndone\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_guest_ipc_and_cgroup_namespaces_read_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_guest_ipc_and_cgroup_namespaces_read_as_on_ptrace") {
+        eprintln!("skipping the KVM IPC and cgroup namespace case: /dev/kvm is unavailable");
+        return;
+    }
+    run_guest_ipc_and_cgroup_namespaces("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_guest_ipc_and_cgroup_namespaces() {
+    run_guest_ipc_and_cgroup_namespaces("--backend=ptrace");
+}
+
+/// A bind of procfs (`mount --rbind /proc DIR`, as buildah binds `/proc`
+/// into a build container) on KVM, where the guest's `/proc` is synthesized
+/// and the Linux provider exposes no procfs file system, is refused by name:
+/// the provider's EACCES for the mount model's lookup of `/proc` is never
+/// handed to the guest as Linux's answer. On ptrace, the reference, the bind
+/// succeeds, as on Linux.
+#[test]
+fn run_kvm_a_bind_of_procfs_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_a_bind_of_procfs_is_refused_by_name") {
+        eprintln!("skipping the KVM procfs bind case: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let script = r#"
+        mkdir -p /tmp/pb/proc
+        unshare -m sh -c 'mount --make-rprivate / && mount --rbind /proc /tmp/pb/proc; echo "rc=$?"'
+        echo done
+    "#;
     let args = |backend: &'static str| {
         [
             backend,
@@ -16433,13 +16630,15 @@ fn run_kvm_the_first_process_unshare_of_its_mount_namespace_is_refused_by_name()
             "--base-env=minimal",
             "--epoch=2026-01-01T00:00:00Z",
             "--",
-            "/usr/bin/unshare",
-            "-m",
-            "/bin/true",
+            "/bin/sh",
+            "-c",
+            script,
         ]
     };
     let ptrace = args("--backend=ptrace");
-    assert_success(&hermit(&ptrace), &ptrace);
+    let output = hermit(&ptrace);
+    assert_success(&output, &ptrace);
+    assert_eq!(stdout(&output), "rc=0\ndone\n");
     let args = args("--backend=kvm");
     let output = hermit(&args);
     assert_eq!(
@@ -16450,14 +16649,14 @@ fn run_kvm_the_first_process_unshare_of_its_mount_namespace_is_refused_by_name()
     );
     assert!(
         stderr(&output).contains(
-            "unshare(flags=CLONE_NEWNS): the Linux provider declines unshare: KVM: \
-             unshare(CLONE_NEWNS) on a thread the supervisor also uses (the run's first process \
-             runs on the thread that drives the run) is refused: the namespace would be the \
-             supervisor's too; a process it starts can unshare"
+            "the Linux provider declines statx: KVM: a lookup that reaches procfs is refused \
+             with EACCES: the guest's /proc is synthesized, and this provider exposes no procfs \
+             file system to identify, bind or mount from"
         ),
         "{}",
         stderr(&output)
     );
+    assert!(!stdout(&output).contains("rc="), "{}", stdout(&output));
 }
 
 /// On KVM a mount in Hermit's container namespace, which the supervisor's
@@ -17814,126 +18013,107 @@ fn no_namespace_keeps_the_guests_own_clone_errors_under_a_pid_base() {
     }
 }
 
-/// A guest `clone3` with `CLONE_NEWPID` and its own `set_tid`. With two
-/// entries the array names its task's ID in Hermit's namespace too, and the
-/// task has that ID. With one, Detcore adds the chosen ID for Hermit's
-/// namespace, in both kinds of run, also when the one entry is the last four
-/// bytes of a page that an unmapped page follows (Detcore reads exactly the
-/// array, as the kernel does). After the guest gives up its capabilities,
-/// `CLONE_NEWUSER` lets its own one-entry call through, but the added entry
-/// needs a capability over Hermit's namespace: an explicit base
-/// refuses the call before the task exists, and a default run issues the
-/// guest's own call, whose task gets a host ID, with a warning and the
-/// summary's count.
+/// Under `--no-namespace` the guest runs in its launcher's namespaces, and
+/// Detcore's records of the guest's own namespaces assume Hermit's
+/// container, so a clone that makes a namespace is refused by name, as such
+/// an unshare is (seat A review of 5a89de11, finding 7): a clone3 with
+/// `CLONE_NEWPID`, with or without its own `set_tid` (one entry, two, or an
+/// array at the end of a page), and one with `CLONE_NEWUSER` too after the
+/// guest gives up its capabilities, in both kinds of run, and a classic clone
+/// with `CLONE_NEWPID`. With `--allow-unsupported-syscalls` the guest gets
+/// EPERM with the same name. Natively Linux creates such a task.
+///
+/// Expectation change, stated: before, Detcore gave such a task its chosen
+/// ID in the launcher's namespace (`set_tid` [1, ID]), completed a guest's
+/// own one-entry `set_tid` with it, and, after the guest gave up its
+/// capabilities, refused an explicit base or issued the guest's call with a
+/// host ID; those cases (formerly
+/// `no_namespace_completes_a_guest_set_tid_with_the_chosen_id` and
+/// `no_namespace_gives_a_new_pid_namespace_child_its_chosen_id`) now stop at
+/// this refusal, since nested PID namespaces are not modelled outside
+/// Hermit's container. Inside it they are, and a `set_tid` there is refused
+/// by name (`clone3_set_tid_in_a_guest_made_pid_namespace_is_refused_by_name`).
 #[test]
-fn no_namespace_completes_a_guest_set_tid_with_the_chosen_id() {
-    if own_pid_namespace_unavailable("no_namespace_completes_a_guest_set_tid_with_the_chosen_id") {
+fn no_namespace_refuses_a_guest_clone_that_makes_a_namespace_by_name() {
+    if own_pid_namespace_unavailable(
+        "no_namespace_refuses_a_guest_clone_that_makes_a_namespace_by_name",
+    ) {
         return;
     }
-    for (base, call, expected) in [
-        (
-            "--pid-base=5000",
-            &["own-tid", "2"][..],
-            "clone3 own-tid: child +100, exit 0\n",
-        ),
-        (
-            "--pid-base=5000",
-            &["own-tid", "1"],
-            "clone3 own-tid: child +1, exit 0\n",
-        ),
-        (
-            "--summary",
-            &["own-tid", "1"],
-            "clone3 own-tid: child +1, exit 0\n",
-        ),
-        (
-            "--pid-base=5000",
-            &["edge-tid"],
-            "clone3 edge-tid: child +1, exit 0\n",
-        ),
-        (
-            "--summary",
-            &["edge-tid"],
-            "clone3 edge-tid: child +1, exit 0\n",
-        ),
-    ] {
-        let output = no_namespace_in_own_pid_namespace(own_pid_namespace(), &[base], call);
-        assert_success(&output, call);
-        assert_eq!(
-            stdout(&output),
-            expected,
-            "{base} {call:?}: {}",
-            stderr(&output)
-        );
+    let refusal = |flags: &str| {
+        format!("clone3(flags={flags}): Hermit does not model this namespace operation yet")
+    };
+    for base in ["--pid-base=5000", "--summary"] {
+        for (call, flags) in [
+            (&["newpid"][..], "CLONE_NEWPID"),
+            (&["own-tid", "2"], "CLONE_NEWPID"),
+            (&["own-tid", "1"], "CLONE_NEWPID"),
+            (&["edge-tid"], "CLONE_NEWPID"),
+            (&["no-caps"], "CLONE_NEWUSER|CLONE_NEWPID"),
+        ] {
+            let output = no_namespace_in_own_pid_namespace(own_pid_namespace(), &[base], call);
+            assert_eq!(
+                output.status.code(),
+                Some(HERMIT_POLICY_REFUSAL_EXIT),
+                "{base} {call:?}: stdout:\n{}\nstderr:\n{}",
+                stdout(&output),
+                stderr(&output)
+            );
+            assert!(
+                stderr(&output).contains(&refusal(flags)),
+                "{base} {call:?}: no named refusal:\n{}",
+                stderr(&output)
+            );
+            assert_eq!(stdout(&output), "", "{base} {call:?}: {}", stderr(&output));
+        }
     }
-
-    let refused =
-        no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], &["no-caps"]);
-    assert_eq!(
-        refused.status.code(),
-        Some(HERMIT_POLICY_REFUSAL_EXIT),
-        "stdout:\n{}\nstderr:\n{}",
-        stdout(&refused),
-        stderr(&refused)
+    let output = no_namespace_in_own_pid_namespace(
+        own_pid_namespace(),
+        &["--allow-unsupported-syscalls"],
+        &["newpid"],
     );
-    assert!(
-        stderr(&refused)
-            .contains("the rewrite with ID 5001 in Hermit's PID namespace failed with EPERM"),
-        "{}",
-        stderr(&refused)
-    );
-    assert!(stdout(&refused).is_empty(), "{}", stdout(&refused));
-
-    let tolerant =
-        no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--summary"], &["no-caps"]);
-    assert_success(&tolerant, &["no-caps"]);
-    assert!(
-        stdout(&tolerant).starts_with("clone3 no-caps: child ")
-            && stdout(&tolerant).ends_with(", exit 0\n")
-            && stderr(&tolerant).contains("1 host-ID report(s) accepted"),
-        "stdout:\n{}\nstderr:\n{}",
-        stdout(&tolerant),
-        stderr(&tolerant)
-    );
-}
-
-/// A guest `clone3` with `CLONE_NEWPID` and no `set_tid` creates its task
-/// with the chosen ID in Hermit's namespace (Detcore passes `set_tid` [1,
-/// ID], 1 being a new namespace's first task's), and the task sees 1 as its
-/// own ID; two runs agree bitwise under `--verify-strict`. No relaxation but
-/// the missing `--strict`, which `--no-namespace` cannot take yet.
-#[test]
-fn no_namespace_gives_a_new_pid_namespace_child_its_chosen_id() {
-    if own_pid_namespace_unavailable("no_namespace_gives_a_new_pid_namespace_child_its_chosen_id") {
-        return;
-    }
-    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let report = directory.path().join("verify.json");
-    let report_arg = report.to_str().expect("report path is UTF-8").to_owned();
-    let args = [
-        "--pid-base=5000",
-        "--verify",
-        "--verify-strict",
-        "--verify-json",
-        &report_arg,
-    ];
-    let output = no_namespace_in_own_pid_namespace(own_pid_namespace(), &args, &["newpid"]);
-    assert_success(&output, &args);
+    assert_success(&output, &["--allow-unsupported-syscalls", "newpid"]);
     assert_eq!(
         stdout(&output),
-        "newpid child: own ID 1\nclone3 newpid: child +1, exit 0\n",
+        "clone3 newpid: Operation not permitted\n",
         "{}",
         stderr(&output)
     );
-    let verdict: serde_json::Value =
-        serde_json::from_slice(&fs::read(&report).expect("read the verification report"))
-            .expect("parse the verification report");
-    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
-    let compared = &verdict["compared_log_messages"];
     assert!(
-        compared["left"].as_u64().is_some_and(|count| count > 0)
-            && compared["left"] == compared["right"],
-        "compared no INFO messages: {verdict}"
+        stderr(&output).contains(&refusal("CLONE_NEWPID")),
+        "{}",
+        stderr(&output)
+    );
+    // A classic clone with CLONE_NEWPID.
+    let mut command = Command::new("unshare");
+    command
+        .args(own_pid_namespace())
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .args(["run", "--no-namespace", "--base-env=minimal", "--"])
+        .arg(pid_namespace_nested_guest())
+        .arg("self_kill");
+    let output = hermit_test::hermit_output("classic clone(CLONE_NEWPID)", &mut command);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains(
+            "clone(flags=CLONE_NEWPID): Hermit does not model this namespace operation yet"
+        ),
+        "{}",
+        stderr(&output)
+    );
+    // What Linux does: it creates the task, ID 1 in its new namespace.
+    let native = native_chosen_ids_fixture(own_pid_namespace(), &["newpid"]);
+    assert_success(&native, &["native", "newpid"]);
+    assert!(
+        stdout(&native).starts_with("newpid child: own ID 1\nclone3 newpid: child "),
+        "{}",
+        stdout(&native)
     );
 }
 
@@ -17943,17 +18123,19 @@ fn no_namespace_gives_a_new_pid_namespace_child_its_chosen_id() {
 /// `CLONE_VFORK`, whose host ID a default run reports before the call); a
 /// clone3 whose `set_tid` array Detcore cannot read (on a page mapped
 /// writable, not readable), which the kernel reads all the same; one with new
-/// stack pointer 1, which clone3 cannot express; and a fork by a task inside
-/// a PID namespace the guest made (a `CLONE_NEWPID` child), whose new task's
-/// ID in that namespace is the kernel's. A default run issues the first and
-/// the last as made and reports their host IDs. Such a child's own
-/// `set_tid`, two levels short of Hermit's namespace, is refused in both
-/// kinds of run by the refusal of `set_tid` in a nested namespace (#4155). A
-/// guest cannot reach the seccomp class, nor make a PID namespace for its
-/// children other than with `CLONE_NEWPID`: Detcore refuses seccomp with
-/// ENOSYS, and unshare and setns with EPERM. A clone3 whose struct
+/// stack pointer 1, which clone3 cannot express. A default run issues the
+/// first as made and reports its host ID. A guest cannot reach the seccomp
+/// class: Detcore refuses seccomp with ENOSYS. A clone3 whose struct
 /// clone_args itself Detcore cannot read is refused by name in every kind of
 /// run, since it could carry a `set_tid` Detcore cannot check (#4370).
+///
+/// Expectation change, stated: the cases that made a PID namespace (a fork by
+/// a task inside one the guest made with `CLONE_NEWPID`, such a clone3 whose
+/// `set_tid` array Detcore cannot read, and such a child's own `set_tid`)
+/// now stop at the clone that makes the namespace, refused by name in both
+/// kinds of run, since `--no-namespace` models no guest namespace (seat A
+/// review of 5a89de11, finding 7), as an unshare with `CLONE_NEWPID` there
+/// (the `nested` case) is.
 #[test]
 fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
     if own_pid_namespace_unavailable(
@@ -17961,16 +18143,10 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
     ) {
         return;
     }
-    let newpid_child = "newpid child: own ID 1\n";
     for (call, reason, before) in [
         ("signal65", "its exit signal 65 is not a signal number", ""),
         ("vfork65", "its exit signal 65 is not a signal number", ""),
         ("sp1", "its new stack pointer 0x1 has no clone3 form", ""),
-        (
-            "newpid-fork",
-            "its task is created 1 PID namespace(s) below Hermit's, in one the guest made",
-            newpid_child,
-        ),
     ] {
         let output =
             no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], &[call]);
@@ -18035,21 +18211,33 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
             );
         }
     }
-    let tolerant =
-        no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--summary"], &["newpid-fork"]);
-    assert_success(&tolerant, &["newpid-fork"]);
-    assert_eq!(
-        stdout(&tolerant),
-        format!(
-            "{newpid_child}newpid child's clone3: created\nclone3 newpid-fork: child +1, exit 0\n"
-        )
-    );
-    assert!(
-        stderr(&tolerant).contains("1 host-ID report(s) accepted"),
-        "newpid-fork: stdout:\n{}\nstderr:\n{}",
-        stdout(&tolerant),
-        stderr(&tolerant)
-    );
+    // The cases that make a PID namespace stop at the clone that makes it,
+    // in both kinds of run, before any chosen-ID rule (see above).
+    let namespace_refusal =
+        "clone3(flags=CLONE_NEWPID): Hermit does not model this namespace operation yet";
+    for base in ["--pid-base=5000", "--summary"] {
+        for call in [
+            &["newpid-fork"][..],
+            &["newpid-set-tid"],
+            &["wronly-tid"],
+            &["leader-gone", "wronly-tid"],
+        ] {
+            let refused = no_namespace_in_own_pid_namespace(own_pid_namespace(), &[base], call);
+            assert_eq!(
+                refused.status.code(),
+                Some(HERMIT_POLICY_REFUSAL_EXIT),
+                "{base} {call:?}: stdout:\n{}\nstderr:\n{}",
+                stdout(&refused),
+                stderr(&refused)
+            );
+            assert!(
+                stderr(&refused).contains(namespace_refusal) && stdout(&refused).is_empty(),
+                "{base} {call:?}: stdout:\n{}\nstderr:\n{}",
+                stdout(&refused),
+                stderr(&refused)
+            );
+        }
+    }
     // A struct the kernel reads but Detcore cannot (a page mapped writable,
     // not readable), which could carry a set_tid Detcore cannot check
     // against the run's earlier tasks, is refused by name in every kind of
@@ -18077,49 +18265,6 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
                 stderr(&refused)
             );
         }
-    }
-    // A set_tid array on such a page (a CLONE_NEWPID one, naming no ID in
-    // Hermit's namespace) cannot carry a chosen ID: refused by an explicit
-    // base, issued as made with its host ID reported by default, also after
-    // the leader exited.
-    for call in [&["wronly-tid"][..], &["leader-gone", "wronly-tid"]] {
-        let refused =
-            no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], call);
-        assert_eq!(
-            refused.status.code(),
-            Some(HERMIT_POLICY_REFUSAL_EXIT),
-            "{call:?}: stdout:\n{}\nstderr:\n{}",
-            stdout(&refused),
-            stderr(&refused)
-        );
-        assert!(
-            stderr(&refused).contains("Detcore could not read its set_tid array"),
-            "{call:?}: {}",
-            stderr(&refused)
-        );
-        let tolerant = no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--summary"], call);
-        assert_success(&tolerant, call);
-        assert!(
-            stderr(&tolerant).contains("1 host-ID report(s) accepted"),
-            "{call:?}: stdout:\n{}\nstderr:\n{}",
-            stdout(&tolerant),
-            stderr(&tolerant)
-        );
-    }
-    for base in ["--pid-base=5000", "--summary"] {
-        let output =
-            no_namespace_in_own_pid_namespace(own_pid_namespace(), &[base], &["newpid-set-tid"]);
-        assert_eq!(
-            output.status.code(),
-            Some(HERMIT_POLICY_REFUSAL_EXIT),
-            "{base}: {}",
-            stderr(&output)
-        );
-        assert!(
-            stderr(&output).contains("issues/4155"),
-            "{base}: {}",
-            stderr(&output)
-        );
     }
     {
         let (call, expected) = ("seccomp", "seccomp: Function not implemented\n");
@@ -28769,14 +28914,15 @@ fn run_kvm_a_parked_wait_leaves_nothing_to_refuse_an_exec() {
 ///   marks the range close-on-exec and leaves the descriptor below it alone.
 ///   At 4a600a44 it was ENOSYS and nothing was marked.
 /// - A child's exit read as SIGCHLD from a signalfd (conmon) has Linux's
-///   signal, code, status and pid, and 0 in `ssi_utime` and `ssi_stime` after
-///   the child burned host CPU time. Zeroing them is a documented divergence
-///   from Linux, which reports the child's real CPU ticks
-///   (`zero_signalfd_child_cpu_times`, as `scheduler::child_exit_sigchld`
-///   shows 0): those ticks are host timing. Open item: getrusage and times
-///   report logical CPU time instead of 0, so the two views disagree. At
+///   signal, code, status and pid, and in `ssi_utime` and `ssi_stime` the
+///   child's CPU time in clock ticks, as Linux's `do_notify_parent` fills
+///   them: Hermit's logical time (`syscalls::signal::sigchld_cpu_ticks`),
+///   nonzero after the child burned CPU, and agreeing with what times() and
+///   getrusage(RUSAGE_CHILDREN) add once it is reaped (Linux's agree to
+///   within its sampling; Hermit's exactly). The same for the siginfo
+///   sigtimedwait returns and the one an SA_SIGINFO handler gets. At
 ///   4a600a44 the record carried the host's ticks, and two runs diverged at
-///   the signalfd read.
+///   the signalfd read; at 98cefe1d it showed 0.
 #[test]
 fn run_ptrace_container_runtime_calls_read_as_determinized() {
     let _guard = hermit_run_guard();
@@ -28815,9 +28961,12 @@ fn run_ptrace_container_runtime_calls_read_as_determinized() {
         stdout(&output),
         "nproc: setrlimit=0 getrlimit=1048576/1048576 prlimit=1048576/1048576\n\
          cloexec: close_range=0 below=0 first=1 last=1\n\
-         sigchld: read=128 signo=17 code=CLD_EXITED status=7 pid=child errno=0 utime=0 \
-         stime=0\n\
-         sigchld: waitpid status=0x700\n"
+         sigchld: read=128 signo=17 code=CLD_EXITED status=7 pid=child errno=0 \
+         utime=nonzero\n\
+         sigchld: waitpid status=0x700 times=agree rusage=agree\n\
+         sigtimedwait: signal=17 code=CLD_EXITED status=8 utime=nonzero times=agree \
+         rusage=agree\n\
+         handler: code=CLD_EXITED status=9 utime=nonzero times=agree rusage=agree\n"
     );
 }
 
@@ -29369,6 +29518,129 @@ fn run_ptrace_setns_refuses_by_name_what_it_does_not_model() {
     );
 }
 
+/// `command` as a launcher that ignores exactly the signals in `ignored` would
+/// start it: in the child, before its exec, every signal but SIGKILL and
+/// SIGSTOP is set to SIG_IGN if listed and to SIG_DFL if not, with the raw
+/// system call, which reaches glibc's reserved signals 32 and 33 too.
+fn launched_ignoring(command: &mut Command, ignored: &'static [i32]) {
+    // SAFETY: the callback makes only raw system calls and allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            for signal in 1..=64 {
+                if signal == libc::SIGKILL || signal == libc::SIGSTOP {
+                    continue;
+                }
+                let handler = if ignored.contains(&signal) {
+                    libc::SIG_IGN
+                } else {
+                    libc::SIG_DFL
+                };
+                let action: [u64; 4] = [handler as u64, 0, 0, 0];
+                if libc::syscall(
+                    libc::SYS_rt_sigaction,
+                    signal,
+                    action.as_ptr(),
+                    std::ptr::null_mut::<u64>(),
+                    8,
+                ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// tests/c/start_dispositions.c: a guest starts with its launcher's signal
+/// dispositions, as Linux starts a program (`SIG_IGN` survives exec, so
+/// `nohup hermit run prog` leaves SIGHUP ignored in `prog`), and nothing
+/// Hermit's own process did in between changes them
+/// (`detcore::launcher_signals`). glibc installs its SIGSETXID handler (signal
+/// 33) at a process's first `pthread_create`, over an inherited `SIG_IGN`, and
+/// the first run with an empty host-qualification cache starts a thread
+/// before it clones its guest (the x86-64-v3 XINUSE probe), so that run's
+/// guest used to start with signal 33 at `SIG_DFL` where a later run's started
+/// with it ignored; a cgo Go runtime then took one branch fewer and `podman
+/// build` made a different image. Each launcher here gets private caches, so
+/// its first run measures the host for x86-64-v3 and its second reuses that
+/// verdict; both must print what the guest prints natively, less Reverie's own
+/// SIGTTIN and SIGTTOU.
+#[test]
+fn run_ptrace_the_guest_starts_with_its_launchers_signal_dispositions_on_a_first_run_too() {
+    let _guard = hermit_run_guard();
+    let guest = start_dispositions_guest();
+    let guest_arg = guest.to_str().expect("guest path should be UTF-8");
+    for ignored in [&[libc::SIGHUP, 33][..], &[][..]] {
+        let mut native = Command::new(guest);
+        launched_ignoring(&mut native, ignored);
+        let native = native.output().expect("the guest should run natively");
+        assert!(native.status.success(), "native guest failed: {native:?}");
+        // Reverie's ptrace tracee start-up ignores SIGTTIN (21) and SIGTTOU
+        // (22) after the launcher's dispositions are restored, as it always has.
+        let expected: String = String::from_utf8(native.stdout)
+            .expect("the guest prints ASCII")
+            .char_indices()
+            .map(|(index, mark)| {
+                if index + 1 == libc::SIGTTIN as usize || index + 1 == libc::SIGTTOU as usize {
+                    'I'
+                } else {
+                    mark
+                }
+            })
+            .collect();
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let cache = directory.path().join("cache");
+        let runtime = directory.path().join("runtime");
+        fs::create_dir(&cache).unwrap();
+        fs::create_dir(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        // A named x86-64-v3 qualifies the host in every run, from the cache
+        // when it holds a verdict and with the probe's thread when not.
+        let args = [
+            "--backend=ptrace",
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--cpu-profile=x86-64-v3",
+            "--",
+            guest_arg,
+        ];
+        for attempt in ["first", "second"] {
+            let mut command = hermit_command(&args);
+            command
+                .env("XDG_CACHE_HOME", &cache)
+                .env("XDG_RUNTIME_DIR", &runtime);
+            launched_ignoring(&mut command, ignored);
+            let output = hermit_test::hermit_output(
+                &format!("hermit {args:?}, {attempt} run, launcher ignoring {ignored:?}"),
+                &mut command,
+            );
+            assert_success(&output, &args);
+            assert_eq!(
+                stdout(&output),
+                expected,
+                "the {attempt} run's guest started with other dispositions than its launcher's \
+                 (ignored {ignored:?}; '.' default, 'I' ignored, 'C' a handler, signals 1..64)"
+            );
+        }
+        let measured = fs::read_dir(cache.join("hermit")).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("cpu-profile-x86-64-v3-probe-")
+            })
+        });
+        assert!(
+            measured,
+            "the first run with empty caches should have measured the host for x86-64-v3, \
+             so that it started the probe's thread before cloning its guest"
+        );
+    }
+}
+
 /// tests/c/setns_rows.c: setns(2) through the nsfs files of namespace links
 /// (`Detcore::handle_setns`). In namespaces it first makes for itself, the
 /// guest enters UTS namespaces in turn by their descriptors (Detcore's own
@@ -29795,18 +30067,19 @@ fn run_ptrace_an_init_exit_that_waits_for_a_guest_reap_is_refused_by_name() {
     }
 }
 
-/// A guest that holds a FUSE device could be the server another guest's
-/// exit-time flush waits for (coord ruling A). On ptrace the schedule waits
-/// at every child's exit until the kernel publishes it, which Linux does
-/// after the exit has closed the child's descriptors
-/// (https://github.com/facebookexperimental/hermit/issues/579), so that flush
-/// could never be answered. ptrace refuses the open by name, for its own
-/// capability, before the guest's next line runs, as the in-guest backends
-/// do for theirs; before, it ran the guest and could hang without a word at
-/// such an exit (cold review of 98cefe1d, item 3). Skipped, with the reason
-/// printed, without /dev/fuse.
+/// A guest that opens `/dev/fuse` runs on ptrace, as it did at the cold
+/// review's base: ptrace's hold from a child's exit until the kernel
+/// publishes it (https://github.com/facebookexperimental/hermit/issues/579)
+/// refuses no FUSE or CUSE device and no seccomp listener, since no guest
+/// serves FUSE there today (the mount model refuses a guest's FUSE mount by
+/// name), so no exit can wait for a guest server. 0158af67 refused this
+/// guest by name; the lane lead did not accept removing a capability the
+/// base had to fit the hold (seat A review of 5a89de11, finding 2). The
+/// in-guest backends still refuse it, for their asynchronous exits
+/// (`liteinst_in_guest_refuses_a_guest_that_opens_dev_fuse`). Skipped, with
+/// the reason printed, without /dev/fuse.
 #[test]
-fn run_ptrace_refuses_a_guest_that_opens_dev_fuse_by_name() {
+fn run_ptrace_runs_a_guest_that_opens_dev_fuse() {
     if let Err(error) = fs::File::open("/dev/fuse") {
         eprintln!("skipping: /dev/fuse cannot be opened on this host ({error})");
         return;
@@ -29822,28 +30095,62 @@ fn run_ptrace_refuses_a_guest_that_opens_dev_fuse_by_name() {
         ": < /dev/fuse; echo opened",
     ];
     let output = hermit(&args);
-    let stderr = stderr(&output);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), "opened\n");
+    assert!(
+        !stderr(&output).contains("refusing a guest that holds"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// A guest's own FUSE mount is refused by name on ptrace: the mount model
+/// does not cover a new FUSE file system. This pins why ptrace's hold from a
+/// child's exit until the kernel publishes it
+/// (https://github.com/facebookexperimental/hermit/issues/579) refuses no
+/// FUSE device (`run_ptrace_runs_a_guest_that_opens_dev_fuse`): no guest
+/// serves a FUSE file system another guest's exit could flush to. Should
+/// this mount ever be admitted, the hold must not block the server's turns,
+/// or a refusal must name the configuration that would deadlock
+/// (`crate::exit_dependencies` in Detcore). Skipped, with the reason
+/// printed, without /dev/fuse.
+#[test]
+fn run_ptrace_a_guest_fuse_mount_is_refused_by_name() {
+    if let Err(error) = fs::File::open("/dev/fuse") {
+        eprintln!("skipping: /dev/fuse cannot be opened on this host ({error})");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let server = futex_c_guest(&FUSE_DIRECTORY_GUEST, "fuse_directory")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let script = format!("mkdir -p /tmp/f && unshare -m {server} fixed /tmp/f /tmp/ctl /bin/true");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--",
+        "/bin/sh",
+        "-c",
+        script.as_str(),
+    ];
+    let output = hermit(&args);
+    let text = stderr(&output);
     assert_eq!(
         output.status.code(),
         Some(HERMIT_POLICY_REFUSAL_EXIT),
-        "{args:?}:\n{stderr}"
-    );
-    assert!(!stdout(&output).contains("opened"), "{output:?}");
-    assert!(
-        stderr
-            .contains("hermit: refusing a guest that holds a FUSE device (/dev/fuse) (descriptor "),
-        "{stderr}"
+        "{args:?}:\n{text}"
     );
     assert!(
-        stderr.contains(
-            "opened): this backend reports the kernel's publication of a child process's exit, \
-             and no other guest runs from that exit until the report"
+        text.contains("the mount model does not cover it (new-filesystem:fuse)"),
+        "{args:?}:\n{text}"
+    );
+    assert!(
+        text.contains(
+            r#"mount(source="fuse_directory", target="/tmp/f", fstype="fuse", flags=MS_NOSUID|MS_NODEV, data=<data>): Hermit does not model this mount operation yet"#
         ),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal"),
-        "{stderr}"
+        "{args:?}:\n{text}"
     );
 }
 
@@ -30019,11 +30326,17 @@ fn run_ptrace_a_uts_name_file_shows_the_record_at_every_read_and_spelling() {
 /// (`Detcore::wait_for_record_lock`: tries of `F_SETLK` with virtual-clock
 /// backoff): a child takes the lock its parent releases after a sleep, a
 /// parent takes the lock its child releases by exiting (each try made after
-/// the host teardown of every granted exit, `Detcore::record_lock_attempt`),
-/// a timer's SIGALRM ends a wait with EINTR when its handler lacks
-/// SA_RESTART, and with SA_RESTART the wait restarts and takes the lock. A
-/// strict verify run must reach bitwise parity with INFO messages compared
-/// and print what Linux prints.
+/// the host teardown of every death the schedule fixed,
+/// `Detcore::record_lock_attempt`), a timer's SIGALRM ends a wait with EINTR
+/// when its handler lacks SA_RESTART, with SA_RESTART the wait restarts and
+/// takes the lock, a waiter takes the lock of a holder its parent kills
+/// with SIGTERM (a delivered default-fatal signal) or SIGKILL, a child's
+/// exit SIGCHLD ends a wait whose SA_SIGINFO handler lacks SA_RESTART with
+/// EINTR and restarts one whose handler has it
+/// (`Detcore::record_lock_wait_interrupted`), and a timer's SIGALRM, and a
+/// SIGUSR1 another process sends, end a wait when they arrive rather than at
+/// a later retry. A strict verify run must reach bitwise parity with INFO
+/// messages compared and print what Linux prints.
 #[test]
 fn run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_signal() {
     let _guard = hermit_run_guard();
@@ -30070,6 +30383,78 @@ fn run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_sig
          2 holder exits: parent took the lock, status 0x0\n\
          3 no SA_RESTART: child Interrupted system call, 1 alarm(s), status 0x0\n\
          4 SA_RESTART: child took the lock, 1 alarm(s), status 0x0\n\
+         5 holder killed by SIGTERM: waiter took the lock, holder status 0xf, waiter status 0x0\n\
+         6 holder killed by SIGKILL: waiter took the lock, holder status 0x9, waiter status 0x0\n\
+         7 SIGCHLD without SA_RESTART: waiter Interrupted system call, 1 SIGCHLD(s) \
+         code=CLD_EXITED status=5, holder status 0x9, waiter status 0x0\n\
+         8 SIGCHLD with SA_RESTART: waiter took the lock, 1 SIGCHLD(s) code=CLD_EXITED \
+         status=5, holder status 0x9, waiter status 0x0\n\
+         9 timer: waiter Interrupted system call, within 50 ms of the timer, holder status \
+         0x9, waiter status 0x0\n\
+         10 sent signal: waiter Interrupted system call, within 50 ms of the send, holder \
+         status 0x9, waiter status 0x0\n\
+         done\n"
+    );
+}
+
+/// tests/c/record_lock_deadlock.c: cycles of waiting record locks where
+/// Detcore serializes the guest's threads, decided as Linux's
+/// `posix_locks_deadlock` decides them (`Detcore::record_lock_deadlock_check`,
+/// `record_lock_waits`): in a two-process cycle the second request fails with
+/// EDEADLK and the first waiter takes its lock once the second lets its byte
+/// go; in a three-process ring only the request that closes the ring fails;
+/// and an OFD cycle is never checked, so the parent's wait goes on until a
+/// timer's SIGALRM, whose handler lacks SA_RESTART, ends it with EINTR. A
+/// strict verify run must reach bitwise parity with INFO messages compared
+/// and print what Linux prints.
+#[test]
+fn run_ptrace_a_cycle_of_waiting_record_locks_fails_with_edeadlk_as_on_linux() {
+    let _guard = hermit_run_guard();
+    let guest = record_lock_deadlock_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let lock_directory = directory.path().join("locks");
+    fs::create_dir_all(&lock_directory).expect("failed to create the lock directory");
+    let lock_directory_arg = lock_directory
+        .to_str()
+        .expect("lock directory path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+        lock_directory_arg,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+    assert_eq!(
+        stdout(&output),
+        "1 two-process cycle: parent Resource deadlock avoided, child took the lock, \
+         status 0x0\n\
+         2 three-process cycle: parent Resource deadlock avoided, first child took the lock, \
+         second child took the lock, status 0x0 0x0\n\
+         3 OFD cycle: parent Interrupted system call, 1 alarm(s), child took the lock, \
+         status 0x0\n\
          done\n"
     );
 }
@@ -30304,17 +30689,19 @@ fn guest_mount_and_user_namespaces_read_as_on_linux() {
     }
 }
 
-/// A host mount below one the caller's own mount covers is no input of the
-/// run. The outside, an `unshare -Urm` standing in for the host, mounts a
-/// tmpfs at `covered` with another at `covered/x`; the run covers `covered`
-/// with its own `--mount type=tmpfs,target=...`. While the guest waits, the
-/// outside unmounts `covered/x` and removes its directory, which detaches
-/// the guest namespace's copy of that mount (a removed mountpoint detaches
-/// its mounts in every namespace), as logind's removal of `/run/user/<uid>`
-/// at a logout does under `--mount type=tmpfs,target=/run`. The guest's
-/// next mount call follows the host's detach with a warning and the run
-/// finishes. Before the host's `covered` was left out of the guest's mount
-/// table, it was a mount the guest is shown, and the run stopped by name.
+/// A host mount below one the caller's own mount covers may vanish without
+/// stopping the run. The outside, an `unshare -Urm` standing in for the
+/// host, mounts a tmpfs at `covered` with another at `covered/x`; the run
+/// covers `covered` with its own `--mount type=tmpfs,target=...`. While the
+/// guest waits, the outside unmounts `covered/x` and removes its directory,
+/// which detaches the guest namespace's copy of that mount (a removed
+/// mountpoint detaches its mounts in every namespace), as logind's removal
+/// of `/run/user/<uid>` at a logout does under
+/// `--mount type=tmpfs,target=/run`. The host's `covered` stays in the
+/// guest's mount table under the caller's tmpfs, as Linux lists a covered
+/// mount. The vanished mount is neither shown nor an operand of the guest's
+/// next mount call, so Detcore's mount model follows the host's detach with
+/// a warning (its reconcile) and the run finishes.
 #[test]
 fn a_host_mount_below_a_callers_covering_mount_may_vanish() {
     let _guard = hermit_run_guard();
@@ -30368,18 +30755,17 @@ echo "exit=$?"
     );
 }
 
-/// The covered host mount stays out of the guest's mount table only while
-/// it is covered; a guest that removes the cover still meets the host's
-/// changes below it. The outside (an `unshare -Urm` standing in for the
-/// host) mounts a tmpfs at `covered` with another at `covered/x`; the run
-/// covers `covered` with its own tmpfs. The guest unmounts that tmpfs,
-/// exposing the host's `covered`, and waits; the outside unmounts
-/// `covered/x` and removes it; the guest then binds `covered`
-/// non-recursively, which Linux refuses while it holds a locked child and
-/// allows once it holds none. The result depends on the host's timing, so
-/// the run stops by name.
+/// A guest that removes a caller's covering tmpfs still meets the host's
+/// changes below the host mount it exposes. The outside (an `unshare -Urm`
+/// standing in for the host) mounts a tmpfs at `covered` with another at
+/// `covered/x`; the run covers `covered` with its own tmpfs. The guest
+/// unmounts that tmpfs, exposing the host's `covered`, and waits; the
+/// outside unmounts `covered/x` and removes it; the guest then binds
+/// `covered` non-recursively, which Linux refuses while it holds a locked
+/// child and allows once it holds none. The result depends on the host's
+/// timing, so the run stops by name.
 #[test]
-fn a_guest_that_uncovers_a_hidden_host_mount_still_stops_on_its_host_changes() {
+fn a_guest_that_uncovers_a_covered_host_mount_still_stops_on_its_host_changes() {
     let _guard = hermit_run_guard();
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let fixture = r#"
@@ -58284,7 +58670,7 @@ fn the_4505_signal_guests_get_past_their_handlers_under_record() {
     };
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    assert_eq!(metadata["version"], 0x1aa, "RECORD_VERSION moved");
+    assert_eq!(metadata["version"], 0x1b7, "RECORD_VERSION moved");
     metadata["version"] = serde_json::json!(0x17f);
     // Drop the current recorder's CPU profile fields, so the era check does not fire first.
     if let Some(document) = metadata.as_object_mut() {
@@ -70230,7 +70616,7 @@ fn copy_recording(from: &Path, to: &Path) {
 /// A genuine recording made at the current RECORD_VERSION replays bit
 /// for bit. The fixture under tests/fixtures/recordings is the same
 /// static leak-reporting CPUID probe as the pre-split fixture, recorded
-/// with the same recipe at 0x1aa (see its README), on the psABI
+/// with the same recipe at 0x1b7 (see its README), on the psABI
 /// x86-64-v2 table it binds by digest. Its guest prints a FIXED line
 /// for each of the seven bits that table hides and exits 1, so a replay
 /// on another table, or one that loses or reorders a recorded event,
@@ -70240,7 +70626,7 @@ fn copy_recording(from: &Path, to: &Path) {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn a_genuine_current_version_recording_replays_bit_for_bit() {
-    const ID: &str = "8c7a2e4565e34dd8af7eaf087de353bc";
+    const ID: &str = "8c53eceeefc64fd8ba9172e538b86d91";
     let recordings = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recordings");
     let expected =
         fs::read_to_string(recordings.join(format!("{ID}-expected-stdout.txt"))).unwrap();
@@ -70304,7 +70690,7 @@ fn a_genuine_pre_psabi_recording_is_refused_by_its_version() {
     let metadata_path = edited.data().join(ID).join("metadata.json");
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["version"] = 0x1aa.into();
+    metadata["version"] = 0x1b7.into();
     fs::write(&metadata_path, serde_json::to_string(&metadata).unwrap()).unwrap();
     let (status, stdout, stderr) = edited.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
     assert_ne!(status, Some(0), "{stderr}");
@@ -70322,7 +70708,7 @@ fn a_genuine_pre_psabi_recording_is_refused_by_its_version() {
     let metadata_path = forced.data().join(ID).join("metadata.json");
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["version"] = 0x1aa.into();
+    metadata["version"] = 0x1b7.into();
     let digest = detcore::virtual_cpuid_digest(&detcore::Config {
         cpu_profile: detcore_model::cpu_profile::CpuProfile::X86_64V2,
         ..Default::default()
@@ -70518,7 +70904,7 @@ fn the_checked_in_pre_psabi_recording_carries_no_host_environment() {
     // the current version, were made that way.
     for id in [
         "7a1b8833fde348c785270b61161d3a17",
-        "8c7a2e4565e34dd8af7eaf087de353bc",
+        "8c53eceeefc64fd8ba9172e538b86d91",
     ] {
         let metadata: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join(id).join("metadata.json")).unwrap())

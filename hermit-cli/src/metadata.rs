@@ -1047,7 +1047,19 @@ impl RecordVersion {
 // posix_spawn or a clone with CLONE_VFORK was followed by an exec,
 // would replay with another schedule. It is refused here, and so is
 // a 0x1a0 recording: the pre-psABI window closes.
-pub(crate) const RECORD_VERSION: RecordVersion = RecordVersion(0x1aa);
+// 0x1aa -> 0x1b7 (reserved for the nested-containers lane on minibeads
+// dh-gxmvo, comment dh-gxmvo-c97479595ba; land-time numbering applies):
+// where Detcore sequentializes the guest's threads, an fcntl F_SETLKW,
+// F_SETLKW64 or F_OFD_SETLKW that would wait no longer reaches the kernel
+// as one recorded call. It is recorded as nonblocking tries (F_SETLK,
+// F_SETLK64, F_OFD_SETLK) with virtual-clock sleeps between them, a try
+// is made only after the host teardown of every death the schedule fixed,
+// a signal pending for the waiter ends the wait, and each POSIX try that
+// would wait also records an F_GETLK for Linux's deadlock check
+// (`Detcore::wait_for_record_lock`). A recording made before, in which a
+// record lock waited, replays a different event stream. It is refused
+// here.
+pub(crate) const RECORD_VERSION: RecordVersion = RecordVersion(0x1b7);
 
 /// The last recording version whose `x86-64-v2` (named or absent)
 /// means the pre-psABI legacy table.
@@ -1076,7 +1088,7 @@ pub(crate) const LAST_PRE_PSABI_RECORD_VERSION: RecordVersion = RecordVersion(0x
 /// the version exists to prevent.
 ///
 /// RAISE THIS IN THE SAME COMMIT THAT RAISES RECORD_VERSION.
-const HIGHEST_SHIPPED_RECORD_VERSION: u32 = 0x1aa;
+const HIGHEST_SHIPPED_RECORD_VERSION: u32 = 0x1b7;
 
 const _: () = assert!(
     RECORD_VERSION.0 >= HIGHEST_SHIPPED_RECORD_VERSION,
@@ -1348,7 +1360,12 @@ impl Metadata {
         let mut command = Command::new(&self.exe);
         command.arg0(&self.arg0);
         command.args(&self.args);
-        // The recording's declared starting signal state, replayed.
+        // The replay's guest starts from its launcher's signal dispositions,
+        // not from whatever Hermit's own threads left in this process
+        // (`detcore::launcher_signals`), and then the recording's declared
+        // starting signal state is put in place over them, so the recording
+        // wins: the two callbacks run in the order they are added here.
+        detcore::launcher_signals::install(&mut command);
         if let Some(initial) = self.initial_signals {
             crate::guest_signals::start_with(&mut command, initial);
         }

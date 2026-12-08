@@ -17,11 +17,14 @@
  * child_tid/pidfd in the old array area. Restoring all 216 bytes after a
  * successful clone would erase valid kernel outputs and must fail this oracle.
  *
- * The fallback mode uses the same real capability distinction as the existing
- * chosen_guest_ids no-caps oracle: creating a new user/PID namespace with its
- * own set_tid [1] is allowed after dropping outer capabilities; adding an ID
- * in the existing outer PID namespace gets EPERM. No test-only product hook,
- * seccomp filter, or broad errno acceptance is involved.
+ * The fallback mode uses a real capability distinction: after the guest drops
+ * every capability, its own clone3 (no set_tid, no namespace flags) is still
+ * allowed, since a fork needs none, while Hermit's rewrite, which adds a
+ * set_tid with the chosen ID, needs CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE
+ * over the PID namespace and gets EPERM. No test-only product hook, seccomp
+ * filter, or broad errno acceptance is involved. (It used a new user and PID
+ * namespace with its own set_tid [1] until --no-namespace refused by name a
+ * clone that makes a namespace.)
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -161,10 +164,6 @@ int main(int argc, char** argv) {
       perror("capset");
       return 2;
     }
-    *(pid_t*)array = 1;
-    args->flags |= CLONE_NEWUSER | CLONE_NEWPID;
-    args->set_tid = (uint64_t)(uintptr_t)array;
-    args->set_tid_size = 1;
   }
 
   unsigned char expected[OLD_BYTES];
@@ -178,7 +177,6 @@ int main(int argc, char** argv) {
   }
   if (child == 0) {
     pid_t own_pid = getpid();
-    if (fallback && own_pid != 1) _exit(40);
     if (outputs) expect_word(expected, image, child_tid, own_pid);
     _exit(require_image(image, expected, "copied child") ? 41 : 0);
   }

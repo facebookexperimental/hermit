@@ -370,17 +370,25 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         plan: OtherNsPlan,
         result: &Result<i64, Error>,
+        declined: Option<&'static str>,
     ) -> Result<(), Error> {
         // Linux has implemented unshare since 2.6.16, so ENOSYS from the
         // performed call means the Linux provider beneath this backend does
         // not implement it: a named refusal, not a Linux answer
         // (docs/ARCHITECTURE.md principle 6), whatever the performed mask
         // asked, a mask of the flags that unshare no namespace included.
+        // A provider that declines the call for this task names why
+        // (`declined`, its typed refusal's diagnostic).
         if plan.performed != 0 && matches!(result, Err(Error::Errno(Errno::ENOSYS))) {
-            let reason = format!(
-                "unshare(flags={}): the Linux provider beneath this backend does not implement it (ENOSYS); named refusal, with --allow-unsupported-syscalls the guest receives ENOSYS",
-                crate::syscalls::namespace_refusal::clone_flag_names(plan.performed)
-            );
+            let flags = crate::syscalls::namespace_refusal::clone_flag_names(plan.performed);
+            let reason = match declined {
+                Some(diagnostic) => format!(
+                    "unshare(flags={flags}): the Linux provider declines unshare: {diagnostic} (named refusal; with --allow-unsupported-syscalls the guest receives ENOSYS)"
+                ),
+                None => format!(
+                    "unshare(flags={flags}): the Linux provider beneath this backend does not implement it (ENOSYS); named refusal, with --allow-unsupported-syscalls the guest receives ENOSYS"
+                ),
+            };
             return Err(self
                 .refuse_unshare_because(guest, Errno::ENOSYS, &reason)
                 .await);
@@ -714,7 +722,19 @@ impl<T: RecordOrReplay> Detcore<T> {
             );
             guest.inject(call).await.map_err(Error::from)
         };
-        self.commit_other_namespaces(guest, plan, &result).await?;
+        // A provider that carries unshare for other tasks but declines it for
+        // this one names why with a typed refusal, taken before another
+        // injection replaces it.
+        let declined = if matches!(result, Err(Error::Errno(Errno::ENOSYS))) {
+            guest
+                .take_unsupported_refusal()
+                .filter(|refusal| refusal.errno == Errno::ENOSYS)
+                .map(|refusal| refusal.diagnostic)
+        } else {
+            None
+        };
+        self.commit_other_namespaces(guest, plan, &result, declined)
+            .await?;
         result
     }
 

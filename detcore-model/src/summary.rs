@@ -270,6 +270,24 @@ impl fmt::Display for InitialSignals {
     }
 }
 
+/// A host mount the host detached during a run, which the guest-mount model
+/// followed as host input without stopping the run
+/// (`RunSummary::host_mounts_followed`). Its identities are host facts,
+/// kept outside the compared log, so that a later divergence can be
+/// attributed to host churn.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct FollowedHostMount {
+    /// The kernel's unique mount ID.
+    pub kernel_id: u64,
+    /// Its mount point, as the model held it.
+    pub mount_point: String,
+    /// Why no guest result could observe it: `covered` (no guest root
+    /// reaches its location) or `untouched-host-original` (a hidden host
+    /// mount no guest call copied, touched or was shown, which only the host
+    /// filesystem changes; lead-449 ruling on seat C finding 1, 2026-12-08).
+    pub reason: String,
+}
+
 /// The determinism losses of a run, as [`RunSummary::determinism_loss`]
 /// reports them.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -547,6 +565,13 @@ pub struct RunSummary {
     /// backend could not report it, and in older summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_signals: Option<InitialSignals>,
+
+    /// The host mounts the host detached during the run that the
+    /// guest-mount model followed as host input ([`FollowedHostMount`]):
+    /// L2 determinism is relative to an unchanging host filesystem for
+    /// them, as for every other host-file input. Empty when none was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_mounts_followed: Vec<FollowedHostMount>,
 
     /// Skid-overshoot events of the run's precise PMU timers: preemption
     /// points that took effect past the branch count they were programmed
@@ -991,6 +1016,7 @@ impl RunSummary {
             watch,
             stdio_changed: _,
             initial_signals,
+            host_mounts_followed,
             exclusive_rewrite_unmarked,
         } = self;
         if let Some(bound) = run_timeout_secs {
@@ -1012,6 +1038,15 @@ impl RunSummary {
             writeln!(
                 f,
                 "The guest started with signal state {initial} (a declared input)."
+            )?;
+        }
+        if !host_mounts_followed.is_empty() {
+            writeln!(
+                f,
+                "The host detached {} host mount(s) the guest never touched, followed as host \
+                 input (HERMIT_HOST_MOUNT_FOLLOWED): determinism holds relative to an unchanging \
+                 host filesystem for them.",
+                host_mounts_followed.len()
             )?;
         }
         if *guest_deadlock {

@@ -138,14 +138,45 @@ impl Scratch {
 
 /// Why the performer could not do its part: a failure of Detcore's own
 /// injected calls, never a guest result.
+#[derive(Debug)]
 enum PerformerFailure {
     /// The Linux provider beneath the backend answered `ENOSYS`: it does not
     /// implement this call (on KVM, LinuxEmu answers that for the mount
     /// family). Refused by name, never passed to the guest as Linux's
     /// answer and never called a divergence.
     Unimplemented(&'static str),
+    /// The Linux provider answered the injected call with an errno it names
+    /// as its own refusal (a typed refusal of that errno), not Linux's
+    /// answer: on KVM, a lookup that reaches procfs, which LinuxEmu does not
+    /// expose as a file system. The call, and the provider's diagnostic.
+    /// Refused by name, as `Unimplemented` is.
+    Declined(&'static str, &'static str),
     /// Any other failure of Detcore's own injected calls.
     Other(String),
+}
+
+/// An operand lookup's error `errno` from injected call `call`: Linux's
+/// resolution error, which the guest receives, unless the Linux provider
+/// names it as its own refusal with a typed refusal of that errno, taken
+/// before another injection replaces it; that is refused by name
+/// (`PerformerFailure::Declined`), never handed to the guest as Linux's
+/// answer. Keyed on the refusal, not on a backend.
+fn lookup_error<T, G, V>(
+    guest: &mut G,
+    call: &'static str,
+    errno: Errno,
+) -> Result<Result<V, Errno>, PerformerFailure>
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    match guest
+        .take_unsupported_refusal()
+        .filter(|refusal| refusal.errno == errno)
+    {
+        Some(refusal) => Err(PerformerFailure::Declined(call, refusal.diagnostic)),
+        None => Ok(Err(errno)),
+    }
 }
 
 /// The failure of injected call `call`: unimplemented on `ENOSYS`, else
@@ -163,6 +194,7 @@ impl PerformerFailure {
     fn before_perform(self) -> Transition {
         match self {
             Self::Unimplemented(call) => Transition::ProviderUnsupported(call),
+            Self::Declined(call, diagnostic) => Transition::ProviderDeclined(call, diagnostic),
             Self::Other(detail) => Transition::Refused(detail),
         }
     }
@@ -171,6 +203,7 @@ impl PerformerFailure {
     fn after_perform(self, what: &'static str) -> Transition {
         match self {
             Self::Unimplemented(call) => Transition::ProviderUnsupported(call),
+            Self::Declined(call, diagnostic) => Transition::ProviderDeclined(call, diagnostic),
             Self::Other(detail) => Transition::Diverged(what, detail),
         }
     }
@@ -566,7 +599,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             Ok(_) => {}
             Err(Errno::ENOSYS) => return Err(PerformerFailure::Unimplemented("statx")),
-            Err(errno) => return Ok(Err(errno)),
+            Err(errno) => return lookup_error(guest, "statx", errno),
         }
         let mut stx = [0_u8; 256];
         guest
@@ -634,7 +667,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             Ok(fd) => fd as usize,
             Err(Errno::ENOSYS) => return Err(PerformerFailure::Unimplemented("openat")),
-            Err(errno) => return Ok(Err(errno)),
+            Err(errno) => return lookup_error(guest, "openat", errno),
         };
         let result = if file_type == WireFileType::Directory {
             self.directory_path(guest, scratch, fd).await
@@ -1259,6 +1292,29 @@ impl<T: RecordOrReplay> Detcore<T> {
                     Transition::Guest(Err(Errno::new(errno).into()))
                 };
             }
+            MountReply::ConfirmRefusal { errno, reason } => {
+                // The model's errno rests on a lock it infers: the kernel's
+                // answer to the guest's own call decides. A refusing kernel
+                // changes nothing; any other answer is a stop by name.
+                let answer = guest.inject_with_retry(call).await;
+                if answer == Err(Errno::new(errno)) {
+                    crate::detlog!(
+                        "[mounts] {} refused by the model: {} (errno {}), as the kernel answers",
+                        op.describe(),
+                        reason,
+                        errno
+                    );
+                    return Transition::Guest(Err(Errno::new(errno).into()));
+                }
+                return Transition::Diverged(
+                    "decide",
+                    format!(
+                        "the model refused {} for a lock it infers ({reason}, errno {errno}), but \
+                         the kernel answered {answer:?}",
+                        op.describe()
+                    ),
+                );
+            }
             MountReply::Diverged { detail } => return Transition::Diverged("decide", detail),
             other => return Transition::Diverged("decide", format!("{other:?}")),
         }
@@ -1459,7 +1515,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             Ok(_) => {}
             Err(Errno::ENOSYS) => return Err(PerformerFailure::Unimplemented("statx")),
-            Err(errno) => return Ok(Err(errno)),
+            Err(errno) => return lookup_error(guest, "statx", errno),
         }
         let mut stx = [0_u8; 256];
         guest
@@ -2850,7 +2906,8 @@ impl<T: RecordOrReplay> Detcore<T> {
                 &[],
             )
             .await;
-        self.commit_other_namespaces(guest, plan, &result).await?;
+        self.commit_other_namespaces(guest, plan, &result, None)
+            .await?;
         result
     }
 }
@@ -3170,7 +3227,9 @@ mod tests {
     /// A thread whose injected calls answer from a script, for the rename
     /// steps of `rename_overlay_temp_names`: `getdents64` lists `listing`
     /// once (into the guest's buffer, which is this process's memory), the
-    /// run's sequence answers `numbers`, and `renameat2` fails with `rename`.
+    /// run's sequence answers `numbers`, and `renameat2` fails with `rename`;
+    /// and for an operand's identification, `statx` fails with `statx`, with
+    /// the provider's typed refusal `refusal`.
     struct RenameGuest {
         config: crate::Config,
         thread: crate::ThreadState<()>,
@@ -3178,6 +3237,8 @@ mod tests {
         numbers: Vec<u64>,
         rename: Errno,
         renames: std::sync::Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+        statx: Errno,
+        refusal: Option<reverie::UnsupportedRefusal>,
     }
 
     #[reverie::tool]
@@ -3269,6 +3330,7 @@ mod tests {
                         .push((name(args.arg1), name(args.arg3)));
                     Err(self.rename)
                 }
+                Sysno::statx => Err(self.statx),
                 other => panic!("an unexpected injection: {other:?}"),
             }
         }
@@ -3300,6 +3362,68 @@ mod tests {
         fn read_clock(&mut self) -> Result<u64, Error> {
             panic!("no clock")
         }
+        fn take_unsupported_refusal(&mut self) -> Option<reverie::UnsupportedRefusal> {
+            self.refusal.take()
+        }
+    }
+
+    /// An operand lookup the Linux provider answers with an errno it names
+    /// as its own refusal (a typed refusal of that errno, as KVM's LinuxEmu
+    /// gives for a lookup that reaches procfs) is refused by name with the
+    /// provider's diagnostic; the same errno with no refusal, or with a
+    /// refusal of another errno, is Linux's answer, which the guest receives.
+    #[test]
+    fn an_operand_lookup_the_provider_declines_is_refused_by_name() {
+        let config = crate::Config::default();
+        let tool: Detcore<crate::record_or_replay::NoopTool> =
+            <Detcore<crate::record_or_replay::NoopTool> as reverie::Tool>::new(
+                reverie::Pid::from_raw(4343),
+                &config,
+            );
+        let refusal = |errno| {
+            reverie::UnsupportedRefusal::new(
+                reverie::UnsupportedOperation::Procfs,
+                errno,
+                "the provider's diagnostic",
+            )
+        };
+        for (refusal, declined) in [
+            (Some(refusal(Errno::EACCES)), true),
+            (None, false),
+            (Some(refusal(Errno::ENOSYS)), false),
+        ] {
+            let mut thread =
+                crate::ThreadState::new(detcore_model::pid::DetPid::from_raw(4343), &config, ());
+            thread.detpid = Some(detcore_model::pid::DetPid::from_raw(4343));
+            let mut guest = RenameGuest {
+                config: config.clone(),
+                thread,
+                listing: std::sync::Mutex::new(None),
+                numbers: Vec::new(),
+                rename: Errno::EIO,
+                renames: std::sync::Mutex::new(Vec::new()),
+                statx: Errno::EACCES,
+                refusal,
+            };
+            let memory = vec![0_u8; SCRATCH_LEN];
+            let scratch = Scratch {
+                base: memory.as_ptr() as usize,
+            };
+            let path = b"/proc\0";
+            let result = futures::executor::block_on(tool.identify(
+                &mut guest,
+                &scratch,
+                path.as_ptr() as usize,
+                true,
+            ));
+            match (result, declined) {
+                (Err(PerformerFailure::Declined(call, diagnostic)), true) => {
+                    assert_eq!((call, diagnostic), ("statx", "the provider's diagnostic"));
+                }
+                (Ok(Err(Errno::EACCES)), false) => {}
+                (other, _) => panic!("declined={declined}: {other:?}"),
+            }
+        }
     }
 
     /// A rename of a released overlay's temporary file that fails (fault
@@ -3325,6 +3449,8 @@ mod tests {
             numbers: vec![0x8000_0000],
             rename: Errno::EIO,
             renames: std::sync::Mutex::new(Vec::new()),
+            statx: Errno::EIO,
+            refusal: None,
         };
         let tool: Detcore<crate::record_or_replay::NoopTool> =
             <Detcore<crate::record_or_replay::NoopTool> as reverie::Tool>::new(

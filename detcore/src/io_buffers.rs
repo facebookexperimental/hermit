@@ -76,11 +76,13 @@ pub struct BufferExtent {
 
 /// Bind successful RNG output to the very array the synchronous handler used.
 /// The return count, not the declared capacity, bounds each observed extent.
+/// The imported array holds at most `UIO_MAXIOV` entries, so this is a small
+/// allocation like any other, and nothing here can fail the call.
 pub(crate) fn rng_readv_extents(
     iovecs: &[crate::iovecs::ImportedIovec],
     written: usize,
-) -> Result<Vec<BufferExtent>, Error> {
-    let mut output = rng_observation_vec(iovecs.len(), "imported geometry")?;
+) -> Vec<BufferExtent> {
+    let mut output = Vec::with_capacity(iovecs.len());
     let mut remaining = written;
     for iov in iovecs {
         let take = remaining.min(iov.len);
@@ -92,20 +94,20 @@ pub(crate) fn rng_readv_extents(
             });
         }
     }
-    Ok(output)
+    output
 }
 
-/// RNG observation happens after output and any shared-cursor commit. A
-/// recoverable reservation failure must stop the tool, not become guest errno.
-/// This does not promise to catch physical OOM or other logging allocations.
-fn rng_observation_vec<T>(capacity: usize, purpose: &str) -> Result<Vec<T>, Error> {
-    let mut output = Vec::new();
-    output.try_reserve_exact(capacity).map_err(|error| {
-        Error::Tool(anyhow::anyhow!(
-            "RNG vector observation after output commit: cannot reserve {purpose}: {error}"
-        ))
-    })?;
-    Ok(output)
+/// A zeroed buffer for the `size` bytes an observer reads back, reserved
+/// without aborting: one call can move gigabytes, and an observation, which
+/// runs only while its records are read, must never end a run that the same
+/// run without logging would continue. `None` when the reservation fails; the
+/// observer then records the extent as unobserved. This does not promise to
+/// catch physical OOM, or other logging allocations.
+fn observation_payload(size: usize) -> Option<Vec<u8>> {
+    let mut payload = Vec::new();
+    payload.try_reserve_exact(size).ok()?;
+    payload.resize(size, 0);
+    Some(payload)
 }
 
 fn observed_extents(
@@ -118,7 +120,7 @@ fn observed_extents(
         if ret <= 0 {
             return Ok(Vec::new());
         }
-        let mut observed = rng_observation_vec(output.len(), "observed geometry")?;
+        let mut observed = Vec::with_capacity(output.len());
         let mut remaining = ret as u64;
         for extent in output {
             let take = remaining.min(extent.len);
@@ -710,34 +712,37 @@ fn direction(call: &Syscall) -> Direction {
 const CHUNK_CAP: usize = 8;
 const CHUNK_MIN: usize = 256;
 
+/// The digests of the `len` bytes at `addr`, or why they could not be taken:
+/// the reason an `unobserved` record gives. `rng_output` marks output Detcore
+/// wrote itself, which is read back whole; other calls' `getdents64` records
+/// may end in padding the guest cannot read (`read_extent_into`).
 fn extent_digests<G, T>(
     guest: &mut G,
     addr: u64,
     len: u64,
     rng_output: bool,
     records: bool,
-) -> Result<(Digest, usize, Vec<String>, usize), Error>
+) -> Result<(Digest, usize, Vec<String>, usize), &'static str>
 where
     G: Guest<T>,
     T: Tool,
 {
-    let (buf, unread) = if rng_output {
-        // RNG output was written by Detcore itself after the output commit:
-        // reserving the payload and reading it back are both fatal, with no
-        // substitute digest (see `rng_observation_vec`). The read back is
-        // `read_written`, as in `read_extent`, so a destination that ends just
-        // before an unmapped page, or is write-only, is still read; only when
-        // no method can read it is the failure fatal.
-        let size = len as usize;
-        let mut buf = rng_observation_vec(size, "digest payload")?;
-        buf.resize(size, 0u8);
-        if size > 0 {
-            let start = AddrMut::<u8>::from_raw(addr as usize).ok_or(Errno::EFAULT)?;
-            read_written(&guest.memory(), start, buf.as_mut_slice())?;
+    let mut buf = observation_payload(len as usize).ok_or("payload-unreservable")?;
+    let unread = if rng_output {
+        // The read back is `read_written`, as in `read_extent_into`, so a
+        // destination that ends just before an unmapped page, or is
+        // write-only, is still read.
+        if buf.is_empty() {
+            0
+        } else {
+            let start = AddrMut::<u8>::from_raw(addr as usize).ok_or("buffer-unreadable")?;
+            read_written(&guest.memory(), start, buf.as_mut_slice())
+                .map_err(|_| "buffer-unreadable")?;
+            0
         }
-        (buf, 0)
     } else {
-        read_extent(&guest.memory(), addr, len, records)?
+        read_extent_into(&guest.memory(), addr, &mut buf, records)
+            .map_err(|_| "buffer-unreadable")?
     };
     let whole = Digest::new(buf.as_slice());
     let (chunk, chunks) = chunk_digests(buf.as_slice());
@@ -745,42 +750,53 @@ where
 }
 
 /// Read the `len` bytes at `addr` that a completed syscall moved, and return
-/// them with how many bytes at their end were not read.
-///
-/// An extent that the guest cannot read is an error, which replaces the
-/// syscall's result. The one exception is `getdents64` records, when
-/// `records` is set: Linux does not write the padding after the last
-/// record's name, which may lie in a page the guest cannot access. When every
-/// byte before that padding can be read, the padding the guest cannot read is
-/// hashed as zeros, and how long it is is reported. Which pages can be read
-/// follows the guest's page protection, so it is the same in every run.
+/// them with how many bytes at their end were not read (`read_extent_into`).
+#[cfg(test)]
 fn read_extent<M: MemoryAccess>(
     memory: &M,
     addr: u64,
     len: u64,
     records: bool,
 ) -> Result<(Vec<u8>, usize), Error> {
-    let size = len as usize;
-    let mut buf = vec![0u8; size];
+    let mut buf = vec![0u8; len as usize];
+    let unread = read_extent_into(memory, addr, &mut buf, records)?;
+    Ok((buf, unread))
+}
+
+/// Fill `buf` with the bytes at `addr` that a completed syscall moved, and
+/// return how many bytes at its end were not read.
+///
+/// An extent that the guest cannot read is an error, which the observer
+/// records as unobserved; the syscall keeps its result, as it does when
+/// nothing observes it. The one exception is `getdents64` records, when
+/// `records` is set: Linux does not write the padding after the last
+/// record's name, which may lie in a page the guest cannot access. When every
+/// byte before that padding can be read, the padding the guest cannot read is
+/// hashed as zeros, and how long it is is reported. Which pages can be read
+/// follows the guest's page protection, so it is the same in every run.
+fn read_extent_into<M: MemoryAccess>(
+    memory: &M,
+    addr: u64,
+    buf: &mut [u8],
+    records: bool,
+) -> Result<usize, Error> {
+    let size = buf.len();
     if size == 0 {
-        return Ok((buf, 0));
+        return Ok(0);
     }
     let start = AddrMut::<u8>::from_raw(addr as usize).ok_or(Errno::EFAULT)?;
-    let Err(error) = read_written(memory, start, buf.as_mut_slice()) else {
-        return Ok((buf, 0));
+    let Err(error) = read_written(memory, start, buf) else {
+        return Ok(0);
     };
     if !records {
         return Err(error.into());
     }
-    let readable = crate::syscalls::read_guest_prefix(memory, start, &mut buf)?;
+    let readable = crate::syscalls::read_guest_prefix(memory, start, buf)?;
     // Zeroes what was not read, and checks that it is only that padding.
-    if DirentFormat::Dirent64
-        .parse_written(&mut buf, readable)
-        .is_err()
-    {
+    if DirentFormat::Dirent64.parse_written(buf, readable).is_err() {
         return Err(error.into());
     }
-    Ok((buf, size - readable))
+    Ok(size - readable)
 }
 
 /// Read the bytes a completed syscall wrote at `start`, filling all of `buf`,
@@ -889,8 +905,7 @@ pub(crate) fn detlog_io_buffers<G, T>(
     ret: i64,
     dettid: DetTid,
     rng_output: Option<&[BufferExtent]>,
-) -> Result<(), Error>
-where
+) where
     G: Guest<T>,
     T: Tool,
 {
@@ -899,6 +914,12 @@ where
 
 /// Locations come from complete captured metadata; payload always comes from
 /// actual post-call guest memory. RNG's committed geometry takes precedence.
+///
+/// NOTHING HERE CAN CHANGE THE CALL'S RESULT. This runs only while its records
+/// are read, so anything it decided would differ between a run that logs and
+/// one that does not. Geometry or bytes it cannot read, or a payload it cannot
+/// reserve, become an explicit, compared `unobserved` record, and the guest
+/// keeps the kernel's result -- for RNG output Detcore wrote itself too.
 pub(crate) fn detlog_io_buffers_with_entry_geometry<G, T>(
     guest: &mut G,
     call: &Syscall,
@@ -906,13 +927,12 @@ pub(crate) fn detlog_io_buffers_with_entry_geometry<G, T>(
     dettid: DetTid,
     rng_output: Option<&[BufferExtent]>,
     entry_geometry: Option<&[(usize, usize)]>,
-) -> Result<(), Error>
-where
+) where
     G: Guest<T>,
     T: Tool,
 {
     if !observed() {
-        return Ok(());
+        return;
     }
     let dir = direction(call).as_str();
     let name = call.name();
@@ -938,9 +958,9 @@ where
     // Prefer complete actual-attempt geometry to re-reading a recvmsg header
     // that the output may overwrite. With no certificate, keep the existing
     // post-call observation. Failed geometry/payload reads and incomplete
-    // coverage remain explicit compared `unobserved` entries. A readable
-    // aliased payload can be hashed without writing metadata over it. The
-    // guest keeps the kernel's result; other calls retain their error policy.
+    // coverage are explicit compared `unobserved` entries, for every call. A
+    // readable aliased payload can be hashed without writing metadata over
+    // it. The guest keeps the kernel's result.
     let unobserved = |reason: String| {
         crate::detlog!(
             "[iobuf][dtid {}] {} {} fd={} unobserved ret={} reason={}",
@@ -976,9 +996,12 @@ where
             Ok(extents) => extents,
             Err(_) if receive.is_some() => {
                 unobserved("header-or-iovec-unreadable".to_string());
-                return Ok(());
+                return;
             }
-            Err(error) => return Err(error),
+            Err(_) => {
+                unobserved("geometry-unreadable".to_string());
+                return;
+            }
         }
     };
     // Without MSG_TRUNC, Linux returns at most what the iovec it imported
@@ -1001,23 +1024,13 @@ where
             rng_output.is_some(),
             records,
         );
-        if digests.is_err() && receive.is_some() {
-            unobserved(format!(
-                "buffer-unreadable at={:#x}+{}",
-                extent.addr, extent.len
-            ));
-            return Ok(());
-        }
-        let (whole, chunk, chunks, unread) = digests.map_err(|error| {
-            if rng_output.is_some() {
-                Error::Tool(anyhow::Error::new(error).context(format!(
-                    "RNG vector observation after output commit: digest read at {:#x}+{}",
-                    extent.addr, extent.len
-                )))
-            } else {
-                error
+        let (whole, chunk, chunks, unread) = match digests {
+            Ok(digests) => digests,
+            Err(reason) => {
+                unobserved(format!("{reason} at={:#x}+{}", extent.addr, extent.len));
+                return;
             }
-        })?;
+        };
         let located = if chunks.is_empty() {
             String::new()
         } else {
@@ -1045,7 +1058,6 @@ where
     if short {
         unobserved(format!("iovec-short covered={covered}"));
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1369,6 +1381,9 @@ mod event_tests {
         /// Each `GlobalRequest::UnshareNamespaces` (flags, `unshares_fs`,
         /// `owner_may_differ`): the namespaces a performed unshare records.
         namespace_records: Mutex<Vec<(u64, bool, bool)>>,
+        /// The record-lock changes that arrived
+        /// (`GlobalRequest::RecordLockWait`, `record_lock_waits`).
+        record_lock_waits: Mutex<Vec<crate::record_lock_waits::RecordLockWaitOp>>,
     }
 
     impl EventGuest {
@@ -1553,6 +1568,10 @@ mod event_tests {
                         crate::scheduler::other_namespaces::NamespaceKind::Uts,
                         1,
                     )])
+                }
+                GlobalRequest::RecordLockWait(op) => {
+                    self.record_lock_waits.lock().unwrap().push(op);
+                    GlobalResponse::RecordLockWait(crate::record_lock_waits::Verdict::Noted)
                 }
                 request => panic!("unexpected readv event RPC: {request:?}"),
             };
@@ -1903,6 +1922,7 @@ mod event_tests {
             close_range_injections: None,
             flock_close_refusal: None,
             flock_close_checks: Mutex::new(0),
+            record_lock_waits: Mutex::new(Vec::new()),
         };
         (tool, guest)
     }
@@ -2083,6 +2103,16 @@ mod event_tests {
             } else {
                 assert_eq!(guest.thread.process_files, old_process_files, "{caller:?}");
             }
+            // A successful unshare of the descriptor table can release the
+            // caller's record locks (the old table's last reference closes
+            // its files), so the waiting record locks it blocks are stale.
+            assert_eq!(
+                *guest.record_lock_waits.lock().unwrap(),
+                [crate::record_lock_waits::RecordLockWaitOp::Activity {
+                    thread: guest.thread.dettid
+                }],
+                "{caller:?}"
+            );
             if shared {
                 let table = guest.thread.file_metadata.lock().unwrap();
                 assert_ne!(table.files_id, old_table, "a new incarnation");
@@ -3736,77 +3766,103 @@ mod event_tests {
         }
     }
 
-    /// An ordinary readv whose observation fails after the call returns that
-    /// errno to the guest as the call's final result, so a posthook anchor on
-    /// the call fires, as it does for the same readv observed successfully
-    /// (the Codex review of https://github.com/rrnewton/hermit/pull/4048).
-    /// Both observers are covered: the I/O-buffer digest, and the memory-map
-    /// digest (`--detlog-stack`) that runs before it. Only a terminal tool
-    /// failure publishes nothing
-    /// (`rng_readv_event_digest_failure_is_terminal_after_bytes_and_cursor_commit`).
+    /// Whether an observer runs depends on logging, so nothing it finds may
+    /// change the call. A readv whose observation cannot read its bytes back
+    /// returns what the same readv returns unobserved, fires a posthook anchor
+    /// on the call as a success does, and leaves an explicit record of what it
+    /// could not read. Before, the observer's errno became the call's result:
+    /// the guest saw EFAULT with logging on and 4 bytes with it off. Both
+    /// observers are covered: the I/O-buffer digest (an `unobserved` record),
+    /// and the memory-map digest (`--detlog-stack`, an `unreadable` record)
+    /// that runs before it. Each case runs with the records collected and
+    /// without, and the two must agree.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_posthook_anchor_fires_on_an_observer_errno_like_a_success() {
-        for (fault, memory_maps) in [
-            (None, false),
-            (Some(Errno::EFAULT), false),
-            (None, true),
-            (Some(Errno::EFAULT), true),
-        ] {
-            // The observers run only while their INFO records are collected.
-            let logs = BufferLog::default();
-            let _subscriber = tracing::subscriber::set_default(logs.clone());
-            let (parked_tx, parked_rx) = oneshot::channel();
-            let (resume_tx, resume_rx) = oneshot::channel();
-            let (mut tool, mut guest) = event_guest(FdType::Pipe, Some((parked_tx, resume_rx)));
-            guest.config.happens_before = Some(posthook_program(&guest, "readv"));
-            if memory_maps {
-                // The stack region is FIRST_DEST..+8, the readv's destination.
-                guest.config.detlog_stack = true;
-                guest.config.detlog_io_buffers = false;
-                guest.report_memory_regions = true;
-                tool.cfg = guest.config.clone();
+    async fn an_observer_failure_changes_neither_the_result_nor_the_posthook() {
+        for memory_maps in [false, true] {
+            for fault in [None, Some(Errno::EFAULT)] {
+                for logging in [true, false] {
+                    let case =
+                        format!("fault {fault:?}, memory maps {memory_maps}, logging {logging}");
+                    let tag = if memory_maps { "[memory]" } else { "[iobuf]" };
+                    let logs = BufferLog(BufferLog::default().0, tag);
+                    let _subscriber =
+                        logging.then(|| tracing::subscriber::set_default(logs.clone()));
+                    let (parked_tx, parked_rx) = oneshot::channel();
+                    let (resume_tx, resume_rx) = oneshot::channel();
+                    let (mut tool, mut guest) =
+                        event_guest(FdType::Pipe, Some((parked_tx, resume_rx)));
+                    guest.config.happens_before = Some(posthook_program(&guest, "readv"));
+                    if memory_maps {
+                        // The stack region is FIRST_DEST..+8, the readv's destination.
+                        guest.config.detlog_stack = true;
+                        guest.config.detlog_io_buffers = false;
+                        guest.report_memory_regions = true;
+                        tool.cfg = guest.config.clone();
+                    }
+                    let memory = guest.memory.clone();
+                    memory.put_iovec(0, FIRST_DEST, 8);
+                    if let Some(fault) = fault {
+                        let mut reads = memory.1.lock().unwrap();
+                        reads.digest_error = Some(fault);
+                        reads.exact_error = Some(fault);
+                    }
+                    let event = tool.handle_syscall_event(&mut guest, readv(1));
+                    let resume = async {
+                        parked_rx.await.unwrap();
+                        resume_tx.send(()).unwrap();
+                    };
+                    let (result, ()) =
+                        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                            tokio::join!(event, resume)
+                        })
+                        .await
+                        .expect("readv did not cross its retry resource wait");
+                    assert_eq!(result.unwrap(), 4, "{case}");
+                    assert_eq!(
+                        memory.bytes(FIRST_DEST, 4).as_slice(),
+                        PIPE_BYTES.as_slice(),
+                        "{case}"
+                    );
+                    if logging {
+                        assert!(
+                            !memory.1.lock().unwrap().observer_reads.is_empty(),
+                            "{case}: the observer never ran"
+                        );
+                    }
+                    assert_eq!(
+                        *guest.hb_requests.lock().unwrap(),
+                        [ResourceID::HappensBeforeSyscallCheckpoint {
+                            count: 1,
+                            anchors: vec!["p".to_owned()],
+                        }],
+                        "{case}"
+                    );
+                    let messages = logs.0.lock().unwrap().clone();
+                    match (logging, fault, memory_maps) {
+                        (false, _, _) => assert!(messages.is_empty(), "{case}: {messages:?}"),
+                        (true, None, _) => assert_eq!(messages.len(), 1, "{case}: {messages:?}"),
+                        (true, Some(_), false) => {
+                            assert_eq!(messages.len(), 1, "{case}: {messages:?}");
+                            assert_unobserved_call(
+                                &messages[0],
+                                "readv",
+                                4,
+                                &format!("buffer-unreadable at={FIRST_DEST:#x}+4"),
+                            );
+                        }
+                        (true, Some(_), true) => {
+                            assert_eq!(messages.len(), 1, "{case}: {messages:?}");
+                            assert!(
+                                messages[0].contains(&format!(
+                                    "[memory][dtid 1] Stack {FIRST_DEST:#x}-{:#x}->unreadable (",
+                                    FIRST_DEST + 8
+                                )),
+                                "{case}: {messages:?}"
+                            );
+                        }
+                    }
+                }
             }
-            let memory = guest.memory.clone();
-            memory.put_iovec(0, FIRST_DEST, 8);
-            if let Some(fault) = fault {
-                let mut reads = memory.1.lock().unwrap();
-                reads.digest_error = Some(fault);
-                reads.exact_error = Some(fault);
-            }
-            let event = tool.handle_syscall_event(&mut guest, readv(1));
-            let resume = async {
-                parked_rx.await.unwrap();
-                resume_tx.send(()).unwrap();
-            };
-            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                tokio::join!(event, resume)
-            })
-            .await
-            .expect("readv did not cross its retry resource wait");
-            let case = format!("fault {fault:?}, memory maps {memory_maps}");
-            match fault {
-                None => assert_eq!(result.unwrap(), 4, "{case}"),
-                Some(fault) => assert!(
-                    matches!(result, Err(Error::Errno(error)) if error == fault),
-                    "{case}: {result:?}"
-                ),
-            }
-            assert_eq!(
-                memory.bytes(FIRST_DEST, 4).as_slice(),
-                PIPE_BYTES.as_slice()
-            );
-            assert!(
-                !memory.1.lock().unwrap().observer_reads.is_empty(),
-                "{case}: the observer never ran"
-            );
-            assert_eq!(
-                *guest.hb_requests.lock().unwrap(),
-                [ResourceID::HappensBeforeSyscallCheckpoint {
-                    count: 1,
-                    anchors: vec!["p".to_owned()],
-                }],
-                "{case}"
-            );
         }
     }
 
@@ -3858,15 +3914,19 @@ mod event_tests {
         }
     }
 
+    /// A digest of RNG output that cannot be read back is recorded as
+    /// unobserved after the bytes and the cursor are committed, and the guest
+    /// keeps the call's count, as it does when nothing observes the call.
+    /// Before, the failure ended the run, but only while the records were
+    /// read, so logging decided whether the run continued.
     #[tokio::test(flavor = "current_thread")]
-    async fn rng_readv_event_digest_failure_is_terminal_after_bytes_and_cursor_commit() {
+    async fn rng_readv_event_digest_failure_is_unobserved_after_bytes_and_cursor_commit() {
         for (name, call, advances) in rng_vector_calls(2) {
             for fault in [Errno::EFAULT, Errno::EIO] {
                 let logs = BufferLog::default();
                 let _subscriber = tracing::subscriber::set_default(logs.clone());
                 let (tool, mut guest) = event_guest(FdType::Rng, None);
-                // A posthook anchor on the call must not fire: the result the
-                // guest would get is replaced by the terminal observer error
+                // A posthook anchor on the call fires, as for a success
                 // (https://github.com/rrnewton/hermit/issues/3929).
                 guest.config.happens_before = Some(posthook_program(&guest, name));
                 let memory = guest.memory.clone();
@@ -3879,17 +3939,7 @@ mod event_tests {
                 }
 
                 let result = tool.handle_syscall_event(&mut guest, call).await;
-                let Err(Error::Tool(error)) = result else {
-                    panic!("completed RNG readv digest failure became guest result: {result:?}");
-                };
-                assert!(
-                    error
-                        .to_string()
-                        .contains("RNG vector observation after output commit")
-                );
-                assert!(error.chain().any(|cause| {
-                matches!(cause.downcast_ref::<Error>(), Some(Error::Errno(error)) if *error == fault)
-            }));
+                assert_eq!(result.unwrap(), 8, "{name}, {fault:?}");
                 let expected = if advances {
                     [175, 102, 200, 166, 218, 176, 40, 143]
                 } else {
@@ -3918,11 +3968,21 @@ mod event_tests {
                 );
                 assert_eq!(reads.exact_reads, [(FIRST_DEST, 5)]);
                 let messages = logs.0.lock().unwrap();
-                assert_eq!(messages.len(), 1);
+                assert_eq!(messages.len(), 2, "{messages:?}");
                 assert_named_extent(&messages[0], name, RETRY_DEST, &expected[..3]);
-                assert!(
-                    guest.hb_requests.lock().unwrap().is_empty(),
-                    "{name}: a posthook anchor fired on a terminal observer failure"
+                assert_unobserved_call(
+                    &messages[1],
+                    name,
+                    8,
+                    &format!("buffer-unreadable at={FIRST_DEST:#x}+5"),
+                );
+                assert_eq!(
+                    *guest.hb_requests.lock().unwrap(),
+                    [ResourceID::HappensBeforeSyscallCheckpoint {
+                        count: 1,
+                        anchors: vec!["p".to_owned()],
+                    }],
+                    "{name}: an unobserved digest must not hold back the posthook anchor"
                 );
             }
         }
@@ -3933,9 +3993,9 @@ mod event_tests {
     /// committed must not depend on whether INFO is enabled for the handler's
     /// module. With only this module's records enabled, the observer still
     /// hashes the committed extents rather than re-reading the iovec array
-    /// the output overwrote, and a failed digest read still ends the tool
-    /// rather than reaching the guest as an errno after its bytes and cursor
-    /// were committed.
+    /// the output overwrote, and a failed digest read is still recorded as
+    /// unobserved rather than reaching the guest as an errno after its bytes
+    /// and cursor were committed.
     #[tokio::test(flavor = "current_thread")]
     async fn rng_readv_event_observer_needs_only_its_own_target() {
         let observer_only = |logs: &BufferLog| {
@@ -3979,17 +4039,7 @@ mod event_tests {
                     reads.exact_error = Some(fault);
                 }
                 let result = tool.handle_syscall_event(&mut guest, call).await;
-                let Err(Error::Tool(error)) = result else {
-                    panic!(
-                        "completed RNG readv digest failure became guest result: {result:?} ({name}, {fault:?})"
-                    );
-                };
-                assert!(
-                    error
-                        .to_string()
-                        .contains("RNG vector observation after output commit"),
-                    "{name}: {error:#}"
-                );
+                assert_eq!(result.unwrap(), 8, "{name}, {fault:?}");
                 assert_eq!(
                     guest
                         .thread
@@ -3998,7 +4048,14 @@ mod event_tests {
                     if advances { 8 } else { 0 },
                     "{name}"
                 );
-                assert_eq!(logs.0.lock().unwrap().len(), 1, "{name}");
+                let messages = logs.0.lock().unwrap();
+                assert_eq!(messages.len(), 2, "{name}: {messages:?}");
+                assert_unobserved_call(
+                    &messages[1],
+                    name,
+                    8,
+                    &format!("buffer-unreadable at={FIRST_DEST:#x}+5"),
+                );
             }
         }
     }
@@ -4312,13 +4369,17 @@ mod event_tests {
             .into()
     }
 
-    fn digest(guest: &mut EventGuest, call: &Syscall, ret: i64) -> Result<(), Error> {
+    fn digest(guest: &mut EventGuest, call: &Syscall, ret: i64) {
         detlog_io_buffers::<EventGuest, Detcore>(guest, call, ret, DetTid::from_raw(1), None)
     }
 
     fn assert_unobserved(message: &str, ret: i64, reason: &str) {
+        assert_unobserved_call(message, "recvmsg", ret, reason);
+    }
+
+    fn assert_unobserved_call(message: &str, name: &str, ret: i64, reason: &str) {
         let expected =
-            format!("[iobuf][dtid 1] recvmsg in fd={FD} unobserved ret={ret} reason={reason}");
+            format!("[iobuf][dtid 1] {name} in fd={FD} unobserved ret={ret} reason={reason}");
         assert!(
             message.contains(&expected),
             "expected {expected}, got {message}"
@@ -4376,7 +4437,7 @@ mod event_tests {
                 AddrMut::from_raw(FIRST_DEST).unwrap(),
             )))
             .into();
-        digest(&mut guest, &call, 0).unwrap();
+        digest(&mut guest, &call, 0);
         let messages = logs.0.lock().unwrap();
         assert_eq!(messages.len(), 1, "{messages:?}");
         let expected = " mask=0x7ff dev=0x1234 ino=1001 mode=0o100640 nlink=3 uid=11 gid=22 \
@@ -4433,7 +4494,7 @@ mod event_tests {
                 AddrMut::from_raw(FIRST_DEST).unwrap(),
             )))
             .into();
-        digest(&mut guest, &call, 0).unwrap();
+        digest(&mut guest, &call, 0);
         let messages = logs.0.lock().unwrap();
         assert_eq!(messages.len(), 1, "{messages:?}");
         let dev = libc::makedev(0x12, 0x34);
@@ -4478,7 +4539,7 @@ mod event_tests {
             stat.st_mode = libc::S_IFDIR | 0o755;
             stat.st_size = 4096;
             let bytes = put_stat(&guest.memory, &stat);
-            digest(&mut guest, &call, 0).unwrap();
+            digest(&mut guest, &call, 0);
             let messages = logs.0.lock().unwrap();
             assert_eq!(messages.len(), 1, "{messages:?}");
             let expected = format!(
@@ -4573,8 +4634,8 @@ mod event_tests {
             .with_fd(FD)
             .with_stat(stat_ptr())
             .into();
-        digest(&mut guest, &fstat, 0).unwrap();
-        digest(&mut guest, &fstat, -9).unwrap();
+        digest(&mut guest, &fstat, 0);
+        digest(&mut guest, &fstat, -9);
         let messages = logs.0.lock().unwrap();
         assert_eq!(messages.len(), 1, "{messages:?}");
         assert!(
@@ -4680,7 +4741,7 @@ mod event_tests {
         let (_tool, mut guest) = event_guest(FdType::Socket, None);
         let memory = guest.memory.clone();
         let call = recvmsg_with_iov(&memory, UNMAPPED, 1, 0);
-        digest(&mut guest, &call, 4).unwrap();
+        digest(&mut guest, &call, 4);
         let messages = logs.0.lock().unwrap();
         assert_eq!(messages.len(), 1, "{messages:?}");
         assert_unobserved(&messages[0], 4, "header-or-iovec-unreadable");
@@ -4698,7 +4759,7 @@ mod event_tests {
         let memory = guest.memory.clone();
         memory.put_iovec(0, FIRST_DEST, 1);
         let call = recvmsg_with_iov(&memory, IOV, 1, 0);
-        digest(&mut guest, &call, 16).unwrap();
+        digest(&mut guest, &call, 16);
         {
             let messages = logs.0.lock().unwrap();
             assert_eq!(messages.len(), 2, "{messages:?}");
@@ -4707,7 +4768,7 @@ mod event_tests {
         }
         logs.0.lock().unwrap().clear();
         let call = recvmsg_with_iov(&memory, IOV, 1, libc::MSG_TRUNC);
-        digest(&mut guest, &call, 16).unwrap();
+        digest(&mut guest, &call, 16);
         let messages = logs.0.lock().unwrap();
         assert_eq!(messages.len(), 1, "{messages:?}");
         assert_named_extent(&messages[0], "recvmsg", FIRST_DEST, &[CANARY; 1]);
@@ -4724,7 +4785,7 @@ mod event_tests {
         memory.put_iovec(0, FIRST_DEST, 2);
         memory.put_iovec(1, UNMAPPED, 8);
         let call = recvmsg_with_iov(&memory, IOV, 2, 0);
-        digest(&mut guest, &call, 6).unwrap();
+        digest(&mut guest, &call, 6);
         let messages = logs.0.lock().unwrap();
         assert_eq!(messages.len(), 2, "{messages:?}");
         assert_named_extent(&messages[0], "recvmsg", FIRST_DEST, &[CANARY; 2]);
@@ -4735,10 +4796,12 @@ mod event_tests {
         );
     }
 
-    /// Only recvmsg is recorded as unobserved; another call's observation
-    /// error still fails, as before.
+    /// Every call's observation error is recorded as unobserved, as recvmsg's
+    /// is; none fails the call. Before, a readv whose iovec array the
+    /// observer could not read returned that errno to the guest, but only
+    /// while the records were read.
     #[test]
-    fn other_observation_errors_still_fail() {
+    fn other_observation_errors_are_unobserved() {
         let logs = BufferLog::default();
         let _subscriber = tracing::subscriber::set_default(logs.clone());
         let (_tool, mut guest) = event_guest(FdType::Socket, None);
@@ -4747,8 +4810,10 @@ mod event_tests {
             .with_iov(Addr::from_raw(UNMAPPED))
             .with_len(1)
             .into();
-        assert!(digest(&mut guest, &call, 4).is_err());
-        assert!(logs.0.lock().unwrap().is_empty());
+        digest(&mut guest, &call, 4);
+        let messages = logs.0.lock().unwrap();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_unobserved_call(&messages[0], "readv", 4, "geometry-unreadable");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -4880,16 +4945,12 @@ mod tests {
         assert_eq!(guarded, before);
     }
 
+    /// A payload the observer cannot reserve is no payload, which the
+    /// observer records as unobserved; it never aborts or fails the call.
     #[test]
-    fn rng_observation_capacity_failure_is_a_tool_error() {
-        let error = rng_observation_vec::<u8>(usize::MAX, "digest payload").unwrap_err();
-        let Error::Tool(error) = error else {
-            panic!("post-commit allocation failure must not become guest errno");
-        };
-        assert!(error.to_string().contains(
-            "RNG vector observation after output commit: cannot reserve digest payload:"
-        ));
-        assert!(error.to_string().contains("digest payload"));
+    fn an_unreservable_observation_payload_is_none() {
+        assert_eq!(observation_payload(usize::MAX), None);
+        assert_eq!(observation_payload(3), Some(vec![0; 3]));
     }
 
     /// A divergence must be LOCATED, not merely detected -- that is the whole
