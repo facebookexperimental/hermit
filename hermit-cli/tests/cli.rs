@@ -17365,126 +17365,107 @@ fn no_namespace_keeps_the_guests_own_clone_errors_under_a_pid_base() {
     }
 }
 
-/// A guest `clone3` with `CLONE_NEWPID` and its own `set_tid`. With two
-/// entries the array names its task's ID in Hermit's namespace too, and the
-/// task has that ID. With one, Detcore adds the chosen ID for Hermit's
-/// namespace, in both kinds of run, also when the one entry is the last four
-/// bytes of a page that an unmapped page follows (Detcore reads exactly the
-/// array, as the kernel does). After the guest gives up its capabilities,
-/// `CLONE_NEWUSER` lets its own one-entry call through, but the added entry
-/// needs a capability over Hermit's namespace: an explicit base
-/// refuses the call before the task exists, and a default run issues the
-/// guest's own call, whose task gets a host ID, with a warning and the
-/// summary's count.
+/// Under `--no-namespace` the guest runs in its launcher's namespaces, and
+/// Detcore's records of the guest's own namespaces assume Hermit's
+/// container, so a clone that makes a namespace is refused by name, as such
+/// an unshare is (seat A review of 5a89de11, finding 7): a clone3 with
+/// `CLONE_NEWPID`, with or without its own `set_tid` (one entry, two, or an
+/// array at the end of a page), and one with `CLONE_NEWUSER` too after the
+/// guest gives up its capabilities, in both kinds of run, and a classic clone
+/// with `CLONE_NEWPID`. With `--allow-unsupported-syscalls` the guest gets
+/// EPERM with the same name. Natively Linux creates such a task.
+///
+/// Expectation change, stated: before, Detcore gave such a task its chosen
+/// ID in the launcher's namespace (`set_tid` [1, ID]), completed a guest's
+/// own one-entry `set_tid` with it, and, after the guest gave up its
+/// capabilities, refused an explicit base or issued the guest's call with a
+/// host ID; those cases (formerly
+/// `no_namespace_completes_a_guest_set_tid_with_the_chosen_id` and
+/// `no_namespace_gives_a_new_pid_namespace_child_its_chosen_id`) now stop at
+/// this refusal, since nested PID namespaces are not modelled outside
+/// Hermit's container. Inside it they are, and a `set_tid` there is refused
+/// by name (`clone3_set_tid_in_a_guest_made_pid_namespace_is_refused_by_name`).
 #[test]
-fn no_namespace_completes_a_guest_set_tid_with_the_chosen_id() {
-    if own_pid_namespace_unavailable("no_namespace_completes_a_guest_set_tid_with_the_chosen_id") {
+fn no_namespace_refuses_a_guest_clone_that_makes_a_namespace_by_name() {
+    if own_pid_namespace_unavailable(
+        "no_namespace_refuses_a_guest_clone_that_makes_a_namespace_by_name",
+    ) {
         return;
     }
-    for (base, call, expected) in [
-        (
-            "--pid-base=5000",
-            &["own-tid", "2"][..],
-            "clone3 own-tid: child +100, exit 0\n",
-        ),
-        (
-            "--pid-base=5000",
-            &["own-tid", "1"],
-            "clone3 own-tid: child +1, exit 0\n",
-        ),
-        (
-            "--summary",
-            &["own-tid", "1"],
-            "clone3 own-tid: child +1, exit 0\n",
-        ),
-        (
-            "--pid-base=5000",
-            &["edge-tid"],
-            "clone3 edge-tid: child +1, exit 0\n",
-        ),
-        (
-            "--summary",
-            &["edge-tid"],
-            "clone3 edge-tid: child +1, exit 0\n",
-        ),
-    ] {
-        let output = no_namespace_in_own_pid_namespace(own_pid_namespace(), &[base], call);
-        assert_success(&output, call);
-        assert_eq!(
-            stdout(&output),
-            expected,
-            "{base} {call:?}: {}",
-            stderr(&output)
-        );
+    let refusal = |flags: &str| {
+        format!("clone3(flags={flags}): Hermit does not model this namespace operation yet")
+    };
+    for base in ["--pid-base=5000", "--summary"] {
+        for (call, flags) in [
+            (&["newpid"][..], "CLONE_NEWPID"),
+            (&["own-tid", "2"], "CLONE_NEWPID"),
+            (&["own-tid", "1"], "CLONE_NEWPID"),
+            (&["edge-tid"], "CLONE_NEWPID"),
+            (&["no-caps"], "CLONE_NEWUSER|CLONE_NEWPID"),
+        ] {
+            let output = no_namespace_in_own_pid_namespace(own_pid_namespace(), &[base], call);
+            assert_eq!(
+                output.status.code(),
+                Some(HERMIT_POLICY_REFUSAL_EXIT),
+                "{base} {call:?}: stdout:\n{}\nstderr:\n{}",
+                stdout(&output),
+                stderr(&output)
+            );
+            assert!(
+                stderr(&output).contains(&refusal(flags)),
+                "{base} {call:?}: no named refusal:\n{}",
+                stderr(&output)
+            );
+            assert_eq!(stdout(&output), "", "{base} {call:?}: {}", stderr(&output));
+        }
     }
-
-    let refused =
-        no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], &["no-caps"]);
-    assert_eq!(
-        refused.status.code(),
-        Some(HERMIT_POLICY_REFUSAL_EXIT),
-        "stdout:\n{}\nstderr:\n{}",
-        stdout(&refused),
-        stderr(&refused)
+    let output = no_namespace_in_own_pid_namespace(
+        own_pid_namespace(),
+        &["--allow-unsupported-syscalls"],
+        &["newpid"],
     );
-    assert!(
-        stderr(&refused)
-            .contains("the rewrite with ID 5001 in Hermit's PID namespace failed with EPERM"),
-        "{}",
-        stderr(&refused)
-    );
-    assert!(stdout(&refused).is_empty(), "{}", stdout(&refused));
-
-    let tolerant =
-        no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--summary"], &["no-caps"]);
-    assert_success(&tolerant, &["no-caps"]);
-    assert!(
-        stdout(&tolerant).starts_with("clone3 no-caps: child ")
-            && stdout(&tolerant).ends_with(", exit 0\n")
-            && stderr(&tolerant).contains("1 host-ID report(s) accepted"),
-        "stdout:\n{}\nstderr:\n{}",
-        stdout(&tolerant),
-        stderr(&tolerant)
-    );
-}
-
-/// A guest `clone3` with `CLONE_NEWPID` and no `set_tid` creates its task
-/// with the chosen ID in Hermit's namespace (Detcore passes `set_tid` [1,
-/// ID], 1 being a new namespace's first task's), and the task sees 1 as its
-/// own ID; two runs agree bitwise under `--verify-strict`. No relaxation but
-/// the missing `--strict`, which `--no-namespace` cannot take yet.
-#[test]
-fn no_namespace_gives_a_new_pid_namespace_child_its_chosen_id() {
-    if own_pid_namespace_unavailable("no_namespace_gives_a_new_pid_namespace_child_its_chosen_id") {
-        return;
-    }
-    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let report = directory.path().join("verify.json");
-    let report_arg = report.to_str().expect("report path is UTF-8").to_owned();
-    let args = [
-        "--pid-base=5000",
-        "--verify",
-        "--verify-strict",
-        "--verify-json",
-        &report_arg,
-    ];
-    let output = no_namespace_in_own_pid_namespace(own_pid_namespace(), &args, &["newpid"]);
-    assert_success(&output, &args);
+    assert_success(&output, &["--allow-unsupported-syscalls", "newpid"]);
     assert_eq!(
         stdout(&output),
-        "newpid child: own ID 1\nclone3 newpid: child +1, exit 0\n",
+        "clone3 newpid: Operation not permitted\n",
         "{}",
         stderr(&output)
     );
-    let verdict: serde_json::Value =
-        serde_json::from_slice(&fs::read(&report).expect("read the verification report"))
-            .expect("parse the verification report");
-    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
-    let compared = &verdict["compared_log_messages"];
     assert!(
-        compared["left"].as_u64().is_some_and(|count| count > 0)
-            && compared["left"] == compared["right"],
-        "compared no INFO messages: {verdict}"
+        stderr(&output).contains(&refusal("CLONE_NEWPID")),
+        "{}",
+        stderr(&output)
+    );
+    // A classic clone with CLONE_NEWPID.
+    let mut command = Command::new("unshare");
+    command
+        .args(own_pid_namespace())
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .args(["run", "--no-namespace", "--base-env=minimal", "--"])
+        .arg(pid_namespace_nested_guest())
+        .arg("self_kill");
+    let output = hermit_test::hermit_output("classic clone(CLONE_NEWPID)", &mut command);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains(
+            "clone(flags=CLONE_NEWPID): Hermit does not model this namespace operation yet"
+        ),
+        "{}",
+        stderr(&output)
+    );
+    // What Linux does: it creates the task, ID 1 in its new namespace.
+    let native = native_chosen_ids_fixture(own_pid_namespace(), &["newpid"]);
+    assert_success(&native, &["native", "newpid"]);
+    assert!(
+        stdout(&native).starts_with("newpid child: own ID 1\nclone3 newpid: child "),
+        "{}",
+        stdout(&native)
     );
 }
 
@@ -17494,17 +17475,19 @@ fn no_namespace_gives_a_new_pid_namespace_child_its_chosen_id() {
 /// `CLONE_VFORK`, whose host ID a default run reports before the call); a
 /// clone3 whose `set_tid` array Detcore cannot read (on a page mapped
 /// writable, not readable), which the kernel reads all the same; one with new
-/// stack pointer 1, which clone3 cannot express; and a fork by a task inside
-/// a PID namespace the guest made (a `CLONE_NEWPID` child), whose new task's
-/// ID in that namespace is the kernel's. A default run issues the first and
-/// the last as made and reports their host IDs. Such a child's own
-/// `set_tid`, two levels short of Hermit's namespace, is refused in both
-/// kinds of run by the refusal of `set_tid` in a nested namespace (#4155). A
-/// guest cannot reach the seccomp class, nor make a PID namespace for its
-/// children other than with `CLONE_NEWPID`: Detcore refuses seccomp with
-/// ENOSYS, and unshare and setns with EPERM. A clone3 whose struct
+/// stack pointer 1, which clone3 cannot express. A default run issues the
+/// first as made and reports its host ID. A guest cannot reach the seccomp
+/// class: Detcore refuses seccomp with ENOSYS. A clone3 whose struct
 /// clone_args itself Detcore cannot read is refused by name in every kind of
 /// run, since it could carry a `set_tid` Detcore cannot check (#4370).
+///
+/// Expectation change, stated: the cases that made a PID namespace (a fork by
+/// a task inside one the guest made with `CLONE_NEWPID`, such a clone3 whose
+/// `set_tid` array Detcore cannot read, and such a child's own `set_tid`)
+/// now stop at the clone that makes the namespace, refused by name in both
+/// kinds of run, since `--no-namespace` models no guest namespace (seat A
+/// review of 5a89de11, finding 7), as an unshare with `CLONE_NEWPID` there
+/// (the `nested` case) is.
 #[test]
 fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
     if own_pid_namespace_unavailable(
@@ -17512,16 +17495,10 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
     ) {
         return;
     }
-    let newpid_child = "newpid child: own ID 1\n";
     for (call, reason, before) in [
         ("signal65", "its exit signal 65 is not a signal number", ""),
         ("vfork65", "its exit signal 65 is not a signal number", ""),
         ("sp1", "its new stack pointer 0x1 has no clone3 form", ""),
-        (
-            "newpid-fork",
-            "its task is created 1 PID namespace(s) below Hermit's, in one the guest made",
-            newpid_child,
-        ),
     ] {
         let output =
             no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], &[call]);
@@ -17586,21 +17563,33 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
             );
         }
     }
-    let tolerant =
-        no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--summary"], &["newpid-fork"]);
-    assert_success(&tolerant, &["newpid-fork"]);
-    assert_eq!(
-        stdout(&tolerant),
-        format!(
-            "{newpid_child}newpid child's clone3: created\nclone3 newpid-fork: child +1, exit 0\n"
-        )
-    );
-    assert!(
-        stderr(&tolerant).contains("1 host-ID report(s) accepted"),
-        "newpid-fork: stdout:\n{}\nstderr:\n{}",
-        stdout(&tolerant),
-        stderr(&tolerant)
-    );
+    // The cases that make a PID namespace stop at the clone that makes it,
+    // in both kinds of run, before any chosen-ID rule (see above).
+    let namespace_refusal =
+        "clone3(flags=CLONE_NEWPID): Hermit does not model this namespace operation yet";
+    for base in ["--pid-base=5000", "--summary"] {
+        for call in [
+            &["newpid-fork"][..],
+            &["newpid-set-tid"],
+            &["wronly-tid"],
+            &["leader-gone", "wronly-tid"],
+        ] {
+            let refused = no_namespace_in_own_pid_namespace(own_pid_namespace(), &[base], call);
+            assert_eq!(
+                refused.status.code(),
+                Some(HERMIT_POLICY_REFUSAL_EXIT),
+                "{base} {call:?}: stdout:\n{}\nstderr:\n{}",
+                stdout(&refused),
+                stderr(&refused)
+            );
+            assert!(
+                stderr(&refused).contains(namespace_refusal) && stdout(&refused).is_empty(),
+                "{base} {call:?}: stdout:\n{}\nstderr:\n{}",
+                stdout(&refused),
+                stderr(&refused)
+            );
+        }
+    }
     // A struct the kernel reads but Detcore cannot (a page mapped writable,
     // not readable), which could carry a set_tid Detcore cannot check
     // against the run's earlier tasks, is refused by name in every kind of
@@ -17628,49 +17617,6 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
                 stderr(&refused)
             );
         }
-    }
-    // A set_tid array on such a page (a CLONE_NEWPID one, naming no ID in
-    // Hermit's namespace) cannot carry a chosen ID: refused by an explicit
-    // base, issued as made with its host ID reported by default, also after
-    // the leader exited.
-    for call in [&["wronly-tid"][..], &["leader-gone", "wronly-tid"]] {
-        let refused =
-            no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], call);
-        assert_eq!(
-            refused.status.code(),
-            Some(HERMIT_POLICY_REFUSAL_EXIT),
-            "{call:?}: stdout:\n{}\nstderr:\n{}",
-            stdout(&refused),
-            stderr(&refused)
-        );
-        assert!(
-            stderr(&refused).contains("Detcore could not read its set_tid array"),
-            "{call:?}: {}",
-            stderr(&refused)
-        );
-        let tolerant = no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--summary"], call);
-        assert_success(&tolerant, call);
-        assert!(
-            stderr(&tolerant).contains("1 host-ID report(s) accepted"),
-            "{call:?}: stdout:\n{}\nstderr:\n{}",
-            stdout(&tolerant),
-            stderr(&tolerant)
-        );
-    }
-    for base in ["--pid-base=5000", "--summary"] {
-        let output =
-            no_namespace_in_own_pid_namespace(own_pid_namespace(), &[base], &["newpid-set-tid"]);
-        assert_eq!(
-            output.status.code(),
-            Some(HERMIT_POLICY_REFUSAL_EXIT),
-            "{base}: {}",
-            stderr(&output)
-        );
-        assert!(
-            stderr(&output).contains("issues/4155"),
-            "{base}: {}",
-            stderr(&output)
-        );
     }
     {
         let (call, expected) = ("seccomp", "seccomp: Function not implemented\n");
