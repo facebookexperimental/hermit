@@ -4972,6 +4972,56 @@ pub(crate) fn child_exit_publication(
     }
 }
 
+/// Why a signal a guest reads from a signalfd is queued at a point the
+/// schedule fixes, on a backend ([`signalfd_wait_order`]). A logically
+/// blocking signalfd read waits in Detcore's turns, each attempt a
+/// nonblocking read of a descriptor `handle_signalfd4` made physically
+/// nonblocking; what an attempt finds is a function of the schedule only if
+/// every signal it can read was queued at a committed point or before the
+/// turn that runs it. A guest's own `kill` or `tgkill` runs in its sender's
+/// turn, and Detcore's timers fire at scheduler points, on every backend; a
+/// child's exit `SIGCHLD`, which the kernel queues when the child's teardown
+/// publishes the exit, is ordered as each variant says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignalfdWaitOrder {
+    /// A child's exit grant holds every turn until the kernel publishes the
+    /// exit, which queues its `SIGCHLD` ([`ChildExitPublication::Reported`],
+    /// the hold of https://github.com/facebookexperimental/hermit/issues/579):
+    /// ptrace, and e9patch, whose rewritten guest runs under the ptrace
+    /// tracer and reports what ptrace reports.
+    PublicationHold,
+    /// No turn is selected between a process's exit grant and its physical
+    /// exit (`BackendCapabilities::process_exits_complete_asynchronously`):
+    /// LiteInst's in-guest runtime.
+    NoTurnBeforePhysicalExit,
+    /// The backend owns signal delivery and queues each signal itself, a
+    /// controlled child exit's `SIGCHLD` at its publication
+    /// (`BackendCapabilities::provides_process_signal_control`): KVM.
+    BackendQueuesSignals,
+}
+
+/// The one Detcore operation that decides whether a logically blocking
+/// signalfd read may wait in Detcore's turns ([`SignalfdWaitOrder`]). `Err`
+/// names a backend with none of the three orders (DBT and SaBRe today),
+/// where a `SIGCHLD` the kernel queues at a host-timed moment would decide
+/// which attempt finds it; such a read that would wait is refused by name
+/// (`Detcore::signalfd_read_attempt`). Reads only capability outcomes, never
+/// a backend's name (docs/ARCHITECTURE.md rule 4).
+pub(crate) fn signalfd_wait_order(
+    capabilities: &BackendCapabilities,
+) -> Result<SignalfdWaitOrder, UnsupportedBackend> {
+    match child_exit_publication(capabilities) {
+        Ok(ChildExitPublication::Reported) => Ok(SignalfdWaitOrder::PublicationHold),
+        Err(_) if capabilities.process_exits_complete_asynchronously => {
+            Ok(SignalfdWaitOrder::NoTurnBeforePhysicalExit)
+        }
+        Err(_) if capabilities.provides_process_signal_control => {
+            Ok(SignalfdWaitOrder::BackendQueuesSignals)
+        }
+        Err(unsupported) => Err(unsupported),
+    }
+}
+
 pub(crate) fn refuse_real_time_expiration(signo: i32) -> ! {
     exit_on_scheduler_refusal(&format_args!(
         "hermit: a POSIX timer expired that notifies with real-time signal {signo}, which Detcore does not deliver from a timer; refusing the run rather than dropping the expiration (https://github.com/rrnewton/hermit/issues/3893)"
@@ -44156,6 +44206,41 @@ mod test {
     /// the work ahead of it commits (coordinator shape (B) for revastra2
     /// F3 on PR 4627), and the typed operation names the unsupported
     /// backend its deferral would have needed.
+    /// Which backends a logically blocking signalfd read may wait on in
+    /// Detcore's turns (`signalfd_wait_order`, seat A's finding 3 on
+    /// 5a89de11): ptrace and e9patch by the exit-publication hold, LiteInst's
+    /// in-guest runtime because no turn precedes a physical exit, KVM because
+    /// the backend queues signals itself. DBT and SaBRe have none of the
+    /// three, so such a read that would wait is refused by name there, and
+    /// the refusal names the backend.
+    #[test]
+    fn a_blocking_signalfd_read_waits_in_turns_only_where_signal_queueing_is_ordered() {
+        use reverie::BackendCapabilities as Caps;
+        assert_eq!(
+            signalfd_wait_order(&Caps::PTRACE),
+            Ok(SignalfdWaitOrder::PublicationHold)
+        );
+        assert_eq!(
+            signalfd_wait_order(&Caps::E9PATCH),
+            Ok(SignalfdWaitOrder::PublicationHold)
+        );
+        assert_eq!(
+            signalfd_wait_order(&Caps::LITEINST_IN_GUEST),
+            Ok(SignalfdWaitOrder::NoTurnBeforePhysicalExit)
+        );
+        assert_eq!(
+            signalfd_wait_order(&Caps::KVM),
+            Ok(SignalfdWaitOrder::BackendQueuesSignals)
+        );
+        for (name, caps) in [("sabre", Caps::SABRE), ("dbt", Caps::DBT)] {
+            let refused = signalfd_wait_order(&caps).expect_err(name);
+            assert_eq!(
+                refused.to_string(),
+                format!("the {name} backend does not report child-exit publication")
+            );
+        }
+    }
+
     #[test]
     fn a_sigchld_deferral_without_child_exit_publication_waits_for_quiescence() {
         let config = Config {
