@@ -373,6 +373,7 @@ static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHROOT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static NAMESPACE_MOUNT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGCHLD_EPOLL_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static SIGCHLD_SIGNALFD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CONTAINER_RUNTIME_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_READ_SIGNAL_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static ALARM_RECEIVER_REACH_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4109,6 +4110,32 @@ fn sigchld_epoll_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "sigchld-epoll guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn sigchld_signalfd_guest() -> &'static Path {
+    SIGCHLD_SIGNALFD_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("sigchld-signalfd");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the sigchld-signalfd guest directory");
+        let guest = build_root.join("sigchld_signalfd");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/nested-containers/repro/sigchld_signalfd.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the sigchld-signalfd guest");
+        assert!(
+            output.status.success(),
+            "sigchld-signalfd guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -17218,7 +17245,8 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
             stderr(&output)
         );
     }
-    for (call, expected) in [("seccomp", "seccomp: Function not implemented\n")] {
+    {
+        let (call, expected) = ("seccomp", "seccomp: Function not implemented\n");
         let output =
             no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], &[call]);
         assert_eq!(output.status.code(), Some(1), "{call}: {}", stderr(&output));
@@ -28128,6 +28156,85 @@ fn run_ptrace_setns_enters_namespaces_by_their_nsfs_files() {
          \x20 net link: new one differs yes, after setns the first again\n\
          done\n"
     );
+}
+
+/// tests/nested-containers/repro/sigchld_signalfd.c with `8 4000`: a parent
+/// that blocks SIGCHLD reads a blocking SIGCHLD signalfd, as conmon reads its
+/// own, while a busy sibling makes 4000 system calls and eight more children
+/// sleep 1 to 8 ms and exit; after each read it reaps every child that has
+/// exited. Detcore makes a new signalfd physically nonblocking, so the
+/// logically blocking read waits in Detcore's turns and each attempt is a
+/// nonblocking read at a deterministic point. Before, the read waited in the
+/// kernel outside the schedule and rejoined it at a turn the host's timing
+/// chose: on 4a600a44, 5 of 6 such verify runs diverged, at the reader's
+/// re-admission or at the record it read, and 8 fresh runs printed three
+/// different read times. The run must reach bitwise parity with INFO
+/// messages compared, and its rounds must reap every child exactly once.
+#[test]
+fn run_ptrace_a_blocking_signalfd_read_waits_in_turns() {
+    let _guard = hermit_run_guard();
+    let guest = sigchld_signalfd_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+        "8",
+        "4000",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+    let printed = stdout(&output);
+    let mut lines = printed.lines();
+    assert_eq!(
+        lines.next(),
+        Some("start children=8 busy_iters=4000"),
+        "{printed}"
+    );
+    let mut reaped = Vec::new();
+    let mut done = false;
+    for (rounds, line) in lines.by_ref().enumerate() {
+        if line == "done" {
+            done = true;
+            break;
+        }
+        assert!(
+            line.starts_with(&format!("round {rounds}: t=")) && line.contains(" signo=17 code=1 "),
+            "unexpected round line {line:?} in:\n{printed}"
+        );
+        let (_, codes) = line
+            .split_once(" reaped:")
+            .unwrap_or_else(|| panic!("no reaped list in {line:?} in:\n{printed}"));
+        reaped.extend(codes.split_whitespace().map(|code| {
+            code.parse::<i32>()
+                .unwrap_or_else(|_| panic!("bad exit code {code:?} in:\n{printed}"))
+        }));
+    }
+    assert!(done && lines.next().is_none(), "{printed}");
+    reaped.sort_unstable();
+    assert_eq!(reaped, vec![1, 2, 3, 4, 5, 6, 7, 8, 100], "{printed}");
 }
 
 /// tests/c/record_lock_wait.c: waiting record locks (`F_SETLKW`) under

@@ -5569,6 +5569,12 @@
       "why": "tests/nested-containers/repro/sigchld_epoll.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_child_exit_settles_before_its_sigchld runs it on the ptrace backend with the arguments that reproduced hermit issue 579 (50 2 0 1000 0 0 0 1: a parent that catches SIGCHLD epoll_pwaits on two pipes while a non-main thread of its child calls exit_group holding the write ends), and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output round by round (both pipes at EOF, never EINTR). The prototype's manual harness (tests/nested-containers/README.md) also compiles it by hand. It needs exact multi-line output at bitwise parity, so it remains a guest fixture rather than a manifest cell."
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/nested-containers/repro/sigchld_signalfd.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/nested-containers/repro/sigchld_signalfd.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_blocking_signalfd_read_waits_in_turns runs it on the ptrace backend (a parent that blocks SIGCHLD reads a blocking SIGCHLD signalfd, as conmon does, while a busy sibling makes system calls and its other children exit one by one) and requires a run --strict --verify --verify-strict run at bitwise parity whose rounds reap every child. Before the signalfd was made physically nonblocking, the blocking read ran in the kernel outside the schedule and rejoined it at a turn the host's timing chose, so identical invocations printed different virtual times. It needs exact multi-line output at bitwise parity, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
       "disposition": "special-driver",
       "path": "tests/nested-containers/scripts/accept.sh",
       "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
