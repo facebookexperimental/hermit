@@ -1760,6 +1760,21 @@ pub(crate) fn kernel_delivery_ends_blocked_waits(backend: &BackendCapabilities) 
     backend.supports_blocked_wait_signal_interruption && !backend.provides_process_signal_control
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-s2): a waiting record lock that a
+// signal ends on a backend that owns signal delivery.
+/// Whether a wait Detcore parks as a sleep (`ParkedWaitPolicy`, through
+/// `tool_global::parked_wait_request`) ends for a signal through a backend
+/// that owns signal delivery: the backend observes the parked call, takes a
+/// signal a handler catches for it, and turns the call's restart errno into
+/// `EINTR` or a restart at its return, as Linux's `handle_signal` does
+/// (`provides_process_signal_control` with
+/// `supports_blocked_wait_signal_interruption`: KVM since N8a). A waiting
+/// record lock's backoff sleep reads it (`Detcore::wait_for_record_lock`).
+pub(crate) fn backend_delivery_ends_parked_waits(backend: &BackendCapabilities) -> bool {
+    backend.supports_blocked_wait_signal_interruption && backend.provides_process_signal_control
+}
+
 /// Whether a backend with `backend`'s capabilities restarts a guest call that
 /// a signal woke only by running the call again after `ERESTARTSYS`, and
 /// cannot hand the kernel's signal delivery Linux's other restart codes

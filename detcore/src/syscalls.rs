@@ -99,6 +99,7 @@ pub(crate) use threads::FutexDeadline;
 pub(crate) use threads::KernelSignalState;
 /// One of a thread's two queues of pending signals.
 pub(crate) use threads::SignalQueue;
+pub(crate) use threads::backend_delivery_ends_parked_waits;
 pub(crate) use threads::default_action_ends_process;
 pub(crate) use threads::fatal_default_delivery;
 pub(crate) use threads::fatal_delivery_observation;

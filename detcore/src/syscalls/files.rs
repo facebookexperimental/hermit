@@ -822,20 +822,24 @@ const STAGING_LEN: usize = std::mem::size_of::<libc::stat>()
 /// reach that delivery (`crate::syscalls::kernel_delivery_ends_blocked_waits`:
 /// ptrace and e9patch), or the in-guest delivery gate, which decides
 /// deliverability from the thread's published mask
-/// (`Config::in_guest_signal_delivery`). Anywhere else no signal could ever
-/// end the wait, and a restart errno could reach guest code, so the wait is
-/// refused rather than kept with other semantics. KVM, which owns signal
-/// delivery, is refused too, although it reports
-/// `supports_blocked_wait_signal_interruption` since N8a: that serves its
-/// futex waits, and a waiting record lock that took the kernel's path hung
-/// there (tests/c/record_lock_wait.c, measured at N8a).
+/// (`Config::in_guest_signal_delivery`), or a backend that owns signal
+/// delivery and observes the parked backoff sleep, taking a caught signal for
+/// it and turning the restart errno into `EINTR` or a restart at the call's
+/// return (`crate::syscalls::backend_delivery_ends_parked_waits`: KVM since
+/// N8a). Anywhere else no signal could ever end the wait, and a restart errno
+/// could reach guest code, so the wait is refused rather than kept with other
+/// semantics. (A waiting record lock that took the kernel's path on KVM hung
+/// there, measured at N8a: it waited in the backend while it held its turn,
+/// which the ledger's arm no longer does.)
 fn record_lock_wait_refusal(cfg: &crate::Config) -> Option<&'static str> {
     (!crate::syscalls::kernel_delivery_ends_blocked_waits(&cfg.backend)
+        && !crate::syscalls::backend_delivery_ends_parked_waits(&cfg.backend)
         && !cfg.in_guest_signal_delivery)
         .then_some(
             "this backend neither lets its kernel's own signal delivery end the wait, with the \
              guest's signal state reported and restart errnos reaching that delivery \
-             (kernel_delivery_ends_blocked_waits), nor runs the in-guest delivery gate, so \
+             (kernel_delivery_ends_blocked_waits), nor ends a parked wait through a delivery it \
+             owns (backend_delivery_ends_parked_waits), nor runs the in-guest delivery gate, so \
              Detcore cannot end the wait for a signal as Linux's wait_event_interruptible in \
              do_lock_file_wait does",
         )
@@ -848,8 +852,9 @@ mod record_lock_wait_refusal_tests {
     use super::*;
 
     /// A waiting record lock waits only where a signal can end it as Linux
-    /// ends it: ptrace and e9patch, and an in-guest backend under the
-    /// delivery gate. Every other backend refuses it by name.
+    /// ends it: ptrace and e9patch, KVM (which observes the parked wait and
+    /// takes the restart errno at the call's return), and an in-guest backend
+    /// under the delivery gate. Every other backend refuses it by name.
     #[test]
     fn a_record_lock_wait_is_refused_where_no_signal_could_end_it() {
         let refused = |backend: BackendCapabilities, gate: bool| {
@@ -863,6 +868,7 @@ mod record_lock_wait_refusal_tests {
         assert!(!refused(BackendCapabilities::PTRACE, false));
         assert!(!refused(BackendCapabilities::E9PATCH, false));
         assert!(!refused(BackendCapabilities::LITEINST_IN_GUEST, true));
+        assert!(!refused(BackendCapabilities::KVM, false));
         for (name, backend) in [
             (
                 "liteinst without the gate",
@@ -870,7 +876,6 @@ mod record_lock_wait_refusal_tests {
             ),
             ("dbt", BackendCapabilities::DBT),
             ("sabre", BackendCapabilities::SABRE),
-            ("kvm", BackendCapabilities::KVM),
         ] {
             assert!(refused(backend, false), "{name}");
         }
@@ -17195,8 +17200,25 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         let mut request = Self::sleep_request(guest, delay).await;
         request.fyi(crate::resources::NANOSLEEP_FYI);
+        // A parked wait, as an emulated `nanosleep` parks
+        // (`Self::wait_and_return`): where the backend owns signal delivery
+        // (KVM), its observation of the parked call takes a signal that a
+        // handler catches and wakes the wait, which then ends with
+        // `ERESTARTSYS`, which the backend's delivery turns into `EINTR` or a
+        // restart at the call's return as Linux's `handle_signal` does; a
+        // signal no handler takes leaves the sleep parked to its deadline, as
+        // Linux restarts the wait for it. Elsewhere this is the plain
+        // request it was.
+        let deadline = Self::sleep_deadline(&request);
         let crate::tool_global::ResumeStatus::Signaled(signals) =
-            crate::tool_global::resource_request(guest, request).await
+            crate::tool_global::parked_wait_request(
+                guest,
+                request,
+                crate::scheduler::parked::ParkedWaitPolicy::NanosleepNoHandlerRestart {
+                    absolute_deadline: deadline,
+                },
+            )
+            .await
         else {
             return Ok(false);
         };

@@ -637,6 +637,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         request
     }
 
+    /// The deadline of a sleep request [`Self::sleep_request`] or
+    /// [`Self::sleep_request_abs`] made.
+    pub(crate) fn sleep_deadline(request: &Resources) -> LogicalTime {
+        time_from_resources(request).expect("a sleepuntil resource request")
+    }
+
     /// Convenience function for constructing a sleep request with a absolute nanosecond value from the realtime clock.
     pub async fn sleep_request_abs<G: Guest<Self>>(guest: &mut G, time: LogicalTime) -> Resources {
         // TODO T124594597 Record-replay case requires better handling of time

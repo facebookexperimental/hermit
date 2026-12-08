@@ -32503,52 +32503,43 @@ fn run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_sig
     );
 }
 
-/// tests/c/record_lock_wait.c's first case on KVM, a waiting `F_SETLKW`
-/// against a lock another guest process holds. Where Detcore keeps the
-/// record of a guest's record locks (the ledger takes the backend's fact,
-/// `Detcore::ledger_takes_fact`, as on KVM), the call was forwarded, and
-/// waited in the backend while the waiter held its turn, so the holder never
-/// ran and the run hung (S2: a podman process waiting on podman's storage
-/// lock). It now takes the polling path every backend takes
-/// (`Detcore::wait_for_record_lock`), which on a backend that cannot end
-/// such a wait for a signal as Linux does refuses the wait by name
-/// (`record_lock_wait_refusal`): a clean refusal in place of the hang. ptrace
-/// waits (`run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_signal`).
+/// tests/c/record_lock_wait.c's first four cases on KVM and ptrace: a
+/// waiting `F_SETLKW` takes the lock once its holder releases it or exits,
+/// and a timer's SIGALRM ends the wait with EINTR without SA_RESTART and
+/// restarts it with SA_RESTART. On KVM, where Detcore keeps the record of a
+/// guest's record locks (the ledger takes the backend's fact), the call was
+/// forwarded and waited in the backend while the waiter held its turn, so
+/// the holder never ran and the run hung (S2: a podman process waiting on
+/// podman's storage lock); then it was refused by name, since no signal
+/// could end the wait. It now polls as on ptrace
+/// (`Detcore::wait_for_record_lock`), its backoff sleep a parked wait the
+/// backend observes for a caught signal (`backend_delivery_ends_parked_waits`),
+/// whose `ERESTARTSYS` the backend turns into EINTR or a restart. The later
+/// cases need a signal to another process, which KVM does not send yet.
+/// Each backend at L2, with the same lines.
 #[test]
-fn run_kvm_a_waiting_record_lock_is_refused_by_name_not_waited_in_the_backend() {
-    if kvm_unavailable("run_kvm_a_waiting_record_lock_is_refused_by_name_not_waited_in_the_backend")
-    {
-        eprintln!("skipping the KVM record lock wait: /dev/kvm is unavailable");
-        return;
-    }
+fn run_kvm_a_waiting_record_lock_is_taken_and_ended_by_a_signal_as_on_ptrace() {
     let _guard = hermit_run_guard();
     let guest = record_lock_wait_guest()
         .to_str()
         .expect("guest path should be UTF-8");
-    let script = format!("mkdir -p /tmp/record-locks && {guest} /tmp/record-locks 1");
-    let args = [
-        "--backend=kvm",
-        "run",
-        "--strict",
-        "--base-env=minimal",
-        "--epoch=2026-01-01T00:00:00Z",
-        "--",
-        "/bin/sh",
-        "-c",
-        script.as_str(),
-    ];
-    let output = hermit(&args);
-    let stderr = stderr(&output);
+    let script = format!("mkdir -p /tmp/record-locks && {guest} /tmp/record-locks 4");
+    let ptrace = run_l2_shell_script("--backend=ptrace", &script);
     assert_eq!(
-        output.status.code(),
-        Some(HERMIT_POLICY_REFUSAL_EXIT),
-        "a contended F_SETLKW on KVM must end on a refusal\nstderr:\n{stderr}"
+        ptrace,
+        "1 holder releases: child took the lock, status 0x0\n\
+         2 holder exits: parent took the lock, status 0x0\n\
+         3 no SA_RESTART: child Interrupted system call, 1 alarm(s), status 0x0\n\
+         4 SA_RESTART: child took the lock, 1 alarm(s), status 0x0\n\
+         done\n",
+        "ptrace"
     );
-    assert!(
-        stderr.contains("refused by name: a waiting record lock (fcntl F_SETLKW")
-            && stderr.contains("would wait"),
-        "the refusal must name the waiting record lock\nstderr:\n{stderr}"
-    );
+    if kvm_unavailable("run_kvm_a_waiting_record_lock_is_taken_and_ended_by_a_signal_as_on_ptrace")
+    {
+        eprintln!("skipping the KVM half of the record lock wait: /dev/kvm is unavailable");
+        return;
+    }
+    assert_eq!(run_l2_shell_script("--backend=kvm", &script), ptrace, "kvm");
 }
 
 /// tests/c/record_lock_deadlock.c: cycles of waiting record locks where
