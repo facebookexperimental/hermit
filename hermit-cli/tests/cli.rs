@@ -371,6 +371,7 @@ static PARKED_WAIT_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXEC_WITH_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PIVOT_ROOT_WITHOUT_PROC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXIT_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static MEMFD_SEALS_FEXECVE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHROOT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4345,6 +4346,32 @@ fn exit_release_order_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "exit-release-order guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn memfd_seals_fexecve_guest() -> &'static Path {
+    MEMFD_SEALS_FEXECVE_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("memfd-seals-fexecve");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the memfd-seals-fexecve guest directory");
+        let guest = build_root.join("memfd_seals_fexecve");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/memfd_seals_fexecve.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the memfd-seals-fexecve guest");
+        assert!(
+            output.status.success(),
+            "memfd-seals-fexecve guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -16397,6 +16424,41 @@ fn run_kvm_an_exit_releases_descriptors_in_linux_order() {
 #[test]
 fn run_ptrace_an_exit_releases_descriptors_in_linux_order() {
     run_exit_release_order("--backend=ptrace");
+}
+
+/// tests/c/memfd_seals_fexecve.c: memfd seals (F_ADD_SEALS, F_GET_SEALS,
+/// a write refused after F_SEAL_WRITE, a memfd that takes no seals), then
+/// execveat of the sealed memfd with AT_EMPTY_PATH, as podman's re-exec of a
+/// sealed copy of itself does, and `/proc/self/exe` in the new image. On KVM
+/// the seal commands were a bare ENOSYS and the descriptor exec ENOTSUP,
+/// which stopped `podman build` (S1). Linux's seven lines on each backend,
+/// at L2.
+fn run_memfd_seals_fexecve(backend: &str) {
+    let guest = memfd_seals_fexecve_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        run_l2_shell_script(backend, &format!("{guest}; echo rc=$?")),
+        "seals before: 0\nadd: 0 seals: 15\nwrite after seal: -1 EPERM\n\
+         add again: -1 EPERM\nunsealable: add -1 EPERM seals 1\nbad flag: -1 EINVAL\n\
+         again: exe=/memfd:copy (deleted)\nrc=0\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_memfd_seals_and_fexecve_read_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_memfd_seals_and_fexecve_read_as_on_ptrace") {
+        eprintln!("skipping the KVM memfd seals case: /dev/kvm is unavailable");
+        return;
+    }
+    run_memfd_seals_fexecve("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_memfd_seals_and_fexecve() {
+    run_memfd_seals_fexecve("--backend=ptrace");
 }
 
 /// On KVM the run's first process runs on the thread that drives the run,

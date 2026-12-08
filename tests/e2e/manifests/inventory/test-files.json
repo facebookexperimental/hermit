@@ -1501,6 +1501,12 @@
       "why": "tests/c/memfd_create.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/memfd_seals_fexecve.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/memfd_seals_fexecve.c is owned by hermit-cli/tests/cli.rs: run_kvm_memfd_seals_and_fexecve_read_as_on_ptrace and run_ptrace_memfd_seals_and_fexecve run it from a shell on the KVM and ptrace backends. It seals a memfd copy of itself (F_ADD_SEALS, F_GET_SEALS, a write refused after F_SEAL_WRITE, a memfd that takes no seals), then execs it with execveat AT_EMPTY_PATH as podman's re-exec does, and prints /proc/self/exe in the new image. Each run requires run --strict --verify --verify-strict with the exact seven Linux lines at bitwise parity on both backends, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/memfd_secret_enosys.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
