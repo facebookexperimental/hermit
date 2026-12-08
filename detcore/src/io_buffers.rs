@@ -1355,6 +1355,10 @@ mod event_tests {
         /// The effective capability set this fake kernel's `capget` reports
         /// for the caller; `None` where no capget is expected.
         effective_capabilities: Option<u64>,
+        /// What this fake kernel answers an injected `unshare` with instead
+        /// of 0 ([`Self::unshare_injections`]), as a Linux provider that does
+        /// not implement it answers `ENOSYS`.
+        unshare_errno: Option<Errno>,
         /// Each `GlobalRequest::UnshareNamespaces` (flags, `unshares_fs`,
         /// `owner_may_differ`): the namespaces a performed unshare records.
         namespace_records: Mutex<Vec<(u64, bool, bool)>>,
@@ -1668,7 +1672,7 @@ mod event_tests {
                 && let Some(injected) = self.unshare_injections.as_mut()
             {
                 injected.push(args.arg0);
-                return Ok(0);
+                return self.unshare_errno.map_or(Ok(0), Err);
             }
             if number == Sysno::capget
                 && let Some(effective) = self.effective_capabilities
@@ -1878,6 +1882,7 @@ mod event_tests {
             other_live_thread: false,
             effective_capabilities: None,
             namespace_records: Mutex::new(Vec::new()),
+            unshare_errno: None,
         };
         (tool, guest)
     }
@@ -2213,6 +2218,86 @@ mod event_tests {
             "{text}"
         );
         assert!(text.contains("named refusal"), "{text}");
+    }
+
+    /// A Linux provider that does not implement `unshare` answers the
+    /// performed call with `ENOSYS`, which Linux has not given since 2.6.16:
+    /// Detcore refuses the call by name (docs/ARCHITECTURE.md principle 6;
+    /// this fixture allows unsupported operations, so the guest receives
+    /// `ENOSYS`), never as a Linux answer, and its record does not change
+    /// (seat findings F5 and F6, whose evidence was a KVM reproduction line):
+    /// - `unshare(CLONE_FILES)` from a thread whose table another thread
+    ///   holds: the commit's guard (`Detcore::commit_other_namespaces`) comes
+    ///   before the record's copy, so the table is not copied;
+    /// - `close_range(fd, fd, CLOSE_RANGE_UNSHARE)` from such a thread:
+    ///   Detcore splits the table first with the kernel's own
+    ///   `unshare(CLONE_FILES)`, and its `ENOSYS` refuses the call before
+    ///   anything is closed (no `close_range` reaches this fake kernel, which
+    ///   would panic), so the descriptor stays and the table is not copied.
+    #[tokio::test(flavor = "current_thread")]
+    async fn enosys_from_a_performed_unshare_is_a_named_refusal() {
+        for close_range in [false, true] {
+            let (_tool, mut guest) = event_guest(FdType::Regular, None);
+            guest.unshare_injections = Some(Vec::new());
+            guest.unshare_errno = Some(Errno::ENOSYS);
+            let pid = guest.thread.detpid.unwrap();
+            // A thread of process 1 that is not its leader, whose table a
+            // second thread holds too.
+            guest.thread.dettid = DetTid::from_raw(2);
+            guest.thread.file_metadata.lock().unwrap().join_holder(pid);
+            let before = Arc::clone(&guest.thread.file_metadata);
+            let output = InfoCapture(Arc::new(Mutex::new(Vec::new())));
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(output.clone())
+                .finish();
+            let _subscriber = tracing::subscriber::set_default(subscriber);
+            let tool = <Detcore as Tool>::new(guest.pid(), &guest.config);
+            const CLOSE_RANGE_UNSHARE: usize = 1 << 1;
+            let call = if close_range {
+                Syscall::from_raw(
+                    Sysno::close_range,
+                    SyscallArgs::new(FD as usize, FD as usize, CLOSE_RANGE_UNSHARE, 0, 0, 0),
+                )
+            } else {
+                Syscall::from_raw(
+                    Sysno::unshare,
+                    SyscallArgs::new(libc::CLONE_FILES as usize, 0, 0, 0, 0, 0),
+                )
+            };
+            let result = tool
+                .handle_syscall_event(&mut guest, call)
+                .await
+                .map_err(|error| error.into_errno().expect("an errno"));
+            let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(
+                result,
+                Err(Errno::ENOSYS),
+                "close_range={close_range}: {text}"
+            );
+            assert_eq!(
+                guest.unshare_injections.as_deref(),
+                Some(&[libc::CLONE_FILES as usize][..]),
+                "close_range={close_range}: the kernel's unshare(CLONE_FILES) was asked"
+            );
+            assert!(
+                text.contains("does not implement")
+                    && text.contains("(ENOSYS)")
+                    && text.contains("named refusal"),
+                "close_range={close_range}: {text}"
+            );
+            assert!(
+                Arc::ptr_eq(&before, &guest.thread.file_metadata),
+                "close_range={close_range}: the table is not copied"
+            );
+            assert!(
+                before.lock().unwrap().file_handles.contains_key(&FD),
+                "close_range={close_range}: the descriptor stays"
+            );
+            assert_eq!(*guest.private_tables.lock().unwrap(), 0);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -29225,6 +29225,64 @@ fn run_ptrace_close_range_unshare_after_a_joined_thread_keeps_the_table() {
     );
 }
 
+/// On KVM, whose Linux provider does not implement unshare(2)
+/// (reverie-linuxemu's dispatch has no unshare arm), a guest that unshares a
+/// descriptor table another thread shares stops by name at the first such
+/// call under `--strict`, never taking ENOSYS for a Linux answer: Linux has
+/// implemented unshare since 2.6.16. unshare_task_rows.c's thread meets the
+/// commit's guard (`Detcore::commit_other_namespaces`) at its
+/// unshare(CLONE_FILES); close_range_unshare_rows.c's thread meets the split
+/// `Detcore::handle_close_range` makes first at its
+/// close_range(CLOSE_RANGE_UNSHARE). This commits the KVM evidence of seat
+/// findings F5 and F6 (until now reproduction lines in ed0760ad and
+/// cfd83797); the event test enosys_from_a_performed_unshare_is_a_named_refusal
+/// checks that nothing changes.
+#[test]
+fn run_kvm_unshare_of_a_shared_descriptor_table_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_unshare_of_a_shared_descriptor_table_is_refused_by_name") {
+        eprintln!("skipping the KVM descriptor-table unshare refusal: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    for (guest, refusal) in [
+        (
+            unshare_task_rows_guest(),
+            "unshare(flags=CLONE_FILES): the Linux provider beneath this backend does not \
+             implement it (ENOSYS); named refusal",
+        ),
+        (
+            close_range_unshare_rows_guest(),
+            "close_range(CLOSE_RANGE_UNSHARE) on a descriptor table another task shares: the \
+             Linux provider beneath this backend does not implement unshare(CLONE_FILES) \
+             (ENOSYS)",
+        ),
+    ] {
+        let guest = guest.to_str().expect("guest path should be UTF-8");
+        let args = [
+            "--backend=kvm",
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--",
+            guest,
+        ];
+        let output = hermit(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{guest}: stdout:\n{}\nstderr:\n{}",
+            stdout(&output),
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(refusal),
+            "{guest}: no named refusal:\n{}",
+            stderr(&output)
+        );
+    }
+}
+
 /// tests/c/setns_refusal_rows.c: the setns(2) calls Detcore refuses by name
 /// (`Detcore::handle_setns`): into a user, PID, mount or time namespace
 /// through the nsfs file of its namespace link, and through a pidfd. With
