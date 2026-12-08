@@ -12,10 +12,17 @@
 //! signals are ignored (`SIG_IGN`) and the signal mask. `flush_signal_handlers`
 //! (kernel/signal.c, called with `force_default` 0 from `begin_new_exec` in
 //! fs/exec.c) sets every other handler to `SIG_DFL` and clears each action's
-//! flags and mask. A guest therefore starts with what the process that
-//! launched Hermit left, and Hermit does not change it: `nohup hermit run
-//! prog` leaves SIGHUP ignored in `prog`. It is an input of the run, which
-//! Detcore declares at the guest's first image
+//! flags and mask. A guest therefore starts with the dispositions the process
+//! that launched Hermit left: Hermit records them before it creates any
+//! thread and restores exactly those in the guest's launch, so glibc's
+//! handlers for Hermit's own threads never reach it, and `nohup hermit run
+//! prog` leaves SIGHUP ignored in `prog`
+//! (https://github.com/facebookexperimental/hermit/issues/583). The signal
+//! MASK is not the launcher's on ptrace: Reverie's launch
+//! (`reset_signal_handling`) clears it, so run and record start the guest,
+//! and declare it, with an empty mask; whether the guest should inherit the
+//! launcher's mask instead is an open decision. Either way the state is an
+//! input of the run, which Detcore declares at the guest's first image
 //! (`detcore_model::summary::InitialSignals`) and a recording keeps
 //! (`Metadata::initial_signals`).
 //!

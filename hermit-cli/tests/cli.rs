@@ -207,6 +207,7 @@ static PAUSE_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGCHLD_BUSY_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RECORD_LOCK_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SETNS_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static START_DISPOSITIONS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static UNSHARE_TASK_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLOSE_RANGE_UNSHARE_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static USER_NS_FSID_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -3608,6 +3609,11 @@ fn close_range_unshare_rows_guest() -> &'static Path {
 /// `tests/c/setns_rows.c`, built once per test process.
 fn setns_rows_guest() -> &'static Path {
     SETNS_ROWS_GUEST.get_or_init(|| compile_c_guest("setns_rows"))
+}
+
+/// `tests/c/start_dispositions.c`, built once per test process.
+fn start_dispositions_guest() -> &'static Path {
+    START_DISPOSITIONS_GUEST.get_or_init(|| compile_c_guest("start_dispositions"))
 }
 
 /// `tests/c/record_lock_wait.c`, built once per test process.
@@ -29246,6 +29252,129 @@ fn run_ptrace_setns_refuses_by_name_what_it_does_not_model() {
     );
 }
 
+/// `command` as a launcher that ignores exactly the signals in `ignored` would
+/// start it: in the child, before its exec, every signal but SIGKILL and
+/// SIGSTOP is set to SIG_IGN if listed and to SIG_DFL if not, with the raw
+/// system call, which reaches glibc's reserved signals 32 and 33 too.
+fn launched_ignoring(command: &mut Command, ignored: &'static [i32]) {
+    // SAFETY: the callback makes only raw system calls and allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            for signal in 1..=64 {
+                if signal == libc::SIGKILL || signal == libc::SIGSTOP {
+                    continue;
+                }
+                let handler = if ignored.contains(&signal) {
+                    libc::SIG_IGN
+                } else {
+                    libc::SIG_DFL
+                };
+                let action: [u64; 4] = [handler as u64, 0, 0, 0];
+                if libc::syscall(
+                    libc::SYS_rt_sigaction,
+                    signal,
+                    action.as_ptr(),
+                    std::ptr::null_mut::<u64>(),
+                    8,
+                ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// tests/c/start_dispositions.c: a guest starts with its launcher's signal
+/// dispositions, as Linux starts a program (`SIG_IGN` survives exec, so
+/// `nohup hermit run prog` leaves SIGHUP ignored in `prog`), and nothing
+/// Hermit's own process did in between changes them
+/// (`detcore::launcher_signals`). glibc installs its SIGSETXID handler (signal
+/// 33) at a process's first `pthread_create`, over an inherited `SIG_IGN`, and
+/// the first run with an empty host-qualification cache starts a thread
+/// before it clones its guest (the x86-64-v3 XINUSE probe), so that run's
+/// guest used to start with signal 33 at `SIG_DFL` where a later run's started
+/// with it ignored; a cgo Go runtime then took one branch fewer and `podman
+/// build` made a different image. Each launcher here gets private caches, so
+/// its first run measures the host for x86-64-v3 and its second reuses that
+/// verdict; both must print what the guest prints natively, less Reverie's own
+/// SIGTTIN and SIGTTOU.
+#[test]
+fn run_ptrace_the_guest_starts_with_its_launchers_signal_dispositions_on_a_first_run_too() {
+    let _guard = hermit_run_guard();
+    let guest = start_dispositions_guest();
+    let guest_arg = guest.to_str().expect("guest path should be UTF-8");
+    for ignored in [&[libc::SIGHUP, 33][..], &[][..]] {
+        let mut native = Command::new(guest);
+        launched_ignoring(&mut native, ignored);
+        let native = native.output().expect("the guest should run natively");
+        assert!(native.status.success(), "native guest failed: {native:?}");
+        // Reverie's ptrace tracee start-up ignores SIGTTIN (21) and SIGTTOU
+        // (22) after the launcher's dispositions are restored, as it always has.
+        let expected: String = String::from_utf8(native.stdout)
+            .expect("the guest prints ASCII")
+            .char_indices()
+            .map(|(index, mark)| {
+                if index + 1 == libc::SIGTTIN as usize || index + 1 == libc::SIGTTOU as usize {
+                    'I'
+                } else {
+                    mark
+                }
+            })
+            .collect();
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let cache = directory.path().join("cache");
+        let runtime = directory.path().join("runtime");
+        fs::create_dir(&cache).unwrap();
+        fs::create_dir(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        // A named x86-64-v3 qualifies the host in every run, from the cache
+        // when it holds a verdict and with the probe's thread when not.
+        let args = [
+            "--backend=ptrace",
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--cpu-profile=x86-64-v3",
+            "--",
+            guest_arg,
+        ];
+        for attempt in ["first", "second"] {
+            let mut command = hermit_command(&args);
+            command
+                .env("XDG_CACHE_HOME", &cache)
+                .env("XDG_RUNTIME_DIR", &runtime);
+            launched_ignoring(&mut command, ignored);
+            let output = hermit_test::hermit_output(
+                &format!("hermit {args:?}, {attempt} run, launcher ignoring {ignored:?}"),
+                &mut command,
+            );
+            assert_success(&output, &args);
+            assert_eq!(
+                stdout(&output),
+                expected,
+                "the {attempt} run's guest started with other dispositions than its launcher's \
+                 (ignored {ignored:?}; '.' default, 'I' ignored, 'C' a handler, signals 1..64)"
+            );
+        }
+        let measured = fs::read_dir(cache.join("hermit")).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("cpu-profile-x86-64-v3-probe-")
+            })
+        });
+        assert!(
+            measured,
+            "the first run with empty caches should have measured the host for x86-64-v3, \
+             so that it started the probe's thread before cloning its guest"
+        );
+    }
+}
+
 /// tests/c/setns_rows.c: setns(2) through the nsfs files of namespace links
 /// (`Detcore::handle_setns`). In namespaces it first makes for itself, the
 /// guest enters UTS namespaces in turn by their descriptors (Detcore's own
@@ -29420,6 +29549,132 @@ fn run_ptrace_a_blocking_signalfd_read_waits_in_turns() {
         assert_eq!(lines.next(), Some("done"), "{printed}");
         assert_eq!(lines.next(), None, "{printed}");
     }
+}
+
+/// One `run --strict --verify --verify-strict` run of
+/// tests/nested-containers/repro/sigchld_signalfd.c with `args`, required at
+/// bitwise parity with INFO messages compared. Returns the guest's stdout.
+fn sigchld_signalfd_at_parity(args: &[&str]) -> String {
+    let guest = sigchld_signalfd_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let mut command = vec![
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+    ];
+    command.extend_from_slice(args);
+    let output = hermit(&command);
+    assert_success(&output, &command);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{args:?}: {verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "{args:?}: no INFO messages compared: {verdict}"
+        );
+    }
+    stdout(&output)
+}
+
+/// The exit codes `printed`'s rounds reaped, sorted, after checking that
+/// every round line has the guest's form and the output ends with `done`.
+fn sigchld_signalfd_reaped(printed: &str) -> Vec<i32> {
+    let mut lines = printed.lines();
+    assert!(
+        lines.next().is_some_and(|line| line.starts_with("start ")),
+        "{printed}"
+    );
+    let mut reaped = Vec::new();
+    let mut done = false;
+    for (round, line) in lines.by_ref().enumerate() {
+        if line == "done" {
+            done = true;
+            break;
+        }
+        assert!(
+            line.starts_with(&format!("round {round}: t=")) && line.contains(" signo=17 code=1 "),
+            "unexpected round line {line:?} in:\n{printed}"
+        );
+        let (_, codes) = line
+            .split_once(" reaped:")
+            .unwrap_or_else(|| panic!("no reaped list in {line:?} in:\n{printed}"));
+        reaped.extend(codes.split_whitespace().filter_map(|entry| {
+            entry
+                .split_once("(exit")
+                .map(|(code, _)| code)
+                .and_then(|code| code.parse::<i32>().ok())
+        }));
+    }
+    assert!(done && lines.next().is_none(), "{printed}");
+    reaped.sort_unstable();
+    reaped
+}
+
+/// tests/nested-containers/repro/sigchld_signalfd.c with `8 4000`, the form
+/// that first exposed the bug: eight children exit while a busy sibling makes
+/// 4000 system calls and the parent reads its blocking SIGCHLD signalfd.
+/// Before Detcore made a new signalfd physically nonblocking (d59c9ef0), the
+/// read ran in the kernel outside the schedule and rejoined it at a turn the
+/// host's timing chose: 6 of 6 verify runs diverged on 4a600a44, and 4 of 6
+/// on 552727e8 built without d59c9ef0 and e3d29f6d. Each of three runs must
+/// reach bitwise parity and reap every child once.
+#[test]
+fn run_ptrace_a_signalfd_read_beside_a_busy_sibling_is_deterministic() {
+    let _guard = hermit_run_guard();
+    for _ in 0..3 {
+        let printed = sigchld_signalfd_at_parity(&["8", "4000"]);
+        assert_eq!(
+            sigchld_signalfd_reaped(&printed),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 100],
+            "{printed}"
+        );
+    }
+}
+
+/// tests/nested-containers/repro/sigchld_signalfd.c with `2 0 5000 read
+/// thread-busy 0 100000`: a second thread reads the SIGCHLD signalfd while
+/// the main thread, which blocks SIGCHLD too, stays runnable making up to
+/// 100000 system calls, so a child's SIGCHLD send does not name the reader.
+/// Linux wakes every signalfd reader of the process (`signalfd_notify`), and
+/// so does the scheduler since e3d29f6d (`Scheduler::ready_signal_pollers`):
+/// the reader runs on the turn after the send and reads child 1's record 7.5
+/// ms of virtual time after child 1's own last clock reading (the child's exit
+/// lands late under the busy thread). Built without e3d29f6d, the reader waited
+/// for its poll backoff and woke 29 ms after it; the bound is 15 ms.
+#[test]
+fn run_ptrace_a_queued_signal_wakes_a_signalfd_reader_it_does_not_name() {
+    let _guard = hermit_run_guard();
+    let printed =
+        sigchld_signalfd_at_parity(&["2", "0", "5000", "read", "thread-busy", "0", "100000"]);
+    assert_eq!(sigchld_signalfd_reaped(&printed), vec![1, 2], "{printed}");
+    let first = printed
+        .lines()
+        .find(|line| line.starts_with("round 0: "))
+        .unwrap_or_else(|| panic!("no first round in:\n{printed}"));
+    let woke: i64 = first
+        .split_once(" 1(exit ")
+        .and_then(|(_, rest)| rest.split_once(" woke +"))
+        .and_then(|(_, rest)| rest.split_once(" us)"))
+        .and_then(|(micros, _)| micros.parse().ok())
+        .unwrap_or_else(|| panic!("no wake delay for child 1 in {first:?}"));
+    assert!(
+        (0..=15_000).contains(&woke),
+        "the reader woke {woke} us after child 1 exited: {first:?}"
+    );
 }
 
 /// tests/nested-containers/repro/pidns_exit.c: after unshare(CLONE_NEWPID),
@@ -30051,17 +30306,19 @@ fn guest_mount_and_user_namespaces_read_as_on_linux() {
     }
 }
 
-/// A host mount below one the caller's own mount covers is no input of the
-/// run. The outside, an `unshare -Urm` standing in for the host, mounts a
-/// tmpfs at `covered` with another at `covered/x`; the run covers `covered`
-/// with its own `--mount type=tmpfs,target=...`. While the guest waits, the
-/// outside unmounts `covered/x` and removes its directory, which detaches
-/// the guest namespace's copy of that mount (a removed mountpoint detaches
-/// its mounts in every namespace), as logind's removal of `/run/user/<uid>`
-/// at a logout does under `--mount type=tmpfs,target=/run`. The guest's
-/// next mount call follows the host's detach with a warning and the run
-/// finishes. Before the host's `covered` was left out of the guest's mount
-/// table, it was a mount the guest is shown, and the run stopped by name.
+/// A host mount below one the caller's own mount covers may vanish without
+/// stopping the run. The outside, an `unshare -Urm` standing in for the
+/// host, mounts a tmpfs at `covered` with another at `covered/x`; the run
+/// covers `covered` with its own `--mount type=tmpfs,target=...`. While the
+/// guest waits, the outside unmounts `covered/x` and removes its directory,
+/// which detaches the guest namespace's copy of that mount (a removed
+/// mountpoint detaches its mounts in every namespace), as logind's removal
+/// of `/run/user/<uid>` at a logout does under
+/// `--mount type=tmpfs,target=/run`. The host's `covered` stays in the
+/// guest's mount table under the caller's tmpfs, as Linux lists a covered
+/// mount. The vanished mount is neither shown nor an operand of the guest's
+/// next mount call, so Detcore's mount model follows the host's detach with
+/// a warning (its reconcile) and the run finishes.
 #[test]
 fn a_host_mount_below_a_callers_covering_mount_may_vanish() {
     let _guard = hermit_run_guard();
@@ -30115,13 +30372,78 @@ echo "exit=$?"
     );
 }
 
+/// A guest that removes a caller's covering tmpfs still meets the host's
+/// changes below the host mount it exposes. The outside (an `unshare -Urm`
+/// standing in for the host) mounts a tmpfs at `covered` with another at
+/// `covered/x`; the run covers `covered` with its own tmpfs. The guest
+/// unmounts that tmpfs, exposing the host's `covered`, and waits; the
+/// outside unmounts `covered/x` and removes it; the guest then binds
+/// `covered` non-recursively, which Linux refuses while it holds a locked
+/// child and allows once it holds none. The result depends on the host's
+/// timing, so the run stops by name.
+#[test]
+fn a_guest_that_uncovers_a_covered_host_mount_still_stops_on_its_host_changes() {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let fixture = r#"
+hermit=$1; dir=$2; d=$dir/covered
+mkdir "$d" && mount -t tmpfs none "$d" && mkdir "$d/x" && mount -t tmpfs none "$d/x" \
+    && mkfifo "$dir/ready" "$dir/release" || { echo setup-failed; exit 0; }
+timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z \
+    --mount "type=tmpfs,target=$d" -- /bin/sh -c '
+        umount "$3" && echo uncovered && echo seeded > "$1" && cat "$2" > /dev/null \
+            && mkdir -p /tmp/b && mount --bind "$3" /tmp/b; echo "bind rc=$?"
+    ' guest "$dir/ready" "$dir/release" "$d" > "$dir/out" 2> "$dir/err" &
+run=$!
+if ! timeout 120 cat "$dir/ready" > /dev/null; then
+    kill "$run"; wait "$run"; echo "never-seeded exit=$?"; exit 0
+fi
+umount "$d/x" && rmdir "$d/x" || { echo removal-failed; exit 0; }
+timeout 120 sh -c 'echo released > "$1"' sh "$dir/release" || echo release-timed-out
+wait "$run"
+echo "exit=$?"
+"#;
+    let output = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--",
+            "/bin/sh",
+            "-c",
+        ])
+        .arg(fixture)
+        .arg("fixture")
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .arg(directory.path())
+        .output()
+        .expect("run the uncovered-mount fixture");
+    let guest_stdout = fs::read_to_string(directory.path().join("out")).unwrap_or_default();
+    let guest_stderr = fs::read_to_string(directory.path().join("err")).unwrap_or_default();
+    assert_eq!(
+        stdout(&output),
+        format!("exit={HERMIT_POLICY_REFUSAL_EXIT}\n"),
+        "fixture: {output:?}\nguest stdout:\n{guest_stdout}\nhermit stderr:\n{guest_stderr}"
+    );
+    assert_eq!(
+        guest_stdout, "uncovered\n",
+        "hermit stderr:\n{guest_stderr}"
+    );
+    assert!(
+        guest_stderr.contains("a bind of it checks the locked children it had"),
+        "the stop names the bind that depends on the host's detach; hermit stderr:\n{guest_stderr}"
+    );
+}
+
 /// The host-`/etc` fixture of the two tests below, run inside an
 /// `unshare -Urm` that stands in for the host: its `/etc` is a directory
 /// this test owns, holding every entry of the real `/etc` as a symbolic
 /// link into an rbind of it, except two regular files (`hosts`, `shells`)
-/// and one directory (`hermit-test.d`, holding `inner`). The guest copies
-/// its mount namespace (`unshare -m`, as podman and buildah do), reads the
-/// three files, and waits; the outside then changes them as `mode` says; the
+/// and two directories (`hermit-test.d` and `hermit-gone.d`, each holding
+/// `inner`). In `caller` mode the run also binds a file of the fixture's
+/// over the guest's `/etc/hosts` (`--bind`). The guest copies its mount
+/// namespace (`unshare -m`, as podman and buildah do), reads the four
+/// files, and waits; the outside then changes them as `mode` says; the
 /// guest copies its mount namespace again and reads them again. Returns the
 /// fixture's own output (`exit=<hermit's status>`), the guest's stdout and
 /// hermit's stderr.
@@ -30137,13 +30459,17 @@ for entry in /etc/* /etc/.[!.]*; do
 done
 rm -f "$etc/hosts" "$etc/shells"
 echo launch-hosts > "$etc/hosts" && echo launch-shells > "$etc/shells" \
-    && mkdir "$etc/hermit-test.d" && echo launch-inner > "$etc/hermit-test.d/inner" \
+    && mkdir "$etc/hermit-test.d" "$etc/hermit-gone.d" \
+    && echo launch-inner > "$etc/hermit-test.d/inner" \
+    && echo launch-gone > "$etc/hermit-gone.d/inner" \
+    && echo caller-hosts > "$dir/caller-hosts" \
     && mount --bind "$etc" /etc && mkfifo "$dir/ready" "$dir/release" \
     || { echo setup-failed; exit 0; }
-timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z -- /bin/sh -c '
-    unshare -m true && cat /etc/hosts /etc/shells /etc/hermit-test.d/inner && echo seeded > "$1" \
-        && cat "$2" > /dev/null && unshare -m true && cat /etc/hosts /etc/shells \
-        && cat /etc/hermit-test.d/inner 2> /dev/null; echo guest-done
+bind=; [ "$mode" = caller ] && bind="--bind=$dir/caller-hosts:/etc/hosts"
+timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z $bind -- /bin/sh -c '
+    read_all() { cat /etc/hosts /etc/shells /etc/hermit-test.d/inner /etc/hermit-gone.d/inner; }
+    unshare -m true && read_all && echo seeded > "$1" && cat "$2" > /dev/null \
+        && unshare -m true && read_all; echo guest-done
 ' guest "$dir/ready" "$dir/release" > "$dir/out" 2> "$dir/err" &
 run=$!
 if ! timeout 120 cat "$dir/ready" > /dev/null; then
@@ -30154,10 +30480,13 @@ files)
     echo rewritten-hosts > "$etc/hosts.new" && mv "$etc/hosts.new" "$etc/hosts" \
         && echo rewritten-shells > "$etc/shells" \
         && echo rewritten-inner > "$etc/hermit-test.d/inner.new" \
-        && mv "$etc/hermit-test.d/inner.new" "$etc/hermit-test.d/inner" || echo change-failed ;;
-directory)
-    rm "$etc/hermit-test.d/inner" && mkdir "$etc/hermit-test.d.new" \
-        && mv -T "$etc/hermit-test.d.new" "$etc/hermit-test.d" || echo change-failed ;;
+        && mv "$etc/hermit-test.d/inner.new" "$etc/hermit-test.d/inner" \
+        && mkdir "$etc/hermit-gone.d.new" && echo rewritten-gone > "$etc/hermit-gone.d.new/inner" \
+        && rm -r "$etc/hermit-gone.d" && mv "$etc/hermit-gone.d.new" "$etc/hermit-gone.d" \
+        || echo change-failed ;;
+caller)
+    echo rewritten-caller > "$dir/caller-hosts.new" \
+        && mv "$dir/caller-hosts.new" "$dir/caller-hosts" || echo change-failed ;;
 esac
 timeout 120 sh -c 'echo released > "$1"' sh "$dir/release" || echo release-timed-out
 wait "$run"
@@ -30184,19 +30513,16 @@ echo "exit=$?"
     (output, guest_stdout, guest_stderr)
 }
 
-/// A host that rewrites its `/etc` files during a run reaches neither the
-/// guest nor the run: the guest reads `hosts` (replaced by rename, as
-/// ldconfig, configuration management and a coredump daemon's state file
-/// are) and `shells` (rewritten in place) as they were at launch, from the
-/// frozen copies the staged `/etc` holds, and the run finishes. Before, the
-/// mirror bound each host file: the rewrite in place reached the guest, and
-/// the rename left the bind on the unlinked old file, whose copy in the
-/// guest's next mount namespace no longer matched the mount model, so the
-/// run stopped by name ("model mount at .../etc/hosts has no counterpart in
-/// the kernel table"; S1's acceptance stopped so on /etc/coredumper.state).
-/// A directory the mirror binds as a unit is not affected by a file
-/// replaced inside it: the run goes on, and the guest reads the directory's
-/// new file, as it reads any host directory's.
+/// A host that changes its `/etc` during a run reaches neither the guest nor
+/// the run: the guest reads `hosts` (replaced by rename, as ldconfig,
+/// configuration management and a coredump daemon's state file are),
+/// `shells` (rewritten in place), a file replaced inside a directory, and a
+/// whole directory replaced by rename, all as they were at launch, from the
+/// staged copy, and the run finishes. Before, the stage bound each top-level
+/// entry of the host's: a rewrite in place, or any change inside a bound
+/// directory, reached the guest mid-run, and a file replaced by rename left
+/// its bind on the unlinked old file, so the guest's next mount namespace
+/// copy no longer matched the mount model and the run stopped by name.
 #[test]
 fn a_host_etc_rewritten_mid_run_reads_as_at_launch() {
     let (output, guest_stdout, guest_stderr) = host_etc_changed_mid_run("files");
@@ -30207,33 +30533,32 @@ fn a_host_etc_rewritten_mid_run_reads_as_at_launch() {
     );
     assert_eq!(
         guest_stdout,
-        "launch-hosts\nlaunch-shells\nlaunch-inner\n\
-         launch-hosts\nlaunch-shells\nrewritten-inner\nguest-done\n",
+        "launch-hosts\nlaunch-shells\nlaunch-inner\nlaunch-gone\n\
+         launch-hosts\nlaunch-shells\nlaunch-inner\nlaunch-gone\nguest-done\n",
         "hermit stderr:\n{guest_stderr}"
     );
 }
 
-/// What still stops: a host change that the guest's reads and mount calls
-/// can still meet. Replacing by rename a directory the staged `/etc` binds
-/// from the host as a unit leaves that bind on the removed directory, so the
-/// guest's next copy of its mount namespace no longer matches the mount
-/// model, and the run stops by name before the guest reads the directory
-/// again.
+/// What the staged copy does not cover still stops: a file the caller binds
+/// into the guest's `/etc` (`--bind`) stays the host's, live, and a host
+/// that replaces it by rename mid-run changes the root of a mount the guest
+/// is shown, so the run stops by name before the guest reads it again.
 #[test]
-fn a_host_etc_directory_replaced_mid_run_still_stops() {
-    let (output, guest_stdout, guest_stderr) = host_etc_changed_mid_run("directory");
+fn a_callers_etc_bind_replaced_mid_run_still_stops() {
+    let (output, guest_stdout, guest_stderr) = host_etc_changed_mid_run("caller");
     assert_eq!(
         stdout(&output),
         format!("exit={HERMIT_POLICY_REFUSAL_EXIT}\n"),
         "fixture: {output:?}\nguest stdout:\n{guest_stdout}\nhermit stderr:\n{guest_stderr}"
     );
     assert_eq!(
-        guest_stdout, "launch-hosts\nlaunch-shells\nlaunch-inner\n",
+        guest_stdout, "caller-hosts\nlaunch-shells\nlaunch-inner\nlaunch-gone\n",
         "hermit stderr:\n{guest_stderr}"
     );
     assert!(
-        guest_stderr.contains("/etc/hermit-test.d has no counterpart in the kernel table"),
-        "the stop names the replaced directory; hermit stderr:\n{guest_stderr}"
+        guest_stderr
+            .contains("the host changed the root of a mount the guest is shown (/etc/hosts)"),
+        "the stop names the replaced bind; hermit stderr:\n{guest_stderr}"
     );
 }
 
