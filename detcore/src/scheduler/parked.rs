@@ -142,8 +142,16 @@ pub(super) enum AlarmReach {
     /// mask lets in, after this generation, as Linux's interruptible sleep
     /// under the call's mask ends (`sys_rt_sigsuspend`). Nothing is done here.
     BackendSuspend,
-    /// Waiting where this backend cannot interrupt the wait: a futex wait, a
-    /// call outside the schedule, or another wait outside the run queue that
+    /// Parked in a precise futex wait that a signal may end, because the
+    /// backend hands a restart errno at a syscall stop to its own signal
+    /// delivery (`supports_blocked_wait_signal_interruption`, N8a), so the
+    /// wait filed a signal watch (`FutexSignalWatch`): it is woken for the
+    /// copy (`Scheduler::wake_futex_alarm_receiver`), as Linux's
+    /// `signal_wake_up` ends the wait.
+    FutexWait,
+    /// Waiting where this backend cannot interrupt the wait: a futex wait on a
+    /// backend without `supports_blocked_wait_signal_interruption`, a call
+    /// outside the schedule, or another wait outside the run queue that
     /// neither the observation protocol nor the step-2 drain ends (not a
     /// backend-served `rt_sigsuspend`, `BackendSuspend`). Passed over (D1).
     OutOfReach,
@@ -1775,6 +1783,17 @@ impl Scheduler {
                     }
                 }
             }
+            AlarmReach::FutexWait => {
+                // As a poller above: woken while the alarm priority is spent,
+                // it would wait behind the run queue's own choice, which
+                // could take the copy first, so it waits for the next pass.
+                if self.alarm_priority_available() {
+                    self.refuse_contested_guest_send_claim(pid, tid);
+                    if self.wake_futex_alarm_receiver(tid) {
+                        self.parked.alarm_takers.insert(pid, tid);
+                    }
+                }
+            }
             // A backend-served `rt_sigsuspend` is woken for the copy by the
             // step-2 drain after this generation (`wake_backend_signal_waits`).
             AlarmReach::TakesAtItsProbe
@@ -1946,22 +1965,25 @@ impl Scheduler {
     /// (kernel/signal.c:3776-3777). An unknown temporary mask makes the
     /// choice unknown, and nothing is chosen.
     ///
-    /// Under `AlarmReachRule::Backend`, on a backend that cannot interrupt a
-    /// blocked wait for a signal (`passes_over_waits_it_cannot_interrupt`),
-    /// one more thread is passed over, which Linux would choose: one waiting
-    /// where Linux interrupts the wait for the signal (`signal_wake_up`) but
-    /// this backend cannot (`AlarmReach::OutOfReach`: a futex wait, a call
-    /// outside the schedule, or another wait outside the run queue that
-    /// neither the observation protocol nor the step-2 drain ends; a
-    /// backend-served `rt_sigsuspend`, which the drain ends, is counted,
+    /// Under `AlarmReachRule::Backend`, one more thread is passed over, which
+    /// Linux would choose: one waiting where Linux interrupts the wait for the
+    /// signal (`signal_wake_up`) but this backend cannot
+    /// (`AlarmReach::OutOfReach`: a futex wait on a backend without
+    /// `supports_blocked_wait_signal_interruption`, a call outside the
+    /// schedule, or another wait outside the run queue that neither the
+    /// observation protocol nor the step-2 drain ends; a backend-served
+    /// `rt_sigsuspend`, which the drain ends, is counted,
     /// `AlarmReach::BackendSuspend`). It cannot take the copy until
     /// that wait ends, so choosing it would leave the copy pending, and could
     /// leave the run without progress where the signal's handler is what ends
     /// the wait; passing it over, as Linux passes over a thread that cannot
     /// take a signal now (a stopped or traced one, lines 957-958), lets the
-    /// walk reach a thread that can. This is the named KVM gap D1, until the
-    /// backend can interrupt such a wait (N8a; tracked under
-    /// <https://github.com/rrnewton/hermit/issues/4485>). The
+    /// walk reach a thread that can. This is the named KVM gap D1 (tracked
+    /// under <https://github.com/rrnewton/hermit/issues/4485>). N8a gave KVM
+    /// that capability, so a futex wait is counted there and woken for the
+    /// copy (`AlarmReach::FutexWait`); a call outside the schedule, which the
+    /// backend gives a signal only when host timing completes it, and the
+    /// other waits outside the run queue are still passed over. The
     /// thread is decided first, before its request slot is read
     /// (`reads_settled_signal_state`). `AlarmReachRule::Linux` counts it, to
     /// name the difference and to refuse a fatal copy that would otherwise
@@ -1982,10 +2004,10 @@ impl Scheduler {
                 let Some((_, identity)) = self.real_timers.task_identity(pid, thread) else {
                     return (thread, Wants::No);
                 };
-                // D1, keyed on the backend's capability: the pass-over ends when
-                // the backend can interrupt such a wait (N8a).
+                // D1: a wait the backend cannot interrupt is passed over. A
+                // futex wait leaves that set where the backend can interrupt it
+                // (N8a, `AlarmReach::FutexWait`).
                 if rule == AlarmReachRule::Backend
-                    && self.passes_over_waits_it_cannot_interrupt()
                     && self.alarm_reach(pid, thread, identity) == AlarmReach::OutOfReach
                 {
                     return (thread, Wants::No);
@@ -2029,17 +2051,6 @@ impl Scheduler {
                 (thread, if busy { Wants::Busy } else { Wants::Yes })
             })
             .collect()
-    }
-
-    /// Whether the receiver choice passes over a thread waiting where this
-    /// backend cannot interrupt the wait for a signal (D1,
-    /// `AlarmReach::OutOfReach`): exactly while the backend lacks
-    /// `supports_blocked_wait_signal_interruption`. N8a gives KVM that
-    /// capability, and the choice then counts such a thread, as Linux does;
-    /// N8a must also interrupt the wait then, or the copy waits for it
-    /// (<https://github.com/rrnewton/hermit/issues/4929>).
-    pub(super) fn passes_over_waits_it_cannot_interrupt(&self) -> bool {
-        !self.backend.supports_blocked_wait_signal_interruption
     }
 
     /// How `tid`, a live thread of `pid` whose exact lifetime is `task`, can
@@ -2093,6 +2104,20 @@ impl Scheduler {
         // review of https://github.com/rrnewton/hermit/pull/5221, finding 1).
         if self.backend_suspend_mask(tid).is_some() {
             return AlarmReach::BackendSuspend;
+        }
+        // N8a: a precise futex wait files a signal watch only where a signal
+        // may end it (`Detcore::futex_wait_signal_watch`), and the step that
+        // wakes it for the copy reads that watch, as the cross-task drain does
+        // for a guest's send. A PI waiter's watch counts too: the wake keeps
+        // its place in the word's queue (`force_unblock_thread_at`). One
+        // already woken for a signal (`FutexWaiter::woken`) is queued to run,
+        // and its turn checks for the copy itself.
+        if self.backend.supports_blocked_wait_signal_interruption
+            && self
+                .parked_futex_waiter(tid)
+                .is_some_and(|waiter| waiter.signal_watch.is_some() && !waiter.woken)
+        {
+            return AlarmReach::FutexWait;
         }
         if !self.run_queue.contains_tid(tid) {
             return AlarmReach::OutOfReach;
@@ -2187,6 +2212,42 @@ impl Scheduler {
         woken
     }
 
+    /// Wake `tid`, the thread Linux's `complete_signal` chose for a SIGALRM in
+    /// its process's shared queue, from the precise futex wait it is parked in
+    /// (`AlarmReach::FutexWait`, N8a), as Linux's `signal_wake_up` ends that
+    /// wait (kernel/signal.c:1032 at v6.17) and as the cross-task drain wakes
+    /// such a waiter for a guest's send. Only when the copy ends the wait now
+    /// (`parked_futex_interrupting_signals`: SIGALRM unblocked by the wait's
+    /// mask, and caught or fatal by default under the dispositions in force at
+    /// this commit point, with no guest thread holding the turn); otherwise the
+    /// wait stays parked with its deadline, as a Linux waiter the signal does
+    /// not interrupt. The woken turn answers `Signaled`, which the futex
+    /// handler reports as the call's restart errno after it finds the copy
+    /// still pending for it, and the backend's delivery at that call's return
+    /// applies the guest's disposition: the handler and then `EINTR` or a
+    /// restart, or the end of the process. At the front of its band, and
+    /// served by the alarm priority (`alarm_woken`), so it is the thread that
+    /// takes the copy. Returns whether it woke the thread.
+    fn wake_futex_alarm_receiver(&mut self, tid: DetTid) -> bool {
+        let bit = kernel_signal_bit(libc::SIGALRM);
+        if self
+            .parked_futex_interrupting_signals(tid, bit)
+            .is_none_or(|interrupting| interrupting & bit == 0)
+        {
+            return false;
+        }
+        let mut request = Resources::new(tid);
+        request.insert(
+            ResourceID::InboundSignal(crate::types::SigWrapper(libc::SIGALRM)),
+            Permission::W,
+        );
+        let woken = self.force_unblock_thread_at(tid, request, true);
+        if woken {
+            self.parked.alarm_woken.insert(tid);
+        }
+        woken
+    }
+
     /// At a new copy of `pid`'s SIGALRM in its shared queue, published by the
     /// scheduler: Linux's `complete_signal` runs once per generated copy and
     /// moves the process's `curr_target` to the thread its walk chose
@@ -2227,13 +2288,12 @@ impl Scheduler {
         {
             tracing::debug!(
                 "[dtid {}] SIGALRM for process {} goes to {}: Linux wakes this thread, \
-                 which waits where this backend cannot interrupt the wait (a futex \
-                 wait, a call outside the schedule, or another wait outside the run \
-                 queue; KVM gap D1 until N8a, \
-                 https://github.com/rrnewton/hermit/issues/4929)",
+                 which waits where this backend cannot interrupt the wait ({}; KVM gap \
+                 D1, https://github.com/rrnewton/hermit/issues/4929)",
                 linux,
                 pid,
                 chosen.map_or_else(|| "no thread yet".to_string(), |t| format!("dtid {t}")),
+                self.uninterruptible_waits(),
             );
             if chosen.is_none()
                 && let Some(refusal) = self.fatal_alarm_refusal(pid, linux)
@@ -2268,15 +2328,28 @@ impl Scheduler {
         let state = self.read_guest_signal_state(linux).ok()?;
         state.default_action_ends_process(libc::SIGALRM).then(|| {
             format!(
-                "hermit: unsupported on the KVM backend: interrupting a futex wait, a call \
-                 outside the schedule, or another wait outside the run queue for a signal. \
+                "hermit: unsupported on the KVM backend: interrupting {} for a signal. \
                  A SIGALRM for process {pid}, whose action is the default, which ends the \
                  process, goes to dtid {linux}, which waits in such a wait, and no other \
                  thread can take it now; Linux ends the process at once, and here it would end \
                  only when that wait does, or never; refusing the run rather than delaying it \
-                 (KVM gap D1 until N8a, https://github.com/rrnewton/hermit/issues/4929)"
+                 (KVM gap D1, https://github.com/rrnewton/hermit/issues/4929)",
+                self.uninterruptible_waits(),
             )
         })
+    }
+
+    /// The waits this backend cannot interrupt for a signal, which the receiver
+    /// choice passes over (D1, `AlarmReach::OutOfReach`), as the refusal and
+    /// the DEBUG record name them: a futex wait only without
+    /// `supports_blocked_wait_signal_interruption` (N8a,
+    /// `AlarmReach::FutexWait`).
+    fn uninterruptible_waits(&self) -> &'static str {
+        if self.backend.supports_blocked_wait_signal_interruption {
+            "a call outside the schedule, or another wait outside the run queue"
+        } else {
+            "a futex wait, a call outside the schedule, or another wait outside the run queue"
+        }
     }
 
     /// [`Self::first_alarm_taker_entry`]'s thread, for the tests.

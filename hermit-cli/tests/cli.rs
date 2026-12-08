@@ -381,6 +381,7 @@ static EXEC_WITH_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PIVOT_ROOT_WITHOUT_PROC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXIT_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static REALTIME_SIBLING_SIGNAL_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static SIGNAL_WAKES_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLOSE_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static MEMFD_SEALS_FEXECVE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_NEWPID_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4409,6 +4410,32 @@ fn realtime_sibling_signal_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "realtime-sibling-signal guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn signal_wakes_blocked_sibling_guest() -> &'static Path {
+    SIGNAL_WAKES_BLOCKED_SIBLING_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("signal-wakes-blocked-sibling");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the signal-wakes-blocked-sibling guest directory");
+        let guest = build_root.join("signal_wakes_blocked_sibling");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(repository.join("tests/c/signal_wakes_blocked_sibling.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the signal-wakes-blocked-sibling guest");
+        assert!(
+            output.status.success(),
+            "signal-wakes-blocked-sibling guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -17030,6 +17057,43 @@ fn run_ptrace_a_realtime_signal_to_a_sibling_thread() {
     run_realtime_sibling_signal("--backend=ptrace");
 }
 
+/// tests/c/signal_wakes_blocked_sibling.c: a thread blocked in `read(2)` or
+/// in a `FUTEX_WAIT` runs the handler (`SA_RESTART`) of a signal a sibling
+/// sends it with tgkill(2), and the wait goes on: the read restarts, and the
+/// futex wait returns to its caller's loop. For SIGUSR1 and SIGRTMIN+1, Linux
+/// prints one line per case. KVM never ran the handler of a thread waiting on
+/// a futex until it reported `supports_blocked_wait_signal_interruption`
+/// (N8a): the run hung, and S1's chroot child stopped at Go's broadcast of a
+/// credential call to its futex-parked threads. Linux's lines on each
+/// backend, at L2.
+fn run_signal_wakes_blocked_sibling(backend: &str) {
+    let guest = signal_wakes_blocked_sibling_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        run_l2_shell_script(backend, &format!("{guest}; echo rc=$?")),
+        "SIGUSR1 in read: handler ran, wait ended\nSIGUSR1 in futex: handler ran, wait ended\n\
+         SIGRTMIN+1 in read: handler ran, wait ended\nSIGRTMIN+1 in futex: handler ran, wait \
+         ended\nrc=0\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_a_signal_wakes_a_blocked_sibling_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_a_signal_wakes_a_blocked_sibling_as_on_ptrace") {
+        eprintln!("skipping the KVM blocked-sibling signal case: /dev/kvm is unavailable");
+        return;
+    }
+    run_signal_wakes_blocked_sibling("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_a_signal_wakes_a_blocked_sibling() {
+    run_signal_wakes_blocked_sibling("--backend=ptrace");
+}
+
 /// tests/c/close_release_order.c: a child holds the only write ends of three
 /// pipes, whose read ends the parent's epoll watches, and closes them all
 /// with one call: its exit, a close_range(2) (also one from descriptor 0,
@@ -29300,7 +29364,8 @@ const RAW_SELECT_MODES: [&str; 4] = [
 /// (https://github.com/rrnewton/hermit/issues/4485): a caught signal to a
 /// child parked in `pause` or in a polled `read` of a pipe (slice D), to one
 /// in a `poll` whose probe never takes a pending signal (slice D), and to one
-/// waiting on a futex (N8a); a default-fatal SIGTERM (slice F); SIGKILL
+/// waiting on a futex (no slice yet; N8a ends such a wait for a signal of the
+/// waiter's own process); a default-fatal SIGTERM (slice F); SIGKILL
 /// (slice G); and a default stop (stage X2). A fail-closed run ends with the policy-refusal status naming
 /// the refusal, and the sender prints nothing after its call. With
 /// `--allow-unsupported-syscalls` the call returns ENOSYS and the child sees
@@ -29347,7 +29412,8 @@ fn run_kvm_guest_signals_kvm_cannot_yet_deliver_are_named_refusals() {
         ),
         (
             "futex",
-            "waits on a futex, and KVM cannot interrupt a futex wait for a signal (N8a)",
+            "waits on a futex, which KVM does not yet end for a signal another process sends \
+             (stage X1)",
             "kill of USR1: -1 ENOSYS\nchild: futex wait returned -1 ETIMEDOUT\n\
              child: handler ran 0 time(s)\nchild exited 0\n",
         ),
@@ -33928,7 +33994,7 @@ fn restarted_poll_under_network_recording(backend: &[&str], mode: &str, port: Op
 /// (`send_sigqueue` -> `prepare_signal` -> `sig_ignored`, kernel/signal.c:1966-2030
 /// and 104-123 at v6.12), so the process's `curr_target` stays where it was.
 /// In tests/c/alarm_receiver_reach.c's `ignmove` such a SIGALRM falls due
-/// while the leader waits on a futex word, which KVM passes over (D1), and the
+/// while the leader waits on a futex word, which KVM passed over before N8a (D1), and the
 /// handler of a later SIGALRM runs natively on A (10 of 10 runs), which the
 /// walk from the leader reaches first. KVM ran the receiver choice for the
 /// dropped copy too, moved `curr_target` to B, and ran that handler on B. In
@@ -35353,23 +35419,27 @@ fn a_timed_socketpair_receive_records_and_replays_as_on_linux() {
 /// kernel/signal.c:999-1027 at v6.17). In tests/c/alarm_receiver_reach.c's
 /// `dfljoin` modes the only thread that wants the signal, the main thread,
 /// waits in `pthread_join`, and in `dflfutex` the only thread waits on a futex
-/// word; KVM cannot interrupt either wait until N8a (D1), and in `dfljoin`
-/// the worker blocks the signal, so KVM has no thread to end the process
-/// through. The copy used to wait: `dfljoin` printed all 100 lines and died
-/// after them, `dfljoinforever` never ended, and `dflfutex` ended as a model
-/// deadlock (exit 121). Now each run is refused by name at the expiry, naming
-/// the unsupported interruption. The `p*` modes take the same expiry from a
-/// POSIX timer (`timer_create`, SIGEV_SIGNAL), whose signal Linux gives a
-/// thread the same way (`posixtimer_queue_sigqueue` calls `complete_signal`,
-/// lines 1943-1953): they behaved as the others did before them, here too,
-/// until the Claude review of slice 2's round 3 (finding 1).
+/// word; in `dfljoin` the worker blocks the signal. The `p*` modes take the
+/// same expiry from a POSIX timer (`timer_create`, SIGEV_SIGNAL), whose signal
+/// Linux gives a thread the same way (`posixtimer_queue_sigqueue` calls
+/// `complete_signal`, lines 1943-1953). On KVM the copy used to wait for the
+/// futex wait to end: `dfljoin` printed all 100 lines and died after them,
+/// `dfljoinforever` never ended, and `dflfutex` ended as a model deadlock (exit
+/// 121). Then each run was refused by name at the expiry, as KVM could not
+/// interrupt a futex wait for a signal (D1). Since N8a KVM can
+/// (`supports_blocked_wait_signal_interruption`): the receiver choice wakes
+/// the waiter for the copy (`AlarmReach::FutexWait`), the futex call ends with
+/// its restart errno, and the backend's delivery at its return ends the
+/// process, at the expiry, as on Linux and ptrace
+/// (`a_fatal_alarm_ends_a_joining_process_at_the_expiry`).
 /// `dflfutexblocked`'s thread blocks the signal, so Linux keeps the copy
-/// pending and the timed wait runs out: no refusal; nor for its POSIX-timer
-/// twin, `pdflfutexblocked`.
+/// pending and the timed wait runs out; nor does its POSIX-timer twin,
+/// `pdflfutexblocked`, end.
 #[test]
-fn run_kvm_a_fatal_alarm_that_d1_passes_over_is_refused_by_name() {
+fn run_kvm_a_fatal_alarm_ends_a_joining_process_at_the_expiry() {
+    use std::os::unix::process::ExitStatusExt;
     if !Path::new("/dev/kvm").exists() {
-        eprintln!("skipping the KVM fatal-alarm refusal cases: /dev/kvm is unavailable");
+        eprintln!("skipping the KVM fatal-alarm cases: /dev/kvm is unavailable");
         return;
     }
     for mode in ["dflfutexblocked", "pdflfutexblocked"] {
@@ -35396,14 +35466,8 @@ fn run_kvm_a_fatal_alarm_that_d1_passes_over_is_refused_by_name() {
         ];
         let output = hermit(&args);
         assert_eq!(
-            output.status.code(),
-            Some(HERMIT_POLICY_REFUSAL_EXIT),
-            "{mode}: {output:?}"
-        );
-        let refusal = stderr(&output);
-        assert!(
-            refusal.contains("unsupported on the KVM backend: interrupting a futex wait")
-                && refusal.contains("refusing the run rather than delaying it"),
+            output.status.signal(),
+            Some(libc::SIGALRM),
             "{mode}: {output:?}"
         );
         let printed = stdout(&output);
@@ -35411,7 +35475,7 @@ fn run_kvm_a_fatal_alarm_that_d1_passes_over_is_refused_by_name() {
             .lines()
             .filter(|line| line.starts_with("tick "))
             .count();
-        assert!(ticks < 100, "{mode}: {ticks} lines before the refusal");
+        assert!(ticks < 100, "{mode}: {ticks} lines before SIGALRM");
         assert!(
             !printed.contains("joined: not killed") && !printed.contains("futex:"),
             "{mode}: {printed}"
@@ -35431,7 +35495,7 @@ const FATAL_ALARM_MODES: [&str; 6] = [
     "pdflfutex",
 ];
 
-/// The ptrace control of `run_kvm_a_fatal_alarm_that_d1_passes_over_is_refused_by_name`:
+/// The ptrace control of `run_kvm_a_fatal_alarm_ends_a_joining_process_at_the_expiry`:
 /// the process dies of SIGALRM at the expiry, as on Linux, and the blocked
 /// negative case's timed wait runs out.
 #[test]
@@ -35472,78 +35536,17 @@ fn a_fatal_alarm_ends_a_joining_process_at_the_expiry() {
     }
 }
 
-/// D1, a KNOWN DIVERGENCE (<https://github.com/rrnewton/hermit/issues/4929>;
-/// accepted as a named KVM gap until N8a): tests/c/alarm_receiver_reach.c's
-/// `join` mode, in which the main thread waits in `pthread_join` (a futex
-/// wait) for a worker that makes system calls until the SIGALRM handler sets a
-/// flag. Linux wakes the main thread, which the expiry names and which wants
-/// the signal, so the handler runs there and the run prints `on_leader=1`
-/// (`complete_signal`, kernel/signal.c:963-997 at v6.17). KVM cannot interrupt
-/// a futex wait for a signal until N8a
-/// (`supports_blocked_wait_signal_interruption`), so its receiver choice
-/// passes the main thread over and the handler runs on the worker:
-/// `on_leader=0`. This pins that behaviour at bitwise parity, so that
-/// N8a changes it deliberately, here and in
-/// `kvm_alarm_reaches_a_futex_waiting_main_thread_after_n8a`
-/// (tracked under https://github.com/rrnewton/hermit/issues/4485, pending the
-/// owner's approval). The difference is never
-/// silent: the parked module's DEBUG names it for the copy, the main thread
-/// (dtid 3) as Linux's receiver and the worker (dtid 5) as KVM's. Not INFO,
-/// which `--verify-strict` and the cross-backend parity pass compare. `pjoin`
-/// takes the expiry from a POSIX timer (`timer_create`, SIGEV_SIGNAL), which
-/// Linux gives a thread the same way (`posixtimer_queue_sigqueue` calls
-/// `complete_signal`, kernel/signal.c:1943-1953): the same pass-over, and the
-/// same record, which its copy lacked until the Claude review of slice 2's
-/// round 3 (finding 1).
+/// tests/c/alarm_receiver_reach.c's `join` and `pjoin` modes on KVM: the main
+/// thread waits in `pthread_join` (a futex wait) for a worker that makes
+/// system calls until the SIGALRM handler, from `ITIMER_REAL` (`join`) or a
+/// POSIX timer (`pjoin`), sets a flag. Linux wakes the main thread, which the
+/// expiry names and which wants the signal, so the handler runs there:
+/// `on_leader=1` (`complete_signal`, kernel/signal.c:963-997 at v6.17). KVM
+/// passed the main thread over until it could interrupt a futex wait for a
+/// signal (N8a: `supports_blocked_wait_signal_interruption`, the named gap D1
+/// of <https://github.com/rrnewton/hermit/issues/4929>), and the handler ran
+/// on the worker (`on_leader=0`). Linux's line at L2.
 #[test]
-fn run_kvm_a_futex_waiting_main_thread_is_passed_over_until_n8a() {
-    if !Path::new("/dev/kvm").exists() {
-        eprintln!("skipping the KVM futex-waiting receiver case: /dev/kvm is unavailable");
-        return;
-    }
-    for mode in ["join", "pjoin"] {
-        assert_eq!(
-            alarm_receiver_reach_at_l2(&["--backend=kvm"], mode),
-            format!("mode={mode} on_leader=0 eintr=0 n=0\n")
-        );
-    }
-    let _guard = hermit_run_guard();
-    let guest = alarm_receiver_reach_guest()
-        .to_str()
-        .expect("guest path should be UTF-8");
-    for mode in ["join", "pjoin"] {
-        let args = [
-            "--backend=kvm",
-            "run",
-            "--strict",
-            "--base-env=minimal",
-            "--epoch=2026-01-01T00:00:00Z",
-            "--",
-            guest,
-            mode,
-        ];
-        let mut command = hermit_command(&args);
-        command.env("RUST_LOG", "detcore::scheduler::parked=debug");
-        let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
-        assert_success(&output, &args);
-        let named: Vec<String> = stderr(&output)
-            .lines()
-            .filter(|line| line.contains("KVM gap D1 until N8a"))
-            .map(str::to_owned)
-            .collect();
-        assert!(
-            matches!(named.as_slice(), [line] if line.contains("[dtid 3] SIGALRM for process 3 goes to dtid 5")),
-            "{mode}: {named:?}"
-        );
-    }
-}
-
-/// The N8a flip of `run_kvm_a_futex_waiting_main_thread_is_passed_over_until_n8a`:
-/// Linux's result, which KVM reaches only once it can interrupt a futex wait
-/// for a signal. Remove the `ignore`, and that test, together with D1's
-/// entry under https://github.com/rrnewton/hermit/issues/4485.
-#[test]
-#[ignore = "N8a: KVM cannot interrupt a futex wait for a signal until supports_blocked_wait_signal_interruption holds there, so D1 passes the waiting main thread over (https://github.com/rrnewton/hermit/issues/4929)"]
 fn kvm_alarm_reaches_a_futex_waiting_main_thread_after_n8a() {
     assert!(Path::new("/dev/kvm").exists(), "N8a's flip needs /dev/kvm");
     for mode in ["join", "pjoin"] {
@@ -35554,7 +35557,7 @@ fn kvm_alarm_reaches_a_futex_waiting_main_thread_after_n8a() {
     }
 }
 
-/// The ptrace control of `run_kvm_a_futex_waiting_main_thread_is_passed_over_until_n8a`:
+/// The ptrace control of `kvm_alarm_reaches_a_futex_waiting_main_thread_after_n8a`:
 /// ptrace wakes the main thread waiting in `pthread_join` for the copy, as
 /// Linux does, from `ITIMER_REAL` (`join`) and from a POSIX timer (`pjoin`).
 #[test]
@@ -79865,10 +79868,10 @@ fn a_signal_discarded_by_its_named_task_or_namespace_init_reaches_no_take() {
 /// the same `--strict --verify --verify-strict`, now that Detcore admits the
 /// guest's sends to another process on KVM (stage X1 slice C of the KVM
 /// cross-process signal design, https://github.com/rrnewton/hermit/issues/4485).
-/// Twelve rows are not here, each with the same KVM answer before that
-/// change:
-/// - `kept-after-discard`: the futex wait ends ETIMEDOUT, and the handler
-///   runs after it, as KVM cannot end a futex wait for a signal (N8a);
+/// `kept-after-discard` joined them with N8a: before it, KVM's futex wait
+/// ended ETIMEDOUT and the handler ran after it, as KVM could not end a
+/// futex wait for a signal. Eleven rows are not here, each with the same
+/// KVM answer before that change:
 /// - `kept-timer-after-discard`: refused by name (`sigchld-decision-mismatch`),
 ///   as the timer's expiry is a signal the scheduler sends, which KVM takes
 ///   only as a published SIGCHLD;
@@ -79899,6 +79902,7 @@ fn run_kvm_a_signal_linux_discards_when_sent_ends_no_wait_and_reaches_no_take() 
             ("sleep-dfl", "nanosleep 0 0, handled 0", None),
             ("sleep-ign", "nanosleep 0 0, handled 0", None),
             ("wait4-dfl", "wait4 child 0, status 7, handled 0", None),
+            ("kept-after-discard", "futex -1 EINTR, handled 1", None),
             ("blocked-keeps", "handled 1", None),
             ("self-take", "sigtimedwait 10 0, handled 0", None),
             (

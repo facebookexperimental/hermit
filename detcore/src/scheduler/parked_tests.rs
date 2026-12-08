@@ -10390,6 +10390,11 @@ enum AlarmThread {
     /// Parked in a futex wait, which the observation cannot interrupt;
     /// SIGALRM unblocked.
     FutexWait,
+    /// Parked in a precise futex wait that filed a signal watch, as a futex
+    /// wait does where the backend lets a signal end it
+    /// (`supports_blocked_wait_signal_interruption`, N8a); SIGALRM unblocked
+    /// by the wait's mask and caught.
+    WatchedFutexWait,
     /// A vfork parent waiting for its child; SIGALRM unblocked.
     VforkParent,
     /// A vfork parent waiting for its child outside the schedule
@@ -10520,6 +10525,28 @@ fn choose_alarm_receiver(
                 let mut r = Resources::new(tid);
                 r.insert(ResourceID::FutexWait, Permission::W);
                 s.next_turns[&tid].req.put(Ok(r));
+            }
+            AlarmThread::WatchedFutexWait => {
+                // The park files the thread's `FutexWait` request itself.
+                s.sleep_futex_waiter(
+                    &tid,
+                    FutexID::private(mm, 0x404110),
+                    None,
+                    u32::MAX,
+                    Some(FutexSignalWatch {
+                        unblocked: SIGALRM_BIT,
+                        defers_default_stops: false,
+                        pid: 100,
+                        tid: raw,
+                    }),
+                );
+                s.test_kernel_signal_states.insert(
+                    tid,
+                    KernelSignalState {
+                        caught: SIGALRM_BIT,
+                        ..Default::default()
+                    },
+                );
             }
             AlarmThread::VforkParent => {
                 file_ordinary(&mut s, tid);
@@ -11606,17 +11633,34 @@ fn a_sigreturn_continuation_goes_before_an_alarm_taker() {
 /// https://github.com/rrnewton/hermit/issues/4929 (review round 2, finding
 /// B): D1 follows the backend's capability, not the backend. Once the backend
 /// can interrupt a blocked wait for a signal (N8a's
-/// `supports_blocked_wait_signal_interruption`), the choice counts the waiter
-/// as Linux does, so turning the capability on retires the pass-over.
+/// `supports_blocked_wait_signal_interruption`), a precise futex wait files a
+/// signal watch, and the choice counts its waiter as Linux does
+/// (`AlarmReach::FutexWait`). A futex wait with no watch, which such a wait
+/// files only where no signal may end it, and a call outside the schedule,
+/// which the backend gives a signal only when host timing completes it, are
+/// still passed over with the capability; Linux's rule counts each of them.
 #[test]
 fn the_d1_pass_over_follows_the_blocked_wait_capability() {
     use AlarmThread::*;
     let t = DetTid::from_raw;
-    for (threads, without, with) in [
-        (&[FutexWait, Pause][..], Some(t(101)), Some(t(100))),
-        (&[FutexWait][..], None, Some(t(100))),
+    for (threads, without, with, linux) in [
+        (
+            &[WatchedFutexWait, Pause][..],
+            Some(t(101)),
+            Some(t(100)),
+            Some(t(100)),
+        ),
+        (&[WatchedFutexWait][..], None, Some(t(100)), Some(t(100))),
+        (
+            &[FutexWait, Pause][..],
+            Some(t(101)),
+            Some(t(101)),
+            Some(t(100)),
+        ),
+        (&[FutexWait][..], None, None, Some(t(100))),
         (
             &[OutsideWithUnknownRejoin, Runnable][..],
+            Some(t(101)),
             Some(t(101)),
             Some(t(100)),
         ),
@@ -11626,17 +11670,67 @@ fn the_d1_pass_over_follows_the_blocked_wait_capability() {
             .alarm_recipients(task(100, 100).process)
             .expect("recipients");
         let pid = DetPid::from_raw(100);
-        assert!(s.passes_over_waits_it_cannot_interrupt(), "{threads:?}");
+        assert!(!s.backend.supports_blocked_wait_signal_interruption);
         assert_eq!(s.alarm_receiver(pid, &recipients), without, "{threads:?}");
         s.backend.supports_blocked_wait_signal_interruption = true;
-        assert!(!s.passes_over_waits_it_cannot_interrupt(), "{threads:?}");
         assert_eq!(s.alarm_receiver(pid, &recipients), with, "{threads:?}");
         assert_eq!(
             s.alarm_receiver_and_walk(pid, &recipients, AlarmReachRule::Linux)
                 .0,
-            with,
+            linux,
             "{threads:?}"
         );
+    }
+}
+
+/// N8a: with the capability, the selection wakes a futex waiter that Linux's
+/// `complete_signal` chooses for a SIGALRM, as `signal_wake_up` ends its wait
+/// (kernel/signal.c:1032 at v6.17): it leaves the futex, is queued with the
+/// copy's delivery as its request, and is the alarm taker step 3 resumes
+/// first. A waiter whose dispositions no longer let the copy end the wait
+/// (here SIGALRM became ignored) stays parked, and nothing takes the copy for
+/// it.
+#[test]
+fn a_futex_waiter_chosen_for_the_alarm_is_woken_with_the_capability() {
+    for (ignored, woken) in [(false, true), (true, false)] {
+        let (mut s, _, _) = choose_alarm_receiver(&[AlarmThread::WatchedFutexWait], None);
+        let waiter = DetTid::from_raw(100);
+        assert!(s.is_parked_futex_waiter(waiter), "passed over without it");
+        assert_eq!(s.first_alarm_taker(), None);
+        if ignored {
+            s.test_kernel_signal_states.insert(
+                waiter,
+                KernelSignalState {
+                    ignored: SIGALRM_BIT,
+                    ..Default::default()
+                },
+            );
+        }
+        s.backend.supports_blocked_wait_signal_interruption = true;
+        s.select_parked_alarm().unwrap();
+        assert_eq!(
+            s.is_parked_futex_waiter(waiter),
+            !woken,
+            "ignored={ignored}"
+        );
+        assert_eq!(s.run_queue.contains_tid(waiter), woken, "ignored={ignored}");
+        assert_eq!(
+            s.parked.alarm_woken.contains(&waiter),
+            woken,
+            "ignored={ignored}"
+        );
+        assert_eq!(
+            s.first_alarm_taker(),
+            woken.then_some(waiter),
+            "ignored={ignored}"
+        );
+        if woken {
+            let request = s.next_turns[&waiter].req.try_read().unwrap().unwrap();
+            assert!(request.resources.contains_key(&ResourceID::InboundSignal(
+                crate::types::SigWrapper(libc::SIGALRM)
+            )));
+        }
+        assert!(!s.backend_failed());
     }
 }
 
@@ -11653,11 +11747,13 @@ fn replace_signal_sets(b: &Backend, pid: i32, tid: i32, sets: reverie::SignalSet
 /// it waits in a futex wait), is refused by name: Linux ends the process at
 /// once, whatever that thread waits in, and the copy would otherwise wait for
 /// the wait to end. A copy a handler catches, or one the process ignores, is
-/// not refused.
+/// not refused. The refusal names the waits the backend cannot interrupt: a
+/// futex wait among them only without `supports_blocked_wait_signal_interruption`
+/// (N8a).
 #[test]
 fn a_fatal_alarm_that_d1_leaves_without_a_receiver_is_refused_by_name() {
     let t = DetTid::from_raw;
-    let (s, b, _) = choose_alarm_receiver(&[AlarmThread::FutexWait], None);
+    let (mut s, b, _) = choose_alarm_receiver(&[AlarmThread::FutexWait], None);
     let pid = DetPid::from_raw(100);
     let recipients = b
         .alarm_recipients(task(100, 100).process)
@@ -11688,7 +11784,17 @@ fn a_fatal_alarm_that_d1_leaves_without_a_receiver_is_refused_by_name() {
         .expect("a fatal default copy is refused");
     assert!(
         refusal.contains("refusing the run rather than delaying it")
-            && refusal.contains("KVM gap D1 until N8a"),
+            && refusal.contains("KVM gap D1,")
+            && refusal.contains("interrupting a futex wait, a call outside the schedule"),
+        "{refusal}"
+    );
+    s.backend.supports_blocked_wait_signal_interruption = true;
+    let refusal = s
+        .fatal_alarm_refusal(pid, t(100))
+        .expect("a fatal default copy is refused");
+    assert!(
+        refusal.contains("interrupting a call outside the schedule, or another wait")
+            && !refusal.contains("futex"),
         "{refusal}"
     );
 }
@@ -11739,10 +11845,11 @@ fn a_masked_ppoll_that_files_its_mask_takes_the_alarm_at_its_probe() {
 }
 
 /// https://github.com/rrnewton/hermit/issues/4929 (D1, accepted as a named
-/// KVM gap until N8a): Linux's choice counts a thread waiting where it
-/// interrupts the wait but this backend cannot (a futex wait), and the
-/// backend's choice passes over it, so that a thread that can take the copy
-/// does. The two choices are computed apart, the second only to name the
+/// KVM gap, which N8a narrowed to the waits KVM still cannot interrupt):
+/// Linux's choice counts a thread waiting where it interrupts the wait but
+/// this backend cannot (here a futex wait, on a backend without
+/// `supports_blocked_wait_signal_interruption`), and the backend's choice
+/// passes over it, so that a thread that can take the copy does. The two choices are computed apart, the second only to name the
 /// difference at DEBUG (`note_alarm_generation`).
 #[test]
 fn the_linux_choice_differs_from_the_backends_only_by_the_named_gap() {

@@ -2074,7 +2074,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         // On a backend whose kernel reports the guest's signal state, a
         // `KernelSignalWait` below decides interruption against the temporary
         // mask instead (`with_wait_mask`), and the probes carry no mask.
-        let kernel_signal_wait = self.cfg.backend.supports_blocked_wait_signal_interruption;
+        let kernel_signal_wait =
+            crate::syscalls::kernel_delivery_ends_blocked_waits(&self.cfg.backend);
         // The probes' mask cell and the mask it holds, kept to write back after
         // a removal in that cell (`remove_signals_discarded_under_a_temporary_mask_in`).
         let probe_mask_cell = sigmask
@@ -2685,10 +2686,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // returns, so a pending caught `SIGCHLD` ends it as on Linux, whoever
         // sent it, at a turn that host timing can choose: a known gap that this
         // wait had before (`KernelSignalWait::for_select`).
-        let mut signals = self
-            .cfg
-            .backend
-            .supports_blocked_wait_signal_interruption
+        let mut signals = crate::syscalls::kernel_delivery_ends_blocked_waits(&self.cfg.backend)
             .then(|| KernelSignalWait::for_select(guest));
         let mask_cell = signals.as_ref().map(|_| stack.reserve::<KernelSigset>());
         // This frame holds the scratch stack across every probe, so the
@@ -3276,7 +3274,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             // The copies are given back before the time left is written: their
             // red-zone window may cover the guest's timeout, which Linux never
             // sees.
-            let result = if self.cfg.backend.supports_blocked_wait_signal_interruption {
+            let result = if crate::syscalls::kernel_delivery_ends_blocked_waits(&self.cfg.backend) {
                 let result = self
                     .wait_on_masked_ppoll_probe(
                         guest,
@@ -4125,7 +4123,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         if call.sigmask().is_some()
             && call.timeout() != 0
             && self.cfg.sequentialize_threads
-            && self.cfg.backend.supports_blocked_wait_signal_interruption
+            && crate::syscalls::kernel_delivery_ends_blocked_waits(&self.cfg.backend)
         {
             return self.handle_internal_masked_epoll_pwait(guest, call).await;
         }
@@ -4430,7 +4428,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         } else if self.cfg.sequentialize_threads
             && !zero_timeout
-            && (args.arg4 == 0 || self.cfg.backend.supports_blocked_wait_signal_interruption)
+            && (args.arg4 == 0
+                || crate::syscalls::kernel_delivery_ends_blocked_waits(&self.cfg.backend))
         {
             // With threads sequentialized, a call that may wait polls, as
             // epoll_pwait does, rather than waiting in the kernel inside the

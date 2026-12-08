@@ -817,21 +817,27 @@ const STAGING_LEN: usize = std::mem::size_of::<libc::stat>()
 /// signal (`wait_event_interruptible` in `do_lock_file_wait`, fs/locks.c,
 /// returns `-ERESTARTSYS`), and Detcore ends it the same way only where it
 /// can tell that a signal is pending for the waiting thread and hand the
-/// kernel's delivery a restart errno: a backend that reports the guest's
-/// signal state and lets a restart errno reach the kernel
-/// (`BackendCapabilities::supports_blocked_wait_signal_interruption`: ptrace
-/// and e9patch), or the in-guest delivery gate, which decides deliverability
-/// from the thread's published mask (`Config::in_guest_signal_delivery`).
-/// Anywhere else no signal could ever end the wait, and a restart errno
-/// could reach guest code, so the wait is refused rather than kept with
-/// other semantics.
+/// kernel's delivery a restart errno: a backend whose kernel delivers the
+/// guest's signals, reports the guest's signal state and lets a restart errno
+/// reach that delivery (`crate::syscalls::kernel_delivery_ends_blocked_waits`:
+/// ptrace and e9patch), or the in-guest delivery gate, which decides
+/// deliverability from the thread's published mask
+/// (`Config::in_guest_signal_delivery`). Anywhere else no signal could ever
+/// end the wait, and a restart errno could reach guest code, so the wait is
+/// refused rather than kept with other semantics. KVM, which owns signal
+/// delivery, is refused too, although it reports
+/// `supports_blocked_wait_signal_interruption` since N8a: that serves its
+/// futex waits, and a waiting record lock that took the kernel's path hung
+/// there (tests/c/record_lock_wait.c, measured at N8a).
 fn record_lock_wait_refusal(cfg: &crate::Config) -> Option<&'static str> {
-    (!cfg.backend.supports_blocked_wait_signal_interruption && !cfg.in_guest_signal_delivery)
+    (!crate::syscalls::kernel_delivery_ends_blocked_waits(&cfg.backend)
+        && !cfg.in_guest_signal_delivery)
         .then_some(
-            "this backend neither reports the guest's signal state with restart errnos reaching \
-             the kernel's signal delivery (supports_blocked_wait_signal_interruption) nor runs \
-             the in-guest delivery gate, so Detcore cannot end the wait for a signal as Linux's \
-             wait_event_interruptible in do_lock_file_wait does",
+            "this backend neither lets its kernel's own signal delivery end the wait, with the \
+             guest's signal state reported and restart errnos reaching that delivery \
+             (kernel_delivery_ends_blocked_waits), nor runs the in-guest delivery gate, so \
+             Detcore cannot end the wait for a signal as Linux's wait_event_interruptible in \
+             do_lock_file_wait does",
         )
 }
 

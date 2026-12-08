@@ -4999,7 +4999,6 @@ pub(crate) fn real_time_expiration_kept_pending() -> bool {
 /// three host-set readings named at `DEFAULT_BACKEND_CAPABILITIES`) are
 /// taken from that constant. `None` for a set no known backend has.
 fn backend_name(capabilities: &BackendCapabilities) -> Option<&'static str> {
-    use detcore_model::config::set_kernel_signal_facts;
     const KNOWN: &[(&str, BackendCapabilities)] = &[
         ("ptrace", BackendCapabilities::PTRACE),
         ("e9patch", BackendCapabilities::E9PATCH),
@@ -5010,10 +5009,15 @@ fn backend_name(capabilities: &BackendCapabilities) -> Option<&'static str> {
     ];
     KNOWN.iter().find_map(|(name, known)| {
         let mut normalized = *capabilities;
-        set_kernel_signal_facts(
-            &mut normalized,
-            known.supports_blocked_wait_signal_interruption,
-        );
+        // Each fact from the constant itself: KVM's are not all one value
+        // since N8a (`supports_blocked_wait_signal_interruption` alone is set).
+        normalized.supports_blocked_wait_signal_interruption =
+            known.supports_blocked_wait_signal_interruption;
+        normalized.kernel_signal_state_is_guests = known.kernel_signal_state_is_guests;
+        normalized.kernel_signal_targets_are_predictable =
+            known.kernel_signal_targets_are_predictable;
+        normalized.host_task_reads_reach_guest_threads = known.host_task_reads_reach_guest_threads;
+        normalized.host_timed_signals_are_physical = known.host_timed_signals_are_physical;
         normalized.delivers_preemption_timer_events = known.delivers_preemption_timer_events;
         normalized.runs_guest_code_between_injections = known.runs_guest_code_between_injections;
         normalized.reports_sigreturns = known.reports_sigreturns;
@@ -16939,7 +16943,7 @@ impl Scheduler {
             || self.models_signal_targets
             || self.in_guest_signal_delivery
             || self.signal_control_installed()
-            || self.backend.supports_blocked_wait_signal_interruption
+            || crate::syscalls::kernel_delivery_ends_blocked_waits(&self.backend)
             || self.in_guest_sleep_sigalrm(dettid).is_some()
         {
             return;

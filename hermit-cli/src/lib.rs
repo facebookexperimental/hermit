@@ -9112,9 +9112,10 @@ mod tests {
             "provides_process_signal_control": kvm,
             "emulates_child_waits": kvm,
             // A Config field Hermit set from the backend's name before it was
-            // a stated capability. e9patch runs on ptrace and has its value.
+            // a stated capability. e9patch runs on ptrace and has its value;
+            // KVM reports it since N8a.
             "supports_blocked_wait_signal_interruption":
-                matches!(backend, CapabilityCase::Ptrace | CapabilityCase::E9patch),
+                matches!(backend, CapabilityCase::Ptrace | CapabilityCase::E9patch | CapabilityCase::Kvm),
             // Readings of the field above until A5 step 3c.0 split them out,
             // with its value on every backend.
             "kernel_signal_state_is_guests": matches!(backend, CapabilityCase::Ptrace | CapabilityCase::E9patch),
@@ -9497,7 +9498,7 @@ mod tests {
         for (backend, supports_interruption) in [
             (CapabilityCase::Ptrace, true),
             (CapabilityCase::Dbt, false),
-            (CapabilityCase::Kvm, false),
+            (CapabilityCase::Kvm, true),
             (CapabilityCase::Sabre, false),
             (CapabilityCase::Liteinst, false),
             (CapabilityCase::InGuestTrap, false),
