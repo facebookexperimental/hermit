@@ -93,6 +93,8 @@ const STATX_OFFSET: usize = REQ_OFFSET + 64;
 const NAME_OFFSET: usize = REQ_OFFSET + 512;
 const PATH_OFFSET: usize = 136 * 1024;
 const PATH_LEN: usize = 4096;
+const DATA_OFFSET: usize = 144 * 1024;
+const DATA_LEN: usize = 16 * 1024;
 
 /// A transient private mapping in the calling thread.
 struct Scratch {
@@ -271,6 +273,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 unique_id: le_u64(&buf, 40),
                 parent_unique_id: le_u64(&buf, 48),
                 classic_id: le_u32(&buf, 56),
+                classic_parent_id: le_u32(&buf, 60),
                 dev_major: le_u32(&buf, 16),
                 dev_minor: le_u32(&buf, 20),
                 magic: le_u64(&buf, 24),
@@ -290,6 +293,31 @@ impl<T: RecordOrReplay> Detcore<T> {
             return Err(PerformerFailure(
                 "statmount reported no mount namespace ID".to_owned(),
             ));
+        }
+        // DEBUG(d1): dump each read-back when asked, for divergence triage.
+        if let Some(dir) = std::env::var_os("HERMIT_D1_DUMP_TABLES") {
+            use std::io::Write;
+            static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let path = std::path::Path::new(&dir).join(format!("table-{n:03}-ns{ns_id}.txt"));
+            if let Ok(mut file) = std::fs::File::create(path) {
+                for m in &mounts {
+                    let _ = writeln!(
+                        file,
+                        "{} {} {} {} {} prop={:#x} peer={} master={} attr={:#x} root={}",
+                        m.unique_id,
+                        m.parent_unique_id,
+                        String::from_utf8_lossy(&m.mount_point),
+                        String::from_utf8_lossy(&m.fs_type),
+                        m.classic_id,
+                        m.propagation,
+                        m.peer_group,
+                        m.master,
+                        m.mnt_attr,
+                        String::from_utf8_lossy(&m.root)
+                    );
+                }
+            }
         }
         Ok(KernelTable { ns_id, mounts })
     }
@@ -640,18 +668,22 @@ impl<T: RecordOrReplay> Detcore<T> {
         &self,
         guest: &mut G,
         scratch: &Scratch,
-        call: Syscall,
+        mut call: Syscall,
         op: &MountOp,
         paths: &[(usize, bool)],
     ) -> Transition {
-        // Identify first: Linux resolves the operands before it looks at
-        // what the call asks, so a resolution error is the guest's answer
-        // even for a request the model would refuse by name.
-        let mut facts = Vec::with_capacity(paths.len());
+        // Identify every operand the model asks for, keeping Linux's lookup
+        // errors: the model orders them against its own checks, as Linux
+        // does (`Model::admit_lookups`).
+        let mut facts: Vec<Result<WireFact, i32>> = Vec::with_capacity(paths.len());
         for (path, follow) in paths {
+            if *path == 0 {
+                facts.push(Err(libc::EFAULT));
+                continue;
+            }
             match self.identify(guest, scratch, *path, *follow).await {
-                Ok(Ok(fact)) => facts.push(fact),
-                Ok(Err(errno)) => return Transition::Guest(Err(errno.into())),
+                Ok(Ok(fact)) => facts.push(Ok(fact)),
+                Ok(Err(errno)) => facts.push(Err(errno.into_raw())),
                 Err(PerformerFailure(detail)) => return Transition::Refused(detail),
             }
         }
@@ -688,7 +720,33 @@ impl<T: RecordOrReplay> Detcore<T> {
         )
         .await;
         match decision {
-            MountReply::Admit { effective_data: _ } => {}
+            MountReply::Admit {
+                effective_data: Some(data),
+            } => {
+                // The model's effective options for a filesystem it creates
+                // (machine-derived limits made explicit) replace the guest's
+                // data; everything else is the guest's call as made.
+                if data.len() + 1 > DATA_LEN {
+                    return Transition::Refused(
+                        "the model's effective mount options exceed the performer's buffer"
+                            .to_owned(),
+                    );
+                }
+                let mut bytes = data.clone();
+                bytes.push(0);
+                if let Err(errno) = guest
+                    .memory()
+                    .write_exact(scratch.addr_mut(DATA_OFFSET), &bytes)
+                {
+                    return Transition::Refused(format!("staging effective mount options: {errno}"));
+                }
+                let (sysno, mut args) = call.into_parts();
+                args.arg4 = scratch.at(DATA_OFFSET);
+                call = Syscall::from_raw(sysno, args);
+            }
+            MountReply::Admit {
+                effective_data: None,
+            } => {}
             MountReply::Refuse {
                 errno,
                 reason,
@@ -820,6 +878,31 @@ impl<T: RecordOrReplay> Detcore<T> {
         Ok(Some(guest.memory().read_cstring(addr)?.into_bytes()))
     }
 
+    /// The guest's own pointers for the operands the model asks to identify
+    /// (`linux_ns_model::Request::operands`), each with its follow rule.
+    /// `pointers` are the call's first two arguments: mount's source and
+    /// target, umount2's target, pivot_root's new root and old root.
+    fn operand_pointers(op: &MountOp, pointers: [usize; 2]) -> Vec<(usize, bool)> {
+        use linux_ns_model::OperandRole;
+        let request = crate::guest_mounts::request_of(op, linux_ns_model::NsId(0));
+        request
+            .operands()
+            .iter()
+            .map(|operand| {
+                let pointer = match (op, operand.role) {
+                    (MountOp::Mount { .. }, OperandRole::Source) => pointers[0],
+                    (MountOp::Mount { .. }, _) => pointers[1],
+                    (MountOp::PivotRoot { .. }, OperandRole::PutOld) => pointers[1],
+                    _ => pointers[0],
+                };
+                (
+                    pointer,
+                    operand.follow == linux_ns_model::Follow::FollowFinal,
+                )
+            })
+            .collect()
+    }
+
     /// Handle one call [`is_guest_mount_call`] owns, or an `unshare` with
     /// `CLONE_NEWNS`.
     pub(crate) async fn handle_guest_mount_call<G: Guest<Self>>(
@@ -836,31 +919,36 @@ impl<T: RecordOrReplay> Detcore<T> {
                 };
                 let source = Self::guest_string(guest, args.arg0)?;
                 let fstype = Self::guest_string(guest, args.arg2)?;
-                let mut flags = args.arg3 as u64;
-                if flags & MS_MGC_MSK == MS_MGC_VAL {
-                    flags &= !MS_MGC_MSK;
+                let flags = args.arg3 as u64;
+                let mut effective = flags;
+                if effective & MS_MGC_MSK == MS_MGC_VAL {
+                    effective &= !MS_MGC_MSK;
                 }
-                let bind = flags & linux_ns_model::MS_BIND != 0
-                    && flags & linux_ns_model::MS_REMOUNT == 0;
+                // The data argument matters only to a call that creates or
+                // reconfigures a filesystem; Linux ignores it otherwise.
+                let ignores_data = effective & linux_ns_model::MS_REMOUNT == 0
+                    && effective
+                        & (linux_ns_model::MS_BIND
+                            | linux_ns_model::MS_MOVE
+                            | linux_ns_model::MS_SHARED
+                            | linux_ns_model::MS_PRIVATE
+                            | linux_ns_model::MS_SLAVE
+                            | linux_ns_model::MS_UNBINDABLE)
+                        != 0;
+                let data = if ignores_data {
+                    None
+                } else {
+                    Self::guest_string(guest, args.arg4)?
+                };
                 let op = MountOp::Mount {
-                    source: source.clone(),
+                    source,
                     target,
                     fstype,
                     flags,
+                    data,
                 };
-                if bind {
-                    // Linux resolves the target first (`path_mount`'s
-                    // caller), then refuses an empty bind source with
-                    // EINVAL (`do_loopback`).
-                    if source.as_deref().is_none_or(<[u8]>::is_empty) {
-                        return Err(Errno::EINVAL.into());
-                    }
-                    self.guest_mount_transition(guest, call, op, &[(args.arg0, true), (args.arg1, true)])
-                        .await
-                } else {
-                    self.guest_mount_transition(guest, call, op, &[(args.arg1, true)])
-                        .await
-                }
+                let paths = Self::operand_pointers(&op, [args.arg0, args.arg1]);
+                self.guest_mount_transition(guest, call, op, &paths).await
             }
             Sysno::umount2 => {
                 let target = match Self::guest_string(guest, args.arg0) {
@@ -868,10 +956,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                     Ok(None) | Err(_) => return Err(Errno::EFAULT.into()),
                 };
                 let flags = args.arg1 as u64;
-                let follow = flags & linux_ns_model::UMOUNT_NOFOLLOW == 0;
                 let op = MountOp::Umount { target, flags };
-                self.guest_mount_transition(guest, call, op, &[(args.arg0, follow)])
-                    .await
+                let paths = Self::operand_pointers(&op, [args.arg0, 0]);
+                self.guest_mount_transition(guest, call, op, &paths).await
             }
             Sysno::pivot_root => {
                 let new_root = match Self::guest_string(guest, args.arg0) {
@@ -883,8 +970,8 @@ impl<T: RecordOrReplay> Detcore<T> {
                     Ok(None) | Err(_) => return Err(Errno::EFAULT.into()),
                 };
                 let op = MountOp::PivotRoot { new_root, put_old };
-                self.guest_mount_transition(guest, call, op, &[(args.arg0, true), (args.arg1, true)])
-                    .await
+                let paths = Self::operand_pointers(&op, [args.arg0, args.arg1]);
+                self.guest_mount_transition(guest, call, op, &paths).await
             }
             Sysno::unshare => self.handle_unshare_mount_ns(guest, call, args.arg0 as u64).await,
             // The new mount API: ENOSYS, as a kernel built without it answers

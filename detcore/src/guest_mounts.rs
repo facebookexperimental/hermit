@@ -41,7 +41,6 @@
 //! state is created lazily by the first seed.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::VecDeque;
 
 use detcore_model::pid::DetTid;
@@ -52,7 +51,6 @@ use serde::Serialize;
 /// `statmount(2)` propagation bits (`mnt_propagation`), as `mount(2)` names
 /// them.
 const MS_UNBINDABLE: u64 = 1 << 17;
-const MS_PRIVATE: u64 = 1 << 18;
 const MS_SLAVE: u64 = 1 << 19;
 const MS_SHARED: u64 = 1 << 20;
 
@@ -61,12 +59,6 @@ const MOUNT_ATTR_RDONLY: u64 = 0x1;
 const MOUNT_ATTR_NOSUID: u64 = 0x2;
 const MOUNT_ATTR_NODEV: u64 = 0x4;
 const MOUNT_ATTR_NOEXEC: u64 = 0x8;
-const MOUNT_ATTR_ATIME: u64 = 0x70;
-const MOUNT_ATTR_NOATIME: u64 = 0x10;
-const MOUNT_ATTR_RELATIME: u64 = 0x00;
-const MOUNT_ATTR_NODIRATIME: u64 = 0x80;
-const MOUNT_ATTR_IDMAP: u64 = 0x10_0000;
-const MOUNT_ATTR_NOSYMFOLLOW: u64 = 0x20_0000;
 
 /// `statmount(2)` `sb_flags` bits (`SB_*`).
 const SB_RDONLY: u32 = 0x1;
@@ -75,9 +67,9 @@ const SB_MANDLOCK: u32 = 0x40;
 const SB_DIRSYNC: u32 = 0x80;
 const SB_LAZYTIME: u32 = 0x200_0000;
 
-/// Model mount IDs of mounts the guest is never shown sit at and above this
-/// base, so they can never collide with a number the pool hands out.
-pub(crate) const HIDDEN_MOUNT_ID_BASE: u64 = 1 << 56;
+/// The model's own mount IDs sit at and above this base; they never reach
+/// the guest, which is shown pool numbers instead.
+const MODEL_MOUNT_ID_BASE: u64 = 1 << 40;
 
 /// The fixed block size and name length Detcore presents for filesystems it
 /// did not create (section 2.1's table of presented values).
@@ -96,6 +88,8 @@ pub struct KernelMount {
     pub parent_unique_id: u64,
     /// The classic mount ID `mountinfo` prints.
     pub classic_id: u32,
+    /// The classic ID of its parent.
+    pub classic_parent_id: u32,
     /// Superblock device major.
     pub dev_major: u32,
     /// Superblock device minor.
@@ -130,30 +124,29 @@ impl KernelMount {
         libc::makedev(self.dev_major, self.dev_minor)
     }
 
-    /// The per-mount options as Linux's `show_mountinfo` writes them
-    /// (`show_mnt_opts`, fs/proc_namespace.c).
-    fn mount_options(&self) -> Vec<u8> {
-        let mut out: Vec<u8> = if self.mnt_attr & MOUNT_ATTR_RDONLY != 0 {
-            b"ro".to_vec()
-        } else {
-            b"rw".to_vec()
-        };
-        let mut push = |flag: bool, text: &[u8]| {
-            if flag {
-                out.push(b',');
-                out.extend_from_slice(text);
-            }
-        };
-        push(self.mnt_attr & MOUNT_ATTR_NOSUID != 0, b"nosuid");
-        push(self.mnt_attr & MOUNT_ATTR_NODEV != 0, b"nodev");
-        push(self.mnt_attr & MOUNT_ATTR_NOEXEC != 0, b"noexec");
-        let atime = self.mnt_attr & MOUNT_ATTR_ATIME;
-        push(atime == MOUNT_ATTR_NOATIME, b"noatime");
-        push(self.mnt_attr & MOUNT_ATTR_NODIRATIME != 0, b"nodiratime");
-        push(atime == MOUNT_ATTR_RELATIME, b"relatime");
-        push(self.mnt_attr & MOUNT_ATTR_NOSYMFOLLOW != 0, b"nosymfollow");
-        push(self.mnt_attr & MOUNT_ATTR_IDMAP != 0, b"idmapped");
-        out
+    /// This row as the model reads a kernel table.
+    fn model_row(&self) -> nsm::KernelMount {
+        nsm::KernelMount {
+            mount_id: self.unique_id,
+            parent_id: self.parent_unique_id,
+            mount_point: self.mount_point.clone(),
+            root: self.root.clone(),
+            fs_type: self.fs_type.clone(),
+            source: self.source.clone(),
+            superblock: self.raw_device(),
+            attributes: self.mnt_attr,
+            peer_group: if self.propagation & MS_SHARED != 0 {
+                self.peer_group
+            } else {
+                0
+            },
+            master: if self.propagation & MS_SLAVE != 0 {
+                self.master
+            } else {
+                0
+            },
+            unbindable: self.propagation & MS_UNBINDABLE != 0,
+        }
     }
 
     /// The superblock options as `show_mountinfo` writes them: `rw`/`ro`,
@@ -182,26 +175,6 @@ impl KernelMount {
         out
     }
 
-    fn propagation(&self) -> nsm::Propagation {
-        let shared = self.propagation & MS_SHARED != 0;
-        let slave = self.propagation & MS_SLAVE != 0;
-        let master = (self.master != 0).then_some(self.master);
-        match (shared, slave) {
-            (true, true) => nsm::Propagation::SharedSlave {
-                peer: self.peer_group,
-                master,
-            },
-            (true, false) => nsm::Propagation::Shared(self.peer_group),
-            (false, true) => nsm::Propagation::Slave(master),
-            (false, false) if self.propagation & MS_UNBINDABLE != 0 => {
-                nsm::Propagation::Unbindable
-            }
-            (false, false) => {
-                let _ = MS_PRIVATE;
-                nsm::Propagation::Private
-            }
-        }
-    }
 }
 
 /// A namespace's whole mount table, as the performer read it back.
@@ -276,8 +249,10 @@ pub enum MountOp {
         target: Vec<u8>,
         /// The filesystem type (NULL is `None`).
         fstype: Option<Vec<u8>>,
-        /// The mount flags, `MS_MGC_VAL` already stripped.
+        /// The mount flags, as the guest passed them.
         flags: u64,
+        /// The mount data, read as a string (NULL is `None`).
+        data: Option<Vec<u8>>,
     },
     /// `umount2(2)`.
     Umount {
@@ -376,57 +351,38 @@ pub fn mount_flag_names(flags: u64) -> String {
     }
 }
 
-/// What the model does not cover yet, by name: a refusal of a request Linux
-/// would accept (step M1).
-fn unmodeled(op: &MountOp) -> Option<&'static str> {
-    match op {
-        MountOp::Mount { flags, .. } => {
-            let flags = *flags;
-            if flags & nsm::MS_REMOUNT != 0 {
-                // Bind-remounts of the same object reach the model, which
-                // refuses them by name itself (`remount-bind`) or answers
-                // Linux's EINVAL for distinct objects.
-                if flags & nsm::MS_BIND != 0 {
-                    None
-                } else {
-                    Some("remount")
-                }
-            } else if flags & nsm::MS_BIND != 0 {
-                None
-            } else if flags & (nsm::MS_SHARED | nsm::MS_PRIVATE | nsm::MS_SLAVE | nsm::MS_UNBINDABLE)
-                != 0
-            {
-                Some("propagation-change")
-            } else if flags & nsm::MS_MOVE != 0 {
-                Some("move-mount")
-            } else {
-                Some("new-filesystem")
-            }
-        }
-        MountOp::Umount { .. } => None,
-        MountOp::PivotRoot { .. } => Some("pivot-root"),
-        MountOp::UnshareMountNs { .. } => Some("unshare-mount-namespace"),
-    }
-}
-
-/// The model request for an op the model covers.
-fn request_of(op: &MountOp) -> Option<nsm::Request> {
+/// The model request for a guest call. `caller_user_ns` is the user
+/// namespace that owns the caller's mount namespace (for `unshare`).
+pub fn request_of(op: &MountOp, caller_user_ns: nsm::NsId) -> nsm::Request {
     match op {
         MountOp::Mount {
             source,
             target,
+            fstype,
             flags,
-            ..
-        } if flags & nsm::MS_BIND != 0 => Some(nsm::Request::Bind(nsm::BindRequest {
-            source: source.clone().unwrap_or_default(),
+            data,
+        } => nsm::Request::Mount(nsm::MountRequest {
+            source: source.clone(),
+            target: target.clone(),
+            fs_type: fstype.clone(),
+            flags: *flags,
+            data: data.clone(),
+        }),
+        MountOp::Umount { target, flags } => nsm::Request::Umount(nsm::UmountRequest {
             target: target.clone(),
             flags: *flags,
-        })),
-        MountOp::Umount { target, flags } => Some(nsm::Request::Umount(nsm::UmountRequest {
-            target: target.clone(),
+        }),
+        MountOp::PivotRoot { new_root, put_old } => {
+            nsm::Request::PivotRoot(nsm::PivotRootRequest {
+                new_root: new_root.clone(),
+                put_old: put_old.clone(),
+            })
+        }
+        MountOp::UnshareMountNs { flags } => nsm::Request::NewNs(nsm::NewNsRequest {
             flags: *flags,
-        })),
-        _ => None,
+            caller_user_ns,
+            via: nsm::NsVia::Unshare,
+        }),
     }
 }
 
@@ -461,8 +417,9 @@ pub enum MountRpc {
     Decide {
         /// The call.
         op: MountOp,
-        /// Its identified operands, in the model's order.
-        facts: Vec<WireFact>,
+        /// Its identified operands, in the model's order (`Err` is Linux's
+        /// lookup errno).
+        facts: Vec<Result<WireFact, i32>>,
     },
     /// Admit the same call again on the same inputs and commit the observed
     /// effect.
@@ -470,22 +427,12 @@ pub enum MountRpc {
         /// The call.
         op: MountOp,
         /// Its identified operands, as given to `Decide`.
-        facts: Vec<WireFact>,
+        facts: Vec<Result<WireFact, i32>>,
         /// What the kernel did.
         outcome: Outcome,
         /// The caller's virtual time, as a realtime timestamp.
         now: (i64, i32),
     },
-    /// A clone: `child` starts in the caller's mount namespace, or, with
-    /// `CLONE_NEWNS`, in a new one modeled at its first mount-family call.
-    Fork {
-        /// The new task.
-        child: DetTid,
-        /// Whether the clone asked for a new mount namespace.
-        new_mount_ns: bool,
-    },
-    /// The caller exited.
-    Forget,
     /// `/proc/<task>/mountinfo` (or `mounts`) of `task`, when its namespace
     /// is modeled.
     Render {
@@ -533,8 +480,6 @@ pub enum MountReply {
         /// What disagreed.
         detail: String,
     },
-    /// [`MountRpc::Fork`], [`MountRpc::Forget`]: done.
-    Done,
     /// [`MountRpc::Render`]: the rendered bytes, or `None` when the task's
     /// namespace is not modeled (the static container table answers).
     Rendered(Option<Vec<u8>>),
@@ -557,11 +502,6 @@ pub(crate) trait MountNumbering {
     /// The guest-visible number for classic mount ID `raw`, numbering it next
     /// if this is its first observation. `None` where the pool cannot.
     fn number(&mut self, raw: u64) -> Option<u64>;
-    /// Reserve the next number for a mount whose classic ID is known only
-    /// after the model commits it. `None` where the pool cannot.
-    fn reserve(&mut self) -> Option<u64>;
-    /// Bind a reserved number to the classic ID it turned out to be.
-    fn bind_reserved(&mut self, number: u64, raw: u64);
 }
 
 /// The run's device numbering (`DevicePool`), for the superblocks the guest
@@ -571,39 +511,26 @@ pub(crate) trait DeviceNumbering {
     fn number(&mut self, raw: u64) -> u64;
 }
 
-/// The `IdSource` Detcore injects: planned values for a seed (mount IDs and
-/// device minors decided by the pools above, in seed order), reserved pool
-/// numbers for mounts a commit creates, and plain counters otherwise.
+/// The `IdSource` Detcore injects: deterministic counters in creation
+/// order. Model mount IDs are internal (the guest is shown pool numbers,
+/// `GuestMountState::presented`), so they come from a private range.
 struct DetIds<'a> {
     counters: &'a mut Counters,
     planned_mounts: VecDeque<u64>,
     planned_minors: VecDeque<u64>,
-    numbering: &'a mut dyn MountNumbering,
-    reserved: Vec<u64>,
 }
 
 impl nsm::IdSource for DetIds<'_> {
     fn next_id(&mut self, kind: nsm::IdKind) -> u64 {
         match kind {
-            nsm::IdKind::Mount => {
-                if let Some(planned) = self.planned_mounts.pop_front() {
-                    return planned;
-                }
-                match self.numbering.reserve() {
-                    Some(number) => {
-                        self.reserved.push(number);
-                        number
-                    }
-                    None => {
-                        self.counters.mount += 1;
-                        HIDDEN_MOUNT_ID_BASE / 2 + self.counters.mount
-                    }
-                }
-            }
+            nsm::IdKind::Mount => self.planned_mounts.pop_front().unwrap_or_else(|| {
+                self.counters.mount += 1;
+                MODEL_MOUNT_ID_BASE + self.counters.mount
+            }),
             nsm::IdKind::DeviceMinor => self.planned_minors.pop_front().unwrap_or_else(|| {
                 self.counters.device_minor += 1;
-                // Above the device pool's small numbers: a superblock the
-                // guest creates gets its own presented minor.
+                // Above the device pool's small numbers; the guest is shown
+                // the pool's number (`GuestMountState::presented_dev`).
                 (1 << 19) + self.counters.device_minor
             }),
             nsm::IdKind::PeerGroup => {
@@ -668,8 +595,6 @@ impl nsm::Presentation for DetPresentation {
 pub(crate) struct ShownRow {
     /// Field 4, after Detcore's proven root rewrite.
     pub root: Vec<u8>,
-    /// Field 6.
-    pub mount_options: Vec<u8>,
     /// The filesystem type.
     pub fstype: Vec<u8>,
     /// The source.
@@ -708,20 +633,29 @@ pub(crate) struct GuestMountState {
     counters: Counters,
     /// Kernel mount-namespace ID to model namespace.
     ns_by_kernel: BTreeMap<u64, nsm::NsId>,
-    /// The namespace a task without a recorded membership is in: the first
-    /// namespace seeded from the launch namespace.
+    /// The namespace a task without a recorded membership is in: the
+    /// launch namespace, once seeded.
     default_ns: Option<nsm::NsId>,
-    /// Model mounts the guest is never shown.
-    hidden: BTreeSet<nsm::MountId>,
-    /// Kernel unique ID to classic ID, for every mount the model holds.
-    classic_of: BTreeMap<u64, u32>,
+    /// The user namespace that owns the launch namespace (Hermit's
+    /// container), as a model node.
+    user_ns: Option<nsm::NsId>,
+    /// The number the guest is shown for each mount it can see, from the
+    /// run's mount-ID pool by classic ID. A model mount with no entry here
+    /// is hidden: never rendered. Model IDs themselves never reach the
+    /// guest.
+    presented: BTreeMap<nsm::MountId, u64>,
+    /// The number shown as the parent of each namespace's root mount (a
+    /// mount outside the listing, as Linux shows it).
+    root_parent: BTreeMap<nsm::NsId, u64>,
+    /// The device shown for each superblock, from the run's device pool.
+    presented_dev: BTreeMap<nsm::SbId, (u32, u32)>,
 }
 
 fn timespec((sec, nsec): (i64, i32)) -> nsm::Timespec {
     nsm::Timespec { sec, nsec }
 }
 
-/// `child` relative to `parent` (both absolute): `Some("")` when equal,
+/// `path` relative to `base` (both absolute): `Some("")` when equal,
 /// `Some("a/b")` below it, `None` outside it.
 fn below(path: &[u8], base: &[u8]) -> Option<Vec<u8>> {
     if path == base {
@@ -735,13 +669,12 @@ fn below(path: &[u8], base: &[u8]) -> Option<Vec<u8>> {
         .map(<[u8]>::to_vec)
 }
 
-impl GuestMountState {
-    /// The model, for rendering and tests.
-    #[cfg(test)]
-    pub(crate) fn model(&self) -> &nsm::Model {
-        &self.model
-    }
+/// The superblock-owning filesystems Hermit itself mounts inside the
+/// container's user namespace; a superblock first seen on a mount Hermit
+/// installed, of one of these types, is owned by that namespace.
+const CONTAINER_OWNED_FS: [&[u8]; 4] = [b"tmpfs", b"proc", b"mqueue", b"devpts"];
 
+impl GuestMountState {
     fn task_key(task: DetTid) -> nsm::TaskKey {
         nsm::TaskKey(task.as_raw() as u64)
     }
@@ -753,11 +686,12 @@ impl GuestMountState {
             .or(self.default_ns)
     }
 
-    /// The caller's context, in model terms. Its root is its namespace's
-    /// root: a root changed by `chroot` is not modeled yet, and a caller with
-    /// a changed root is refused by name before it gets here.
+    /// The caller's context, in model terms. Its root and working directory
+    /// are its namespace's root: a root changed by `chroot` is not tracked
+    /// yet, and a caller with a changed root is refused by name before it
+    /// gets here.
     fn caller(&self, task: DetTid, ns: nsm::NsId) -> Option<nsm::CallerContext> {
-        let root_mount = self.model.namespace(ns)?.root_mount?;
+        let root_mount = self.model.namespace_root(ns)?;
         let root = nsm::PathInNs {
             mount: root_mount,
             below_root: Vec::new(),
@@ -788,7 +722,7 @@ impl GuestMountState {
             MountRpc::Prepare { kernel_ns } => match self.ns_by_kernel.get(&kernel_ns) {
                 Some(ns) => {
                     let key = Self::task_key(task);
-                    if self.model.task_mount_ns(key) != Some(*ns) && self.default_ns != Some(*ns) {
+                    if self.ns_of(task) != Some(*ns) {
                         self.model.register_task(key, *ns);
                     }
                     MountReply::Prepared { needs_seed: false }
@@ -801,45 +735,39 @@ impl GuestMountState {
                     Err(detail) => MountReply::Diverged { detail },
                 }
             }
-            MountRpc::Decide { op, facts } => self.decide(task, &op, &facts),
+            MountRpc::Decide { op, facts } => self.decide(task, &op, &facts, presentation),
             MountRpc::Commit {
                 op,
                 facts,
                 outcome,
                 now,
-            } => self.commit(task, &op, &facts, outcome, now, numbering),
-            MountRpc::Fork {
-                child,
-                new_mount_ns,
-            } => {
-                // A child with a new mount namespace is placed by its first
-                // mount-family call (`Prepare`, by the kernel's namespace
-                // ID); until then it is shown its parent's (open problem:
-                // seed it at its first stop).
-                if let Some(ns) = self.ns_of(task)
-                    && !new_mount_ns
-                    && self.default_ns != Some(ns)
-                {
-                    self.model
-                        .fork_task(Self::task_key(child), Self::task_key(task));
-                    if self.model.task_mount_ns(Self::task_key(child)).is_none() {
-                        self.model.register_task(Self::task_key(child), ns);
-                    }
-                }
-                MountReply::Done
-            }
-            MountRpc::Forget => {
-                self.model.forget_task(Self::task_key(task));
-                MountReply::Done
-            }
-            MountRpc::Render { task, mounts } => {
-                MountReply::Rendered(self.render(task, mounts, presentation))
-            }
+            } => self.commit(task, &op, &facts, outcome, now, numbering, devices, presentation),
+            MountRpc::Render { task, mounts } => MountReply::Rendered(self.render(task, mounts)),
         }
     }
 
+    /// A clone (from Detcore's clone bookkeeping): `child` starts in
+    /// `parent`'s mount namespace. A child with `CLONE_NEWNS` is placed by
+    /// its first mount-family call (`Prepare`, by the kernel's namespace
+    /// ID); until then it is shown its parent's (open problem: seed it at
+    /// its first stop). Nothing is recorded for a parent in the launch
+    /// namespace, or before the model exists.
+    pub(crate) fn fork(&mut self, parent: DetTid, child: DetTid, new_mount_ns: bool) {
+        if let Some(ns) = self.ns_of(parent)
+            && !new_mount_ns
+            && self.default_ns != Some(ns)
+        {
+            self.model.register_task(Self::task_key(child), ns);
+        }
+    }
+
+    /// A thread left (from Detcore's exit bookkeeping).
+    pub(crate) fn forget(&mut self, task: DetTid) {
+        self.model.forget_task(Self::task_key(task));
+    }
+
     /// Seed the caller's namespace (step C of the brief): every mount of the
-    /// read-back, the ones the static container table hides marked hidden.
+    /// read-back, the ones the static container table hides never shown.
     fn seed(
         &mut self,
         task: DetTid,
@@ -852,12 +780,10 @@ impl GuestMountState {
         if self.ns_by_kernel.contains_key(&table.ns_id) {
             return Ok(());
         }
-        let in_table: BTreeSet<u64> = table.mounts.iter().map(|m| m.unique_id).collect();
-        let by_unique: BTreeMap<u64, &KernelMount> =
-            table.mounts.iter().map(|m| (m.unique_id, m)).collect();
         // Whether this is the launch namespace: it holds the static table's
         // rows (classic IDs are the kernel's in the namespace the table was
-        // read from).
+        // read from). Another namespace met first (a clone with CLONE_NEWNS
+        // before any mount call) shows nothing the static rule does not.
         let is_launch = match &view.shown {
             Some(rows) => table
                 .mounts
@@ -865,15 +791,7 @@ impl GuestMountState {
                 .any(|m| rows.contains_key(&u64::from(m.classic_id))),
             None => self.default_ns.is_none(),
         };
-        let mut seeds = Vec::with_capacity(table.mounts.len());
-        let mut planned_mounts = VecDeque::new();
-        let mut planned_minors = VecDeque::new();
-        let mut hidden_kernel: BTreeSet<u64> = BTreeSet::new();
-        // Superblock facts are per superblock: the first mount seen for a
-        // device decides them, a shown one taking precedence.
-        let mut sb_facts: BTreeMap<u64, nsm::FsFacts> = BTreeMap::new();
-        let mut sb_order: Vec<u64> = Vec::new();
-        let shown_of = |m: &KernelMount| -> Option<&ShownRow> {
+        let shown_row = |m: &KernelMount| -> Option<&ShownRow> {
             if !is_launch {
                 return None;
             }
@@ -881,120 +799,131 @@ impl GuestMountState {
                 .as_ref()
                 .and_then(|rows| rows.get(&u64::from(m.classic_id)))
         };
+        let shows = |m: &KernelMount| is_launch && view.shows(u64::from(m.classic_id), m);
+        // The mounts copied in when the container's namespace was created
+        // are locked to their parents (`lock_mnt_tree`); the mounts Hermit
+        // installed afterwards are not. Unique IDs only grow, and every
+        // host mount the static rule hides is such a copy, so a mount is a
+        // copy when its ID is at most the largest hidden one.
+        let copies_end = table
+            .mounts
+            .iter()
+            .filter(|m| !shows(m))
+            .map(|m| m.unique_id)
+            .max()
+            .unwrap_or(0);
+        // Superblock facts are per superblock: a shown mount's presented
+        // strings take precedence over the kernel's.
+        let mut sb_facts: BTreeMap<u64, nsm::FsFacts> = BTreeMap::new();
+        let mut sb_owned: BTreeMap<u64, bool> = BTreeMap::new();
         for m in &table.mounts {
-            let shown = is_launch && view.shows(u64::from(m.classic_id), m);
             let raw_dev = m.raw_device();
-            if !sb_facts.contains_key(&raw_dev) || (shown && shown_of(m).is_some()) {
-                let row = shown_of(m);
-                let facts = nsm::FsFacts {
-                    fs_type: row.map_or_else(|| m.fs_type.clone(), |r| r.fstype.clone()),
-                    source: row.map_or_else(|| m.source.clone(), |r| r.source.clone()),
-                    super_options: row.map_or_else(|| m.super_options(), |r| r.super_options.clone()),
-                    magic: m.magic,
-                    dev_major: 0,
-                    block_size: PRESENTED_BLOCK_SIZE,
-                    name_max: PRESENTED_NAME_MAX,
+            let row = shown_row(m);
+            if !sb_facts.contains_key(&raw_dev) || row.is_some() {
+                sb_facts.insert(
+                    raw_dev,
+                    nsm::FsFacts {
+                        fs_type: row.map_or_else(|| m.fs_type.clone(), |r| r.fstype.clone()),
+                        source: row.map_or_else(|| m.source.clone(), |r| r.source.clone()),
+                        super_options: row
+                            .map_or_else(|| m.super_options(), |r| r.super_options.clone()),
+                        magic: m.magic,
+                        dev_major: 0,
+                        block_size: PRESENTED_BLOCK_SIZE,
+                        name_max: PRESENTED_NAME_MAX,
+                    },
+                );
+            }
+            sb_owned.entry(raw_dev).or_insert_with(|| {
+                is_launch
+                    && m.unique_id > copies_end
+                    && CONTAINER_OWNED_FS.contains(&m.fs_type.as_slice())
+            });
+        }
+        let user_ns = match self.user_ns {
+            Some(ns) => ns,
+            None => {
+                let mut ids = DetIds {
+                    counters: &mut self.counters,
+                    planned_mounts: VecDeque::new(),
+                    planned_minors: VecDeque::new(),
                 };
-                if !sb_facts.contains_key(&raw_dev) {
-                    sb_order.push(raw_dev);
-                }
-                sb_facts.insert(raw_dev, facts);
+                let ns = self
+                    .model
+                    .add_namespace(nsm::NsKind::User, None, None, &mut ids);
+                self.user_ns = Some(ns);
+                ns
             }
-        }
-        // Presented device numbers: the run's device pool for superblocks
-        // the guest is shown, in row order (as the static renderer numbers
-        // them); a high private minor for the rest, which are never shown.
-        let mut presented_dev: BTreeMap<u64, (u32, u32)> = BTreeMap::new();
-        for m in &table.mounts {
-            let raw_dev = m.raw_device();
-            if presented_dev.contains_key(&raw_dev) {
-                continue;
-            }
-            let shown = is_launch && view.shows(u64::from(m.classic_id), m);
-            if shown {
-                let metadata = view.device_rewrites.get(&raw_dev).copied().unwrap_or(raw_dev);
-                let dev = devices.number(metadata);
-                presented_dev.insert(raw_dev, (libc::major(dev), libc::minor(dev)));
-            }
-        }
-        for raw_dev in &sb_order {
-            let (major, minor) = presented_dev.get(raw_dev).copied().unwrap_or_else(|| {
-                self.counters.device_minor += 1;
-                (0, (1 << 19) + self.counters.device_minor as u32)
-            });
-            if let Some(facts) = sb_facts.get_mut(raw_dev) {
-                facts.dev_major = major;
-            }
-            planned_minors.push_back(u64::from(minor));
-        }
-        let mut roots = 0usize;
-        for m in &table.mounts {
-            let shown = is_launch && view.shows(u64::from(m.classic_id), m);
-            let parent = (m.parent_unique_id != m.unique_id && in_table.contains(&m.parent_unique_id))
-                .then_some(m.parent_unique_id);
-            let mountpoint_in_parent = match parent {
-                None => {
-                    roots += 1;
-                    Vec::new()
-                }
-                Some(p) => {
-                    let parent_point = &by_unique[&p].mount_point;
-                    below(&m.mount_point, parent_point).ok_or_else(|| {
-                        format!(
-                            "a mount's point is not below its parent's (kernel ids {} under {p})",
-                            m.unique_id
-                        )
-                    })?
-                }
-            };
-            let row = shown.then(|| shown_of(m)).flatten();
-            let id = if shown {
-                numbering.number(u64::from(m.classic_id)).unwrap_or_else(|| {
-                    self.counters.mount += 1;
-                    HIDDEN_MOUNT_ID_BASE / 2 + self.counters.mount
-                })
-            } else {
-                hidden_kernel.insert(m.unique_id);
-                HIDDEN_MOUNT_ID_BASE + (m.unique_id & ((1 << 48) - 1))
-            };
-            planned_mounts.push_back(id);
-            seeds.push(nsm::SeedMount {
-                kernel_mount_id: m.unique_id,
-                parent_kernel_mount_id: parent,
-                mountpoint_in_parent,
-                root: row.map_or_else(|| m.root.clone(), |r| r.root.clone()),
-                mount_options: row.map_or_else(|| m.mount_options(), |r| r.mount_options.clone()),
-                propagation: m.propagation(),
-                superblock: m.raw_device(),
-                fs: sb_facts[&m.raw_device()].clone(),
+        };
+        let rows: Vec<nsm::KernelMount> = table.mounts.iter().map(KernelMount::model_row).collect();
+        let by_unique: BTreeMap<u64, &KernelMount> =
+            table.mounts.iter().map(|m| (m.unique_id, m)).collect();
+        let mut seed_of = |row: &nsm::KernelMount| -> nsm::KernelSeed {
+            let m = by_unique[&row.mount_id];
+            let locked = m.unique_id <= copies_end;
+            nsm::KernelSeed {
+                fs: sb_facts[&row.superblock].clone(),
+                root: shown_row(m).map(|r| r.root.clone()),
+                locks: if locked {
+                    nsm::MountLocks {
+                        readonly: m.mnt_attr & MOUNT_ATTR_RDONLY != 0,
+                        nodev: m.mnt_attr & MOUNT_ATTR_NODEV != 0,
+                        nosuid: m.mnt_attr & MOUNT_ATTR_NOSUID != 0,
+                        noexec: m.mnt_attr & MOUNT_ATTR_NOEXEC != 0,
+                        atime: true,
+                        to_parent: true,
+                    }
+                } else {
+                    nsm::MountLocks::default()
+                },
+                sb_owner: sb_owned[&row.superblock].then_some(user_ns),
                 created: timespec(now),
-            });
-        }
-        if roots != 1 {
-            return Err(format!(
-                "the read-back namespace has {roots} roots, not one"
-            ));
-        }
+            }
+        };
         let mut ids = DetIds {
             counters: &mut self.counters,
-            planned_mounts,
-            planned_minors,
-            numbering,
-            reserved: Vec::new(),
+            planned_mounts: VecDeque::new(),
+            planned_minors: VecDeque::new(),
         };
         let ns = self
             .model
-            .add_namespace(nsm::NsKind::Mount, None, None, &mut ids);
+            .add_namespace(nsm::NsKind::Mount, None, Some(user_ns), &mut ids);
         self.model
-            .seed_mounts(ns, &seeds, &mut ids)
+            .seed_from_kernel(ns, &rows, &mut seed_of, &mut ids)
             .map_err(|error| error.to_string())?;
+        drop(ids);
+        // Presented numbers and devices, in row order (as the static
+        // renderer numbers a view: rows, then the parent outside it).
+        let mut shown_count = 0usize;
         for m in &table.mounts {
-            self.classic_of.insert(m.unique_id, m.classic_id);
-            if hidden_kernel.contains(&m.unique_id)
-                && let Some(id) = self.model.mount_by_kernel(m.unique_id)
-            {
-                self.hidden.insert(id);
+            let Some(id) = self.model.mount_by_kernel(m.unique_id) else {
+                continue;
+            };
+            if shows(m) {
+                shown_count += 1;
+                if let Some(number) = numbering.number(u64::from(m.classic_id)) {
+                    self.presented.insert(id, number);
+                }
+                let sb = self.model.mount(id).map(|mount| mount.sb);
+                if let Some(sb) = sb
+                    && !self.presented_dev.contains_key(&sb)
+                {
+                    let raw = m.raw_device();
+                    let metadata = view.device_rewrites.get(&raw).copied().unwrap_or(raw);
+                    let dev = devices.number(metadata);
+                    self.presented_dev
+                        .insert(sb, (libc::major(dev), libc::minor(dev)));
+                }
             }
+        }
+        if let Some(root) = table
+            .mounts
+            .iter()
+            .find(|m| !by_unique.contains_key(&m.parent_unique_id) || m.parent_unique_id == m.unique_id)
+            && root.parent_unique_id != root.unique_id
+            && let Some(number) = numbering.number(u64::from(root.classic_parent_id))
+        {
+            self.root_parent.insert(ns, number);
         }
         self.ns_by_kernel.insert(table.ns_id, ns);
         if is_launch && self.default_ns.is_none() {
@@ -1006,18 +935,18 @@ impl GuestMountState {
             "[mounts] seeded mount namespace {} with {} mounts ({} shown)",
             ns.0,
             table.mounts.len(),
-            table.mounts.len() - hidden_kernel.len()
+            shown_count
         );
         Ok(())
     }
 
-    /// Convert the guest half's facts into the model's, relative to the
+    /// Convert the guest half's lookups into the model's, relative to the
     /// model's view of the caller's namespace.
-    fn identified(
+    fn lookups(
         &self,
         caller: &nsm::CallerContext,
-        facts: &[WireFact],
-    ) -> Result<Vec<nsm::IdentifiedPath>, String> {
+        facts: &[Result<WireFact, i32>],
+    ) -> Result<Vec<Result<nsm::IdentifiedPath, nsm::Errno>>, String> {
         let root_visible = self
             .model
             .path_visible(&caller.root)
@@ -1025,6 +954,10 @@ impl GuestMountState {
         facts
             .iter()
             .map(|fact| {
+                let fact = match fact {
+                    Ok(fact) => fact,
+                    Err(errno) => return Ok(Err(nsm::Errno::from_raw(*errno))),
+                };
                 let mount = self.model.mount_by_kernel(fact.kernel_mount_id).ok_or_else(|| {
                     "an operand resolved on a mount the model does not hold".to_owned()
                 })?;
@@ -1032,45 +965,36 @@ impl GuestMountState {
                     .model
                     .visible_path(mount)
                     .ok_or("an operand resolved on a detached mount")?;
-                // The path the kernel named is from the caller's root.
-                let absolute = match below(&fact.path, b"/") {
-                    Some(rel) => nsm_join(&root_visible, &rel),
-                    None => return Err("an operand's kernel path is not absolute".to_owned()),
-                };
                 let below_mount_root = if fact.is_mount_root {
                     Vec::new()
                 } else {
+                    // The path the kernel named is from the caller's root.
+                    let rel = below(&fact.path, b"/")
+                        .ok_or("an operand's kernel path is not absolute")?;
+                    let absolute = nsm_join(&root_visible, &rel);
                     below(&absolute, &mount_visible).ok_or_else(|| {
                         "an operand's path is not below the mount it resolved on".to_owned()
                     })?
                 };
-                Ok(nsm::IdentifiedPath {
+                Ok(Ok(nsm::IdentifiedPath {
                     kernel_mount_id: fact.kernel_mount_id,
                     below_mount_root,
                     file_type: fact.file_type.model(),
                     is_mount_root: fact.is_mount_root,
                     final_is_symlink: fact.final_is_symlink,
-                })
+                }))
             })
             .collect()
     }
 
-    fn decide(&mut self, task: DetTid, op: &MountOp, facts: &[WireFact]) -> MountReply {
-        if let Some(what) = unmodeled(op) {
-            return MountReply::Refuse {
-                errno: libc::EPERM,
-                reason: what.to_owned(),
-                unsupported: true,
-            };
-        }
-        let Some(request) = request_of(op) else {
-            return MountReply::Refuse {
-                errno: libc::EPERM,
-                reason: "unmodeled".to_owned(),
-                unsupported: true,
-            };
-        };
-        let Some(ns) = self.ns_of(task) else {
+    fn decide(
+        &mut self,
+        task: DetTid,
+        op: &MountOp,
+        facts: &[Result<WireFact, i32>],
+        _presentation: &DetPresentation,
+    ) -> MountReply {
+        let (Some(ns), Some(user_ns)) = (self.ns_of(task), self.user_ns) else {
             return MountReply::Diverged {
                 detail: "the caller's mount namespace is not modeled".to_owned(),
             };
@@ -1080,11 +1004,12 @@ impl GuestMountState {
                 detail: "the caller's mount namespace has no root".to_owned(),
             };
         };
-        let facts = match self.identified(&caller, facts) {
-            Ok(facts) => facts,
+        let request = request_of(op, user_ns);
+        let lookups = match self.lookups(&caller, facts) {
+            Ok(lookups) => lookups,
             Err(detail) => return MountReply::Diverged { detail },
         };
-        match self.model.admit(&caller, &request, &facts) {
+        match self.model.admit_lookups(&caller, &request, &lookups) {
             Err(divergence) => MountReply::Diverged {
                 detail: divergence.detail,
             },
@@ -1095,122 +1020,81 @@ impl GuestMountState {
             },
             // Dropping the pending transition aborts it: the model is
             // unchanged until the commit re-admits the same inputs.
-            Ok(nsm::Decision::Admit(_pending)) => MountReply::Admit {
-                effective_data: None,
+            Ok(nsm::Decision::Admit(pending)) => MountReply::Admit {
+                effective_data: pending.effective_data().map(<[u8]>::to_vec),
             },
         }
     }
 
-    /// The model's `Observed` for `request` from the kernel's whole table
-    /// after the call.
-    fn observed(
-        &self,
-        ns: nsm::NsId,
-        request: &nsm::Request,
-        outcome: &Outcome,
-    ) -> Result<nsm::Observed, String> {
-        if let Err(errno) = outcome.result {
-            return Ok(nsm::Observed::Failed(nsm::Errno::from_raw(errno)));
-        }
-        let after: BTreeSet<u64> = outcome.table.mounts.iter().map(|m| m.unique_id).collect();
-        let before: BTreeSet<u64> = self
-            .model
-            .mounts_in(ns)
-            .into_iter()
-            .filter(|m| m.state == nsm::MountState::Visible)
-            .map(|m| m.kernel_id)
-            .collect();
-        let created: Vec<&KernelMount> = outcome
-            .table
-            .mounts
-            .iter()
-            .filter(|m| self.model.mount_by_kernel(m.unique_id).is_none())
-            .collect();
-        let removed: Vec<u64> = before.difference(&after).copied().collect();
-        match request {
-            nsm::Request::Bind(_) => {
-                if !removed.is_empty() {
-                    return Err(format!(
-                        "a bind removed {} mounts the model held",
-                        removed.len()
-                    ));
-                }
-                Ok(nsm::Observed::Bind {
-                    created: created
-                        .iter()
-                        .map(|m| nsm::ObservedMount {
-                            kernel_mount_id: m.unique_id,
-                            parent_kernel_mount_id: m.parent_unique_id,
-                            root: m.root.clone(),
-                            mount_point: m.mount_point.clone(),
-                        })
-                        .collect(),
-                })
-            }
-            nsm::Request::Umount(_) => {
-                if !created.is_empty() {
-                    return Err(format!(
-                        "an unmount created {} mounts the model does not hold",
-                        created.len()
-                    ));
-                }
-                Ok(nsm::Observed::Umount {
-                    removed_kernel_ids: removed,
-                })
-            }
-        }
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn commit(
         &mut self,
         task: DetTid,
         op: &MountOp,
-        facts: &[WireFact],
+        facts: &[Result<WireFact, i32>],
         outcome: Outcome,
         now: (i64, i32),
         numbering: &mut dyn MountNumbering,
+        devices: &mut dyn DeviceNumbering,
+        _presentation: &DetPresentation,
     ) -> MountReply {
         let diverged = |detail: String| MountReply::Diverged { detail };
-        let Some(request) = request_of(op) else {
-            return diverged("a commit for a call the model does not cover".to_owned());
-        };
-        let Some(ns) = self.ns_of(task) else {
+        let (Some(ns), Some(user_ns)) = (self.ns_of(task), self.user_ns) else {
             return diverged("the caller's mount namespace is not modeled".to_owned());
         };
-        match self.ns_by_kernel.get(&outcome.table.ns_id) {
-            Some(observed_ns) if *observed_ns == ns => {}
-            _ => {
-                return diverged(
-                    "the read-back is of another mount namespace than the caller's".to_owned(),
-                );
+        let new_ns = matches!(op, MountOp::UnshareMountNs { .. });
+        if outcome.result.is_ok() {
+            match self.ns_by_kernel.get(&outcome.table.ns_id) {
+                Some(observed_ns) if *observed_ns == ns && !new_ns => {}
+                None if new_ns => {}
+                _ => {
+                    return diverged(
+                        "the read-back is of another mount namespace than the call's".to_owned(),
+                    );
+                }
             }
         }
         let Some(caller) = self.caller(task, ns) else {
             return diverged("the caller's mount namespace has no root".to_owned());
         };
-        let model_facts = match self.identified(&caller, facts) {
-            Ok(facts) => facts,
+        let request = request_of(op, user_ns);
+        let lookups = match self.lookups(&caller, facts) {
+            Ok(lookups) => lookups,
             Err(detail) => return diverged(detail),
         };
-        let observed = match self.observed(ns, &request, &outcome) {
-            Ok(observed) => observed,
-            Err(detail) => return diverged(detail),
+        // Where a bind's source and target lie (namespace-absolute), to
+        // carry hiddenness to the copies of hidden submounts.
+        let root_visible = self.model.path_visible(&caller.root).unwrap_or_default();
+        let absolute = |fact: &Result<WireFact, i32>| -> Option<Vec<u8>> {
+            let fact = fact.as_ref().ok()?;
+            let rel = below(&fact.path, b"/")?;
+            let joined = nsm_join(&root_visible, &rel);
+            Some(joined)
         };
-        let classic: BTreeMap<u64, u32> = outcome
-            .table
-            .mounts
-            .iter()
-            .map(|m| (m.unique_id, m.classic_id))
-            .collect();
+        let bind_paths = match op {
+            MountOp::Mount { flags, .. }
+                if flags & nsm::MS_BIND != 0 && flags & nsm::MS_REMOUNT == 0 =>
+            {
+                match (facts.first().and_then(absolute), facts.get(1).and_then(absolute)) {
+                    (Some(source), Some(target)) => Some((source, target)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let observed = nsm::Observed::Table {
+            result: outcome
+                .result
+                .map_err(nsm::Errno::from_raw),
+            mounts: outcome.table.mounts.iter().map(KernelMount::model_row).collect(),
+        };
         let mut ids = DetIds {
             counters: &mut self.counters,
             planned_mounts: VecDeque::new(),
             planned_minors: VecDeque::new(),
-            numbering,
-            reserved: Vec::new(),
         };
         let mut clock = VirtualClock(timespec(now));
-        let committed = match self.model.admit(&caller, &request, &model_facts) {
+        let committed = match self.model.admit_lookups(&caller, &request, &lookups) {
             Err(divergence) => return diverged(divergence.detail),
             Ok(nsm::Decision::Refuse(refusal)) => {
                 return diverged(format!(
@@ -1224,31 +1108,104 @@ impl GuestMountState {
                 Err(divergence) => return diverged(divergence.detail),
             },
         };
-        let reserved = std::mem::take(&mut ids.reserved);
         drop(ids);
-        // Bind each reserved pool number to the classic ID its mount turned
-        // out to have, so fdinfo and statx number it as mountinfo does.
+        let by_unique: BTreeMap<u64, &KernelMount> = outcome
+            .table
+            .mounts
+            .iter()
+            .map(|m| (m.unique_id, m))
+            .collect();
+        // Which created mounts the guest is shown: a copy of a hidden mount
+        // stays hidden, everything else is shown.
+        let mut shown_created = 0usize;
         for created in &committed.created {
             let Some(mount) = self.model.mount(*created) else {
                 continue;
             };
+            let (sb, root) = (mount.sb, mount.root.clone());
+            let visible = self.model.visible_path(*created);
+            let original = match (&committed.new_mount_ns, &bind_paths, &visible) {
+                // An unshare's copy: the mount of the old namespace at the
+                // same place, on the same filesystem object.
+                (Some(_), _, Some(path)) => self
+                    .model
+                    .mounts_in(ns)
+                    .into_iter()
+                    .filter(|m| m.state == nsm::MountState::Visible && m.sb == sb && m.root == root)
+                    .find(|m| self.model.visible_path(m.id).as_deref() == Some(path.as_slice()))
+                    .map(|m| m.id),
+                // A recursive bind's copy of a submount below the source.
+                (None, Some((source, target)), Some(path)) if path != target => {
+                    below(path, target).and_then(|rel| {
+                        let at = nsm_join(source, &rel);
+                        self.model
+                            .mounts_in(ns)
+                            .into_iter()
+                            .filter(|m| {
+                                m.id != *created
+                                    && m.state == nsm::MountState::Visible
+                                    && m.sb == sb
+                                    && m.root == root
+                            })
+                            .find(|m| self.model.visible_path(m.id).as_deref() == Some(at.as_slice()))
+                            .map(|m| m.id)
+                    })
+                }
+                _ => None,
+            };
+            let hidden = original.is_some_and(|o| !self.presented.contains_key(&o));
+            if hidden {
+                continue;
+            }
             let kernel = mount.kernel_id;
-            if let Some(classic_id) = classic.get(&kernel) {
-                self.classic_of.insert(kernel, *classic_id);
-                if reserved.contains(&created.0) {
-                    numbering.bind_reserved(created.0, u64::from(*classic_id));
+            if let Some(row) = kernel.and_then(|k| by_unique.get(&k)) {
+                shown_created += 1;
+                if let Some(number) = numbering.number(u64::from(row.classic_id)) {
+                    self.presented.insert(*created, number);
+                }
+                if !self.presented_dev.contains_key(&sb) {
+                    let dev = devices.number(row.raw_device());
+                    self.presented_dev
+                        .insert(sb, (libc::major(dev), libc::minor(dev)));
                 }
             }
         }
+        if let Some(new_ns) = committed.new_mount_ns {
+            self.ns_by_kernel.insert(outcome.table.ns_id, new_ns);
+            if let Some(root) = outcome.table.mounts.iter().find(|m| {
+                !by_unique.contains_key(&m.parent_unique_id) || m.parent_unique_id == m.unique_id
+            }) && root.parent_unique_id != root.unique_id
+                && let Some(number) = numbering.number(u64::from(root.classic_parent_id))
+            {
+                self.root_parent.insert(new_ns, number);
+            }
+            if self.model.task_mount_ns(Self::task_key(task)) != Some(new_ns) {
+                self.model.register_task(Self::task_key(task), new_ns);
+            }
+        }
+        for removed in &committed.removed {
+            if self
+                .model
+                .mount(*removed)
+                .is_none_or(|m| m.state != nsm::MountState::Visible)
+            {
+                self.presented.remove(removed);
+            }
+        }
         let summary = format!(
-            "{} -> {}; created {:?}; removed {:?}",
+            "{} -> {}; created {} ({} shown); removed {}; changed {}{}",
             op.describe(),
             match committed.guest {
                 Ok(()) => "0".to_owned(),
                 Err(errno) => format!("-{}", errno.code()),
             },
-            committed.created.iter().map(|id| id.0).collect::<Vec<_>>(),
-            committed.removed.iter().map(|id| id.0).collect::<Vec<_>>()
+            committed.created.len(),
+            shown_created,
+            committed.removed.len(),
+            committed.changed.len(),
+            committed
+                .new_mount_ns
+                .map_or_else(String::new, |ns| format!("; new mount namespace {}", ns.0)),
         );
         MountReply::Committed {
             result: match committed.guest {
@@ -1260,42 +1217,37 @@ impl GuestMountState {
     }
 
     /// The nearest mount above `id` the guest is shown.
-    fn shown_ancestor(&self, mut id: nsm::MountId) -> Option<nsm::MountId> {
-        for _ in 0..=self.hidden.len() + 1 {
+    fn shown_ancestor(&self, mut id: nsm::MountId) -> Option<u64> {
+        for _ in 0..1_000_000 {
             let mount = self.model.mount(id)?;
             if mount.parent == id {
                 return None;
             }
             id = mount.parent;
-            if !self.hidden.contains(&id) {
-                return Some(id);
+            if let Some(number) = self.presented.get(&id) {
+                return Some(*number);
             }
         }
         None
     }
 
     /// `/proc/<task>/mountinfo` or `mounts`, rendered by the model for the
-    /// task's namespace and root, without the mounts the guest is never
+    /// task's namespace and root, presented: the guest's mount numbers and
+    /// devices in place of the model's, without the mounts it is never
     /// shown.
-    fn render(
-        &self,
-        task: DetTid,
-        mounts: bool,
-        _presentation: &DetPresentation,
-    ) -> Option<Vec<u8>> {
+    fn render(&self, task: DetTid, mounts: bool) -> Option<Vec<u8>> {
         let ns = self.ns_of(task)?;
-        let root_mount = self.model.namespace(ns)?.root_mount?;
+        let root_mount = self.model.namespace_root(ns)?;
         let viewer_root = nsm::PathInNs {
             mount: root_mount,
             below_root: Vec::new(),
         };
         let info = self.model.render_mountinfo(ns, &viewer_root);
         let listing = self.model.render_mounts(ns, &viewer_root);
-        let mut out = Vec::new();
-        let info_lines = info.split_inclusive(|b| *b == b'\n');
         let listing_lines: Vec<&[u8]> = listing.split_inclusive(|b| *b == b'\n').collect();
-        for (index, line) in info_lines.enumerate() {
-            let mut fields = line.splitn(3, |b| *b == b' ');
+        let mut out = Vec::new();
+        for (index, line) in info.split_inclusive(|b| *b == b'\n').enumerate() {
+            let mut fields = line.splitn(4, |b| *b == b' ');
             let id = fields
                 .next()
                 .and_then(|f| std::str::from_utf8(f).ok()?.parse::<u64>().ok())
@@ -1304,20 +1256,29 @@ impl GuestMountState {
                 .next()
                 .and_then(|f| std::str::from_utf8(f).ok()?.parse::<u64>().ok())
                 .map(nsm::MountId)?;
+            let _device = fields.next()?;
             let rest = fields.next()?;
-            if self.hidden.contains(&id) {
+            let Some(number) = self.presented.get(&id) else {
                 continue;
-            }
+            };
             if mounts {
                 out.extend_from_slice(listing_lines.get(index)?);
                 continue;
             }
-            let shown_parent = if self.hidden.contains(&parent) {
-                self.shown_ancestor(id).unwrap_or(parent)
+            let parent_number = if id == root_mount || parent == id {
+                self.root_parent.get(&ns).copied().unwrap_or(*number)
             } else {
-                parent
+                match self.presented.get(&parent) {
+                    Some(number) => *number,
+                    None => self.shown_ancestor(id).unwrap_or(*number),
+                }
             };
-            out.extend_from_slice(format!("{} {} ", id.0, shown_parent.0).as_bytes());
+            let sb = self.model.mount(id)?.sb;
+            let (major, minor) = match self.presented_dev.get(&sb) {
+                Some(dev) => *dev,
+                None => self.model.device_of(id)?,
+            };
+            out.extend_from_slice(format!("{number} {parent_number} {major}:{minor} ").as_bytes());
             out.extend_from_slice(rest);
         }
         Some(out)
@@ -1365,6 +1326,7 @@ mod tests {
             unique_id: unique,
             parent_unique_id: parent,
             classic_id: classic,
+            classic_parent_id: 0,
             dev_major: 0,
             dev_minor: minor,
             magic: 0x9123683e,

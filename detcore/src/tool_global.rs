@@ -1111,55 +1111,6 @@ impl MountIdPool {
             .collect()
     }
 
-    /// Reserve the next number for a mount the guest-mount model creates,
-    /// whose classic ID is known only once the model commits it
-    /// (`guest_mounts::MountNumbering`). The placeholder key lies above every
-    /// classic ID (those are 32-bit), so it can name no real mount.
-    fn reserve(&mut self) -> Option<u64> {
-        let Self::Ready {
-            mount_ids,
-            assignment_order,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        let number = u64::try_from(assignment_order.len()).ok()?.checked_add(1)?;
-        let placeholder = RESERVED_MOUNT_ID_KEY_BASE + number;
-        mount_ids.insert(placeholder, number);
-        assignment_order.push(placeholder);
-        Some(number)
-    }
-
-    /// Bind a number [`Self::reserve`] handed out to the classic ID `raw` its
-    /// mount turned out to have. Linux reuses classic IDs, so an earlier
-    /// mount that held `raw` keeps its number under a retired key.
-    fn bind_reserved(&mut self, number: u64, raw: u64) {
-        let Self::Ready {
-            mount_ids,
-            assignment_order,
-            ..
-        } = self
-        else {
-            return;
-        };
-        let placeholder = RESERVED_MOUNT_ID_KEY_BASE + number;
-        if mount_ids.remove(&placeholder).is_none() {
-            return;
-        }
-        if let Some(old) = mount_ids.remove(&raw) {
-            let retired = RETIRED_MOUNT_ID_KEY_BASE + old;
-            mount_ids.insert(retired, old);
-            if let Some(slot) = assignment_order.iter_mut().find(|slot| **slot == raw) {
-                *slot = retired;
-            }
-        }
-        mount_ids.insert(raw, number);
-        if let Some(slot) = assignment_order.iter_mut().find(|slot| **slot == placeholder) {
-            *slot = raw;
-        }
-    }
-
     fn provenance(&self) -> Result<Option<MountIdentityProvenance>, &'static str> {
         match self {
             Self::Uninitialized => Ok(None),
@@ -1176,24 +1127,9 @@ impl MountIdPool {
     }
 }
 
-/// Pool keys for numbers reserved for mounts the guest-mount model creates,
-/// before their classic IDs are bound (`MountIdPool::reserve`).
-const RESERVED_MOUNT_ID_KEY_BASE: u64 = 1 << 62;
-/// Pool keys for numbers whose classic ID a later mount reused
-/// (`MountIdPool::bind_reserved`).
-const RETIRED_MOUNT_ID_KEY_BASE: u64 = 1 << 61;
-
 impl crate::guest_mounts::MountNumbering for MountIdPool {
     fn number(&mut self, raw: u64) -> Option<u64> {
         self.assign(raw)
-    }
-
-    fn reserve(&mut self) -> Option<u64> {
-        MountIdPool::reserve(self)
-    }
-
-    fn bind_reserved(&mut self, number: u64, raw: u64) {
-        MountIdPool::bind_reserved(self, number, raw)
     }
 }
 
@@ -5495,6 +5431,10 @@ impl GlobalState {
                     .lock()
                     .unwrap()
                     .remove(&deregistration.dettid);
+                self.guest_mounts
+                    .lock()
+                    .unwrap()
+                    .forget(deregistration.dettid);
                 R::DeregisterThread(self.recv_deregister_thread(from, deregistration).await)
             }
             GlobalRequest::PublishedGuestSigmask(thread) => {
@@ -7105,6 +7045,16 @@ impl GlobalState {
         request_mm: MmId,
         registration: ChildRegistration,
     ) -> SchedulerRpcResult<()> {
+        // The child starts in its parent's mount namespace, where the guest
+        // mount model holds it (nothing is recorded before the first mount
+        // call, or for a parent in the launch namespace).
+        self.guest_mounts.lock().unwrap().fork(
+            registration.parent_dettid,
+            registration.child_dettid,
+            registration
+                .flags
+                .is_some_and(|flags| flags.contains(CloneFlags::CLONE_NEWNS)),
+        );
         let ChildRegistration {
             parent_dettid,
             parent_detpid,
@@ -8183,7 +8133,6 @@ impl GlobalState {
                         row.raw_mount_id,
                         ShownRow {
                             root: unescape(&presented_root(row.raw_mount_id, &row.root)),
-                            mount_options: row.mount_options.clone(),
                             fstype: unescape(&row.fstype),
                             source: unescape(&row.source),
                             super_options: row.super_options.clone(),
