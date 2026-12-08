@@ -16208,18 +16208,20 @@ fn a_host_remount_of_a_covered_mount_during_a_verify_pair_is_followed_outside_th
     );
 }
 
-/// The lead's extension of ruling (B), against this host's kernel. The host
-/// mounts P and, below it, C, both hidden from the guest. The guest copies
-/// its mount namespace with `unshare --mount`, and the copy's shell waits at
-/// a FIFO while the host removes C (umount, then rmdir), which detaches C's
-/// copies in every namespace. (a) No guest call showed, named or consulted
-/// the copy of C: its detach is followed at the copy's next mount call
-/// (`untouched-host-copy`), and the original's, seen when the guest is back
-/// in the namespace it started in, is followed too (`untouched-host-original`).
+/// Ruling (B) as milestone seat A restated it (finding A-M1), against this
+/// host's kernel: a host detach of a hidden mount the guest's lookups reach
+/// stops the run by name, in a namespace copy as in the namespace it was
+/// copied from, whether or not a guest call named it. The host mounts P
+/// and, below it, C, both hidden from the guest. The guest copies its mount
+/// namespace with `unshare --mount`, and the copy's shell waits at a FIFO
+/// while the host removes C (umount, then rmdir), which detaches C's copies
+/// in every namespace. (a) No guest call showed, named or consulted the
+/// copy of C: the copy's next mount call finds the detach and stops the run
+/// (before the lead's restatement it was followed, `untouched-host-copy`).
 /// (b) The copy's shell first names its copy of C (`mount --make-private`):
-/// the same detach stops the run by name.
+/// the stop names that.
 #[test]
-fn a_namespace_copy_of_a_hidden_host_mount_is_followed_until_the_guest_names_it() {
+fn a_host_detach_of_a_reachable_hidden_mount_stops_a_namespace_copy_too() {
     let _guard = hermit_run_guard();
     let scratch = tempfile::Builder::new()
         .prefix("namespace-copy-detach-")
@@ -16287,38 +16289,20 @@ fn a_namespace_copy_of_a_hidden_host_mount_is_followed_until_the_guest_names_it(
         fs::read_to_string(scratch.path().join("untouched.err")).unwrap_or_default(),
         fs::read_to_string(scratch.path().join("named.err")).unwrap_or_default()
     );
-    // (a) Both detaches followed: the copy's and the original's.
+    // (a) The copy's detach stops the run by name, nothing followed.
     let untouched_err = read("untouched.err");
     assert_eq!(
         read("untouched.out"),
-        "copy-ok\nlaunch-ok\nexit 0\n",
+        format!("exit {HERMIT_POLICY_REFUSAL_EXIT}\n"),
         "hermit stderr:\n{untouched_err}"
     );
-    let summary: serde_json::Value =
-        serde_json::from_str(&read("untouched.json")).expect("the summary is JSON");
-    let followed = summary["host_mounts_followed"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no host_mounts_followed in the summary: {summary}"));
-    let reasons: Vec<&str> = followed
-        .iter()
-        .map(|mount| mount["reason"].as_str().unwrap_or_default())
-        .collect();
-    assert_eq!(
-        reasons,
-        ["untouched-host-copy", "untouched-host-original"],
-        "{summary}"
+    assert!(
+        untouched_err.contains("a guest path lookup reaches its location")
+            && untouched_err.contains("HERMIT_POLICY_REFUSAL"),
+        "hermit stderr:\n{untouched_err}"
     );
     assert!(
-        followed.iter().all(|mount| mount["mount_point"]
-            .as_str()
-            .is_some_and(|point| point.ends_with("/p/c"))),
-        "{summary}"
-    );
-    assert_eq!(
-        untouched_err
-            .matches("HERMIT_HOST_MOUNT_FOLLOWED count=1 ")
-            .count(),
-        2,
+        !untouched_err.contains("HERMIT_HOST_MOUNT_FOLLOWED"),
         "hermit stderr:\n{untouched_err}"
     );
     // (b) The copy the guest named: the detach stops the run by name.
@@ -32462,6 +32446,125 @@ open("/flag", "w").close()
             "pivot_root from the root the guest started with in its first mount namespace"
         ),
         "the refusal names why; stderr:\n{err}"
+    );
+}
+
+/// Runs `guest` (with `$1` the fixture's directory, `$2` and `$3` its two
+/// fifos) under `hermit run --strict` with `flags`, inside an `unshare -Urm`
+/// that stands in for the host: the outside mounts a tmpfs at `$dir/d`
+/// holding another at `$dir/d/x`, waits until the guest writes `ready`,
+/// then unmounts `$dir/d/x` and removes its directory, which detaches the
+/// guest namespace's copy of it (a removed mount point detaches its mounts
+/// in every namespace), and releases the guest. Returns the fixture's
+/// output (`exit=<hermit's status>`), the guest's stdout, Hermit's stderr
+/// and the run's summary.
+fn host_detach_while_guest_waits(guest: &str, flags: &[&str]) -> (String, String, String, String) {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let fixture = r#"
+hermit=$1; dir=$2; guest=$3; shift 3; d=$dir/d
+mkdir -p "$d" && mount -t tmpfs none "$d" && mkdir "$d/x" && mount -t tmpfs none "$d/x" \
+    && mkfifo "$dir/ready" "$dir/release" || { echo setup-failed; exit 0; }
+timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z --base-env=minimal \
+    --summary-json "$dir/summary.json" "$@" -- /bin/sh -c "$guest" guest "$dir" "$dir/ready" \
+    "$dir/release" > "$dir/out" 2> "$dir/err" &
+run=$!
+if ! timeout 120 cat "$dir/ready" > /dev/null; then
+    kill "$run"; wait "$run"; echo "never-ready exit=$?"; exit 0
+fi
+umount "$d/x" && rmdir "$d/x" || { echo removal-failed; exit 0; }
+timeout 120 sh -c 'echo released > "$1"' sh "$dir/release" || echo release-timed-out
+wait "$run"
+echo "exit=$?"
+"#;
+    let output = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--",
+            "/bin/sh",
+            "-c",
+        ])
+        .arg(fixture)
+        .arg("fixture")
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .arg(directory.path())
+        .arg(guest)
+        .args(flags)
+        .output()
+        .expect("run the host-detach fixture");
+    let read = |name: &str| fs::read_to_string(directory.path().join(name)).unwrap_or_default();
+    (
+        stdout(&output),
+        read("out"),
+        read("err"),
+        read("summary.json"),
+    )
+}
+
+/// A host detach after the guest's last mount-family call is counted
+/// (milestone seat A, finding A-M1): at the exit of the guest's first
+/// process its mount namespace is reconciled once more. The guest covers
+/// the host's `d`, which holds the host's mount at `d/x`, with a tmpfs of
+/// its own (its first and last mount call), and exits after the outside
+/// detached `d/x`. Its own cover is not locked, so the detach below it is
+/// followed: one `HERMIT_HOST_MOUNT_FOLLOWED` line, reason `covered`, and
+/// the summary's entry. Before, nothing read the namespace after the last
+/// call, and the follow went uncounted.
+#[test]
+fn a_host_detach_after_the_last_mount_call_is_counted_at_exit() {
+    let (fixture, guest_out, err, summary) = host_detach_while_guest_waits(
+        r#"mount -t tmpfs none "$1/d" && echo ready > "$2" && cat "$3" > /dev/null && echo guest-ok"#,
+        &[],
+    );
+    assert_eq!(fixture, "exit=0\n", "hermit stderr:\n{err}");
+    assert_eq!(guest_out, "guest-ok\n", "hermit stderr:\n{err}");
+    assert_eq!(
+        err.matches("HERMIT_HOST_MOUNT_FOLLOWED count=1 ").count(),
+        1,
+        "hermit stderr:\n{err}"
+    );
+    assert!(err.contains(":covered:"), "hermit stderr:\n{err}");
+    let summary: serde_json::Value = serde_json::from_str(&summary)
+        .unwrap_or_else(|error| panic!("the run's summary is not JSON ({error}):\n{err}"));
+    let followed = summary["host_mounts_followed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no host_mounts_followed in the summary: {summary}"));
+    assert_eq!(followed.len(), 1, "{summary}");
+    assert_eq!(followed[0]["reason"], "covered", "{summary}");
+}
+
+/// A host detach of a hidden mount the guest's lookups reach stops the run
+/// by name (ruling (B) as milestone seat A restated it, finding A-M1), even
+/// though no guest call named it: a lookup through `d/x` answers
+/// differently once it is gone. The guest makes one mount call of its own
+/// (in a tmpfs of the run's), so that the model holds its namespace, and
+/// exits after the outside detached `d/x`; the reconcile at its exit finds
+/// the detach. Before, it was followed as `untouched-host-original`.
+#[test]
+fn a_host_detach_of_a_reachable_hidden_mount_stops_the_run() {
+    let scratch = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mount = format!("type=tmpfs,target={}", scratch.path().display());
+    let guest = format!(
+        r#"mkdir {s}/a && mount -t tmpfs none {s}/a && echo ready > "$2" && cat "$3" > /dev/null && echo guest-done"#,
+        s = scratch.path().display()
+    );
+    let (fixture, _guest_out, err, _summary) =
+        host_detach_while_guest_waits(&guest, &["--mount", &mount]);
+    assert_eq!(
+        fixture,
+        format!("exit={HERMIT_POLICY_REFUSAL_EXIT}\n"),
+        "hermit stderr:\n{err}"
+    );
+    assert!(
+        err.contains("a guest path lookup reaches its location"),
+        "the stop names why; hermit stderr:\n{err}"
+    );
+    assert_eq!(
+        err.matches("HERMIT_HOST_MOUNT_FOLLOWED").count(),
+        0,
+        "{err}"
     );
 }
 
