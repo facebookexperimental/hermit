@@ -2289,16 +2289,16 @@ mod tests {
         // The names in a process's or a thread's directory are decided,
         // whichever spelling reaches it; below a link out of /proc, none is.
         assert_eq!(
-            at("/proc/self/limits").as_deref(),
-            Some("/proc/self/limits")
+            at("/proc/self/personality").as_deref(),
+            Some("/proc/self/personality")
         );
         assert_eq!(
             at("/proc/thread-self/attr/current").as_deref(),
             Some("/proc/thread-self/attr")
         );
         assert_eq!(
-            at("/proc/1/task/1/limits").as_deref(),
-            Some("/proc/1/task/1/limits")
+            at("/proc/1/task/1/personality").as_deref(),
+            Some("/proc/1/task/1/personality")
         );
         // A name still left to the kernel is not substituted.
         assert_eq!(at("/proc/self/mem"), None);
@@ -2311,7 +2311,7 @@ mod tests {
         assert_eq!(at("/proc/self/task/1/status"), None);
         assert_eq!(at("/proc/self/fd/3/x"), None);
         assert_eq!(at("/proc/self/root/proc/kallsyms"), None);
-        assert_eq!(at("/proc/self/cwd/limits"), None);
+        assert_eq!(at("/proc/self/cwd/personality"), None);
         assert_eq!(
             absent_prefix(Path::new("/proc/self/io"), ProcLevel::Minimal),
             Some(PathBuf::from("/proc/self/io"))

@@ -12258,6 +12258,25 @@ impl<T: RecordOrReplay> Detcore<T> {
         // A status shows the described task's seccomp state from Detcore's
         // record, not the backend's own interception filter
         // (`guest_seccomp`).
+        // A `limits` of the reader's own process shows its virtual resource
+        // limits, which getrlimit and prlimit64 answer
+        // (`procfs::render_limits`).
+        let guest_limits = {
+            let limits = guest
+                .thread_state()
+                .resource_limits
+                .lock()
+                .expect("resource limits mutex poisoned");
+            Some(
+                (0..16)
+                    .map(|resource| {
+                        limits
+                            .get(resource)
+                            .map_or((0, 0), |limit| (limit.current, limit.maximum))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
         let guest_seccomp_status = mask_thread.and_then(|thread| {
             let record = std::sync::Arc::clone(&guest.thread_state().guest_seccomp);
             self.guest_seccomp_status(&record, crate::types::DetTid::from_raw(thread))
@@ -12355,6 +12374,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     fdinfo_rendering: fdinfo_rendering.clone(),
                     fdinfo_locks: fdinfo_locks.clone(),
                     guest_seccomp_status,
+                    guest_limits: guest_limits.clone(),
                 },
             );
         })?;

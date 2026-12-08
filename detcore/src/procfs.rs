@@ -94,6 +94,13 @@ enum ProcfsKind {
     /// `task/<tid>` and `thread-self` spellings do not exist. `None` is the
     /// unresolved `self` alias, bound to the opener's process at open time.
     TimerSlack(Option<i32>),
+    /// A process's `limits` (`proc_pid_limits`, fs/proc/base.c): rendered
+    /// from the guest's virtual resource limits, which `getrlimit` and
+    /// `prlimit64` answer, never the host's. `true` for the reader's own
+    /// process (`/proc/self/limits`, `/proc/thread-self/limits`); another
+    /// spelling names a process whose limits this rendering does not read
+    /// yet, which is refused by name.
+    Limits(bool),
     SystemStat,
     Cpuinfo,
     /// `/proc/diskstats`: the block devices the host's kernel lists, which
@@ -2032,6 +2039,11 @@ pub(crate) struct ProcfsSnapshotContext {
     /// `no_new_privs` it sets. Built by the caller; `None` keeps the
     /// kernel's lines.
     pub(crate) guest_seccomp_status: Option<crate::guest_seccomp::StatusView>,
+    /// For a `limits` snapshot of the reader's own process, its virtual
+    /// resource limits, `(current, maximum)` by resource number in the
+    /// `prlimit64` ABI's units (`tool_local::ResourceLimits`). Built by the
+    /// caller.
+    pub(crate) guest_limits: Option<Vec<(u64, u64)>>,
 }
 
 /// What the `lock:` lines of a descriptor's fdinfo the kernel printed show
@@ -2109,6 +2121,8 @@ impl ProcfsFile {
             other if let Some(target) = parse_timer_slack_target(other) => {
                 ProcfsKind::TimerSlack(target)
             }
+            "/proc/self/limits" | "/proc/thread-self/limits" => ProcfsKind::Limits(true),
+            other if is_process_file_path(other, "limits") => ProcfsKind::Limits(false),
             "/proc/cpuinfo" => ProcfsKind::Cpuinfo,
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-861): Review deterministic kernel I/O accounting.
@@ -2913,7 +2927,11 @@ impl ProcfsFile {
             }
             // A task's `statm`, `io` and `arch_status` are `ONE()` entries
             // too (fs/proc/base.c), served by `proc_single_file_operations`.
-            ProcfsKind::Statm | ProcfsKind::ProcessIo | ProcfsKind::ArchStatus => false,
+            // So is `limits` (`ONE("limits", ...)`, fs/proc/base.c).
+            ProcfsKind::Statm
+            | ProcfsKind::ProcessIo
+            | ProcfsKind::ArchStatus
+            | ProcfsKind::Limits(_) => false,
             _ => true,
         }
     }
@@ -3460,6 +3478,7 @@ impl ProcfsFile {
             fdinfo_locks,
             uts_name,
             guest_seccomp_status,
+            guest_limits,
         } = context;
         // Linux prints a task's `Cpus_allowed` with `nr_cpu_ids` bits.
         let cpus_allowed = cpus_allowed.map(|cpus| (cpus, machine.cpus));
@@ -3572,6 +3591,10 @@ impl ProcfsFile {
             ProcfsKind::TimerSlack(_) => {
                 unreachable!("timer-slack procfs content is generated from ThreadState")
             }
+            ProcfsKind::Limits(own) => checked_or_refusal(
+                render_limits(*own, guest_limits.as_deref()),
+                &mut sanitize_refusal,
+            ),
             ProcfsKind::SystemStat => sanitize_system_stat(
                 &contents,
                 virtual_uptime_seconds,
@@ -4943,6 +4966,68 @@ fn counted_refusal_reason(format: &str, reason: impl std::fmt::Display) -> Strin
 /// file being initialized and yield no bytes: the caller holds no
 /// snapshot while refused, and every read path refuses by name
 /// before taking bytes.
+/// The rows of `limits`, by resource number (`lnames`, fs/proc/base.c):
+/// each name and its unit, if any.
+const LIMIT_NAMES: [(&str, Option<&str>); 16] = [
+    ("Max cpu time", Some("seconds")),
+    ("Max file size", Some("bytes")),
+    ("Max data size", Some("bytes")),
+    ("Max stack size", Some("bytes")),
+    ("Max core file size", Some("bytes")),
+    ("Max resident set", Some("bytes")),
+    ("Max processes", Some("processes")),
+    ("Max open files", Some("files")),
+    ("Max locked memory", Some("bytes")),
+    ("Max address space", Some("bytes")),
+    ("Max file locks", Some("locks")),
+    ("Max pending signals", Some("signals")),
+    ("Max msgqueue size", Some("bytes")),
+    ("Max nice priority", None),
+    ("Max realtime priority", None),
+    ("Max realtime timeout", Some("us")),
+];
+
+/// A process's `limits` as `proc_pid_limits` prints it (fs/proc/base.c,
+/// v6.12 #n632), from `limits`, the guest's virtual `(current,
+/// maximum)` pairs; `RLIM_INFINITY` prints `unlimited`. `own` is false for a
+/// spelling that names another process, which is refused by name: its
+/// limits are in that process's state, which this rendering does not read.
+fn render_limits(own: bool, limits: Option<&[(u64, u64)]>) -> Result<Vec<u8>, String> {
+    let limits = match limits {
+        Some(limits) if own && limits.len() >= LIMIT_NAMES.len() => limits,
+        _ => {
+            return Err(
+                "limits: Detcore renders /proc/<pid>/limits from the guest's virtual resource \
+                 limits for the reader's own process (/proc/self/limits, \
+                 /proc/thread-self/limits) only; another process's limits are not read yet"
+                    .to_owned(),
+            );
+        }
+    };
+    let value = |limit: u64| {
+        if limit == libc::RLIM64_INFINITY {
+            "unlimited".to_owned()
+        } else {
+            limit.to_string()
+        }
+    };
+    let mut text = String::from(
+        "Limit                     Soft Limit           Hard Limit           Units     \n",
+    );
+    for ((name, unit), (current, maximum)) in LIMIT_NAMES.iter().zip(limits) {
+        text.push_str(&format!(
+            "{name:<25} {:<20} {:<20} ",
+            value(*current),
+            value(*maximum)
+        ));
+        match unit {
+            Some(unit) => text.push_str(&format!("{unit:<10}\n")),
+            None => text.push('\n'),
+        }
+    }
+    Ok(text.into_bytes())
+}
+
 fn checked_or_refusal(result: Result<Vec<u8>, String>, refusal: &mut Option<String>) -> Vec<u8> {
     match result {
         Ok(bytes) => bytes,
@@ -8026,6 +8111,55 @@ mod tests {
     /// A bound link name leaves a `ProcfsFile`'s positional bincode encoding,
     /// which global RPC messages carry, exactly as it was without one, and a
     /// decoded file holds none.
+    /// `limits` prints as `proc_pid_limits` does: these are a native
+    /// kernel's lines, byte for byte (header, an unlimited row with a unit,
+    /// a limited row without one).
+    #[test]
+    fn limits_render_as_proc_pid_limits_prints_them() {
+        let mut limits = vec![(libc::RLIM64_INFINITY, libc::RLIM64_INFINITY); 16];
+        limits[7] = (101, 102);
+        limits[13] = (0, 0);
+        let text = String::from_utf8(render_limits(true, Some(&limits)).unwrap()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 17);
+        assert_eq!(
+            lines[0],
+            "Limit                     Soft Limit           Hard Limit           Units     "
+        );
+        assert_eq!(
+            lines[1],
+            "Max cpu time              unlimited            unlimited            seconds   "
+        );
+        assert_eq!(
+            lines[8],
+            "Max open files            101                  102                  files     "
+        );
+        assert_eq!(
+            lines[14],
+            "Max nice priority         0                    0                    "
+        );
+        assert_eq!(
+            lines[16],
+            "Max realtime timeout      unlimited            unlimited            us        "
+        );
+        assert!(text.ends_with('\n'));
+        // Another process's limits are refused by name, as is a missing set.
+        assert!(render_limits(false, Some(&limits)).is_err());
+        assert!(render_limits(true, None).is_err());
+        assert_eq!(
+            ProcfsFile::from_path(Path::new("/proc/self/limits"))
+                .unwrap()
+                .kind,
+            ProcfsKind::Limits(true)
+        );
+        assert_eq!(
+            ProcfsFile::from_path(Path::new("/proc/42/limits"))
+                .unwrap()
+                .kind,
+            ProcfsKind::Limits(false)
+        );
+    }
+
     #[test]
     fn a_link_name_is_not_on_the_wire() {
         let plain = ProcfsFile::from_path(Path::new("/proc/self/status")).unwrap();

@@ -112,6 +112,9 @@ const PROCESS_MINIMAL: &[&str] = &[
     "exe",
     "fd",
     "fdinfo",
+    // Rendered from the guest's virtual resource limits for the reader's own
+    // process (`procfs::render_limits`); gVisor's /proc has it too.
+    "limits",
     "maps",
     "mountinfo",
     "mounts",
@@ -619,7 +622,8 @@ mod tests {
             ("/proc/self/numa_maps", Omitted),
             ("/proc/thread-self/numa_maps", Omitted),
             ("/proc/1/task/1/numa_maps", Omitted),
-            ("/proc/self/limits", Omitted),
+            ("/proc/self/limits", From(Minimal)),
+            ("/proc/self/personality", Omitted),
             ("/proc/self/mem", Undecided),
             ("/proc/1/task/1/mem", Undecided),
             ("/proc/thread-self/wchan", Omitted),
@@ -705,7 +709,12 @@ mod tests {
             b"core_pattern",
             level
         ));
-        assert!(absent_entry(Path::new("/proc/self"), b"limits", level));
+        assert!(absent_entry(Path::new("/proc/self"), b"personality", level));
+        assert!(!absent_entry(
+            Path::new("/proc/self"),
+            b"limits",
+            ProcLevel::Minimal
+        ));
         assert!(absent_entry(Path::new("/proc/self"), b"numa_maps", level));
         assert!(absent_entry(
             Path::new("/proc/self"),
@@ -745,6 +754,7 @@ mod tests {
                 "environ",
                 "auxv",
                 "status",
+                "limits",
                 "comm",
                 "cmdline",
                 "stat",
