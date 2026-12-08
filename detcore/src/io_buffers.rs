@@ -1343,6 +1343,12 @@ mod event_tests {
         /// What a `connect`'s second attempt returns.
         connect_completes: Result<i64, Errno>,
         pairing_probe: Option<PairingProbe>,
+        /// Enabled by an unshare row that is performed: the mask of each
+        /// injected `unshare`, which this fake kernel answers with 0, as
+        /// Linux's `ksys_unshare` does for a mask it applies.
+        unshare_injections: Option<Vec<usize>>,
+        /// How many `GlobalRequest::PrivateTable` reports arrived.
+        private_tables: Mutex<usize>,
     }
 
     impl EventGuest {
@@ -1497,6 +1503,10 @@ mod event_tests {
                     *self.releases.lock().unwrap() += 1;
                     GlobalResponse::ReleaseAllResources(())
                 }
+                GlobalRequest::PrivateTable => {
+                    *self.private_tables.lock().unwrap() += 1;
+                    GlobalResponse::PrivateTable(())
+                }
                 request => panic!("unexpected readv event RPC: {request:?}"),
             };
             (None, response)
@@ -1621,6 +1631,12 @@ mod event_tests {
                     }
                     _ => {}
                 }
+            }
+            if number == Sysno::unshare
+                && let Some(injected) = self.unshare_injections.as_mut()
+            {
+                injected.push(args.arg0);
+                return Ok(0);
             }
             if matches!(
                 number,
@@ -1810,6 +1826,8 @@ mod event_tests {
             passes_out: Mutex::new(Vec::new()),
             connect_completes: Ok(0),
             pairing_probe: None,
+            unshare_injections: None,
+            private_tables: Mutex::new(0),
         };
         (tool, guest)
     }
@@ -1821,9 +1839,11 @@ mod event_tests {
     /// Of the valid flags, the ones whose unshare is not performed meet a
     /// refusal, `EPERM`, before anything reaches the host: the time
     /// namespace's (refused by name; this fixture allows unsupported
-    /// operations, so the refusal is the errno), and the flags that unshare
-    /// no namespace. This fixture panics on an injected `unshare`, so none of
-    /// these is performed. The mount namespace's unshare is performed by the
+    /// operations, so the refusal is the errno). This fixture panics on an
+    /// injected `unshare`, so none of these is performed. The flags that
+    /// unshare no namespace are performed with Linux's semantics:
+    /// `unshare_files_copies_a_shared_descriptor_table` asserts
+    /// `CLONE_FILES`'s outcome with a fixture that answers the injected call. The mount namespace's unshare is performed by the
     /// mount model (`syscalls::guest_mounts`), and the user, UTS, IPC, PID,
     /// cgroup and network namespaces' by `syscalls::unshare_namespaces`;
     /// neither is asked here, except with an invalid bit, which is refused
@@ -1852,8 +1872,8 @@ mod event_tests {
             // cannot; the network-namespace L2 test covers it.)
             (0x4000_0001, Err(Errno::EINVAL)),
             (0x0000_0080, Err(Errno::EPERM)), // CLONE_NEWTIME
-            (0x0000_0400, Err(Errno::EPERM)), // CLONE_FILES
-            (0x0400_0400, Err(Errno::EPERM)), // CLONE_NEWUTS with CLONE_FILES
+            // CLONE_FILES with bit 0: validated before anything is injected.
+            (0x0000_0401, Err(Errno::EINVAL)),
         ] {
             let (_tool, mut guest) = event_guest(FdType::Regular, None);
             let tool = <Detcore as Tool>::new(guest.pid(), &guest.config);
@@ -1863,6 +1883,98 @@ mod event_tests {
                 .await
                 .map_err(|error| error.into_errno().expect("an errno"));
             assert_eq!(result, expected, "unshare({flags:#x})");
+        }
+    }
+
+    /// A capture of the INFO records a test's calls emit.
+    #[derive(Clone)]
+    struct InfoCapture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for InfoCapture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for InfoCapture {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self {
+            self.clone()
+        }
+    }
+
+    /// `unshare(CLONE_FILES)` is performed, as Linux's `ksys_unshare`
+    /// applies it (`unshare_fd`), and Detcore's record follows: this fixture
+    /// answers the injected `unshare` with the kernel's 0. Where another
+    /// thread of the process holds the descriptor table too, the caller gets
+    /// a copy of its own (`Detcore::unshare_descriptor_table`): a new table
+    /// holding the same descriptors, which the caller alone holds and which
+    /// its process's table becomes (it leads the process), while the shared
+    /// one counts one holder fewer; the lock ledger is told
+    /// (`GlobalRequest::PrivateTable`), and the copy is an INFO event. Where
+    /// no other task holds the table, it is kept, as Linux keeps it. This
+    /// restores the coverage of the row that pinned the old bare `EPERM`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn unshare_files_copies_a_shared_descriptor_table() {
+        for shared in [true, false] {
+            let (_tool, mut guest) = event_guest(FdType::Regular, None);
+            guest.unshare_injections = Some(Vec::new());
+            let pid = guest.thread.detpid.unwrap();
+            if shared {
+                // A second thread of the process holds the table.
+                guest.thread.file_metadata.lock().unwrap().join_holder(pid);
+            }
+            let before = Arc::clone(&guest.thread.file_metadata);
+            let old_table = before.lock().unwrap().files_id;
+            let output = InfoCapture(Arc::new(Mutex::new(Vec::new())));
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(output.clone())
+                .finish();
+            let _subscriber = tracing::subscriber::set_default(subscriber);
+            let tool = <Detcore as Tool>::new(guest.pid(), &guest.config);
+            let call = Syscall::from_raw(
+                Sysno::unshare,
+                SyscallArgs::new(libc::CLONE_FILES as usize, 0, 0, 0, 0, 0),
+            );
+            let result = tool
+                .handle_syscall_event(&mut guest, call)
+                .await
+                .map_err(|error| error.into_errno().expect("an errno"));
+            assert_eq!(result, Ok(0), "shared: {shared}");
+            assert_eq!(
+                guest.unshare_injections.as_deref(),
+                Some(&[libc::CLONE_FILES as usize][..]),
+                "the call is performed, with the guest's mask"
+            );
+            let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+            let copied = !Arc::ptr_eq(&before, &guest.thread.file_metadata);
+            assert_eq!(copied, shared, "a copy exactly where the table was shared");
+            assert_eq!(
+                text.contains("unshared its descriptor table: a copy of its own"),
+                shared,
+                "{text}"
+            );
+            assert_eq!(*guest.private_tables.lock().unwrap(), usize::from(shared));
+            if shared {
+                let table = guest.thread.file_metadata.lock().unwrap();
+                assert_ne!(table.files_id, old_table);
+                assert!(
+                    table.file_handles.contains_key(&FD),
+                    "the copy keeps the descriptor"
+                );
+                assert!(!table.may_be_shared(), "the caller alone holds its copy");
+                assert_eq!(guest.thread.process_files, Some(table.files_id));
+                drop(table);
+                assert!(
+                    !before.lock().unwrap().may_be_shared(),
+                    "the shared table counts one holder fewer"
+                );
+            }
         }
     }
 

@@ -152,6 +152,68 @@ impl NamespaceKind {
             NAMESPACE_INODE_BASE + u64::from(id)
         }
     }
+
+    /// The `CLONE_NEW*` flag of this kind, the `nstype` `setns` names it by
+    /// (`proc_ns_operations::type`).
+    pub fn clone_flag(self) -> u64 {
+        (match self {
+            NamespaceKind::User => libc::CLONE_NEWUSER,
+            NamespaceKind::Uts => libc::CLONE_NEWUTS,
+            NamespaceKind::Ipc => libc::CLONE_NEWIPC,
+            NamespaceKind::Pid => libc::CLONE_NEWPID,
+            NamespaceKind::Cgroup => libc::CLONE_NEWCGROUP,
+            NamespaceKind::Net => libc::CLONE_NEWNET,
+        }) as u64
+    }
+}
+
+/// The namespace an nsfs file names, which a guest opened by one of its
+/// task's namespace links (`/proc/<pid>/ns/<name>`, `ns_get_path`): read
+/// from the record as that link showed it at the open, and kept with the
+/// file's open file description (`fd::DetFd::nsfs_target`) for `setns`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NsfsTarget {
+    /// A namespace of a kind the record numbers (`pid_for_children` names
+    /// a PID namespace, as Linux's file does), by its number.
+    Recorded(NamespaceKind, u32),
+    /// A mount namespace (`ns/mnt`), which the mount model keeps.
+    Mount,
+    /// A time namespace (`ns/time`, `ns/time_for_children`).
+    Time,
+}
+
+impl NsfsTarget {
+    /// The `CLONE_NEW*` flag of the namespace's kind (`CLONE_NEWNS` for a
+    /// mount namespace, `CLONE_NEWTIME` for a time namespace).
+    pub fn clone_flag(self) -> u64 {
+        match self {
+            NsfsTarget::Recorded(kind, _) => kind.clone_flag(),
+            NsfsTarget::Mount => libc::CLONE_NEWNS as u64,
+            NsfsTarget::Time => libc::CLONE_NEWTIME as u64,
+        }
+    }
+
+    /// The target of the link `name` of a task whose links are `links`
+    /// (`NamespaceLinks::target`'s names, and `mnt`, `time` and
+    /// `time_for_children`), or `None` for a name that is no namespace link,
+    /// or a `pid_for_children` link with no target.
+    pub fn of_link(links: &NamespaceLinks, name: &str) -> Option<NsfsTarget> {
+        let recorded = |kind, id| Some(NsfsTarget::Recorded(kind, id));
+        match name {
+            "user" => recorded(NamespaceKind::User, links.user),
+            "uts" => recorded(NamespaceKind::Uts, links.uts),
+            "ipc" => recorded(NamespaceKind::Ipc, links.ipc),
+            "pid" => recorded(NamespaceKind::Pid, links.pid),
+            "pid_for_children" => links
+                .pid_for_children
+                .map(|id| NsfsTarget::Recorded(NamespaceKind::Pid, id)),
+            "cgroup" => recorded(NamespaceKind::Cgroup, links.cgroup),
+            "net" => recorded(NamespaceKind::Net, links.net),
+            "mnt" => Some(NsfsTarget::Mount),
+            "time" | "time_for_children" => Some(NsfsTarget::Time),
+            _ => None,
+        }
+    }
 }
 
 /// The namespace `unshare(CLONE_NEWPID)` made for a task's children.
@@ -631,10 +693,34 @@ impl OtherNamespaces {
     /// The chain of the user namespace that owns `task`'s UTS namespace
     /// (empty: the container's).
     pub fn uts_owner(&self, task: DetTid) -> Vec<u64> {
+        self.uts_owner_of(self.of(task).uts)
+    }
+
+    /// The chain of the user namespace that owns the UTS namespace numbered
+    /// `id` (empty: the container's).
+    pub fn uts_owner_of(&self, id: u32) -> Vec<u64> {
         self.uts
-            .get(&self.of(task).uts)
+            .get(&id)
             .map(|uts| uts.owner.clone())
             .unwrap_or_default()
+    }
+
+    /// `task`'s `setns` entered the existing namespace numbered `id` of
+    /// `kind`, a UTS, IPC, cgroup or network namespace: it lives there from
+    /// now on (the kind's `install`, then `commit_nsset`, which replaces only
+    /// the calling task's `nsproxy`). Returns whether the record changed: a
+    /// user or PID namespace is never entered here.
+    pub fn enter(&mut self, task: DetTid, kind: NamespaceKind, id: u32) -> bool {
+        let mut namespaces = self.of(task);
+        match kind {
+            NamespaceKind::Uts => namespaces.uts = id,
+            NamespaceKind::Ipc => namespaces.ipc = id,
+            NamespaceKind::Cgroup => namespaces.cgroup = id,
+            NamespaceKind::Net => namespaces.net = id,
+            NamespaceKind::User | NamespaceKind::Pid => return false,
+        }
+        self.set(task, namespaces);
+        true
     }
 }
 
@@ -876,5 +962,77 @@ mod tests {
         assert_eq!(record.uts_names(t(4)).0, b"nested");
         assert_eq!(record.uts_names(t(6)).0, b"inner");
         assert!(record.uts_owner(t(4)).is_empty());
+    }
+
+    /// rr's `unshare` test, `test_setns`: a child unshares its UTS
+    /// namespace, then enters its parent's again through the descriptor its
+    /// parent opened, and sees that namespace's names; the namespace it left
+    /// keeps its own.
+    #[test]
+    fn setns_enters_a_recorded_namespace_and_sees_its_names() {
+        let mut record = OtherNamespaces::default();
+        record.inherit(t(3), None, 0);
+        let first = record.unshare(t(3), libc::CLONE_NEWUTS as u64);
+        assert_eq!(first, vec![(NamespaceKind::Uts, 1)]);
+        record.own_uts(1, vec![7]);
+        record.set_uts_name(t(3), false, b"parent".to_vec());
+        // The parent opens /proc/self/ns/uts: the file names namespace 1.
+        let opened = NsfsTarget::of_link(&record.links(t(3), None, None), "uts");
+        assert_eq!(opened, Some(NsfsTarget::Recorded(NamespaceKind::Uts, 1)));
+        record.inherit(t(4), Some(t(3)), FORK);
+        assert_eq!(
+            record.unshare(t(4), libc::CLONE_NEWUTS as u64),
+            vec![(NamespaceKind::Uts, 2)]
+        );
+        record.own_uts(2, vec![7]);
+        record.set_uts_name(t(4), false, b"child".to_vec());
+        assert_eq!(record.uts_owner_of(1), vec![7]);
+        assert!(record.enter(t(4), NamespaceKind::Uts, 1));
+        assert_eq!(record.of(t(4)).uts, 1);
+        assert_eq!(record.uts_names(t(4)).0, b"parent");
+        assert_eq!(record.links(t(4), None, None).uts, 1);
+        // Namespace 2 keeps its name, though no task lives in it.
+        assert_eq!(
+            record.uts.get(&2).and_then(|uts| uts.hostname.clone()),
+            Some(b"child".to_vec())
+        );
+        // Back to the container's: the task's entry goes once every kind is.
+        assert!(record.enter(t(4), NamespaceKind::Uts, 0));
+        assert_eq!(record.of(t(4)), TaskNamespaces::default());
+        // User and PID namespaces are not entered here.
+        assert!(!record.enter(t(4), NamespaceKind::Pid, 1));
+        assert!(!record.enter(t(4), NamespaceKind::User, 1));
+    }
+
+    #[test]
+    fn an_nsfs_file_names_what_its_link_shows() {
+        let links = NamespaceLinks {
+            user: 4,
+            uts: 1,
+            ipc: 2,
+            pid: 0,
+            pid_for_children: None,
+            cgroup: 3,
+            net: 5,
+        };
+        let of = |name| NsfsTarget::of_link(&links, name);
+        assert_eq!(of("uts"), Some(NsfsTarget::Recorded(NamespaceKind::Uts, 1)));
+        assert_eq!(of("ipc"), Some(NsfsTarget::Recorded(NamespaceKind::Ipc, 2)));
+        assert_eq!(
+            of("cgroup"),
+            Some(NsfsTarget::Recorded(NamespaceKind::Cgroup, 3))
+        );
+        assert_eq!(of("net"), Some(NsfsTarget::Recorded(NamespaceKind::Net, 5)));
+        assert_eq!(
+            of("user"),
+            Some(NsfsTarget::Recorded(NamespaceKind::User, 4))
+        );
+        assert_eq!(of("pid"), Some(NsfsTarget::Recorded(NamespaceKind::Pid, 0)));
+        assert_eq!(of("pid_for_children"), None);
+        assert_eq!(of("mnt"), Some(NsfsTarget::Mount));
+        assert_eq!(of("time_for_children"), Some(NsfsTarget::Time));
+        assert_eq!(of("bogus"), None);
+        assert_eq!(of("uts").unwrap().clone_flag(), libc::CLONE_NEWUTS as u64);
+        assert_eq!(NsfsTarget::Mount.clone_flag(), libc::CLONE_NEWNS as u64);
     }
 }

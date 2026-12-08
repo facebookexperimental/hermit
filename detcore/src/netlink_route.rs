@@ -223,6 +223,74 @@ fn zero_af_spec(buf: &mut [u8], mut fam: usize, end: usize, modified: &mut bool)
     }
 }
 
+/// `NLM_F_CREATE`: a request that may create what it names.
+const NLM_F_CREATE: u16 = 0x400;
+/// `IFLA_LINKINFO`, the nested attribute that names a link's kind.
+const IFLA_LINKINFO: u16 = 18;
+/// `IFLA_INFO_KIND`, the kind inside `IFLA_LINKINFO` (`"dummy"`, `"veth"`).
+const IFLA_INFO_KIND: u16 = 1;
+/// The bits of an attribute type that are flags, not the type
+/// (`NLA_F_NESTED`, `NLA_F_NET_BYTEORDER`).
+const NLA_TYPE_MASK: u16 = !(0x8000 | 0x4000);
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-X2): link creation is refused by name.
+/// The kind of the first link an outgoing `NETLINK_ROUTE` datagram asks the
+/// kernel to create: an `RTM_NEWLINK` with `NLM_F_CREATE` whose
+/// `IFLA_LINKINFO` names a kind (`ip link add NAME type KIND`). The kernel
+/// gives most such links a random hardware address (`eth_hw_addr_random`:
+/// dummy, veth and its peer, bridge, macvlan, ...), and the IPv6 link-local
+/// address it derives from it once the link is up, which every path a guest
+/// reads a link by shows (`RTM_NEWLINK`'s `IFLA_ADDRESS`,
+/// `/sys/class/net/*/address`, `SIOCGIFHWADDR`, `RTM_NEWADDR`,
+/// `/proc/net/if_inet6`), so Detcore refuses the creation by name
+/// (`syscalls::io`) rather than present a host-random value. A request that
+/// changes an existing link (`ip link set lo up`: no `NLM_F_CREATE`, no kind)
+/// is not a creation. The walk goes message by message by `nlmsg_len`, as the
+/// kernel's does, so a creation cannot hide behind another request; a
+/// malformed or truncated tail ends it, as it ends the kernel's parse. `None`
+/// when the datagram creates no link.
+pub fn link_creation_kind(buf: &[u8]) -> Option<Vec<u8>> {
+    let mut offset = 0usize;
+    while offset + NLMSG_HDRLEN <= buf.len() {
+        let len = u32::from_ne_bytes(buf[offset..offset + 4].try_into().ok()?) as usize;
+        let msg_type = u16::from_ne_bytes(buf[offset + 4..offset + 6].try_into().ok()?);
+        let flags = u16::from_ne_bytes(buf[offset + 6..offset + 8].try_into().ok()?);
+        if len < NLMSG_HDRLEN || offset + len > buf.len() {
+            return None;
+        }
+        if msg_type == RTM_NEWLINK && flags & NLM_F_CREATE != 0 {
+            let end = offset + len;
+            let mut attr = offset + NLMSG_HDRLEN + IFINFOMSG_LEN;
+            while attr + RTA_HDRLEN <= end {
+                let (alen, atype) = attr_header(buf, attr)?;
+                if alen < RTA_HDRLEN || attr + alen > end {
+                    break;
+                }
+                if atype & NLA_TYPE_MASK == IFLA_LINKINFO {
+                    let mut inner = attr + RTA_HDRLEN;
+                    let inner_end = attr + alen;
+                    while inner + RTA_HDRLEN <= inner_end {
+                        let (ilen, itype) = attr_header(buf, inner)?;
+                        if ilen < RTA_HDRLEN || inner + ilen > inner_end {
+                            break;
+                        }
+                        if itype & NLA_TYPE_MASK == IFLA_INFO_KIND {
+                            let kind = &buf[inner + RTA_HDRLEN..inner + ilen];
+                            let kind = kind.split(|byte| *byte == 0).next().unwrap_or(kind);
+                            return Some(kind.to_vec());
+                        }
+                        inner += align_up(ilen, RTA_ALIGNTO);
+                    }
+                }
+                attr += align_up(alen, RTA_ALIGNTO);
+            }
+        }
+        offset += align_up(len, NLMSG_ALIGNTO);
+    }
+    None
+}
+
 fn attr_header(buf: &[u8], at: usize) -> Option<(usize, u16)> {
     let len = u16::from_ne_bytes(buf.get(at..at + 2)?.try_into().ok()?) as usize;
     let kind = u16::from_ne_bytes(buf.get(at + 2..at + 4)?.try_into().ok()?);
@@ -266,6 +334,58 @@ mod test {
         out.extend_from_slice(&[0u8; IFINFOMSG_LEN]);
         out.extend_from_slice(attrs);
         out
+    }
+
+    /// `newlink` with `flags` in its header.
+    fn newlink_flags(flags: u16, attrs: &[u8]) -> Vec<u8> {
+        let mut msg = newlink(attrs);
+        msg[6..8].copy_from_slice(&flags.to_ne_bytes());
+        msg
+    }
+
+    /// `IFLA_LINKINFO { IFLA_INFO_KIND kind }`, nested as `ip` sends it.
+    fn linkinfo(kind: &[u8]) -> Vec<u8> {
+        let mut name = kind.to_vec();
+        name.push(0);
+        rtattr(IFLA_LINKINFO | 0x8000, &rtattr(IFLA_INFO_KIND, &name))
+    }
+
+    /// `ip link add d0 type dummy` and `ip link add v0 type veth peer name
+    /// v1` are creations, of kinds dummy and veth; `ip link set lo up` (no
+    /// NLM_F_CREATE, no kind) and an RTM_NEWLINK with NLM_F_CREATE but no kind
+    /// (which Linux refuses) are not, nor is any other message type.
+    #[test]
+    fn a_link_creation_is_recognized_by_its_kind() {
+        const ADD: u16 = 0x1 | 0x4 | NLM_F_CREATE | 0x200; // REQUEST|ACK|CREATE|EXCL
+        let mut attrs = rtattr(3, b"d0\0"); // IFLA_IFNAME
+        attrs.extend(linkinfo(b"dummy"));
+        assert_eq!(
+            link_creation_kind(&newlink_flags(ADD, &attrs)),
+            Some(b"dummy".to_vec())
+        );
+        let mut veth = rtattr(3, b"v0\0");
+        veth.extend(linkinfo(b"veth"));
+        assert_eq!(
+            link_creation_kind(&newlink_flags(ADD, &veth)),
+            Some(b"veth".to_vec())
+        );
+        // `ip link set lo up`: an existing link changed.
+        assert_eq!(link_creation_kind(&newlink_flags(0x1 | 0x4, &[])), None);
+        // A kind without NLM_F_CREATE changes an existing link or fails.
+        assert_eq!(link_creation_kind(&newlink_flags(0x1, &attrs)), None);
+        // NLM_F_CREATE without a kind creates nothing.
+        assert_eq!(
+            link_creation_kind(&newlink_flags(ADD, &rtattr(3, b"x0\0"))),
+            None
+        );
+        // A creation behind a read-only request in the same datagram.
+        let mut two = newlink_flags(0x1, &[]);
+        two[4..6].copy_from_slice(&18u16.to_ne_bytes()); // RTM_GETLINK
+        two.extend(newlink_flags(ADD, &attrs));
+        assert_eq!(link_creation_kind(&two), Some(b"dummy".to_vec()));
+        // A truncated message ends the walk.
+        let whole = newlink_flags(ADD, &attrs);
+        assert_eq!(link_creation_kind(&whole[..whole.len() - 1]), None);
     }
 
     #[test]

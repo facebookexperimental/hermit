@@ -137,6 +137,15 @@ impl FilesId {
         Self::initial(creator)
     }
 
+    /// Create the copy an unshare of this table gives its caller `creator`
+    /// (`unshare(CLONE_FILES)`, `close_range(CLOSE_RANGE_UNSHARE)`): a new
+    /// incarnation, numbered as an exec's replacement is ([`Self::for_exec`]),
+    /// so that it is never the table it was copied from, which other tasks
+    /// still hold.
+    pub fn for_unshare(self, creator: DetTid) -> Self {
+        self.for_exec(creator)
+    }
+
     /// Create the replacement table installed by exec.
     pub fn for_exec(self, creator: DetTid) -> Self {
         let generation = if self.creator == creator {

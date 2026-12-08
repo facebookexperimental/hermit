@@ -2289,7 +2289,16 @@ pub struct Scheduler {
     /// once the exit's teardown has closed the process's descriptors, which
     /// Linux does before it notifies the parent (`exit_files` before
     /// `exit_notify`; https://github.com/facebookexperimental/hermit/issues/579).
+    /// Bounded by `child_exit_publication_valve`.
     child_exit_publications_pending: BTreeSet<DetPid>,
+
+    /// When the current wait for `child_exit_publications_pending` began, in
+    /// host monotonic time (`std::time::Instant`, `CLOCK_MONOTONIC`); reset
+    /// once none is pending. Bounded by `child_exit_publication_valve`.
+    child_exit_publication_wait_since: Option<std::time::Instant>,
+
+    /// `CHILD_EXIT_PUBLICATION_VALVE`, shortened only by tests that expire it.
+    pub(crate) child_exit_publication_valve: Duration,
 
     /// Process leaders whose exit publication the backend reported before any
     /// hold existed for them: a process killed before its Exit request was
@@ -3119,7 +3128,8 @@ pub struct ThreadTree {
     /// for `CLONE_NEWPID` (`enter_new_pid_namespace`), or for a creator whose
     /// `unshare(CLONE_NEWPID)` made a namespace for its children
     /// (`other_namespaces`; `join_children_pid_namespace` after its init);
-    /// `setns` is refused. Linux's `find_new_reaper`
+    /// a `setns` into a PID namespace is refused by name
+    /// (`Detcore::handle_setns`). Linux's `find_new_reaper`
     /// looks for a subreaper only among ancestors at the exited process's
     /// own depth (`find_child_reaper`).
     pid_ns_depth: HashMap<DetPid, u32>,
@@ -3995,6 +4005,18 @@ impl ThreadTree {
         other_namespaces::UtsAuthority::decide(
             &self.user_namespaces.chain_of(process),
             &self.other_namespaces.uts_owner(task),
+            |namespace| self.user_namespaces.owner_may_differ(namespace),
+        )
+    }
+
+    /// [`Self::uts_authority`] over the UTS namespace numbered `id`, which a
+    /// `setns` by `task` would enter: Linux's first check there
+    /// (`utsns_install`, `ns_capable(ns->user_ns, CAP_SYS_ADMIN)`).
+    pub fn uts_authority_over(&self, task: DetTid, id: u32) -> other_namespaces::UtsAuthority {
+        let process = self.process_of(task).unwrap_or(task);
+        other_namespaces::UtsAuthority::decide(
+            &self.user_namespaces.chain_of(process),
+            &self.other_namespaces.uts_owner_of(id),
             |namespace| self.user_namespaces.owner_may_differ(namespace),
         )
     }
@@ -6550,6 +6572,8 @@ impl Scheduler {
             autoreaped_exits: Default::default(),
             completed_physical_process_exits: Default::default(),
             child_exit_publications_pending: Default::default(),
+            child_exit_publication_wait_since: None,
+            child_exit_publication_valve: Self::CHILD_EXIT_PUBLICATION_VALVE,
             child_exit_publications_completed: Default::default(),
             child_exit_sigchld: Default::default(),
             discarded_at_send: Default::default(),
@@ -8840,6 +8864,96 @@ impl Scheduler {
                 "PID namespace init {exiting} exited while its namespace still held live processes {live:?}; Linux kills them at host-timed moments (https://github.com/rrnewton/hermit/issues/4155)"
             ));
         }
+    }
+
+    /// Hold every turn until the backend reports that the kernel published
+    /// `process`'s exit to its parent (`child_exit_publications_pending`),
+    /// unless that report already came: the process was consumed before its
+    /// exit was granted (`child_exit_publications_completed`, taken here). An
+    /// exit that Linux completes only once another guest acts would hold
+    /// every turn for good, since that guest could never run: such an exit
+    /// is refused by name here, at its grant, in the turn that would hold
+    /// (`pid_namespace_end_waits_for_a_reap`). Exits that would wait for a
+    /// guest serving a descriptor are refused where the descriptor arrives
+    /// (`crate::exit_dependencies`), and anything else that keeps the report
+    /// away ends at `child_exit_publication_valve`.
+    fn hold_turns_until_published(&mut self, process: DetPid) {
+        if self.child_exit_publications_completed.remove(&process) {
+            return;
+        }
+        if let Some((member, parent)) = self.pid_namespace_end_waits_for_a_reap(process) {
+            self.refuse_exit_waiting_for_a_reap(process, member, parent);
+            return;
+        }
+        self.child_exit_publications_pending.insert(process);
+    }
+
+    /// A process whose reaping by a guest the exit of `exiting` would wait
+    /// for, with that guest: `exiting` is a PID namespace's init, and Linux's
+    /// `zap_pid_ns_processes` (kernel/pid_namespace.c), inside the init's
+    /// `exit_notify` and before its exit is published, kills every other
+    /// process of the namespace and then waits until each one is gone. A
+    /// process whose parent is inside the namespace is reaped there, by the
+    /// init at the latest (it ignores SIGCHLD from then on), and one whose
+    /// parent reaps children automatically never stays a zombie. One whose
+    /// parent is outside the namespace (a process its creator forked after
+    /// `unshare(CLONE_NEWPID)`) is gone only once that parent reaps it, or
+    /// exits. The first such member in DetPid order, if any. Every input is
+    /// Detcore's record at a committed turn, so the answer is the same in
+    /// every run.
+    fn pid_namespace_end_waits_for_a_reap(&self, exiting: DetPid) -> Option<(DetPid, DetPid)> {
+        let namespaces = &self.thread_tree.pid_namespaces;
+        if namespaces.namespace_of(exiting) != Some(exiting) {
+            return None;
+        }
+        let mut members: Vec<DetPid> = namespaces
+            .members(exiting)
+            .into_iter()
+            .map(|task| self.thread_tree.process_of(task).unwrap_or(task))
+            .filter(|process| *process != exiting)
+            .collect();
+        members.sort();
+        members.dedup();
+        members.into_iter().find_map(|member| {
+            // A reaped member has no parent left in the record.
+            let parent = self.thread_tree.parent_process(&member)?;
+            if parent == exiting || namespaces.chain_of(parent).contains(&exiting) {
+                return None;
+            }
+            let waits = if self.live_process_threads(member).next().is_some() {
+                // The kill makes it a zombie, unless its parent reaps it
+                // automatically or it is the container's init's to reap.
+                !self.thread_tree.is_init_orphan(member)
+                    && !(self.thread_tree.notification_signal(member) == Some(libc::SIGCHLD)
+                        && self.thread_tree.reaps_children_automatically(parent))
+            } else {
+                self.exited_process_is_zombie(member) == Some(true)
+            };
+            waits.then_some((member, parent))
+        })
+    }
+
+    /// End the run, by name, instead of holding every turn from the exit of
+    /// `exiting`, which `pid_namespace_end_waits_for_a_reap` found waiting
+    /// for `parent` to reap `member`: the hold would keep `parent` from ever
+    /// running. A policy refusal, decided at a committed turn from Detcore's
+    /// record, so it is the same in every run. An earlier verdict is kept.
+    fn refuse_exit_waiting_for_a_reap(&mut self, exiting: DetPid, member: DetPid, parent: DetPid) {
+        if self.terminal_deadlock.is_some() {
+            return;
+        }
+        let reason = format!(
+            "hermit: refusing the exit of process {exiting}, the init of a PID namespace that \
+             still holds process {member}, whose parent {parent} is outside that namespace: \
+             Linux completes the init's exit only once {member} is gone, that is once {parent} \
+             reaps it (zap_pid_ns_processes, kernel/pid_namespace.c), and Hermit runs no other \
+             guest from a child's exit until the kernel publishes it \
+             (https://github.com/facebookexperimental/hermit/issues/579), so {parent} could \
+             never run to reap it"
+        );
+        tracing::error!("[scheduler] {reason}");
+        self.terminal_deadlock = Some(reason);
+        self.terminal_kind = TerminalKind::Refusal;
     }
 
     /// `child`, a process just created, belongs to a PID namespace whose
@@ -11979,10 +12093,19 @@ impl Scheduler {
             // descriptors (https://github.com/facebookexperimental/hermit/issues/579).
             // Select no turn until the backend reports the publication; the
             // report's host timing decides only how long this lasts, never
-            // which turn is next.
+            // which turn is next. Past the valve the run is stopped by name
+            // instead of hanging, as every other wait in this prefix is.
+            let since = *self
+                .child_exit_publication_wait_since
+                .get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= self.child_exit_publication_valve {
+                self.stop_unpublished_child_exits();
+                return Err(SkipTurn);
+            }
             std::thread::yield_now();
             return Err(SkipTurn);
         }
+        self.child_exit_publication_wait_since = None;
         if self
             .blocked
             .physical_child_waiters
@@ -12015,6 +12138,35 @@ impl Scheduler {
         // signal that ends it (SIGSHARE S2b, `backend_signal_waits`).
         self.wake_backend_signal_waits();
         Ok(())
+    }
+
+    /// The publication hold (`child_exit_publications_pending`) waited
+    /// `child_exit_publication_valve` for reports that never came: stop the
+    /// run by name. The line carries only DetPids and the configured bound,
+    /// so it is the same on every run. The kernel owed each publication once
+    /// the exit was granted, so this is Hermit's failure to go on, not the
+    /// guest's deadlock: the teardown is blocked on the host, or the backend
+    /// lost the report. An exit that would wait for another guest (a guest
+    /// serving a FUSE file system or a seccomp listener) is refused by name
+    /// where the descriptor that makes it a server arrives
+    /// (`crate::exit_dependencies`), before any such exit is granted.
+    fn stop_unpublished_child_exits(&mut self) {
+        let reason = format!(
+            "HERMIT_DEADLOCK: the exits of processes {:?} were granted, and the backend did \
+             not report within {:?} that the kernel published them to their parents; no \
+             turn may run before that report, because Linux closes an exiting process's \
+             descriptors before it notifies the parent \
+             (https://github.com/facebookexperimental/hermit/issues/579). The exit's teardown \
+             is blocked on the host (for example closing a file whose FUSE server does not \
+             answer), or the report was lost",
+            self.child_exit_publications_pending
+                .iter()
+                .map(|process| process.as_raw())
+                .collect::<Vec<_>>(),
+            self.child_exit_publication_valve
+        );
+        tracing::error!("[step2] {reason}");
+        self.terminal_deadlock.get_or_insert(reason);
     }
 
     /// Waits, committing no turn, until every thread that deregistered after
@@ -12717,6 +12869,19 @@ impl Scheduler {
     /// in-guest tool that a SIGKILL gives no exit hook) would otherwise wait
     /// forever. Like the other valves, it decides no turn.
     pub(crate) const NAMESPACE_ZAP_VALVE: Duration = Duration::from_secs(30);
+
+    /// How long, in host monotonic time (`std::time::Instant`, as every
+    /// valve of the drain prefix measures), an exit grant's hold
+    /// (`child_exit_publications_pending`) waits for the backend's report
+    /// that the kernel published the exit to the parent before the run is
+    /// stopped by name (`step2_drain_prefix`). The exit's teardown runs on
+    /// the host meanwhile; one that never finishes (a close whose FUSE
+    /// server never answers) or a report that never comes would otherwise
+    /// hold every turn forever. Like the other valves, it decides no turn,
+    /// commits nothing and never reads or moves virtual time: host timing
+    /// decides only how long a pause lasts, and whether a run that cannot go
+    /// on stops.
+    pub(crate) const CHILD_EXIT_PUBLICATION_VALVE: Duration = Duration::from_secs(30);
 
     /// Requeue, at a fixed point, the background-pool threads that a committed
     /// signal armed (`BlockedPool::signaled_background`, set by
@@ -20589,9 +20754,7 @@ impl Scheduler {
                             // A publication already reported (the process was
                             // consumed before this grant) needs no hold: the
                             // kernel has already notified the parent.
-                            if !self.child_exit_publications_completed.remove(process) {
-                                self.child_exit_publications_pending.insert(*process);
-                            }
+                            self.hold_turns_until_published(*process);
                             // Either way a discarded copy is pending before
                             // the next turn, and an ignored one is never sent
                             // (`fence_child_exit_sigchld`).
@@ -20623,9 +20786,8 @@ impl Scheduler {
                             if self.child_exit_publication().is_ok()
                                 && ends_named_process
                                 && controlled_parent.is_none()
-                                && !self.child_exit_publications_completed.remove(process)
                             {
-                                self.child_exit_publications_pending.insert(*process);
+                                self.hold_turns_until_published(*process);
                             }
                             // Fire strictly after the current committed time so the event
                             // is dispatched on a subsequent scheduler pass.
@@ -53050,6 +53212,201 @@ mod test {
             // The timer still pops after the release.
             assert!(child_exit_timer_armed(&scheduler, child), "{masks:?}");
         }
+    }
+
+    /// The publication hold is bounded as every other wait of the drain
+    /// prefix is: a publication that never comes holds every turn only until
+    /// `child_exit_publication_valve`, and then the run is stopped by name as
+    /// Hermit's failure, with a line that names the processes and the bound,
+    /// so it is the same on every run. Before, the hold yielded and skipped
+    /// with no bound, and a run whose exit teardown never finished (a close
+    /// whose FUSE server never answers) spun without a word until an outer
+    /// deadline (cold review of 98cefe1d, item 3 finding 1). Held and stopped
+    /// passes commit nothing and leave committed time where it was. Both
+    /// kinds of hold are covered: Linux discards the notification (the
+    /// kernel's own copy is held) and the parent catches it (the synthetic
+    /// copy waits behind the hold). The valve is host monotonic time
+    /// (`Instant`); the test expires it by setting it to zero.
+    #[test]
+    fn an_unpublished_child_exit_is_stopped_by_name_past_the_valve() {
+        for masks in [(false, false, false), (false, true, false)] {
+            let (mut scheduler, _parent, child) =
+                child_exit_fixture(true, libc::SIGCHLD, Some("read"), Some(masks));
+            let committed = scheduler.committed_time;
+            grant_group_exit(&mut scheduler, child);
+            assert_eq!(
+                scheduler.test_child_exit_publication_state(child),
+                (true, false),
+                "{masks:?}"
+            );
+            // Within the valve: held, and nothing ends the run.
+            assert!(scheduler.step2_drain_prefix().is_err(), "{masks:?}");
+            assert!(scheduler.child_exit_publication_wait_since.is_some());
+            assert!(scheduler.terminal_deadlock.is_none(), "{masks:?}");
+            // Past it: stopped by name.
+            scheduler.child_exit_publication_valve = Duration::ZERO;
+            assert!(scheduler.step2_drain_prefix().is_err(), "{masks:?}");
+            let reason = scheduler
+                .terminal_deadlock
+                .clone()
+                .expect("an unpublished exit past the valve ends the run");
+            assert!(
+                reason.starts_with(
+                    "HERMIT_DEADLOCK: the exits of processes [200] were granted, and the \
+                     backend did not report within 0ns that the kernel published them to \
+                     their parents"
+                ),
+                "{masks:?}: {reason}"
+            );
+            assert!(
+                reason.contains("https://github.com/facebookexperimental/hermit/issues/579"),
+                "{reason}"
+            );
+            assert_eq!(scheduler.terminal_kind, TerminalKind::HermitStall);
+            // The verdict selects nothing more, and keeps its first text.
+            assert!(scheduler.step2_drain_prefix().is_err(), "{masks:?}");
+            assert_eq!(
+                scheduler.terminal_deadlock.as_deref(),
+                Some(reason.as_str())
+            );
+            assert_eq!(scheduler.committed_time, committed, "{masks:?}");
+            assert_eq!(
+                scheduler.take_terminal_verdict(),
+                Some((reason, TerminalKind::HermitStall))
+            );
+        }
+    }
+
+    /// A publication that arrives within the valve releases the hold and
+    /// ends the wait: the next pass runs, the wait's start is forgotten, and
+    /// a later pass with no hold never reaches the valve, however short.
+    #[test]
+    fn a_published_child_exit_ends_the_publication_wait() {
+        let (mut scheduler, _parent, child) = child_exit_fixture(
+            true,
+            libc::SIGCHLD,
+            Some("read"),
+            Some((false, true, false)),
+        );
+        grant_group_exit(&mut scheduler, child);
+        assert!(scheduler.step2_drain_prefix().is_err());
+        assert!(scheduler.child_exit_publication_wait_since.is_some());
+        assert!(scheduler.complete_child_exit_publication(child));
+        assert!(scheduler.step2_drain_prefix().is_ok());
+        assert!(scheduler.child_exit_publication_wait_since.is_none());
+        scheduler.child_exit_publication_valve = Duration::ZERO;
+        assert!(scheduler.step2_drain_prefix().is_ok());
+        assert!(scheduler.terminal_deadlock.is_none());
+    }
+
+    /// Makes the fixture's child `init` the init of a PID namespace, as its
+    /// parent's `unshare(CLONE_NEWPID)` and first fork do, and forks a second
+    /// child, 300, into that namespace with the parent, outside it, as its
+    /// parent. Returns the second child.
+    fn pid_namespace_with_an_outside_parented_member(
+        scheduler: &mut Scheduler,
+        parent: DetPid,
+        init: DetPid,
+    ) -> DetPid {
+        let member = DetPid::from_raw(300);
+        scheduler.thread_tree.enter_new_pid_namespace(init);
+        scheduler.thread_tree.mark_pid_namespace_init(init);
+        scheduler.thread_tree.add_child_with_wait_metadata(
+            parent,
+            member,
+            true,
+            false,
+            libc::SIGCHLD,
+        );
+        register_known_thread(scheduler, member);
+        let namespaces = &mut scheduler.thread_tree.pid_namespaces;
+        namespaces.record(init, &[init], &[200, 1]).unwrap();
+        namespaces.record(member, &[init], &[300, 2]).unwrap();
+        member
+    }
+
+    /// A PID namespace's init whose namespace still holds a process its
+    /// parent forked after `unshare(CLONE_NEWPID)` cannot finish its exit
+    /// until that parent, outside the namespace, reaps the process: Linux's
+    /// `zap_pid_ns_processes` waits for it inside the init's exit, before the
+    /// exit is published. Holding every turn until that publication kept the
+    /// parent from ever reaping, and the run hung without a word whether the
+    /// parent caught SIGCHLD or left it at its default (the lane's
+    /// pidns_exit reproduction at 98cefe1d). Such an exit is refused by name
+    /// at its grant, a zombie member and a live one (which the kill turns
+    /// into a zombie) alike, and installs no hold.
+    #[test]
+    fn an_init_exit_that_waits_for_a_guest_reap_is_refused_at_its_grant() {
+        for (case, masks, live) in [
+            ("caught, zombie", (false, true, false), false),
+            ("default, zombie", (false, false, false), false),
+            ("caught, live", (false, true, false), true),
+        ] {
+            let (mut scheduler, parent, init) =
+                child_exit_fixture(true, libc::SIGCHLD, Some("read"), Some(masks));
+            let member =
+                pid_namespace_with_an_outside_parented_member(&mut scheduler, parent, init);
+            if !live {
+                scheduler.logically_kill_thread(&member, &member, MmId::initial(member));
+                assert_eq!(scheduler.exited_process_is_zombie(member), Some(true));
+            }
+            grant_group_exit(&mut scheduler, init);
+            assert!(
+                scheduler.child_exit_publications_pending.is_empty(),
+                "{case}: a hold was installed"
+            );
+            assert_eq!(scheduler.terminal_kind, TerminalKind::Refusal, "{case}");
+            let reason = scheduler
+                .terminal_deadlock
+                .clone()
+                .expect("the exit is refused by name");
+            assert!(
+                reason.starts_with(
+                    "hermit: refusing the exit of process 200, the init of a PID namespace \
+                     that still holds process 300, whose parent 100 is outside that namespace"
+                ),
+                "{case}: {reason}"
+            );
+            assert!(scheduler.step2_drain_prefix().is_err(), "{case}");
+        }
+    }
+
+    /// Where nothing outside the namespace has to act, the init's exit holds
+    /// every turn until its publication, as any other exit does: the member
+    /// was reaped already, or its parent reaps children automatically (an
+    /// ignored SIGCHLD), so it never stayed a zombie for the init to wait on.
+    #[test]
+    fn an_init_exit_that_waits_for_no_guest_still_holds_until_published() {
+        // Reaped before the init's exit.
+        let (mut scheduler, parent, init) = child_exit_fixture(
+            true,
+            libc::SIGCHLD,
+            Some("read"),
+            Some((false, true, false)),
+        );
+        let member = pid_namespace_with_an_outside_parented_member(&mut scheduler, parent, init);
+        scheduler.logically_kill_thread(&member, &member, MmId::initial(member));
+        assert!(scheduler.consume_child_wait(parent, member));
+        grant_group_exit(&mut scheduler, init);
+        assert!(scheduler.terminal_deadlock.is_none());
+        assert!(scheduler.child_exit_publications_pending.contains(&init));
+
+        // Reaped automatically at its exit.
+        let (mut scheduler, parent, init) = child_exit_fixture(
+            true,
+            libc::SIGCHLD,
+            Some("read"),
+            Some((true, false, false)),
+        );
+        scheduler
+            .thread_tree
+            .set_sigchld_disposition(parent, true, false);
+        let member = pid_namespace_with_an_outside_parented_member(&mut scheduler, parent, init);
+        scheduler.logically_kill_thread(&member, &member, MmId::initial(member));
+        assert_eq!(scheduler.exited_process_is_zombie(member), Some(false));
+        grant_group_exit(&mut scheduler, init);
+        assert!(scheduler.terminal_deadlock.is_none());
+        assert!(scheduler.child_exit_publications_pending.contains(&init));
     }
 
     /// An exit_group from a thread that, in the thread tree, leads its own

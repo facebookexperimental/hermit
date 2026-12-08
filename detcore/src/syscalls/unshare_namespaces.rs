@@ -66,11 +66,20 @@
 //!
 //! **Refused by name**, as every namespace operation Detcore does not model
 //! (`syscalls::namespace_refusal`): `CLONE_NEWTIME` (Detcore's virtual clock
-//! is one for the run), and any flag of the mask no handler names. A mask
-//! naming any of the flags that unshare no namespace
-//! (`CLONE_THREAD`, `CLONE_FS`, `CLONE_SIGHAND`, `CLONE_VM`, `CLONE_FILES`,
-//! `CLONE_SYSVSEM`) keeps the answer Detcore gave before, `EPERM`
-//! (`unshare_answer`'s named residual).
+//! is one for the run), and any flag of the mask no handler names.
+//!
+//! **The flags that unshare no namespace** are performed with the rest, as
+//! `ksys_unshare` applies them (kernel/fork.c): `CLONE_FILES` gives the
+//! caller a copy of its descriptor table if another task shares it
+//! (`unshare_fd`), which Detcore's record follows once the call succeeded
+//! ([`Detcore::unshare_descriptor_table`]); `CLONE_FS` gives it a copy of
+//! its root, working directory and umask (`unshare_fs`), which the
+//! filesystem-sharing records follow, as for `CLONE_NEWNS`; `CLONE_SYSVSEM`
+//! detaches it from its System V semaphore undo list (`exit_sem`), which
+//! Detcore never fills (it refuses System V IPC), so nothing it keeps
+//! changes; and `CLONE_THREAD`, `CLONE_SIGHAND` and `CLONE_VM` unshare
+//! nothing in Linux, which answers 0 where there is nothing to unshare and
+//! `EINVAL` otherwise (`check_unshare_flags`), the performed call's answer.
 //!
 //! **Errors the kernel decides.** Linux checks `CAP_SYS_ADMIN` over the
 //! caller's user namespace (`unshare_nsproxy_namespaces`) before it refuses a
@@ -95,7 +104,6 @@ use reverie::syscalls::Sysno;
 use crate::detlog;
 use crate::record_or_replay::RecordOrReplay;
 use crate::syscall_classification::UNSHARE_FLAGS;
-use crate::syscall_histogram;
 use crate::tool_local::Detcore;
 
 /// The namespace flags this module records once an `unshare` performs them.
@@ -140,7 +148,8 @@ const REFUSED_NAMESPACE_FLAGS: [(u64, &str); 1] = [(
     "unshare(CLONE_NEWTIME): time namespaces are not supported; Detcore's virtual clock is one for the whole run",
 )];
 
-/// The `unshare` flags that unshare no namespace.
+/// The `unshare` flags that unshare no namespace, performed with the rest
+/// (module documentation).
 const TASK_SHARING_FLAGS: u64 = (libc::CLONE_THREAD
     | libc::CLONE_FS
     | libc::CLONE_SIGHAND
@@ -162,6 +171,10 @@ pub(crate) struct OtherNsPlan {
     /// which `CLONE_NEWUSER` and `CLONE_NEWNS` imply, `ksys_unshare`): a
     /// task sharing it with another then has a copy of its own.
     unshares_fs: bool,
+    /// The call unshares the caller's descriptor table (`CLONE_FILES`,
+    /// `unshare_fd`): a task sharing it with another then has a copy of its
+    /// own ([`Detcore::unshare_descriptor_table`]).
+    unshares_files: bool,
     /// The caller's children PID namespace already differed from its own
     /// before the call, so Linux refuses `CLONE_NEWPID` (`copy_pid_ns`).
     children_differed: bool,
@@ -208,15 +221,6 @@ impl<T: RecordOrReplay> Detcore<T> {
         if flags & !UNSHARE_FLAGS != 0 {
             return Err(Errno::EINVAL.into());
         }
-        if flags & TASK_SHARING_FLAGS != 0 {
-            detlog!(
-                "[dtid {}] unshare({:#x}) names a flag that unshares no namespace: EPERM, as before",
-                dettid,
-                flags
-            );
-            syscall_histogram::mark_refused::<T, _>(guest);
-            return Err(Errno::EPERM.into());
-        }
         for (flag, reason) in REFUSED_NAMESPACE_FLAGS {
             if flags & flag != 0 {
                 detlog!(
@@ -228,11 +232,11 @@ impl<T: RecordOrReplay> Detcore<T> {
                 return Err(self.refuse_unshare_by_name(guest, flags).await);
             }
         }
-        // A flag inside `UNSHARE_FLAGS` that names nothing this module, the
-        // mount model or the residual above handles (none at Linux 7.1; a
-        // newer kernel's) is refused by name, never performed: the injected
-        // unshare carries the guest's whole mask.
-        if flags & !(OTHER_NAMESPACE_FLAGS | MOUNT_NAMESPACE_FLAGS) != 0 {
+        // A flag inside `UNSHARE_FLAGS` that names nothing this module or the
+        // mount model handles (none at Linux 7.1; a newer kernel's) is refused
+        // by name, never performed: the injected unshare carries the guest's
+        // whole mask.
+        if flags & !(OTHER_NAMESPACE_FLAGS | MOUNT_NAMESPACE_FLAGS | TASK_SHARING_FLAGS) != 0 {
             return Err(self.refuse_unshare_by_name(guest, flags).await);
         }
         let new_user = flags & libc::CLONE_NEWUSER as u64 != 0;
@@ -261,7 +265,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         let plan = OtherNsPlan {
             flags: flags & OTHER_NAMESPACE_FLAGS,
             performed: flags & !VIRTUAL_NAMESPACE_FLAGS,
-            unshares_fs: flags & (libc::CLONE_NEWUSER | libc::CLONE_NEWNS) as u64 != 0,
+            unshares_fs: flags & (libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_FS) as u64
+                != 0,
+            unshares_files: flags & libc::CLONE_FILES as u64 != 0,
             children_differed: guest.thread_state().pid_for_children_unshared,
             owner_may_differ: new_user
                 && !self.cfg.recordreplay_modes
@@ -298,6 +304,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             let state = guest.thread_state_mut();
             let changed = state.changed_root.load(std::sync::atomic::Ordering::SeqCst);
             state.changed_root = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(changed));
+        }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        if result.is_ok() && plan.unshares_files {
+            self.unshare_descriptor_table(guest).await;
         }
         if plan.flags == 0 && !plan.unshares_fs {
             return Ok(());
@@ -371,6 +381,64 @@ impl<T: RecordOrReplay> Detcore<T> {
             );
         }
         Ok(())
+    }
+
+    /// The calling task's descriptor table was just unshared by the kernel
+    /// (`unshare(CLONE_FILES)`'s `unshare_fd`, or `close_range` with
+    /// `CLOSE_RANGE_UNSHARE`): where another task may share it
+    /// (`FileMetadata::may_be_shared`, Linux's `files->count > 1`), the
+    /// kernel gave the caller a copy (`dup_fd`), and so does Detcore's
+    /// record, as for a `clone` without `CLONE_FILES`: a copy of the table
+    /// (`FileMetadata::fork_for`), a new incarnation of it
+    /// (`FilesId::for_unshare`), that the caller alone holds, which its
+    /// process's table becomes if the caller leads it, while the shared one
+    /// counts one holder fewer. The lock ledger then can no longer tell its
+    /// process's tables apart (`LockLedger::mark_private_tables`, as for a
+    /// thread made without `CLONE_FILES`). A table no other task shares is
+    /// kept, as Linux keeps it. Returns whether a copy was made; it is a
+    /// detlog INFO event.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-unshare-files): the caller's
+    // descriptor table, copied as the kernel's unshare_fd copies it.
+    pub(crate) async fn unshare_descriptor_table<G: Guest<Self>>(&self, guest: &mut G) -> bool {
+        let dettid = guest.thread_state().dettid;
+        let process = guest.thread_state().detpid.unwrap_or(dettid);
+        // The holders guest calls counted, not the thread states that hold
+        // the table: the backend drops an exited thread's state at no
+        // particular point of the schedule (`FileMetadata::holders`).
+        let shared = guest
+            .thread_state()
+            .file_metadata
+            .lock()
+            .unwrap()
+            .may_be_shared();
+        if !shared {
+            return false;
+        }
+        let state = guest.thread_state_mut();
+        let copy = {
+            let mut table = state.file_metadata.lock().unwrap();
+            let mut copy = table.fork_for(dettid);
+            // A new incarnation: `fork_for` names a new task's first table,
+            // which for a leader that unshares its own would be the identity
+            // of the table it copies, still held by its other threads.
+            copy.files_id = table.files_id.for_unshare(dettid);
+            copy.hold_alone(process);
+            table.leave(process, false);
+            copy
+        };
+        let files = copy.files_id;
+        state.file_metadata = std::sync::Arc::new(std::sync::Mutex::new(copy));
+        if dettid == process {
+            state.process_files = Some(files);
+        }
+        crate::tool_global::mark_private_table(guest).await;
+        self.name_table_for_death(guest).await;
+        detlog!(
+            "[dtid {}] unshared its descriptor table: a copy of its own",
+            dettid
+        );
+        true
     }
 
     /// Linux's `CAP_SYS_ADMIN` check over the caller's own user namespace, for
@@ -541,6 +609,206 @@ impl<T: RecordOrReplay> Detcore<T> {
             );
         }
         Ok(0)
+    }
+
+    /// `setns(fd, nstype)`, through an nsfs file the guest opened by a
+    /// namespace link (`/proc/<pid>/ns/<name>`), whose namespace Detcore
+    /// recorded at the open (`fd::DetFd::nsfs_target`). Linux's order
+    /// (`setns`, kernel/nsproxy.c): `EBADF` for no descriptor; for an nsfs
+    /// file, `EINVAL` when `nstype` is neither 0 nor the namespace's kind;
+    /// `EINVAL` for a file that is neither an nsfs file nor a pidfd; then
+    /// the kind's own checks (`validate_ns`, its `install`), and only then
+    /// the change (`commit_nsset`), of the calling task alone.
+    ///
+    /// - **UTS**, Detcore's alone on every backend
+    ///   (`scheduler::other_namespaces`): Detcore makes `utsns_install`'s
+    ///   checks itself, `CAP_SYS_ADMIN` over the user namespace that owns
+    ///   the target (`ThreadTree::uts_authority_over`) and over the caller's
+    ///   own, and moves the caller's record to the target; the kernel's UTS
+    ///   namespace is never changed, as for `unshare`.
+    /// - **IPC, cgroup, network**, which the kernel holds: the guest's own
+    ///   call is performed (the nsfs file is the kernel's file of that
+    ///   namespace, so the kernel makes the kind's checks), and only its
+    ///   success moves the caller's record. A task that enters a network
+    ///   namespace makes its later sockets there (`syscalls::net_namespaces`).
+    /// - **Refused by name**: user, PID, mount and time namespaces, a pidfd,
+    ///   and an nsfs file Detcore did not see opened by a namespace link (one
+    ///   reached by a bind mount of a namespace link, an `NS_GET_*` ioctl, or
+    ///   received over `SCM_RIGHTS`).
+    ///
+    /// Every change is a detlog INFO event.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-setns): setns(2) through nsfs files
+    // Detcore saw opened, UTS kept by Detcore, IPC, cgroup and network
+    // performed and recorded.
+    pub(crate) async fn handle_setns<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+    ) -> Result<i64, Error> {
+        use crate::scheduler::other_namespaces::NamespaceKind;
+        use crate::scheduler::other_namespaces::NsfsTarget;
+        use crate::scheduler::other_namespaces::UtsAuthority;
+        let (_, args) = call.into_parts();
+        let fd = args.arg0 as i32;
+        // `flags` is an int.
+        let nstype = args.arg1 as i32 as u32 as u64;
+        let dettid = guest.thread_state().dettid;
+        let target = match guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.nsfs_target())
+        {
+            Ok(Some(target)) => target,
+            Ok(None) | Err(_) => return self.setns_unrecorded(guest, call, fd).await,
+        };
+        if nstype != 0 && nstype != target.clone_flag() {
+            detlog!(
+                "[dtid {}] setns: nstype {:#x} is not the kind of the namespace fd {} names: EINVAL",
+                dettid,
+                nstype,
+                fd
+            );
+            return Err(Errno::EINVAL.into());
+        }
+        let (kind, id) = match target {
+            NsfsTarget::Recorded(
+                kind @ (NamespaceKind::Uts
+                | NamespaceKind::Ipc
+                | NamespaceKind::Cgroup
+                | NamespaceKind::Net),
+                id,
+            ) => (kind, id),
+            NsfsTarget::Recorded(NamespaceKind::User, _) => {
+                return Err(self
+                    .refuse_setns_because(
+                        guest,
+                        "setns into a user namespace: Detcore does not follow a task's move between user namespaces",
+                    )
+                    .await);
+            }
+            NsfsTarget::Recorded(NamespaceKind::Pid, _) => {
+                return Err(self
+                    .refuse_setns_because(
+                        guest,
+                        "setns into a PID namespace: Detcore does not follow a change of the namespace a task's children are made in by setns",
+                    )
+                    .await);
+            }
+            NsfsTarget::Mount => {
+                return Err(self
+                    .refuse_setns_because(
+                        guest,
+                        "setns into a mount namespace: the mount model does not follow a task's move between mount namespaces",
+                    )
+                    .await);
+            }
+            NsfsTarget::Time => {
+                return Err(self
+                    .refuse_setns_because(
+                        guest,
+                        "setns into a time namespace: Detcore's virtual clock is one for the run",
+                    )
+                    .await);
+            }
+        };
+        if kind == NamespaceKind::Uts {
+            match crate::tool_global::uts_authority_over(guest, dettid, id).await {
+                Some(UtsAuthority::Granted) => {}
+                Some(UtsAuthority::Effective) => {
+                    self.require_cap_sys_admin(guest, Sysno::setns).await?
+                }
+                Some(UtsAuthority::Denied) | None => {
+                    detlog!(
+                        "[dtid {}] setns: no CAP_SYS_ADMIN over the user namespace that owns UTS namespace {}: EPERM",
+                        dettid,
+                        id
+                    );
+                    return Err(Errno::EPERM.into());
+                }
+            }
+            // And over the caller's own user namespace
+            // (`ns_capable(nsset->cred->user_ns, CAP_SYS_ADMIN)`).
+            self.require_cap_sys_admin(guest, Sysno::setns).await?;
+        } else {
+            // The kernel's own checks and change, through the guest's call.
+            guest.inject(call).await.map_err(Error::from)?;
+        }
+        if crate::tool_global::enter_namespace(guest, kind, id).await == Some(true) {
+            let state = guest.thread_state_mut();
+            state.namespaces_differ = true;
+            if kind == NamespaceKind::Net {
+                state.net_namespace =
+                    crate::scheduler::other_namespaces::TaskNetNamespace::AskRecord;
+            }
+            detlog!(
+                "[dtid {}] setns entered {} namespace {} ({}:[{}])",
+                dettid,
+                kind.link_name(),
+                id,
+                kind.link_name(),
+                kind.inode(id)
+            );
+        }
+        Ok(0)
+    }
+
+    /// `setns` through a descriptor Detcore recorded no namespace for:
+    /// Linux's answer where Detcore can give it, from the descriptor's
+    /// filesystem (`fstatfs`), else a refusal by name. `EBADF` for no
+    /// descriptor; an nsfs file reached another way, a pidfd (pidfs, or an
+    /// anonymous inode on a kernel without pidfs) are refused by name; any
+    /// other file is `EINVAL`, as Linux answers a file that is neither.
+    async fn setns_unrecorded<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+        fd: i32,
+    ) -> Result<i64, Error> {
+        const NSFS_MAGIC: i64 = 0x6e73_6673;
+        const PIDFS_MAGIC: i64 = 0x5049_4446;
+        const ANON_INODE_FS_MAGIC: i64 = 0x0904_1934;
+        match Self::inject_fstatfs_type(guest, fd).await {
+            Err(Errno::EBADF) => Err(Errno::EBADF.into()),
+            Ok(NSFS_MAGIC) => Err(self
+                .refuse_setns_because(
+                    guest,
+                    "setns through an nsfs file Detcore did not see opened by a namespace link (/proc/<pid>/ns/<name>), so it does not know which namespace it names",
+                )
+                .await),
+            Ok(PIDFS_MAGIC | ANON_INODE_FS_MAGIC) => Err(self
+                .refuse_setns_because(
+                    guest,
+                    "setns through a pidfd (or another anonymous-inode file): Detcore does not model entering a process's namespaces",
+                )
+                .await),
+            Ok(_) => {
+                detlog!(
+                    "[dtid {}] setns: fd {} is neither an nsfs file nor a pidfd: EINVAL",
+                    guest.thread_state().dettid,
+                    fd
+                );
+                Err(Errno::EINVAL.into())
+            }
+            Err(_) => self.refuse_namespace_operation(guest, call).await,
+        }
+    }
+
+    /// A refusal by name of a `setns` Detcore does not model, for `reason`:
+    /// the run stops under the default fail-closed policy, and with
+    /// `--allow-unsupported-syscalls` the guest receives `EPERM`.
+    async fn refuse_setns_because<G: Guest<Self>>(&self, guest: &mut G, reason: &str) -> Error {
+        let dettid = guest.thread_state().dettid;
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!("[dtid {dettid}] {reason}"),
+        );
+        match self
+            .refuse_unserviceable_operation_because(guest, Sysno::setns, Errno::EPERM, reason)
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => Errno::EPERM.into(),
+        }
     }
 
     /// The host and domain names of the calling task's UTS namespace, as

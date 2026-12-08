@@ -498,6 +498,64 @@ pub enum MountRpc {
         /// The new root, as the performer identifies an operand.
         root: Option<WireFact>,
     },
+    /// Appended last. The caller's committed `mount` created an overlay
+    /// with a work directory: the kernel's unique ID of the new mount, and
+    /// the overlay's `work` directory as the caller identified it right
+    /// after the call, from the root and working directory the kernel
+    /// resolved the `workdir=` option from. Answered with
+    /// [`MountReply::Seeded`], or [`MountReply::Diverged`].
+    TrackOverlay {
+        /// The new overlay mount.
+        kernel_mount_id: u64,
+        /// Its `work` directory.
+        work: DirIdentity,
+        /// The absolute path of that directory from the caller's root, as
+        /// the kernel names it.
+        path: Vec<u8>,
+    },
+    /// Appended last. The `work` directories of guest overlays whose
+    /// temporary names Detcore has not presented, which a guest must not
+    /// read ([`MountReply::GuardedWorkDirs`]). Answered without logical
+    /// time: it changes nothing.
+    GuardedWorkDirs,
+    /// Appended last. Before an unmount: a mount of each guest overlay the
+    /// caller can watch for the kernel's release of its superblock
+    /// ([`MountReply::OverlayWatches`]).
+    OverlayWatches,
+    /// Appended last. After an unmount: the guest overlays whose superblock
+    /// the kernel shut down while it ran (a watch saw `IN_UNMOUNT`),
+    /// answered with where the caller finds each one's `work` directory
+    /// ([`MountReply::OverlaysToPresent`]).
+    OverlaysReleased {
+        /// The superblocks, as [`MountReply::OverlayWatches`] named them.
+        released: Vec<u64>,
+    },
+    /// Appended last. The temporary names of guest overlay `sb` are
+    /// presented (`Ok`: it is forgotten), or cannot be (`Err`, why: its
+    /// `work` directory stays guarded). Answered with
+    /// [`MountReply::Seeded`].
+    OverlayPresentation {
+        /// The superblock, as [`MountReply::OverlaysToPresent`] named it.
+        sb: u64,
+        /// The outcome.
+        outcome: Result<(), String>,
+    },
+}
+
+/// A directory as the performer identified it with `statx`: its device
+/// (`makedev` of `stx_dev_major` and `stx_dev_minor`), its inode number,
+/// and its birth time where the filesystem reports one (`STATX_BTIME`), so
+/// that a directory made later on a reused inode number is not taken for
+/// it. Host facts: never shown to the guest nor written to a compared log
+/// line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirIdentity {
+    /// The device.
+    pub dev: u64,
+    /// The inode number.
+    pub ino: u64,
+    /// The birth time (seconds, nanoseconds), where reported.
+    pub btime: Option<(i64, u32)>,
 }
 
 /// Answers to [`MountRpc`].
@@ -552,6 +610,35 @@ pub enum MountReply {
         /// The numbers.
         numbers: Vec<u64>,
     },
+    /// Appended last. [`MountRpc::GuardedWorkDirs`]: each guarded `work`
+    /// directory, with why its names are not presented.
+    GuardedWorkDirs(Vec<(DirIdentity, String)>),
+    /// Appended last. [`MountRpc::OverlayWatches`]: for each guest overlay
+    /// with a mount the caller reaches, its superblock, the path of that
+    /// mount from the caller's root, and the mount's kernel unique ID (the
+    /// caller checks it reaches that very mount before it watches it).
+    OverlayWatches(Vec<(u64, Vec<u8>, u64)>),
+    /// Appended last. [`MountRpc::OverlaysReleased`]: for each released
+    /// guest overlay, its superblock, its `work` directory's identity, and
+    /// that directory's path from the caller's root (`None`: outside it).
+    OverlaysToPresent(Vec<(u64, DirIdentity, Option<Vec<u8>>)>),
+}
+
+/// An overlay a guest `mount` created that has a work directory, from the
+/// mount until Detcore presents the temporary names in its `work`
+/// directory: until then a guest's reading of that directory is refused by
+/// name (`MountRpc::GuardedWorkDirs`).
+#[derive(Clone, Debug)]
+struct GuestOverlay {
+    /// The `work` directory, as the mounter identified it right after the
+    /// mount.
+    work: DirIdentity,
+    /// That directory's namespace-absolute path in the mounter's namespace
+    /// then.
+    path: Vec<u8>,
+    /// Why its names could not be presented when the kernel released it, if
+    /// they could not.
+    unpresentable: Option<String>,
 }
 
 /// The first number of the run's one sequence of names for overlayfs
@@ -879,6 +966,22 @@ pub(crate) struct GuestMountState {
     /// mounts its operands resolved on, and those mounts' parents and
     /// children (an umount is busy with a child, a bind copies a subtree).
     touched: std::collections::BTreeSet<nsm::MountId>,
+    /// The overlays guest calls created that have a work directory, by
+    /// superblock (every mount of one shares it: binds, copies an unshare
+    /// or propagation made), until their temporary names are presented.
+    guest_overlays: BTreeMap<nsm::SbId, GuestOverlay>,
+    /// The number the guest is shown for each peer group, by model group ID:
+    /// one map for the whole run, each number drawn at the group's first
+    /// appearance (at the seed that first holds it, in the order the static
+    /// view numbers groups, else in the first rendering that shows it) and
+    /// kept for the group's life. Linux allocates `mnt_group_id` once, when a
+    /// mount becomes shared (`invent_group_ids`, fs/pnode.c), and every
+    /// member keeps it in every namespace, so `shared:N` stays N across
+    /// readings and a slave in another namespace shows its master's number
+    /// as `master:N`. Model group IDs count hidden host groups too and never
+    /// reach the guest; numbers are not reused, which a guest cannot tell
+    /// from Linux, whose allocator is shared with the rest of the host.
+    peer_numbers: BTreeMap<u64, u64>,
 }
 
 fn timespec((sec, nsec): (i64, i32)) -> nsm::Timespec {
@@ -1027,7 +1130,10 @@ impl GuestMountState {
             }
             MountRpc::Seed { table, now } => {
                 match self.seed(&table, now, numbering, devices, view) {
-                    Ok(()) => MountReply::Seeded,
+                    Ok(()) => {
+                        self.number_seeded_peer_groups(task);
+                        MountReply::Seeded
+                    }
                     Err(detail) => MountReply::Diverged { detail },
                 }
             }
@@ -1048,7 +1154,14 @@ impl GuestMountState {
                 devices,
                 presentation,
             ),
-            MountRpc::Render { task, mounts } => MountReply::Rendered(self.render(task, mounts)),
+            MountRpc::Render { task, mounts } => match self.render(task, mounts) {
+                Ok(bytes) => MountReply::Rendered(bytes),
+                Err(reason) => MountReply::Refuse {
+                    errno: libc::EPERM,
+                    reason,
+                    unsupported: true,
+                },
+            },
             MountRpc::ReserveOverlayTempNames { count, taken } => MountReply::OverlayTempNames {
                 numbers: self.draw_overlay_temp_names(count, &taken),
             },
@@ -1056,7 +1169,173 @@ impl GuestMountState {
                 self.chroot(task, root.as_ref());
                 MountReply::Seeded
             }
+            MountRpc::TrackOverlay {
+                kernel_mount_id,
+                work,
+                path,
+            } => self.track_overlay(task, kernel_mount_id, work, &path),
+            MountRpc::GuardedWorkDirs => MountReply::GuardedWorkDirs(self.guarded_work_dirs()),
+            MountRpc::OverlayWatches => MountReply::OverlayWatches(self.overlay_watches(task)),
+            MountRpc::OverlaysReleased { released } => {
+                MountReply::OverlaysToPresent(self.overlays_to_present(task, &released))
+            }
+            MountRpc::OverlayPresentation { sb, outcome } => {
+                match outcome {
+                    Ok(()) => {
+                        self.guest_overlays.remove(&nsm::SbId(sb));
+                    }
+                    Err(why) => {
+                        if let Some(overlay) = self.guest_overlays.get_mut(&nsm::SbId(sb)) {
+                            overlay.unpresentable = Some(why);
+                        }
+                    }
+                }
+                MountReply::Seeded
+            }
         }
+    }
+
+    /// The caller's root as a namespace-absolute path, when its namespace
+    /// is modeled.
+    fn caller_root_visible(&self, task: DetTid) -> Option<(nsm::NsId, Vec<u8>)> {
+        let ns = self.ns_of(task)?;
+        let caller = self.caller(task, ns)?;
+        Some((ns, self.model.path_visible(&caller.root)?))
+    }
+
+    /// [`MountRpc::TrackOverlay`]: guard the new overlay's `work` directory
+    /// until its names are presented. The mount recreated that directory
+    /// (`ovl_workdir_create` removes an existing one, with what an earlier
+    /// overlay left in it), so an earlier guest overlay recorded at the same
+    /// place guards nothing any more.
+    fn track_overlay(
+        &mut self,
+        task: DetTid,
+        kernel_mount_id: u64,
+        work: DirIdentity,
+        path: &[u8],
+    ) -> MountReply {
+        let diverged = |detail: &str| MountReply::Diverged {
+            detail: format!("tracking a new overlay's work directory: {detail}"),
+        };
+        let Some((_, root_visible)) = self.caller_root_visible(task) else {
+            return diverged("the caller's mount namespace is not modeled");
+        };
+        let Some(sb) = self
+            .model
+            .mount_by_kernel(kernel_mount_id)
+            .and_then(|mount| self.model.mount(mount))
+            .map(|mount| mount.sb)
+        else {
+            return diverged("the new overlay mount is not in the model");
+        };
+        let Some(rel) = below(path, b"/") else {
+            return diverged("the path the kernel named for it is not absolute");
+        };
+        let path = nsm_join(&root_visible, &rel);
+        self.guest_overlays
+            .retain(|_, overlay| overlay.path != path);
+        self.guest_overlays.insert(
+            sb,
+            GuestOverlay {
+                work,
+                path,
+                unpresentable: None,
+            },
+        );
+        MountReply::Seeded
+    }
+
+    /// Whether the model holds a mount of superblock `sb` that is attached
+    /// in a modeled namespace.
+    fn mounted_anywhere(&self, sb: nsm::SbId) -> bool {
+        self.ns_by_kernel.values().any(|ns| {
+            self.model
+                .mounts_in(*ns)
+                .iter()
+                .any(|m| m.sb == sb && m.state == nsm::MountState::Visible)
+        })
+    }
+
+    /// The answer to [`MountRpc::GuardedWorkDirs`], which the global state
+    /// gives without logical time.
+    pub(crate) fn guarded(&self) -> MountReply {
+        MountReply::GuardedWorkDirs(self.guarded_work_dirs())
+    }
+
+    /// [`MountRpc::GuardedWorkDirs`]: every guest overlay's `work`
+    /// directory, with why its names are not presented.
+    fn guarded_work_dirs(&self) -> Vec<(DirIdentity, String)> {
+        self.guest_overlays
+            .iter()
+            .map(|(sb, overlay)| {
+                let why = match &overlay.unpresentable {
+                    Some(why) => format!("the kernel released the overlay, but {why}"),
+                    None if self.mounted_anywhere(*sb) => "the overlay is mounted".to_owned(),
+                    None => "the overlay was not seen released by an unmount Detcore performed: \
+                             it may still be held (lazily detached with a file open in it, or \
+                             mounted in a mount namespace Detcore does not model), or its last \
+                             mount went away with its mount namespace, at a moment the host \
+                             decides"
+                        .to_owned(),
+                };
+                (overlay.work, why)
+            })
+            .collect()
+    }
+
+    /// [`MountRpc::OverlayWatches`]: for each guest overlay, one attached
+    /// mount of it in the caller's namespace that the caller reaches from
+    /// its root (the topmost mount at its place), with its path from that
+    /// root and its kernel ID. A watch on any inode of a superblock sees the
+    /// kernel shut that superblock down (`fsnotify_sb_delete` in
+    /// `generic_shutdown_super`, fs/super.c), whichever mount went last.
+    fn overlay_watches(&self, task: DetTid) -> Vec<(u64, Vec<u8>, u64)> {
+        let Some((ns, root_visible)) = self.caller_root_visible(task) else {
+            return Vec::new();
+        };
+        let mounts = self.model.mounts_in(ns);
+        self.guest_overlays
+            .keys()
+            .filter_map(|sb| {
+                mounts
+                    .iter()
+                    .filter(|m| m.sb == *sb && m.state == nsm::MountState::Visible)
+                    .find_map(|m| {
+                        let kernel = m.kernel_id?;
+                        let path = self.model.visible_path(m.id)?;
+                        if self.model.mount_at_path(ns, &path) != Some(m.id) {
+                            return None;
+                        }
+                        let rel = below(&path, &root_visible)?;
+                        Some((sb.0, nsm_join(b"/", &rel), kernel))
+                    })
+            })
+            .collect()
+    }
+
+    /// [`MountRpc::OverlaysReleased`]: each released guest overlay's `work`
+    /// directory, and its path from the caller's root: where the mounter
+    /// found it, from the caller's root, never the `workdir=` option
+    /// resolved again from the caller's (which can name another
+    /// directory). The caller checks the directory's identity there.
+    fn overlays_to_present(
+        &self,
+        task: DetTid,
+        released: &[u64],
+    ) -> Vec<(u64, DirIdentity, Option<Vec<u8>>)> {
+        let root_visible = self.caller_root_visible(task).map(|(_, root)| root);
+        released
+            .iter()
+            .filter_map(|sb| {
+                let overlay = self.guest_overlays.get(&nsm::SbId(*sb))?;
+                let path = root_visible
+                    .as_deref()
+                    .and_then(|root| below(&overlay.path, root))
+                    .map(|rel| nsm_join(b"/", &rel));
+                Some((*sb, overlay.work, path))
+            })
+            .collect()
     }
 
     /// Place the caller in the namespace the kernel numbers `kernel_ns`
@@ -2128,6 +2407,7 @@ impl GuestMountState {
             }
             self.pending_clones.remove(&Self::task_key(member));
         }
+        self.apply_root_retargets(&committed.retargets);
         let mut removed_shown = 0usize;
         for removed in &committed.removed {
             if self.presented.contains_key(removed) {
@@ -2163,6 +2443,31 @@ impl GuestMountState {
                 Err(errno) => Err(errno.code()),
             },
             summary,
+        }
+    }
+
+    /// Apply the root changes a committed transition implies
+    /// (`nsm::Committed::retargets`) to the roots `chroot` recorded
+    /// (`roots`): `pivot_root` moves the root of every task whose root was
+    /// the caller's (`chroot_fs_refs`, fs/fs_struct.c), and `unshare` moves
+    /// the caller's to its copy (`copy_mnt_ns`, fs/namespace.c). A task with
+    /// no recorded root is at its namespace's root, which the model already
+    /// moved. Working directories are not recorded here (operands arrive
+    /// identified from the caller's root). A clone's child starts at its
+    /// namespace's root: the clone of a caller whose root `chroot` moved is
+    /// not modeled (`commit`, `MountOp::CloneMountNs`).
+    fn apply_root_retargets(&mut self, retargets: &[nsm::FsRetarget]) {
+        for retarget in retargets.iter().filter(|retarget| retarget.roots) {
+            for (task, root) in self.roots.iter_mut() {
+                let in_scope = match retarget.scope {
+                    nsm::RetargetScope::Task(caller) => *task == caller,
+                    nsm::RetargetScope::AllTasks => true,
+                    nsm::RetargetScope::NewChild => false,
+                };
+                if in_scope && *root == retarget.from {
+                    *root = retarget.to.clone();
+                }
+            }
         }
     }
 
@@ -2270,19 +2575,84 @@ impl GuestMountState {
     /// `/proc/<task>/mountinfo` or `mounts`, rendered by the model for the
     /// task's namespace and root, presented: the guest's mount numbers and
     /// devices in place of the model's, without the mounts it is never
-    /// shown.
-    fn render(&self, task: DetTid, mounts: bool) -> Option<Vec<u8>> {
-        let ns = self.ns_of(task)?;
-        let root_mount = self.model.namespace_root(ns)?;
+    /// shown, and the run's peer-group numbers (`peer_numbers`). `task` is
+    /// the task the file names, whoever reads it: `mounts_open_common`
+    /// (fs/proc_namespace.c) takes that task's namespace and root
+    /// (`get_fs_root`), and `show_mountinfo` writes each mount point from
+    /// that root and skips the mounts outside it (`seq_path_root`). `Ok(None)`
+    /// when the model does not hold the namespace; `Err` (a refusal by name)
+    /// when it does but cannot place the task's root, since a rendering from
+    /// any other root would not be Linux's.
+    fn render(&mut self, task: DetTid, mounts: bool) -> Result<Option<Vec<u8>>, String> {
+        let Some(ns) = self.ns_of(task) else {
+            return Ok(None);
+        };
+        let Some(namespace_root) = self.model.namespace_root(ns) else {
+            return Ok(None);
+        };
+        if !self.root_placed(task, ns) {
+            return Err(
+                "the task changed its root with chroot to a place the mount model does not \
+                 hold, so its mount table cannot be shown from its root"
+                    .to_owned(),
+            );
+        }
+        let viewer_root = match self.moved_root(task, ns) {
+            Some(root) => root.clone(),
+            None => nsm::PathInNs {
+                mount: namespace_root,
+                below_root: Vec::new(),
+            },
+        };
+        Ok(self.render_numbered(ns, &viewer_root, mounts))
+    }
+
+    /// Number the peer groups of the namespace `task` was just seeded in, in
+    /// the order its shown rows present them from the namespace's root: the
+    /// order the static view numbered them in, so a group the guest saw
+    /// before the seed keeps its number.
+    fn number_seeded_peer_groups(&mut self, task: DetTid) {
+        let Some(ns) = self.ns_of(task) else {
+            return;
+        };
+        let Some(mount) = self.model.namespace_root(ns) else {
+            return;
+        };
         let viewer_root = nsm::PathInNs {
-            mount: root_mount,
+            mount,
             below_root: Vec::new(),
         };
-        let info = self.model.render_mountinfo(ns, &viewer_root);
-        let listing = self.model.render_mounts(ns, &viewer_root);
+        let _ = self.render_numbered(ns, &viewer_root, false);
+    }
+
+    /// [`Self::render_view`] with the run's peer-group numbering, which it
+    /// extends with any group it shows for the first time.
+    fn render_numbered(
+        &mut self,
+        ns: nsm::NsId,
+        viewer_root: &nsm::PathInNs,
+        mounts: bool,
+    ) -> Option<Vec<u8>> {
+        let mut groups = std::mem::take(&mut self.peer_numbers);
+        let rendered = self.render_view(ns, viewer_root, mounts, &mut groups);
+        self.peer_numbers = groups;
+        rendered
+    }
+
+    /// The presented rendering of namespace `ns` for a reader rooted at
+    /// `viewer_root`, numbering peer groups through `groups`.
+    fn render_view(
+        &self,
+        ns: nsm::NsId,
+        viewer_root: &nsm::PathInNs,
+        mounts: bool,
+        groups: &mut BTreeMap<u64, u64>,
+    ) -> Option<Vec<u8>> {
+        let root_mount = self.model.namespace_root(ns)?;
+        let info = self.model.render_mountinfo(ns, viewer_root);
+        let listing = self.model.render_mounts(ns, viewer_root);
         let listing_lines: Vec<&[u8]> = listing.split_inclusive(|b| *b == b'\n').collect();
         let mut out = Vec::new();
-        let mut peer_groups = BTreeMap::new();
         for (index, line) in info.split_inclusive(|b| *b == b'\n').enumerate() {
             let mut fields = line.splitn(4, |b| *b == b' ');
             let id = fields
@@ -2336,7 +2706,7 @@ impl GuestMountState {
             out.push(b' ');
             out.extend_from_slice(&self.presented_mount_point(point));
             out.push(b' ');
-            out.extend_from_slice(&renumber_peer_groups(tail, &mut peer_groups));
+            out.extend_from_slice(&renumber_peer_groups(tail, groups));
         }
         Some(out)
     }
@@ -2344,10 +2714,11 @@ impl GuestMountState {
 
 /// `tail` (a mountinfo line after its mount point) with each peer-group
 /// number in its optional fields (`shared:`, `master:`, `propagate_from:`)
-/// replaced by that group's number among the groups the guest is shown, in
-/// order of first appearance. The model draws group numbers for hidden host
-/// mounts too, so its own numbers depend on the host. The static view
-/// renumbers the same way (`procfs`).
+/// replaced by that group's number in `groups` (the run's numbering,
+/// `GuestMountState::peer_numbers`), a group not numbered yet taking the
+/// next number. The model draws group numbers for hidden host mounts too,
+/// so its own numbers depend on the host. The static view numbers groups in
+/// order of first appearance as well (`procfs`).
 fn renumber_peer_groups(tail: &[u8], groups: &mut BTreeMap<u64, u64>) -> Vec<u8> {
     const TAGS: [&[u8]; 3] = [b"shared:", b"master:", b"propagate_from:"];
     let mut out = Vec::with_capacity(tail.len());
@@ -2669,7 +3040,13 @@ mod tests {
         // Detcore registers the child after the commit; it is placed.
         state.fork(parent, child, true);
         state.fork(parent, unplaced, true);
-        let text = String::from_utf8(state.render(child, false).expect("rendered")).unwrap();
+        let text = String::from_utf8(
+            state
+                .render(child, false)
+                .expect("rendered")
+                .expect("a namespace"),
+        )
+        .unwrap();
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(text.contains(" /tmp/w "), "{text}");
         assert!(!text.contains("/data"), "{text}");
@@ -2884,13 +3261,199 @@ mod tests {
             ),
             MountReply::Seeded
         );
-        let text = String::from_utf8(state.render(task, false).expect("rendered")).unwrap();
+        let text = String::from_utf8(
+            state
+                .render(task, false)
+                .expect("placed")
+                .expect("rendered"),
+        )
+        .unwrap();
         let shown = text
             .lines()
             .find(|line| line.contains(" /shown "))
             .expect("the shown mount");
         assert!(shown.contains(" shared:1 "), "{text}");
         assert!(!text.contains("/hidden"), "{text}");
+    }
+
+    /// Peer-group numbers are the run's (`peer_numbers`): a group keeps its
+    /// number when an earlier shared mount goes away, and a slave in another
+    /// namespace shows its master's number, as the kernel's `mnt_group_id`,
+    /// allocated once per group (`invent_group_ids`, fs/pnode.c), would.
+    #[test]
+    fn peer_group_numbers_last_for_the_group_and_span_namespaces() {
+        let shared = |mut m: KernelMount, group: u64| {
+            m.propagation = MS_SHARED;
+            m.peer_group = group;
+            m
+        };
+        let slave = |mut m: KernelMount, group: u64| {
+            m.propagation = MS_SLAVE;
+            m.master = group;
+            m
+        };
+        // The hidden mount is a copy from the namespace's creation (its ID
+        // is below the ones Hermit installed), so /a and /b are not locked.
+        let root = km(100, 99, 10, "/", 1);
+        let hidden = shared(km(101, 100, 13, "/hidden", 4), 3);
+        let a = shared(km(102, 100, 11, "/a", 2), 5);
+        let b = shared(km(103, 100, 12, "/b", 3), 7);
+        let view = shown_view(&[10, 11, 12]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let (task, child) = (DetTid::from_raw(3), DetTid::from_raw(4));
+        let mut state = GuestMountState::default();
+        let (mut pool, mut devs) = (Pool(0), Devs(0));
+        let mut handle = |state: &mut GuestMountState, task: DetTid, rpc: MountRpc| {
+            state.handle(task, rpc, &mut pool, &mut devs, &view, &presentation)
+        };
+        let row = |state: &mut GuestMountState, task: DetTid, point: &str| -> String {
+            let text = String::from_utf8(
+                state
+                    .render(task, false)
+                    .expect("placed")
+                    .expect("rendered"),
+            )
+            .unwrap();
+            text.lines()
+                .find(|line| line.split(' ').nth(4) == Some(point))
+                .unwrap_or_else(|| panic!("no row at {point}:\n{text}"))
+                .to_owned()
+        };
+        let root_fact = |kernel_mount_id: u64| {
+            Ok(WireFact {
+                kernel_mount_id,
+                path: b"/".to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: true,
+                final_is_symlink: false,
+            })
+        };
+        let committed = |reply: MountReply| {
+            assert!(
+                matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+                "{reply:?}"
+            );
+        };
+        let seeded = handle(
+            &mut state,
+            task,
+            MountRpc::Seed {
+                table: KernelTable {
+                    ns_id: 77,
+                    mounts: vec![root.clone(), hidden.clone(), a, b.clone()],
+                },
+                now: (0, 0),
+            },
+        );
+        assert_eq!(seeded, MountReply::Seeded);
+        assert!(row(&mut state, task, "/a").contains(" shared:1 "));
+        assert!(row(&mut state, task, "/b").contains(" shared:2 "));
+        // umount /a: its group is gone, and /b keeps its number.
+        handle(
+            &mut state,
+            task,
+            MountRpc::Prepare {
+                kernel_ns: 77,
+                cap_sys_admin: true,
+            },
+        );
+        committed(handle(
+            &mut state,
+            task,
+            MountRpc::Commit {
+                op: MountOp::Umount {
+                    target: b"/a".to_vec(),
+                    flags: 0,
+                },
+                facts: vec![root_fact(102)],
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: vec![root.clone(), hidden.clone(), b.clone()],
+                    },
+                },
+                now: (0, 0),
+            },
+        ));
+        let b_row = row(&mut state, task, "/b");
+        assert!(b_row.contains(" shared:2 "), "{b_row}");
+        // unshare(CLONE_NEWNS) by another task in the same user namespace:
+        // the copies are peers of the originals (same kernel groups).
+        handle(
+            &mut state,
+            child,
+            MountRpc::Prepare {
+                kernel_ns: 77,
+                cap_sys_admin: true,
+            },
+        );
+        let copies = vec![
+            km(200, 199, 20, "/", 1),
+            shared(km(201, 200, 23, "/hidden", 4), 3),
+            shared(km(202, 200, 22, "/b", 3), 7),
+        ];
+        committed(handle(
+            &mut state,
+            child,
+            MountRpc::Commit {
+                op: MountOp::UnshareMountNs {
+                    flags: nsm::CLONE_NEWNS,
+                },
+                facts: vec![],
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: KernelTable {
+                        ns_id: 78,
+                        mounts: copies.clone(),
+                    },
+                },
+                now: (0, 0),
+            },
+        ));
+        let copy_row = row(&mut state, child, "/b");
+        assert!(copy_row.contains(" shared:2 "), "{copy_row}");
+        // The copy of /b made a slave: it receives from the group the
+        // original still holds, under the same number.
+        handle(
+            &mut state,
+            child,
+            MountRpc::Prepare {
+                kernel_ns: 78,
+                cap_sys_admin: true,
+            },
+        );
+        committed(handle(
+            &mut state,
+            child,
+            MountRpc::Commit {
+                op: MountOp::Mount {
+                    source: None,
+                    target: b"/b".to_vec(),
+                    fstype: None,
+                    flags: MS_SLAVE,
+                    data: None,
+                },
+                facts: vec![root_fact(202)],
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: KernelTable {
+                        ns_id: 78,
+                        mounts: vec![
+                            copies[0].clone(),
+                            copies[1].clone(),
+                            slave(km(202, 200, 22, "/b", 3), 7),
+                        ],
+                    },
+                },
+                now: (0, 0),
+            },
+        ));
+        let slave_row = row(&mut state, child, "/b");
+        assert!(slave_row.contains(" master:2 "), "{slave_row}");
+        assert!(!slave_row.contains(" shared:"), "{slave_row}");
+        let master_row = row(&mut state, task, "/b");
+        assert!(master_row.contains(" shared:2 "), "{master_row}");
     }
 
     /// A recursive bind whose source is a mount root (`mount --rbind /sys
@@ -2996,7 +3559,13 @@ mod tests {
             } => assert!(summary.contains("created 1 shown"), "{summary}"),
             other => panic!("expected a commit, got {other:?}"),
         }
-        let text = String::from_utf8(state.render(task, false).expect("rendered")).unwrap();
+        let text = String::from_utf8(
+            state
+                .render(task, false)
+                .expect("placed")
+                .expect("rendered"),
+        )
+        .unwrap();
         assert!(text.contains(" /mnt/sys "), "{text}");
         assert!(!text.contains("security"), "{text}");
     }
@@ -3127,6 +3696,236 @@ mod tests {
             } => {}
             other => panic!("expected a refusal by name, got {other:?}"),
         }
+    }
+
+    /// `/proc/<task>/mountinfo` is shown from the root of the task it names,
+    /// as `show_mountinfo` writes it (`seq_path_root`, fs/proc_namespace.c):
+    /// only the mounts under that root, at paths relative to it, whoever
+    /// reads the file; a task whose root the model cannot place is refused
+    /// by name, never shown the namespace from another root.
+    #[test]
+    fn mountinfo_is_shown_from_the_named_tasks_root() {
+        let view = shown_view(&[10, 13, 14]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let (jailed, other) = (DetTid::from_raw(3), DetTid::from_raw(5));
+        let mut state = GuestMountState::default();
+        let handle = |state: &mut GuestMountState, sender: DetTid, rpc: MountRpc| {
+            state.handle(
+                sender,
+                rpc,
+                &mut Pool(0),
+                &mut Devs(0),
+                &view,
+                &presentation,
+            )
+        };
+        let seed = KernelTable {
+            ns_id: 77,
+            mounts: vec![
+                km(100, 99, 10, "/", 1),
+                km(103, 100, 13, "/data", 4),
+                km(104, 103, 14, "/data/x", 5),
+            ],
+        };
+        assert_eq!(
+            handle(
+                &mut state,
+                jailed,
+                MountRpc::Seed {
+                    table: seed,
+                    now: (0, 0)
+                }
+            ),
+            MountReply::Seeded
+        );
+        let jail = WireFact {
+            kernel_mount_id: 103,
+            path: b"/".to_vec(),
+            file_type: WireFileType::Directory,
+            is_mount_root: true,
+            final_is_symlink: false,
+        };
+        assert_eq!(
+            handle(&mut state, jailed, MountRpc::Chroot { root: Some(jail) }),
+            MountReply::Seeded
+        );
+        let points = |reply: MountReply| -> Vec<String> {
+            let MountReply::Rendered(Some(text)) = reply else {
+                panic!("not rendered: {reply:?}");
+            };
+            String::from_utf8(text)
+                .unwrap()
+                .lines()
+                .map(|line| line.split(' ').nth(4).unwrap().to_owned())
+                .collect()
+        };
+        let render = |task: DetTid| MountRpc::Render {
+            task,
+            mounts: false,
+        };
+        // The jailed task's own reading, and another task's reading of it.
+        for sender in [jailed, other] {
+            assert_eq!(
+                points(handle(&mut state, sender, render(jailed))),
+                ["/", "/x"]
+            );
+        }
+        // The other task's own root is the namespace's.
+        assert_eq!(
+            points(handle(&mut state, jailed, render(other))),
+            ["/", "/data", "/data/x"]
+        );
+        // `mounts` follows the same root.
+        let MountReply::Rendered(Some(listing)) = handle(
+            &mut state,
+            other,
+            MountRpc::Render {
+                task: jailed,
+                mounts: true,
+            },
+        ) else {
+            panic!("not rendered");
+        };
+        let listed: Vec<String> = String::from_utf8(listing)
+            .unwrap()
+            .lines()
+            .map(|line| line.split(' ').nth(1).unwrap().to_owned())
+            .collect();
+        assert_eq!(listed, ["/", "/x"]);
+        // A root the model cannot place: a refusal by name.
+        let unplaced = DetTid::from_raw(7);
+        assert_eq!(
+            handle(&mut state, unplaced, MountRpc::Chroot { root: None }),
+            MountReply::Seeded
+        );
+        match handle(&mut state, other, render(unplaced)) {
+            MountReply::Refuse {
+                errno: libc::EPERM,
+                unsupported: true,
+                ..
+            } => {}
+            reply => panic!("expected a refusal by name, got {reply:?}"),
+        }
+    }
+
+    /// `pivot_root` moves the root of every task whose root was the caller's
+    /// (`chroot_fs_refs`): a task that `chroot`ed to `/` before the caller's
+    /// `pivot_root(".", ".")` is at the new root after it, and its mount
+    /// table is shown from there.
+    #[test]
+    fn pivot_root_moves_the_roots_chroot_recorded() {
+        let view = shown_view(&[10, 11]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let (jailed, pivoter) = (DetTid::from_raw(3), DetTid::from_raw(5));
+        let mut state = GuestMountState::default();
+        let handle = |state: &mut GuestMountState, sender: DetTid, rpc: MountRpc| {
+            state.handle(
+                sender,
+                rpc,
+                &mut Pool(0),
+                &mut Devs(0),
+                &view,
+                &presentation,
+            )
+        };
+        let root_fact = |kernel_mount_id: u64| WireFact {
+            kernel_mount_id,
+            path: b"/".to_vec(),
+            file_type: WireFileType::Directory,
+            is_mount_root: true,
+            final_is_symlink: false,
+        };
+        assert_eq!(
+            handle(
+                &mut state,
+                pivoter,
+                MountRpc::Seed {
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: vec![km(100, 99, 10, "/", 1), km(101, 100, 11, "/new", 2)],
+                    },
+                    now: (0, 0),
+                }
+            ),
+            MountReply::Seeded
+        );
+        // The jailed task's chroot("/") is recorded at the old root.
+        assert_eq!(
+            handle(
+                &mut state,
+                jailed,
+                MountRpc::Chroot {
+                    root: Some(root_fact(100))
+                }
+            ),
+            MountReply::Seeded
+        );
+        let old_root = state.model.mount_by_kernel(100).expect("seeded");
+        let new_root = state.model.mount_by_kernel(101).expect("seeded");
+        assert_eq!(
+            state.roots.get(&GuestMountState::task_key(jailed)),
+            Some(&nsm::PathInNs {
+                mount: old_root,
+                below_root: Vec::new(),
+            })
+        );
+        // fchdir(/new); pivot_root(".", "."): the old root is stacked on the
+        // new one, which takes its place.
+        handle(
+            &mut state,
+            pivoter,
+            MountRpc::Prepare {
+                kernel_ns: 77,
+                cap_sys_admin: true,
+            },
+        );
+        let reply = handle(
+            &mut state,
+            pivoter,
+            MountRpc::Commit {
+                op: MountOp::PivotRoot {
+                    new_root: b".".to_vec(),
+                    put_old: b".".to_vec(),
+                },
+                facts: vec![Ok(root_fact(101)), Ok(root_fact(101))],
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: vec![km(101, 99, 11, "/", 2), km(100, 101, 10, "/", 1)],
+                    },
+                },
+                now: (0, 0),
+            },
+        );
+        assert!(
+            matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+            "{reply:?}"
+        );
+        assert_eq!(
+            state.model.namespace_root(state.ns_of(pivoter).unwrap()),
+            Some(new_root)
+        );
+        assert_eq!(
+            state.roots.get(&GuestMountState::task_key(jailed)),
+            Some(&nsm::PathInNs {
+                mount: new_root,
+                below_root: Vec::new(),
+            })
+        );
+        // Shown from the new root: it, and the old root stacked on it.
+        let MountReply::Rendered(Some(text)) = handle(
+            &mut state,
+            pivoter,
+            MountRpc::Render {
+                task: jailed,
+                mounts: false,
+            },
+        ) else {
+            panic!("not rendered");
+        };
+        let text = String::from_utf8(text).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
     }
 
     /// The A4 rule as reworked (third review seat, finding 3): a host detach
@@ -3473,5 +4272,149 @@ mod tests {
         };
         assert_eq!(reserve(&mut state, 2, vec![]), vec![OVERLAY_TEMP_NAME_LAST]);
         assert_eq!(reserve(&mut state, 1, vec![]), Vec::<u64>::new());
+    }
+
+    /// A guest overlay's `work` directory is guarded from its mount until
+    /// its names are presented; the watch and the presentation find it from
+    /// the caller's own root, as the mounter located it (a caller whose root
+    /// `chroot` moved reaches it below that root, or not at all), never by
+    /// resolving the mount's `workdir=` option again.
+    #[test]
+    fn a_guest_overlays_work_directory_is_guarded_until_presented() {
+        let view = shown_view(&[10, 11]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let mounter = DetTid::from_raw(3);
+        let jailed = DetTid::from_raw(4);
+        let outside = DetTid::from_raw(5);
+        let mut overlay = km(105, 100, 15, "/t/m", 9);
+        overlay.fs_type = b"overlay".to_vec();
+        let mut state = GuestMountState::default();
+        let mut handle = |task: DetTid, rpc: MountRpc| {
+            state.handle(task, rpc, &mut Pool(0), &mut Devs(0), &view, &presentation)
+        };
+        assert_eq!(
+            handle(
+                mounter,
+                MountRpc::Seed {
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: vec![
+                            km(100, 99, 10, "/", 1),
+                            km(103, 100, 11, "/data", 4),
+                            overlay
+                        ],
+                    },
+                    now: (0, 0),
+                }
+            ),
+            MountReply::Seeded
+        );
+        let work = DirIdentity {
+            dev: 0x0801,
+            ino: 4242,
+            btime: Some((1_700_000_000, 5)),
+        };
+        assert_eq!(
+            handle(
+                mounter,
+                MountRpc::TrackOverlay {
+                    kernel_mount_id: 105,
+                    work,
+                    path: b"/t/w/work".to_vec(),
+                }
+            ),
+            MountReply::Seeded
+        );
+        match handle(mounter, MountRpc::GuardedWorkDirs) {
+            MountReply::GuardedWorkDirs(guarded) => {
+                assert_eq!(guarded.len(), 1);
+                assert_eq!(guarded[0].0, work);
+                assert!(guarded[0].1.contains("mounted"), "{guarded:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let sb = match handle(mounter, MountRpc::OverlayWatches) {
+            MountReply::OverlayWatches(watches) => {
+                assert_eq!(watches.len(), 1, "{watches:?}");
+                assert_eq!(watches[0].1, b"/t/m".to_vec());
+                assert_eq!(watches[0].2, 105);
+                watches[0].0
+            }
+            other => panic!("{other:?}"),
+        };
+        // A task whose root is /t finds the work directory at /w/work, not
+        // at /t/w/work from its root; one whose root is /data cannot reach it.
+        let dir = |kernel_mount_id: u64, path: &[u8]| WireFact {
+            kernel_mount_id,
+            path: path.to_vec(),
+            file_type: WireFileType::Directory,
+            is_mount_root: false,
+            final_is_symlink: false,
+        };
+        handle(
+            jailed,
+            MountRpc::Chroot {
+                root: Some(dir(100, b"/t")),
+            },
+        );
+        handle(
+            outside,
+            MountRpc::Chroot {
+                root: Some(WireFact {
+                    is_mount_root: true,
+                    path: b"/".to_vec(),
+                    ..dir(103, b"/")
+                }),
+            },
+        );
+        assert_eq!(
+            handle(jailed, MountRpc::OverlaysReleased { released: vec![sb] }),
+            MountReply::OverlaysToPresent(vec![(sb, work, Some(b"/w/work".to_vec()))])
+        );
+        assert_eq!(
+            handle(mounter, MountRpc::OverlaysReleased { released: vec![sb] }),
+            MountReply::OverlaysToPresent(vec![(sb, work, Some(b"/t/w/work".to_vec()))])
+        );
+        assert_eq!(
+            handle(outside, MountRpc::OverlaysReleased { released: vec![sb] }),
+            MountReply::OverlaysToPresent(vec![(sb, work, None)])
+        );
+        // A superblock the kernel released that is no guest overlay: nothing.
+        assert_eq!(
+            handle(
+                mounter,
+                MountRpc::OverlaysReleased {
+                    released: vec![sb + 1000]
+                }
+            ),
+            MountReply::OverlaysToPresent(vec![])
+        );
+        // Not presentable: it stays guarded, saying why.
+        handle(
+            outside,
+            MountRpc::OverlayPresentation {
+                sb,
+                outcome: Err("its work directory lies outside the unmounting task's root".into()),
+            },
+        );
+        match handle(mounter, MountRpc::GuardedWorkDirs) {
+            MountReply::GuardedWorkDirs(guarded) => {
+                assert_eq!(guarded.len(), 1);
+                assert!(guarded[0].1.contains("outside the unmounting task's root"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Presented: no longer guarded.
+        handle(
+            mounter,
+            MountRpc::OverlayPresentation {
+                sb,
+                outcome: Ok(()),
+            },
+        );
+        assert_eq!(
+            handle(mounter, MountRpc::GuardedWorkDirs),
+            MountReply::GuardedWorkDirs(vec![])
+        );
     }
 }

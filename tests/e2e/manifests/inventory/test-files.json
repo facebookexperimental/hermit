@@ -343,6 +343,12 @@
       "why": "tests/c/close_range_releases_port.c is owned by hermit-cli/tests/cli.rs: The Rust CLI integration test runs this close_range port-release probe on ptrace and on in-guest LiteInst and requires the same output from both; it remains a guest fixture because a generic manifest cannot express a cross-backend output equality."
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/close_range_unshare_rows.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/close_range_unshare_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_close_range_unshare_acts_on_the_callers_copy compiles this guest, which calls close_range with CLOSE_RANGE_UNSHARE, alone and with CLOSE_RANGE_CLOEXEC, from a thread whose table the main thread shares and from a single-threaded child, plus Linux's EINVAL rows, and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/concurrent_piped_spawns.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (verify mode; ci=true, ptrace and kvm)",
@@ -652,7 +658,7 @@
       "disposition": "guest-fixture",
       "path": "tests/c/exec_with_blocked_sibling.c",
       "runner": "hermit-cli/tests/cli.rs",
-      "why": "tests/c/exec_with_blocked_sibling.c is owned by hermit-cli/tests/cli.rs: run_kvm_an_exec_ends_a_blocked_sibling and run_ptrace_an_exec_ends_a_blocked_sibling run it on the KVM and ptrace backends, where the main thread of a two-thread process execs itself while the other thread is blocked in epoll_wait, a pipe read, pthread_cond_wait or pause. Linux's exec kills that thread wherever it is blocked (de_thread) and goes on; on KVM the blocked thread's Tool callback waited for a turn the exec never gives up, and the run hung after its first line (dh-g9fxwh). Each mode requires a run --strict --verify --verify-strict run with exact two-line output at bitwise parity on both backends, so it remains a guest fixture rather than a manifest cell."
+      "why": "tests/c/exec_with_blocked_sibling.c is owned by hermit-cli/tests/cli.rs: run_kvm_an_exec_ends_a_blocked_sibling and run_ptrace_an_exec_ends_a_blocked_sibling run it on the KVM and ptrace backends, where the main thread of a two-thread process execs itself while the other thread is blocked in epoll_wait, a pipe read, pthread_cond_wait or pause, running a loop with or without system calls, taking a signal sent just before the exec, running a loop in its signal handler, or exited and never joined. Linux's exec kills that thread wherever it is (de_thread) and goes on; on KVM a blocked thread's Tool callback waited for a turn the exec never gives up, and the run hung after its first line (dh-g9fxwh). Each mode requires a run --strict --verify --verify-strict run with exact two-line output at bitwise parity on both backends. Its worker mode, where the second thread execs while the leader is blocked, is Linux's two lines at parity on ptrace (run_ptrace_a_workers_exec_makes_it_the_leader) and a named refusal on KVM (run_kvm_a_workers_exec_is_refused_by_name). It remains a guest fixture rather than a manifest cell."
     },
     {
       "disposition": "guest-fixture",
@@ -2983,6 +2989,12 @@
       "why": "tests/c/setitimer_determinism.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/setns_rows.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/setns_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_setns_enters_namespaces_by_their_nsfs_files compiles this guest, which enters UTS namespaces in turn by their nsfs files, from a child too, gets Linux's EINVAL, EBADF and EPERM rows, and goes back into its first IPC, cgroup and network namespaces, and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output (unshare -Ur natively); it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/shared_file_threads.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (verify on ptrace and KVM; ci=true)",
@@ -3791,6 +3803,12 @@
       "path": "tests/c/unscheduled_exit_probe.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/unscheduled_exit_probe.c is owned by hermit-cli/tests/cli.rs: The Rust CLI integration test compiles this probe of host-timed deaths (PR_SET_PDEATHSIG, a killed vfork parent), requires each in-guest LiteInst run to complete with its output, and requires verification to refuse with a recorded determinism loss; it remains a guest fixture because a generic manifest cannot express an expected verification refusal."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/unshare_task_rows.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/unshare_task_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_unshare_of_task_sharing_flags_follows_linux compiles this guest, whose threads unshare CLONE_FILES and CLONE_FS and keep their copies, and which asks CLONE_SYSVSEM, CLONE_THREAD, CLONE_SIGHAND and CLONE_VM beside another thread and alone, and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
     },
     {
       "disposition": "guest-fixture",
@@ -5497,10 +5515,10 @@
       "why": "tests/nested-containers/README.md is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It documents the prototype harness, its declared input pins and the results measured at the prototype head; it is documentation, not an executable workload."
     },
     {
-      "disposition": "special-driver",
+      "disposition": "guest-fixture",
       "path": "tests/nested-containers/guests/overlay-temp-names.py",
-      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
-      "why": "tests/nested-containers/guests/overlay-temp-names.py is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): A root guest script that mounts, whiteouts through, unmounts and lists three overlays in turn, run by hand through scripts/guest-l2.sh at L2; it needs root in Hermit's container and the kernel's overlayfs, so it is orchestration over mount(2) rather than one manifest guest."
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/nested-containers/guests/overlay-temp-names.py is owned by hermit-cli/tests/cli.rs: The Rust CLI integration tests overlay_temporary_names_are_presented_from_the_run, an_overlays_work_directory_is_refused_until_its_names_are_presented and overlay_temporary_names_are_presented_when_the_superblock_is_released run this root guest script under --strict, one case each (three overlays in turn; a listing of a mounted or lazily detached and still held overlay's work directory; a bind mount, a lazy unmount of a parent tmpfs, and an unmount from a chrooted child), and require the presented temporary names or the named refusal; scripts/guest-l2.sh still runs it by hand at L2."
     },
     {
       "disposition": "support-data",
@@ -5546,9 +5564,21 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/nested-containers/repro/pidns_exit.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/nested-containers/repro/pidns_exit.c is owned by hermit-cli/tests/cli.rs: run_ptrace_an_init_exit_that_waits_for_a_guest_reap_is_refused_by_name runs it on the ptrace backend. After unshare(CLONE_NEWPID) the parent forks a PID namespace init and a zombie member it must reap itself; the init's exit waits for that reap inside Linux's zap_pid_ns_processes, and Hermit's hold until a child's exit is published would keep the parent from reaping, so the run must be refused by name (catch and default dispositions, 50 ms sleep), and must complete at bitwise parity with Linux's output when nothing outside the namespace has to act (ignore, or the reap before the init's exit). It needs exact output, a refusal's text and strict verification, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/nested-containers/repro/sigchld_epoll.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/nested-containers/repro/sigchld_epoll.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_child_exit_settles_before_its_sigchld runs it on the ptrace backend with the arguments that reproduced hermit issue 579 (50 2 0 1000 0 0 0 1: a parent that catches SIGCHLD epoll_pwaits on two pipes while a non-main thread of its child calls exit_group holding the write ends), and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output round by round (both pipes at EOF, never EINTR). The prototype's manual harness (tests/nested-containers/README.md) also compiles it by hand. It needs exact multi-line output at bitwise parity, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/nested-containers/repro/sigchld_signalfd.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/nested-containers/repro/sigchld_signalfd.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_blocking_signalfd_read_waits_in_turns runs it on the ptrace backend (a parent that blocks SIGCHLD reads a blocking SIGCHLD signalfd, as conmon does, while a busy sibling makes system calls and its other children exit one by one) and requires a run --strict --verify --verify-strict run at bitwise parity whose rounds reap every child. Before the signalfd was made physically nonblocking, the blocking read ran in the kernel outside the schedule and rejoined it at a turn the host's timing chose, so identical invocations printed different virtual times. It needs exact multi-line output at bitwise parity, so it remains a guest fixture rather than a manifest cell."
     },
     {
       "disposition": "special-driver",

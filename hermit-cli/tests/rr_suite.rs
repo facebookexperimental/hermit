@@ -755,7 +755,16 @@ rr_test!(
     &[]
 );
 rr_test!(rr_unjoined_thread, "unjoined_thread", 0, &[]);
-rr_test!(rr_unshare, "unshare", 0, &[]);
+/// rr's `unshare` test must also print its `EXIT-SUCCESS` marker. Its later
+/// steps run in a PID namespace's init, which ignores the `raise(SIGABRT)`
+/// of rr's failed assertions, so the exit status alone hides a failed step.
+/// The marker is written last, through the standard output a thread of that
+/// process closed after its `unshare(CLONE_FILES)` (`start_thread`): only
+/// when the thread's table was its own copy does the write succeed.
+#[test]
+fn rr_unshare() {
+    run_rr_test("unshare", 0, &[], Some("EXIT-SUCCESS"));
+}
 rr_test!(
     rr_vdso_clock_gettime_stack,
     "vdso_clock_gettime_stack",
