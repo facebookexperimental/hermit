@@ -2057,6 +2057,33 @@ impl<T: RecordOrReplay> Detcore<T> {
             .await
     }
 
+    /// A call the backend refused because it cannot keep it below the
+    /// task's changed root (`reverie::UnsupportedOperation::ChangedRoot`):
+    /// named, and refused through the unsupported-operation policy (the run
+    /// stops; with `--allow-unsupported-syscalls` the guest gets the
+    /// refusal's errno), as `Detcore::report_backend_refusal` names any
+    /// other backend refusal.
+    async fn refuse_changed_root_call<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        refusal: reverie::UnsupportedRefusal,
+    ) -> Result<i64, Error> {
+        let dettid = guest.thread_state().dettid;
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!(
+                "[dtid {dettid}] {sysno} refused by the backend: {}",
+                refusal.diagnostic
+            ),
+        );
+        if !self.cfg.panic_on_unsupported_syscalls {
+            crate::tool_global::report_unsupported_syscall(guest, sysno).await;
+        }
+        self.refuse_unserviceable_operation_because(guest, sysno, refusal.errno, refusal.diagnostic)
+            .await
+    }
+
     /// pkey_alloc, pkey_mprotect and pkey_free, passed through.
     ///
     /// An address space that allocates or applies a protection key may hold
@@ -9144,7 +9171,31 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
             // the handler's latest refusal, and only if no consumer took it
             // first; it is not a general guard (see
             // `fail_on_tool_decided_injection`).
-            crate::syscalls::helpers::fail_on_tool_decided_injection::<T, _>(guest, call.number());
+            //
+            // A call the backend refused because it cannot keep it below a
+            // root the task changed with chroot
+            // (`UnsupportedOperation::ChangedRoot`) is refused by name through
+            // the unsupported-operation policy, never handed to the guest as
+            // Linux's answer: the rule is keyed on the refusal, not on a
+            // backend.
+            let refusal = guest.take_unsupported_refusal();
+            let res = match refusal {
+                Some(refusal)
+                    if refusal.operation == reverie::UnsupportedOperation::ChangedRoot
+                        && matches!(&res, Err(Error::Errno(errno)) if *errno == refusal.errno) =>
+                {
+                    self.refuse_changed_root_call(guest, call.number(), refusal)
+                        .await
+                }
+                refusal => {
+                    crate::syscalls::helpers::judge_backend_refusal::<T, _>(
+                        guest,
+                        refusal,
+                        call.number(),
+                    );
+                    res
+                }
+            };
             syscall_histogram::finish::<T, _>(guest, call.number(), &res, injected_at_entry);
 
             // A copy may already have changed guest memory before reporting a

@@ -242,6 +242,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/chown_ownership_table.c",
+      "runner": "hermit-cli/tests/chown_virtual_root_identity.rs",
+      "why": "tests/c/chown_ownership_table.c is owned by hermit-cli/tests/chown_virtual_root_identity.rs: chown_family_owners_reach_stat_through_detcores_table runs it under hermit with metadata virtualization on and checks that owners set by chown, fchown, fchownat and lchown reach stat through Detcore's ownership table (hard links share an owner, lchown and AT_SYMLINK_NOFOLLOW act on the link, set-id bits clear as Linux clears them). Driven only by its own integration test, so it is a test-owned guest fixture rather than a manifest-discovered CI program."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/chown_virtual_root_identity.c",
       "runner": "hermit-cli/tests/chown_virtual_root_identity.rs",
       "why": "tests/c/chown_virtual_root_identity.c is owned by hermit-cli/tests/chown_virtual_root_identity.rs: Guest asserting all three parts of the determinized chown-family contract -- a virtual root's ownership change succeeds for any uid, errors unrelated to identity (ENOENT, ordinary and O_PATH EBADF, ENOTDIR, and the fchownat flag EINVAL) still reach the guest, and validation does not mutate ownership, mode bits, or raw ctime. It is the behavioural bracket the syscall_classification unit tests cannot be: those pin set membership, and stay green when the dispatch arm's result regresses. The Rust integration test disables metadata virtualization and runs the guest under hermit in both namespace configurations. Driven only by its own integration test, so it is a test-owned guest fixture rather than a manifest-discovered CI program."
@@ -251,6 +257,12 @@
       "path": "tests/c/chroot_mountinfo_fdinfo.c",
       "runner": "hermit-cli/tests/procfs_determinism.rs",
       "why": "tests/c/chroot_mountinfo_fdinfo.c is owned by hermit-cli/tests/procfs_determinism.rs: The Rust integration suite compiles and runs this chroot-specific procfs guest while asserting its mountinfo and fdinfo identity contract; the dedicated caller owns behavior that a generic manifest cell does not express."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/chroot_rows.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/chroot_rows.c is owned by hermit-cli/tests/cli.rs: run_kvm_chroot_rows_read_as_on_ptrace runs its identity, errors and rows modes on the ptrace and KVM backends: chroot(2)'s errors in Linux's order, a root of / that changes nothing, and a changed root under which absolute names, .., absolute symbolic links, creation and removal stay below the root while the working directory and a descriptor from before the chroot reach outside it, getcwd prints (unreachable), a fork keeps the root and an exec finds a dynamically linked program with its loader and libc below it. Each mode requires run --strict --verify --verify-strict runs at bitwise parity with the same output on both backends, so it remains a guest fixture rather than a manifest cell."
     },
     {
       "disposition": "manifest-test",

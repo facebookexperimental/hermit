@@ -366,6 +366,7 @@ static PARKED_WAIT_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXEC_WITH_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static CHROOT_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_READ_SIGNAL_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static ALARM_RECEIVER_REACH_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_SPINNER_AND_NEW_THREAD_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4029,6 +4030,31 @@ fn signal_permits_per_thread_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "signal-permits-per-thread guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn chroot_rows_guest() -> &'static Path {
+    CHROOT_ROWS_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("chroot-rows");
+        fs::create_dir_all(&build_root).expect("failed to create the chroot-rows guest directory");
+        let guest = build_root.join("chroot_rows");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/chroot_rows.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the chroot-rows guest");
+        assert!(
+            output.status.success(),
+            "chroot-rows guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -27571,6 +27597,119 @@ fn run_kvm_a_parked_wait_leaves_nothing_to_refuse_an_exec() {
                 "{mode}: no INFO messages compared: {verdict}"
             );
         }
+    }
+}
+
+/// tests/c/chroot_rows.c: chroot(2) row by row (fs/open.c `ksys_chroot`, and
+/// the root fs/namei.c lookups use): its errors in Linux's order (ENOENT,
+/// ENOTDIR, an empty name, EFAULT, EACCES without search permission once the
+/// DAC capabilities are dropped, EPERM without CAP_SYS_CHROOT); a root of
+/// `/` that changes nothing; and a changed root under which absolute names
+/// start at the root, `..` stays at it, an absolute symbolic link restarts
+/// there, names are made, renamed and removed below it, the working
+/// directory and a descriptor from before the chroot still reach outside it,
+/// getcwd prints Linux's "(unreachable)" and then the path below the root, a
+/// fork keeps the root, and an exec finds a dynamically linked program, its
+/// loader and libc below it. KVM answered every chroot ENOSYS. Every mode
+/// must print the same lines on KVM as on ptrace, the reference, and each
+/// run must reach bitwise parity with INFO messages compared.
+#[test]
+fn run_kvm_chroot_rows_read_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_chroot_rows_read_as_on_ptrace") {
+        eprintln!("skipping the KVM chroot case: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let guest = chroot_rows_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let expected_lines = [
+        (
+            "identity",
+            &["identity: chroot=0", "identity: same-root=identity"][..],
+        ),
+        (
+            "errors",
+            &[
+                "errors: missing=ENOENT",
+                "errors: file=ENOTDIR",
+                "errors: empty=ENOENT",
+                "errors: fault=EFAULT",
+                "errors: no-search=EACCES",
+                "errors: no-capability=EPERM",
+            ][..],
+        ),
+        (
+            "rows",
+            &[
+                "rows: marker=root",
+                "rows: dotdot=root",
+                "rows: absolute-link=root",
+                "rows: old-path=ENOENT",
+                "rows: getcwd=(unreachable)/tmp/chroot-rows",
+                "rows: cwd-relative=outside",
+                "rows: before-fd=outside",
+                "rows-root: getcwd=/",
+                "rows-up: getcwd=/",
+                "rows-sub: getcwd=/sub",
+                "rows: sub-dotdot=root",
+                "rows: moved=created",
+                "rows: rmdir=0",
+                "rows: stat-outside=ENOENT",
+                "rows: fork-marker=root",
+                "inside: getcwd=/sub",
+                "inside: marker=root",
+                "inside: loader=0",
+            ][..],
+        ),
+    ];
+    for (mode, lines) in expected_lines {
+        let mut outputs = Vec::new();
+        for backend in ["--backend=ptrace", "--backend=kvm"] {
+            let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+            let report = directory.path().join("verify.json");
+            let report_arg = report.to_str().expect("report path should be UTF-8");
+            let args = [
+                backend,
+                "run",
+                "--strict",
+                "--base-env=minimal",
+                "--epoch=2026-01-01T00:00:00Z",
+                "--verify",
+                "--verify-strict",
+                "--verify-json",
+                report_arg,
+                "--",
+                guest,
+                "/tmp/chroot-rows",
+                mode,
+            ];
+            let output = hermit(&args);
+            assert_success(&output, &args);
+            let verdict: serde_json::Value = serde_json::from_slice(
+                &fs::read(&report).expect("strict verification wrote no verdict"),
+            )
+            .expect("strict verification verdict is valid JSON");
+            assert_eq!(
+                verdict["bitwise_parity"], true,
+                "{backend} {mode}: {verdict}"
+            );
+            for side in ["left", "right"] {
+                assert!(
+                    verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+                    "{backend} {mode}: no INFO messages compared: {verdict}"
+                );
+            }
+            let text = stdout(&output);
+            for line in lines {
+                assert!(
+                    text.lines().any(|printed| printed == *line),
+                    "{backend} {mode}: missing {line:?} in:\n{text}"
+                );
+            }
+            outputs.push(text);
+        }
+        assert_eq!(outputs[1], outputs[0], "{mode}: KVM differs from ptrace");
     }
 }
 
