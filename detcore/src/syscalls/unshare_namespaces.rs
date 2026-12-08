@@ -187,6 +187,18 @@ impl<T: RecordOrReplay> Detcore<T> {
             return Err(self.refuse_unshare_by_name(guest, flags).await);
         }
         let new_user = flags & libc::CLONE_NEWUSER as u64 != 0;
+        // Under record and replay a guest-made user namespace is refused by
+        // name: measured, the replay's unshare(CLONE_NEWUSER) failed where the
+        // recording's succeeded, so the replay departed from the recording
+        // at the guest's next step. The other kinds record and replay with
+        // bitwise parity.
+        if new_user && self.cfg.recordreplay_modes {
+            let reason = "unshare(CLONE_NEWUSER) under hermit record and replay: a replay does not reproduce a guest-made user namespace (named refusal; with --allow-unsupported-syscalls the guest receives EPERM)";
+            detlog!("[dtid {}] {}", dettid, reason);
+            return Err(self
+                .refuse_unshare_because(guest, Errno::EPERM, reason)
+                .await);
+        }
         let plan = OtherNsPlan {
             flags: flags & OTHER_NAMESPACE_FLAGS,
             unshares_fs: flags & (libc::CLONE_NEWUSER | libc::CLONE_NEWNS) as u64 != 0,
@@ -248,7 +260,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     crate::syscalls::namespace_refusal::clone_flag_names(plan.flags)
                 );
                 return Err(self
-                    .refuse_unshare_divergence(guest, Errno::ENOSYS, &reason)
+                    .refuse_unshare_because(guest, Errno::ENOSYS, &reason)
                     .await);
             }
             return Ok(());
@@ -257,7 +269,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             let reason = "unshare(CLONE_NEWPID) succeeded for a task whose children PID namespace already differed from its own, which Linux refuses (copy_pid_ns): the performer and Detcore's record disagree";
             detlog!("[dtid {}] {}", dettid, reason);
             return Err(self
-                .refuse_unshare_divergence(guest, Errno::EINVAL, reason)
+                .refuse_unshare_because(guest, Errno::EINVAL, reason)
                 .await);
         }
         let Some(made) = crate::tool_global::unshare_namespaces(
@@ -308,12 +320,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
     }
 
-    /// Report a performed `unshare` whose outcome Detcore's record says Linux
-    /// would not have given (`reason`) as a named divergence: the reason on
-    /// stderr and in the log, then the unsupported-operation policy, which
-    /// ends a fail-closed run and otherwise gives the guest `fallback`
-    /// ([`Self::refuse_unserviceable_operation_because`]).
-    async fn refuse_unshare_divergence<G: Guest<Self>>(
+    /// Refuse an `unshare` for `reason`, a named refusal or a performed
+    /// call whose outcome Detcore's record says Linux would not have given:
+    /// the reason on stderr and in the log, then the unsupported-operation
+    /// policy, which ends a fail-closed run and otherwise gives the guest
+    /// `fallback` ([`Self::refuse_unserviceable_operation_because`]).
+    async fn refuse_unshare_because<G: Guest<Self>>(
         &self,
         guest: &mut G,
         fallback: Errno,
