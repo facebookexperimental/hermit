@@ -514,6 +514,11 @@ mod tests {
         // A build at 69 and this one refuse each other. after(69); digest
         // computed at this head.
         (70, "023c110182802ba0", "878bf500cb907b38"),
+        // Adds `RecordProcfsInstance` and `ProcfsInstanceTask` and their
+        // responses: the PID namespace a procfs instance mounted in a nested
+        // namespace numbers tasks in (step X1c). A build at 70 and this one
+        // refuse each other. after(70); digest computed at this head.
+        (71, "02d04233f754a086", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

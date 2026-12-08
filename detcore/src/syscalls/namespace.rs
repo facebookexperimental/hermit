@@ -109,7 +109,10 @@ enum NamespaceLinkSubject {
     /// `/proc/thread-self/ns/<name>`: the calling thread's own.
     OwnThread,
     /// `/proc/<pid>/ns/<name>` or `/proc/<pid>/task/<tid>/ns/<name>`: the task
-    /// with that number in the container's procfs, Detcore's.
+    /// the procfs instance at that path shows with that number. In the
+    /// container's own procfs that number is Detcore's; a procfs a task in a
+    /// nested PID namespace mounted numbers tasks in that namespace
+    /// ([`Detcore::namespace_link_task`]).
     Task(i32),
 }
 
@@ -970,6 +973,76 @@ impl<T: RecordOrReplay> Detcore<T> {
             .unwrap_or(result))
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-X1c): the task a PID-scoped procfs
+    // shows by number.
+    /// The task whose namespace link `path` spells by `number`
+    /// (`/proc/<number>/ns/...`), or `None` when the procfs instance holding
+    /// it shows no task with that number (`ENOENT`, as Linux's lookup of
+    /// `/proc/<number>` in that instance finds none).
+    ///
+    /// Linux numbers every task a procfs instance shows in the PID namespace
+    /// the instance was mounted in, whoever reads it (`proc_pid_lookup`:
+    /// `find_task_by_pid_ns(tgid, proc_pid_ns(dir->i_sb))`, fs/proc/base.c).
+    /// The container's own procfs numbers tasks as Detcore does, by DetTid,
+    /// so a caller in the container's namespace gets the number as a DetTid,
+    /// as before. A caller in a nested namespace may read a procfs that a
+    /// task in its namespace mounted, which numbers tasks there: the instance
+    /// holding the link is found by the caller's own lookup of `path` (its
+    /// device, `lstat` of the link), and the number resolved in the namespace
+    /// recorded for that instance at its mount
+    /// (`PidNamespaces::resolve_in_procfs`). An instance whose device cannot
+    /// be read is taken as the container's, as before.
+    async fn namespace_link_task<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        path: &Path,
+        number: i32,
+    ) -> Option<crate::types::DetTid> {
+        if !guest.thread_state().nested_pid_namespace {
+            return Some(crate::types::DetTid::from_raw(number));
+        }
+        match self.procfs_device_of(guest, path).await {
+            Some(device) => crate::tool_global::procfs_instance_task(guest, device, number).await,
+            None => Some(crate::types::DetTid::from_raw(number)),
+        }
+    }
+
+    /// The raw device of the file system holding `path` (an absolute
+    /// spelling, its final symbolic link not followed), as the calling
+    /// thread's own lookup finds it, or `None` when the lookup fails or the
+    /// spelling is too long for the scratch buffer.
+    async fn procfs_device_of<G: Guest<Self>>(&self, guest: &mut G, path: &Path) -> Option<u64> {
+        const PATH_SCRATCH: usize = 256;
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.len() >= PATH_SCRATCH || bytes.contains(&0) {
+            return None;
+        }
+        let mut path_buffer = [0_u8; PATH_SCRATCH];
+        path_buffer[..bytes.len()].copy_from_slice(bytes);
+        let mut stack = guest.stack().await;
+        let path_address = stack.push(path_buffer).cast::<libc::c_char>();
+        let statptr = syscalls::StatPtr(stack.reserve());
+        let _guard = stack.commit().ok()?;
+        let lookup = crate::arch::fstatat_syscall(
+            syscalls::Fstatat::new()
+                .with_dirfd(libc::AT_FDCWD)
+                .with_path(PathPtr::from_ptr(
+                    path_address.as_raw() as *const libc::c_char
+                ))
+                .with_stat(Some(statptr))
+                .with_flags(syscalls::AtFlags::AT_SYMLINK_NOFOLLOW),
+        );
+        let result = self.record_or_replay(guest, lookup).await;
+        let stat = statptr.read(&guest.memory()).ok();
+        // No host metadata stays in guest memory.
+        let _ = guest
+            .memory()
+            .write_exact(statptr.0.cast(), &[0; std::mem::size_of::<libc::stat>()]);
+        result.ok()?;
+        Some(stat?.st_dev)
+    }
+
     /// The target Detcore shows for the namespace link spelled `path`, or
     /// `None` for a spelling that names no namespace link. The kinds Detcore
     /// records (user, UTS, IPC, PID, PID for children, cgroup, network;
@@ -992,7 +1065,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         let task = match subject {
             NamespaceLinkSubject::OwnProcess => self.own_detpid(guest),
             NamespaceLinkSubject::OwnThread => own_thread,
-            NamespaceLinkSubject::Task(number) => crate::types::DetTid::from_raw(number),
+            NamespaceLinkSubject::Task(number) => {
+                match self.namespace_link_task(guest, path, number).await {
+                    Some(task) => task,
+                    None => return Some(Err(Errno::ENOENT)),
+                }
+            }
         };
         // The calling thread's own links can differ from the container's
         // only once it, or a task it descends from, made or entered a

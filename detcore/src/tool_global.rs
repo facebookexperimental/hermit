@@ -6443,6 +6443,26 @@ impl GlobalState {
                 let sched = self.lock_rpc_scheduler(false).await;
                 R::NamespaceLinks(sched.thread_tree.namespace_links(task))
             }
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(nested-containers-X1c): PID-scoped procfs
+            // instances.
+            GlobalRequest::RecordProcfsInstance(mounter, device) => {
+                let mut sched = self.lock_rpc_scheduler(false).await;
+                sched
+                    .thread_tree
+                    .pid_namespaces
+                    .record_procfs_instance(device, mounter);
+                R::RecordProcfsInstance(())
+            }
+            GlobalRequest::ProcfsInstanceTask(device, pid) => {
+                let sched = self.lock_rpc_scheduler(false).await;
+                R::ProcfsInstanceTask(
+                    sched
+                        .thread_tree
+                        .pid_namespaces
+                        .resolve_in_procfs(device, pid),
+                )
+            }
             GlobalRequest::UtsAuthority(task) => {
                 let sched = self.lock_rpc_scheduler(false).await;
                 R::UtsAuthority(sched.thread_tree.uts_authority(task))
@@ -9239,9 +9259,10 @@ pub enum SignalScope {
 /// every backend (`UtsAuthority`, `UtsNames`, and `ProcfsKind::UtsName` in
 /// the procfs open file model). 70 adds the network namespace requests
 /// (`RequestNamespacePort`, `AddNamespaceUsedPort`, `OwnNetNamespace`) and
-/// `net_namespace` on the shared open-file model's open file description. 70
-/// is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 70;
+/// `net_namespace` on the shared open-file model's open file description. 71
+/// adds `RecordProcfsInstance` and `ProcfsInstanceTask`, the PID namespace a
+/// guest-mounted procfs instance numbers tasks in. 71 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 71;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10360,6 +10381,14 @@ pub enum GlobalRequest {
     /// (`scheduler::other_namespaces::OtherNamespaces::net_namespace_of`).
     /// Appended last.
     OwnNetNamespace,
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-X1c): PID-scoped procfs instances.
+    /// The given task mounted a procfs instance whose raw device number is
+    /// this (`PidNamespaces::record_procfs_instance`). Appended last.
+    RecordProcfsInstance(DetTid, u64),
+    /// The task the procfs instance on this raw device shows as this pid
+    /// (`PidNamespaces::resolve_in_procfs`). Appended last.
+    ProcfsInstanceTask(u64, i32),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10839,6 +10868,11 @@ pub enum GlobalResponse {
     /// The answer to `GlobalRequest::OwnNetNamespace`: `None` for the
     /// container's. Appended last.
     OwnNetNamespace(Option<crate::scheduler::other_namespaces::NetNamespace>),
+    /// The answer to `GlobalRequest::RecordProcfsInstance`. Appended last.
+    RecordProcfsInstance(()),
+    /// The answer to `GlobalRequest::ProcfsInstanceTask`: `None` when the
+    /// instance's namespace has no task with that pid. Appended last.
+    ProcfsInstanceTask(Option<DetTid>),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -11765,6 +11799,46 @@ where
         GlobalResponse::UtsNames(hostname, domainname) => Some((hostname, domainname)),
         GlobalResponse::ThreadExited => None,
         other => panic!("unexpected response to UtsNames: {other:?}"),
+    }
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-X1c): PID-scoped procfs instances.
+/// The calling thread mounted a procfs instance on raw device `device`
+/// (`GlobalRequest::RecordProcfsInstance`).
+pub(crate) async fn record_procfs_instance<G, T>(guest: &mut G, device: u64)
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let mounter = guest.thread_state().dettid;
+    match send_and_update_time(guest, GlobalRequest::RecordProcfsInstance(mounter, device))
+        .await
+        .1
+    {
+        GlobalResponse::RecordProcfsInstance(()) | GlobalResponse::ThreadExited => {}
+        other => panic!("unexpected response to RecordProcfsInstance: {other:?}"),
+    }
+}
+
+/// The task the procfs instance on raw device `device` shows as `pid`
+/// (`GlobalRequest::ProcfsInstanceTask`), or `None`.
+pub(crate) async fn procfs_instance_task<G, T>(
+    guest: &mut G,
+    device: u64,
+    pid: i32,
+) -> Option<DetTid>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::ProcfsInstanceTask(device, pid))
+        .await
+        .1
+    {
+        GlobalResponse::ProcfsInstanceTask(task) => task,
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to ProcfsInstanceTask: {other:?}"),
     }
 }
 

@@ -83,6 +83,12 @@ pub struct PidNamespaces {
     /// task names, or its own pid, cannot be translated: the call is refused
     /// by name.
     untranslatable: BTreeMap<DetTid, String>,
+    /// The PID namespace of each procfs instance a guest task in a nested
+    /// namespace mounted, by the instance's raw device number
+    /// ([`Self::record_procfs_instance`]). Every other instance (the
+    /// container's own `/proc`, or one mounted in the container's namespace)
+    /// numbers tasks by their DetTids.
+    procfs_instances: BTreeMap<u64, PidNamespace>,
 }
 
 /// What a pid named by a guest in a nested namespace names.
@@ -227,6 +233,32 @@ impl PidNamespaces {
             .collect()
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-X1c): which PID namespace a guest's
+    // procfs instance numbers its tasks in.
+    /// `mounter` mounted a procfs instance whose raw device number is
+    /// `device`. Linux gives the instance the PID namespace its mounter is
+    /// active in (`proc_fill_super` keeps `task_active_pid_ns(current)`,
+    /// fs/proc/root.c), and every pid the instance shows (its directory
+    /// names, `self`, `thread-self`, the pid fields of the files it holds) is
+    /// a pid in that namespace, whoever reads it. A later instance on the
+    /// same device (the old one unmounted and its device number reused)
+    /// replaces it.
+    pub fn record_procfs_instance(&mut self, device: u64, mounter: DetTid) {
+        self.procfs_instances
+            .insert(device, self.namespace_of(mounter));
+    }
+
+    /// The task the procfs instance on raw device `device` shows as `pid`:
+    /// resolved in the namespace the instance was mounted in
+    /// ([`Self::record_procfs_instance`]), or as a DetTid for an instance
+    /// not recorded (the container's `/proc`, or one mounted in the
+    /// container's namespace); `None` when that namespace has no task with
+    /// that pid. `pid` must be positive.
+    pub fn resolve_in_procfs(&self, device: u64, pid: i32) -> Option<DetTid> {
+        self.resolve(self.procfs_instances.get(&device).copied().flatten(), pid)
+    }
+
     /// The task a guest in `namespace` names by `pid`, or `None` when no task
     /// of that namespace has that pid (Linux answers ESRCH). `pid` must be
     /// positive.
@@ -301,6 +333,32 @@ mod tests {
         assert_eq!(ns.resolve(Some(t(4)), 9), None);
         assert_eq!(ns.resolve(Some(t(6)), 3), None);
         assert_eq!(ns.resolve(None, 3), Some(t(3)));
+    }
+
+    /// A procfs instance numbers tasks in the namespace its mounter was
+    /// active in, whoever reads it: one mounted by the grandchild
+    /// namespace's init (6) shows it as 1 and its child 7 as 2, one mounted
+    /// by the outer init (4) shows 7 as 4, and an instance not recorded (the
+    /// container's `/proc`) shows DetTids. A number with no task in the
+    /// instance's namespace names nothing.
+    #[test]
+    fn a_procfs_instance_numbers_tasks_in_its_mounters_namespace() {
+        let mut ns = family();
+        ns.record_procfs_instance(14, t(7));
+        ns.record_procfs_instance(15, t(5));
+        assert_eq!(ns.resolve_in_procfs(14, 1), Some(t(6)));
+        assert_eq!(ns.resolve_in_procfs(14, 2), Some(t(7)));
+        assert_eq!(ns.resolve_in_procfs(14, 3), None);
+        assert_eq!(ns.resolve_in_procfs(15, 4), Some(t(7)));
+        assert_eq!(ns.resolve_in_procfs(15, 1), Some(t(4)));
+        assert_eq!(ns.resolve_in_procfs(8, 1), Some(t(1)));
+        assert_eq!(ns.resolve_in_procfs(8, 7), Some(t(7)));
+        // A container task's mount is the container's numbering.
+        ns.record_procfs_instance(16, t(2));
+        assert_eq!(ns.resolve_in_procfs(16, 5), Some(t(5)));
+        // A later instance on a reused device replaces the earlier one.
+        ns.record_procfs_instance(14, t(4));
+        assert_eq!(ns.resolve_in_procfs(14, 1), Some(t(4)));
     }
 
     #[test]

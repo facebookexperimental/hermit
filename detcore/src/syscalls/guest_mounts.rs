@@ -166,6 +166,16 @@ fn le_u32(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
 }
 
+/// Whether `op` mounts a new procfs instance: `mount(2)` of type `proc`, not
+/// a bind, move or remount of an existing one.
+fn is_new_procfs(op: &MountOp) -> bool {
+    matches!(op, MountOp::Mount { fstype: Some(fstype), flags, .. }
+        if fstype.as_slice() == b"proc"
+            && flags
+                & (linux_ns_model::MS_BIND | linux_ns_model::MS_MOVE | linux_ns_model::MS_REMOUNT)
+                == 0)
+}
+
 fn le_u64(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
 }
@@ -875,10 +885,63 @@ impl<T: RecordOrReplay> Detcore<T> {
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                     crate::tool_global::mark_pivoted_root(guest).await;
                 }
+                if result.is_ok() && is_new_procfs(op) && guest.thread_state().nested_pid_namespace
+                {
+                    self.record_procfs_instance(guest, scratch, call).await;
+                }
                 Transition::Guest(result.map_err(|errno| Errno::new(errno).into()))
             }
             MountReply::Diverged { detail } => Transition::Diverged("commit", detail),
             other => Transition::Diverged("commit", format!("{other:?}")),
+        }
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-X1c): a procfs instance a task in a
+    // nested PID namespace mounted, recorded with that namespace.
+    /// The calling thread, in a nested PID namespace, has just mounted a new
+    /// procfs instance with `call`: record the instance's raw device number
+    /// with the thread's namespace, in which the instance numbers every task
+    /// (`PidNamespaces::record_procfs_instance`). The device is read from
+    /// the mount's root, the call's own target as the guest spelled it,
+    /// which the new mount now covers. A target that cannot be read leaves
+    /// the instance unrecorded, numbered as the container's, and says so.
+    async fn record_procfs_instance<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        call: Syscall,
+    ) {
+        let (_, args) = call.into_parts();
+        let read = guest
+            .inject_with_retry(raw(
+                Sysno::statx,
+                [
+                    libc::AT_FDCWD as usize,
+                    args.arg1,
+                    0,
+                    STATX_TYPE as usize,
+                    scratch.at(STATX_OFFSET),
+                    0,
+                ],
+            ))
+            .await;
+        let mut stx = [0_u8; 256];
+        let read = read.and_then(|_| {
+            guest
+                .memory()
+                .read_exact(scratch.addr(STATX_OFFSET), &mut stx)
+                .map_err(|_| Errno::EFAULT)
+        });
+        match read {
+            Ok(()) => {
+                let device = libc::makedev(le_u32(&stx, 136), le_u32(&stx, 140));
+                crate::tool_global::record_procfs_instance(guest, device).await;
+            }
+            Err(errno) => tracing::warn!(
+                "[mounts] the root of a procfs instance mounted in a nested PID namespace \
+                 could not be read ({errno}): it numbers tasks as the container's /proc does"
+            ),
         }
     }
 
