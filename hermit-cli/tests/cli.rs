@@ -79321,7 +79321,9 @@ fn assert_discard_at_send_rows_on(backend: Option<&str>, rows: &[(&str, &str, Op
 /// readmission was host-timed (https://github.com/rrnewton/hermit/issues/4359);
 /// a blocking signalfd read now waits in Detcore's turns and is never
 /// readmitted, and an external futex wait is the guest-internal call that
-/// Hermit still runs outside the schedule. A race probe makes the
+/// Hermit still runs outside the schedule. `signalfd-inread`'s own result
+/// stays covered: `a_signal_discarded_by_its_named_task_or_namespace_init_reaches_no_take`
+/// requires its native line under `--strict`. A race probe makes the
 /// scheduler miss a finished call at half its checks, an order host timing
 /// alone can produce (docs/RACE_PROBES.md), and each run draws its own probe
 /// seed. The recording must store its readmissions, and every replay must
@@ -79597,6 +79599,13 @@ fn a_perturbed_replay_exits_with_the_desync_error_line() {
     assert!(errors[0].contains(" observed="), "{log}");
 }
 
+/// The readmission comes from the guest's FUTEX_WAIT under
+/// `--debug-futex-mode=external` (`inwait-futex`). Until d59c9ef0 it came
+/// from the signalfd read of `signalfd-inread`; a blocking signalfd read now
+/// waits in Detcore's turns and is never readmitted, so this subject became
+/// unreachable through signalfd. `signalfd-inread`'s own result stays
+/// covered: `a_signal_discarded_by_its_named_task_or_namespace_init_reaches_no_take`
+/// requires its native line under `--strict`.
 #[test]
 fn a_schedule_replay_that_leaves_its_readmissions_ends_there_strict_by_default() {
     let _guard = hermit_run_guard();
@@ -79693,6 +79702,14 @@ fn a_schedule_replay_that_leaves_its_readmissions_ends_there_strict_by_default()
 /// format 3 without its background starts, as main's schedule replays
 /// re-record, keeps its readmissions: followed as recorded, it succeeds with
 /// no departure, and edited the same way it is left and ends the run.
+///
+/// The readmission comes from the guest's FUTEX_WAIT under
+/// `--debug-futex-mode=external` (`inwait-futex`). Until d59c9ef0 it came
+/// from the signalfd read of `signalfd-inread`; a blocking signalfd read now
+/// waits in Detcore's turns and is never readmitted, so this subject became
+/// unreachable through signalfd. `signalfd-inread`'s own result stays
+/// covered: `a_signal_discarded_by_its_named_task_or_namespace_init_reaches_no_take`
+/// requires its native line under `--strict`.
 #[test]
 fn a_preemption_replay_that_leaves_its_readmissions_is_marked_or_ends_strict_by_default() {
     let _guard = hermit_run_guard();
