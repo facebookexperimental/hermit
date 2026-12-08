@@ -151,6 +151,19 @@ impl UserNamespaces {
         self.chain(process).last().copied()
     }
 
+    /// The chain of namespaces `process` lives in, outermost first (empty:
+    /// the container's).
+    pub fn chain_of(&self, process: DetPid) -> Vec<u64> {
+        self.chain(process).to_vec()
+    }
+
+    /// Whether the creator of the namespace numbered `namespace` may have had
+    /// an effective user ID other than every guest task's real one
+    /// ([`Self::note_owner_may_differ`]).
+    pub fn owner_may_differ(&self, namespace: u64) -> bool {
+        self.owners_may_differ.contains(&namespace)
+    }
+
     fn chain(&self, process: DetPid) -> &[u64] {
         self.chains.get(&process).map_or(&[], Vec::as_slice)
     }

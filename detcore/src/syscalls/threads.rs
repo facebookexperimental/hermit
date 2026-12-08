@@ -2517,6 +2517,20 @@ impl<T: RecordOrReplay> Detcore<T> {
                 clone_family.child_tid(&guest.memory()),
             ),
         };
+        // A new UTS namespace, which Detcore keeps itself (the bit is cleared
+        // from the call it performs), needs CAP_SYS_ADMIN over the child's
+        // user namespace (`copy_namespaces`): checked here where no other
+        // namespace bit of the call has the kernel check it, and granted with
+        // CLONE_NEWUSER, whose new user namespace holds every capability.
+        if flags.contains(CloneFlags::CLONE_NEWUTS)
+            && flags.bits()
+                & (super::unshare_namespaces::KERNEL_CHECKED_NAMESPACE_FLAGS
+                    | libc::CLONE_NEWUSER as u64)
+                == 0
+        {
+            let sysno = Syscall::from(clone_family).number();
+            self.require_cap_sys_admin(guest, sysno).await?;
+        }
         let ctid = child_tid_clear_address(flags, child_tid);
         // Without sequentialized threads a sibling can run while this call
         // does, and rewrite the clone's arguments after they are read here or
@@ -2559,6 +2573,31 @@ impl<T: RecordOrReplay> Detcore<T> {
         let clone_plan = self
             .plan_clone_id(guest, &Syscall::from(clone_family))
             .await?;
+        // A chosen-ID plan issues its own staged call, which keeps the guest's
+        // flags: a new UTS namespace, which Detcore must keep from the kernel,
+        // is refused by name there.
+        if flags.contains(CloneFlags::CLONE_NEWUTS)
+            && !matches!(
+                clone_plan,
+                super::chosen_ids::ClonePlan::Kernel
+                    | super::chosen_ids::ClonePlan::GuestChosen
+                    | super::chosen_ids::ClonePlan::KernelRefuses
+                    | super::chosen_ids::ClonePlan::KernelRefusesUntraced
+            )
+        {
+            let call = Syscall::from(clone_family);
+            let reason = format!(
+                "{} with CLONE_NEWUTS while Detcore chooses the task IDs: Detcore keeps UTS namespaces itself and its chosen-ID call cannot leave the flag out (named refusal; with --allow-unsupported-syscalls the guest receives EPERM)",
+                call.number()
+            );
+            crate::syscalls::helpers::report_refusal_reason(
+                self.cfg.panic_on_unsupported_syscalls,
+                &format!("[dtid {}] {reason}", guest.thread_state().dettid),
+            );
+            return self
+                .refuse_unserviceable_operation_because(guest, call.number(), Errno::EPERM, &reason)
+                .await;
+        }
 
         let ts = guest.thread_state_mut();
         assert_eq!(ts.clone_flags, None);
@@ -10222,14 +10261,18 @@ async fn inject_traced_clone<T: RecordOrReplay, G: Guest<Detcore<T>>>(
     flags: CloneFlags,
 ) -> CloneInjection {
     use syscalls::family::CloneFamily;
-    if !flags.contains(CloneFlags::CLONE_UNTRACED) {
+    if !flags.intersects(CLEARED_CLONE_FLAGS) {
         return CloneInjection::Ran(
             crate::reserved_input::inject_original_clone(guest, Syscall::from(clone_family)).await,
         );
     }
     match clone_family {
         CloneFamily::Clone(clone) => {
-            let traced = clone.with_flags(clone.flags() - nix::sched::CloneFlags::CLONE_UNTRACED);
+            let traced = clone.with_flags(
+                clone.flags()
+                    - nix::sched::CloneFlags::CLONE_UNTRACED
+                    - nix::sched::CloneFlags::CLONE_NEWUTS,
+            );
             CloneInjection::Ran(
                 crate::reserved_input::inject_original_clone(guest, Syscall::Clone(traced)).await,
             )
@@ -10242,9 +10285,16 @@ async fn inject_traced_clone<T: RecordOrReplay, G: Guest<Detcore<T>>>(
     }
 }
 
+/// The clone flags Detcore clears from the call it performs: `CLONE_UNTRACED`,
+/// since a tracing backend must follow the child, and `CLONE_NEWUTS`, since
+/// Detcore keeps the child's new UTS namespace itself, on every backend
+/// (`syscalls::unshare_namespaces`; the clone turn records it from the
+/// guest's own flags).
+const CLEARED_CLONE_FLAGS: CloneFlags = CloneFlags::CLONE_UNTRACED.union(CloneFlags::CLONE_NEWUTS);
+
 /// [`inject_traced_clone`] of a `clone3` call, whose flags are in the guest's
 /// `struct clone_args`. That struct is left as it is: a copy without
-/// `CLONE_UNTRACED` is staged in the guest stack scratch, with the bytes under
+/// [`CLEARED_CLONE_FLAGS`] is staged in the guest stack scratch, with the bytes under
 /// it saved and put back after the call, as Detcore stages a pre-call lookup
 /// buffer there. On ptrace that is below the red zone; a child that does not
 /// share the caller's memory keeps the copy there, below its stack pointer,
@@ -10295,7 +10345,7 @@ async fn inject_traced_clone3<T: RecordOrReplay, G: Guest<Detcore<T>>>(
     let field = |copy: &[u8], offset: usize| {
         u64::from_ne_bytes(copy[offset..offset + 8].try_into().unwrap())
     };
-    let traced = field(&copy, 0) & !CloneFlags::CLONE_UNTRACED.bits();
+    let traced = field(&copy, 0) & !CLEARED_CLONE_FLAGS.bits();
     copy[..8].copy_from_slice(&traced.to_ne_bytes());
 
     // `GuestStack` starts its allocations 128 bytes below the stack pointer.

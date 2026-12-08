@@ -500,6 +500,11 @@ mod tests {
         // encodes both by position, so a build at 67 and this one refuse each
         // other. after(67); digest computed at this head.
         (68, "8a6c8fb723ef845a", "878bf500cb907b38"),
+        // GlobalRequest::UtsAuthority and UtsNames and their responses, and
+        // ProcfsKind::UtsName in the procfs open file model: the UTS
+        // namespace Detcore keeps on every backend, so a build at 68 and this
+        // one refuse each other. after(68); digest computed at this head.
+        (69, "750f6de29d923852", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

@@ -11437,6 +11437,19 @@ impl<T: RecordOrReplay> Detcore<T> {
             std::path::Path::new("/dev/ptmx"),
             std::path::Path::new("/dev/pts/ptmx"),
         ]);
+        // `/proc/sys/kernel/hostname` and `domainname` show the reader's UTS
+        // namespace's names from Detcore's record, which keeps the UTS
+        // namespace on every backend (`syscalls::unshare_namespaces`).
+        let uts_name = match guest
+            .thread_state()
+            .with_detfd(call.fd(), |detfd| detfd.procfs_uts_name_kind())?
+        {
+            Some(domain) => {
+                let (hostname, domainname) = self.own_uts_names(guest).await;
+                Some(if domain { domainname } else { hostname })
+            }
+            None => None,
+        };
         let target_fd = guest
             .thread_state()
             .with_detfd(call.fd(), |detfd| detfd.procfs_target_fd())?;
@@ -12006,6 +12019,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     virtual_pty_count,
                     fdinfo_identity,
                     random_uuid,
+                    uts_name: uts_name.clone(),
                     virtual_cpuinfo: virtual_cpuinfo.clone(),
                     virtual_arch_status: virtual_arch_status.clone(),
                     machine: machine.clone(),
