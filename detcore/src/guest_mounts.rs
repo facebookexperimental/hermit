@@ -1568,6 +1568,17 @@ impl GuestMountState {
         let root_visible = self.model.path_visible(&caller.root).unwrap_or_default();
         let absolute = |fact: &Result<WireFact, i32>| -> Option<Vec<u8>> {
             let fact = fact.as_ref().ok()?;
+            // An operand at a mount root carries no kernel path (`identify`
+            // names it "/"; the mount alone identifies it): it lies where
+            // the model holds that mount. Taken as the caller's root, a
+            // recursive bind of `/sys` would find no originals for the copies
+            // of its hidden submounts, and show them.
+            if fact.is_mount_root {
+                return self
+                    .model
+                    .mount_by_kernel(fact.kernel_mount_id)
+                    .and_then(|mount| self.model.visible_path(mount));
+            }
             let rel = below(&fact.path, b"/")?;
             let joined = nsm_join(&root_visible, &rel);
             Some(joined)
@@ -1861,6 +1872,7 @@ impl GuestMountState {
         let listing = self.model.render_mounts(ns, &viewer_root);
         let listing_lines: Vec<&[u8]> = listing.split_inclusive(|b| *b == b'\n').collect();
         let mut out = Vec::new();
+        let mut peer_groups = BTreeMap::new();
         for (index, line) in info.split_inclusive(|b| *b == b'\n').enumerate() {
             let mut fields = line.splitn(4, |b| *b == b' ');
             let id = fields
@@ -1914,10 +1926,45 @@ impl GuestMountState {
             out.push(b' ');
             out.extend_from_slice(&self.presented_mount_point(point));
             out.push(b' ');
-            out.extend_from_slice(tail);
+            out.extend_from_slice(&renumber_peer_groups(tail, &mut peer_groups));
         }
         Some(out)
     }
+}
+
+/// `tail` (a mountinfo line after its mount point) with each peer-group
+/// number in its optional fields (`shared:`, `master:`, `propagate_from:`)
+/// replaced by that group's number among the groups the guest is shown, in
+/// order of first appearance. The model draws group numbers for hidden host
+/// mounts too, so its own numbers depend on the host. The static view
+/// renumbers the same way (`procfs`).
+fn renumber_peer_groups(tail: &[u8], groups: &mut BTreeMap<u64, u64>) -> Vec<u8> {
+    const TAGS: [&[u8]; 3] = [b"shared:", b"master:", b"propagate_from:"];
+    let mut out = Vec::with_capacity(tail.len());
+    // The optional fields lie between the mount options (token 0) and the
+    // `-` separator.
+    let mut optional = true;
+    for (index, token) in tail.split(|b| *b == b' ').enumerate() {
+        if index > 0 {
+            out.push(b' ');
+        }
+        if optional && index > 0 {
+            if token == b"-" {
+                optional = false;
+            } else if let Some((tag, number)) = TAGS.iter().find_map(|tag| {
+                let number = token.strip_prefix(*tag)?;
+                Some((*tag, std::str::from_utf8(number).ok()?.parse::<u64>().ok()?))
+            }) {
+                let next = groups.len() as u64 + 1;
+                let shown = *groups.entry(number).or_insert(next);
+                out.extend_from_slice(tag);
+                out.extend_from_slice(shown.to_string().as_bytes());
+                continue;
+            }
+        }
+        out.extend_from_slice(token);
+    }
+    out
 }
 
 fn nsm_join(base: &[u8], rel: &[u8]) -> Vec<u8> {
@@ -2038,6 +2085,160 @@ mod tests {
         assert!(!text.contains("/dev/host"), "{text}");
     }
 
+    /// A static view that shows the mounts of `classics`.
+    fn shown_view(classics: &[u64]) -> StaticView {
+        let mut shown = BTreeMap::new();
+        for classic in classics {
+            shown.insert(
+                *classic,
+                ShownRow {
+                    root: b"/".to_vec(),
+                    fstype: b"btrfs".to_vec(),
+                    source: b"none".to_vec(),
+                    super_options: b"rw".to_vec(),
+                },
+            );
+        }
+        StaticView {
+            shown: Some(shown),
+            device_rewrites: BTreeMap::new(),
+            mountpoint_rewrites: Vec::new(),
+        }
+    }
+
+    /// The model draws peer-group numbers for hidden host mounts too; the
+    /// guest's mountinfo numbers only the groups it is shown, from 1, so a
+    /// hidden shared host mount does not shift them.
+    #[test]
+    fn peer_groups_are_numbered_among_the_shown_mounts() {
+        let shared = |mut m: KernelMount, group: u64| {
+            m.propagation = MS_SHARED;
+            m.peer_group = group;
+            m
+        };
+        let table = KernelTable {
+            ns_id: 77,
+            mounts: vec![
+                km(100, 99, 10, "/", 1),
+                shared(km(101, 100, 12, "/hidden", 2), 5),
+                shared(km(102, 100, 11, "/shown", 3), 7),
+            ],
+        };
+        let view = shown_view(&[10, 11]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let task = DetTid::from_raw(3);
+        let mut state = GuestMountState::default();
+        assert_eq!(
+            state.handle(
+                task,
+                MountRpc::Seed { table, now: (0, 0) },
+                &mut Pool(0),
+                &mut Devs(0),
+                &view,
+                &presentation,
+            ),
+            MountReply::Seeded
+        );
+        let text = String::from_utf8(state.render(task, false).expect("rendered")).unwrap();
+        let shown = text
+            .lines()
+            .find(|line| line.contains(" /shown "))
+            .expect("the shown mount");
+        assert!(shown.contains(" shared:1 "), "{text}");
+        assert!(!text.contains("/hidden"), "{text}");
+    }
+
+    /// A recursive bind whose source is a mount root (`mount --rbind /sys
+    /// /mnt/sys`): the copy of a hidden submount stays hidden, and only the
+    /// copy of the source is shown and counted.
+    #[test]
+    fn a_recursive_bind_of_a_mount_root_keeps_hidden_submounts_hidden() {
+        let mut sys = km(101, 100, 11, "/sys", 2);
+        sys.fs_type = b"sysfs".to_vec();
+        let mut security = km(102, 101, 12, "/sys/kernel/security", 3);
+        security.fs_type = b"securityfs".to_vec();
+        let before = vec![km(100, 99, 10, "/", 1), sys.clone(), security.clone()];
+        let view = shown_view(&[10, 11]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let task = DetTid::from_raw(3);
+        let mut state = GuestMountState::default();
+        assert_eq!(
+            state.handle(
+                task,
+                MountRpc::Seed {
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: before.clone(),
+                    },
+                    now: (0, 0)
+                },
+                &mut Pool(0),
+                &mut Devs(0),
+                &view,
+                &presentation,
+            ),
+            MountReply::Seeded
+        );
+        let op = MountOp::Mount {
+            source: Some(b"/sys".to_vec()),
+            target: b"/mnt/sys".to_vec(),
+            fstype: None,
+            flags: nsm::MS_BIND | nsm::MS_REC,
+            data: None,
+        };
+        let facts = vec![
+            Ok(WireFact {
+                kernel_mount_id: 101,
+                path: b"/".to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: true,
+                final_is_symlink: false,
+            }),
+            Ok(WireFact {
+                kernel_mount_id: 100,
+                path: b"/mnt/sys".to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: false,
+                final_is_symlink: false,
+            }),
+        ];
+        let mut sys_copy = km(103, 100, 13, "/mnt/sys", 2);
+        sys_copy.fs_type = b"sysfs".to_vec();
+        let mut security_copy = km(104, 103, 14, "/mnt/sys/kernel/security", 3);
+        security_copy.fs_type = b"securityfs".to_vec();
+        let mut after = before;
+        after.extend([sys_copy, security_copy]);
+        let reply = state.handle(
+            task,
+            MountRpc::Commit {
+                op,
+                facts,
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: KernelTable {
+                        ns_id: 77,
+                        mounts: after,
+                    },
+                },
+                now: (0, 0),
+            },
+            &mut Pool(100),
+            &mut Devs(100),
+            &view,
+            &presentation,
+        );
+        match reply {
+            MountReply::Committed {
+                result: Ok(0),
+                summary,
+            } => assert!(summary.contains("created 1 shown"), "{summary}"),
+            other => panic!("expected a commit, got {other:?}"),
+        }
+        let text = String::from_utf8(state.render(task, false).expect("rendered")).unwrap();
+        assert!(text.contains(" /mnt/sys "), "{text}");
+        assert!(!text.contains("security"), "{text}");
+    }
+
     /// A caller whose root `chroot` moved is listed from its namespace's
     /// root mount, and its reading, whose mount points `statmount` names
     /// from the caller's root (none for a mount outside it), is checked as
@@ -2063,7 +2264,7 @@ mod tests {
         };
         let presentation = DetPresentation { memory: 1 << 30 };
         let task = DetTid::from_raw(3);
-        let mut handle = |state: &mut GuestMountState, rpc: MountRpc| {
+        let handle = |state: &mut GuestMountState, rpc: MountRpc| {
             state.handle(task, rpc, &mut Pool(0), &mut Devs(0), &view, &presentation)
         };
         let jail = WireFact {
