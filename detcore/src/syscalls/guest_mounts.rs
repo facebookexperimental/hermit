@@ -117,7 +117,43 @@ impl Scratch {
 
 /// Why the performer could not do its part: a failure of Detcore's own
 /// injected calls, never a guest result.
-struct PerformerFailure(String);
+enum PerformerFailure {
+    /// The Linux provider beneath the backend answered `ENOSYS`: it does not
+    /// implement this call (on KVM, LinuxEmu answers that for the mount
+    /// family). Refused by name, never passed to the guest as Linux's
+    /// answer and never called a divergence.
+    Unimplemented(&'static str),
+    /// Any other failure of Detcore's own injected calls.
+    Other(String),
+}
+
+/// The failure of injected call `call`: unimplemented on `ENOSYS`, else
+/// described by `what`.
+fn failed(call: &'static str, what: &str, errno: Errno) -> PerformerFailure {
+    if errno == Errno::ENOSYS {
+        PerformerFailure::Unimplemented(call)
+    } else {
+        PerformerFailure::Other(format!("{what}: {errno}"))
+    }
+}
+
+impl PerformerFailure {
+    /// Before anything is performed: a refusal by name.
+    fn before_perform(self) -> Transition {
+        match self {
+            Self::Unimplemented(call) => Transition::ProviderUnsupported(call),
+            Self::Other(detail) => Transition::Refused(detail),
+        }
+    }
+
+    /// After the call was performed: the run stops by name.
+    fn after_perform(self, what: &'static str) -> Transition {
+        match self {
+            Self::Unimplemented(call) => Transition::ProviderUnsupported(call),
+            Self::Other(detail) => Transition::Diverged(what, detail),
+        }
+    }
+}
 
 fn raw(sysno: Sysno, args: [usize; 6]) -> Syscall {
     Syscall::from_raw(
@@ -162,7 +198,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 ],
             ))
             .await
-            .map_err(|errno| PerformerFailure(format!("mapping the performer's scratch: {errno}")))?;
+            .map_err(|errno| failed("mmap", "mapping the performer's scratch", errno))?;
         Ok(Scratch {
             base: mapped as usize,
         })
@@ -194,7 +230,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             guest
                 .memory()
                 .write_exact(scratch.addr_mut(REQ_OFFSET), &req)
-                .map_err(|e| PerformerFailure(format!("staging listmount: {e}")))?;
+                .map_err(|e| PerformerFailure::Other(format!("staging listmount: {e}")))?;
             let n = guest
                 .inject_with_retry(raw(
                     Sysno::listmount,
@@ -208,13 +244,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                     ],
                 ))
                 .await
-                .map_err(|e| PerformerFailure(format!("listmount: {e}")))?
+                .map_err(|e| failed("listmount", "listmount", e))?
                 as usize;
             let mut bytes = vec![0_u8; n * 8];
             guest
                 .memory()
                 .read_exact(scratch.addr(IDS_OFFSET), &mut bytes)
-                .map_err(|e| PerformerFailure(format!("reading listmount's answer: {e}")))?;
+                .map_err(|e| PerformerFailure::Other(format!("reading listmount's answer: {e}")))?;
             ids.extend(bytes.chunks_exact(8).map(|c| le_u64(c, 0)));
             if n < IDS_CAPACITY {
                 break;
@@ -231,7 +267,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             guest
                 .memory()
                 .write_exact(scratch.addr_mut(REQ_OFFSET), &req)
-                .map_err(|e| PerformerFailure(format!("staging statmount: {e}")))?;
+                .map_err(|e| PerformerFailure::Other(format!("staging statmount: {e}")))?;
             guest
                 .inject_with_retry(raw(
                     Sysno::statmount,
@@ -245,18 +281,18 @@ impl<T: RecordOrReplay> Detcore<T> {
                     ],
                 ))
                 .await
-                .map_err(|e| PerformerFailure(format!("statmount of a listed mount: {e}")))?;
+                .map_err(|e| failed("statmount", "statmount of a listed mount", e))?;
             let mut head = [0_u8; 4];
             guest
                 .memory()
                 .read_exact(scratch.addr(STATMOUNT_OFFSET), &mut head)
-                .map_err(|e| PerformerFailure(format!("reading statmount's answer: {e}")))?;
+                .map_err(|e| PerformerFailure::Other(format!("reading statmount's answer: {e}")))?;
             let size = (u32::from_le_bytes(head) as usize).clamp(STATMOUNT_HEADER, STATMOUNT_LEN);
             let mut buf = vec![0_u8; size];
             guest
                 .memory()
                 .read_exact(scratch.addr(STATMOUNT_OFFSET), &mut buf)
-                .map_err(|e| PerformerFailure(format!("reading statmount's answer: {e}")))?;
+                .map_err(|e| PerformerFailure::Other(format!("reading statmount's answer: {e}")))?;
             let mask = le_u64(&buf, 8);
             let strings = &buf[STATMOUNT_HEADER..];
             let string = |bit: u64, at: usize| {
@@ -290,7 +326,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             });
         }
         if ns_id == 0 {
-            return Err(PerformerFailure(
+            return Err(PerformerFailure::Other(
                 "statmount reported no mount namespace ID".to_owned(),
             ));
         }
@@ -335,16 +371,16 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest
             .memory()
             .write_exact(scratch.addr_mut(REQ_OFFSET), &req)
-            .map_err(|e| PerformerFailure(format!("staging listmount: {e}")))?;
+            .map_err(|e| PerformerFailure::Other(format!("staging listmount: {e}")))?;
         let n = guest
             .inject_with_retry(raw(
                 Sysno::listmount,
                 [scratch.at(REQ_OFFSET), scratch.at(IDS_OFFSET), 1, 0, 0, 0],
             ))
             .await
-            .map_err(|e| PerformerFailure(format!("listmount: {e}")))?;
+            .map_err(|e| failed("listmount", "listmount", e))?;
         if n != 1 {
-            return Err(PerformerFailure(
+            return Err(PerformerFailure::Other(
                 "listmount listed no mount in the caller's namespace".to_owned(),
             ));
         }
@@ -352,13 +388,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest
             .memory()
             .read_exact(scratch.addr(IDS_OFFSET), &mut first)
-            .map_err(|e| PerformerFailure(format!("reading listmount's answer: {e}")))?;
+            .map_err(|e| PerformerFailure::Other(format!("reading listmount's answer: {e}")))?;
         req[8..16].copy_from_slice(&first);
         req[16..24].copy_from_slice(&STATMOUNT_MNT_NS_ID.to_le_bytes());
         guest
             .memory()
             .write_exact(scratch.addr_mut(REQ_OFFSET), &req)
-            .map_err(|e| PerformerFailure(format!("staging statmount: {e}")))?;
+            .map_err(|e| PerformerFailure::Other(format!("staging statmount: {e}")))?;
         guest
             .inject_with_retry(raw(
                 Sysno::statmount,
@@ -372,12 +408,12 @@ impl<T: RecordOrReplay> Detcore<T> {
                 ],
             ))
             .await
-            .map_err(|e| PerformerFailure(format!("statmount: {e}")))?;
+            .map_err(|e| failed("statmount", "statmount", e))?;
         let mut buf = [0_u8; 120];
         guest
             .memory()
             .read_exact(scratch.addr(STATMOUNT_OFFSET), &mut buf)
-            .map_err(|e| PerformerFailure(format!("reading statmount's answer: {e}")))?;
+            .map_err(|e| PerformerFailure::Other(format!("reading statmount's answer: {e}")))?;
         Ok(le_u64(&buf, 112))
     }
 
@@ -407,17 +443,18 @@ impl<T: RecordOrReplay> Detcore<T> {
             .await
         {
             Ok(_) => {}
+            Err(Errno::ENOSYS) => return Err(PerformerFailure::Unimplemented("statx")),
             Err(errno) => return Ok(Err(errno)),
         }
         let mut stx = [0_u8; 256];
         guest
             .memory()
             .read_exact(scratch.addr(STATX_OFFSET), &mut stx)
-            .map_err(|e| PerformerFailure(format!("reading statx's answer: {e}")))?;
+            .map_err(|e| PerformerFailure::Other(format!("reading statx's answer: {e}")))?;
         let returned = le_u32(&stx, 0);
         if returned & STATX_MNT_ID_UNIQUE == 0 {
-            return Err(PerformerFailure(
-                "the kernel beneath reports no unique mount ID in statx".to_owned(),
+            return Err(PerformerFailure::Unimplemented(
+                "statx with STATX_MNT_ID_UNIQUE",
             ));
         }
         let attributes = le_u64(&stx, 8);
@@ -471,6 +508,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             .await
         {
             Ok(fd) => fd as usize,
+            Err(Errno::ENOSYS) => return Err(PerformerFailure::Unimplemented("openat")),
             Err(errno) => return Ok(Err(errno)),
         };
         let result = if file_type == WireFileType::Directory {
@@ -493,7 +531,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest
             .memory()
             .write_exact(scratch.addr_mut(NAME_OFFSET), b".\0")
-            .map_err(|e| PerformerFailure(format!("staging a path: {e}")))?;
+            .map_err(|e| PerformerFailure::Other(format!("staging a path: {e}")))?;
         let saved = guest
             .inject_with_retry(raw(
                 Sysno::openat,
@@ -507,26 +545,26 @@ impl<T: RecordOrReplay> Detcore<T> {
                 ],
             ))
             .await
-            .map_err(|e| PerformerFailure(format!("saving the working directory: {e}")))?
+            .map_err(|e| failed("openat", "saving the working directory", e))?
             as usize;
         let walked = async {
             guest
                 .inject_with_retry(raw(Sysno::fchdir, [fd, 0, 0, 0, 0, 0]))
                 .await
-                .map_err(|e| format!("fchdir to an operand: {e}"))?;
+                .map_err(|e| failed("fchdir", "fchdir to an operand", e))?;
             let n = guest
                 .inject_with_retry(raw(
                     Sysno::getcwd,
                     [scratch.at(PATH_OFFSET), PATH_LEN, 0, 0, 0, 0],
                 ))
                 .await
-                .map_err(|e| format!("getcwd of an operand: {e}"))? as usize;
+                .map_err(|e| failed("getcwd", "getcwd of an operand", e))? as usize;
             let mut bytes = vec![0_u8; n.saturating_sub(1)];
             guest
                 .memory()
                 .read_exact(scratch.addr(PATH_OFFSET), &mut bytes)
-                .map_err(|e| format!("reading getcwd's answer: {e}"))?;
-            Ok::<Vec<u8>, String>(bytes)
+                .map_err(|e| PerformerFailure::Other(format!("reading getcwd's answer: {e}")))?;
+            Ok::<Vec<u8>, PerformerFailure>(bytes)
         }
         .await;
         let restored = guest
@@ -536,11 +574,11 @@ impl<T: RecordOrReplay> Detcore<T> {
             .inject_with_retry(raw(Sysno::close, [saved, 0, 0, 0, 0, 0]))
             .await;
         if let Err(errno) = restored {
-            return Err(PerformerFailure(format!(
+            return Err(PerformerFailure::Other(format!(
                 "could not put the guest's working directory back: {errno}"
             )));
         }
-        walked.map_err(PerformerFailure)
+        walked
     }
 
     async fn descriptor_link<G: Guest<Self>>(
@@ -553,7 +591,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest
             .memory()
             .write_exact(scratch.addr_mut(NAME_OFFSET), name.as_bytes_with_nul())
-            .map_err(|e| PerformerFailure(format!("staging a path: {e}")))?;
+            .map_err(|e| PerformerFailure::Other(format!("staging a path: {e}")))?;
         let n = guest
             .inject_with_retry(raw(
                 Sysno::readlinkat,
@@ -567,13 +605,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                 ],
             ))
             .await
-            .map_err(|e| PerformerFailure(format!("reading an operand's descriptor link: {e}")))?
+            .map_err(|e| failed("readlinkat", "reading an operand's descriptor link", e))?
             as usize;
         let mut bytes = vec![0_u8; n];
         guest
             .memory()
             .read_exact(scratch.addr(PATH_OFFSET), &mut bytes)
-            .map_err(|e| PerformerFailure(format!("reading readlink's answer: {e}")))?;
+            .map_err(|e| PerformerFailure::Other(format!("reading readlink's answer: {e}")))?;
         Ok(bytes)
     }
 
@@ -619,6 +657,55 @@ impl<T: RecordOrReplay> Detcore<T> {
         self.refuse_namespace_operation(guest, call).await
     }
 
+    /// A mount-family call the Linux provider beneath this backend cannot
+    /// carry out (it answered `ENOSYS` to `injected`, one of the calls the
+    /// performer injects): refused by name through the same policy as every
+    /// named refusal (the run stops; with `--allow-unsupported-syscalls` the
+    /// guest gets `EPERM`), never Linux's answer and never a divergence. The
+    /// rule is about the provider's answer, not about a backend.
+    async fn refuse_provider_unimplemented<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+        injected: &'static str,
+    ) -> Result<i64, Error> {
+        let sysno = call.number();
+        let (_, raw) = call.into_parts();
+        let args = [
+            raw.arg0 as u64,
+            raw.arg1 as u64,
+            raw.arg2 as u64,
+            raw.arg3 as u64,
+            raw.arg4 as u64,
+            raw.arg5 as u64,
+        ];
+        let described = {
+            let memory = guest.memory();
+            let mut string = |address: u64| -> Option<Result<Vec<u8>, Errno>> {
+                use reverie::syscalls::FromToRaw;
+                use reverie::syscalls::ReadAddr;
+                Option::<reverie::syscalls::CStrPtr>::from_raw(address as usize)
+                    .map(|pointer| pointer.read(&memory).map(|s| s.into_bytes()))
+            };
+            crate::syscalls::namespace_refusal::describe_call(sysno, args, &mut string)
+        };
+        crate::detlog!(
+            "[mounts] {} refused: the Linux provider beneath this backend does not implement {}",
+            sysno,
+            injected
+        );
+        let reason = format!(
+            "{described}: the Linux provider beneath this backend does not implement {injected} \
+             (named refusal; with --allow-unsupported-syscalls the guest receives EPERM)"
+        );
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!("[dtid {}] {reason}", guest.thread_state().dettid),
+        );
+        self.refuse_unserviceable_operation_because(guest, sysno, Errno::EPERM, &reason)
+            .await
+    }
+
     /// Model-driven handling of one mount-family call (step E): `mount`,
     /// `umount2`, `pivot_root` and the mount-namespace part of `unshare`.
     /// `op` carries the guest's arguments; `paths` are the guest's own path
@@ -631,20 +718,34 @@ impl<T: RecordOrReplay> Detcore<T> {
         op: MountOp,
         paths: &[(usize, bool)],
     ) -> Result<i64, Error> {
-        let sysno = call.number();
         let scratch = match self.map_scratch(guest).await {
             Ok(scratch) => scratch,
-            Err(PerformerFailure(detail)) => {
-                return self.refuse_mount_by_name(guest, call, &detail).await;
+            Err(failure) => {
+                return self.finish_transition(guest, call, failure.before_perform()).await;
             }
         };
         let outcome = self
             .transition_with_scratch(guest, &scratch, call, &op, paths)
             .await;
         self.unmap_scratch(guest, scratch).await;
+        self.finish_transition(guest, call, outcome).await
+    }
+
+    /// The guest's answer for a transition's outcome: its result, or a
+    /// refusal by name, or a stop by name.
+    async fn finish_transition<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+        outcome: Transition,
+    ) -> Result<i64, Error> {
+        let sysno = call.number();
         match outcome {
             Transition::Guest(result) => result,
             Transition::Refused(reason) => self.refuse_mount_by_name(guest, call, &reason).await,
+            Transition::ProviderUnsupported(name) => {
+                self.refuse_provider_unimplemented(guest, call, name).await
+            }
             Transition::Diverged(what, detail) => {
                 self.mount_divergence(guest, sysno, what, &detail).await
             }
@@ -671,21 +772,21 @@ impl<T: RecordOrReplay> Detcore<T> {
             match self.identify(guest, scratch, *path, *follow).await {
                 Ok(Ok(fact)) => facts.push(Ok(fact)),
                 Ok(Err(errno)) => facts.push(Err(errno.into_raw())),
-                Err(PerformerFailure(detail)) => return Transition::Refused(detail),
+                Err(failure) => return failure.before_perform(),
             }
         }
         // Seed the caller's namespace from the kernel at its first
         // transition (step C).
         let kernel_ns = match self.kernel_ns_id(guest, scratch).await {
             Ok(id) => id,
-            Err(PerformerFailure(detail)) => return Transition::Refused(detail),
+            Err(failure) => return failure.before_perform(),
         };
         match crate::tool_global::guest_mounts(guest, MountRpc::Prepare { kernel_ns }).await {
             MountReply::Prepared { needs_seed: false } => {}
             MountReply::Prepared { needs_seed: true } => {
                 let table = match self.read_table(guest, scratch).await {
                     Ok(table) => table,
-                    Err(PerformerFailure(detail)) => return Transition::Refused(detail),
+                    Err(failure) => return failure.before_perform(),
                 };
                 let now = self.mount_clock(guest);
                 match crate::tool_global::guest_mounts(guest, MountRpc::Seed { table, now }).await {
@@ -757,11 +858,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         crate::detlog!("[mounts] {} admitted", op.describe());
         // Perform: the guest's own call, as made.
         let result = guest.inject_with_retry(call).await;
+        if result == Err(Errno::ENOSYS) {
+            return Transition::ProviderUnsupported(call.number().name());
+        }
         let table = match self.read_table(guest, scratch).await {
             Ok(table) => table,
-            Err(PerformerFailure(detail)) => {
-                return Transition::Diverged("read-back", detail);
-            }
+            Err(failure) => return failure.after_perform("read-back"),
         };
         let now = self.mount_clock(guest);
         let reply = crate::tool_global::guest_mounts(
@@ -789,6 +891,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                         .thread_state()
                         .changed_root
                         .store(true, std::sync::atomic::Ordering::SeqCst);
+                    crate::tool_global::mark_pivoted_root(guest).await;
                 }
                 Transition::Guest(result.map_err(|errno| Errno::new(errno).into()))
             }
@@ -829,6 +932,9 @@ enum Transition {
     Guest(Result<i64, Error>),
     /// A refusal by name.
     Refused(String),
+    /// The Linux provider beneath the backend does not implement this
+    /// injected call: a refusal by name.
+    ProviderUnsupported(&'static str),
     /// A divergence or a performer failure after the call was performed:
     /// the run stops.
     Diverged(&'static str, String),

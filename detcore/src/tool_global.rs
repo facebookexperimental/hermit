@@ -6154,6 +6154,12 @@ impl GlobalState {
                 self.guest_mounts.lock().unwrap().note_chroot(dtid);
                 R::MarkChangedRoot(())
             }
+            GlobalRequest::MarkPivotedRoot => {
+                // As for chroot: the sending task's filesystem group.
+                let _sched = self.lock_rpc_scheduler(false).await;
+                self.process_auxv.lock().unwrap().mark_changed_root(dtid);
+                R::MarkPivotedRoot(())
+            }
             GlobalRequest::GuestMounts(rpc) => {
                 let _sched = self.lock_rpc_scheduler(false).await;
                 R::GuestMounts(Box::new(self.guest_mounts_request(dtid, *rpc)))
@@ -9634,6 +9640,10 @@ pub enum GlobalRequest {
     /// A guest mount-family request (`guest_mounts::MountRpc`): the model of
     /// the guest's own mounts lives with the global state. Appended last.
     GuestMounts(Box<crate::guest_mounts::MountRpc>),
+    /// The sender's process changed its root with `pivot_root`, which the
+    /// mount model tracks (`ProcessAuxvTable::mark_changed_root`, without
+    /// the chroot note). Appended last.
+    MarkPivotedRoot,
     /// Whether the process a number names has changed its root
     /// (`ProcessAuxvTable::root_changed`). Appended last.
     RootChanged(DetPid),
@@ -10237,6 +10247,8 @@ pub enum GlobalResponse {
     MarkChangedRoot(()),
     /// Answer to `GlobalRequest::GuestMounts`. Appended last.
     GuestMounts(Box<crate::guest_mounts::MountReply>),
+    /// Appended last.
+    MarkPivotedRoot(()),
     /// Whether the root changed. Appended last.
     RootChanged(bool),
     /// Appended last.
@@ -30164,4 +30176,17 @@ where
         GlobalResponse::GuestMounts(reply) => *reply,
         other => unreachable!("GuestMounts answered with {other:?}"),
     }
+}
+
+/// Record that the sender's process changed its root with `pivot_root`
+/// (`ProcessAuxvTable::mark_changed_root`), which the mount model tracks.
+pub(crate) async fn mark_pivoted_root<G, T>(guest: &mut G)
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let response = send_and_update_time(guest, GlobalRequest::MarkPivotedRoot)
+        .await
+        .1;
+    assert_eq!(response, GlobalResponse::MarkPivotedRoot(()));
 }
