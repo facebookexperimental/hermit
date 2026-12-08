@@ -39,10 +39,11 @@ isolation report. It is prototype evidence, not a CI suite.
   fixture.
 - `repro/sigchld_epoll.c`: the minimal reproduction of
   https://github.com/facebookexperimental/hermit/issues/579.
-- `repro/sigchld_signalfd.c`: a parent blocked in `read` on a blocking SIGCHLD
-  signalfd while its children exit, as conmon reads one; before the signalfd
-  was made physically nonblocking the read rejoined the schedule at a
-  host-timed turn.
+- `repro/sigchld_signalfd.c`: a parent waiting on a blocking SIGCHLD signalfd
+  (by `read` in its main thread or a second thread, `poll` or `epoll_wait`)
+  while its children exit and record their exit times, as conmon reads one;
+  before the signalfd was made physically nonblocking the read rejoined the
+  schedule at a host-timed turn.
 - `scripts/guest-l2.sh BIN OUTDIR GUEST [ARGS...]`: one guest, as one
   `run --strict --verify --verify-strict --verify-json` run and one
   `--log info` run, each with a fresh work tmpfs at the guest's `/tmp/w`.

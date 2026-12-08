@@ -1447,7 +1447,7 @@ fn record_or_replay_config_with_timer_support(
         // Detcore serves no placeholder directory under record and replay,
         // whose containers mount none, and serves no `/proc` directory there.
         directory_placeholder: None,
-        container_procfs: false,
+        in_hermit_container: false,
         virtualize_cpuid: true,
         // The recorder and the replayer set the profile from the command line
         // and the recording; see `record_or_replay_config`'s callers.

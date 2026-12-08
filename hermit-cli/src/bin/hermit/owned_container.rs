@@ -23,6 +23,7 @@ use hermit::SerializableError;
 use reverie::process::ChildCleanupObservation;
 use reverie::process::Container;
 use reverie::process::ExitStatus;
+use reverie::process::OwnedDeferredContainerRun;
 use reverie::process::OwnedFinalization;
 use reverie::process::OwnedFinalize;
 use reverie::process::OwnedRunFailure;
@@ -37,11 +38,30 @@ use serde::de::Error as _;
 
 use crate::app::container_clone::CheckedClone;
 
-/// How long the parent waits for the container child to EXIT after it has
-/// published its result, and then waits again after cancelling it.
+/// The OUTER tier of the wait for the container child to EXIT after it has
+/// published its result: a wall-clock backstop for a teardown that never
+/// finishes, applied once before cancelling the child and once after.
 ///
 /// The run is already over at this point; only teardown remains (the child's
 /// own exit and, as PID 1 of its namespace, reaping everything left in it).
+/// This bound decides nothing about ordinary teardown, however slow: wall time
+/// stretches with whatever else the host is doing, so it is a backstop only
+/// (testing-principles: outer caps are generous livelock backstops, inner caps
+/// catch livelock). The inner tier is [`FINALIZE_CPU_BUDGET`], which is
+/// load-invariant.
+///
+/// The teardown includes waits in the kernel that no cancellation can
+/// shorten. The container's mount namespace is a private copy of the host's
+/// (`Mount::new("/").rprivate()`), so a host mount that is unmounted while the
+/// container runs, such as another tenant's FUSE mount, is still held by the
+/// container, and the container's exit performs that superblock's shutdown.
+/// On the 316-CPU development host that shutdown waited in
+/// `generic_shutdown_super` -> `__flush_workqueue` for more than 122 s, inside
+/// `do_exit` of a container init, while the host's own unmounts of ext4 and
+/// FUSE superblocks waited 122 to 368 s in the same place (kernel hung-task
+/// reports, 2026-12-08, bead dh-0bspvp). A 20 s bound reported such runs as
+/// failed after the guest had finished.
+///
 /// Publication-to-reap latency was measured on the development host recorded
 /// in docs/TESTING_ENVIRONMENTS.md (316 CPUs), for trace-level
 /// `hermit run --record-preemptions-to` of rustbin_heap_ptrs on a debug build,
@@ -69,20 +89,45 @@ use crate::app::container_clone::CheckedClone;
 /// (<https://github.com/rrnewton/hermit/issues/3414>). How far beyond 2 s that
 /// teardown went is unknown.
 ///
-/// 20 s is therefore a margin chosen without that measurement: 13x the largest
-/// measured tail. It only costs time for a child that genuinely does not exit
-/// after publishing. The same budget then applies after the SIGKILL, because
-/// the same teardown (the child's exit and its namespace reaping) has to finish
-/// again; that post-cancel wait was never exercised in the measurements. A
-/// child that never exits is therefore reported after up to 2 x 20 s, where the
-/// old bound took 2 x 2 s. `HERMIT_FINALIZE_BUDGET_MS` overrides both waits.
-const FINALIZE_BUDGET: Duration = Duration::from_secs(20);
+/// The kernel waits above are longer than any of those measurements, and their
+/// length is set by the host, not by Hermit. 300 s, applied before and after
+/// the cancellation, keeps the whole backstop within the 600 s that
+/// testing-principles allows a wall backstop, and covers the measured kernel
+/// waits up to 300 s. What catches a teardown that really hangs: this
+/// backstop, which reports the child's threads (scheduler state, kernel wait
+/// channel, and whether each has entered exit), and outside Hermit the outer
+/// runners' own caps (nextest's slow-timeout, the manifest cell wall limit,
+/// safehermit's deadline). A child spinning after publication is cancelled
+/// much sooner, by the inner tier. `HERMIT_FINALIZE_BUDGET_MS` overrides both
+/// waits.
+const FINALIZE_BUDGET: Duration = Duration::from_secs(300);
 const FINALIZE_BUDGET_ENV: &str = "HERMIT_FINALIZE_BUDGET_MS";
+/// The INNER tier: the CPU time the container child may consume after
+/// publishing its result before it is treated as livelocked and cancelled.
+///
+/// After publication the child does nothing but exit: return from the
+/// workload, then the kernel's exit work (unmapping its memory, closing its
+/// files, releasing its namespaces). A blocked teardown, in the kernel or
+/// in a thread that has not returned, consumes no CPU and never reaches this
+/// budget, however loaded the host; only a child that keeps executing
+/// without exiting does. CPU time is the child's process CPU-time clock (all
+/// of its threads, user and system), sampled every
+/// [`FINALIZE_CPU_CHECK_INTERVAL`] while the parent waits.
+/// `HERMIT_FINALIZE_CPU_BUDGET_MS` overrides it.
+const FINALIZE_CPU_BUDGET: Duration = Duration::from_secs(10);
+const FINALIZE_CPU_BUDGET_ENV: &str = "HERMIT_FINALIZE_CPU_BUDGET_MS";
+/// How often the parent samples the child's CPU time while waiting for its
+/// exit. Every slice still observes the exit itself as soon as it happens.
+const FINALIZE_CPU_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 /// Test-only: the container child sleeps this many milliseconds after
 /// publishing its result, so the parent's finalize budget can be exercised.
 /// Read in the child from the hermit process's environment, never from the
 /// guest's; an unset or unparsable value means no stall.
 const STALL_AFTER_PUBLICATION_ENV: &str = "HERMIT_INTERNAL_STALL_AFTER_PUBLICATION_MS";
+/// Test-only: the container child spins for this many milliseconds of its own
+/// CPU time after publishing its result, so the parent's CPU budget can be
+/// exercised. Read like [`STALL_AFTER_PUBLICATION_ENV`].
+const SPIN_AFTER_PUBLICATION_ENV: &str = "HERMIT_INTERNAL_SPIN_AFTER_PUBLICATION_MS";
 
 /// Temporary dual-pin shim: `StartupOwnedFailure::AfterClone.run` is a
 /// plain `OwnedFinalization` at the currently pinned Reverie and a
@@ -105,11 +150,29 @@ impl<T> IntoOwnedFinalization<T> for Box<OwnedFinalization<T>> {
     }
 }
 
-/// The finalize budget for this invocation, refusing a malformed override
-/// rather than silently falling back to the default.
-fn finalize_budget() -> Result<Duration, Error> {
-    let Some(raw) = std::env::var_os(FINALIZE_BUDGET_ENV) else {
-        return Ok(FINALIZE_BUDGET);
+/// Both tiers of the wait for a published child's exit.
+#[derive(Clone, Copy, Debug)]
+struct FinalizeBudgets {
+    /// Outer tier: wall-clock backstop, applied before and after cancelling.
+    wall: Duration,
+    /// Inner tier: CPU time the child may consume after publication.
+    cpu: Duration,
+}
+
+impl FinalizeBudgets {
+    /// The budgets for this invocation, refusing a malformed override rather
+    /// than silently falling back to a default.
+    fn from_env() -> Result<Self, Error> {
+        Ok(Self {
+            wall: budget_from_env(FINALIZE_BUDGET_ENV, FINALIZE_BUDGET)?,
+            cpu: budget_from_env(FINALIZE_CPU_BUDGET_ENV, FINALIZE_CPU_BUDGET)?,
+        })
+    }
+}
+
+fn budget_from_env(name: &str, default: Duration) -> Result<Duration, Error> {
+    let Some(raw) = std::env::var_os(name) else {
+        return Ok(default);
     };
     let millis = raw
         .to_str()
@@ -118,11 +181,145 @@ fn finalize_budget() -> Result<Duration, Error> {
         .filter(|millis| *millis > 0)
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "{FINALIZE_BUDGET_ENV}={} is not a positive number of milliseconds",
+                "{name}={} is not a positive number of milliseconds",
                 raw.to_string_lossy()
             )
         })?;
     Ok(Duration::from_millis(millis))
+}
+
+/// The CPU time (user and system, every thread) process `pid` has consumed,
+/// from its process CPU-time clock. `None` when the clock cannot be read,
+/// for example once the process has been reaped.
+fn process_cpu_time(pid: i32) -> Option<Duration> {
+    let mut clock: libc::clockid_t = 0;
+    // SAFETY: clock_getcpuclockid writes one clockid_t through the pointer.
+    if unsafe { libc::clock_getcpuclockid(pid, &mut clock) } != 0 {
+        return None;
+    }
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one timespec through the pointer.
+    if unsafe { libc::clock_gettime(clock, &mut now) } != 0 {
+        return None;
+    }
+    Some(Duration::new(
+        u64::try_from(now.tv_sec).ok()?,
+        u32::try_from(now.tv_nsec).ok()?,
+    ))
+}
+
+/// Why the parent stopped waiting for a published child, when it did.
+#[derive(Debug)]
+enum FinalizeStop {
+    /// The inner tier: the child kept executing after publication.
+    CpuBudget { consumed: Duration },
+    /// The outer tier: the wall backstop elapsed; what each of the child's
+    /// threads was doing just before the cancellation.
+    WallBackstop { threads: String },
+}
+
+/// What each thread of process `pid` is doing, from /proc: its scheduler
+/// state, the kernel function it waits in (wchan) and whether it has entered
+/// exit (PF_EXITING). A thread in state D that has entered exit is waiting in
+/// the kernel's own teardown, which no cancellation can shorten.
+fn describe_threads(pid: i32) -> String {
+    const PF_EXITING: u64 = 0x4;
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return format!("/proc/{pid}/task unreadable");
+    };
+    let mut threads: Vec<String> = tasks
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            // Fields after the parenthesised command: state is field 3,
+            // flags is field 9 (proc_pid_stat(5)).
+            let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+            let flags: u64 = fields.get(6)?.parse().ok()?;
+            let wchan = std::fs::read_to_string(entry.path().join("wchan")).unwrap_or_default();
+            let wchan = match wchan.trim() {
+                "" | "0" => "-",
+                name => name,
+            };
+            Some(format!(
+                "thread {} state {} wchan {wchan} {}",
+                entry.file_name().to_string_lossy(),
+                fields.first()?,
+                if flags & PF_EXITING != 0 {
+                    "in exit"
+                } else {
+                    "not in exit"
+                }
+            ))
+        })
+        .collect();
+    threads.sort();
+    if threads.is_empty() {
+        format!("no thread of {pid} readable")
+    } else {
+        threads.join("; ")
+    }
+}
+
+/// Waits for a published child's actual exit in two tiers: the inner tier
+/// cancels a child whose CPU time since publication exceeds `budgets.cpu`
+/// (a livelock), and the outer tier stops waiting once `budgets.wall` of wall
+/// time has passed (a hang), returning the still-pending owner for the
+/// caller to cancel. Every slice observes the exit as soon as it happens;
+/// a slow teardown that consumes no CPU is simply waited for.
+fn finalize_published<T>(
+    run: OwnedDeferredContainerRun<T>,
+    pid: i32,
+    budgets: FinalizeBudgets,
+) -> (OwnedFinalize<T>, Option<FinalizeStop>) {
+    let backstop = Instant::now() + budgets.wall;
+    let next_slice = || (Instant::now() + FINALIZE_CPU_CHECK_INTERVAL).min(backstop);
+    let published_cpu = process_cpu_time(pid);
+    let mut outcome = run.finalize_until(next_slice());
+    loop {
+        let OwnedFinalize::Pending(waiting) = outcome else {
+            return (outcome, None);
+        };
+        // A clock that cannot be read leaves only the outer tier for this
+        // run; it never cancels by itself.
+        let consumed = published_cpu
+            .zip(process_cpu_time(pid))
+            .map(|(start, now)| now.saturating_sub(start));
+        if let Some(consumed) = consumed.filter(|consumed| *consumed > budgets.cpu) {
+            return (
+                waiting.cancel_until(Instant::now() + budgets.wall),
+                Some(FinalizeStop::CpuBudget { consumed }),
+            );
+        }
+        if Instant::now() >= backstop {
+            let threads = describe_threads(pid);
+            return (
+                OwnedFinalize::Pending(waiting),
+                Some(FinalizeStop::WallBackstop { threads }),
+            );
+        }
+        outcome = waiting.retry_until(next_slice());
+    }
+}
+
+/// Test hook for [`SPIN_AFTER_PUBLICATION_ENV`]: executes until this thread
+/// has consumed `amount` of CPU time.
+fn spin_for_cpu_time(amount: Duration) {
+    let thread_cpu = || {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime writes one timespec through the pointer.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    };
+    let start = thread_cpu();
+    while thread_cpu().saturating_sub(start) < amount {
+        std::hint::spin_loop();
+    }
 }
 const RETAINED_OWNER_REMEDY: &str = "Stop the affected run through its process supervisor, \
     confirm its entire child tree has stopped, then start a fresh Hermit process; \
@@ -190,6 +387,12 @@ impl Drop for PublishedFailureExit {
             .and_then(|text| text.parse::<u64>().ok())
         {
             std::thread::sleep(Duration::from_millis(millis));
+        }
+        if let Some(millis) = std::env::var(SPIN_AFTER_PUBLICATION_ENV)
+            .ok()
+            .and_then(|text| text.parse::<u64>().ok())
+        {
+            spin_for_cpu_time(Duration::from_millis(millis));
         }
         if self.unresolved {
             unsafe { libc::_exit(125) }
@@ -282,7 +485,7 @@ where
     F: FnMut(&mut G) -> Result<T, Error> + 'static,
     T: Serialize + DeserializeOwned + 'static,
 {
-    let finalize_budget = finalize_budget()?;
+    let budgets = FinalizeBudgets::from_env()?;
     if RETAINED.load(Ordering::Acquire) {
         anyhow::bail!(
             "a prior CLI container owner is unresolved; backing resources remain retained; {RETAINED_OWNER_REMEDY}"
@@ -335,10 +538,11 @@ where
     let stop_signal_bridge = super::container::ContainerInitStopSignalBridge::install()?;
     let started = container.checked_run_with_deferred_drop_owned(&mut factory);
     drop(stop_signal_bridge);
-    let (first, child_pid) = match started {
+    let (first, child_pid, stop) = match started {
         Ok(run) => {
             let pid = run.cleanup().child_pid().as_raw();
-            (run.finalize_until(Instant::now() + finalize_budget), pid)
+            let (first, stop) = finalize_published(run, pid, budgets);
+            (first, pid, stop)
         }
         Err(StartupOwnedFailure::BeforeClone { cause }) => return Err(Error::new(cause)),
         Err(StartupOwnedFailure::AfterClone { cause, run }) => {
@@ -349,6 +553,7 @@ where
                     cleanup: run.into_owned_finalization(),
                 },
                 pid,
+                None,
             )
         }
     };
@@ -356,7 +561,7 @@ where
     // failed acquisition and lingering workers preserve their original failure.
     let final_result = match first {
         OwnedFinalize::Complete(result) => OwnedFinalize::Complete(result),
-        OwnedFinalize::Pending(run) => run.cancel_until(Instant::now() + finalize_budget),
+        OwnedFinalize::Pending(run) => run.cancel_until(Instant::now() + budgets.wall),
         OwnedFinalize::Failed { cause, cleanup } => {
             if matches!(
                 cleanup.cleanup().observation(),
@@ -365,7 +570,7 @@ where
             ) {
                 OwnedFinalize::Failed { cause, cleanup }
             } else {
-                cleanup.retry_until(Instant::now() + finalize_budget)
+                cleanup.retry_until(Instant::now() + budgets.wall)
             }
         }
     };
@@ -476,15 +681,35 @@ where
                     // Name the budget: this child published its result and
                     // then did not exit in time, so hermit killed it. Without
                     // the budget in the message it reads as a guest SIGKILL.
-                    _ if cause == OwnedRunFailure::Cancelled && cleanup.result_eof() => {
-                        anyhow::anyhow!(
-                            "container child published its result but did not exit within \
-                             the {finalize_budget:?} finalize budget ({FINALIZE_BUDGET_ENV} \
-                             overrides it), so hermit cancelled it and discarded the published \
-                             result; this error reports a teardown stall and says nothing about \
-                             the guest's own outcome; actual child: {observation:?}"
-                        )
-                    }
+                    _ if cause == OwnedRunFailure::Cancelled && cleanup.result_eof() => match &stop
+                    {
+                        Some(FinalizeStop::CpuBudget { consumed }) => anyhow::anyhow!(
+                            "container child published its result but kept executing \
+                                 without exiting: it consumed {consumed:?} of CPU time after \
+                                 publishing, more than the {:?} finalize CPU budget \
+                                 ({FINALIZE_CPU_BUDGET_ENV} overrides it), so hermit cancelled it \
+                                 and discarded the published result; this error reports a \
+                                 teardown livelock and says nothing about the guest's own \
+                                 outcome; actual child: {observation:?}",
+                            budgets.cpu
+                        ),
+                        _ => {
+                            let threads = match &stop {
+                                Some(FinalizeStop::WallBackstop { threads }) => threads.as_str(),
+                                _ => "not sampled",
+                            };
+                            anyhow::anyhow!(
+                                "container child published its result but did not exit \
+                                     within the {:?} finalize budget ({FINALIZE_BUDGET_ENV} \
+                                     overrides it), so hermit cancelled it and discarded the \
+                                     published result; this error reports a teardown stall and \
+                                     says nothing about the guest's own outcome; child threads \
+                                     before the cancellation: {threads}; actual child: \
+                                     {observation:?}",
+                                budgets.wall
+                            )
+                        }
+                    },
                     _ => anyhow::anyhow!(
                         "container result failed: {cause:?}; actual child: {observation:?}"
                     ),
@@ -624,6 +849,61 @@ mod tests {
         let preserved = error.downcast_ref::<std::io::Error>().unwrap();
         assert_eq!(preserved as *const _, address);
         assert_eq!(preserved.raw_os_error(), Some(libc::EIO));
+    }
+
+    /// The inner tier reads a process's CPU-time clock: it counts CPU the
+    /// process consumed, not wall time that passed, and it stops reading once
+    /// the process is reaped instead of reading some other process.
+    #[test]
+    fn process_cpu_time_counts_consumed_cpu_and_ends_at_the_reap() {
+        let me = i32::try_from(std::process::id()).unwrap();
+        let before = process_cpu_time(me).expect("this process's CPU clock");
+        spin_for_cpu_time(Duration::from_millis(50));
+        let after = process_cpu_time(me).expect("this process's CPU clock");
+        assert!(
+            after.saturating_sub(before) >= Duration::from_millis(50),
+            "{before:?} -> {after:?}"
+        );
+
+        // A child that only sleeps consumes (almost) no CPU, however long it
+        // lives: that is the stall the inner tier must never cancel.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let sleeping = process_cpu_time(pid).expect("a live child's CPU clock");
+        assert!(sleeping < Duration::from_secs(1), "{sleeping:?}");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(process_cpu_time(pid), None);
+    }
+
+    /// The outer tier's report names every thread with its state, its kernel
+    /// wait channel and whether it has entered exit; an unreadable process is
+    /// named as such rather than reported as having no threads.
+    #[test]
+    fn describe_threads_names_state_wait_and_exit_for_every_thread() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        // `sleep` may not have reached its nanosleep yet; its exit flag is
+        // what this checks, and that is clear either way.
+        let report = describe_threads(pid);
+        assert!(
+            report.starts_with(&format!("thread {pid} state ")),
+            "{report}"
+        );
+        assert!(report.ends_with(" not in exit"), "{report}");
+        assert!(report.contains(" wchan "), "{report}");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            describe_threads(pid),
+            format!("/proc/{pid}/task unreadable")
+        );
     }
 
     #[test]
