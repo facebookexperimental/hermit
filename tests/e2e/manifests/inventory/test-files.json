@@ -3866,6 +3866,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/uts_name_procfs.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/uts_name_procfs.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_uts_name_file_shows_the_record_at_every_read_and_spelling runs it on the ptrace backend under run --strict --verify --verify-strict. In a UTS and mount namespace of its own it names its host, reads procfs's sys/kernel/hostname by its path, relative to a /proc/sys directory descriptor and through a second procfs mount, renames the host and reads the same descriptors again at the start, elsewhere and on from the old end; the run must reach bitwise parity and print what Linux prints for each read. It needs exact multi-line output, a mount and a sethostname, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/vdso_symbol_versions.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/vdso_symbol_versions.c is owned by hermit-cli/tests/cli.rs: The Rust CLI integration test the_vdso_versions_its_exports_as_linux_does_at_bitwise_parity compiles this guest, which reports whether glibc finds __vdso_clock_gettime@LINUX_2.6, refuses LINUX_2.5, and whether the AT_SYSINFO_EHDR image carries DT_VERDEF, and requires Linux's answer at bitwise parity (https://github.com/rrnewton/reverie/issues/1001: without version tables every Go program crashed at startup); it remains a guest fixture because a generic manifest cannot assert this exact output."
