@@ -1,15 +1,15 @@
 {
   "schema": "hermit-recording-manifest/v3",
   "hermit": {
-    "version": "0.5.7 (2026-11-22, source revision not embedded)"
+    "version": "0.5.8 (2026-12-08, source revision not embedded)"
   },
-  "id": "8c7a2e4565e34dd8af7eaf087de353bc",
+  "id": "8c53eceeefc64fd8ba9172e538b86d91",
   "kind": "full-syscall",
-  "created": "2026-11-22T23:00:10.431145Z",
+  "created": "2026-12-08T14:56:00.839819Z",
   "command": {
-    "program": "/tmp/v2record/work/cpuid-v2-probe",
+    "program": "/scratch/v2record/work/cpuid-v2-probe",
     "args": [],
-    "cwd": "/tmp/v2record/work"
+    "cwd": "/scratch/v2record/work"
   },
   "inputs": {
     "global": {},
@@ -25,7 +25,7 @@
   },
   "artifacts": {
     "syscall_recording": {
-      "record_version": 426,
+      "record_version": 439,
       "metadata": "metadata.json"
     }
   }

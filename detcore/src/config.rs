@@ -582,12 +582,18 @@ mod tests {
         // file_owner.rs (domain 16, `FILE_OWNER_WIRE`). A build at 79 and this
         // one refuse each other. after(79); digest computed at this head.
         (80, "681a1684ab82ea1b", "5281b09240644c36"),
+        // Adds `RecordLockWait` and its response: the waiting POSIX record
+        // locks Detcore keeps for Linux's deadlock check
+        // (`record_lock_waits`), whose payload types the digest now covers
+        // (domain 17, `RECORD_LOCK_WAIT_WIRE`). A build at 80 and this one
+        // refuse each other. after(80); digest computed at this head.
+        (81, "d9df914dd7c124e1", "5281b09240644c36"),
         // Adds `MountReply::ConfirmRefusal` (domain 15, `GUEST_MOUNTS_WIRE`):
         // a refusal for a lock the model infers, which the performer has the
         // kernel confirm before the guest receives it (third review seat,
-        // round 2, C2). A build at 80 and this one refuse each other.
-        // after(80); digest computed at this head.
-        (81, "efed1f6667f82126", "5281b09240644c36"),
+        // round 2, C2). A build at 81 and this one refuse each other.
+        // after(81); digest computed at this head.
+        (82, "8725f008562c4418", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
@@ -736,6 +742,15 @@ mod tests {
         "pub struct OwnerChange {",
     ];
 
+    /// The types record_lock_waits.rs defines that
+    /// `GlobalRequest::RecordLockWait` and its response carry: the holder
+    /// `F_GETLK` named, the change, and the verdict.
+    const RECORD_LOCK_WAIT_WIRE: [&str; 3] = [
+        "pub enum RecordLockHolder {",
+        "pub enum RecordLockWaitOp {",
+        "pub enum Verdict {",
+    ];
+
     /// The lines of code of the item `source` declares, unindented, on the
     /// line `header`: the attributes just above it (its derives and serde
     /// attributes decide its encoding), the header, and its body through
@@ -822,6 +837,8 @@ mod tests {
         let open_file_model = wire_items(include_str!("fd.rs"), &OPEN_FILE_MODEL_WIRE);
         let guest_mounts = wire_items(include_str!("guest_mounts.rs"), &GUEST_MOUNTS_WIRE);
         let file_owner = wire_items(include_str!("file_owner.rs"), &FILE_OWNER_WIRE);
+        let record_lock_waits =
+            wire_items(include_str!("record_lock_waits.rs"), &RECORD_LOCK_WAIT_WIRE);
         fnv_domains(&[
             (0, request.as_bytes()),
             (1, response.as_bytes()),
@@ -837,6 +854,7 @@ mod tests {
             (14, open_file_model.as_bytes()),
             (15, guest_mounts.as_bytes()),
             (16, file_owner.as_bytes()),
+            (17, record_lock_waits.as_bytes()),
         ])
     }
 

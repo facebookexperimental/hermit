@@ -1352,6 +1352,9 @@ mod event_tests {
         /// What this fake scheduler answers to `GlobalRequest::UnshareTaskCheck`:
         /// whether another thread of the caller's process is live.
         other_live_thread: bool,
+        /// The record-lock changes that arrived
+        /// (`GlobalRequest::RecordLockWait`, `record_lock_waits`).
+        record_lock_waits: Mutex<Vec<crate::record_lock_waits::RecordLockWaitOp>>,
     }
 
     impl EventGuest {
@@ -1516,6 +1519,10 @@ mod event_tests {
                     } else {
                         crate::scheduler::other_namespaces::UnshareTaskCheck::Admit
                     })
+                }
+                GlobalRequest::RecordLockWait(op) => {
+                    self.record_lock_waits.lock().unwrap().push(op);
+                    GlobalResponse::RecordLockWait(crate::record_lock_waits::Verdict::Noted)
                 }
                 request => panic!("unexpected readv event RPC: {request:?}"),
             };
@@ -1839,6 +1846,7 @@ mod event_tests {
             unshare_injections: None,
             private_tables: Mutex::new(0),
             other_live_thread: false,
+            record_lock_waits: Mutex::new(Vec::new()),
         };
         (tool, guest)
     }
@@ -2019,6 +2027,16 @@ mod event_tests {
             } else {
                 assert_eq!(guest.thread.process_files, old_process_files, "{caller:?}");
             }
+            // A successful unshare of the descriptor table can release the
+            // caller's record locks (the old table's last reference closes
+            // its files), so the waiting record locks it blocks are stale.
+            assert_eq!(
+                *guest.record_lock_waits.lock().unwrap(),
+                [crate::record_lock_waits::RecordLockWaitOp::Activity {
+                    thread: guest.thread.dettid
+                }],
+                "{caller:?}"
+            );
             if shared {
                 let table = guest.thread.file_metadata.lock().unwrap();
                 assert_ne!(table.files_id, old_table, "a new incarnation");

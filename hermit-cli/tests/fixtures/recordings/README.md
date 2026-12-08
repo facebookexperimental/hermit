@@ -52,20 +52,26 @@ point gdb at that snapshot for symbols. The test
 scans every file here for host paths, host names, and internal
 names, and fails if a future re-record leaks them.
 
-`8c7a2e4565e34dd8af7eaf087de353bc/` is the same guest recorded
-again at RECORD_VERSION 0x1aa, on 2026-11-22, with a hermit binary
-built from the change that introduced 0x1aa (binary sha256
-aaed04cf796f181448a21948504c4dfc18427eddc655a251d251b526bbb1500b),
+`8c53eceeefc64fd8ba9172e538b86d91/` is the same guest recorded
+again at RECORD_VERSION 0x1b7, on 2026-12-08, with a hermit binary
+built from the change that introduced 0x1b7 (binary sha256
+22dac1b7fb67874991a01d5c85ea19fa921790435abd55c00c1955723a3e04af),
 so that a genuine recording at the current version is replayed bit
 for bit (`a_genuine_current_version_recording_replays_bit_for_bit`).
-The recipe is the one above, made exact:
+It replaces the 0x1aa re-record `8c7a2e4565e34dd8af7eaf087de353bc/`
+(2026-11-22), which 0x1b7 refuses by its version; its guest output
+is byte for byte the same. The recipe is the one above, made exact;
+any neutral scratch directory visible inside Hermit's container
+serves (this one was recorded under `/scratch/v2record`, the 0x1aa
+one under `/tmp/v2record`):
 
 1. Copy the guest out of the pre-split fixture's `exec_files/`
    snapshot (sha256 4587db6d...2479c, the static leak-reporting
-   probe) to `/tmp/v2record/work/cpuid-v2-probe`, mode 755.
-2. From `/tmp/v2record/work`, with `HERMIT_DATA_DIR=/tmp/v2record/store`,
-   run `hermit record start --cpu-profile=x86-64-v2 --base-env=minimal
-   -- /tmp/v2record/work/cpuid-v2-probe`, with the guest's stdout
+   probe) to `/scratch/v2record/work/cpuid-v2-probe`, mode 755.
+2. From `/scratch/v2record/work`, with
+   `HERMIT_DATA_DIR=/scratch/v2record/store`, run `hermit record start
+   --cpu-profile=x86-64-v2 --base-env=minimal --
+   /scratch/v2record/work/cpuid-v2-probe`, with the guest's stdout
    through a pipe into `<ID>-expected-stdout.txt`.
 3. Check in the recording without its top-level `exe` file.
 
