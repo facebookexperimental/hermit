@@ -1907,27 +1907,47 @@ mod event_tests {
 
     /// `unshare(CLONE_FILES)` is performed, as Linux's `ksys_unshare`
     /// applies it (`unshare_fd`), and Detcore's record follows: this fixture
-    /// answers the injected `unshare` with the kernel's 0. Where another
-    /// thread of the process holds the descriptor table too, the caller gets
-    /// a copy of its own (`Detcore::unshare_descriptor_table`): a new table
-    /// holding the same descriptors, which the caller alone holds and which
-    /// its process's table becomes (it leads the process), while the shared
-    /// one counts one holder fewer; the lock ledger is told
-    /// (`GlobalRequest::PrivateTable`), and the copy is an INFO event. Where
-    /// no other task holds the table, it is kept, as Linux keeps it. This
-    /// restores the coverage of the row that pinned the old bare `EPERM`.
+    /// answers the injected `unshare` with the kernel's 0. Three callers:
+    /// - a thread of the process (not its leader) whose table another thread
+    ///   holds too gets a copy of its own (`Detcore::unshare_descriptor_table`):
+    ///   a new table holding the same descriptors, a new incarnation, which it
+    ///   alone holds, while the shared one counts one holder fewer and stays
+    ///   its process's table (`process_files`); the lock ledger is told
+    ///   (`GlobalRequest::PrivateTable`), and the copy is an INFO event;
+    /// - a leader whose table no other task holds keeps it, as Linux keeps
+    ///   it, with no report and no event;
+    /// - a leader whose table other threads of its process hold is refused by
+    ///   name (`Detcore::leader_table_unshare_refusal`; this fixture allows
+    ///   unsupported operations, so the refusal is `EPERM`), before anything
+    ///   is performed.
+    /// This restores the coverage of the row that pinned the old bare `EPERM`.
     #[tokio::test(flavor = "current_thread")]
     async fn unshare_files_copies_a_shared_descriptor_table() {
-        for shared in [true, false] {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Caller {
+            SharingThread,
+            LoneLeader,
+            SharingLeader,
+        }
+        for caller in [
+            Caller::SharingThread,
+            Caller::LoneLeader,
+            Caller::SharingLeader,
+        ] {
             let (_tool, mut guest) = event_guest(FdType::Regular, None);
             guest.unshare_injections = Some(Vec::new());
             let pid = guest.thread.detpid.unwrap();
-            if shared {
+            if caller == Caller::SharingThread {
+                // A thread of process 1 that is not its leader.
+                guest.thread.dettid = DetTid::from_raw(2);
+            }
+            if caller != Caller::LoneLeader {
                 // A second thread of the process holds the table.
                 guest.thread.file_metadata.lock().unwrap().join_holder(pid);
             }
             let before = Arc::clone(&guest.thread.file_metadata);
             let old_table = before.lock().unwrap().files_id;
+            let old_process_files = guest.thread.process_files;
             let output = InfoCapture(Arc::new(Mutex::new(Vec::new())));
             let subscriber = tracing_subscriber::fmt()
                 .without_time()
@@ -1945,30 +1965,39 @@ mod event_tests {
                 .handle_syscall_event(&mut guest, call)
                 .await
                 .map_err(|error| error.into_errno().expect("an errno"));
-            assert_eq!(result, Ok(0), "shared: {shared}");
+            let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+            let copied = !Arc::ptr_eq(&before, &guest.thread.file_metadata);
+            let copy_event = text.contains("unshared its descriptor table: a copy of its own");
+            if caller == Caller::SharingLeader {
+                assert_eq!(result, Err(Errno::EPERM), "{caller:?}");
+                assert_eq!(
+                    guest.unshare_injections.as_deref(),
+                    Some(&[][..]),
+                    "nothing is performed"
+                );
+                assert!(!copied && !copy_event, "{caller:?}: {text}");
+                assert_eq!(*guest.private_tables.lock().unwrap(), 0);
+                continue;
+            }
+            assert_eq!(result, Ok(0), "{caller:?}");
             assert_eq!(
                 guest.unshare_injections.as_deref(),
                 Some(&[libc::CLONE_FILES as usize][..]),
                 "the call is performed, with the guest's mask"
             );
-            let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
-            let copied = !Arc::ptr_eq(&before, &guest.thread.file_metadata);
+            let shared = caller == Caller::SharingThread;
             assert_eq!(copied, shared, "a copy exactly where the table was shared");
-            assert_eq!(
-                text.contains("unshared its descriptor table: a copy of its own"),
-                shared,
-                "{text}"
-            );
+            assert_eq!(copy_event, shared, "{text}");
             assert_eq!(*guest.private_tables.lock().unwrap(), usize::from(shared));
+            assert_eq!(guest.thread.process_files, old_process_files, "{caller:?}");
             if shared {
                 let table = guest.thread.file_metadata.lock().unwrap();
-                assert_ne!(table.files_id, old_table);
+                assert_ne!(table.files_id, old_table, "a new incarnation");
                 assert!(
                     table.file_handles.contains_key(&FD),
                     "the copy keeps the descriptor"
                 );
                 assert!(!table.may_be_shared(), "the caller alone holds its copy");
-                assert_eq!(guest.thread.process_files, Some(table.files_id));
                 drop(table);
                 assert!(
                     !before.lock().unwrap().may_be_shared(),

@@ -259,6 +259,18 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
             }
         }
+        if flags & libc::CLONE_FILES as u64 != 0
+            && let Some(reason) = Self::leader_table_unshare_refusal(guest)
+        {
+            let reason = format!(
+                "unshare(flags={}): {reason}",
+                crate::syscalls::namespace_refusal::clone_flag_names(flags)
+            );
+            detlog!("[dtid {}] {}", dettid, reason);
+            return Err(self
+                .refuse_unshare_because(guest, Errno::EPERM, &reason)
+                .await);
+        }
         for (flag, reason) in REFUSED_NAMESPACE_FLAGS {
             if flags & flag != 0 {
                 detlog!(
@@ -426,6 +438,28 @@ impl<T: RecordOrReplay> Detcore<T> {
             );
         }
         Ok(())
+    }
+
+    /// Why Detcore refuses an unshare of the calling task's descriptor table
+    /// (`unshare(CLONE_FILES)`, `close_range(CLOSE_RANGE_UNSHARE)`), or
+    /// `None`. A process's leader whose table other threads of its process
+    /// hold too is refused: each thread's record of its process's table
+    /// (`ThreadState::process_files`) would go on naming the table those
+    /// threads keep, while Linux's `/proc/<pid>/fd` shows the leader's copy.
+    pub(crate) fn leader_table_unshare_refusal<G: Guest<Self>>(guest: &G) -> Option<String> {
+        let state = guest.thread_state();
+        let process = state.detpid.unwrap_or(state.dettid);
+        if state.dettid != process {
+            return None;
+        }
+        let threads = state
+            .file_metadata
+            .lock()
+            .unwrap()
+            .holding_threads_of(process);
+        (threads > 1).then(|| {
+            "a process's leader unshares the descriptor table other threads of its process still hold: Detcore keeps each thread's record of its process's table, which would then name the table those threads keep, not the leader's copy that /proc/<pid>/fd shows (named refusal; with --allow-unsupported-syscalls the guest receives EPERM)".to_owned()
+        })
     }
 
     /// Hold the caller's turn until the kernel's thread group of the caller's

@@ -1427,6 +1427,12 @@ impl FileMetadata {
         self.holders.is_empty() || self.holders.values().sum::<usize>() > 1
     }
 
+    /// How many threads of `process` hold this table ([`Self::holders`]): 0
+    /// where none is counted, or the holders are not known.
+    pub(crate) fn holding_threads_of(&self, process: DetPid) -> usize {
+        self.holders.get(&process).copied().unwrap_or(0)
+    }
+
     /// A thread of `process` that holds this table exits, with its whole
     /// process where `whole_process` (an `exit_group`, which ends every
     /// thread of it). Returns whether that left the table to no holder: then

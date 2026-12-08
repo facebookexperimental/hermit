@@ -9652,6 +9652,21 @@ impl<T: RecordOrReplay> Detcore<T> {
         // CLOSE_RANGE_UNSHARE, the caller's table copied first as the kernel
         // copies it.
         let unshare = flags & CLOSE_RANGE_UNSHARE != 0;
+        if unshare && let Some(reason) = Self::leader_table_unshare_refusal(guest) {
+            let reason = format!("close_range(CLOSE_RANGE_UNSHARE): {reason}");
+            crate::syscalls::helpers::report_refusal_reason(
+                self.cfg.panic_on_unsupported_syscalls,
+                &format!("[dtid {}] {reason}", guest.thread_state().dettid),
+            );
+            return self
+                .refuse_unserviceable_operation_because(
+                    guest,
+                    Sysno::close_range,
+                    Errno::EPERM,
+                    &reason,
+                )
+                .await;
+        }
         let cloexec = flags & CLOSE_RANGE_CLOEXEC != 0;
         let range = match (i32::try_from(first), i32::try_from(last)) {
             (Ok(first), Ok(last)) => Some(first..=last),
