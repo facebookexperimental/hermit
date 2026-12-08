@@ -230,33 +230,83 @@ mounts the guest is never shown. Removing a mount point on the host (a login
 manager tearing down `/run/user/<uid>`, another tool unmounting under
 `/data`) detaches the copies of the mounts there in every namespace,
 whatever their propagation (`detach_mounts`). The guest-mount model sees the
-detach at its next reading of the namespace, and decides:
+detach at its next reading of the namespace, before each guest mount-family
+call and once more at the exit of the guest's first process (milestone seat
+A, finding A-M1), and decides:
 
-- It stops the run by name wherever a guest result can observe the detach:
-  a mount the guest is shown, one the guest's call is about to use, one a
-  guest call made, copied, named or consulted, any mount when a task of the
-  namespace has its root moved by `chroot`, and a later call that reads the
-  changed place (an umount of its unlocked parent, a non-recursive bind or a
-  move of it, an umount or move of a mount that covered it).
-- It follows the detach as host input, without stopping, in three cases: a
-  mount whose location no guest root reaches, because another mount covers
-  it (Hermit's own `/run` over the host's `/run/user/<uid>`); a hidden
-  host mount that no guest call made, copied, touched or was shown, whose
-  change comes only through the host filesystem (lead-449 ruling on seat C
-  finding 1, 2026-12-08, (B); the owner may overrule); and the copy that a
-  namespace copy (an `unshare` or a `clone` with `CLONE_NEWNS`) made of such
-  a hidden host mount, as long as no later guest call shows, names or
-  consults that copy (the lead's extension of (B), 2026-12-08). A namespace
-  copy copies the whole table without naming any mount, so the copy is
-  exactly as invisible as its original, and the copying observes nothing of
-  the original, which stays as followable as before. A copy of a mount the
-  guest is shown is shown too, and a copy that a later guest call names (its
-  operand resolves on the copy, or the call consults it) stops as any
-  touched mount does. Reading `/proc/self/mountinfo` does not show such a
-  copy: Detcore presents no hidden mount there. Measured case: crun's
-  `unshare` copied another agent's worktree mount, hidden under `/data`,
-  into the container's namespace; when the host removed that mount during
-  an S2 run, the run stopped by name until this extension.
+- It applies the detach without counting it, when a mount locked for the
+  guest covers the mount's location (ruling (A), below): no route of the
+  guest's reaches it, so it is not host input to the run at all.
+- It follows the detach as host input, without stopping, when a mount the
+  guest could remove covers its location (a mount the guest made itself
+  over a host directory). Its parent is marked as changed, and a later call
+  that reads that parent's children stops then.
+- It stops the run by name wherever a guest lookup or result can observe
+  the detach: a mount the guest is shown, one the guest's call is about to
+  use, any mount when a task of the namespace has its root moved by
+  `chroot`, and every mount a guest path lookup reaches, whoever made it
+  (ruling (B) as milestone seat A restated it, finding A-M1; until then a
+  reachable host mount no guest call had touched, and a namespace copy's
+  copy of one, were followed). The stop names what the guest did with it
+  where it did anything (made, copied, named or consulted it).
+
+#### Ruling (A): every mount Hermit places is locked for the guest
+
+After its setup has made the container's mounts, the container enters a
+user namespace nested in its own with a copy of its mount namespace
+(`reverie::process::Container::lock_mounts` for an image root, before its
+`chroot`; `lock_mounts_of_current_process` in the container's init for a
+host root, right after the mount plan's record, whose IDs it restates in
+the copy's). Linux locks every mount of a copy made for a less privileged
+user namespace (`copy_mnt_ns`, `lock_mnt_tree`): `MNT_LOCKED`, and the
+`MNT_LOCK_*` flags for the read-only, `nodev`, `nosuid`, `noexec` and atime
+settings each has. The guest starts there, as root mapped to the same user,
+and Detcore's model seeds every mount of that namespace but its root as
+locked (`ContainerMountTable::mounts_locked`).
+
+So a mount Hermit places over a host mount, `--mount type=tmpfs,target=/run`
+over the host's `/run/user/<uid>`, covers it whatever the guest does. Route
+by route, against Linux on this host's kernel
+(`hermits_covers_are_locked_for_the_guest_as_in_a_rootless_container`
+compares each with a rootless nested namespace; the measurements of
+2026-12-08 at Hermit `dfbbafdb`, before the lock, are in the lane's
+evidence `d1-cover-proof-dfbbafdb`):
+
+| Route | Before the lock | With the lock |
+|---|---|---|
+| 1. unmount the cover | allowed: the guest listed the host's `/run/user/*` | EINVAL (`MNT_LOCKED`, `can_umount`) |
+| 2. move the cover (`MS_MOVE`; `move_mount` is ENOSYS) | allowed, same | EINVAL (`do_move_mount`) |
+| 3. `pivot_root` onto the cover | allowed, the old root's `/run/user/*` listed | EINVAL (a locked new root) |
+| 4. unmount the cover's copy in an `unshare -m` namespace | allowed, same | EINVAL (copies keep the lock, `clone_mnt`) |
+| 5. crun's `pivot_root(".", ".")` and lazy detach of the old root, with a working directory kept inside it | the cover was disconnected and the host's mounts reached | allowed, and the cover stays attached (`disconnect_mount` keeps locked mounts) |
+| 6. the end of a namespace, with a descriptor kept on its root | the cover was disconnected, same | the cover stays attached (`umount_tree` from `put_mnt_ns`) |
+
+Already closed before the lock: `/proc/<pid>/mountinfo` and `mounts` are
+presented, from the static table or the model, and show no hidden mount
+(the measurement: none of the 9 host rows below `/run` that Linux lists);
+`mountstats` answers ENOENT; `statmount`, `listmount`, `open_tree`,
+`move_mount`, `fspick`, `fsmount` and `mount_setattr` answer ENOSYS; a file
+on a hidden mount reports its nearest shown ancestor's ID in `statx` and
+fdinfo (`ContainerMountTable::hidden_ancestors`), and no lookup reaches one
+while a cover stands; the descriptors the guest inherits are the host's
+standard streams, opened in the host's namespace. A working directory below
+a cover, which the guest inherited as a reference into the hidden copy,
+is looked up again by its path, and Hermit refuses to start there
+(`launch_cwd_through_mounts`).
+
+What remains: a `chroot` before the guest's first mount-family call makes
+Linux serve that task's `mountinfo`, which lists hidden mounts (dh-pg45ma;
+once the model holds the namespace, a chroot's reading is the model's, and
+any detach in a namespace with a chrooted task stops the run). A detach
+inside a tree a lazy detach or a namespace's end left alive is in no
+namespace's table, so the model never sees it (G2); the lock keeps such a
+tree's covers attached, so this concerns only host mounts that were
+reachable there. And a `pivot_root` from the root the guest started with in
+its first namespace, which Hermit's own processes share and which Linux
+would move with it (`chroot_fs_refs`), is refused by name (dh-5zz8j8); one
+in a namespace of the guest's own is followed.
+
+#### Evidence of what was followed
 
 For the mounts it follows, L2 determinism holds relative to an unchanging
 host filesystem, as for every other host-file input: a lookup the guest
@@ -266,9 +316,8 @@ is in what `--verify` compares:
 
 - a line on Hermit's own stderr with the stable prefix
   `HERMIT_HOST_MOUNT_FOLLOWED`, with the count, the model namespace and, for
-  each mount, its kernel mount ID, why it was followed (`covered`,
-  `untouched-host-original` or `untouched-host-copy`) and its mount point. It is not a log record,
-  and no log level hides it;
+  each mount, its kernel mount ID, why it was followed (`covered`) and its
+  mount point. It is not a log record, and no log level hides it;
 - the run summary's `host_mounts_followed` (`--summary-json`), and the
   full `--summary` report's line "The host detached N host mount(s) ...",
   report metadata outside the INFO view;
@@ -285,7 +334,7 @@ syscall records and guest output. Measured case: during the second run of
 a verify pair of a podman build, the host unmounted and remounted another
 user's `/run/user/<uid>`, hidden under Hermit's `/run`. When the run
 report's INFO view still carried the follow line, that line was the pair's
-only difference.
+only difference; with the lock, that detach is not followed at all.
 
 So a verification with follows can match, and `--verify` says so, but an L2
 claim needs zero follows in both runs. The nested-containers harness

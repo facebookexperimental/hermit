@@ -199,6 +199,39 @@ fn mount_rows() -> io::Result<Vec<MountRow>> {
         .collect()
 }
 
+/// The ID (nsfs inode number) of this process's namespace of `kind` (`pid`,
+/// `net` or `ipc`), where its owner is not this process's user namespace
+/// (`NS_GET_USERNS`, which answers EPERM for an owner above it); 0 where this
+/// process's user namespace owns it.
+fn namespace_owned_above(kind: &str) -> Result<u64, Error> {
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+    const NS_GET_USERNS: libc::c_ulong = 0xb701;
+    let namespace = fs::File::open(format!("/proc/self/ns/{kind}"))
+        .with_context(|| format!("Failed to open this process's {kind} namespace"))?;
+    // SAFETY: NS_GET_USERNS takes no argument and returns a new descriptor.
+    let owner = unsafe { libc::ioctl(namespace.as_raw_fd(), NS_GET_USERNS) };
+    if owner < 0 {
+        let error = io::Error::last_os_error();
+        // EPERM: the owner is outside this process's user namespace, an
+        // ancestor of it (ioctl_ns(2)).
+        if error.raw_os_error() == Some(libc::EPERM) {
+            return Ok(namespace.metadata()?.ino());
+        }
+        return Err(error).with_context(|| {
+            format!("Failed to find the owner of this process's {kind} namespace")
+        });
+    }
+    // SAFETY: the descriptor the ioctl returned is this function's to own.
+    let owner = unsafe { fs::File::from_raw_fd(owner) };
+    let user = fs::metadata("/proc/self/ns/user")?.ino();
+    Ok(if owner.metadata()?.ino() == user {
+        0
+    } else {
+        namespace.metadata()?.ino()
+    })
+}
+
 /// This process's mount namespace, every row of it (host FUSE seed rows
 /// included).
 fn namespace_rows() -> Result<Vec<detcore_model::container_mounts::ContainerMount>, Error> {
@@ -751,6 +784,16 @@ pub(super) struct IdentityGuard {
     /// An image root's per-run writable layer, held until the run's
     /// container is gone and then removed ([`ImageOverlay`]).
     pub(super) image_overlay: Option<ImageOverlay>,
+    /// Whether the container these mounts are in locks them for the guest
+    /// ([`GUEST_MOUNTS_LOCKED`]): `ContainerMountTable::mounts_locked`.
+    mounts_locked: bool,
+    /// Whether the container's init is to lock them, once it has recorded
+    /// the plan ([`Self::lock_mounts_if_asked`]).
+    lock_in_init: bool,
+    /// Whether the container has a network namespace of its own
+    /// (`Container::local_networking_only`), which the lock makes anew in
+    /// the guest's nested user namespace.
+    local_network: bool,
 }
 
 /// One mount of the container's mount plan.
@@ -837,7 +880,120 @@ impl IdentityGuard {
             plan: MountPlan::Unrecorded,
             directory_placeholder: None,
             image_overlay: None,
+            mounts_locked: false,
+            lock_in_init: false,
+            local_network: false,
         }
+    }
+
+    /// The container these mounts are in locks them for the guest in its
+    /// setup (`Container::lock_mounts`, [`GUEST_MOUNTS_LOCKED`]).
+    pub(super) fn set_mounts_locked(&mut self) {
+        self.mounts_locked = GUEST_MOUNTS_LOCKED;
+    }
+
+    /// The container's init is to lock these mounts for the guest, once it
+    /// has recorded the plan ([`Self::lock_mounts_if_asked`],
+    /// [`GUEST_MOUNTS_LOCKED`]); `local_network` where the container has a
+    /// network namespace of its own, which the lock makes anew.
+    pub(super) fn lock_mounts_in_init(&mut self, local_network: bool) {
+        self.lock_in_init = GUEST_MOUNTS_LOCKED;
+        self.local_network = local_network;
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-locked-covers): the container's init
+    // locks its mounts after the plan's record and restates the record.
+    /// Lock the container's mounts for the guest, in the container's init,
+    /// right after the plan's record, where [`Self::lock_mounts_in_init`]
+    /// asked for it: the init enters a user namespace nested in the
+    /// container's with a copy of its mount namespace
+    /// (`reverie::process::lock_mounts_of_current_process`), every mount of
+    /// which is locked ([`GUEST_MOUNTS_LOCKED`]), before any thread, tracer or
+    /// guest exists. The record comes first because it rests on the order the
+    /// namespace lists its mounts in, the order they were made
+    /// ([`Self::record_plan`]), which a copy does not keep (it lists them in
+    /// the tree's preorder): the record's rows and the rows each installation
+    /// made are restated in the copy's IDs
+    /// (`detcore_model::container_mounts::copy_correspondence`). A copy keeps
+    /// no mount unbindable, so the host's autofs mounts that a lookup still
+    /// reaches are made unbindable again, as [`namespace_container`] made
+    /// them. Nothing where nothing asked for it.
+    pub(super) fn lock_mounts_if_asked(&mut self) -> Result<(), Error> {
+        if !self.lock_in_init {
+            return Ok(());
+        }
+        self.lock_in_init = false;
+        let before = match &self.plan {
+            MountPlan::Recorded(_, _, Some(rows)) => rows.clone(),
+            _ => namespace_rows()?,
+        };
+        reverie::process::lock_mounts_of_current_process().map_err(|error| {
+            anyhow!(
+                "Failed to lock the container's mounts for the guest in a nested user namespace: \
+                 {error}"
+            )
+        })?;
+        let after = namespace_rows()?;
+        let map = detcore_model::container_mounts::copy_correspondence(&before, &after)
+            .ok_or_else(|| {
+                anyhow!(
+                    "the container's mount namespace and its locked copy do not correspond mount \
+                     for mount"
+                )
+            })?;
+        if let MountPlan::Recorded(_, installations, recorded @ Some(_)) = &mut self.plan {
+            for installation in installations.iter_mut() {
+                for id in &mut installation.ids {
+                    *id = *map.get(id).ok_or_else(|| {
+                        anyhow!(
+                            "the locked copy of the container's mount namespace has no copy of \
+                             the plan's mount {id}"
+                        )
+                    })?;
+                }
+            }
+            *recorded = Some(after.clone());
+        }
+        for row in after
+            .iter()
+            .filter(|row| row.fstype.as_slice() == b"autofs")
+        {
+            let Some(point) =
+                detcore_model::container_mounts::unescape_mountinfo_path(&row.mountpoint)
+            else {
+                continue;
+            };
+            let point = Path::new(std::ffi::OsStr::from_bytes(&point));
+            // Only a mount the path still reaches: a later mount of the setup
+            // may cover it, or stand at its place.
+            let reached = open_path(point)
+                .ok()
+                .and_then(|fd| mount_id_for_fd(fd.as_raw_fd()).ok())
+                == Some(row.raw_mount_id);
+            if reached {
+                let _ = nix::mount::mount(
+                    None::<&str>,
+                    point,
+                    None::<&str>,
+                    nix::mount::MsFlags::MS_UNBINDABLE,
+                    None::<&str>,
+                );
+            }
+        }
+        // The container's network namespace, made anew in the guest's user
+        // namespace, which then owns it: after the record's restatement,
+        // whose correspondence holds the copy's mounts only.
+        if self.local_network {
+            reverie::process::own_network_namespace_anew().map_err(|error| {
+                anyhow!(
+                    "Failed to make the container's network namespace anew in the guest's user \
+                     namespace: {error}"
+                )
+            })?;
+        }
+        self.mounts_locked = true;
+        Ok(())
     }
 
     /// The guest path of the placeholder directory the container's setup
@@ -1152,6 +1308,15 @@ impl IdentityGuard {
             .collect();
         let base = hermit::base_mountpoint_mount_ids();
         let mut table = ContainerMountTable::select(&rows, &installed, &base, &never);
+        table.mounts_locked = self.mounts_locked;
+        if self.mounts_locked {
+            // This init is in the guest's user namespace and in the PID,
+            // network and IPC namespaces the guest starts in: each that the
+            // user namespace does not own is recorded.
+            table.container_pid_ns = namespace_owned_above("pid")?;
+            table.container_net_ns = namespace_owned_above("net")?;
+            table.container_ipc_ns = namespace_owned_above("ipc")?;
+        }
         // Each hidden mount's unique ID, which the kernel never reuses, read
         // with the table: Detcore checks a hidden mount is still attached
         // before it maps a file on its classic ID, which a later mount can
@@ -2240,6 +2405,9 @@ pub(super) fn identity_hardening_mounts_on(
             plan: MountPlan::Unrecorded,
             directory_placeholder: None,
             image_overlay: None,
+            mounts_locked: false,
+            lock_in_init: false,
+            local_network: false,
         },
     ))
 }
@@ -2348,6 +2516,25 @@ pub(super) fn namespace_container(
 /// namespace's message queues through its mqueue filesystem
 /// ([`private_mqueue`]), and a `--namespace-only` guest reaches all of it.
 pub(super) const GUEST_NAMESPACES: Namespace = Namespace::PID.union(Namespace::IPC);
+
+// TODO-HUMAN-REVIEW(nested-containers-locked-covers): every mount Hermit places
+// is locked for the guest, a guest-visible change (BREAKING CHANGES).
+/// Whether the guest's container locks every mount its setup made
+/// (`reverie::process::Container::lock_mounts`, which [`namespace_container`]
+/// and [`image_container`] ask for): after the mounts, the container enters a
+/// user namespace nested in its own with a copy of its mount namespace, and
+/// Linux locks every mount of a copy made for a less privileged user
+/// namespace (`lock_mnt_tree`). The guest can then neither unmount, move nor
+/// `pivot_root` onto a mount Hermit placed (EINVAL), nor clear its read-only,
+/// `nodev`, `nosuid`, `noexec` or atime settings (EPERM), nor reconfigure a
+/// filesystem Hermit mounted (EPERM), as in any unprivileged container; a
+/// lazy unmount of an ancestor, or the end of a namespace, leaves each
+/// attached. So a mount Hermit placed over a host mount covers it whatever
+/// the guest does, and Detcore applies the host's detaches below such a
+/// cover without counting them as followed host input
+/// (`ContainerMountTable::mounts_locked`). The guest's root keeps mapping to
+/// the user who ran Hermit, through one more user namespace.
+pub(super) const GUEST_MOUNTS_LOCKED: bool = true;
 
 /// The container's own `/proc`, a new procfs of its PID namespace.
 pub(super) fn container_proc_mount() -> Mount {
@@ -2957,8 +3144,10 @@ pub(super) fn image_container(
         .map_root()
         .hostname("hermetic-container.local")
         .domainname("local")
-        // As in `default_container`: stop host mount propagation.
-        .mount(Mount::new("/").rprivate());
+        // As in `default_container`: stop host mount propagation, and lock
+        // every mount the setup makes for the guest ([`GUEST_MOUNTS_LOCKED`]).
+        .mount(Mount::new("/").rprivate())
+        .lock_mounts();
 
     // The cache is a deterministic input, not a writable container layer: a
     // guest must not poison later runs or mutate run one underneath
@@ -3096,6 +3285,7 @@ pub(super) fn image_container(
         identity_sources.add_private_tmp(tmpfs)?;
     }
     identity_sources.set_image_root();
+    identity_sources.set_mounts_locked();
     // The run's layer lives as long as the guard, which outlives the run's
     // container, and its root row is shown as the presented overlay root.
     identity_sources.image_overlay = opts.overlay;
@@ -5738,7 +5928,9 @@ pub(super) mod declared_inputs {
 /// held until after `Container::run` returns.
 pub(super) fn deterministic_container() -> Result<(Container, IdentityGuard), Error> {
     let mut container = default_container(true)?;
-    let (mounts, identity_guard) = identity_hardening_mounts(None)?;
+    let (mounts, mut identity_guard) = identity_hardening_mounts(None)?;
+    container.lock_mounts();
+    identity_guard.set_mounts_locked();
     container.mounts(mounts.iter().map(|planned| planned.mount.clone()));
     Ok((container, identity_guard))
 }
@@ -9414,6 +9606,9 @@ mod tests {
             plan: MountPlan::Unrecorded,
             directory_placeholder: None,
             image_overlay: None,
+            mounts_locked: false,
+            lock_in_init: false,
+            local_network: false,
         };
 
         let rewrites = guard.mountinfo_root_rewrites().unwrap();
@@ -9518,6 +9713,9 @@ mod tests {
             plan: MountPlan::Unrecorded,
             directory_placeholder: None,
             image_overlay: None,
+            mounts_locked: false,
+            lock_in_init: false,
+            local_network: false,
         };
 
         let error = guard.mountinfo_root_rewrites().unwrap_err().to_string();

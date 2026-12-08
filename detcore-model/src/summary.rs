@@ -282,12 +282,12 @@ pub struct FollowedHostMount {
     /// Its mount point, as the model held it.
     pub mount_point: String,
     /// Why no guest result could observe it: `covered` (no guest root
-    /// reaches its location), `untouched-host-original` (a hidden host
-    /// mount no guest call copied, touched or was shown, which only the host
-    /// filesystem changes; lead-449 ruling on seat C finding 1, 2026-12-08)
-    /// or `untouched-host-copy` (a namespace copy's copy of such a mount that
-    /// no later guest call showed, named or consulted; the lead's extension
-    /// of that ruling, 2026-12-08).
+    /// reaches its location, which a mount the guest could remove covers;
+    /// lead-449 ruling on seat C finding 1, 2026-12-08). A detach a guest
+    /// lookup reaches stops the run instead (milestone seat A, finding A-M1),
+    /// and one below a mount locked for the guest is not host input at all
+    /// (ruling (A)). Recordings from before name `untouched-host-original`
+    /// and `untouched-host-copy` as well.
     pub reason: String,
 }
 

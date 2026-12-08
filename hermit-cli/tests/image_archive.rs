@@ -64,6 +64,15 @@ static inline long sys3(long n, long a, long b, long c) {
                      : "rcx", "r11", "memory");
     return ret;
 }
+static inline long sys5(long n, long a, long b, long c, long d, long e) {
+    long ret;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    __asm__ volatile("syscall" : "=a"(ret)
+                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
 static u64 slen(const char *s) {
     u64 n = 0;
     while (s[n] != '\0') n++;
@@ -93,7 +102,11 @@ static char cwd_buf[4096];
 static char io_buf[4096];
 /* Mount-test operations, one per guest argument after argv[0]:
  * "read:<path>" prints FILE <path>=<contents> (or =ERR<errno>),
- * "write:<path>:<text>" writes and prints WROTE <path> (or ERR<errno>).
+ * "write:<path>:<text>" writes and prints WROTE <path> (or ERR<errno>),
+ * "remount-bind-ro:<path>" makes the mount at <path> read-only, as crun's
+ * fallback does (mount(NULL, path, NULL, MS_REMOUNT|MS_BIND|MS_RDONLY)),
+ * and prints REMOUNT <path>=OK (or =ERR<errno>), and "umount:<path>"
+ * unmounts it (umount2(path, 0)) and prints UMOUNT <path>=OK (or ERR).
  * With no such arguments the guest's output is exactly as before. */
 static void write_errno(long r) {
     long e = -r;
@@ -130,6 +143,23 @@ static void guest_ops(char **argv, long argc) {
                 if (n < 0) write_errno(n);
                 sys3(3, fd, 0, 0);
             }
+            write_str("\n");
+        } else if (has_prefix(arg, "remount-bind-ro:")) {
+            const char *path = arg + 16;
+            /* mount=165; MS_RDONLY|MS_REMOUNT|MS_BIND = 0x1|0x20|0x1000. */
+            long r = sys5(165, 0, (long)path, 0, 0x1021, 0);
+            write_str("REMOUNT ");
+            write_str(path);
+            write_str("=");
+            if (r < 0) write_errno(r); else write_str("OK");
+            write_str("\n");
+        } else if (has_prefix(arg, "umount:")) {
+            const char *path = arg + 7;
+            long r = sys3(166, (long)path, 0, 0); /* umount2 */
+            write_str("UMOUNT ");
+            write_str(path);
+            write_str("=");
+            if (r < 0) write_errno(r); else write_str("OK");
             write_str("\n");
         } else if (has_prefix(arg, "write:")) {
             const char *rest = arg + 6;
@@ -803,6 +833,40 @@ fn oci_dir_materializes_runs_and_reuses_cache() {
         "second run must reuse the cached tree, not re-apply layers"
     );
     assert_eq!(find_rootfs(&cache), rootfs, "same cache dir reused");
+}
+
+/// Every mount Hermit places in an image root is locked for the guest
+/// (lead-449's ruling (A)), `/dev/null`'s bind of the host's device node
+/// among them, whose `nosuid` Linux therefore keeps: crun's fallback when
+/// `mount_setattr` is missing, `mount(NULL, "/dev/null", NULL,
+/// MS_REMOUNT | MS_BIND | MS_RDONLY)`, which would clear it, gets EPERM, and
+/// an unmount gets EINVAL, as in any unprivileged container. Before the
+/// lock the model did not hold the bind's locked flags and stopped the run
+/// on the kernel's EPERM ("the call failed with errno 1 but the model
+/// predicted success", S2 with the overlay driver on the pinned image), and
+/// the unmount succeeded.
+#[test]
+fn an_image_guest_cannot_clear_or_unmount_hermits_locked_dev_null() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cache = tmp.path().join("cache");
+    let image_dir = tmp.path().join("oci-image");
+    write_valid_oci_dir(&image_dir);
+    let output = run_hermit(
+        &cache,
+        &[
+            "run".to_string(),
+            format!("--image=oci-dir:{}", image_dir.display()),
+            "--strict".to_string(),
+            "--".to_string(),
+            "/bin/guest".to_string(),
+            "remount-bind-ro:/dev/null".to_string(),
+            "umount:/dev/null".to_string(),
+        ],
+    );
+    assert_guest_ran(&output);
+    let stdout = stdout_of(&output);
+    assert!(stdout.contains("REMOUNT /dev/null=ERR1\n"), "{stdout}");
+    assert!(stdout.contains("UMOUNT /dev/null=ERR22\n"), "{stdout}");
 }
 
 /// `--mount` and `--bind` compose with `--image`: a bind mount, a tmpfs,

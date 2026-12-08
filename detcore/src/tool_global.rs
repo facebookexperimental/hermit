@@ -8845,6 +8845,11 @@ impl GlobalState {
             shown,
             device_rewrites: self.cfg.mountinfo_device_rewrites.iter().copied().collect(),
             mountpoint_rewrites,
+            mounts_locked: self
+                .cfg
+                .container_mount_table
+                .as_ref()
+                .is_some_and(|table| table.mounts_locked),
         };
         let presentation = DetPresentation {
             memory: crate::machine::MachineDescription::of(&self.cfg).memory,
