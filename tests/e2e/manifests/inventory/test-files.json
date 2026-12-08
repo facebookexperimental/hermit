@@ -3829,6 +3829,12 @@
       "why": "tests/c/uprobe_gap_probe.c is owned by hermit-cli/tests/unknown_syscall_refusal.rs: The Rust CLI integration test compiles this probe of the two in-range gaps in Hermit's pinned x86-64 table (335 uretprobe and 336 uprobe) and pins the native-vs-Hermit ptrace outcomes, since kernels that wire them handle them before seccomp so the ptrace backend cannot intercept them (https://github.com/rrnewton/hermit/issues/5480); it remains a guest fixture because the pinned outcome is a kernel-dependent native comparison a generic manifest cannot express."
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/user_ns_fsid_rows.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/user_ns_fsid_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_setfsuid_in_a_guest_user_namespace_returns_its_fs_id compiles this guest, which makes and maps its own user namespace (uid 7, gid 8) and calls setfsuid and setfsgid there, and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/userfaultfd_self_service.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",

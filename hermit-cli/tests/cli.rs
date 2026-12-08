@@ -209,6 +209,7 @@ static RECORD_LOCK_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SETNS_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static UNSHARE_TASK_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLOSE_RANGE_UNSHARE_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static USER_NS_FSID_ROWS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGKILL_ROBUST_PSHARED_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GUEST_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCESS_SIGNAL_TARGET_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -3581,6 +3582,11 @@ fn sigchld_busy_sibling_guest() -> &'static Path {
 /// `tests/c/unshare_task_rows.c`, built once per test process.
 fn unshare_task_rows_guest() -> &'static Path {
     UNSHARE_TASK_ROWS_GUEST.get_or_init(|| compile_c_guest("unshare_task_rows"))
+}
+
+/// `tests/c/user_ns_fsid_rows.c`, built once per test process.
+fn user_ns_fsid_rows_guest() -> &'static Path {
+    USER_NS_FSID_ROWS_GUEST.get_or_init(|| compile_c_guest("user_ns_fsid_rows"))
 }
 
 /// `tests/c/close_range_unshare_rows.c`, built once per test process.
@@ -28031,6 +28037,25 @@ fn run_ptrace_unshare_of_task_sharing_flags_follows_linux() {
          alone unshare(CLONE_FS): 0\n\
          alone fcntl(shared, F_GETFD): 0\n\
          child status: 0\n\
+         done\n"
+    );
+}
+
+/// tests/c/user_ns_fsid_rows.c: in a user namespace the guest makes and maps
+/// (uid 7, gid 8, as rr's unshare test maps them), setfsuid and setfsgid
+/// return the previous filesystem id, the kernel's there: Detcore answers
+/// them from the kernel's current fs-id and changes nothing, as the identity
+/// queries are already the kernel's there. Strict verify at bitwise parity,
+/// printing what Linux prints.
+#[test]
+fn run_ptrace_setfsuid_in_a_guest_user_namespace_returns_its_fs_id() {
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        strict_verified_stdout(user_ns_fsid_rows_guest()),
+        "getuid: 7, getgid: 8\n\
+         setfsuid(7): 7\n\
+         setfsgid(8): 8\n\
+         setfsuid(-1): 7\n\
          done\n"
     );
 }
