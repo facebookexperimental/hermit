@@ -53,9 +53,12 @@ use tracing::warn;
 
 use super::deterministic_stdio_inode_for_resource;
 use crate::config::SchedHeuristic;
+use crate::detlog;
 use crate::dirents::*;
 use crate::fd::*;
 use crate::fifo_peer::FifoPeer;
+use crate::file_owner::FileOwner;
+use crate::file_owner::OwnerRequest;
 use crate::procfs::DeviceNodeAttribute;
 use crate::procfs::MountInfoSnapshot;
 use crate::procfs::ProcfsFile;
@@ -11202,7 +11205,15 @@ impl<T: RecordOrReplay> Detcore<T> {
             .with_detfd(call.fd(), |detfd| detfd.procfs_rendering_template())?;
         // A process's `mountinfo` or `mounts`, in a run with a container
         // mount table: the table's bytes, whoever opened the file.
-        let mount_table = self.mount_table_snapshot(guest, call.fd())?;
+        // A task whose mount namespace the guest-mount model holds reads the
+        // model's rendering, already numbered for the guest
+        // (`syscalls::guest_mounts`); every other reads the static table.
+        let modeled_mount_table = self.modeled_mount_table_for_fd(guest, call.fd()).await?;
+        let model_rendered = modeled_mount_table.is_some();
+        let mount_table = match modeled_mount_table {
+            Some(bytes) => Some(bytes),
+            None => self.mount_table_snapshot(guest, call.fd())?,
+        };
         // `/proc/locks` where the guest's procfs is not the kernel's: the
         // lock ledger's rows, whoever opened the file (Detcore, or the
         // backend's own procfs through a spelling Detcore does not resolve,
@@ -11362,9 +11373,10 @@ impl<T: RecordOrReplay> Detcore<T> {
         // runtime state, not part of that namespace; exclude the class at
         // capture so snapshot identity assignment and every later read agree
         // on the same membership.
-        let contents = if guest
-            .thread_state()
-            .with_detfd(call.fd(), |detfd| detfd.procfs_needs_mountinfo_identities())?
+        let contents = if !model_rendered
+            && guest
+                .thread_state()
+                .with_detfd(call.fd(), |detfd| detfd.procfs_needs_mountinfo_identities())?
         {
             crate::procfs::exclude_ephemeral_host_seed_mounts(&raw_contents)
         } else {
@@ -11431,6 +11443,19 @@ impl<T: RecordOrReplay> Detcore<T> {
             std::path::Path::new("/dev/ptmx"),
             std::path::Path::new("/dev/pts/ptmx"),
         ]);
+        // `/proc/sys/kernel/hostname` and `domainname` show the reader's UTS
+        // namespace's names from Detcore's record, which keeps the UTS
+        // namespace on every backend (`syscalls::unshare_namespaces`).
+        let uts_name = match guest
+            .thread_state()
+            .with_detfd(call.fd(), |detfd| detfd.procfs_uts_name_kind())?
+        {
+            Some(domain) => {
+                let (hostname, domainname) = self.own_uts_names(guest).await;
+                Some(if domain { domainname } else { hostname })
+            }
+            None => None,
+        };
         let target_fd = guest
             .thread_state()
             .with_detfd(call.fd(), |detfd| detfd.procfs_target_fd())?;
@@ -11777,9 +11802,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 mapping_identities.insert((raw_dev, raw_inode), (det_dev, det_inode.as_raw()));
             }
         }
-        let mountinfo = if guest
-            .thread_state()
-            .with_detfd(call.fd(), |detfd| detfd.procfs_needs_mountinfo_identities())?
+        let mountinfo = if !model_rendered
+            && guest
+                .thread_state()
+                .with_detfd(call.fd(), |detfd| detfd.procfs_needs_mountinfo_identities())?
         {
             let mut rows = crate::procfs::parse_mountinfo(&contents).ok_or_else(|| {
                 Error::Tool(anyhow::anyhow!(
@@ -11990,6 +12016,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 ProcfsSnapshotContext {
                     mapping_identities: mapping_identities.clone(),
                     mountinfo: mountinfo.clone(),
+                    model_rendered_mounts: model_rendered,
                     virtual_uptime_seconds,
                     virtual_boot_time_seconds,
                     virtual_realtime_seconds,
@@ -11998,6 +12025,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     virtual_pty_count,
                     fdinfo_identity,
                     random_uuid,
+                    uts_name: uts_name.clone(),
                     virtual_cpuinfo: virtual_cpuinfo.clone(),
                     virtual_arch_status: virtual_arch_status.clone(),
                     machine: machine.clone(),
@@ -12178,6 +12206,36 @@ impl<T: RecordOrReplay> Detcore<T> {
                 table.mounts(&guest.config().mountinfo_root_rewrites)
             }
         }))
+    }
+
+    /// The model's rendering of the process `mountinfo` or `mounts` open as
+    /// `fd`, when the task it names is in a mount namespace the guest-mount
+    /// model holds (`syscalls::guest_mounts`); `None` for every other file
+    /// and task.
+    async fn modeled_mount_table_for_fd<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+    ) -> Result<Option<Vec<u8>>, Errno> {
+        let (rendering, task) = guest.thread_state().with_detfd(fd, |detfd| {
+            (
+                detfd.procfs_mount_table_rendering(),
+                detfd.procfs_bound_task(),
+            )
+        })?;
+        let Some(rendering) = rendering else {
+            return Ok(None);
+        };
+        let task = task.map_or(guest.thread_state().dettid, |task| {
+            crate::types::DetTid::from_raw(task.thread.unwrap_or(task.process))
+        });
+        Ok(self
+            .modeled_mount_table(
+                guest,
+                task,
+                rendering == crate::procfs::MountTableRendering::Mounts,
+            )
+            .await)
     }
 
     /// The runtime of `thread`, its user plus system time, where it is the
@@ -15075,13 +15133,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         };
         let reread = || procfs_inode::procfs_mounts(tid, stat.dev, true);
-        match procfs_inode::path_within(
-            &mounts,
-            mount_id,
-            &canonical,
-            reread,
-            procfs_inode::mount_root,
-        ) {
+        let task = std::path::PathBuf::from(format!("/proc/{tid}"));
+        match procfs_inode::path_within(&mounts, mount_id, &canonical, reread, |point| {
+            procfs_inode::mount_root_in(&task, point)
+        }) {
             Ok(within) => ProcfsEntry::At(within),
             // The guest reached the file through a mount that its mount
             // table, read again, does not list at a mount point where Detcore
@@ -15251,7 +15306,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             return self.rendered_metadata(guest, path).await;
         }
-        let (d_ino, global_mtime) = match inode_override {
+        let (d_ino, global_mtime, owner) = match inode_override {
             // The container's stdio streams have fixed inodes and always
             // report the epoch: whatever backs them on the host (a pipe, a
             // terminal, a redirected file) is not part of the guest's view.
@@ -15260,7 +15315,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     .timestamp_nanos_opt()
                     .expect("epoch cannot be represented in nanoseconds")
                     as u64;
-                (inode, LogicalTime::from_nanos(nanos))
+                (inode, LogicalTime::from_nanos(nanos), None)
             }
             None => {
                 // statx fills stx_mtime only when it reports STATX_MTIME.
@@ -15308,10 +15363,11 @@ impl<T: RecordOrReplay> Detcore<T> {
                         (
                             DetInode::mint(procfs_inode::rendered_inode(path)),
                             LogicalTime::from_nanos(nanos),
+                            None,
                         )
                     }
                     None => {
-                        determinize_inode_observing_mtime(
+                        determinize_stat_inode(
                             guest,
                             stat.raw_inode(),
                             procfs.name(stat.dev),
@@ -15325,6 +15381,22 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
         let host_inode = stat.inode;
         stat.inode = d_ino.as_raw(); // Reveal only the deterministic inode.
+
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-M8): presenting Detcore's
+        // ownership table. A file a guest's `chown` family gave an owner the
+        // host filesystem cannot store shows that owner, in each id field
+        // the call reports (statx fills `stx_uid` and `stx_gid` only with
+        // `STATX_UID` and `STATX_GID`); a file without an entry shows the
+        // kernel's answer, as before the table existed (`crate::file_owner`).
+        if let Some(owner) = owner {
+            if stat.mask.contains(StatxMask::STATX_UID) {
+                stat.uid = owner.uid;
+            }
+            if stat.mask.contains(StatxMask::STATX_GID) {
+                stat.gid = owner.gid;
+            }
+        }
 
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(PR-1056): Deterministic st_dev remapping.
@@ -18956,12 +19028,29 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// Routed through `record_or_replay` rather than `inject`, so a replay does
     /// not need the guest's filesystem to still exist.
     ///
-    /// **Semantic boundary, stated explicitly.** Detcore does not model
-    /// per-file ownership, so the success is not observable through a later
-    /// `stat`. A guest that chowns to a foreign uid and reads the owner back
-    /// sees the unchanged owner — a divergence a single-uid container cannot
-    /// avoid, and strictly smaller than the status quo in which the guest
-    /// believes it is root and cannot chown at all.
+    /// **The identity assignment goes to Detcore's ownership table** (step M8
+    /// of the guest-mounts design, `crate::file_owner`), with virtual metadata
+    /// on: the host filesystem, which maps one id, cannot store it. Once the
+    /// sentinel call has succeeded, the object it changed is looked up again
+    /// with the call's own target selection (`fstat` of `fchown`'s descriptor;
+    /// `fstatat` with the call's directory, path and flags, so `chown`
+    /// follows a final symbolic link, `lchown` and `AT_SYMLINK_NOFOLLOW` do
+    /// not, and `AT_EMPTY_PATH` names the descriptor), after the call so that
+    /// an identity the call itself moved (an overlay copy-up) is the one
+    /// recorded. Its `(st_dev, st_ino)` names the file to the inode pool,
+    /// which keys the table by Detcore's deterministic number, and its
+    /// `st_uid` and `st_gid` are the owner the kernel shows, which `-1`
+    /// keeps for a file the table has no entry for (`InodePool::change_owner`).
+    /// A later `stat` or `statx` shows the table's owner
+    /// (`Self::determinize_stat`), and every change is a DETLOG record naming
+    /// the deterministic number, never a host inode. A call naming neither id
+    /// changes no entry and is not looked up again. Without virtual metadata,
+    /// `stat` shows the host's metadata and nothing is recorded, as before.
+    ///
+    /// The guest stays root for permission checks (the design's first
+    /// version): the kernel checks the host owner, which the guest is, and
+    /// the table changes no permission. The secure-execution decision for a
+    /// set-id image (`crate::secure_exec`) still reads the host owner.
     ///
     /// **Residual, also stated.** This emulates ownership permission and target
     /// validation, not every write-time filesystem policy. In particular a
@@ -18983,10 +19072,15 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// a file it created — is the owning case, and it succeeds.
     ///
     /// The behavioural contract is bracketed end to end by
-    /// `hermit-cli/tests/chown_virtual_root_identity.rs`; the unit tests in
-    /// `syscall_classification` pin membership only and cannot see this
-    /// function's result.
-    pub async fn handle_ownership_change_noop<G: Guest<Self>>(
+    /// `hermit-cli/tests/chown_virtual_root_identity.rs`: its virtual-root
+    /// cases run without virtual metadata, and
+    /// `chown_family_owners_reach_stat_through_detcores_table` runs the table;
+    /// the unit tests in `syscall_classification` pin membership only and
+    /// cannot see this function's result.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-M8): the identity half recorded in
+    // Detcore's ownership table instead of dropped.
+    pub async fn handle_ownership_change<G: Guest<Self>>(
         &self,
         guest: &mut G,
         call: Syscall,
@@ -19003,7 +19097,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
         if !ownership_change {
             warn!(
-                "ownership-change no-op reached with an unexpected syscall {:?}; \
+                "ownership change reached with an unexpected syscall {:?}; \
                  refusing unvalidated success",
                 call.number()
             );
@@ -19114,7 +19208,130 @@ impl<T: RecordOrReplay> Detcore<T> {
             _ => return Err(Error::Errno(Errno::ENOSYS)),
         };
         self.record_or_replay(guest, consequence).await?;
+
+        // Identity half, into Detcore's ownership table.
+        if guest.config().virtualize_metadata {
+            self.record_ownership_change(guest, &call).await?;
+        }
         Ok(0)
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-M8): recording a successful chown's
+    // ids in Detcore's ownership table.
+    /// Record the ids the successful ownership change `call` names in
+    /// Detcore's ownership table, for the object the call changed, and log
+    /// the change (see [`Self::handle_ownership_change`]).
+    async fn record_ownership_change<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: &Syscall,
+    ) -> Result<(), Error> {
+        let request = match call {
+            Syscall::Fchown(c) => OwnerRequest::from_call(c.owner(), c.group()),
+            #[cfg(target_arch = "x86_64")]
+            Syscall::Chown(c) => OwnerRequest::from_call(c.owner(), c.group()),
+            #[cfg(target_arch = "x86_64")]
+            Syscall::Lchown(c) => OwnerRequest::from_call(c.owner(), c.group()),
+            Syscall::Fchownat(c) => OwnerRequest::from_call(c.owner(), c.group()),
+            _ => return Err(Error::Errno(Errno::ENOSYS)),
+        };
+        if request.names_no_id() {
+            return Ok(());
+        }
+        let stat = match self.ownership_target_stat(guest, call).await {
+            Ok(stat) => stat,
+            // The call changed its target, and no guest thread ran since, but
+            // the target is gone: something outside the container removed or
+            // replaced it. The table cannot name the file, so the change is
+            // lost, loudly.
+            Err(error) => {
+                warn!(
+                    "[dtid {}] {:?} succeeded, but its target could not be found again \
+                     ({:?}); the ownership table does not record the change",
+                    guest.thread_state().dettid,
+                    call.number(),
+                    error
+                );
+                return Ok(());
+            }
+        };
+        let kernel = FileOwner {
+            uid: stat.st_uid,
+            gid: stat.st_gid,
+        };
+        let change = change_file_owner(
+            guest,
+            RawInode::new(stat.st_dev, stat.st_ino),
+            stat.st_nlink > 0,
+            kernel,
+            request,
+        )
+        .await;
+        if let Some(change) = change {
+            detlog!(
+                "[dtid {}] {:?} changed the owner of inode {} from {} to {}",
+                guest.thread_state().dettid,
+                call.number(),
+                change.inode.as_raw(),
+                change.before,
+                change.after
+            );
+        }
+        Ok(())
+    }
+
+    /// `stat` of the object the ownership change `call` names, with the
+    /// call's own target selection: `fstat` of `fchown`'s descriptor, and for
+    /// the path variants an `fstatat` with the call's directory, path and
+    /// flags. The scratch buffer is cleared before this returns, so no host
+    /// metadata stays in guest memory.
+    async fn ownership_target_stat<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: &Syscall,
+    ) -> Result<libc::stat, Error> {
+        let mut stack = guest.stack().await;
+        let statptr: StatPtr = StatPtr(stack.reserve());
+        let _guard = stack.commit()?;
+        let lookup = match call {
+            Syscall::Fchown(c) => Syscall::Fstat(
+                syscalls::Fstat::new()
+                    .with_fd(c.fd())
+                    .with_stat(Some(statptr)),
+            ),
+            #[cfg(target_arch = "x86_64")]
+            Syscall::Chown(c) => crate::arch::fstatat_syscall(
+                syscalls::Fstatat::new()
+                    .with_dirfd(libc::AT_FDCWD)
+                    .with_path(c.path())
+                    .with_stat(Some(statptr))
+                    .with_flags(AtFlags::empty()),
+            ),
+            #[cfg(target_arch = "x86_64")]
+            Syscall::Lchown(c) => crate::arch::fstatat_syscall(
+                syscalls::Fstatat::new()
+                    .with_dirfd(libc::AT_FDCWD)
+                    .with_path(c.path())
+                    .with_stat(Some(statptr))
+                    .with_flags(AtFlags::AT_SYMLINK_NOFOLLOW),
+            ),
+            Syscall::Fchownat(c) => crate::arch::fstatat_syscall(
+                syscalls::Fstatat::new()
+                    .with_dirfd(c.dirfd())
+                    .with_path(c.path())
+                    .with_stat(Some(statptr))
+                    .with_flags(c.flags()),
+            ),
+            _ => return Err(Error::Errno(Errno::ENOSYS)),
+        };
+        let result = self.record_or_replay(guest, lookup).await;
+        let stat = statptr.read(&guest.memory());
+        guest
+            .memory()
+            .write_exact(statptr.0.cast(), &[0; std::mem::size_of::<libc::stat>()])?;
+        result?;
+        Ok(stat?)
     }
 
     /// Overwrite the host-varying fields of a `statfs` result buffer with fixed

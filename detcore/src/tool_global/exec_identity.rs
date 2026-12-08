@@ -82,6 +82,9 @@ impl GlobalState {
             .lock()
             .unwrap()
             .transfer_root(former, current);
+        // And its namespaces: Linux's `de_thread` gives the exec'ing task the
+        // leader's pid, and the task keeps its own `nsproxy`.
+        sched.thread_tree.other_namespaces.transfer(former, current);
         self.completed_exec_transfers.lock().unwrap().insert(
             process,
             ExecTransferReceipt {

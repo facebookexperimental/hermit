@@ -2253,14 +2253,27 @@ impl<T: RecordOrReplay> Detcore<T> {
         if state.nested_pid_namespace
             || state.changed_root.load(std::sync::atomic::Ordering::SeqCst)
             || spelled.as_os_str().len() >= libc::PATH_MAX as usize
-            // A namespace link of a task whose links may differ from the
-            // container's: the kernel's lookup, then the record's target
-            // (`Detcore::namespace_link_target`).
-            || (state.namespaces_differ && canonical_namespace_target(path).is_some())
         {
             return Ok(None);
         }
-        let tid = state.dettid.as_raw();
+        // A namespace link of a task whose links may differ from the
+        // container's: the record's target (`Detcore::namespace_link_target`),
+        // answered here as every decided link is, so that no backend's `/proc`
+        // is asked for it (KVM's refuses the namespace links).
+        if guest.thread_state().namespaces_differ
+            && let Some(target) = self.namespace_link_target(guest, path).await
+        {
+            let size = readlink_size(buffer_len)?;
+            let target = target?;
+            let copied = target.len().min(size);
+            let address = buffer.ok_or(Errno::EFAULT)?;
+            guest
+                .memory()
+                .write_exact(address.cast::<u8>(), &target[..copied])
+                .map_err(|_| Errno::EFAULT)?;
+            return Ok(Some(copied as i64));
+        }
+        let tid = guest.thread_state().dettid.as_raw();
         // Where Detcore serves the caller's own task directories (KVM, where
         // record and replay do not run), empty and `.` components before
         // `proc` name nothing, as they name nothing after it (`//proc/self`),

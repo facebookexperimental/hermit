@@ -483,15 +483,37 @@ mod tests {
         // in a `SharedOpenFile` model, so a build at 64 and this one refuse
         // each other. after(64); digest computed at this head.
         (65, "00de14fceff36d40", "878bf500cb907b38"),
-        // Appends the namespace record's requests and responses
-        // (`UnshareNamespaces`, `SetUtsName`, `NamespaceLinks`, which landed
-        // on this base without a row of their own) and the network
-        // namespace ones (`RequestNamespacePort`, `AddNamespaceUsedPort`,
-        // `OwnNetNamespace`), and adds `net_namespace` to the open file
+        // GlobalRequest::UnshareNamespaces, SetUtsName and NamespaceLinks
+        // and their responses: the record of the namespaces guests make by
+        // unshare (`scheduler::other_namespaces`), so a build at 65 and this
+        // one refuse each other. after(65); digest computed at this head.
+        (66, "f860063a68b5f10b", "878bf500cb907b38"),
+        // Adds `GuestMounts` (the guest-mount model's requests and answers)
+        // and `MarkPivotedRoot` to the global RPC (plan
+        // 2026-11-19-hermit-guest-mounts, steps M1 and M4b). A build at 66
+        // and this one refuse each other. after(66); digest computed at this
+        // head.
+        (67, "0255b657194e77a5", "878bf500cb907b38"),
+        // Adds `ChangeFileOwner` and its response, the ownership table's
+        // change (`crate::file_owner`, step M8), and widens the
+        // `DeterminizeInode` answer with the file's owner entry. Bincode
+        // encodes both by position, so a build at 67 and this one refuse each
+        // other. after(67); digest computed at this head.
+        (68, "8a6c8fb723ef845a", "878bf500cb907b38"),
+        // GlobalRequest::UtsAuthority and UtsNames and their responses, and
+        // ProcfsKind::UtsName in the procfs open file model: the UTS
+        // namespace Detcore keeps on every backend, so a build at 68 and this
+        // one refuse each other. after(68); digest computed at this head.
+        (69, "750f6de29d923852", "878bf500cb907b38"),
+        // Adds the network namespace requests (`RequestNamespacePort`,
+        // `AddNamespaceUsedPort`, `OwnNetNamespace`) and their response
+        // (`OwnNetNamespace`), and `net_namespace` on the open file
         // description the shared open-file model encodes
         // (`OPEN_FILE_MODEL_WIRE`): a socket keeps the network namespace it
-        // was made in. after(65); digest computed at this head.
-        (66, "09a3d9c94b6b012f", "878bf500cb907b38"),
+        // was made in, and its binding space and SO_NETNS_COOKIE follow it.
+        // A build at 69 and this one refuse each other. after(69); digest
+        // computed at this head.
+        (70, "023c110182802ba0", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

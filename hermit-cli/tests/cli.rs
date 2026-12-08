@@ -16955,15 +16955,25 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
             stderr(&output)
         );
     }
-    for (call, expected) in [
-        ("nested", "unshare: Operation not permitted\n"),
-        ("seccomp", "seccomp: Function not implemented\n"),
-    ] {
+    for (call, expected) in [("seccomp", "seccomp: Function not implemented\n")] {
         let output =
             no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], &[call]);
         assert_eq!(output.status.code(), Some(1), "{call}: {}", stderr(&output));
         assert_eq!(stdout(&output), expected, "{call}: {}", stderr(&output));
     }
+    // "nested": unshare(CLONE_NEWPID) is performed (the guest here is root
+    // in this test's user namespace), and Linux then refuses a clone3 with
+    // CLONE_NEWPID from a task whose children namespace is not its own
+    // (`copy_pid_ns`), EINVAL, before it looks at the set_tid array.
+    let output =
+        no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], &["nested"]);
+    assert_eq!(output.status.code(), Some(0), "nested: {}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "clone3 nested: Invalid argument\n",
+        "nested: {}",
+        stderr(&output)
+    );
 }
 
 /// A `--pid-base` whose first IDs a task already holds (PID 1, this

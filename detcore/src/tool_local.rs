@@ -6695,6 +6695,15 @@ pub struct ThreadState<T> {
     #[serde(default)]
     pub(crate) namespaces_differ: bool,
 
+    /// This task lives in a user namespace a guest made
+    /// (`clone(CLONE_NEWUSER)` or `unshare(CLONE_NEWUSER)`, by it or a task
+    /// it descends from), whose id maps only the guest writes: its credential
+    /// queries are the kernel's answers in that namespace (the overflow id
+    /// 65534 for an id no map names yet), not the container's fixed root
+    /// identity. Every other task keeps that identity.
+    #[serde(default)]
+    pub(crate) in_guest_user_namespace: bool,
+
     /// This task's network namespace, as far as it knows without asking
     /// Detcore's record (`scheduler::other_namespaces::TaskNetNamespace`).
     /// A socket it makes lives there for good (`DetFd::net_namespace`). Per
@@ -8233,6 +8242,7 @@ impl<T> ThreadState<T> {
             nested_pid_namespace: false,
             pid_for_children_unshared: false,
             namespaces_differ: false,
+            in_guest_user_namespace: false,
             net_namespace: Default::default(),
             changed_root: Default::default(),
             fs_apart_from_leader: false,

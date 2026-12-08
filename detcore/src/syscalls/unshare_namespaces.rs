@@ -10,9 +10,10 @@
 //! UTS namespace's `sethostname(2)` and `setdomainname(2)`.
 //!
 //! The `unshare` handler asks two questions of this module around the one
-//! real `unshare` it performs with the guest's whole mask (Linux applies every
-//! bit of one call together, so the kernel beneath the backend then holds the
-//! real namespaces):
+//! real `unshare` it performs with the guest's mask less the UTS bit
+//! ([`OtherNsPlan::performed_flags`]; Linux applies every bit of one call
+//! together, so the kernel beneath the backend then holds the real
+//! namespaces of the other kinds):
 //!
 //! - [`Detcore::decide_other_namespaces`], before: Linux's own errors for the
 //!   bits this module owns, and a named refusal for the kinds Detcore does not
@@ -21,12 +22,34 @@
 //!   performed call's result: Detcore's records follow what the kernel did
 //!   (`scheduler::other_namespaces`), and only a success changes them.
 //!
-//! The mount part (`CLONE_NEWNS`) is decided and committed by the mount model,
-//! not here; this module ignores that bit.
+//! The mount part (`CLONE_NEWNS`, `UNSHARE_EMPTY_MNTNS`) is decided and
+//! committed by the mount model, not here; this module ignores those bits,
+//! except that `CLONE_NEWNS` implies `CLONE_FS`, whose effect on Detcore's
+//! filesystem-sharing records the commit carries.
 //!
-//! **Kinds.** `CLONE_NEWUTS`, `CLONE_NEWIPC`, `CLONE_NEWCGROUP` and
-//! `CLONE_NEWNET` give the caller a new namespace of the kind, numbered by the
-//! record. `CLONE_NEWPID`
+//! **The UTS namespace is Detcore's alone, on every backend** (a virtual
+//! performer; a design choice for the owner, recorded in the change that made
+//! it): `unshare(CLONE_NEWUTS)` and the `CLONE_NEWUTS` bit of `clone` and
+//! `clone3` make only the record's namespace (the bit is cleared from what the
+//! backend is asked to perform), `sethostname` and `setdomainname` change only
+//! the record, and `uname` answers from it. The kernel's UTS namespace is
+//! never changed by a guest, so a backend whose Linux provider has no UTS
+//! namespaces (KVM's) needs none. Detcore makes Linux's checks itself:
+//! `CAP_SYS_ADMIN` over the caller's user namespace for a new namespace when
+//! no other bit of the call has the kernel check it, and for a name over the
+//! user namespace that owns the caller's UTS namespace
+//! (`scheduler::other_namespaces::UtsAuthority`), from the caller's effective
+//! capabilities as `capget` reports them. The IPC, PID and cgroup kinds stay
+//! performed by the kernel (a cgroup2 mount inside a new cgroup namespace
+//! needs the kernel's namespace root).
+//!
+//! **Kinds.** `CLONE_NEWUSER`, `CLONE_NEWUTS`, `CLONE_NEWIPC`,
+//! `CLONE_NEWCGROUP` and `CLONE_NEWNET` give the caller a new namespace of
+//! the kind, numbered by the record. A new user namespace is also the caller's process's in the
+//! record of user namespaces (`scheduler::user_namespaces`), which Linux's
+//! procfs access checks read, and from then on the caller's credential
+//! queries are the kernel's answers there (`ThreadState::in_guest_user_namespace`):
+//! the overflow id 65534 until the guest writes a map. `CLONE_NEWPID`
 //! does not move the caller: its next child is the init, pid 1, of a new PID
 //! namespace, and its later children join that namespace, recorded at every
 //! level as a `clone(CLONE_NEWPID)` child is (`scheduler::pid_namespaces`).
@@ -34,16 +57,17 @@
 //! V IPC and POSIX message queues (`is_unsupported_async_ipc_syscall`), so it
 //! keeps no IPC state to key by namespace, and it renders every
 //! `/proc/<pid>/cgroup` relative to the root (`0::/`), which a new cgroup
-//! namespace's root is. A new network namespace gets its own binding space
-//! and `SO_NETNS_COOKIE` for the sockets made in it, while sockets the caller
-//! made before keep the namespace they were made in
-//! (`syscalls::net_namespaces`); the kernel gives it its own loopback
-//! interface, down, which the guest's own `ioctl` or rtnetlink brings up.
+//! namespace's root is. A new network namespace is performed by the kernel
+//! (it gives it its own loopback interface, down, which the guest's own
+//! `ioctl` or rtnetlink brings up); Detcore gives the sockets made in it a
+//! binding space and an `SO_NETNS_COOKIE` of their own, while sockets the
+//! caller made before keep the namespace they were made in
+//! (`syscalls::net_namespaces`).
 //!
-//! **Refused by name** ([`Detcore::refuse_unserviceable_operation_because`]):
-//! `CLONE_NEWTIME` (Detcore's virtual clock is one for the run) and
-//! `CLONE_NEWUSER` (Detcore's credential view and user-namespace record follow
-//! only `clone`). A mask naming any of the flags that unshare no namespace
+//! **Refused by name**, as every namespace operation Detcore does not model
+//! (`syscalls::namespace_refusal`): `CLONE_NEWTIME` (Detcore's virtual clock
+//! is one for the run), and any flag of the mask no handler names. A mask
+//! naming any of the flags that unshare no namespace
 //! (`CLONE_THREAD`, `CLONE_FS`, `CLONE_SIGHAND`, `CLONE_VM`, `CLONE_FILES`,
 //! `CLONE_SYSVSEM`) keeps the answer Detcore gave before, `EPERM`
 //! (`unshare_answer`'s named residual).
@@ -51,7 +75,11 @@
 //! **Errors the kernel decides.** Linux checks `CAP_SYS_ADMIN` over the
 //! caller's user namespace (`unshare_nsproxy_namespaces`) before it refuses a
 //! second `CLONE_NEWPID` (`copy_pid_ns`), so those answers, and the resource
-//! limits (`ENOSPC`, `ENOMEM`), are the performed call's. The commit checks
+//! limits (`ENOSPC`, `ENOMEM`), are the performed call's. So are the user
+//! namespace's: `CLONE_NEWUSER` implies `CLONE_THREAD` (`EINVAL` for a caller
+//! with other threads, `check_unshare_flags`) and `CLONE_FS`, and
+//! `create_user_ns` refuses a chrooted caller or one whose ids its namespace
+//! does not map (`EPERM`). The commit checks
 //! the one Detcore can predict: a performer that reports a success Linux would
 //! refuse is a named divergence.
 
@@ -71,7 +99,8 @@ use crate::syscall_histogram;
 use crate::tool_local::Detcore;
 
 /// The namespace flags this module records once an `unshare` performs them.
-pub(crate) const OTHER_NAMESPACE_FLAGS: u64 = (libc::CLONE_NEWUTS
+pub(crate) const OTHER_NAMESPACE_FLAGS: u64 = (libc::CLONE_NEWUSER
+    | libc::CLONE_NEWUTS
     | libc::CLONE_NEWIPC
     | libc::CLONE_NEWPID
     | libc::CLONE_NEWCGROUP
@@ -80,17 +109,36 @@ pub(crate) const OTHER_NAMESPACE_FLAGS: u64 = (libc::CLONE_NEWUTS
 /// `CLONE_NEWTIME`, which the libc crate does not name.
 const CLONE_NEWTIME: u64 = 0x80;
 
+/// The namespace flags Detcore performs itself, on every backend: cleared
+/// from what the backend is asked to perform (module documentation).
+pub(crate) const VIRTUAL_NAMESPACE_FLAGS: u64 = libc::CLONE_NEWUTS as u64;
+
+/// The namespace flags for which the kernel checks `CAP_SYS_ADMIN` over the
+/// caller's user namespace itself when it performs them
+/// (`unshare_nsproxy_namespaces`, `copy_namespaces`): with one of them in the
+/// performed call, the kernel's answer covers the UTS bit Detcore cleared.
+/// `CLONE_NEWUSER` is not among them: it gives the caller every capability in
+/// the new user namespace, over which the other kinds are then checked.
+pub(crate) const KERNEL_CHECKED_NAMESPACE_FLAGS: u64 = (libc::CLONE_NEWNS
+    | libc::CLONE_NEWIPC
+    | libc::CLONE_NEWPID
+    | libc::CLONE_NEWCGROUP
+    | libc::CLONE_NEWNET) as u64
+    | CLONE_NEWTIME;
+
+/// Linux's `__NEW_UTS_LEN`: the longest host or domain name.
+const NEW_UTS_LEN: i32 = 64;
+
+/// The mount namespace's `unshare` flags, `CLONE_NEWNS` and
+/// `UNSHARE_EMPTY_MNTNS` (include/uapi/linux/sched.h): decided and committed
+/// by the mount model, never by this module.
+pub(crate) const MOUNT_NAMESPACE_FLAGS: u64 = libc::CLONE_NEWNS as u64 | 0x0010_0000;
+
 /// The namespace flags refused by name, with the reason each names.
-const REFUSED_NAMESPACE_FLAGS: [(u64, &str); 2] = [
-    (
-        libc::CLONE_NEWUSER as u64,
-        "unshare(CLONE_NEWUSER): a guest-made user namespace by unshare is not supported; Detcore's credential view and user-namespace record follow only clone(CLONE_NEWUSER)",
-    ),
-    (
-        CLONE_NEWTIME,
-        "unshare(CLONE_NEWTIME): time namespaces are not supported; Detcore's virtual clock is one for the whole run",
-    ),
-];
+const REFUSED_NAMESPACE_FLAGS: [(u64, &str); 1] = [(
+    CLONE_NEWTIME,
+    "unshare(CLONE_NEWTIME): time namespaces are not supported; Detcore's virtual clock is one for the whole run",
+)];
 
 /// The `unshare` flags that unshare no namespace.
 const TASK_SHARING_FLAGS: u64 = (libc::CLONE_THREAD
@@ -107,9 +155,31 @@ const TASK_SHARING_FLAGS: u64 = (libc::CLONE_THREAD
 pub(crate) struct OtherNsPlan {
     /// The bits of [`OTHER_NAMESPACE_FLAGS`] the call asks for.
     flags: u64,
+    /// The mask the backend is asked to perform: the guest's, less
+    /// [`VIRTUAL_NAMESPACE_FLAGS`].
+    performed: u64,
+    /// The call unshares the caller's filesystem information (`CLONE_FS`,
+    /// which `CLONE_NEWUSER` and `CLONE_NEWNS` imply, `ksys_unshare`): a
+    /// task sharing it with another then has a copy of its own.
+    unshares_fs: bool,
     /// The caller's children PID namespace already differed from its own
     /// before the call, so Linux refuses `CLONE_NEWPID` (`copy_pid_ns`).
     children_differed: bool,
+    /// With `CLONE_NEWUSER`: whether the new namespace's owner, the caller's
+    /// effective user ID, may not be its real one
+    /// (`UserNamespaces::note_owner_may_differ`), read before the call as
+    /// `create_user_ns` reads it.
+    owner_may_differ: bool,
+}
+
+impl OtherNsPlan {
+    /// The mask the `unshare` handler performs as one real `unshare`, in the
+    /// calling task: the guest's mask less [`VIRTUAL_NAMESPACE_FLAGS`]. Zero
+    /// when nothing is left, when no call is performed and the call's result
+    /// is 0.
+    pub(crate) fn performed_flags(&self) -> u64 {
+        self.performed
+    }
 }
 
 /// The names of the kinds `flags` asks for, for a log line.
@@ -155,38 +225,47 @@ impl<T: RecordOrReplay> Detcore<T> {
                     flags,
                     reason
                 );
-                syscall_histogram::mark_refused::<T, _>(guest);
-                return Err(self
-                    .refuse_unserviceable_operation_because(
-                        guest,
-                        Sysno::unshare,
-                        Errno::EPERM,
-                        reason,
-                    )
-                    .await
-                    .err()
-                    .unwrap_or_else(|| Errno::EPERM.into()));
+                return Err(self.refuse_unshare_by_name(guest, flags).await);
             }
         }
-        // A flag inside `UNSHARE_FLAGS` that names no namespace this module
-        // or the mount model handles (for example a newer kernel's
-        // `UNSHARE_EMPTY_MNTNS`, 0x0010_0000) is refused by name, never
-        // performed: the injected unshare carries the guest's whole mask.
-        let unmodeled = flags & !(OTHER_NAMESPACE_FLAGS | libc::CLONE_NEWNS as u64);
-        if unmodeled != 0 {
-            let call = Syscall::from_raw(
-                Sysno::unshare,
-                reverie::syscalls::SyscallArgs::new(flags as usize, 0, 0, 0, 0, 0),
-            );
+        // A flag inside `UNSHARE_FLAGS` that names nothing this module, the
+        // mount model or the residual above handles (none at Linux 7.1; a
+        // newer kernel's) is refused by name, never performed: the injected
+        // unshare carries the guest's whole mask.
+        if flags & !(OTHER_NAMESPACE_FLAGS | MOUNT_NAMESPACE_FLAGS) != 0 {
+            return Err(self.refuse_unshare_by_name(guest, flags).await);
+        }
+        let new_user = flags & libc::CLONE_NEWUSER as u64 != 0;
+        // Under record and replay a guest-made user namespace is refused by
+        // name: measured, the replay's unshare(CLONE_NEWUSER) failed where the
+        // recording's succeeded, so the replay departed from the recording
+        // at the guest's next step. The other kinds record and replay with
+        // bitwise parity.
+        if new_user && self.cfg.recordreplay_modes {
+            let reason = "unshare(CLONE_NEWUSER) under hermit record and replay: a replay does not reproduce a guest-made user namespace (named refusal; with --allow-unsupported-syscalls the guest receives EPERM)";
+            detlog!("[dtid {}] {}", dettid, reason);
             return Err(self
-                .refuse_namespace_operation(guest, call)
-                .await
-                .err()
-                .unwrap_or_else(|| Errno::EPERM.into()));
+                .refuse_unshare_because(guest, Errno::EPERM, reason)
+                .await);
+        }
+        // A new UTS namespace, which Detcore makes itself, needs
+        // CAP_SYS_ADMIN over the caller's user namespace
+        // (`unshare_nsproxy_namespaces`), which Detcore checks where no
+        // performed bit has the kernel check it: with CLONE_NEWUSER the
+        // caller holds every capability in its new user namespace.
+        if flags & VIRTUAL_NAMESPACE_FLAGS != 0
+            && flags & (KERNEL_CHECKED_NAMESPACE_FLAGS | libc::CLONE_NEWUSER as u64) == 0
+        {
+            self.require_cap_sys_admin(guest, Sysno::unshare).await?;
         }
         let plan = OtherNsPlan {
             flags: flags & OTHER_NAMESPACE_FLAGS,
+            performed: flags & !VIRTUAL_NAMESPACE_FLAGS,
+            unshares_fs: flags & (libc::CLONE_NEWUSER | libc::CLONE_NEWNS) as u64 != 0,
             children_differed: guest.thread_state().pid_for_children_unshared,
+            owner_may_differ: new_user
+                && !self.cfg.recordreplay_modes
+                && self.user_namespace_owner_may_differ(guest).await,
         };
         if plan.flags != 0 {
             detlog!(
@@ -204,39 +283,26 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// (`scheduler::other_namespaces`), and with `CLONE_NEWPID` its next
     /// child becomes that namespace's init. A failure records nothing. A
     /// success Linux would have refused (a second `CLONE_NEWPID`) is a named
-    /// divergence, and an `ENOSYS`, which Linux never answers, a named
-    /// refusal of the performer; either ends a fail-closed run.
+    /// divergence, which ends a fail-closed run.
     pub(crate) async fn commit_other_namespaces<G: Guest<Self>>(
         &self,
         guest: &mut G,
         plan: OtherNsPlan,
         result: &Result<i64, Error>,
     ) -> Result<(), Error> {
-        if plan.flags == 0 {
+        if result.is_ok() && plan.unshares_fs {
+            // `unshare_fs` gave the caller a copy of its filesystem
+            // information if another task shared it: the flag that tells
+            // whether its root changed is its own from now on, as the
+            // record's filesystem group is (`unshare_namespaces`' commit).
+            let state = guest.thread_state_mut();
+            let changed = state.changed_root.load(std::sync::atomic::Ordering::SeqCst);
+            state.changed_root = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(changed));
+        }
+        if plan.flags == 0 && !plan.unshares_fs {
             return Ok(());
         }
         let dettid = guest.thread_state().dettid;
-        // Linux always has unshare(2), so ENOSYS is never its answer: it is a
-        // Linux provider beneath the backend that does not perform the call
-        // (KVM's LinuxEmu has no unshare), which is refused by name rather
-        // than handed to the guest as if Linux had answered.
-        if matches!(result, Err(Error::Errno(Errno::ENOSYS))) {
-            let reason = format!(
-                "unshare of namespaces [{}]: the Linux provider beneath this backend does not perform unshare(2) (it answered ENOSYS, which Linux never does)",
-                kinds_named(plan.flags)
-            );
-            detlog!("[dtid {}] {}", dettid, reason);
-            syscall_histogram::mark_refused::<T, _>(guest);
-            return self
-                .refuse_unserviceable_operation_because(
-                    guest,
-                    Sysno::unshare,
-                    Errno::ENOSYS,
-                    &reason,
-                )
-                .await
-                .map(|_| ());
-        }
         if let Err(error) = result {
             detlog!(
                 "[dtid {}] unshare of namespaces [{}] failed ({:?}): nothing recorded",
@@ -244,28 +310,47 @@ impl<T: RecordOrReplay> Detcore<T> {
                 kinds_named(plan.flags),
                 error
             );
+            // Linux has implemented unshare since 2.6.16, so ENOSYS from the
+            // performed call means the Linux provider beneath this backend
+            // does not implement it: a named refusal, not a Linux answer
+            // (docs/ARCHITECTURE.md principle 6).
+            if plan.flags != 0 && matches!(error, Error::Errno(Errno::ENOSYS)) {
+                let reason = format!(
+                    "unshare(flags={}): the Linux provider beneath this backend does not implement it (ENOSYS); named refusal, with --allow-unsupported-syscalls the guest receives ENOSYS",
+                    crate::syscalls::namespace_refusal::clone_flag_names(plan.performed)
+                );
+                return Err(self
+                    .refuse_unshare_because(guest, Errno::ENOSYS, &reason)
+                    .await);
+            }
             return Ok(());
         }
         if plan.flags & libc::CLONE_NEWPID as u64 != 0 && plan.children_differed {
             let reason = "unshare(CLONE_NEWPID) succeeded for a task whose children PID namespace already differed from its own, which Linux refuses (copy_pid_ns): the performer and Detcore's record disagree";
             detlog!("[dtid {}] {}", dettid, reason);
-            return self
-                .refuse_unserviceable_operation_because(
-                    guest,
-                    Sysno::unshare,
-                    Errno::EINVAL,
-                    reason,
-                )
-                .await
-                .map(|_| ());
+            return Err(self
+                .refuse_unshare_because(guest, Errno::EINVAL, reason)
+                .await);
         }
-        let Some(made) = crate::tool_global::unshare_namespaces(guest, plan.flags).await else {
+        let Some(made) = crate::tool_global::unshare_namespaces(
+            guest,
+            plan.flags,
+            plan.unshares_fs,
+            plan.owner_may_differ,
+        )
+        .await
+        else {
             return Ok(());
         };
         let state = guest.thread_state_mut();
-        state.namespaces_differ = true;
+        if plan.flags != 0 {
+            state.namespaces_differ = true;
+        }
         if plan.flags & libc::CLONE_NEWPID as u64 != 0 {
             state.pid_for_children_unshared = true;
+        }
+        if plan.flags & libc::CLONE_NEWUSER as u64 != 0 {
+            state.in_guest_user_namespace = true;
         }
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(nested-containers-X2): the caller moves to the new
@@ -288,58 +373,162 @@ impl<T: RecordOrReplay> Detcore<T> {
         Ok(())
     }
 
+    /// Linux's `CAP_SYS_ADMIN` check over the caller's own user namespace, for
+    /// an operation Detcore performs itself (`ns_capable(current_user_ns())`
+    /// reads the caller's effective set): `EPERM` without it. A set that
+    /// cannot be read is refused by name for `sysno`.
+    pub(crate) async fn require_cap_sys_admin<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+    ) -> Result<(), Error> {
+        const CAP_SYS_ADMIN: u32 = 21;
+        match Self::inject_effective_capabilities(guest).await? {
+            Some(effective) if effective & (1 << CAP_SYS_ADMIN) != 0 => Ok(()),
+            Some(_) => {
+                detlog!(
+                    "[dtid {}] {}: the caller lacks CAP_SYS_ADMIN: EPERM",
+                    guest.thread_state().dettid,
+                    sysno
+                );
+                Err(Errno::EPERM.into())
+            }
+            None => {
+                let reason = format!(
+                    "{sysno}: Detcore cannot read the caller's capabilities to make Linux's CAP_SYS_ADMIN check (named refusal; with --allow-unsupported-syscalls the guest receives EPERM)"
+                );
+                let dettid = guest.thread_state().dettid;
+                crate::syscalls::helpers::report_refusal_reason(
+                    self.cfg.panic_on_unsupported_syscalls,
+                    &format!("[dtid {dettid}] {reason}"),
+                );
+                self.refuse_unserviceable_operation_because(guest, sysno, Errno::EPERM, &reason)
+                    .await
+                    .map(|_| ())
+            }
+        }
+    }
+
+    /// Refuse `unshare(flags)` by name, as every namespace operation Detcore
+    /// does not model is refused (`syscalls::namespace_refusal`): the run
+    /// stops under the default fail-closed policy; with
+    /// `--allow-unsupported-syscalls` the guest receives `EPERM`.
+    async fn refuse_unshare_by_name<G: Guest<Self>>(&self, guest: &mut G, flags: u64) -> Error {
+        let call = Syscall::from_raw(
+            Sysno::unshare,
+            reverie::syscalls::SyscallArgs::new(flags as usize, 0, 0, 0, 0, 0),
+        );
+        match self.refuse_namespace_operation(guest, call).await {
+            Err(error) => error,
+            Ok(_) => Errno::EPERM.into(),
+        }
+    }
+
+    /// Refuse an `unshare` for `reason`, a named refusal or a performed
+    /// call whose outcome Detcore's record says Linux would not have given:
+    /// the reason on stderr and in the log, then the unsupported-operation
+    /// policy, which ends a fail-closed run and otherwise gives the guest
+    /// `fallback` ([`Self::refuse_unserviceable_operation_because`]).
+    async fn refuse_unshare_because<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fallback: Errno,
+        reason: &str,
+    ) -> Error {
+        let dettid = guest.thread_state().dettid;
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!("[dtid {dettid}] {reason}"),
+        );
+        match self
+            .refuse_unserviceable_operation_because(guest, Sysno::unshare, fallback, reason)
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => fallback.into(),
+        }
+    }
+
     /// `unshare(flags)` for a mask without `CLONE_NEWNS`, whose admitted part
-    /// is this module's alone: decided, performed as one real `unshare` with
-    /// the guest's own mask in the calling task, and committed.
+    /// is this module's alone: decided, performed as one real `unshare` of
+    /// [`OtherNsPlan::performed_flags`] in the calling task (none when that is
+    /// empty), and committed.
     ///
     /// TEMPORARY (nested-containers lane, d2): the mount model's `unshare`
     /// arm calls [`Self::decide_other_namespaces`] and
     /// [`Self::commit_other_namespaces`] around its own performer for every
-    /// mask, `CLONE_NEWNS` included; until it lands this serves the masks it
-    /// does not need.
+    /// mask, [`MOUNT_NAMESPACE_FLAGS`] included; until it lands this serves
+    /// the masks it does not need.
     pub(crate) async fn handle_unshare_without_mount<G: Guest<Self>>(
         &self,
         guest: &mut G,
         call: Syscall,
         flags: u64,
     ) -> Result<i64, Error> {
-        debug_assert_eq!(flags & libc::CLONE_NEWNS as u64, 0);
+        debug_assert_eq!(flags & MOUNT_NAMESPACE_FLAGS, 0);
         let plan = self.decide_other_namespaces(guest, flags).await?;
-        let result = guest.inject(call).await.map_err(Error::from);
+        let performed = plan.performed_flags();
+        let result = if performed == 0 {
+            Ok(0)
+        } else if performed == flags {
+            guest.inject(call).await.map_err(Error::from)
+        } else {
+            let call = Syscall::from_raw(
+                Sysno::unshare,
+                reverie::syscalls::SyscallArgs::new(performed as usize, 0, 0, 0, 0, 0),
+            );
+            guest.inject(call).await.map_err(Error::from)
+        };
         self.commit_other_namespaces(guest, plan, &result).await?;
         result
     }
 
-    /// `sethostname(name, len)` and `setdomainname(name, len)`: performed in
-    /// the caller's UTS namespace by the kernel beneath the backend, which
-    /// checks Linux's rules in Linux's order (`EINVAL` for a length outside
-    /// 0..=64, `EFAULT` for an unreadable name, `EPERM` without
-    /// `CAP_SYS_ADMIN` over the namespace's owner; kernel/sys.c). On success
-    /// Detcore records the name for that namespace
-    /// (`scheduler::other_namespaces::OtherNamespaces::set_uts_name`), so
-    /// `uname` and `/proc/sys/kernel/{hostname,domainname}`, which the same
-    /// kernel answers, agree with its record. The container's names are
-    /// untouched for a guest that never calls these.
+    /// `sethostname(name, len)` and `setdomainname(name, len)`, performed by
+    /// Detcore alone in the caller's UTS namespace's record
+    /// (`scheduler::other_namespaces::OtherNamespaces::set_uts_name`), never
+    /// by the kernel, with Linux's checks in Linux's order (kernel/sys.c):
+    /// `EPERM` without `CAP_SYS_ADMIN` over the user namespace that owns the
+    /// namespace (`UtsAuthority`), `EINVAL` for a length outside
+    /// 0..=`__NEW_UTS_LEN`, `EFAULT` for a name the guest cannot read. `uname`
+    /// answers from the same record. The container's names are untouched for
+    /// a guest that never calls these.
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(nested-containers-d2): guest-set host and domain names
-    // in the caller's UTS namespace, recorded per namespace.
+    // in the caller's UTS namespace, kept by Detcore alone.
     pub(crate) async fn handle_set_uts_name<G: Guest<Self>>(
         &self,
         guest: &mut G,
         call: Syscall,
     ) -> Result<i64, Error> {
+        use crate::scheduler::other_namespaces::UtsAuthority;
         let (sysno, args) = call.into_parts();
         let domain = sysno == Sysno::setdomainname;
-        let result = self.passthrough(guest, call).await?;
-        // The kernel copied exactly `len` bytes, at most `__NEW_UTS_LEN`
-        // (64), from the guest's buffer before it succeeded.
-        let len = args.arg1;
-        let mut name = vec![0u8; len];
+        let dettid = guest.thread_state().dettid;
+        match crate::tool_global::uts_authority(guest, dettid).await {
+            Some(UtsAuthority::Granted) => {}
+            Some(UtsAuthority::Effective) => self.require_cap_sys_admin(guest, sysno).await?,
+            Some(UtsAuthority::Denied) | None => {
+                detlog!(
+                    "[dtid {}] {}: no CAP_SYS_ADMIN over the user namespace that owns its UTS namespace: EPERM",
+                    dettid,
+                    sysno
+                );
+                return Err(Errno::EPERM.into());
+            }
+        }
+        // `len` is an int.
+        let len = args.arg1 as i32;
+        if !(0..=NEW_UTS_LEN).contains(&len) {
+            return Err(Errno::EINVAL.into());
+        }
+        let mut name = vec![0u8; len as usize];
         if len > 0 {
             let address = Addr::<u8>::from_raw(args.arg0).ok_or(Errno::EFAULT)?;
-            guest.memory().read_exact(address, &mut name)?;
+            guest
+                .memory()
+                .read_exact(address, &mut name)
+                .map_err(|_| Errno::EFAULT)?;
         }
-        let dettid = guest.thread_state().dettid;
         if let Some(namespace) = crate::tool_global::set_uts_name(guest, domain, name.clone()).await
         {
             detlog!(
@@ -351,6 +540,21 @@ impl<T: RecordOrReplay> Detcore<T> {
                 String::from_utf8_lossy(&name)
             );
         }
-        Ok(result)
+        Ok(0)
+    }
+
+    /// The host and domain names of the calling task's UTS namespace, as
+    /// `uname` shows them: the record's (`OtherNamespaces::uts_names`), the
+    /// container's until a guest sets one.
+    pub(crate) async fn own_uts_names<G: Guest<Self>>(&self, guest: &mut G) -> (Vec<u8>, Vec<u8>) {
+        let dettid = guest.thread_state().dettid;
+        crate::tool_global::uts_names(guest, dettid)
+            .await
+            .unwrap_or_else(|| {
+                (
+                    crate::scheduler::other_namespaces::initial_hostname().to_vec(),
+                    crate::scheduler::other_namespaces::initial_domainname().to_vec(),
+                )
+            })
     }
 }

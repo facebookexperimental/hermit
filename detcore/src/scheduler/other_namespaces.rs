@@ -42,8 +42,10 @@
 //!
 //! **Host names.** A UTS namespace starts with its creator's host and domain
 //! names (`clone_uts_ns`); `sethostname` and `setdomainname` change the
-//! caller's. The record keeps each change by namespace ([`UtsNames`]); the
-//! container's names are the ones its setup gives it, never recorded here.
+//! caller's. The record keeps each namespace's names and owner
+//! ([`UtsNamespace`]); the container's names are the ones its setup gives it
+//! ([`initial_hostname`]). The UTS namespace is Detcore's alone: no guest
+//! call changes the kernel's (`syscalls::unshare_namespaces`).
 //!
 //! **Network namespaces.** Each task lives in one network namespace (Linux's
 //! `nsproxy->net_ns`, per task), and each socket in the one its creator lived
@@ -237,13 +239,74 @@ pub enum ChildPidNamespace {
     Joins(DetPid),
 }
 
-/// A UTS namespace's host and domain names, as the guest last set them.
+/// A UTS namespace the record keeps: its host and domain names, where a
+/// guest set them (in it, or in the namespace it was copied from when it was
+/// made, `clone_uts_ns`), and the user namespace that owns it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UtsNames {
-    /// Set by `sethostname`, if it was.
+pub struct UtsNamespace {
+    /// Set by `sethostname`, if it was; otherwise the container's.
     pub hostname: Option<Vec<u8>>,
-    /// Set by `setdomainname`, if it was.
+    /// Set by `setdomainname`, if it was; otherwise the container's.
     pub domainname: Option<Vec<u8>>,
+    /// The chain of the user namespace that owns it, as the record of user
+    /// namespaces names them, outermost first; empty for the container's
+    /// (`UserNamespaces::chain_of`).
+    pub owner: Vec<u64>,
+}
+
+/// The container's host name, which every UTS namespace has until a guest
+/// sets one (`hermit-cli`'s container setup sets it; without a UTS
+/// namespace, Detcore's `uname` shows it).
+pub fn initial_hostname() -> &'static [u8] {
+    crate::consts::DEFAULT_HOSTNAME.as_bytes()
+}
+
+/// The container's domain name: the host name's last dotted component, as
+/// the container's setup gives it.
+pub fn initial_domainname() -> &'static [u8] {
+    crate::consts::DEFAULT_HOSTNAME
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .as_bytes()
+}
+
+/// Whether a task holds `CAP_SYS_ADMIN` over the user namespace that owns its
+/// UTS namespace, as Linux's `ns_capable` decides for `sethostname` and
+/// `setdomainname` (`cap_capable`, security/commoncap.c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UtsAuthority {
+    /// The task lives in the owning user namespace (or the owner of a child
+    /// user namespace on the way was not made by the task's effective user
+    /// ID): it holds the capability exactly when its effective set has it.
+    Effective,
+    /// The owning user namespace is below the task's, and the one just below
+    /// the task's on the way there was made by a task with the effective user
+    /// ID every guest task has: its owner holds every capability in it.
+    Granted,
+    /// The owning user namespace is above the task's, or in another branch:
+    /// no capability over it.
+    Denied,
+}
+
+impl UtsAuthority {
+    /// The decision for a task whose user namespace has the chain `task`,
+    /// over a namespace owned by the one with the chain `owner`;
+    /// `owner_may_differ` says whether a namespace's creator may not have had
+    /// every guest task's effective user ID.
+    pub fn decide(task: &[u64], owner: &[u64], owner_may_differ: impl Fn(u64) -> bool) -> Self {
+        if owner == task {
+            UtsAuthority::Effective
+        } else if owner.len() > task.len() && owner.starts_with(task) {
+            if owner_may_differ(owner[task.len()]) {
+                UtsAuthority::Effective
+            } else {
+                UtsAuthority::Granted
+            }
+        } else {
+            UtsAuthority::Denied
+        }
+    }
 }
 
 /// The identity each namespace link of one task shows: the numbers
@@ -309,9 +372,9 @@ pub struct OtherNamespaces {
     /// The number of each guest-made user namespace, by the number
     /// [`super::user_namespaces::UserNamespaces`] gives it.
     user_namespaces: BTreeMap<u64, u32>,
-    /// The names guests set in each UTS namespace, by its number (0, the
-    /// container's, included once a guest sets a name there).
-    uts_names: BTreeMap<u32, UtsNames>,
+    /// Each UTS namespace guests made, and the container's (0) once a guest
+    /// sets a name there, by its number.
+    uts: BTreeMap<u32, UtsNamespace>,
     /// The cookie of each network namespace guests made, by its number
     /// (module documentation).
     net_cookies: BTreeMap<u32, u64>,
@@ -365,7 +428,10 @@ impl OtherNamespaces {
             }
             let id = self.next_id();
             match kind {
-                NamespaceKind::Uts => namespaces.uts = id,
+                NamespaceKind::Uts => {
+                    self.copy_uts(namespaces.uts, id);
+                    namespaces.uts = id;
+                }
                 NamespaceKind::Ipc => namespaces.ipc = id,
                 NamespaceKind::Cgroup => namespaces.cgroup = id,
                 NamespaceKind::Net => namespaces.net = self.new_net_namespace(id),
@@ -380,6 +446,27 @@ impl OtherNamespaces {
         made
     }
 
+    /// The UTS namespace `id` is new, made from `from`: it starts with
+    /// `from`'s names (`clone_uts_ns`); [`Self::own_uts`] sets its owner.
+    fn copy_uts(&mut self, from: u32, id: u32) {
+        let from = self.uts.get(&from).cloned().unwrap_or_default();
+        self.uts.insert(
+            id,
+            UtsNamespace {
+                owner: Vec::new(),
+                ..from
+            },
+        );
+    }
+
+    /// The UTS namespace `id`, which a clone or unshare just made, is owned
+    /// by the user namespace whose chain is `owner`: the creator's after any
+    /// new user namespace of the same call (`create_new_namespaces` makes the
+    /// others with the new credentials).
+    pub fn own_uts(&mut self, id: u32, owner: Vec<u64>) {
+        self.uts.entry(id).or_default().owner = owner;
+    }
+
     /// `task`'s `unshare` succeeded with `flags`: it now lives in a new
     /// namespace of each kind those ask for (user, UTS, IPC, cgroup, network), and with
     /// `CLONE_NEWPID` its children go to a new PID namespace, one level below
@@ -392,7 +479,10 @@ impl OtherNamespaces {
         for kind in NamespaceKind::of_flags(flags) {
             let id = self.next_id();
             match kind {
-                NamespaceKind::Uts => namespaces.uts = id,
+                NamespaceKind::Uts => {
+                    self.copy_uts(namespaces.uts, id);
+                    namespaces.uts = id;
+                }
                 NamespaceKind::Ipc => namespaces.ipc = id,
                 NamespaceKind::Cgroup => namespaces.cgroup = id,
                 NamespaceKind::Net => namespaces.net = self.new_net_namespace(id),
@@ -501,17 +591,50 @@ impl OtherNamespaces {
         }
     }
 
+    /// A successful exec by the non-leader thread `former` gave it its
+    /// process's number `current` (Linux's `de_thread`): its namespaces go
+    /// with it, as the task keeps its `nsproxy`, and the old leader's are
+    /// gone with the old leader.
+    pub fn transfer(&mut self, former: DetTid, current: DetTid) {
+        let namespaces = self.of(former);
+        self.tasks.remove(&former);
+        self.set(current, namespaces);
+    }
+
     /// `task` set its UTS namespace's host name (`domain` false) or domain
     /// name to `name`. Returns the namespace's number.
     pub fn set_uts_name(&mut self, task: DetTid, domain: bool, name: Vec<u8>) -> u32 {
         let id = self.of(task).uts;
-        let names = self.uts_names.entry(id).or_default();
+        let names = self.uts.entry(id).or_default();
         if domain {
             names.domainname = Some(name);
         } else {
             names.hostname = Some(name);
         }
         id
+    }
+
+    /// The host and domain names `task`'s UTS namespace has: the ones guests
+    /// set there, or the container's.
+    pub fn uts_names(&self, task: DetTid) -> (Vec<u8>, Vec<u8>) {
+        let namespace = self.uts.get(&self.of(task).uts);
+        (
+            namespace
+                .and_then(|uts| uts.hostname.clone())
+                .unwrap_or_else(|| initial_hostname().to_vec()),
+            namespace
+                .and_then(|uts| uts.domainname.clone())
+                .unwrap_or_else(|| initial_domainname().to_vec()),
+        )
+    }
+
+    /// The chain of the user namespace that owns `task`'s UTS namespace
+    /// (empty: the container's).
+    pub fn uts_owner(&self, task: DetTid) -> Vec<u64> {
+        self.uts
+            .get(&self.of(task).uts)
+            .map(|uts| uts.owner.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -625,6 +748,33 @@ mod tests {
     }
 
     #[test]
+    fn an_exec_by_a_thread_moves_its_namespaces_to_the_leaders_number() {
+        let mut record = OtherNamespaces::default();
+        record.inherit(t(3), None, 0);
+        record.inherit(t(4), Some(t(3)), THREAD);
+        record.unshare(t(4), (libc::CLONE_NEWUTS | libc::CLONE_NEWPID) as u64);
+        record.transfer(t(4), t(3));
+        assert_eq!(record.of(t(3)).uts, 1);
+        assert_eq!(record.children_of(t(3)), ChildPidNamespace::InitOf(2));
+        assert_eq!(record.of(t(4)), TaskNamespaces::default());
+    }
+
+    #[test]
+    fn uts_authority_follows_the_user_namespace_walk() {
+        use UtsAuthority::*;
+        let none = |_| false;
+        assert_eq!(UtsAuthority::decide(&[], &[], none), Effective);
+        assert_eq!(UtsAuthority::decide(&[1], &[1], none), Effective);
+        // Owned by a namespace below the task's, made by a guest task.
+        assert_eq!(UtsAuthority::decide(&[], &[1], none), Granted);
+        assert_eq!(UtsAuthority::decide(&[], &[1, 2], none), Granted);
+        assert_eq!(UtsAuthority::decide(&[], &[1], |ns| ns == 1), Effective);
+        // Above the task's, or in another branch.
+        assert_eq!(UtsAuthority::decide(&[1], &[], none), Denied);
+        assert_eq!(UtsAuthority::decide(&[1], &[2], none), Denied);
+    }
+
+    #[test]
     fn network_namespaces_are_numbered_with_the_rest_and_have_cookies_of_their_own() {
         let mut record = OtherNamespaces::default();
         record.inherit(t(3), None, 0);
@@ -704,24 +854,27 @@ mod tests {
         record.inherit(t(4), Some(t(3)), FORK);
         record.unshare(t(4), libc::CLONE_NEWUTS as u64);
         assert_eq!(record.set_uts_name(t(4), false, b"nested".to_vec()), 1);
-        let names = |record: &OtherNamespaces, task| {
-            record
-                .uts_names
-                .get(&record.of(task).uts)
-                .cloned()
-                .unwrap_or_default()
-        };
+        assert_eq!(record.uts_names(t(4)).0, b"nested");
         assert_eq!(
-            names(&record, t(4)).hostname.as_deref(),
-            Some(&b"nested"[..])
+            record.uts_names(t(3)),
+            (b"hermetic-container.local".to_vec(), b"local".to_vec())
         );
-        assert_eq!(names(&record, t(3)), UtsNames::default());
         record.inherit(t(5), Some(t(4)), FORK);
-        assert_eq!(
-            names(&record, t(5)).hostname.as_deref(),
-            Some(&b"nested"[..])
-        );
+        assert_eq!(record.uts_names(t(5)).0, b"nested");
         assert_eq!(record.set_uts_name(t(3), true, b"outer".to_vec()), 0);
-        assert_eq!(names(&record, t(5)).domainname, None);
+        assert_eq!(record.uts_names(t(5)).1, b"local");
+        // A namespace made from one whose names were set starts with them,
+        // and a later change in either is its own.
+        assert_eq!(
+            record.inherit(t(6), Some(t(4)), FORK | libc::CLONE_NEWUTS as u64),
+            vec![(NamespaceKind::Uts, 2)]
+        );
+        record.own_uts(2, vec![7]);
+        assert_eq!(record.uts_names(t(6)).0, b"nested");
+        assert_eq!(record.uts_owner(t(6)), vec![7]);
+        record.set_uts_name(t(6), false, b"inner".to_vec());
+        assert_eq!(record.uts_names(t(4)).0, b"nested");
+        assert_eq!(record.uts_names(t(6)).0, b"inner");
+        assert!(record.uts_owner(t(4)).is_empty());
     }
 }

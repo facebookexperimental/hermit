@@ -23,7 +23,6 @@ use reverie::syscalls::Errno;
 use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::Sysno;
 
-use crate::consts::DEFAULT_HOSTNAME;
 use crate::detlog;
 use crate::fd::RandomDeviceStream;
 use crate::random::RANDOM_FILL_CHUNK_BYTES;
@@ -373,9 +372,16 @@ fn deterministic_syslog_result(action: i32, len: usize) -> Result<i64, Errno> {
 }
 
 fn from_str(s: &str) -> [libc::c_char; 65] {
+    uts_field(s.as_bytes())
+}
+
+/// A `struct utsname` field holding `bytes`, at most 64 of them, then NULs,
+/// as the kernel copies a name into a zeroed field (`sethostname`'s
+/// `memset`).
+fn uts_field(bytes: &[u8]) -> [libc::c_char; 65] {
     let mut ret: [libc::c_char; 65] = [0; 65];
-    for (i, ch) in s.bytes().take(64).enumerate() {
-        ret[i] = ch as libc::c_char;
+    for (i, ch) in bytes.iter().take(64).enumerate() {
+        ret[i] = *ch as libc::c_char;
     }
     ret
 }
@@ -975,12 +981,13 @@ impl<T: RecordOrReplay> Detcore<T> {
             let mut un = guest.memory().read_value(buf)?;
             let kernel = crate::machine::MachineDescription::of(guest.config()).kernel;
 
-            if !guest.config().has_uts_namespace {
-                // FIXME: It should be possible to remove this once all tests
-                // are also using namespaces.
-                un.nodename = from_str(DEFAULT_HOSTNAME);
-                un.domainname = from_str(DEFAULT_HOSTNAME.split('.').next_back().unwrap_or(""));
-            }
+            // The node and domain names of the caller's UTS namespace, which
+            // Detcore keeps on every backend (`syscalls::unshare_namespaces`):
+            // the container's until a guest sets them, with or without a
+            // kernel UTS namespace beneath.
+            let (hostname, domainname) = self.own_uts_names(guest).await;
+            un.nodename = uts_field(&hostname);
+            un.domainname = uts_field(&domainname);
 
             // The kernel procfs describes too (`procfs::fixed`).
             un.sysname = from_str(&kernel.sysname);
@@ -1292,6 +1299,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Getresuid,
     ) -> Result<i64, Error> {
+        // In a user namespace a guest made, the kernel's answer there
+        // (`ThreadState::in_guest_user_namespace`).
+        if guest.thread_state().in_guest_user_namespace {
+            return self
+                .record_or_replay_preserving_tool_errors(guest, call)
+                .await;
+        }
         if let Some(ruid) = call.ruid() {
             guest.memory().write_value(ruid, &0)?;
         }
@@ -1315,6 +1329,11 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Getresgid,
     ) -> Result<i64, Error> {
+        if guest.thread_state().in_guest_user_namespace {
+            return self
+                .record_or_replay_preserving_tool_errors(guest, call)
+                .await;
+        }
         if let Some(rgid) = call.rgid() {
             guest.memory().write_value(rgid, &0)?;
         }

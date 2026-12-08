@@ -2543,6 +2543,12 @@ impl DetFd {
         })
     }
 
+    /// The task a per-process procfs file belongs to, once bound to numbers
+    /// (`ProcfsFile::bound_task`).
+    pub(crate) fn procfs_bound_task(&self) -> Option<crate::procfs::BoundTask> {
+        self.with_description(|d| d.procfs.as_ref().and_then(ProcfsFile::bound_task))
+    }
+
     pub(crate) fn procfs_needs_mountinfo_identities(&self) -> bool {
         self.with_description(|d| {
             d.procfs
@@ -2598,6 +2604,12 @@ impl DetFd {
 
     pub(crate) fn procfs_needs_boot_time(&self) -> bool {
         self.with_description(|d| d.procfs.as_ref().is_some_and(ProcfsFile::needs_boot_time))
+    }
+
+    /// Whether this is `/proc/sys/kernel/hostname` (`Some(false)`) or
+    /// `domainname` (`Some(true)`) (`ProcfsFile::uts_name_kind`).
+    pub(crate) fn procfs_uts_name_kind(&self) -> Option<bool> {
+        self.with_description(|d| d.procfs.as_ref().and_then(ProcfsFile::uts_name_kind))
     }
 
     /// The kernel process numbers a process's `stat` or `status` named by

@@ -60,8 +60,10 @@ pub mod exit_dependencies;
 mod fatal_core;
 mod fd;
 mod fifo_peer;
+mod file_owner;
 mod finalization;
 pub mod guest_log;
+mod guest_mounts;
 mod host_inputs;
 pub mod host_timed_producers;
 mod ignored_signals;
@@ -1278,11 +1280,11 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// delivery or death can be predicted for any of them, SIGKILL and
     /// SIGSTOP included. A caught signal is delivered to an init as to any
     /// process.
-    /// `unshare(CLONE_NEWPID)`, the other way a process becomes an init
-    /// (kernel/fork.c:2558-2560 for its next child), is refused with `EPERM`
-    /// on every backend (`is_mount_ns_admin_refused_syscall`), so only
-    /// `clone(CLONE_NEWPID)` children are inits. Called only under the
-    /// in-guest delivery gate.
+    /// `unshare(CLONE_NEWPID)` is the other way a process becomes an init
+    /// (kernel/fork.c:2558-2560 for its creator's next child): the clone
+    /// turn marks that child an init as it marks a `clone(CLONE_NEWPID)`
+    /// child (`scheduler::other_namespaces`). Called only under the in-guest
+    /// delivery gate.
     async fn pid_namespace_init_refused<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -6414,6 +6416,12 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     // A new task's children namespace is its own: Linux
                     // refuses a thread of a task whose differs (EINVAL).
                     pid_for_children_unshared: false,
+                    // A task made in a guest-made user namespace, or as a new
+                    // process with one of its own, answers credential queries
+                    // from that namespace.
+                    in_guest_user_namespace: pts.1.in_guest_user_namespace
+                        || (clone_flags.contains(CloneFlags::CLONE_NEWUSER)
+                            && !clone_flags.contains(CloneFlags::CLONE_THREAD)),
                     // A task made with a namespace of its own, or by a task
                     // whose links may differ, has links of the record's.
                     namespaces_differ: pts.1.namespaces_differ
@@ -7979,6 +7987,22 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 {
                     Err(Error::Errno(Errno::ENOSYS))
                 }
+                // Guest-controlled mounts (plan 2026-11-19-hermit-guest-mounts,
+                // steps M1 and M4b): mount, umount2, pivot_root and an
+                // unshare with CLONE_NEWNS go through the mount model, which
+                // admits, refuses with Linux's errno, or refuses by name; the
+                // new mount API answers ENOSYS. In its own box, allocated only
+                // for these calls (`syscall_hot_path_tests` bounds this
+                // handler's future).
+                SyscallClassification::Determinized
+                    if crate::syscalls::guest_mounts::is_guest_mount_call(call.number())
+                        || (call.number() == Sysno::unshare
+                            && call.into_parts().1.arg0 as u64
+                                & crate::syscalls::guest_mounts::CLONE_NEWNS
+                                != 0) =>
+                {
+                    Box::pin(self.handle_guest_mount_call(guest, call)).await
+                }
                 // Namespace, mount, root-change and UTS-name operations Detcore
                 // does not model yet are refused BY NAME (the call, its decoded
                 // flags and path operands): the run stops under the default
@@ -8084,7 +8108,11 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                         // the mount model's arm routes every mask through
                         // `decide_other_namespaces` and
                         // `commit_other_namespaces`.
-                        UnshareAnswer::Refused if flags & libc::CLONE_NEWNS as u64 == 0 => {
+                        UnshareAnswer::Refused
+                            if flags
+                                & crate::syscalls::unshare_namespaces::MOUNT_NAMESPACE_FLAGS
+                                == 0 =>
+                        {
                             self.handle_unshare_without_mount(guest, call, flags).await
                         }
                         // Refused by name (`syscalls::namespace_refusal`).
@@ -8186,23 +8214,30 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 //
                 // The emulation covers the IDENTITY half only. Root privilege
                 // waives the ownership permission check; it does not waive pathname,
-                // descriptor, or flag errors, so handle_ownership_change_noop
+                // descriptor, or flag errors, so handle_ownership_change
                 // translates the target arguments into a side-effect-free metadata
                 // lookup and returns 0 only if that validation succeeds. ENOENT,
                 // EBADF, EFAULT, ENOTDIR and the fchownat flag EINVAL therefore
                 // still reach the guest; the host-identity-dependent EPERM/EINVAL
-                // cannot be produced at all. No setattr is attempted, so host
-                // ownership, mode bits, and timestamps are never modified, and
-                // Detcore does not model per-file ownership, so the success is not
-                // observable through a later stat -- see
-                // is_ownership_change_noop_syscall and handle_ownership_change_noop
-                // for the full boundary, and
-                // hermit-cli/tests/chown_virtual_root_identity.rs for the bracket
-                // that fails if this arm's RESULT regresses.
+                // cannot be produced at all. The kernel applies the rest of a
+                // chown (set-id clearing, ctime) through the same call with
+                // (-1, -1), so host ownership is never modified.
+                //
+                // AUTONOMOUS-BOT-IMPLEMENTED
+                // TODO-HUMAN-REVIEW(nested-containers-M8): the identity itself is
+                // no longer dropped. With virtual metadata, the ids the call names
+                // go to Detcore's ownership table (crate::file_owner), keyed by the
+                // changed file's deterministic inode number, and a later stat or
+                // statx shows them; each change is a DETLOG record. See
+                // is_ownership_change_noop_syscall (its name predates the table and
+                // is kept for the generated syscall pages) and
+                // handle_ownership_change for the full boundary, and
+                // hermit-cli/tests/chown_virtual_root_identity.rs for the
+                // brackets (the virtual-root cases, and the table's case).
                 SyscallClassification::Determinized
                     if is_ownership_change_noop_syscall(call.number()) =>
                 {
-                    self.handle_ownership_change_noop(guest, call).await
+                    self.handle_ownership_change(guest, call).await
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
                 // TODO-HUMAN-REVIEW(#827): Deterministic ENOSYS for the Landlock
@@ -8920,6 +8955,17 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     // pointer. Never forwarded to the host, so the answer no longer
                     // depends on whether the backend runs the guest in a
                     // CLONE_NEWUSER namespace.
+                    // In a user namespace a guest made, the kernel's answer in
+                    // that namespace, whose maps only the guest writes
+                    // (`ThreadState::in_guest_user_namespace`).
+                    Syscall::Getuid(_)
+                    | Syscall::Geteuid(_)
+                    | Syscall::Getgid(_)
+                    | Syscall::Getegid(_)
+                        if guest.thread_state().in_guest_user_namespace =>
+                    {
+                        self.passthrough(guest, call).await
+                    }
                     Syscall::Getuid(_)
                     | Syscall::Geteuid(_)
                     | Syscall::Getgid(_)

@@ -1818,9 +1818,16 @@ mod event_tests {
     /// namespace: it validates the flags first (`check_unshare_flags`,
     /// kernel/fork.c:3116 in v7.1.3), so a bit no unshare flag uses is
     /// `EINVAL` whatever else the mask asks, and a mask of nothing succeeds.
-    /// Only valid flags that ask to unshare something meet the container's
-    /// refusal, `EPERM`. No answer reaches the host: this fixture panics on an
-    /// injected `unshare`.
+    /// Of the valid flags, the ones whose unshare is not performed meet a
+    /// refusal, `EPERM`, before anything reaches the host: the mount
+    /// namespace's (still refused here), the time namespace's (refused by
+    /// name; this fixture allows unsupported operations, so the refusal is
+    /// the errno), and the flags that unshare no namespace. This fixture
+    /// panics on an injected `unshare`, so none of these is performed. The
+    /// user, UTS, IPC, PID, cgroup and network namespaces' unshare is
+    /// performed (`syscalls::unshare_namespaces`) and is not asked here,
+    /// except with an invalid bit, which is refused before anything is
+    /// injected.
     #[tokio::test(flavor = "current_thread")]
     async fn unshare_validates_its_flags_before_the_namespace_refusal() {
         for (flags, expected) in [
@@ -1829,9 +1836,19 @@ mod event_tests {
             (0x8000_0000, Err(Errno::EINVAL)), // CLONE_IO
             (1 << 32, Err(Errno::EINVAL)),     // above every clone flag unshare takes
             (0x1000_0001, Err(Errno::EINVAL)), // CLONE_NEWUSER and bit 0
-            (0x0002_0000, Err(Errno::EPERM)),  // CLONE_NEWNS
-            (0x1000_0000, Err(Errno::EPERM)),  // CLONE_NEWUSER
-            (0x0010_0000, Err(Errno::EPERM)),  // UNSHARE_EMPTY_MNTNS
+            // CLONE_NEWNS with bit 0: validated before the mount model is
+            // consulted or anything is injected. (CLONE_NEWNS alone is no
+            // longer refused: the mount model performs it, which this event
+            // guest cannot; the e2e and L2 runs cover it.)
+            (0x0002_0001, Err(Errno::EINVAL)),
+            (0x0010_0000, Err(Errno::EPERM)), // UNSHARE_EMPTY_MNTNS
+            // CLONE_NEWNET with bit 0: validated before anything is injected.
+            // (CLONE_NEWNET alone is performed, which this event guest
+            // cannot; the network-namespace L2 test covers it.)
+            (0x4000_0001, Err(Errno::EINVAL)),
+            (0x0000_0080, Err(Errno::EPERM)), // CLONE_NEWTIME
+            (0x0000_0400, Err(Errno::EPERM)), // CLONE_FILES
+            (0x0400_0400, Err(Errno::EPERM)), // CLONE_NEWUTS with CLONE_FILES
         ] {
             let (_tool, mut guest) = event_guest(FdType::Regular, None);
             let tool = <Detcore as Tool>::new(guest.pid(), &guest.config);

@@ -12,10 +12,13 @@
 //! Linux puts a new process in its creator's user namespace, or, for
 //! `clone(CLONE_NEWUSER)` (and `clone3` with that flag), in a new namespace
 //! whose parent is the creator's (`copy_creds`, `create_user_ns`). Linux has
-//! two other ways into a user namespace, `unshare(CLONE_NEWUSER)` and
-//! `setns`, and Detcore refuses both (EPERM,
-//! `syscall_classification::is_mount_ns_admin_refused_syscall`), so the clone
-//! is the only way in, and the record, kept in the creator's clone turn, is
+//! two other ways into a user namespace. `unshare(CLONE_NEWUSER)` moves its
+//! caller, which must be single-threaded (the flag implies `CLONE_THREAD`),
+//! into a new namespace below its own; Detcore performs it and records it in
+//! the caller's turn, as [`UserNamespaces::enter_new`] of the caller's process
+//! (`syscalls::unshare_namespaces`). `setns` Detcore refuses (EPERM,
+//! `syscall_classification::is_mount_ns_admin_refused_syscall`). So the
+//! record, kept in the creator's clone turn and the unsharer's turn, is
 //! complete. An exec does not change a process's namespace.
 //!
 //! A namespace is named by the number the record gives it when a clone makes
@@ -95,7 +98,9 @@ impl UserNamespaces {
     }
 
     /// `process`, which `clone(CLONE_NEWUSER)` just made, lives in a new
-    /// namespace below the one it inherited ([`Self::inherit`]).
+    /// namespace below the one it inherited ([`Self::inherit`]); or
+    /// `process`, whose `unshare(CLONE_NEWUSER)` just succeeded, lives in a
+    /// new namespace below its own.
     pub fn enter_new(&mut self, process: DetPid) {
         self.named += 1;
         let named = self.named;
@@ -144,6 +149,19 @@ impl UserNamespaces {
     /// container's.
     pub fn innermost(&self, process: DetPid) -> Option<u64> {
         self.chain(process).last().copied()
+    }
+
+    /// The chain of namespaces `process` lives in, outermost first (empty:
+    /// the container's).
+    pub fn chain_of(&self, process: DetPid) -> Vec<u64> {
+        self.chain(process).to_vec()
+    }
+
+    /// Whether the creator of the namespace numbered `namespace` may have had
+    /// an effective user ID other than every guest task's real one
+    /// ([`Self::note_owner_may_differ`]).
+    pub fn owner_may_differ(&self, namespace: u64) -> bool {
+        self.owners_may_differ.contains(&namespace)
     }
 
     fn chain(&self, process: DetPid) -> &[u64] {

@@ -3983,6 +3983,17 @@ impl ThreadTree {
             .links(task, self.pid_namespaces.namespace_of(task), user)
     }
 
+    /// Whether `task` holds `CAP_SYS_ADMIN` over the user namespace that owns
+    /// its UTS namespace (`other_namespaces::UtsAuthority`).
+    pub fn uts_authority(&self, task: DetTid) -> other_namespaces::UtsAuthority {
+        let process = self.process_of(task).unwrap_or(task);
+        other_namespaces::UtsAuthority::decide(
+            &self.user_namespaces.chain_of(process),
+            &self.other_namespaces.uts_owner(task),
+            |namespace| self.user_namespaces.owner_may_differ(namespace),
+        )
+    }
+
     /// `pid_ns_depth` of `pid`.
     pub fn pid_ns_depth(&self, pid: DetPid) -> u32 {
         self.pid_ns_depth.get(&pid).copied().unwrap_or(0)
