@@ -16154,6 +16154,203 @@ fn a_host_remount_of_a_covered_mount_during_a_verify_pair_is_followed_outside_th
     );
 }
 
+/// The lead's extension of ruling (B), against this host's kernel. The host
+/// mounts P and, below it, C, both hidden from the guest. The guest copies
+/// its mount namespace with `unshare --mount`, and the copy's shell waits at
+/// a FIFO while the host removes C (umount, then rmdir), which detaches C's
+/// copies in every namespace. (a) No guest call showed, named or consulted
+/// the copy of C: its detach is followed at the copy's next mount call
+/// (`untouched-host-copy`), and the original's, seen when the guest is back
+/// in the namespace it started in, is followed too (`untouched-host-original`).
+/// (b) The copy's shell first names its copy of C (`mount --make-private`):
+/// the same detach stops the run by name.
+#[test]
+fn a_namespace_copy_of_a_hidden_host_mount_is_followed_until_the_guest_names_it() {
+    let _guard = hermit_run_guard();
+    let scratch = tempfile::Builder::new()
+        .prefix("namespace-copy-detach-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the scratch directory");
+    let host = r#"
+        set -eu
+        D=$1; HERMIT=$2
+        # leg NAME TOUCH: the host mounts P and its child C; the guest's
+        # namespace copy (TOUCH: names its copy of C first) waits while the
+        # host removes C, then makes a mount call; so does the launch
+        # namespace afterwards.
+        leg() {
+            name=$1; touch=$2
+            mkdir -p "$D/p" "$D/t"
+            mount -t tmpfs p "$D/p"
+            mkdir -p "$D/p/c"
+            mount -t tmpfs c "$D/p/c"
+            rm -f "$D/ready" "$D/go"
+            mkfifo "$D/ready" "$D/go"
+            printf '%s\n' \
+                "$touch" \
+                'echo ready > "$1/ready"; read -r go < "$1/go"' \
+                'mount -t tmpfs t "$1/t" && umount "$1/t" && echo copy-ok' > "$D/inner.sh"
+            printf '%s\n' \
+                'unshare --mount /bin/sh "$1/inner.sh" "$1"' \
+                'mount -t tmpfs t "$1/t" && umount "$1/t" && echo launch-ok' > "$D/outer.sh"
+            "$HERMIT" run --strict --epoch=2026-01-01T00:00:00Z --base-env=minimal \
+                --summary-json "$D/$name.json" -- /bin/sh "$D/outer.sh" "$D" \
+                > "$D/$name.out" 2> "$D/$name.err" &
+            holder=$!
+            timeout 300 cat "$D/ready" > /dev/null
+            umount "$D/p/c"
+            rmdir "$D/p/c"
+            timeout 300 sh -c 'echo go > "$1"' sh "$D/go"
+            status=0
+            wait "$holder" || status=$?
+            echo "exit $status" >> "$D/$name.out"
+            umount "$D/p"
+        }
+        leg untouched ':'
+        leg named 'mount --make-private "$1/p/c" && echo named'
+    "#;
+    let output = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "/bin/sh",
+            "-c",
+            host,
+            "sh",
+        ])
+        .arg(scratch.path())
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .output()
+        .expect("failed to run the host half under unshare");
+    let read = |name: &str| {
+        fs::read_to_string(scratch.path().join(name))
+            .unwrap_or_else(|error| panic!("failed to read {name}: {error}"))
+    };
+    assert!(
+        output.status.success(),
+        "host half failed: {output:?}\nuntouched stderr:\n{}\nnamed stderr:\n{}",
+        fs::read_to_string(scratch.path().join("untouched.err")).unwrap_or_default(),
+        fs::read_to_string(scratch.path().join("named.err")).unwrap_or_default()
+    );
+    // (a) Both detaches followed: the copy's and the original's.
+    let untouched_err = read("untouched.err");
+    assert_eq!(
+        read("untouched.out"),
+        "copy-ok\nlaunch-ok\nexit 0\n",
+        "hermit stderr:\n{untouched_err}"
+    );
+    let summary: serde_json::Value =
+        serde_json::from_str(&read("untouched.json")).expect("the summary is JSON");
+    let followed = summary["host_mounts_followed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no host_mounts_followed in the summary: {summary}"));
+    let reasons: Vec<&str> = followed
+        .iter()
+        .map(|mount| mount["reason"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        reasons,
+        ["untouched-host-copy", "untouched-host-original"],
+        "{summary}"
+    );
+    assert!(
+        followed.iter().all(|mount| mount["mount_point"]
+            .as_str()
+            .is_some_and(|point| point.ends_with("/p/c"))),
+        "{summary}"
+    );
+    assert_eq!(
+        untouched_err
+            .matches("HERMIT_HOST_MOUNT_FOLLOWED count=1 ")
+            .count(),
+        2,
+        "hermit stderr:\n{untouched_err}"
+    );
+    // (b) The copy the guest named: the detach stops the run by name.
+    let named_err = read("named.err");
+    assert!(
+        read("named.out").starts_with("named\n"),
+        "hermit stderr:\n{named_err}"
+    );
+    assert!(
+        named_err.contains("a guest call named or consulted it")
+            && named_err.contains("HERMIT_POLICY_REFUSAL"),
+        "hermit stderr:\n{named_err}"
+    );
+    assert!(
+        !named_err.contains("HERMIT_HOST_MOUNT_FOLLOWED"),
+        "hermit stderr:\n{named_err}"
+    );
+}
+
+/// setns into a mount namespace (`mntns_install`), against Linux on this
+/// host's kernel. A child makes a mount namespace (`unshare --mount`),
+/// mounts a tmpfs there and waits; its parent does not see that tmpfs, and
+/// enters the child's namespace (`nsenter --mount=/proc/<child>/ns/mnt`,
+/// a `setns` with `CLONE_NEWNS`) to list it from there. Hermit's mount
+/// model follows the move, so the entered shell's mountinfo is that
+/// namespace's, as on Linux.
+#[test]
+fn a_setns_into_a_mount_namespace_shows_that_namespaces_mounts() {
+    let _guard = hermit_run_guard();
+    let scratch = tempfile::Builder::new()
+        .prefix("setns-mount-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the scratch directory");
+    let guest = r#"
+        set -eu
+        D=$1
+        mkdir -p "$D/m"
+        rm -f "$D/ready" "$D/done" "$D/pid"
+        mkfifo "$D/ready" "$D/done"
+        unshare --mount /bin/sh -c 'mount -t tmpfs nsx "$1/m"; echo $$ > "$1/pid"; echo ready > "$1/ready"; read -r x < "$1/done"' sh "$D" &
+        read -r x < "$D/ready"
+        child=$(cat "$D/pid")
+        grep -c " $D/m " /proc/self/mountinfo || true
+        nsenter --mount=/proc/$child/ns/mnt /bin/sh -c 'grep " $1/m " /proc/self/mountinfo | sed "s/.* - //" | cut -d" " -f1,2' sh "$D"
+        echo done > "$D/done"
+        wait
+    "#;
+    let leg = |name: &str| {
+        let dir = scratch.path().join(name);
+        fs::create_dir_all(&dir).expect("failed to create the leg's directory");
+        dir
+    };
+    let native_dir = leg("native");
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "/bin/sh",
+            "-c",
+            guest,
+        ])
+        .arg(guest)
+        .arg(&native_dir)
+        .output()
+        .expect("failed to run the native leg");
+    assert!(native.status.success(), "native leg failed: {native:?}");
+    assert_eq!(stdout(&native), "0\ntmpfs nsx\n", "native Linux");
+    let hermit_dir = leg("hermit");
+    let hermit_dir = hermit_dir.to_str().expect("scratch path is UTF-8");
+    let args = [
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--",
+        "/bin/sh",
+        "-c",
+        guest,
+        guest,
+        hermit_dir,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), stdout(&native), "Hermit answers as Linux");
+}
+
 /// unshare(CLONE_NEWCGROUP|CLONE_NEWNS) in one call, against Linux on this
 /// host's kernel: Linux names a cgroup mount's root from the reader's cgroup
 /// namespace root (`cgroup_show_path`). The guest owns a cgroup namespace (so
@@ -30196,8 +30393,10 @@ fn run_kvm_unshare_of_a_shared_descriptor_table_is_refused_by_name() {
 }
 
 /// tests/c/setns_refusal_rows.c: the setns(2) calls Detcore refuses by name
-/// (`Detcore::handle_setns`): into a user, PID, mount or time namespace
-/// through the nsfs file of its namespace link, through a pidfd, and through
+/// (`Detcore::handle_setns`): into a user, PID or time namespace through the
+/// nsfs file of its namespace link, into a mount namespace the mount model
+/// does not hold (here the run's own, before any mount-family call seeded
+/// the model; one it holds is followed), through a pidfd, and through
 /// an nsfs file Detcore did not see opened by a namespace link, which it
 /// cannot name (`Detcore::setns_unrecorded`): one reopened through
 /// `/proc/self/fd`, and one opened through a symlink to the link (natively,
@@ -30249,7 +30448,7 @@ fn run_ptrace_setns_refuses_by_name_what_it_does_not_model() {
     for reason in [
         "setns into a user namespace: Detcore does not follow a task's move between user namespaces",
         "setns into a PID namespace",
-        "setns into a mount namespace: the mount model does not follow",
+        "setns into a mount namespace: the mount model does not hold the namespace the descriptor names",
         "setns into a time namespace: Detcore's virtual clock is one for the run",
         "setns through a pidfd",
     ] {
@@ -31955,8 +32154,10 @@ fn guest_mount_and_user_namespaces_read_as_on_linux() {
 /// `--mount type=tmpfs,target=/run`. The host's `covered` stays in the
 /// guest's mount table under the caller's tmpfs, as Linux lists a covered
 /// mount. The vanished mount is neither shown nor an operand of the guest's
-/// next mount call, so Detcore's mount model follows the host's detach with
-/// a warning (its reconcile) and the run finishes.
+/// next mount call, so Detcore's mount model follows the host's detach (its
+/// reconcile), names it outside the compared output (a
+/// `HERMIT_HOST_MOUNT_FOLLOWED` line on Hermit's stderr and the summary's
+/// `host_mounts_followed`), and the run finishes.
 #[test]
 fn a_host_mount_below_a_callers_covering_mount_may_vanish() {
     let _guard = hermit_run_guard();
@@ -31967,8 +32168,8 @@ fn a_host_mount_below_a_callers_covering_mount_may_vanish() {
 hermit=$1; dir=$2; d=$dir/covered
 mkdir "$d" && mount -t tmpfs none "$d" && mkdir "$d/x" && mount -t tmpfs none "$d/x" \
     && mkfifo "$dir/ready" "$dir/release" || { echo setup-failed; exit 0; }
-timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z \
-    --mount "type=tmpfs,target=$d" -- /bin/sh -c '
+timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z --base-env=minimal \
+    --summary-json "$dir/summary.json" --mount "type=tmpfs,target=$d" -- /bin/sh -c '
         mkdir -p /tmp/a /tmp/b && mount --bind /tmp/a /tmp/b && echo seeded > "$1" \
             && cat "$2" > /dev/null && umount /tmp/b && echo guest-ok
     ' guest "$dir/ready" "$dir/release" > "$dir/out" 2> "$dir/err" &
@@ -32004,9 +32205,34 @@ echo "exit=$?"
         "fixture: {output:?}\nhermit stderr:\n{guest_stderr}"
     );
     assert_eq!(guest_stdout, "guest-ok\n", "hermit stderr:\n{guest_stderr}");
+    // Followed and named, outside the compared output: one
+    // HERMIT_HOST_MOUNT_FOLLOWED line on Hermit's stderr, and the summary's
+    // record of the covered mount.
+    assert_eq!(
+        guest_stderr
+            .matches("HERMIT_HOST_MOUNT_FOLLOWED count=1 ")
+            .count(),
+        1,
+        "the host's detach is followed and named; hermit stderr:\n{guest_stderr}"
+    );
     assert!(
-        guest_stderr.contains("the host detached 1 hidden mount(s)"),
-        "the host's detach is followed with a warning; hermit stderr:\n{guest_stderr}"
+        guest_stderr.contains(":covered:"),
+        "hermit stderr:\n{guest_stderr}"
+    );
+    let summary: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(directory.path().join("summary.json")).unwrap_or_default(),
+    )
+    .unwrap_or_else(|error| panic!("the run's summary is not JSON ({error}):\n{guest_stderr}"));
+    let followed = summary["host_mounts_followed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no host_mounts_followed in the summary: {summary}"));
+    assert_eq!(followed.len(), 1, "{summary}");
+    assert_eq!(followed[0]["reason"], "covered", "{summary}");
+    assert!(
+        followed[0]["mount_point"]
+            .as_str()
+            .is_some_and(|point| point.ends_with("/covered/x")),
+        "{summary}"
     );
 }
 
