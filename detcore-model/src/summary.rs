@@ -569,7 +569,9 @@ pub struct RunSummary {
     /// The host mounts the host detached during the run that the
     /// guest-mount model followed as host input ([`FollowedHostMount`]):
     /// L2 determinism is relative to an unchanging host filesystem for
-    /// them, as for every other host-file input. Empty when none was.
+    /// them, as for every other host-file input. Empty when none was. Shown
+    /// only in the full report (report metadata), never in the INFO view
+    /// that `--verify` compares.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_mounts_followed: Vec<FollowedHostMount>,
 
@@ -1040,7 +1042,10 @@ impl RunSummary {
                 "The guest started with signal state {initial} (a declared input)."
             )?;
         }
-        if !host_mounts_followed.is_empty() {
+        // Report metadata, outside the INFO view `--verify` compares: which
+        // host mounts the host detached depends on the host, and the guest
+        // observes none of them (`RunSummary::host_mounts_followed`).
+        if include_report_metadata && !host_mounts_followed.is_empty() {
             writeln!(
                 f,
                 "The host detached {} host mount(s) the guest never touched, followed as host \
@@ -1305,6 +1310,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::ExclusiveRewrite;
+    use super::FollowedHostMount;
     use super::PathEvidence;
     use super::PreemptionSummary;
     use super::RunSummary;
@@ -2237,5 +2243,32 @@ mod tests {
             baseline.info(None).to_string()
         );
         assert!(!baseline.to_string().contains("binder"));
+    }
+
+    /// The host mounts the host detached are host facts the guest never
+    /// observes: the full report names them, the INFO view `--verify`
+    /// compares leaves them out, and the JSON keeps them.
+    #[test]
+    fn followed_host_mounts_are_report_metadata_outside_the_info_view() {
+        let baseline = RunSummary::default();
+        let mut followed = baseline.clone();
+        followed.host_mounts_followed = vec![FollowedHostMount {
+            kernel_id: 4242,
+            mount_point: "/run/user/30015".to_owned(),
+            reason: "covered".to_owned(),
+        }];
+        assert_eq!(
+            followed.info(None).to_string(),
+            baseline.info(None).to_string()
+        );
+        assert!(
+            followed
+                .to_string()
+                .contains("The host detached 1 host mount(s) the guest never touched"),
+            "{followed}"
+        );
+        assert!(!baseline.to_string().contains("host detached"));
+        let json = serde_json::to_value(&followed).unwrap();
+        assert_eq!(json["host_mounts_followed"][0]["kernel_id"], 4242);
     }
 }

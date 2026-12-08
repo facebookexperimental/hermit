@@ -13969,7 +13969,7 @@ fn a_recording_from_before_rendered_io_and_arch_status_is_refused_by_version() {
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
     assert_eq!(
-        metadata["version"], 0x1b7,
+        metadata["version"], 0x1b8,
         "RECORD_VERSION moved; point this test at the current version and the one before"
     );
     metadata["version"] = serde_json::json!(0x197);
@@ -16009,6 +16009,144 @@ fn a_host_detach_under_a_locked_hidden_mount_answers_as_linux() {
             .as_str()
             .is_some_and(|point| point.ends_with("/p/d/c")),
         "{summary}"
+    );
+}
+
+/// Ruling (B) evidence outside the compared output. The host remounts a
+/// mount the guest covered while the second run of a verify pair waits at a
+/// point the guest has passed (a FIFO), as a login manager remounts
+/// `/run/user/<uid>` under Hermit's `/run`. Removing the mount point (umount,
+/// then rmdir) detaches the run's copy in every namespace, and the guest's
+/// next mount call follows the detach (`covered`); the new mount stays in the
+/// host's private namespace. The pair still verifies the same, because the
+/// follow lines are outside what `--verify` compares. Run 2 names the follow
+/// on Hermit's stderr, both JSON reports count it (`runtime.run2` of
+/// `--verify-json`, and `--summary-json`, which holds run 2's summary),
+/// verify's report states each run's count, and the nested-containers
+/// harness makes no L2 claim (tests/nested-containers/scripts/l2-claim.sh).
+/// Before, the INFO run report carried the follow line, so this pair diverged.
+#[test]
+fn a_host_remount_of_a_covered_mount_during_a_verify_pair_is_followed_outside_the_comparison() {
+    let _guard = hermit_run_guard();
+    let scratch = tempfile::Builder::new()
+        .prefix("covered-remount-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the scratch directory");
+    let claim = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("hermit-cli should be inside the repository")
+        .join("tests/nested-containers/scripts/l2-claim.sh");
+    let host = r#"
+        set -eu
+        D=$1; HERMIT=$2; CLAIM=$3
+        guest='mount -t tmpfs cover "$1/p/d"; echo ready > "$1/ready"; read -r go < "$1/go"; mount -t tmpfs after "$1/after"; umount "$1/after"; echo done'
+        mkdir -p "$D/p" "$D/after"
+        mount -t tmpfs p "$D/p"
+        mkdir -p "$D/p/d/c"
+        mount -t tmpfs c "$D/p/d/c"
+        mkfifo "$D/ready" "$D/go"
+        # handshake ACTION: wait until a run's guest covered C's place, do
+        # ACTION, and let the guest go on.
+        handshake() {
+            timeout 300 cat "$D/ready" > /dev/null
+            "$@"
+            timeout 300 sh -c 'echo go > "$1"' sh "$D/go"
+        }
+        remount() {
+            umount "$D/p/d/c"
+            rmdir "$D/p/d/c"
+            mkdir "$D/p/d/c"
+            mount -t tmpfs c "$D/p/d/c"
+        }
+        "$HERMIT" run --strict --epoch=2026-01-01T00:00:00Z --base-env=minimal \
+            --verify --verify-strict --verify-json "$D/verify.json" \
+            --summary-json "$D/summary.json" \
+            -- /bin/sh -c "$guest" sh "$D" > "$D/hermit.out" 2> "$D/hermit.err" &
+        holder=$!
+        handshake true
+        handshake remount
+        status=0
+        wait "$holder" || status=$?
+        echo "exit $status" >> "$D/hermit.out"
+        "$CLAIM" "$D/verify.json" > "$D/claim.out"
+        umount "$D/p/d/c"
+        umount "$D/p"
+    "#;
+    let output = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "/bin/sh",
+            "-c",
+            host,
+            "sh",
+        ])
+        .arg(scratch.path())
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .arg(&claim)
+        .output()
+        .expect("failed to run the host half under unshare");
+    let read = |name: &str| {
+        fs::read_to_string(scratch.path().join(name))
+            .unwrap_or_else(|error| panic!("failed to read {name}: {error}"))
+    };
+    let hermit_err = fs::read_to_string(scratch.path().join("hermit.err")).unwrap_or_default();
+    assert!(
+        output.status.success(),
+        "host half failed: {output:?}\nhermit stderr:\n{hermit_err}"
+    );
+    // Verify says the same, at bitwise parity.
+    assert_eq!(
+        read("hermit.out"),
+        "done\nexit 0\n",
+        "hermit stderr:\n{hermit_err}"
+    );
+    let verify: serde_json::Value =
+        serde_json::from_str(&read("verify.json")).expect("the verify report is JSON");
+    assert_eq!(verify["verdict"], "matched", "{verify}");
+    assert_eq!(verify["bitwise_parity"], true, "{verify}");
+    // Both JSON reports count the follow, which run 2 alone saw.
+    let count = |followed: &serde_json::Value| followed.as_array().map_or(0, Vec::len);
+    let runtime = &verify["runtime"];
+    assert!(runtime["run1"].is_object(), "{verify}");
+    assert_eq!(
+        count(&runtime["run1"]["host_mounts_followed"]),
+        0,
+        "{verify}"
+    );
+    let run2 = &runtime["run2"]["host_mounts_followed"];
+    assert_eq!(count(run2), 1, "{verify}");
+    assert_eq!(run2[0]["reason"], "covered", "{verify}");
+    assert!(
+        run2[0]["mount_point"]
+            .as_str()
+            .is_some_and(|point| point.ends_with("/p/d/c")),
+        "{verify}"
+    );
+    let summary: serde_json::Value =
+        serde_json::from_str(&read("summary.json")).expect("the summary is JSON");
+    assert_eq!(count(&summary["host_mounts_followed"]), 1, "{summary}");
+    // Hermit's stderr names the follow once, and verify's report counts it
+    // per run: visible, though outside the comparison.
+    assert_eq!(
+        hermit_err
+            .matches("HERMIT_HOST_MOUNT_FOLLOWED count=1 ")
+            .count(),
+        1,
+        "hermit stderr:\n{hermit_err}"
+    );
+    assert!(
+        hermit_err.contains(
+            ":: host mounts followed as host input (HERMIT_HOST_MOUNT_FOLLOWED), outside the \
+             comparison: run 1: 0, run 2: 1;"
+        ),
+        "hermit stderr:\n{hermit_err}"
+    );
+    // And the harness makes no L2 claim, naming the relaxation.
+    assert_eq!(
+        read("claim.out"),
+        "L2: not claimed: relaxations=host-mounts-followed(run1=0,run2=1)\n"
     );
 }
 
@@ -58956,7 +59094,7 @@ fn the_4505_signal_guests_get_past_their_handlers_under_record() {
     };
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    assert_eq!(metadata["version"], 0x1b7, "RECORD_VERSION moved");
+    assert_eq!(metadata["version"], 0x1b8, "RECORD_VERSION moved");
     metadata["version"] = serde_json::json!(0x17f);
     // Drop the current recorder's CPU profile fields, so the era check does not fire first.
     if let Some(document) = metadata.as_object_mut() {
@@ -70902,7 +71040,7 @@ fn copy_recording(from: &Path, to: &Path) {
 /// A genuine recording made at the current RECORD_VERSION replays bit
 /// for bit. The fixture under tests/fixtures/recordings is the same
 /// static leak-reporting CPUID probe as the pre-split fixture, recorded
-/// with the same recipe at 0x1b7 (see its README), on the psABI
+/// with the same recipe at 0x1b8 (see its README), on the psABI
 /// x86-64-v2 table it binds by digest. Its guest prints a FIXED line
 /// for each of the seven bits that table hides and exits 1, so a replay
 /// on another table, or one that loses or reorders a recorded event,
@@ -70912,7 +71050,7 @@ fn copy_recording(from: &Path, to: &Path) {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn a_genuine_current_version_recording_replays_bit_for_bit() {
-    const ID: &str = "8c53eceeefc64fd8ba9172e538b86d91";
+    const ID: &str = "5f8c3ff5d5464effae05f17076e5c145";
     let recordings = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recordings");
     let expected =
         fs::read_to_string(recordings.join(format!("{ID}-expected-stdout.txt"))).unwrap();
@@ -70976,7 +71114,7 @@ fn a_genuine_pre_psabi_recording_is_refused_by_its_version() {
     let metadata_path = edited.data().join(ID).join("metadata.json");
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["version"] = 0x1b7.into();
+    metadata["version"] = 0x1b8.into();
     fs::write(&metadata_path, serde_json::to_string(&metadata).unwrap()).unwrap();
     let (status, stdout, stderr) = edited.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
     assert_ne!(status, Some(0), "{stderr}");
@@ -70994,7 +71132,7 @@ fn a_genuine_pre_psabi_recording_is_refused_by_its_version() {
     let metadata_path = forced.data().join(ID).join("metadata.json");
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["version"] = 0x1b7.into();
+    metadata["version"] = 0x1b8.into();
     let digest = detcore::virtual_cpuid_digest(&detcore::Config {
         cpu_profile: detcore_model::cpu_profile::CpuProfile::X86_64V2,
         ..Default::default()
@@ -71190,7 +71328,7 @@ fn the_checked_in_pre_psabi_recording_carries_no_host_environment() {
     // the current version, were made that way.
     for id in [
         "7a1b8833fde348c785270b61161d3a17",
-        "8c53eceeefc64fd8ba9172e538b86d91",
+        "5f8c3ff5d5464effae05f17076e5c145",
     ] {
         let metadata: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join(id).join("metadata.json")).unwrap())
