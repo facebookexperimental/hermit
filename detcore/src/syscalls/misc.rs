@@ -1292,6 +1292,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Getresuid,
     ) -> Result<i64, Error> {
+        // In a user namespace a guest made, the kernel's answer there
+        // (`ThreadState::in_guest_user_namespace`).
+        if guest.thread_state().in_guest_user_namespace {
+            return self
+                .record_or_replay_preserving_tool_errors(guest, call)
+                .await;
+        }
         if let Some(ruid) = call.ruid() {
             guest.memory().write_value(ruid, &0)?;
         }
@@ -1315,6 +1322,11 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Getresgid,
     ) -> Result<i64, Error> {
+        if guest.thread_state().in_guest_user_namespace {
+            return self
+                .record_or_replay_preserving_tool_errors(guest, call)
+                .await;
+        }
         if let Some(rgid) = call.rgid() {
             guest.memory().write_value(rgid, &0)?;
         }

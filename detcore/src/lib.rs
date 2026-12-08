@@ -1277,11 +1277,11 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// delivery or death can be predicted for any of them, SIGKILL and
     /// SIGSTOP included. A caught signal is delivered to an init as to any
     /// process.
-    /// `unshare(CLONE_NEWPID)`, the other way a process becomes an init
-    /// (kernel/fork.c:2558-2560 for its next child), is refused with `EPERM`
-    /// on every backend (`is_mount_ns_admin_refused_syscall`), so only
-    /// `clone(CLONE_NEWPID)` children are inits. Called only under the
-    /// in-guest delivery gate.
+    /// `unshare(CLONE_NEWPID)` is the other way a process becomes an init
+    /// (kernel/fork.c:2558-2560 for its creator's next child): the clone
+    /// turn marks that child an init as it marks a `clone(CLONE_NEWPID)`
+    /// child (`scheduler::other_namespaces`). Called only under the in-guest
+    /// delivery gate.
     async fn pid_namespace_init_refused<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -6413,6 +6413,12 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     // A new task's children namespace is its own: Linux
                     // refuses a thread of a task whose differs (EINVAL).
                     pid_for_children_unshared: false,
+                    // A task made in a guest-made user namespace, or as a new
+                    // process with one of its own, answers credential queries
+                    // from that namespace.
+                    in_guest_user_namespace: pts.1.in_guest_user_namespace
+                        || (clone_flags.contains(CloneFlags::CLONE_NEWUSER)
+                            && !clone_flags.contains(CloneFlags::CLONE_THREAD)),
                     // A task made with a namespace of its own, or by a task
                     // whose links may differ, has links of the record's.
                     namespaces_differ: pts.1.namespaces_differ
@@ -8051,7 +8057,11 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                         // the mount model's arm routes every mask through
                         // `decide_other_namespaces` and
                         // `commit_other_namespaces`.
-                        UnshareAnswer::Refused if flags & libc::CLONE_NEWNS as u64 == 0 => {
+                        UnshareAnswer::Refused
+                            if flags
+                                & crate::syscalls::unshare_namespaces::MOUNT_NAMESPACE_FLAGS
+                                == 0 =>
+                        {
                             self.handle_unshare_without_mount(guest, call, flags).await
                         }
                         UnshareAnswer::Refused => {
@@ -8887,6 +8897,17 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     // pointer. Never forwarded to the host, so the answer no longer
                     // depends on whether the backend runs the guest in a
                     // CLONE_NEWUSER namespace.
+                    // In a user namespace a guest made, the kernel's answer in
+                    // that namespace, whose maps only the guest writes
+                    // (`ThreadState::in_guest_user_namespace`).
+                    Syscall::Getuid(_)
+                    | Syscall::Geteuid(_)
+                    | Syscall::Getgid(_)
+                    | Syscall::Getegid(_)
+                        if guest.thread_state().in_guest_user_namespace =>
+                    {
+                        self.passthrough(guest, call).await
+                    }
                     Syscall::Getuid(_)
                     | Syscall::Geteuid(_)
                     | Syscall::Getgid(_)

@@ -2401,7 +2401,10 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// the new process: a clone that fails (EINVAL for `CLONE_NEWUSER` with
     /// `CLONE_FS`; EPERM for a creator whose IDs its namespace does not map)
     /// makes no namespace and notes nothing.
-    async fn user_namespace_owner_may_differ<G: Guest<Self>>(&self, guest: &mut G) -> bool {
+    pub(crate) async fn user_namespace_owner_may_differ<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+    ) -> bool {
         /// `overflowuid`'s default, which an ID the caller's user namespace
         /// does not map reads as.
         const OVERFLOW_ID: i64 = 65534;

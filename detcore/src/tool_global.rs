@@ -6221,9 +6221,37 @@ impl GlobalState {
                     .note_lease(process, open_file, lease, slots);
                 R::DescriptionLease(())
             }
-            GlobalRequest::UnshareNamespaces(flags) => {
+            GlobalRequest::UnshareNamespaces(flags, unshares_fs, owner_may_differ) => {
                 let mut sched = self.lock_rpc_scheduler(false).await;
-                R::UnshareNamespaces(sched.thread_tree.other_namespaces.unshare(dtid, flags))
+                // `unshare_fs`: the sender leaves a filesystem group it
+                // shared, with a copy of its root.
+                if unshares_fs {
+                    self.process_auxv
+                        .lock()
+                        .unwrap()
+                        .clone_root(dtid, dtid, false);
+                }
+                let made = sched.thread_tree.other_namespaces.unshare(dtid, flags);
+                // A new user namespace is the sender's process's: Linux
+                // allows it only to a single-threaded caller (CLONE_THREAD
+                // is implied), so the process record is the task's.
+                if let Some((_, id)) = made.iter().find(|(kind, _)| *kind == NamespaceKind::User) {
+                    let process = sched.thread_tree.process_of(dtid).unwrap_or(dtid);
+                    sched.thread_tree.enter_new_user_namespace(process);
+                    if owner_may_differ {
+                        sched
+                            .thread_tree
+                            .user_namespaces
+                            .note_owner_may_differ(process);
+                    }
+                    if let Some(named) = sched.thread_tree.user_namespaces.innermost(process) {
+                        sched
+                            .thread_tree
+                            .other_namespaces
+                            .bind_user_namespace(named, *id);
+                    }
+                }
+                R::UnshareNamespaces(made)
             }
             GlobalRequest::SetUtsName(domain, name) => {
                 let mut sched = self.lock_rpc_scheduler(false).await;
@@ -9934,9 +9962,11 @@ pub enum GlobalRequest {
     DescriptionLease(OpenFileId, Option<String>, u32),
     /// The sender's `unshare` with these `CLONE_NEW*` flags succeeded: record
     /// the namespaces it made, in its own turn
-    /// (`scheduler::other_namespaces::OtherNamespaces::unshare`). Appended
-    /// last.
-    UnshareNamespaces(u64),
+    /// (`scheduler::other_namespaces::OtherNamespaces::unshare`); with the
+    /// first `true` it unshared its filesystem information (`CLONE_FS`), and
+    /// with the second, a new user namespace's owner may not be its real
+    /// user ID (`UserNamespaces::note_owner_may_differ`). Appended last.
+    UnshareNamespaces(u64, bool, bool),
     /// The sender set its UTS namespace's host name (`false`) or domain name
     /// (`true`) to these bytes
     /// (`scheduler::other_namespaces::OtherNamespaces::set_uts_name`).
@@ -11251,20 +11281,27 @@ where
 }
 
 /// Record, in the sender's turn, that its `unshare` with these `CLONE_NEW*`
-/// `flags` succeeded (`GlobalRequest::UnshareNamespaces`): each namespace it
+/// `flags` succeeded (`GlobalRequest::UnshareNamespaces`), having unshared
+/// its filesystem information or not, and for a new user namespace whether
+/// its owner may differ from the sender's real user ID: each namespace it
 /// made, with its number, in creation order, or `None` for a thread the
 /// scheduler no longer knows.
 pub(crate) async fn unshare_namespaces<G, T>(
     guest: &mut G,
     flags: u64,
+    unshares_fs: bool,
+    owner_may_differ: bool,
 ) -> Option<Vec<(crate::scheduler::other_namespaces::NamespaceKind, u32)>>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
 {
-    match send_and_update_time(guest, GlobalRequest::UnshareNamespaces(flags))
-        .await
-        .1
+    match send_and_update_time(
+        guest,
+        GlobalRequest::UnshareNamespaces(flags, unshares_fs, owner_may_differ),
+    )
+    .await
+    .1
     {
         GlobalResponse::UnshareNamespaces(made) => Some(made),
         GlobalResponse::ThreadExited => None,
