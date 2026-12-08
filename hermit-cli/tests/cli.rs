@@ -16570,6 +16570,61 @@ fn run_ptrace_guest_ipc_and_cgroup_namespaces() {
     run_guest_ipc_and_cgroup_namespaces("--backend=ptrace");
 }
 
+/// A bind of procfs (`mount --rbind /proc DIR`, as buildah binds `/proc`
+/// into a build container) on KVM, where the guest's `/proc` is synthesized
+/// and the Linux provider exposes no procfs file system, is refused by name:
+/// the provider's EACCES for the mount model's lookup of `/proc` is never
+/// handed to the guest as Linux's answer. On ptrace, the reference, the bind
+/// succeeds, as on Linux.
+#[test]
+fn run_kvm_a_bind_of_procfs_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_a_bind_of_procfs_is_refused_by_name") {
+        eprintln!("skipping the KVM procfs bind case: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let script = r#"
+        mkdir -p /tmp/pb/proc
+        unshare -m sh -c 'mount --make-rprivate / && mount --rbind /proc /tmp/pb/proc; echo "rc=$?"'
+        echo done
+    "#;
+    let args = |backend: &'static str| {
+        [
+            backend,
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ]
+    };
+    let ptrace = args("--backend=ptrace");
+    let output = hermit(&ptrace);
+    assert_success(&output, &ptrace);
+    assert_eq!(stdout(&output), "rc=0\ndone\n");
+    let args = args("--backend=kvm");
+    let output = hermit(&args);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{args:?}: {}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains(
+            "the Linux provider declines statx: KVM: a lookup that reaches procfs is refused \
+             with EACCES: the guest's /proc is synthesized, and this provider exposes no procfs \
+             file system to identify, bind or mount from"
+        ),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!stdout(&output).contains("rc="), "{}", stdout(&output));
+}
+
 /// On KVM a mount in Hermit's container namespace, which the supervisor's
 /// threads share, is refused by name (a task's own namespace may mount,
 /// `run_kvm_guest_mount_namespace_steps_read_as_on_ptrace`); on ptrace, the
