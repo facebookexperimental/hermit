@@ -819,6 +819,139 @@ pub(crate) fn mount_internal_path(
     Some(PathBuf::from(OsString::from_vec(internal)))
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-procfs-alias): which procfs mount, by
+// its place in the guest's tree, an object was reached through.
+/// A procfs object reached through a procfs mount other than the guest
+/// thread's own `/proc` ([`procfs_alias`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcfsAlias {
+    /// Where that mount is, relative to the guest thread's root.
+    pub(crate) mount_point: PathBuf,
+    /// The object's path within procfs (`/11/status`).
+    pub(crate) within: PathBuf,
+}
+
+/// Whether the object behind the magic link `link` (a descriptor link of the
+/// guest thread `tid`, which must lead to inode `inode` on `device`) was
+/// reached through a procfs mount that is not the thread's own `/proc`: a
+/// procfs mounted or bound elsewhere in its tree (`mount -t proc proc DIR`,
+/// `mount --bind /proc DIR`), and if so where that mount is and the object's
+/// path within procfs. The mount is the one the kernel reports for the
+/// object, placed by the thread's own `mountinfo`, which gives mount points
+/// relative to the thread's root, so this is decided by the object and the
+/// thread's tree, not by any spelling, and holds after `chroot` and
+/// `pivot_root`. `Ok(None)` when the object was reached through the thread's
+/// `/proc`, or is not on procfs. An error when the link, the thread's root
+/// or its table cannot be read, when the object is on a procfs mount the
+/// thread's table does not list (another mount namespace's, reached through
+/// a task's `root` link), or when it cannot be placed within its mount.
+pub(crate) fn procfs_alias(
+    tid: i32,
+    link: &Path,
+    device: u64,
+    inode: u64,
+) -> Result<Option<ProcfsAlias>, String> {
+    let (canonical, mount_id) = inspect_link(link, device, inode)?;
+    let root_link = format!("/proc/{tid}/root");
+    let root_path = std::fs::read_link(&root_link)
+        .map_err(|error| format!("cannot read {root_link}: {}", describe_io_error(&error)))?;
+    let table = format!("/proc/{tid}/mountinfo");
+    let mountinfo = read_checking_close(&table)
+        .map_err(|error| format!("cannot read {table}: {}", describe_io_error(&error)))?;
+    match procfs_placement_in(&mountinfo, mount_id, device, &canonical, &root_path)? {
+        ProcfsPlacement::Proc | ProcfsPlacement::NotProcfs => Ok(None),
+        ProcfsPlacement::Alias(alias) => Ok(Some(alias)),
+        ProcfsPlacement::Unlisted => {
+            if is_on_procfs(link, device, inode)? {
+                Err(format!(
+                    "{} is on the procfs mount {mount_id}, which the thread's mount table does \
+                     not list",
+                    canonical.display()
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Where a `mountinfo` table places an object ([`procfs_placement_in`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProcfsPlacement {
+    /// On the thread's own `/proc`.
+    Proc,
+    /// On another procfs mount of the thread's tree.
+    Alias(ProcfsAlias),
+    /// On a mount of another file system, or of another device.
+    NotProcfs,
+    /// On a mount the table does not list.
+    Unlisted,
+}
+
+/// [`procfs_alias`] from one `mountinfo` table: the object at `canonical`
+/// (the link's reading, below `root_path`, the path the thread's root reads
+/// as) was reached through the mount `mount_id` of `device`.
+fn procfs_placement_in(
+    mountinfo: &[u8],
+    mount_id: u64,
+    device: u64,
+    canonical: &Path,
+    root_path: &Path,
+) -> Result<ProcfsPlacement, String> {
+    let Some(row) = mount_row_in(mountinfo, mount_id) else {
+        return Ok(ProcfsPlacement::Unlisted);
+    };
+    let wanted = format!("{}:{}", libc::major(device), libc::minor(device));
+    if row.device != wanted.as_bytes() || row.fstype != b"proc" {
+        return Ok(ProcfsPlacement::NotProcfs);
+    }
+    if row.mount_point == Path::new("/proc") {
+        return Ok(ProcfsPlacement::Proc);
+    }
+    // The object's path in the thread's own frame, the frame of the table.
+    let in_view = match canonical.strip_prefix(root_path) {
+        Ok(rest) if root_path != Path::new("/") => Path::new("/").join(rest),
+        _ => canonical.to_path_buf(),
+    };
+    let within = mount_internal_path(&in_view, mount_id, device, mountinfo).ok_or_else(|| {
+        format!(
+            "{} was reached through the procfs mount {mount_id} at {}, and is not below it",
+            canonical.display(),
+            row.mount_point.display()
+        )
+    })?;
+    Ok(ProcfsPlacement::Alias(ProcfsAlias {
+        mount_point: row.mount_point,
+        within,
+    }))
+}
+
+/// A `mountinfo` row's device (`major:minor`), file system type and mount
+/// point (relative to the root of the thread the table describes).
+struct MountRow<'a> {
+    device: &'a [u8],
+    fstype: &'a [u8],
+    mount_point: PathBuf,
+}
+
+/// The row of mount `mount_id` in a `mountinfo` table, if it lists it.
+fn mount_row_in(mountinfo: &[u8], mount_id: u64) -> Option<MountRow<'_>> {
+    mountinfo.split(|byte| *byte == b'\n').find_map(|line| {
+        let fields: Vec<&[u8]> = line.split(|byte| *byte == b' ').collect();
+        let id: u64 = std::str::from_utf8(fields.first()?).ok()?.parse().ok()?;
+        if id != mount_id {
+            return None;
+        }
+        let separator = 6 + fields.get(6..)?.iter().position(|field| *field == b"-")?;
+        Some(MountRow {
+            device: fields.get(2)?,
+            fstype: fields.get(separator + 1)?,
+            mount_point: unescape(fields.get(4)?),
+        })
+    })
+}
+
 /// A `mountinfo` path with its octal escapes (`\040` for a space) decoded.
 fn unescape(field: &[u8]) -> PathBuf {
     let mut path = Vec::with_capacity(field.len());
@@ -1322,6 +1455,82 @@ mod tests {
         assert_eq!(
             mount_internal_path(Path::new("/ordinary/task bind"), 42, device, not_proc),
             None
+        );
+    }
+
+    /// A procfs object is an alias's when the mount it was reached through,
+    /// placed by the thread's own table (mount points relative to its root),
+    /// is not the thread's `/proc`: a new procfs instance or a bind of
+    /// `/proc` elsewhere names the object's path within procfs and the mount
+    /// point; the thread's `/proc` itself, another file system's mount and a
+    /// mount the table does not list are told apart. After a `chroot`, the
+    /// link reads below the path the root reads as, and the table's `/proc`
+    /// is the new root's.
+    #[test]
+    fn a_procfs_object_reached_outside_proc_names_its_mount() {
+        let proc_device = libc::makedev(0, 23);
+        let instance = libc::makedev(0, 61);
+        let mountinfo = b"26 25 0:23 / /proc rw - proc proc rw\n\
+            70 25 0:61 / /tmp/np rw - proc proc rw\n\
+            71 25 0:23 / /tmp/bound\\040proc rw - proc proc rw\n\
+            72 25 0:62 / /tmp/t rw - tmpfs tmpfs rw\n"
+            .as_slice();
+        let place = |id, device, canonical: &str| {
+            procfs_placement_in(mountinfo, id, device, Path::new(canonical), Path::new("/"))
+        };
+        assert_eq!(
+            place(26, proc_device, "/proc/11/status"),
+            Ok(ProcfsPlacement::Proc)
+        );
+        assert_eq!(
+            place(70, instance, "/tmp/np/11/status"),
+            Ok(ProcfsPlacement::Alias(ProcfsAlias {
+                mount_point: PathBuf::from("/tmp/np"),
+                within: PathBuf::from("/11/status"),
+            }))
+        );
+        assert_eq!(
+            place(71, proc_device, "/tmp/bound proc/11/fd/1"),
+            Ok(ProcfsPlacement::Alias(ProcfsAlias {
+                mount_point: PathBuf::from("/tmp/bound proc"),
+                within: PathBuf::from("/11/fd/1"),
+            }))
+        );
+        assert_eq!(
+            place(72, libc::makedev(0, 62), "/tmp/t/x"),
+            Ok(ProcfsPlacement::NotProcfs)
+        );
+        assert_eq!(
+            place(70, proc_device, "/tmp/np/11/status"),
+            Ok(ProcfsPlacement::NotProcfs)
+        );
+        assert_eq!(
+            place(99, instance, "/tmp/np/11/status"),
+            Ok(ProcfsPlacement::Unlisted)
+        );
+        assert!(place(70, instance, "/elsewhere/11/status").is_err());
+        // After a chroot into /rootfs, whose /proc is a bind of /proc: the
+        // table is the new root's, and the link reads below /rootfs.
+        let chrooted = b"80 79 0:23 / /proc rw - proc proc rw\n\
+            81 79 0:61 / /np rw - proc proc rw\n"
+            .as_slice();
+        let root = Path::new("/rootfs");
+        assert_eq!(
+            procfs_placement_in(
+                chrooted,
+                80,
+                proc_device,
+                Path::new("/rootfs/proc/1/stat"),
+                root
+            ),
+            Ok(ProcfsPlacement::Proc)
+        );
+        assert_eq!(
+            procfs_placement_in(chrooted, 81, instance, Path::new("/rootfs/np/1/stat"), root),
+            Ok(ProcfsPlacement::Alias(ProcfsAlias {
+                mount_point: PathBuf::from("/np"),
+                within: PathBuf::from("/1/stat"),
+            }))
         );
     }
 

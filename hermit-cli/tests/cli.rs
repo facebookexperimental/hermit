@@ -259,6 +259,7 @@ static PROCFS_SYSTEM_DIRECTORY_LINKS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCFS_SYSTEM_DIRECTORIES_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static FUSE_DIRECTORY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static UTS_NAME_PROCFS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static PROCFS_ALIAS_OPATH_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static LAST_BAND_BACKGROUND_CALL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_POLLER_BESIDE_SLEEPERS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static TIMED_WAIT_POLLERS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -30004,6 +30005,280 @@ fn run_ptrace_a_uts_name_file_shows_the_record_at_every_read_and_spelling() {
          path, pread at 2: 4 [ter|]\n\
          dirfd-relative, read after lseek 0: 6 [after|]\n\
          second procfs, pread at 0: 6 [after|]\n"
+    );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-procfs-alias)
+/// tests/c/procfs_alias_opath.c: an `O_PATH` open of a task's status through
+/// a procfs mounted outside `/proc` reads nothing, so it is not refused, as
+/// crun's opens of the files it masks under a container's procfs before
+/// `pivot_root` are not (the refusal of every open first stopped podman run
+/// there); a reopen of that descriptor for reading through its descriptor
+/// link (`/proc/self/fd/3`) is an open of the file, refused by name at L2,
+/// and `EACCES` under `--allow-unsupported-syscalls` at parity. Natively, in a user namespace
+/// of its own, the reopen reads the file.
+#[test]
+fn run_ptrace_an_o_path_open_through_a_procfs_outside_proc_reads_nothing_and_is_not_refused() {
+    let _guard = hermit_run_guard();
+    let guest = futex_c_guest(&PROCFS_ALIAS_OPATH_GUEST, "procfs_alias_opath")
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let native_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let native = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--pid", "--fork", "--"])
+        .arg(guest)
+        .arg(native_dir.path().join("np"))
+        .output()
+        .expect("run procfs_alias_opath natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(
+        stdout(&native),
+        "O_PATH open: a regular file\nreopen: read bytes\n",
+        "natively"
+    );
+    for allow in [false, true] {
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let report = directory.path().join("verify.json");
+        let report_arg = report.to_str().expect("report path should be UTF-8");
+        let policy = if allow {
+            "--allow-unsupported-syscalls"
+        } else {
+            "--strict"
+        };
+        let args = [
+            "--backend=ptrace",
+            "run",
+            policy,
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            report_arg,
+            "--",
+            guest,
+            "/tmp/np-opath",
+        ];
+        let output = hermit(&args);
+        if allow {
+            assert_success(&output, &args);
+            assert_bitwise_parity(report_arg, "--allow-unsupported-syscalls");
+            assert_eq!(
+                stdout(&output),
+                "O_PATH open: a regular file\nreopen: Permission denied\n",
+                "{}",
+                stderr(&output)
+            );
+        } else {
+            assert_eq!(
+                output.status.code(),
+                Some(HERMIT_POLICY_REFUSAL_EXIT),
+                "stdout:\n{}\nstderr:\n{}",
+                stdout(&output),
+                stderr(&output)
+            );
+            // The O_PATH open passed: the refusal is the reopen's, through
+            // the descriptor link the O_PATH open made. (`--verify` keeps
+            // the output of a run it does not finish to itself.)
+            let stderr = stderr(&output);
+            assert!(
+                stderr.lines().any(|line| line.contains(
+                    "openat(\"/proc/self/fd/3\"): Hermit does not present a procfs file reached \
+                     outside /proc yet: it is /"
+                ) && line
+                    .contains("/status of the procfs mounted at /tmp/np-opath")),
+                "{stderr}"
+            );
+            assert!(
+                !stderr.contains("openat(\"/tmp/np-opath/self/status\")"),
+                "{stderr}"
+            );
+            assert_eq!(stdout(&output), "", "{stderr}");
+        }
+    }
+}
+
+/// The script `/bin/sh -c` runs for one case of
+/// [`run_ptrace_a_procfs_mounted_outside_proc_is_refused_by_name`]: in a
+/// private mount namespace, a procfs at `/tmp/np` made by `mount` (a new
+/// instance, `-t proc`, or a bind of `/proc`), then `op`.
+fn procfs_alias_script(mount: &str, op: &str) -> String {
+    format!(
+        "mkdir -p /tmp/np; unshare -m sh -c 'mount --make-rprivate / && {mount} /tmp/np && {{ {op}; }}'"
+    )
+}
+
+/// One run of `script` at L2 (`--strict --verify --verify-strict`, ptrace,
+/// default log level, no relaxations) or, with `allow`, under
+/// `--allow-unsupported-syscalls`, which `--strict` refuses, at the same
+/// verification: its output and its verification report's path.
+fn procfs_alias_run(script: &str, allow: bool) -> (Output, PathBuf, tempfile::TempDir) {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report
+        .to_str()
+        .expect("report path should be UTF-8")
+        .to_owned();
+    let policy = if allow {
+        "--allow-unsupported-syscalls"
+    } else {
+        "--strict"
+    };
+    let args = [
+        "--backend=ptrace",
+        "run",
+        policy,
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        &report_arg,
+        "--",
+        "/bin/sh",
+        "-c",
+        script,
+    ];
+    (hermit(&args), report, directory)
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-procfs-alias)
+/// A procfs the guest mounts or binds somewhere other than its `/proc` shows
+/// the same kernel objects, but Detcore presents procfs through `/proc`, so a
+/// task's status, the uptime, and a task's descriptor and namespace links
+/// read through it would pass from the kernel as the host has them: before
+/// this, `--verify-strict` diverged at the first read of `DIR/self/status`
+/// (the status's length differed between the two runs). Such a read is
+/// refused by name, for a new instance and for a bind, in a nested PID
+/// namespace too, and through a task's `root` link (`/proc/self/root/DIR/...`):
+/// exit 122 with the reason, which names the file within procfs and the
+/// mount, and the guest gets `EACCES` under `--allow-unsupported-syscalls`. What Detcore decides by the object reads
+/// through the other mount at bitwise parity, as through `/proc`: a listing,
+/// `stat`, the `self` link and the host name; `/proc` and `/dev/fd` read as
+/// before; and a procfs a nested PID namespace mounts at its `/proc`, or one
+/// that `chroot` makes the reader's `/proc`, reads as `/proc`.
+#[test]
+fn run_ptrace_a_procfs_mounted_outside_proc_is_refused_by_name() {
+    let _guard = hermit_run_guard();
+    let new = "mount -t proc proc";
+    let bind = "mount --bind /proc";
+    let tail = ", which Detcore would pass from the kernel as the host has it (named refusal; \
+                with --allow-unsupported-syscalls the guest receives EACCES)";
+    let refused = [
+        (
+            procfs_alias_script(new, "head -1 /tmp/np/self/status"),
+            "openat(\"/tmp/np/self/status\"): Hermit does not present a procfs file reached \
+             outside /proc yet: it is /",
+            "/status of the procfs mounted at /tmp/np",
+        ),
+        (
+            procfs_alias_script(bind, "head -1 /tmp/np/self/status"),
+            "openat(\"/tmp/np/self/status\"): Hermit does not present a procfs file reached \
+             outside /proc yet: it is /",
+            "/status of the procfs mounted at /tmp/np",
+        ),
+        (
+            procfs_alias_script(new, "cat /tmp/np/uptime"),
+            "openat(\"/tmp/np/uptime\"): Hermit does not present a procfs file reached outside \
+             /proc yet: it is /uptime",
+            " of the procfs mounted at /tmp/np",
+        ),
+        (
+            procfs_alias_script(new, "readlink /tmp/np/self/fd/1"),
+            "readlink(\"/tmp/np/self/fd/1\"): Hermit does not present a procfs link reached \
+             outside /proc yet: it is /",
+            "/fd/1 of the procfs mounted at /tmp/np",
+        ),
+        (
+            procfs_alias_script(bind, "readlink /tmp/np/self/ns/pid"),
+            "readlink(\"/tmp/np/self/ns/pid\"): Hermit does not present a procfs link reached \
+             outside /proc yet: it is /",
+            "/ns/pid of the procfs mounted at /tmp/np",
+        ),
+        (
+            procfs_alias_script(new, "readlink /proc/self/root/tmp/np/self/fd/1"),
+            "readlink(\"/proc/self/root/tmp/np/self/fd/1\"): Hermit does not present a procfs \
+             link reached outside /proc yet: it is /",
+            "/fd/1 of the procfs mounted at /tmp/np",
+        ),
+        (
+            "mkdir -p /tmp/np; unshare -p -f -m sh -c 'mount --make-rprivate / && \
+             mount -t proc proc /tmp/np && head -1 /tmp/np/self/status'"
+                .to_owned(),
+            "openat(\"/tmp/np/self/status\"): Hermit does not present a procfs file reached \
+             outside /proc yet: it is /1/status",
+            " of the procfs mounted at /tmp/np",
+        ),
+    ];
+    for (script, prefix, suffix) in &refused {
+        let (output, _report, _directory) = procfs_alias_run(script, false);
+        let stderr = stderr(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{script}: stdout:\n{}\nstderr:\n{stderr}",
+            stdout(&output)
+        );
+        let line = stderr
+            .lines()
+            .find(|line| line.contains(prefix))
+            .unwrap_or_else(|| panic!("{script}: no refusal {prefix:?}:\n{stderr}"));
+        assert!(
+            line.ends_with(&format!("{suffix}{tail}")),
+            "{script}: {line}"
+        );
+        assert_eq!(stdout(&output), "", "{script}: {stderr}");
+    }
+
+    // Read at bitwise parity, as through /proc.
+    let at_parity = [
+        (
+            procfs_alias_script(
+                new,
+                "ls /tmp/np/self/fd; stat -c \"%F %h\" /tmp/np/self/status; \
+                 readlink /tmp/np/self; cat /tmp/np/sys/kernel/hostname; \
+                 head -1 /proc/self/status; readlink /dev/fd/0 </dev/null; \
+                 readlink /proc/self/fd/0 </dev/null",
+            ),
+            "0\n1\n2\n3\nregular empty file 1\n15\nhermetic-container.local\nName:\thead\n\
+             /dev/null\n/dev/null\n",
+        ),
+        (
+            "unshare -p -f -m --mount-proc sh -c 'head -1 /proc/self/status; ls /proc | head -2'"
+                .to_owned(),
+            "Name:\thead\n1\n3\n",
+        ),
+        (
+            "mkdir -p /tmp/r; unshare -m sh -c 'mount --make-rprivate / && \
+             mount --rbind / /tmp/r && chroot /tmp/r sh -c \"head -1 /proc/self/status\"'"
+                .to_owned(),
+            "Name:\thead\n",
+        ),
+    ];
+    for (script, expected) in &at_parity {
+        let (output, report, _directory) = procfs_alias_run(script, false);
+        assert_success(&output, &[script.as_str()]);
+        assert_bitwise_parity(report.to_str().unwrap(), script);
+        assert_eq!(stdout(&output), *expected, "{script}: {}", stderr(&output));
+    }
+
+    // Under --allow-unsupported-syscalls the guest gets EACCES, and /proc
+    // still reads.
+    let script = procfs_alias_script(
+        new,
+        "head -1 /tmp/np/self/status; readlink /tmp/np/self/fd/1; head -1 /proc/self/status",
+    );
+    let (output, report, _directory) = procfs_alias_run(&script, true);
+    assert_success(&output, &[script.as_str()]);
+    assert_bitwise_parity(report.to_str().unwrap(), &script);
+    assert_eq!(stdout(&output), "Name:\thead\n", "{}", stderr(&output));
+    assert!(
+        stderr(&output)
+            .contains("head: cannot open '/tmp/np/self/status' for reading: Permission denied"),
+        "{}",
+        stderr(&output)
     );
 }
 

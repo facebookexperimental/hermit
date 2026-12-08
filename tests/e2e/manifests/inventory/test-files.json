@@ -2294,6 +2294,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/procfs_alias_opath.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/procfs_alias_opath.c is owned by hermit-cli/tests/cli.rs: run_ptrace_an_o_path_open_through_a_procfs_outside_proc_reads_nothing_and_is_not_refused runs it natively and on the ptrace backend under run --strict --verify --verify-strict and under --allow-unsupported-syscalls. In a mount namespace of its own it mounts a procfs outside /proc, opens a task's status through it with O_PATH, which reads nothing and is not refused, and reopens that descriptor for reading through its descriptor link, which Detcore refuses by name (EACCES under the opt-out, at bitwise parity). It needs a mount, an O_PATH open and exact output, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/procfs_dotdot_spellings.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/procfs_dotdot_spellings.c is owned by hermit-cli/tests/cli.rs: the_dotdot_spellings_of_proc_locks_and_fdinfo_answer_as_linux runs it on ptrace and run_kvm_the_dotdot_spellings_of_proc_locks_and_fdinfo_answer_as_linux on KVM, each under run --strict --verify --verify-strict at bitwise parity at --proc=standard and --proc=minimal, and requires its transcript of spellings with .. of /proc/locks and of a descriptor's fdinfo (whether each reads the plain spelling's bytes, its errno, and what a stat reports) to equal the same guest's native run, with every /proc/locks spelling ENOENT at --proc=minimal (package K slice K8-d). A generic manifest cannot compare a backend's transcript with a native run or vary the --proc level."

@@ -102,6 +102,7 @@ pub(crate) mod flock_model;
 pub(crate) mod other_process_procfs;
 #[cfg(test)]
 mod prefilter_tests;
+mod procfs_alias;
 pub(crate) mod procfs_levels;
 pub(crate) mod procfs_numbers;
 mod rendered_fdinfo;
@@ -9138,10 +9139,38 @@ impl<T: RecordOrReplay> Detcore<T> {
                         Self::procfs_entry(guest, &DetStat::from(stat), StatTarget::Descriptor(fd))
                             .await
                 {
-                    procfs = ProcfsFile::from_path(
-                        &Path::new("/proc").join(within.strip_prefix("/").unwrap_or(&within)),
-                    )
-                    .filter(ProcfsFile::may_be_named_by_provenance);
+                    let named =
+                        Path::new("/proc").join(within.strip_prefix("/").unwrap_or(&within));
+                    procfs = ProcfsFile::from_path(&named)
+                        .filter(ProcfsFile::may_be_named_by_provenance);
+                    // A file Detcore renders or sanitizes through `/proc`
+                    // that this open reached through another procfs mount
+                    // (`mount -t proc proc DIR`, a bind of `/proc`) would
+                    // pass from the kernel as the host has it: refused by
+                    // name, the descriptor never handed to the guest
+                    // (`procfs_alias`). Not an `O_PATH` open, which reads
+                    // and writes nothing (crun opens the files it masks
+                    // under the container's procfs so, before `pivot_root`);
+                    // a reopen of one through its descriptor link is an
+                    // open of its own, decided here.
+                    if procfs.is_none()
+                        && (opens_readable(call.flags()) || opens_to_change(call.flags()))
+                        && ProcfsFile::of_kernel_open(&named, cpus).is_some()
+                        && let Some(reason) = Box::pin(self.procfs_alias_open_refusal(
+                            guest,
+                            fd,
+                            &DetStat::from(stat),
+                            &observed_path,
+                            &named,
+                        ))
+                        .await
+                    {
+                        guest.thread_state().remove_fd(fd);
+                        let _ = guest.inject(syscalls::Close::new().with_fd(fd)).await;
+                        resource_release_all(guest).await;
+                        return Box::pin(self.refuse_procfs_alias(guest, Sysno::openat, &reason))
+                            .await;
+                    }
                 }
                 if guest.runtime_private_memory_regions().is_some()
                     && procfs
