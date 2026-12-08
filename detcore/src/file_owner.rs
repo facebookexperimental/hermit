@@ -208,6 +208,11 @@ impl IdMap {
         self.down(inner).is_some()
     }
 
+    /// Whether nothing has written the map yet, so that it maps no id.
+    pub fn is_empty(&self) -> bool {
+        self.extents.is_empty()
+    }
+
     /// Some id inside the namespace that the map does not map, other than
     /// `(u32)-1` (which a `chown` reads as "unchanged"), or `None` where it
     /// maps every one.

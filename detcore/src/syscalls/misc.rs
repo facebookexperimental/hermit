@@ -466,6 +466,105 @@ fn fill_canonical_random_iovecs(
 }
 
 impl<T: RecordOrReplay> Detcore<T> {
+    /// The calling thread's user namespace, as Linux's credential setters
+    /// read it (`crate::setter_ids::SetterNamespace`): its own `uid_map`, `gid_map`
+    /// and `setgroups`, in its procfs directory where the tool can name guest
+    /// threads (`syscalls::namespace::guest_task_objects_procfs`). A backend
+    /// where it cannot (KVM) has no user namespace a guest made, its Linux
+    /// provider refusing `CLONE_NEWUSER`, so there the guest is in the
+    /// tool's namespace, whose own files are read. `Err` names what could not
+    /// be read.
+    pub(crate) fn setter_namespace<G: Guest<Self>>(
+        &self,
+        guest: &G,
+    ) -> Result<crate::setter_ids::SetterNamespace, String> {
+        let directory = match super::namespace::guest_task_objects_procfs(
+            &self.cfg.backend,
+            guest.tid().as_raw(),
+        ) {
+            Some(directory) => directory,
+            None if guest.thread_state().in_guest_user_namespace => {
+                return Err(
+                    "the thread is in a user namespace a guest made, and guest threads \
+                            are not host tasks whose files the tool can read on this backend"
+                        .to_owned(),
+                );
+            }
+            None => std::path::PathBuf::from("/proc/self"),
+        };
+        let read = |name: &str| {
+            let path = directory.join(name);
+            crate::host_fs::read(&path)
+                .map_err(|error| format!("reading {}: {error}", path.display()))
+        };
+        let map = |name: &str| {
+            crate::file_owner::IdMap::parse(&read(name)?)
+                .map_err(|error| format!("{}: {}", directory.join(name).display(), error.0))
+        };
+        let setgroups_allowed = match read("setgroups")?.trim_ascii() {
+            b"allow" => true,
+            b"deny" => false,
+            other => {
+                return Err(format!(
+                    "{} reads {:?}, neither allow nor deny",
+                    directory.join("setgroups").display(),
+                    String::from_utf8_lossy(other)
+                ));
+            }
+        };
+        Ok(crate::setter_ids::SetterNamespace {
+            uid: map("uid_map")?,
+            gid: map("gid_map")?,
+            setgroups_allowed,
+        })
+    }
+
+    /// Linux's answer to the guest's credential setter `call` up to its
+    /// permission checks (`crate::setter_ids::setter_precheck`), from the caller's
+    /// user namespace (`Self::setter_namespace`). `Err` where the namespace
+    /// cannot be read, which refuses the call by name: the run stops under
+    /// the default fail-closed policy, and with
+    /// `--allow-unsupported-syscalls` the guest receives `EPERM`.
+    pub(crate) async fn credential_setter_precheck<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: &syscalls::Syscall,
+    ) -> Result<crate::setter_ids::SetterPrecheck, Error> {
+        let (sysno, args) = syscalls::SyscallInfo::into_parts(*call);
+        let args = crate::raw_syscall_args(args);
+        let namespace = match self.setter_namespace(guest) {
+            Ok(namespace) => namespace,
+            Err(reason) => {
+                let reason = format!(
+                    "the caller's user namespace, whose id maps decide whether Linux refuses \
+                     the ids a credential setter names, cannot be read: {reason} (named \
+                     refusal; with --allow-unsupported-syscalls the guest receives EPERM)"
+                );
+                super::helpers::report_refusal_reason(
+                    self.cfg.panic_on_unsupported_syscalls,
+                    &format!("[dtid {}] {sysno}: {reason}", guest.thread_state().dettid),
+                );
+                return Err(
+                    match self
+                        .refuse_unserviceable_operation_because(guest, sysno, Errno::EPERM, &reason)
+                        .await
+                    {
+                        Ok(_) => Error::Errno(Errno::EPERM),
+                        Err(error) => error,
+                    },
+                );
+            }
+        };
+        // setgroups' list, read element by element as far as Linux reads it.
+        let memory = guest.memory();
+        let list = args[1] as usize;
+        let precheck = crate::setter_ids::setter_precheck(sysno, args, &namespace, |index| {
+            let at = list.checked_add(usize::try_from(index).ok()?.checked_mul(4)?)?;
+            reverie::syscalls::Addr::<u32>::from_raw(at).and_then(|at| memory.read_value(at).ok())
+        });
+        Ok(precheck)
+    }
+
     /// Validates seccomp capability probes without installing guest filters.
     // TODO-HUMAN-REVIEW(PR-874): Review deterministic seccomp probe validation.
     pub async fn handle_seccomp<G: Guest<Self>>(
