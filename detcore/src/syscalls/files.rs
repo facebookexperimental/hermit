@@ -18372,6 +18372,47 @@ impl<T: RecordOrReplay> Detcore<T> {
                 )
                 .await;
         }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-X2): TUN/TAP devices refused by
+        // name: a TAP device gets a random hardware address and a TUN device a
+        // random IPv6 link-local interface identifier (both measured).
+        const TUNSETIFF: u32 = 0x4004_54ca;
+        if command == TUNSETIFF {
+            // `struct ifreq`: the name (IFNAMSIZ bytes), then `ifr_flags`.
+            const IFF_TUN: i16 = 0x0001;
+            const IFF_TAP: i16 = 0x0002;
+            let flags = AddrMut::<i16>::from_raw(args.arg2 + libc::IFNAMSIZ)
+                .and_then(|address| guest.memory().read_value(address).ok());
+            let what = match flags {
+                Some(flags) if flags & IFF_TAP != 0 => {
+                    "a TAP device: the kernel would give it a random hardware address, and an \
+                     IPv6 link-local address derived from it"
+                }
+                Some(flags) if flags & IFF_TUN != 0 => {
+                    "a TUN device: the kernel would give it a random IPv6 link-local interface \
+                     identifier"
+                }
+                _ => "a TUN or TAP device: the kernel would give it random link identifiers",
+            };
+            let reason = format!(
+                "ioctl(TUNSETIFF) on fd {fd}: creating or attaching {what}, which Hermit does not \
+                 determinize (named refusal; with --allow-unsupported-syscalls the guest receives \
+                 EOPNOTSUPP)"
+            );
+            let dettid = guest.thread_state().dettid;
+            crate::syscalls::helpers::report_refusal_reason(
+                self.cfg.panic_on_unsupported_syscalls,
+                &format!("[dtid {dettid}] {reason}"),
+            );
+            return self
+                .refuse_unserviceable_operation_because(
+                    guest,
+                    syscalls::Sysno::ioctl,
+                    Errno::EOPNOTSUPP,
+                    &reason,
+                )
+                .await;
+        }
         // Before anything else, so a refused call has no other effect.
         let (call, _owner_copy) = self.screen_ioctl_owner(guest, call).await?;
         // As in `handle_fcntl`: an asynchronous-I/O owner, and a session whose
