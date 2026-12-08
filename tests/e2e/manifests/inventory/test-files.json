@@ -3824,6 +3824,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/tmpfs_remount_identity.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/tmpfs_remount_identity.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_tmpfs_on_a_reused_device_has_none_of_the_old_roots_metadata compiles this guest, which in a mount namespace of its own mounts a tmpfs, makes a directory in it, unmounts it and mounts a second tmpfs in its place, where Linux reuses the first one's anonymous device and root inode number, and prints whether the second root has the first root's mtime; the test requires the native output under unshare -Ur, natively and at bitwise parity under hermit run --strict --verify --verify-strict on ptrace. It remains a guest fixture because a generic manifest cannot assert this exact output."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/tool_output_protection.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/tool_output_protection.c is owned by hermit-cli/tests/cli.rs: tool_output_respects_page_protection_and_the_private_page runs it under ptrace, --strict and not, and requires that Detcore's syscall outputs respect page protection (https://github.com/rrnewton/reverie/issues/1064): an rt_sigprocmask whose pushed mask the guest aims at an executable read-only page or at the ud2 on Reverie's private page gets EFAULT with the bytes unchanged, and time(tloc) across a writable/read-only page boundary gets EFAULT with none of its eight bytes written. It stays a fixture because a generic manifest cannot compare guest memory before and after against a Hermit-specific expectation (the stack cases differ from native by design)."
