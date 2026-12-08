@@ -774,6 +774,14 @@ pub(crate) struct GuestMountState {
     /// The static view's mount-point prefix rewrites
     /// (`StaticView::mountpoint_rewrites`), kept from the first seed.
     mountpoint_rewrites: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The mounts a seed read from the kernel (originals). Every other model
+    /// mount was created by a guest call: a bind, a copy an unshare, a clone
+    /// or a recursive bind made, a propagation copy.
+    seeded: std::collections::BTreeSet<nsm::MountId>,
+    /// The mounts a guest call named or that the model consulted for one: the
+    /// mounts its operands resolved on, and those mounts' parents and
+    /// children (an umount is busy with a child, a bind copies a subtree).
+    touched: std::collections::BTreeSet<nsm::MountId>,
 }
 
 fn timespec((sec, nsec): (i64, i32)) -> nsm::Timespec {
@@ -1057,6 +1065,7 @@ impl GuestMountState {
             let Some(id) = self.model.mount_by_kernel(m.unique_id) else {
                 continue;
             };
+            self.seeded.insert(id);
             if shows(m) {
                 shown_count += 1;
                 if let Some(number) = numbering.number(u64::from(m.classic_id)) {
@@ -1133,6 +1142,42 @@ impl GuestMountState {
         if detached.is_empty() {
             return MountReply::Seeded;
         }
+        // A vanished hidden mount still decides guest-visible results when
+        // the guest made it (a copy or bind: an umount of its parent is busy
+        // with it), when its parent is a mount the guest is shown (an umount
+        // of that parent is busy with it), or when a guest call named it or
+        // consulted it. Following the kernel there would let two runs give
+        // different results with only a warning between them, so the run
+        // stops by name. Only an untouched original under a hidden parent is
+        // left to the warning below.
+        if let Some(decisive) = detached.iter().find(|id| {
+            let parent = self.model.mount(**id).map(|m| m.parent);
+            !self.presented.contains_key(id)
+                && (!self.seeded.contains(id)
+                    || parent.is_some_and(|p| p != **id && self.presented.contains_key(&p))
+                    || self.touched.contains(id))
+        }) {
+            let path = self
+                .model
+                .visible_path(*decisive)
+                .map(|p| String::from_utf8_lossy(&p).into_owned())
+                .unwrap_or_default();
+            return MountReply::Diverged {
+                detail: format!(
+                    "a hidden mount at {} vanished outside any of the guest's mount calls (a \
+                     removed mount point detaches its mounts in every namespace), and the guest's \
+                     results depend on it: {}; results that consult it could differ between runs",
+                    String::from_utf8_lossy(&self.presented_mount_point(path.as_bytes())),
+                    if !self.seeded.contains(decisive) {
+                        "a guest call created it"
+                    } else if self.touched.contains(decisive) {
+                        "a guest call named or consulted it"
+                    } else {
+                        "its parent is a mount the guest is shown"
+                    }
+                ),
+            };
+        }
         if let Some(shown) = detached.iter().find(|id| self.presented.contains_key(id)) {
             let path = self
                 .model
@@ -1158,6 +1203,24 @@ impl GuestMountState {
             ns.0
         );
         MountReply::Seeded
+    }
+
+    /// Record the mounts a guest call's operands resolved on, with their
+    /// parents and their children, as consulted by that call
+    /// ([`Self::touched`]).
+    fn note_touched(&mut self, facts: &[Result<WireFact, i32>]) {
+        for fact in facts.iter().flatten() {
+            let Some(id) = self.model.mount_by_kernel(fact.kernel_mount_id) else {
+                continue;
+            };
+            self.touched.insert(id);
+            if let Some(parent) = self.model.mount(id).map(|m| m.parent) {
+                self.touched.insert(parent);
+            }
+            for child in self.model.children(id) {
+                self.touched.insert(child);
+            }
+        }
     }
 
     /// Convert the guest half's lookups into the model's, relative to the
@@ -1247,6 +1310,7 @@ impl GuestMountState {
             Ok(lookups) => lookups,
             Err(detail) => return MountReply::Diverged { detail },
         };
+        self.note_touched(facts);
         match self
             .model
             .admit_with_presentation(&caller, &request, &lookups, presentation)
@@ -1776,5 +1840,95 @@ mod tests {
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(!text.contains("host-secret"), "{text}");
         assert!(!text.contains("/dev/host"), "{text}");
+    }
+
+    /// A hidden mount the host detached is left to a warning only when it is
+    /// an untouched original under a hidden parent; one under a shown parent
+    /// (an umount of the parent would be busy with it) stops the run by name.
+    #[test]
+    fn a_vanished_hidden_mount_stops_the_run_when_results_depend_on_it() {
+        let table = |without: &[u64]| KernelTable {
+            ns_id: 77,
+            mounts: [
+                km(100, 99, 10, "/", 1),
+                km(101, 100, 11, "/run", 2),
+                km(102, 101, 12, "/run/user/7", 3),
+                km(103, 100, 13, "/data", 4),
+                km(104, 103, 14, "/data/x", 5),
+            ]
+            .into_iter()
+            .filter(|m| !without.contains(&m.unique_id))
+            .collect(),
+        };
+        let mut shown = BTreeMap::new();
+        for classic in [10, 11] {
+            shown.insert(
+                classic,
+                ShownRow {
+                    root: b"/".to_vec(),
+                    fstype: b"btrfs".to_vec(),
+                    source: b"none".to_vec(),
+                    super_options: b"rw".to_vec(),
+                },
+            );
+        }
+        let view = StaticView {
+            shown: Some(shown),
+            device_rewrites: BTreeMap::new(),
+            mountpoint_rewrites: Vec::new(),
+        };
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let task = DetTid::from_raw(3);
+        let seeded = || {
+            let mut state = GuestMountState::default();
+            let reply = state.handle(
+                task,
+                MountRpc::Seed {
+                    table: table(&[]),
+                    now: (0, 0),
+                },
+                &mut Pool(0),
+                &mut Devs(0),
+                &view,
+                &presentation,
+            );
+            assert_eq!(reply, MountReply::Seeded);
+            state
+        };
+        // An untouched hidden original under a hidden parent: followed.
+        let mut state = seeded();
+        let reply = state.handle(
+            task,
+            MountRpc::Reconcile {
+                table: table(&[104]),
+            },
+            &mut Pool(100),
+            &mut Devs(0),
+            &view,
+            &presentation,
+        );
+        assert_eq!(reply, MountReply::Seeded);
+        // A hidden mount under a shown parent: a stop by name.
+        let mut state = seeded();
+        let reply = state.handle(
+            task,
+            MountRpc::Reconcile {
+                table: table(&[102]),
+            },
+            &mut Pool(100),
+            &mut Devs(0),
+            &view,
+            &presentation,
+        );
+        match reply {
+            MountReply::Diverged { detail } => {
+                assert!(detail.contains("/run/user/7"), "{detail}");
+                assert!(
+                    detail.contains("parent is a mount the guest is shown"),
+                    "{detail}"
+                );
+            }
+            other => panic!("not stopped: {other:?}"),
+        }
     }
 }
