@@ -8,7 +8,8 @@
 
 // setns_rows.c: setns(2) through the nsfs files of namespace links, row by
 // row, run as root in a container (Hermit's, or `unshare -Ur` natively),
-// in namespaces it first makes for itself.
+// in namespaces it first makes for itself; also through such a file a child
+// sent by SCM_RIGHTS, which names the namespace the child opened.
 // Each row prints its name and Linux's answer; values that differ between
 // hosts (host names, namespace inode numbers) are only compared, never
 // printed.
@@ -20,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -60,6 +62,42 @@ static void hostname_is(const char* row, const char* expected) {
   char buf[256] = {0};
   must(gethostname(buf, sizeof buf - 1) == 0, "gethostname");
   printf("%s: hostname is the namespace's own: %s\n", row, strcmp(buf, expected) == 0 ? "yes" : "no");
+}
+
+// Send `fd` over the stream socket `socket` by SCM_RIGHTS, and receive one.
+static void send_fd(int socket, int fd) {
+  char byte = 'n';
+  struct iovec io = {.iov_base = &byte, .iov_len = 1};
+  union {
+    char buf[CMSG_SPACE(sizeof(int))];
+    struct cmsghdr align;
+  } control;
+  memset(&control, 0, sizeof control);
+  struct msghdr msg = {
+      .msg_iov = &io, .msg_iovlen = 1, .msg_control = control.buf, .msg_controllen = sizeof control.buf};
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(cmsg), &fd, sizeof fd);
+  must(sendmsg(socket, &msg, 0) == 1, "sendmsg");
+}
+
+static int recv_fd(int socket) {
+  char byte;
+  struct iovec io = {.iov_base = &byte, .iov_len = 1};
+  union {
+    char buf[CMSG_SPACE(sizeof(int))];
+    struct cmsghdr align;
+  } control;
+  struct msghdr msg = {
+      .msg_iov = &io, .msg_iovlen = 1, .msg_control = control.buf, .msg_controllen = sizeof control.buf};
+  must(recvmsg(socket, &msg, MSG_CMSG_CLOEXEC) == 1, "recvmsg");
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  must(cmsg != NULL && cmsg->cmsg_type == SCM_RIGHTS, "SCM_RIGHTS");
+  int fd;
+  memcpy(&fd, CMSG_DATA(cmsg), sizeof fd);
+  return fd;
 }
 
 // unshare a namespace of `name`/`flag`, then enter the first one again.
@@ -113,6 +151,29 @@ int main(void) {
   must(waitpid(child, &status, 0) == child, "waitpid");
   printf("child status: %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
   hostname_is("parent still", "inner");
+
+  // A namespace file a child opened and sent by SCM_RIGHTS names the
+  // child's namespace, which outlives the child.
+  int pair[2];
+  must(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "socketpair");
+  child = fork();
+  must(child >= 0, "fork");
+  if (child == 0) {
+    must(unshare(CLONE_NEWUTS) == 0, "child unshare");
+    must(sethostname("sent", 4) == 0, "child sethostname");
+    send_fd(pair[1], open_ns("uts"));
+    exit(0);
+  }
+  int received = recv_fd(pair[0]);
+  must(waitpid(child, &status, 0) == child, "waitpid");
+  printf(
+      "setns(uts received by SCM_RIGHTS, CLONE_NEWUTS): %s\n",
+      answer(setns(received, CLONE_NEWUTS)));
+  hostname_is("  after it", "sent");
+  must(setns(uts1, CLONE_NEWUTS) == 0, "setns(uts1)");
+  close(received);
+  close(pair[0]);
+  close(pair[1]);
 
   // Linux's errors before any change.
   printf("setns(uts1, CLONE_NEWIPC): %s\n", answer(setns(uts1, CLONE_NEWIPC)));

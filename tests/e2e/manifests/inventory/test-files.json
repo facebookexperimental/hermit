@@ -358,7 +358,13 @@
       "disposition": "guest-fixture",
       "path": "tests/c/close_range_unshare_rows.c",
       "runner": "hermit-cli/tests/cli.rs",
-      "why": "tests/c/close_range_unshare_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_close_range_unshare_acts_on_the_callers_copy compiles this guest, which calls close_range with CLOSE_RANGE_UNSHARE, alone and with CLOSE_RANGE_CLOEXEC, from a thread whose table the main thread shares and from a single-threaded child, plus Linux's EINVAL rows, and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
+      "why": "tests/c/close_range_unshare_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_close_range_unshare_acts_on_the_callers_copy compiles this guest, which calls close_range with CLOSE_RANGE_UNSHARE, alone and with CLOSE_RANGE_CLOEXEC, from a thread whose table the main thread shares and from a single-threaded child, plus Linux's EINVAL rows, and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; run_ptrace_close_range_unshare_after_a_joined_thread_keeps_the_table runs its after-join mode (close_range UNSHARE once the only other thread has exited keeps the process's own table) under --no-sequentialize-threads and under strict verify; it remains a guest fixture because its CLI tests check the exact stdout of their runs."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/close_release_order.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/close_release_order.c is owned by hermit-cli/tests/cli.rs: run_kvm_one_calls_closes_release_descriptors_in_linux_order and run_ptrace_one_calls_closes_release_descriptors_in_linux_order run it natively and then from a shell on the KVM and ptrace backends. A child holds the only write ends of three pipes and closes them with one call (its exit, a close_range, also from descriptor 0, or an exec's close-on-exec, also of descriptor 0), and the parent's epoll lists the read ends in the order the call released them: Linux runs each final fput as last-in-first-out task work, so `2 1 0` in every mode, which KVM's provider listed as `0 1 2` for close_range and exec. Each run requires run --strict --verify --verify-strict with the exact lines at bitwise parity on both backends, so it remains a guest fixture rather than a manifest cell."
     },
     {
       "disposition": "manifest-test",
@@ -1517,6 +1523,12 @@
       "path": "tests/c/memfd_create.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
       "why": "tests/c/memfd_create.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/memfd_seals_fexecve.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/memfd_seals_fexecve.c is owned by hermit-cli/tests/cli.rs: run_kvm_memfd_seals_and_fexecve_read_as_on_ptrace and run_ptrace_memfd_seals_and_fexecve run it from a shell on the KVM and ptrace backends. It seals a memfd copy of itself (F_ADD_SEALS, F_GET_SEALS, a write refused after F_SEAL_WRITE, a memfd that takes no seals), then execs it with execveat AT_EMPTY_PATH as podman's re-exec does, and prints /proc/self/exe in the new image. Each run requires run --strict --verify --verify-strict with the exact seven Linux lines at bitwise parity on both backends, so it remains a guest fixture rather than a manifest cell."
     },
     {
       "disposition": "manifest-test",
@@ -3034,13 +3046,13 @@
       "disposition": "guest-fixture",
       "path": "tests/c/setns_refusal_rows.c",
       "runner": "hermit-cli/tests/cli.rs",
-      "why": "tests/c/setns_refusal_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_setns_refuses_by_name_what_it_does_not_model compiles this guest, which calls setns into a user, PID, mount and time namespace and through a pidfd, and through an O_PATH namespace descriptor, and requires each named refusal's reason on standard error with EPERM for the guest under --allow-unsupported-syscalls, Linux's EBADF for the O_PATH descriptor, and the policy-refusal exit under --strict; it remains a guest fixture because its CLI test checks exact stdout and the refusal messages."
+      "why": "tests/c/setns_refusal_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_setns_refuses_by_name_what_it_does_not_model compiles this guest, which calls setns into a user, PID, mount and time namespace and through a pidfd, through an O_PATH namespace descriptor, and through a UTS namespace descriptor reopened through /proc/self/fd and one opened through a symlink, which Detcore did not see opened by a namespace link, and requires each named refusal's reason on standard error with EPERM for the guest under --allow-unsupported-syscalls, Linux's EBADF for the O_PATH descriptor, and the policy-refusal exit under --strict; it remains a guest fixture because its CLI test checks exact stdout and the refusal messages."
     },
     {
       "disposition": "guest-fixture",
       "path": "tests/c/setns_rows.c",
       "runner": "hermit-cli/tests/cli.rs",
-      "why": "tests/c/setns_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_setns_enters_namespaces_by_their_nsfs_files compiles this guest, which enters UTS namespaces in turn by their nsfs files, from a child too, gets Linux's EINVAL, EBADF and EPERM rows, and goes back into its first IPC, cgroup and network namespaces, and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output (unshare -Ur natively); it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
+      "why": "tests/c/setns_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_setns_enters_namespaces_by_their_nsfs_files compiles this guest, which enters UTS namespaces in turn by their nsfs files, from a child too, and through one a child sent by SCM_RIGHTS, gets Linux's EINVAL, EBADF and EPERM rows, and goes back into its first IPC, cgroup and network namespaces, and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output (unshare -Ur natively); it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
     },
     {
       "disposition": "manifest-test",
@@ -3862,7 +3874,7 @@
       "disposition": "guest-fixture",
       "path": "tests/c/unshare_task_rows.c",
       "runner": "hermit-cli/tests/cli.rs",
-      "why": "tests/c/unshare_task_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_unshare_of_task_sharing_flags_follows_linux compiles this guest, whose threads unshare CLONE_FILES and CLONE_FS and keep their copies, and which asks CLONE_SYSVSEM, CLONE_THREAD, CLONE_SIGHAND and CLONE_VM beside another thread and alone, and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
+      "why": "tests/c/unshare_task_rows.c is owned by hermit-cli/tests/cli.rs: run_ptrace_unshare_of_task_sharing_flags_follows_linux compiles this guest, whose threads unshare CLONE_FILES and CLONE_FS and keep their copies, and which asks CLONE_SYSVSEM, CLONE_THREAD, CLONE_SIGHAND and CLONE_VM beside another thread and alone, and CLONE_VM once a vfork child (posix_spawn) has exec'd or exited, and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
     },
     {
       "disposition": "guest-fixture",
@@ -5584,7 +5596,7 @@
       "disposition": "guest-fixture",
       "path": "tests/nested-containers/guests/overlay-temp-names.py",
       "runner": "hermit-cli/tests/cli.rs",
-      "why": "tests/nested-containers/guests/overlay-temp-names.py is owned by hermit-cli/tests/cli.rs: The Rust CLI integration tests overlay_temporary_names_are_presented_from_the_run, an_overlays_work_directory_is_refused_until_its_names_are_presented and overlay_temporary_names_are_presented_when_the_superblock_is_released run this root guest script under --strict, one case each (three overlays in turn; a listing of a mounted or lazily detached and still held overlay's work directory; a bind mount, a lazy unmount of a parent tmpfs, and an unmount from a chrooted child), and require the presented temporary names or the named refusal; scripts/guest-l2.sh still runs it by hand at L2."
+      "why": "tests/nested-containers/guests/overlay-temp-names.py is owned by hermit-cli/tests/cli.rs: The Rust CLI integration tests overlay_temporary_names_are_presented_from_the_run, an_overlays_work_directory_is_refused_until_its_names_are_presented and overlay_temporary_names_are_presented_when_the_superblock_is_released run this root guest script under --strict, one case each (three overlays in turn; a listing of a mounted or lazily detached and still held overlay's work directory; a bind mount, a lazy unmount of a parent tmpfs, a listing of a mounted overlay's work directory that holds no temporary name, and an unmount from a chrooted child), and require the presented temporary names or the named refusal; scripts/guest-l2.sh still runs it by hand at L2."
     },
     {
       "disposition": "support-data",
@@ -5681,6 +5693,12 @@
       "path": "tests/nested-containers/scripts/s0-make-base.sh",
       "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
       "why": "tests/nested-containers/scripts/s0-make-base.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It builds the harness's pinned base image from host binaries on the host, outside Hermit; input preparation, not a guest."
+    },
+    {
+      "disposition": "special-driver",
+      "path": "tests/nested-containers/scripts/unshare-mutants.sh",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/scripts/unshare-mutants.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It applies each mutant of Detcore's descriptor-table unshare in turn and runs the one hermit-detcore or hermit-cli test that must catch it, reporting KILLED or SURVIVED; orchestration, not a guest."
     },
     {
       "disposition": "guest-fixture",

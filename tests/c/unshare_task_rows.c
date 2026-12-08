@@ -11,7 +11,9 @@
 // rows that differ between a shared and a private table, and listings of
 // /proc/self/fd and /proc/thread-self/fd, which Detcore renders from its
 // record); CLONE_SYSVSEM; CLONE_THREAD, CLONE_SIGHAND and CLONE_VM beside a
-// live thread, right after a thread was joined, and alone; and Linux's
+// live thread, right after a thread was joined, and alone; CLONE_VM once a
+// vfork child (glibc's posix_spawn) has exec'd, and once one has exited,
+// which leave the caller's address space its own again; and Linux's
 // EINVAL before EPERM for a caller without CAP_SYS_ADMIN beside a thread.
 // Each row prints Linux's answer; only the last row needs a capability, and
 // it drops it itself.
@@ -22,6 +24,7 @@
 #include <linux/capability.h>
 #include <pthread.h>
 #include <sched.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -174,6 +177,32 @@ int main(void) {
   int status = 0;
   must(waitpid(child, &status, 0) == child, "waitpid");
   printf("child status: %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+
+  // A vfork child shares the caller's address space until its exec or its
+  // exit, each of which releases the vforking caller; neither is waited
+  // for before the unshare.
+  child = fork();
+  must(child >= 0, "fork");
+  if (child == 0) {
+    pid_t spawned;
+    char* spawn_argv[] = {"true", NULL};
+    char* spawn_envp[] = {NULL};
+    must(
+        posix_spawn(&spawned, "/bin/true", NULL, NULL, spawn_argv, spawn_envp) == 0,
+        "posix_spawn");
+    printf("after posix_spawn's exec, unshare(CLONE_VM): %s\n", answer(unshare(CLONE_VM)));
+    must(waitpid(spawned, &status, 0) == spawned, "waitpid");
+    pid_t vforked = vfork();
+    if (vforked == 0) {
+      _exit(0);
+    }
+    must(vforked > 0, "vfork");
+    printf("after a vfork child's exit, unshare(CLONE_VM): %s\n", answer(unshare(CLONE_VM)));
+    must(waitpid(vforked, &status, 0) == vforked, "waitpid");
+    exit(0);
+  }
+  must(waitpid(child, &status, 0) == child, "waitpid");
+  printf("vfork child status: %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
 
   // Without CAP_SYS_ADMIN, beside a live thread: Linux's flag checks come
   // first, so a UTS namespace with CLONE_THREAD is EINVAL, not EPERM.
