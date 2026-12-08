@@ -8021,12 +8021,22 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // new mount API answers ENOSYS. In its own box, allocated only
                 // for these calls (`syscall_hot_path_tests` bounds this
                 // handler's future).
+                //
+                // Only where the guest runs in hermit-cli's container
+                // (`DetConfig::container_procfs`), whose user and mount
+                // namespaces Hermit created and the model assumes (the guest
+                // is root in its user namespace, and the launch namespace is
+                // the container's). Without it (`--no-namespace`, a library
+                // caller) the guest runs in its launcher's namespaces, where a
+                // performed call would change the host's mount table: these
+                // calls then keep the named refusal of the arms below.
                 SyscallClassification::Determinized
-                    if crate::syscalls::guest_mounts::is_guest_mount_call(call.number())
-                        || (call.number() == Sysno::unshare
-                            && call.into_parts().1.arg0 as u64
-                                & crate::syscalls::guest_mounts::CLONE_NEWNS
-                                != 0) =>
+                    if self.cfg.container_procfs
+                        && (crate::syscalls::guest_mounts::is_guest_mount_call(call.number())
+                            || (call.number() == Sysno::unshare
+                                && call.into_parts().1.arg0 as u64
+                                    & crate::syscalls::guest_mounts::CLONE_NEWNS
+                                    != 0)) =>
                 {
                     Box::pin(self.handle_guest_mount_call(guest, call)).await
                 }
