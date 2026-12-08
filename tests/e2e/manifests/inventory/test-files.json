@@ -2474,6 +2474,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/record_lock_wait.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/record_lock_wait.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_signal compiles this guest, whose processes contend for one record lock with F_SETLKW (a child waiting on its parent's lock released after a sleep, a parent waiting on a lock its child releases by exiting, a child whose SIGALRM handler lacks SA_RESTART, and one with SA_RESTART), and requires a run --strict --verify --verify-strict run at bitwise parity printing Linux's output; it remains a guest fixture because its CLI test checks the exact stdout of a strict verify run."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/record_replay_accept_copyout.c",
       "runner": "hermit-cli/tests/record_replay.rs",
       "why": "tests/c/record_replay_accept_copyout.c is owned by hermit-cli/tests/record_replay.rs: The record/replay integration suite compiles this workload and checks that accept4 copies the peer address and its length out as Linux does, under record and under replay, for sixteen buffer placements next to unmapped, read-only, write-only and inaccessible pages or on a guest stack with little room below it, and for an address capacity another thread sets while the accept waits; each expected line is what the guest prints natively."

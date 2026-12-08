@@ -6800,6 +6800,16 @@ impl Scheduler {
         self.thread_tree.granted_exits.contains(&detpid)
     }
 
+    /// Every process whose exit the scheduler granted and whose parent has
+    /// not reaped it, in order: the exits the schedule has fixed whose host
+    /// teardown may still be under way (a reaped one's is done, since Linux
+    /// publishes an exit only after `exit_files`).
+    pub(crate) fn granted_exit_processes(&self) -> Vec<DetPid> {
+        let mut processes: Vec<DetPid> = self.thread_tree.granted_exits.iter().copied().collect();
+        processes.sort();
+        processes
+    }
+
     /// Record that the scheduler granted `detpid`'s exit, as its final Exit
     /// grant does.
     #[cfg(test)]
@@ -25465,6 +25475,26 @@ mod test {
                 .guest_state_polled_at
                 .insert(tid, sched.progress_epoch);
         }
+    }
+
+    /// The exits a waiting record lock's try lets the host finish
+    /// (`Detcore::record_lock_attempt`): every granted, unreaped one, in
+    /// order, whatever order they were granted in.
+    #[test]
+    fn granted_exit_processes_lists_every_granted_unreaped_exit_in_order() {
+        let mut sched = Scheduler::new(&Config::default());
+        assert!(sched.granted_exit_processes().is_empty());
+        for pid in [9, 4, 7] {
+            sched.grant_exit_for_test(DetPid::from_raw(pid));
+        }
+        assert_eq!(
+            sched.granted_exit_processes(),
+            vec![
+                DetPid::from_raw(4),
+                DetPid::from_raw(7),
+                DetPid::from_raw(9)
+            ]
+        );
     }
 
     #[test]

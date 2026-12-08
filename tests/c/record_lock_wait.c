@@ -1,0 +1,200 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// record_lock_wait.c DIR: waiting record locks (fcntl F_SETLKW) under
+// contention, on a file in DIR. Each case prints one line, the same on Linux
+// whatever the timing:
+//  1. A child waits on a write lock its parent holds; the parent releases it
+//     after a sleep, and the child takes it.
+//  2. A parent waits on a lock its child holds; the child releases it by
+//     exiting (exit_files), and the parent takes it.
+//  3. A child waits with a SIGALRM handler installed without SA_RESTART; the
+//     timer's signal ends the wait with EINTR.
+//  4. The same with SA_RESTART: the handler runs, the wait restarts, and the
+//     child takes the lock once its parent releases it.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static char path[4096];
+static volatile sig_atomic_t alarms;
+
+static void on_alarm(int sig) {
+  (void)sig;
+  alarms++;
+}
+
+static void must(int ok, const char* what) {
+  if (!ok) {
+    perror(what);
+    exit(1);
+  }
+}
+
+static int open_file(void) {
+  int fd = open(path, O_RDWR);
+  must(fd >= 0, "open");
+  return fd;
+}
+
+// The whole file, with `type`, through `cmd`.
+static int set_lock(int fd, int cmd, short type) {
+  struct flock fl;
+  memset(&fl, 0, sizeof fl);
+  fl.l_type = type;
+  fl.l_whence = SEEK_SET;
+  return fcntl(fd, cmd, &fl);
+}
+
+static void sleep_ms(long ms) {
+  struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+  while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+  }
+}
+
+static int wait_child(pid_t pid) {
+  int status = 0;
+  must(waitpid(pid, &status, 0) == pid, "waitpid");
+  return status;
+}
+
+static void holder_releases(void) {
+  int fd = open_file();
+  must(set_lock(fd, F_SETLK, F_WRLCK) == 0, "F_SETLK");
+  int p[2];
+  must(pipe(p) == 0, "pipe");
+  pid_t pid = fork();
+  must(pid >= 0, "fork");
+  if (pid == 0) {
+    close(p[0]);
+    int cfd = open_file();
+    char c = set_lock(cfd, F_SETLKW, F_WRLCK) == 0 ? 'T' : 'F';
+    must(write(p[1], &c, 1) == 1, "write");
+    _exit(0);
+  }
+  close(p[1]);
+  sleep_ms(200);
+  must(set_lock(fd, F_SETLK, F_UNLCK) == 0, "F_UNLCK");
+  char c = 0;
+  must(read(p[0], &c, 1) == 1, "read");
+  int status = wait_child(pid);
+  printf(
+      "1 holder releases: child %s, status 0x%x\n",
+      c == 'T' ? "took the lock" : "failed",
+      status);
+  fflush(stdout);
+  close(p[0]);
+  close(fd);
+}
+
+static void holder_exits(void) {
+  int p[2];
+  must(pipe(p) == 0, "pipe");
+  pid_t pid = fork();
+  must(pid >= 0, "fork");
+  if (pid == 0) {
+    close(p[0]);
+    int cfd = open_file();
+    must(set_lock(cfd, F_SETLK, F_WRLCK) == 0, "child F_SETLK");
+    char c = 'L';
+    must(write(p[1], &c, 1) == 1, "write");
+    sleep_ms(200);
+    _exit(0);
+  }
+  close(p[1]);
+  char c = 0;
+  must(read(p[0], &c, 1) == 1, "read");
+  int fd = open_file();
+  int r = set_lock(fd, F_SETLKW, F_WRLCK);
+  int e = errno;
+  int status = wait_child(pid);
+  printf(
+      "2 holder exits: parent %s, status 0x%x\n",
+      r == 0 ? "took the lock" : strerror(e),
+      status);
+  fflush(stdout);
+  must(set_lock(fd, F_SETLK, F_UNLCK) == 0, "F_UNLCK");
+  close(p[0]);
+  close(fd);
+}
+
+static void signal_during_wait(int restart) {
+  int fd = open_file();
+  must(set_lock(fd, F_SETLK, F_WRLCK) == 0, "F_SETLK");
+  int p[2];
+  must(pipe(p) == 0, "pipe");
+  pid_t pid = fork();
+  must(pid >= 0, "fork");
+  if (pid == 0) {
+    close(p[0]);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_alarm;
+    sa.sa_flags = restart ? SA_RESTART : 0;
+    sigemptyset(&sa.sa_mask);
+    must(sigaction(SIGALRM, &sa, NULL) == 0, "sigaction");
+    int cfd = open_file();
+    struct itimerval timer = {{0, 0}, {0, 100000}};
+    must(setitimer(ITIMER_REAL, &timer, NULL) == 0, "setitimer");
+    int r = set_lock(cfd, F_SETLKW, F_WRLCK);
+    int e = errno;
+    char msg[96];
+    int n = snprintf(
+        msg,
+        sizeof msg,
+        "%s, %d alarm(s)",
+        r == 0 ? "took the lock" : strerror(e),
+        (int)alarms);
+    must(write(p[1], msg, n) == n, "write");
+    _exit(0);
+  }
+  close(p[1]);
+  if (restart) {
+    // Well past the timer: the restarted wait goes on until this release.
+    sleep_ms(400);
+    must(set_lock(fd, F_SETLK, F_UNLCK) == 0, "F_UNLCK");
+  }
+  char msg[96] = {0};
+  must(read(p[0], msg, sizeof msg - 1) > 0, "read");
+  if (!restart) {
+    must(set_lock(fd, F_SETLK, F_UNLCK) == 0, "F_UNLCK");
+  }
+  int status = wait_child(pid);
+  printf(
+      "%d %s: child %s, status 0x%x\n",
+      restart ? 4 : 3,
+      restart ? "SA_RESTART" : "no SA_RESTART",
+      msg,
+      status);
+  fflush(stdout);
+  close(p[0]);
+  close(fd);
+}
+
+int main(int argc, char** argv) {
+  const char* dir = argc > 1 ? argv[1] : "/tmp";
+  snprintf(path, sizeof path, "%s/record_lock_wait.lock", dir);
+  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+  must(fd >= 0, "create");
+  close(fd);
+  holder_releases();
+  holder_exits();
+  signal_during_wait(0);
+  signal_during_wait(1);
+  unlink(path);
+  printf("done\n");
+  return 0;
+}

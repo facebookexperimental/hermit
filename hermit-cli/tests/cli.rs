@@ -205,6 +205,7 @@ static HB_KILL_HELD_CHILD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGNAL_HERMIT_TASKS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PAUSE_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGCHLD_BUSY_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static RECORD_LOCK_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGKILL_ROBUST_PSHARED_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GUEST_SIGCHLD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCESS_SIGNAL_TARGET_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -3571,6 +3572,11 @@ fn pause_sigchld_guest() -> &'static Path {
 /// `tests/c/sigchld_busy_sibling.c`, built once per test process.
 fn sigchld_busy_sibling_guest() -> &'static Path {
     SIGCHLD_BUSY_SIBLING_GUEST.get_or_init(|| compile_c_guest("sigchld_busy_sibling"))
+}
+
+/// `tests/c/record_lock_wait.c`, built once per test process.
+fn record_lock_wait_guest() -> &'static Path {
+    RECORD_LOCK_WAIT_GUEST.get_or_init(|| compile_c_guest("record_lock_wait"))
 }
 
 /// `tests/c/sigkill_robust_pshared.c`, built once per test process.
@@ -27723,6 +27729,66 @@ fn run_ptrace_a_child_exit_settles_before_its_sigchld() {
     }
     expected.push_str("done\n");
     assert_eq!(stdout(&output), expected);
+}
+
+/// tests/c/record_lock_wait.c: waiting record locks (`F_SETLKW`) under
+/// contention where Detcore serializes the guest's threads
+/// (`Detcore::wait_for_record_lock`: tries of `F_SETLK` with virtual-clock
+/// backoff): a child takes the lock its parent releases after a sleep, a
+/// parent takes the lock its child releases by exiting (each try made after
+/// the host teardown of every granted exit, `Detcore::record_lock_attempt`),
+/// a timer's SIGALRM ends a wait with EINTR when its handler lacks
+/// SA_RESTART, and with SA_RESTART the wait restarts and takes the lock. A
+/// strict verify run must reach bitwise parity with INFO messages compared
+/// and print what Linux prints.
+#[test]
+fn run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_signal() {
+    let _guard = hermit_run_guard();
+    let guest = record_lock_wait_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let lock_directory = directory.path().join("locks");
+    fs::create_dir_all(&lock_directory).expect("failed to create the lock directory");
+    let lock_directory_arg = lock_directory
+        .to_str()
+        .expect("lock directory path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+        lock_directory_arg,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+    assert_eq!(
+        stdout(&output),
+        "1 holder releases: child took the lock, status 0x0\n\
+         2 holder exits: parent took the lock, status 0x0\n\
+         3 no SA_RESTART: child Interrupted system call, 1 alarm(s), status 0x0\n\
+         4 SA_RESTART: child took the lock, 1 alarm(s), status 0x0\n\
+         done\n"
+    );
 }
 
 /// tests/c/chroot_rows.c: chroot(2) row by row (fs/open.c `ksys_chroot`, and

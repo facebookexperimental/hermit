@@ -16196,9 +16196,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             F_OFD_SETLK(_) | F_OFD_SETLKW(_) => {
                 let result = match call.cmd() {
                     // AUTONOMOUS-BOT-IMPLEMENTED
-                    F_OFD_SETLKW(lock) if self.cfg.sequentialize_threads => {
-                        self.wait_for_record_lock(guest, call, F_OFD_SETLK(lock))
-                            .await?
+                    F_OFD_SETLKW(_) if self.cfg.sequentialize_threads => {
+                        self.wait_for_record_lock(guest, call).await?
                     }
                     _ => self.record_or_replay(guest, call).await?,
                 };
@@ -16267,12 +16266,9 @@ impl<T: RecordOrReplay> Detcore<T> {
             // A waiting record lock, where the guest's threads are
             // sequentialized (`Self::wait_for_record_lock`).
             // AUTONOMOUS-BOT-IMPLEMENTED
-            F_SETLKW(lock) if self.cfg.sequentialize_threads => Ok(self
-                .wait_for_record_lock(guest, call, F_SETLK(lock))
-                .await?),
-            F_SETLKW64(lock) if self.cfg.sequentialize_threads => Ok(self
-                .wait_for_record_lock(guest, call, F_SETLK64(lock))
-                .await?),
+            F_SETLKW(_) | F_SETLKW64(_) if self.cfg.sequentialize_threads => {
+                self.wait_for_record_lock(guest, call).await
+            }
             _ => {
                 trace!(
                     "[detcore-finishme]: fcntl unhandled cases: {:?}",
@@ -16284,45 +16280,154 @@ impl<T: RecordOrReplay> Detcore<T> {
     }
 
     /// `F_SETLKW`, `F_SETLKW64` or `F_OFD_SETLKW` where Detcore serializes the
-    /// guest's threads: the call is made as its non-blocking twin
-    /// (`nonblocking`, the same lock), and while another task holds a
-    /// conflicting lock (`EAGAIN` or `EACCES`, `fcntl_setlk`) the caller sleeps
-    /// on the virtual clock and tries again, so the holder, a guest task the
-    /// scheduler runs, can release it. Blocking in the kernel instead would
-    /// keep the caller's turn while the holder could never run: the whole
-    /// container stopped (seen with podman's container-cleanup process waiting
-    /// on the lock its parent `podman run` held). Each try is a scheduling point
-    /// at a virtual time fixed by the run's own schedule, so the outcome is
-    /// deterministic; the wait doubles from 1 ms to 100 ms of virtual time.
-    /// Linux's deadlock detection for a waiting lock (`EDEADLK`, which needs
-    /// the waiter queued in the kernel) is not made: a guest that deadlocks on
-    /// record locks waits as Linux's undetected cycles do.
+    /// guest's threads. Blocking in the kernel would keep the caller's turn
+    /// while the holder, a guest task the scheduler runs, could never release
+    /// the lock: the whole container stopped (seen with podman's
+    /// container-cleanup process waiting on the lock its parent `podman run`
+    /// held). The call instead tries the same lock without the wait
+    /// (`F_SETLK`, `F_SETLK64` or `F_OFD_SETLK`;
+    /// `helpers::record_lock_nonblocking`) through
+    /// [`Self::record_lock_attempt`], and while the try finds a conflicting
+    /// lock (`EAGAIN` or `EACCES`, `helpers::record_lock_would_wait`) the
+    /// caller sleeps on the virtual clock and tries again, so the holder can
+    /// run. Each try is a scheduling point at a virtual time the run's own
+    /// schedule fixes; the wait doubles from 1 ms to 100 ms of virtual time.
+    /// The sleep is the scheduler's ordinary `SleepUntil` request, as a timed
+    /// `poll` makes it: only the waiting thread's virtual time advances, by
+    /// the backoff, and no clock is coarsened or reset.
     ///
-    /// Not reproduced: `EDEADLK` for a waiting lock that would close a cycle,
-    /// and `EINTR` for a signal that arrives during the wait (the signal is
-    /// handled once the lock is taken). The sleep is the scheduler's ordinary
-    /// `SleepUntil` request, as a timed `poll` makes it: only the waiting
-    /// thread's virtual time advances, by the backoff, and no clock is
-    /// coarsened or reset.
+    /// A signal ends the wait with `ERESTARTSYS`, as Linux's
+    /// `wait_event_interruptible` in `do_lock_file_wait` ends it, so a handler
+    /// makes the call fail with `EINTR`, or restart under `SA_RESTART`: after
+    /// each try that would wait, the thread's own pending signals are read in
+    /// its turn as an emulated `nanosleep` reads them before it parks
+    /// (`signal::sleep_signal` with `SleepCheck::BeforePark`), and one that is
+    /// unblocked and caught or acted on by default ends the wait. A signal
+    /// that arrives during a backoff sleep therefore ends the wait at the next
+    /// try, at most 100 ms of virtual time later, where Linux wakes the waiter
+    /// at once. As for that `nanosleep`, `SIGCHLD` and the signals a
+    /// host-timed source can post are held, and do not end the wait.
+    ///
+    /// Not reproduced, named limitations: `EDEADLK` for a waiting POSIX lock
+    /// that would close a cycle of waiters (`posix_locks_deadlock` needs the
+    /// waiter queued in the kernel, and no try ever queues one), so such a
+    /// cycle waits forever, as Linux's undetected cycles do; and a lock held
+    /// by a process outside the run, whose release follows the host's timing.
     // TODO-HUMAN-REVIEW(nested-containers-s2): polling a waiting record lock
     // with virtual-clock backoff in place of a kernel wait.
     async fn wait_for_record_lock<G: Guest<Self>>(
         &self,
         guest: &mut G,
         call: syscalls::Fcntl,
-        nonblocking: reverie::syscalls::FcntlCmd<'_>,
-    ) -> Result<i64, Errno> {
-        let probe = call.with_cmd(nonblocking);
+    ) -> Result<i64, Error> {
+        let probe = call.with_cmd(crate::syscalls::helpers::record_lock_nonblocking(
+            call.cmd(),
+        ));
         let mut delay = std::time::Duration::from_millis(1);
         loop {
-            match self.record_or_replay(guest, probe).await {
-                Err(Errno::EAGAIN) | Err(Errno::EACCES) => {
-                    let request = Self::sleep_request(guest, delay).await;
-                    crate::tool_global::resource_request(guest, request).await;
-                    delay = (delay * 2).min(std::time::Duration::from_millis(100));
-                }
-                other => return other,
+            let answer = self.record_lock_attempt(guest, probe).await;
+            match &answer {
+                Err(Error::Errno(errno))
+                    if crate::syscalls::helpers::record_lock_would_wait(Err(*errno)) => {}
+                _ => return answer,
             }
+            if crate::syscalls::signal::sleep_signal(
+                guest,
+                crate::syscalls::signal::SleepCheck::BeforePark,
+                false,
+            )
+            .await?
+                == crate::syscalls::signal::SleepSignal::Pending
+            {
+                return Err(Errno::ERESTARTSYS.into());
+            }
+            let request = Self::sleep_request(guest, delay).await;
+            crate::tool_global::resource_request(guest, request).await;
+            delay = (delay * 2).min(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// One try of a waiting record lock ([`Self::wait_for_record_lock`]), in
+    /// the caller's turn: `probe`, its nonblocking form, made through the
+    /// recording once the host has torn down every process whose exit the
+    /// schedule granted ([`Self::await_granted_exit_teardowns`]). Linux
+    /// releases an exiting process's record locks in `exit_files`, which the
+    /// host runs at its own moment after Detcore grants the exit, so without
+    /// the wait a try just after a holder's exit found the lock held in one
+    /// run and free in another, and the virtual time the waiter took it
+    /// followed the host. With it, the try's answer is a function of the
+    /// schedule: every exit granted before this turn has released its locks,
+    /// and no later one has begun. Not covered, a named limitation: a holder
+    /// that dies by a signal without an exit grant, whose death the scheduler
+    /// records only at its host-timed deregistration.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-s2): a waiting record lock's try
+    // made after the host teardown of every granted exit.
+    async fn record_lock_attempt<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        probe: syscalls::Fcntl,
+    ) -> Result<i64, Error> {
+        self.await_granted_exit_teardowns(guest).await;
+        self.record_or_replay_preserving_tool_errors(guest, probe)
+            .await
+    }
+
+    /// Hold the caller's turn until the backend has reported the host
+    /// teardown of every process whose exit the scheduler granted and whose
+    /// parent has not reaped it (`tool_global::exit_teardowns_pending`), on
+    /// the backends that report teardowns (ptrace and e9patch with ptrace when
+    /// the tracer consumes the final status; LiteInst and in-guest-trap at the
+    /// physical exit, whose scheduler also holds every turn until then), as a
+    /// flock mirror after a release by an exit waits
+    /// (`flock_model::flock_mirror_after_teardown`). No other guest thread
+    /// runs meanwhile, so the host's timing decides only how long this lasts,
+    /// never which turn is next. A backend that reports no teardown (DBT,
+    /// SaBRe, whose scheduler holds every turn until a physical exit itself)
+    /// is not waited for: a named limitation. After
+    /// `flock_model::TEARDOWN_BACKSTOP` the wait ends with a determinism loss
+    /// by name, and the try is made anyway.
+    async fn await_granted_exit_teardowns<G: Guest<Self>>(&self, guest: &mut G) {
+        let backend = &self.cfg.backend;
+        let reported = crate::scheduler::child_exit_publication(backend).is_ok()
+            || backend.process_exits_complete_asynchronously;
+        if !reported {
+            return;
+        }
+        let in_guest = backend.tool_shares_guest_descriptor_table
+            || backend.runs_guest_code_between_injections;
+        let started = std::time::Instant::now();
+        let mut polls: u64 = 0;
+        while crate::tool_global::exit_teardowns_pending(guest).await {
+            if started.elapsed() >= flock_model::TEARDOWN_BACKSTOP {
+                crate::tool_global::report_determinism_loss(
+                    guest,
+                    "a waiting record lock's try (fcntl F_SETLKW, F_SETLKW64 or F_OFD_SETLKW) \
+                     was made before the host had torn down every process whose exit the \
+                     schedule granted: the backend did not report the teardown in time, so \
+                     the try's answer may follow the host's timing"
+                        .to_owned(),
+                )
+                .await;
+                break;
+            }
+            polls += 1;
+            // The ptrace tracer serves every guest task from one Tokio thread,
+            // so only this task may wait there; an in-guest tool blocks its own
+            // thread.
+            if !in_guest && tokio::runtime::Handle::try_current().is_ok() {
+                tokio::time::sleep(flock_model::TEARDOWN_POLL).await;
+            } else {
+                std::thread::sleep(flock_model::TEARDOWN_POLL);
+            }
+        }
+        if polls > 0 {
+            // Host time, at debug level only: no INFO record may carry it.
+            tracing::debug!(
+                "[detcore] a waiting record lock's try waited {:?} ({polls} poll(s)) for the host \
+                 teardown of granted exits",
+                started.elapsed()
+            );
         }
     }
 
