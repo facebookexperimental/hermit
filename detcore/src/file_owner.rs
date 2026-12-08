@@ -421,8 +421,10 @@ impl OwnerRequest {
 /// ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerChange {
-    /// The file, by Detcore's deterministic inode number.
-    pub inode: DetInode,
+    /// The file, by Detcore's deterministic inode number, or `None` for a
+    /// file nothing has numbered yet: a change never numbers a file, and the
+    /// entry waits for its first numbering (`InodePool::change_owner`).
+    pub inode: Option<DetInode>,
     /// Its owner before the call, as far as the caller knew it.
     pub before: KnownOwner,
     /// Its owner after the call.

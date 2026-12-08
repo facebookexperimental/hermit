@@ -19856,14 +19856,23 @@ impl<T: RecordOrReplay> Detcore<T> {
         )
         .await;
         if let Some(change) = change {
-            detlog!(
-                "[dtid {}] {:?} changed the owner of inode {} from {} to {}",
-                guest.thread_state().dettid,
-                call.number(),
-                change.inode.as_raw(),
-                change.before,
-                change.after
-            );
+            match change.inode {
+                Some(inode) => detlog!(
+                    "[dtid {}] {:?} changed the owner of inode {} from {} to {}",
+                    guest.thread_state().dettid,
+                    call.number(),
+                    inode.as_raw(),
+                    change.before,
+                    change.after
+                ),
+                None => detlog!(
+                    "[dtid {}] {:?} changed the owner of a file not yet numbered from {} to {}",
+                    guest.thread_state().dettid,
+                    call.number(),
+                    change.before,
+                    change.after
+                ),
+            }
         }
         Ok(())
     }

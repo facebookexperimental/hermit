@@ -533,6 +533,13 @@ mod tests {
         // `OwnerChange` changed with them. A build at 72 and this one refuse
         // each other. after(72); digest computed at this head.
         (73, "f27260b220c4a934", "878bf500cb907b38"),
+        // `OwnerChange::inode` becomes an `Option`: an ownership change no
+        // longer numbers a file, and names no number for a file nothing has
+        // numbered yet (its entry waits, pending, for the file's first
+        // numbering). Bincode encodes the field by position in the
+        // `ChangeFileOwner` response, so a build at 73 and this one refuse
+        // each other. after(73); digest computed at this head.
+        (74, "c2b0c76142f624bd", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
