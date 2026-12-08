@@ -751,6 +751,16 @@ pub fn is_detcore_kept_state_syscall(sysno: Sysno) -> bool {
     syscall_classification::is_detcore_kept_state_syscall(sysno)
 }
 
+/// Returns whether `sysno` reads the state [`is_detcore_kept_state_syscall`]
+/// names, which Detcore answers from its record rather than the kernel
+/// (`uname`). A backend that executes a guest syscall outside
+/// `handle_syscall_event` reads the kernel's names instead, so it refuses
+/// these where determinism is claimed: the only consumer is the DBT copied
+/// pre-exec child policy, under `--strict`.
+pub fn is_detcore_kept_state_read_syscall(sysno: Sysno) -> bool {
+    syscall_classification::is_detcore_kept_state_read_syscall(sysno)
+}
+
 /// Returns whether `sysno` is refused by the default fail-closed policy but
 /// forwarded under the explicit compatibility opt-out. The legacy
 /// `strict_only` name is retained for API compatibility.
