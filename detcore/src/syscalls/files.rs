@@ -806,6 +806,65 @@ const STAGING_LEN: usize = std::mem::size_of::<libc::stat>()
 /// ptrace sets). It is not proven on the KVM backend, whose guest memory is
 /// the backend's own, nor on the in-guest backends, where no such access has
 /// been validated: there the calls are refused by name, before any call.
+/// Why a waiting record lock that would wait is refused by name on this
+/// run, if it is (`Detcore::wait_for_record_lock`). Linux ends the wait for a
+/// signal (`wait_event_interruptible` in `do_lock_file_wait`, fs/locks.c,
+/// returns `-ERESTARTSYS`), and Detcore ends it the same way only where it
+/// can tell that a signal is pending for the waiting thread and hand the
+/// kernel's delivery a restart errno: a backend that reports the guest's
+/// signal state and lets a restart errno reach the kernel
+/// (`BackendCapabilities::supports_blocked_wait_signal_interruption`: ptrace
+/// and e9patch), or the in-guest delivery gate, which decides deliverability
+/// from the thread's published mask (`Config::in_guest_signal_delivery`).
+/// Anywhere else no signal could ever end the wait, and a restart errno
+/// could reach guest code, so the wait is refused rather than kept with
+/// other semantics.
+fn record_lock_wait_refusal(cfg: &crate::Config) -> Option<&'static str> {
+    (!cfg.backend.supports_blocked_wait_signal_interruption && !cfg.in_guest_signal_delivery)
+        .then_some(
+            "this backend neither reports the guest's signal state with restart errnos reaching \
+             the kernel's signal delivery (supports_blocked_wait_signal_interruption) nor runs \
+             the in-guest delivery gate, so Detcore cannot end the wait for a signal as Linux's \
+             wait_event_interruptible in do_lock_file_wait does",
+        )
+}
+
+#[cfg(test)]
+mod record_lock_wait_refusal_tests {
+    use reverie::BackendCapabilities;
+
+    use super::*;
+
+    /// A waiting record lock waits only where a signal can end it as Linux
+    /// ends it: ptrace and e9patch, and an in-guest backend under the
+    /// delivery gate. Every other backend refuses it by name.
+    #[test]
+    fn a_record_lock_wait_is_refused_where_no_signal_could_end_it() {
+        let refused = |backend: BackendCapabilities, gate: bool| {
+            let cfg = crate::Config {
+                backend,
+                in_guest_signal_delivery: gate,
+                ..Default::default()
+            };
+            record_lock_wait_refusal(&cfg).is_some()
+        };
+        assert!(!refused(BackendCapabilities::PTRACE, false));
+        assert!(!refused(BackendCapabilities::E9PATCH, false));
+        assert!(!refused(BackendCapabilities::LITEINST_IN_GUEST, true));
+        for (name, backend) in [
+            (
+                "liteinst without the gate",
+                BackendCapabilities::LITEINST_IN_GUEST,
+            ),
+            ("dbt", BackendCapabilities::DBT),
+            ("sabre", BackendCapabilities::SABRE),
+            ("kvm", BackendCapabilities::KVM),
+        ] {
+            assert!(refused(backend, false), "{name}");
+        }
+    }
+}
+
 fn generation_route_refusal(backend: &reverie::BackendCapabilities) -> Option<&'static str> {
     (!backend.host_task_reads_reach_guest_threads).then_some(
         "this backend's guest memory access is not proven end to end for this call (Detcore \
@@ -16437,6 +16496,9 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// it in the sending turn, and the woken thread decides in its own turn,
     /// as that `nanosleep` decides (`signal::sleep_signal` with
     /// `SleepCheck::AfterWake`), so the wait ends when Linux's would.
+    /// Where Detcore cannot tell that a signal is pending for the thread
+    /// (`record_lock_wait_refusal`), a wait that would wait is refused by
+    /// name instead.
     // TODO-HUMAN-REVIEW(nested-containers-s2): polling a waiting record lock
     // with virtual-clock backoff in place of a kernel wait.
     async fn wait_for_record_lock<G: Guest<Self>>(
@@ -16485,6 +16547,24 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             if posix {
                 Box::pin(self.record_lock_deadlock_check(guest, call)).await?;
+            }
+            if let Some(why) = record_lock_wait_refusal(&self.cfg) {
+                let reason = format!(
+                    "a waiting record lock (fcntl {:?}) would wait: {why}",
+                    call.cmd()
+                );
+                tracing::warn!(
+                    "[dtid {}] refused by name: {reason}",
+                    guest.thread_state().dettid
+                );
+                return self
+                    .refuse_unserviceable_operation_because(
+                        guest,
+                        Sysno::fcntl,
+                        Errno::ENOLCK,
+                        &reason,
+                    )
+                    .await;
             }
             if Self::record_lock_wait_interrupted(guest, delay).await? {
                 return Err(Errno::ERESTARTSYS.into());
