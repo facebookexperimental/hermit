@@ -16,16 +16,23 @@
 //! This model is not integrated with the legacy scheduler or a backend. Distinct
 //! controllers represent distinct model runs; a future adapter must associate
 //! exactly one controller with a physical run and route every resume/effect
-//! through it. That adapter must obtain the epoch before its stopped census,
-//! retain every task and external writer, report missing endpoints and backend
-//! failure, and derive nanoseconds from deterministic guest progress under the
-//! run's time policy. Neither an epoch nor a caller-supplied duration proves
+//! through it. Collection binds owned observations before invoking their
+//! observers and excludes model grants until collection finishes. Observers
+//! can still return cached facts; physical freshness remains unproved. The
+//! adapter must retain every task and external writer, report missing endpoints
+//! and backend failure, and derive nanoseconds from deterministic guest progress
+//! under the run's time policy. Neither an epoch nor a caller-supplied duration proves
 //! those physical or time-policy obligations.
 
 use std::fmt;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+
+use reverie::FactError;
+use reverie::MemoryMap;
 
 use super::admission;
 use super::closed_wave::Cancellation;
@@ -63,20 +70,10 @@ impl fmt::Debug for Authority {
     }
 }
 
-/// Obtain this from the controller before collecting a stopped census.
-/// It names a run and an interval with no intervening wave or serial effect;
-/// it does not itself establish that the supplied physical census is complete.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CensusEpoch {
+struct CensusEpoch {
     authority: Authority,
     sequence: u64,
-}
-
-impl CensusEpoch {
-    /// Logical sequence, never host time. Authority is checked separately.
-    pub fn sequence(&self) -> u64 {
-        self.sequence
-    }
 }
 
 /// A proposed segment and its exact branch budget, in scheduler-selected order.
@@ -87,10 +84,82 @@ pub struct Candidate {
     pub rcb_budget: NonZeroU64,
 }
 
-/// Physical facts collected while retaining quiescence at the named epoch.
-pub struct Census<'a> {
-    pub epoch: CensusEpoch,
-    pub tasks: &'a [admission::TaskCensus],
+/// Owned observations bound before collection. This cannot be cloned,
+/// reconstructed or relabeled with a later epoch. It does not prove an
+/// observer reread the backend or retained physical stopped custody.
+#[derive(Debug)]
+pub struct CensusSnapshot {
+    epoch: CensusEpoch,
+    tasks: Vec<admission::TaskCensus>,
+    outstanding: Vec<ExternalObligation>,
+}
+
+impl CensusSnapshot {
+    /// Retain the exact reported external inventory, including after refusal.
+    /// An empty inventory does not prove that no physical work was omitted.
+    pub fn outstanding(&self) -> &[ExternalObligation] {
+        &self.outstanding
+    }
+}
+
+/// Exclusive model custody while observers collect a census. Completion owns
+/// the observations and requires an external-work inventory, including work
+/// started before this controller existed. Backend freshness remains open.
+pub struct CensusCollector<'run> {
+    run: &'run mut RunProtocol,
+    epoch: CensusEpoch,
+    tasks: Vec<admission::TaskCensus>,
+}
+
+impl CensusCollector<'_> {
+    /// Invoke the map observer after binding this collection to its run epoch.
+    /// A closure can return cached facts, which CensusFreshness still refuses.
+    pub fn observe_task(
+        &mut self,
+        owner: admission::Member,
+        observe: impl FnOnce() -> Result<MemoryMap, FactError>,
+    ) {
+        self.tasks.push(admission::TaskCensus {
+            owner,
+            map: observe(),
+        });
+    }
+
+    /// Invoke the mandatory external-work observer before releasing collection
+    /// custody. The resulting snapshot has no public restamping operation.
+    pub fn finish(
+        self,
+        observe_external: impl FnOnce() -> Vec<ExternalObligation>,
+    ) -> CensusSnapshot {
+        // Keep the exclusive borrow through the final observer invocation.
+        let outstanding = observe_external();
+        let Self { run, epoch, tasks } = self;
+        let _retained_custody = run;
+        CensusSnapshot {
+            epoch,
+            tasks,
+            outstanding,
+        }
+    }
+}
+
+/// Diagnostic map refusals and domain derivation from the same inspection used
+/// by admission. Missing domains stay missing; this is not an execution permit.
+#[derive(Debug)]
+pub struct CensusInspection {
+    report: admission::Report,
+    ordered_domains: Vec<Option<DomainId>>,
+}
+
+impl CensusInspection {
+    pub fn report(&self) -> &admission::Report {
+        &self.report
+    }
+
+    /// Domains in candidate order, including None for a missing observation.
+    pub fn ordered_domains(&self) -> &[Option<DomainId>] {
+        &self.ordered_domains
+    }
 }
 
 /// Opaque, single-use admission bound to a run, epoch and exact ordered members.
@@ -100,13 +169,50 @@ pub struct Census<'a> {
 pub struct AdmissionPermit {
     epoch: CensusEpoch,
     members: Vec<Member>,
+    outstanding: Vec<ExternalObligation>,
 }
 
 impl AdmissionPermit {
-    pub(super) fn into_members(self) -> Vec<Member> {
-        self.members
+    pub(super) fn into_parts(self) -> (Vec<Member>, Vec<ExternalObligation>) {
+        (self.members, self.outstanding)
     }
 }
+
+/// A handle's drop is permanent evidence of abandonment, never a release.
+/// Each grant has its own marker, so dropping a completed handle cannot poison
+/// a later grant. The marker is host-only and never enters recordings.
+#[derive(Clone)]
+struct HandleLifetime(Arc<AtomicBool>);
+
+impl HandleLifetime {
+    fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    fn abandon(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn abandoned(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl fmt::Debug for HandleLifetime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HandleLifetime")
+            .field("abandoned", &self.abandoned())
+            .finish()
+    }
+}
+
+impl PartialEq for HandleLifetime {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for HandleLifetime {}
 
 /// A reference to controller-owned wave custody, not ownership of the wave.
 /// Dropping this handle cannot make another wave or serial effect admissible.
@@ -114,6 +220,13 @@ impl AdmissionPermit {
 pub struct WaveHandle {
     authority: Authority,
     id: WaveId,
+    lifetime: HandleLifetime,
+}
+
+impl Drop for WaveHandle {
+    fn drop(&mut self) {
+        self.lifetime.abandon();
+    }
 }
 
 impl WaveHandle {
@@ -131,6 +244,13 @@ pub struct SerialEffectLease {
     authority: Authority,
     epoch: u64,
     owner: TaskIncarnation,
+    lifetime: HandleLifetime,
+}
+
+impl Drop for SerialEffectLease {
+    fn drop(&mut self) {
+        self.lifetime.abandon();
+    }
 }
 
 impl SerialEffectLease {
@@ -156,6 +276,7 @@ pub enum AbortReason {
         actual: TaskIncarnation,
     },
     BackendFailure,
+    OrphanedHandle(Custody),
 }
 
 impl AbortReason {
@@ -165,6 +286,7 @@ impl AbortReason {
             Self::MissingEndpoint(_) => "parallel-endpoint-missing",
             Self::StaleIncarnation { .. } => "parallel-stale-incarnation",
             Self::BackendFailure => "parallel-backend-failed",
+            Self::OrphanedHandle(_) => "parallel-handle-abandoned",
         }
     }
 }
@@ -207,11 +329,15 @@ struct SerialEffect {
     owner: TaskIncarnation,
     obligations: Vec<ExternalObligation>,
     retired_obligations: Vec<ExternalObligation>,
+    lifetime: HandleLifetime,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 enum Active {
-    Wave(ClosedWave),
+    Wave {
+        wave: ClosedWave,
+        lifetime: HandleLifetime,
+    },
     Serial(SerialEffect),
 }
 
@@ -239,7 +365,7 @@ impl RunProtocol {
 
     pub fn custody(&self) -> Option<Custody> {
         self.active.as_ref().map(|active| match active {
-            Active::Wave(wave) => Custody::Wave(wave.id()),
+            Active::Wave { wave, .. } => Custody::Wave(wave.id()),
             Active::Serial(serial) => Custody::Serial {
                 owner: serial.owner,
                 epoch: serial.epoch,
@@ -251,7 +377,7 @@ impl RunProtocol {
     /// be swapped out, extracted or mutated through this reference.
     pub fn active_wave(&self) -> Option<&ClosedWave> {
         match &self.active {
-            Some(Active::Wave(wave)) => Some(wave),
+            Some(Active::Wave { wave, .. }) => Some(wave),
             _ => None,
         }
     }
@@ -261,20 +387,35 @@ impl RunProtocol {
             .map_or(self.committed_time, ClosedWave::committed_time)
     }
 
-    pub fn abort_reason(&self) -> Option<&AbortReason> {
-        self.aborted.as_ref()
+    pub fn abort_reason(&self) -> Option<AbortReason> {
+        self.aborted.clone().or_else(|| {
+            let (lifetime, custody) = match self.active.as_ref()? {
+                Active::Wave { wave, lifetime } => (lifetime, Custody::Wave(wave.id())),
+                Active::Serial(serial) => (
+                    &serial.lifetime,
+                    Custody::Serial {
+                        owner: serial.owner,
+                        epoch: serial.epoch,
+                    },
+                ),
+            };
+            lifetime
+                .abandoned()
+                .then_some(AbortReason::OrphanedHandle(custody))
+        })
     }
 
     /// Permanently refuse the run while preserving its active custody and all
     /// endpoint/obligation diagnostics. The caller must report physical loss;
     /// this pure model neither detects it nor manufactures an endpoint.
     pub fn abort(&mut self, reason: AbortReason) -> AbortReason {
-        self.aborted.get_or_insert(reason).clone()
+        let first = self.abort_reason().unwrap_or(reason);
+        self.aborted.get_or_insert(first).clone()
     }
 
     fn require_live(&self) -> Result<(), Refusal> {
-        match &self.aborted {
-            Some(reason) => Err(Refusal::Aborted(reason.clone())),
+        match self.abort_reason() {
+            Some(reason) => Err(Refusal::Aborted(reason)),
             None => Ok(()),
         }
     }
@@ -304,9 +445,7 @@ impl RunProtocol {
         self.epoch.checked_add(1).ok_or(Refusal::EpochExhausted)
     }
 
-    /// Obtain before reading a stopped, complete census. Any wave or serial
-    /// effect begun afterward invalidates this epoch, even after it completes.
-    pub fn census_epoch(&self) -> Result<CensusEpoch, Refusal> {
+    fn current_epoch(&self) -> Result<CensusEpoch, Refusal> {
         self.require_idle()?;
         Ok(CensusEpoch {
             authority: self.authority.clone(),
@@ -314,14 +453,25 @@ impl RunProtocol {
         })
     }
 
-    /// Compute the report internally and bind its domain assignments to the
-    /// exact ordered candidates. All 13 mechanism obligations remain mandatory;
-    /// there is currently no successful production admission path.
-    pub fn admit(
+    /// Bind collection before any observer is invoked. The collector's exclusive
+    /// borrow excludes this controller's grants until collection finishes.
+    /// Actual kernel-map freshness and stopped custody remain unproved.
+    pub fn begin_census(&mut self) -> Result<CensusCollector<'_>, Refusal> {
+        let epoch = self.current_epoch()?;
+        Ok(CensusCollector {
+            run: self,
+            epoch,
+            tasks: Vec::new(),
+        })
+    }
+
+    /// Inspect supplied map facts and derive domains even when admission is refused.
+    /// The snapshot's contents and epoch cannot be replaced by this caller.
+    pub fn inspect_census(
         &self,
-        census: Census<'_>,
+        census: &CensusSnapshot,
         candidates: &[Candidate],
-    ) -> Result<AdmissionPermit, Refusal> {
+    ) -> Result<CensusInspection, Refusal> {
         self.require_idle()?;
         self.check_epoch(&census.epoch)?;
         let selected: Vec<_> = candidates
@@ -331,25 +481,54 @@ impl RunProtocol {
                 mm: candidate.segment.task.mm,
             })
             .collect();
-        let report = admission::inspect(census.tasks, &selected);
-        if report.require_admission().is_err() {
-            return Err(Refusal::Admission(report.refusals().to_vec()));
+        let report = admission::inspect(&census.tasks, &selected);
+        let ordered_domains = candidates
+            .iter()
+            .map(|candidate| {
+                report
+                    .domain(candidate.segment.task.tid)
+                    .map(|domain| DomainId(domain.as_raw() as u64))
+            })
+            .collect();
+        Ok(CensusInspection {
+            report,
+            ordered_domains,
+        })
+    }
+
+    /// Check reported external work before map admission, including operations
+    /// started before this controller. All mechanism obligations remain required;
+    /// an empty inventory does not prove no physical operation was omitted.
+    /// Refusal preserves the owned snapshot for diagnostics and inspection.
+    pub fn admit(
+        &self,
+        census: &CensusSnapshot,
+        candidates: &[Candidate],
+    ) -> Result<AdmissionPermit, Refusal> {
+        self.require_idle()?;
+        self.check_epoch(&census.epoch)?;
+        if !census.outstanding.is_empty() {
+            return Err(Refusal::OutstandingObligations(census.outstanding.clone()));
+        }
+        let inspection = self.inspect_census(census, candidates)?;
+        if inspection.report.require_admission().is_err() {
+            return Err(Refusal::Admission(inspection.report.refusals().to_vec()));
         }
         let members = candidates
             .iter()
-            .map(|candidate| {
-                let tid = candidate.segment.task.tid;
-                let domain = report.domain(tid).ok_or(Refusal::MissingDomain(tid))?;
+            .zip(inspection.ordered_domains)
+            .map(|(candidate, domain)| {
                 Ok(Member {
                     segment: candidate.segment,
-                    domain: DomainId(domain.as_raw() as u64),
+                    domain: domain.ok_or(Refusal::MissingDomain(candidate.segment.task.tid))?,
                     rcb_budget: candidate.rcb_budget,
                 })
             })
             .collect::<Result<_, Refusal>>()?;
         Ok(AdmissionPermit {
-            epoch: census.epoch,
+            epoch: census.epoch.clone(),
             members,
+            outstanding: census.outstanding.clone(),
         })
     }
 
@@ -363,10 +542,15 @@ impl RunProtocol {
         let wave =
             ClosedWave::from_admission(permit, id, self.committed_time).map_err(Refusal::Wave)?;
         self.epoch = epoch;
-        self.active = Some(Active::Wave(wave));
+        let lifetime = HandleLifetime::new();
+        self.active = Some(Active::Wave {
+            wave,
+            lifetime: lifetime.clone(),
+        });
         Ok(WaveHandle {
             authority: self.authority.clone(),
             id,
+            lifetime,
         })
     }
 
@@ -374,17 +558,20 @@ impl RunProtocol {
     pub fn begin_serial(&mut self, owner: TaskIncarnation) -> Result<SerialEffectLease, Refusal> {
         self.require_idle()?;
         let epoch = self.next_epoch()?;
+        let lifetime = HandleLifetime::new();
         self.active = Some(Active::Serial(SerialEffect {
             epoch,
             owner,
             obligations: Vec::new(),
             retired_obligations: Vec::new(),
+            lifetime: lifetime.clone(),
         }));
         self.epoch = epoch;
         Ok(SerialEffectLease {
             authority: self.authority.clone(),
             epoch,
             owner,
+            lifetime,
         })
     }
 
@@ -394,7 +581,7 @@ impl RunProtocol {
             return Err(Refusal::ForeignHandle);
         }
         match &mut self.active {
-            Some(Active::Wave(wave)) if wave.id() == handle.id => Ok(wave),
+            Some(Active::Wave { wave, .. }) if wave.id() == handle.id => Ok(wave),
             _ => Err(Refusal::NoMatchingWave),
         }
     }
@@ -426,8 +613,9 @@ impl RunProtocol {
             .map_err(Refusal::Wave)
     }
 
-    /// A stale first effect cannot be cancelled by an earlier effect. Abort
-    /// permanently instead of leaving the run in an unnamed no-progress state.
+    /// A wrong selected TID is a recoverable caller error. A changed physical
+    /// incarnation of the expected TID has no known prior cancellation cause;
+    /// abort permanently rather than manufacture safe cleanup or progress.
     pub fn grant_effect(
         &mut self,
         handle: &WaveHandle,
@@ -616,9 +804,60 @@ mod tests {
     /// exists only in this private cfg(test) module, never in the public API.
     fn synthetic_permit(run: &RunProtocol, members: Vec<Member>) -> AdmissionPermit {
         AdmissionPermit {
-            epoch: run.census_epoch().unwrap(),
+            epoch: run.current_epoch().unwrap(),
             members,
+            outstanding: Vec::new(),
         }
+    }
+
+    fn snapshot(
+        run: &mut RunProtocol,
+        tasks: Vec<admission::TaskCensus>,
+        outstanding: Vec<ExternalObligation>,
+    ) -> CensusSnapshot {
+        let mut collector = run.begin_census().unwrap();
+        for task in tasks {
+            collector.observe_task(task.owner, || task.map);
+        }
+        collector.finish(|| outstanding)
+    }
+
+    fn anonymous_task(member: Member) -> admission::TaskCensus {
+        admission::TaskCensus {
+            owner: admission::Member {
+                tid: member.segment.task.tid,
+                mm: member.segment.task.mm,
+            },
+            map: MemoryMap::new(
+                vec![
+                    MappingFact::new(0x1000, 0x2000, 3, false, 0, MappingBacking::Anonymous)
+                        .unwrap(),
+                ],
+                true,
+            ),
+        }
+    }
+
+    fn mechanisms() -> Vec<admission::Refusal> {
+        [
+            UnprovenMechanism::CensusFreshness,
+            UnprovenMechanism::Interception,
+            UnprovenMechanism::CpuIdentity,
+            UnprovenMechanism::BootstrapReferences,
+            UnprovenMechanism::NonMemberCustody,
+            UnprovenMechanism::AsyncIo,
+            UnprovenMechanism::DeviceWrites,
+            UnprovenMechanism::Userfaultfd,
+            UnprovenMechanism::ExternalWriters,
+            UnprovenMechanism::BackgroundOperations,
+            UnprovenMechanism::SerialDeadlinePhase,
+            UnprovenMechanism::TerminalCleanup,
+            UnprovenMechanism::Rseq,
+            UnprovenMechanism::Instrumentation,
+        ]
+        .into_iter()
+        .map(admission::Refusal::Mechanism)
+        .collect()
     }
 
     fn width(n: usize) -> NonZeroUsize {
@@ -664,20 +903,104 @@ mod tests {
     fn production_admission_computes_and_preserves_every_named_refusal() {
         let mut run = controller();
         let members = [member(8), member(3)];
-        let tasks: Vec<_> = members
+        let mut tasks: Vec<_> = members.into_iter().map(anonymous_task).collect();
+        // An unselected address-space peer changes member 8's actual derived
+        // domain to 1. Candidate order remains [8, 3], not census/domain order.
+        let mut peer = anonymous_task(member(1));
+        peer.owner.mm = members[0].segment.task.mm;
+        tasks.push(peer);
+        let candidates: Vec<_> = members
             .iter()
-            .map(|member| admission::TaskCensus {
-                owner: admission::Member {
-                    tid: member.segment.task.tid,
-                    mm: member.segment.task.mm,
-                },
-                map: MemoryMap::new(
+            .map(|member| Candidate {
+                segment: member.segment,
+                rcb_budget: member.rcb_budget,
+            })
+            .collect();
+        let census = snapshot(&mut run, tasks, vec![]);
+        let inspection = run.inspect_census(&census, &candidates).unwrap();
+        assert_eq!(
+            inspection.ordered_domains(),
+            &[Some(DomainId(1)), Some(DomainId(3))]
+        );
+        assert_eq!(inspection.report().refusals(), mechanisms());
+        refuses_without_change(&mut run, Refusal::Admission(mechanisms()), |run| {
+            run.admit(&census, &candidates)
+        });
+        assert_eq!(run.custody(), None);
+
+        let empty = snapshot(&mut run, vec![], vec![]);
+        assert_eq!(
+            run.inspect_census(&empty, &candidates)
+                .unwrap()
+                .ordered_domains(),
+            &[None, None]
+        );
+        let mut expected = vec![
+            admission::Refusal::MissingTask(members[0].segment.task.tid),
+            admission::Refusal::MissingTask(members[1].segment.task.tid),
+        ];
+        expected.extend(mechanisms());
+        refuses_without_change(&mut run, Refusal::Admission(expected), |run| {
+            run.admit(&empty, &candidates)
+        });
+    }
+
+    #[test]
+    fn public_admission_preserves_and_refuses_pre_controller_external_work() {
+        let mut run = controller();
+        for kind in [
+            ObligationKind::NativeOperation,
+            ObligationKind::ChildRegistration,
+            ObligationKind::TerminalCleanup,
+            ObligationKind::BackgroundReadmission,
+        ] {
+            let pending = ExternalObligation {
+                kind,
+                ..obligation(91)
+            };
+            let inventory = vec![pending, obligation(92)];
+            let census = snapshot(&mut run, vec![], inventory.clone());
+            let before = format!("{census:?}");
+            // Even the empty-wave/map failures and permanent mechanisms cannot
+            // hide a reported operation that predates controller ownership.
+            refuses_without_change(
+                &mut run,
+                Refusal::OutstandingObligations(inventory.clone()),
+                |run| run.admit(&census, &[]),
+            );
+            assert_eq!(census.outstanding(), inventory);
+            assert_eq!(format!("{census:?}"), before);
+        }
+    }
+
+    #[test]
+    fn public_inspection_preserves_mapping_refusals_and_derived_alias_domains() {
+        let mut run = controller();
+        let members = [member(8), member(3)];
+        let tasks = members
+            .iter()
+            .enumerate()
+            .map(|(index, member)| {
+                let mut task = anonymous_task(*member);
+                task.map = MemoryMap::new(
                     vec![
-                        MappingFact::new(0x1000, 0x2000, 3, false, 0, MappingBacking::Anonymous)
-                            .unwrap(),
+                        MappingFact::new(
+                            0x1000,
+                            0x2000,
+                            if index == 0 { 3 } else { 1 },
+                            index == 0,
+                            0,
+                            MappingBacking::File {
+                                raw_device: 4,
+                                raw_inode: 19,
+                                path: b"/aliased".to_vec(),
+                            },
+                        )
+                        .unwrap(),
                     ],
                     true,
-                ),
+                );
+                task
             })
             .collect();
         let candidates: Vec<_> = members
@@ -687,46 +1010,24 @@ mod tests {
                 rcb_budget: member.rcb_budget,
             })
             .collect();
-        let epoch = run.census_epoch().unwrap();
-        let expected: Vec<_> = [
-            UnprovenMechanism::Interception,
-            UnprovenMechanism::CpuIdentity,
-            UnprovenMechanism::BootstrapReferences,
-            UnprovenMechanism::NonMemberCustody,
-            UnprovenMechanism::AsyncIo,
-            UnprovenMechanism::DeviceWrites,
-            UnprovenMechanism::Userfaultfd,
-            UnprovenMechanism::ExternalWriters,
-            UnprovenMechanism::BackgroundOperations,
-            UnprovenMechanism::SerialDeadlinePhase,
-            UnprovenMechanism::TerminalCleanup,
-            UnprovenMechanism::Rseq,
-            UnprovenMechanism::Instrumentation,
-        ]
-        .into_iter()
-        .map(admission::Refusal::Mechanism)
-        .collect();
+        let census = snapshot(&mut run, tasks, vec![]);
+        let inspection = run.inspect_census(&census, &candidates).unwrap();
+        assert_eq!(
+            inspection.ordered_domains(),
+            &[Some(DomainId(3)), Some(DomainId(3))]
+        );
+        let mut expected = vec![
+            admission::Refusal::WritableSharedMapping(members[0].segment.task.tid, 0x1000),
+            admission::Refusal::SharedDomain(
+                members[0].segment.task.tid,
+                members[1].segment.task.tid,
+            ),
+        ];
+        expected.extend(mechanisms());
+        assert_eq!(inspection.report().refusals(), expected);
         refuses_without_change(&mut run, Refusal::Admission(expected), |run| {
-            run.admit(
-                Census {
-                    epoch,
-                    tasks: &tasks,
-                },
-                &candidates,
-            )
+            run.admit(&census, &candidates)
         });
-        assert_eq!(run.custody(), None);
-
-        let epoch = run.census_epoch().unwrap();
-        let denied = run
-            .admit(Census { epoch, tasks: &[] }, &candidates)
-            .unwrap_err();
-        let Refusal::Admission(refusals) = denied else {
-            panic!("named admission refusal")
-        };
-        assert!(refusals.contains(&admission::Refusal::MissingTask(
-            members[0].segment.task.tid
-        )));
     }
 
     #[test]
@@ -735,9 +1036,10 @@ mod tests {
         let members = vec![member(8), member(3)];
         let permit = synthetic_permit(&run, members.clone());
         let second = synthetic_permit(&run, vec![member(1)]);
-        let old_epoch = run.census_epoch().unwrap();
+        let census = snapshot(&mut run, vec![], vec![]);
+        let old_epoch = run.epoch;
         let handle = run.begin_wave(permit).unwrap();
-        assert_eq!(run.epoch, old_epoch.sequence() + 1);
+        assert_eq!(run.epoch, old_epoch + 1);
         assert_eq!(
             run.active_wave()
                 .unwrap()
@@ -748,16 +1050,11 @@ mod tests {
         );
         let blocked = Refusal::Active(Custody::Wave(handle.id()));
         refuses_without_change(&mut run, blocked.clone(), |run| run.begin_wave(second));
+        refuses_without_change(&mut run, blocked.clone(), |run| run.admit(&census, &[]));
         refuses_without_change(&mut run, blocked.clone(), |run| {
-            run.admit(
-                Census {
-                    epoch: old_epoch,
-                    tasks: &[],
-                },
-                &[],
-            )
+            run.begin_census()
+                .map(|collector| collector.finish(Vec::new))
         });
-        refuses_without_change(&mut run, blocked.clone(), |run| run.census_epoch());
         let compute = run.grant_compute(&handle, width(2)).unwrap();
         refuses_without_change(&mut run, blocked.clone(), |run| {
             run.begin_serial(member(9).segment.task)
@@ -806,23 +1103,17 @@ mod tests {
     #[test]
     fn permits_and_censuses_are_run_bound_and_invalidated_by_wave_or_serial_start() {
         let mut run = controller();
-        let other = controller();
+        let mut other = controller();
         let foreign = synthetic_permit(&other, vec![member(1)]);
         refuses_without_change(&mut run, Refusal::ForeignEpoch, |run| {
             run.begin_wave(foreign)
         });
-        let foreign_epoch = other.census_epoch().unwrap();
+        let foreign_census = snapshot(&mut other, vec![], vec![]);
         refuses_without_change(&mut run, Refusal::ForeignEpoch, |run| {
-            run.admit(
-                Census {
-                    epoch: foreign_epoch,
-                    tasks: &[],
-                },
-                &[],
-            )
+            run.admit(&foreign_census, &[])
         });
         let stale = synthetic_permit(&run, vec![member(1)]);
-        let census = run.census_epoch().unwrap();
+        let census = snapshot(&mut run, vec![], vec![]);
         let (handle, old_compute, effect) = stage_one_effect(&mut run);
         run.commit_effect(&handle, &effect, 7).unwrap();
         run.finish_wave(&handle).unwrap();
@@ -831,16 +1122,9 @@ mod tests {
             actual: 0,
         };
         refuses_without_change(&mut run, stale_epoch.clone(), |run| run.begin_wave(stale));
-        refuses_without_change(&mut run, stale_epoch, |run| {
-            run.admit(
-                Census {
-                    epoch: census,
-                    tasks: &[],
-                },
-                &[],
-            )
-        });
+        refuses_without_change(&mut run, stale_epoch, |run| run.admit(&census, &[]));
         let stale = synthetic_permit(&run, vec![member(1)]);
+        let before_serial = snapshot(&mut run, vec![anonymous_task(member(1))], vec![]);
         let serial = run.begin_serial(member(2).segment.task).unwrap();
         assert_eq!(run.epoch, 2);
         let blocked = Refusal::Active(run.custody().unwrap());
@@ -851,6 +1135,14 @@ mod tests {
             run.grant_compute(&handle, width(1))
         });
         run.finish_serial(&serial, 3).unwrap();
+        refuses_without_change(
+            &mut run,
+            Refusal::StaleEpoch {
+                expected: 2,
+                actual: 1,
+            },
+            |run| run.admit(&before_serial, &[]),
+        );
         refuses_without_change(
             &mut run,
             Refusal::StaleEpoch {
@@ -878,7 +1170,10 @@ mod tests {
         drop(run.grant_compute(&handle, width(1)).unwrap());
         let retained = run.custody().unwrap();
         drop(handle);
-        refuses_without_change(&mut run, Refusal::Active(retained), |run| {
+        let reason = AbortReason::OrphanedHandle(retained);
+        assert_eq!(run.abort_reason(), Some(reason.clone()));
+        assert_eq!(reason.name(), "parallel-handle-abandoned");
+        refuses_without_change(&mut run, Refusal::Aborted(reason), |run| {
             run.begin_serial(member(2).segment.task)
         });
         assert_eq!(run.active_wave().unwrap().phase(), Phase::Compute);
@@ -898,7 +1193,9 @@ mod tests {
         );
         let retained = run.custody().unwrap();
         drop(handle);
-        refuses_without_change(&mut run, Refusal::Active(retained), |run| {
+        let reason = AbortReason::OrphanedHandle(retained);
+        assert_eq!(run.abort_reason(), Some(reason.clone()));
+        refuses_without_change(&mut run, Refusal::Aborted(reason), |run| {
             run.begin_serial(member(2).segment.task)
         });
 
@@ -908,9 +1205,76 @@ mod tests {
         run.retain_serial_external(&serial, obligation(1)).unwrap();
         let retained = run.custody().unwrap();
         drop(serial);
-        refuses_without_change(&mut run, Refusal::Active(retained), |run| {
+        let reason = AbortReason::OrphanedHandle(retained);
+        assert_eq!(run.abort_reason(), Some(reason.clone()));
+        refuses_without_change(&mut run, Refusal::Aborted(reason), |run| {
             run.begin_wave(permit)
         });
+    }
+
+    #[test]
+    fn completed_stale_and_foreign_handle_drops_cannot_poison_another_grant() {
+        let mut run = controller();
+        let (completed_wave, _, effect) = stage_one_effect(&mut run);
+        run.commit_effect(&completed_wave, &effect, 7).unwrap();
+        run.finish_wave(&completed_wave).unwrap();
+        let completed_serial = run.begin_serial(member(2).segment.task).unwrap();
+        run.finish_serial(&completed_serial, 3).unwrap();
+
+        let mut other = controller();
+        let foreign_serial = other.begin_serial(member(9).segment.task).unwrap();
+        let (current, _, effect) = stage_one_effect(&mut run);
+        let before = format!("{run:?}");
+        drop(completed_wave);
+        drop(completed_serial);
+        drop(foreign_serial);
+        assert_eq!(format!("{run:?}"), before);
+        assert_eq!(run.abort_reason(), None);
+        assert_eq!(
+            other.abort_reason(),
+            Some(AbortReason::OrphanedHandle(other.custody().unwrap()))
+        );
+        run.commit_effect(&current, &effect, 7).unwrap();
+        run.finish_wave(&current).unwrap();
+        let mut foreign_wave_run = controller();
+        let permit = synthetic_permit(&foreign_wave_run, vec![member(7)]);
+        let foreign_wave = foreign_wave_run.begin_wave(permit).unwrap();
+        let serial = run.begin_serial(member(3).segment.task).unwrap();
+        let before = format!("{run:?}");
+        drop(current);
+        drop(foreign_wave);
+        assert_eq!(format!("{run:?}"), before);
+        assert_eq!(run.abort_reason(), None);
+        assert_eq!(
+            foreign_wave_run.abort_reason(),
+            Some(AbortReason::OrphanedHandle(
+                foreign_wave_run.custody().unwrap()
+            ))
+        );
+        run.finish_serial(&serial, 1).unwrap();
+    }
+
+    #[test]
+    fn abandonment_and_explicit_abort_preserve_the_first_observed_cause() {
+        let mut run = controller();
+        let serial = run.begin_serial(member(1).segment.task).unwrap();
+        let orphaned = AbortReason::OrphanedHandle(run.custody().unwrap());
+        drop(serial);
+        assert_eq!(run.abort(AbortReason::BackendFailure), orphaned);
+        assert_eq!(run.abort_reason(), Some(orphaned));
+
+        let mut run = controller();
+        let serial = run.begin_serial(member(1).segment.task).unwrap();
+        assert_eq!(
+            run.abort(AbortReason::BackendFailure),
+            AbortReason::BackendFailure
+        );
+        drop(serial);
+        assert_eq!(run.abort_reason(), Some(AbortReason::BackendFailure));
+        assert_eq!(
+            run.abort(AbortReason::MissingEndpoint(member(1).segment)),
+            AbortReason::BackendFailure
+        );
     }
 
     #[test]
@@ -969,7 +1333,7 @@ mod tests {
         let mut run = controller();
         let permit = synthetic_permit(&run, vec![member(1), member(2)]);
         let unused = synthetic_permit(&run, vec![member(3)]);
-        let old_epoch = run.census_epoch().unwrap();
+        let census = snapshot(&mut run, vec![], vec![]);
         let handle = run.begin_wave(permit).unwrap();
         let compute = run.grant_compute(&handle, width(2)).unwrap();
         run.arrive(&handle, &compute[0], endpoint(37)).unwrap();
@@ -998,51 +1362,79 @@ mod tests {
             run.begin_serial(member(3).segment.task)
         });
         refuses_without_change(&mut run, denied.clone(), |run| run.begin_wave(unused));
-        refuses_without_change(&mut run, denied, |run| {
-            run.admit(
-                Census {
-                    epoch: old_epoch,
-                    tasks: &[],
-                },
-                &[],
-            )
-        });
-        assert_eq!(run.abort_reason(), Some(&reason));
+        refuses_without_change(&mut run, denied, |run| run.admit(&census, &[]));
+        assert_eq!(run.abort_reason(), Some(reason));
         assert_eq!(run.committed_time(), LogicalTime::from_nanos(1_003));
     }
 
     #[test]
-    fn stale_first_effect_causes_named_permanent_abort_with_staged_work_retained() {
+    fn wrong_effect_tid_is_recoverable_without_changing_custody() {
         let mut run = controller();
-        let permit = synthetic_permit(&run, vec![member(1)]);
+        let permit = synthetic_permit(&run, vec![member(1), member(2)]);
         let handle = run.begin_wave(permit).unwrap();
-        let compute = run.grant_compute(&handle, width(1)).unwrap().remove(0);
-        run.arrive(&handle, &compute, endpoint(37)).unwrap();
-        let time = run.publish_compute(&handle).unwrap().time;
-        let mut replacement = member(1).segment.task;
-        replacement.generation += 1;
-        let reason = AbortReason::StaleIncarnation {
-            expected: member(1).segment.task,
-            actual: replacement,
-        };
-        assert_eq!(reason.name(), "parallel-stale-incarnation");
-        let wave_before = format!("{:?}", run.active_wave());
-        assert_eq!(
-            run.grant_effect(&handle, replacement),
-            Err(Refusal::Aborted(reason.clone()))
+        let compute = run.grant_compute(&handle, width(2)).unwrap();
+        for lease in &compute {
+            run.arrive(&handle, lease, endpoint(37)).unwrap();
+        }
+        run.publish_compute(&handle).unwrap();
+        refuses_without_change(
+            &mut run,
+            Refusal::Wave(WaveRefusal::WrongEffectOwner {
+                expected: member(1).segment.task.tid,
+                actual: member(2).segment.task.tid,
+            }),
+            |run| run.grant_effect(&handle, member(2).segment.task),
         );
-        assert_eq!(format!("{:?}", run.active_wave()), wave_before);
-        refuses_without_change(&mut run, Refusal::Aborted(reason.clone()), |run| {
-            run.grant_effect(&handle, member(1).segment.task)
-        });
-        refuses_without_change(&mut run, Refusal::Aborted(reason), |run| {
-            run.finish_wave(&handle)
-        });
-        assert_eq!(
-            run.active_wave().unwrap().next_effect(),
-            Some(member(1).segment)
-        );
-        assert_eq!(run.committed_time(), time);
+        assert_eq!(run.abort_reason(), None);
+        let first = run.grant_effect(&handle, member(1).segment.task).unwrap();
+        run.commit_effect(&handle, &first, 7).unwrap();
+        let second = run.grant_effect(&handle, member(2).segment.task).unwrap();
+        run.commit_effect(&handle, &second, 7).unwrap();
+        run.finish_wave(&handle).unwrap();
+    }
+
+    #[test]
+    fn stale_first_effect_causes_named_permanent_abort_with_staged_work_retained() {
+        let original = member(1).segment.task;
+        for replacement in [
+            TaskIncarnation {
+                generation: original.generation + 1,
+                ..original
+            },
+            TaskIncarnation {
+                mm: original.mm.for_exec(original.tid),
+                ..original
+            },
+        ] {
+            let mut run = controller();
+            let permit = synthetic_permit(&run, vec![member(1)]);
+            let handle = run.begin_wave(permit).unwrap();
+            let compute = run.grant_compute(&handle, width(1)).unwrap().remove(0);
+            run.arrive(&handle, &compute, endpoint(37)).unwrap();
+            let time = run.publish_compute(&handle).unwrap().time;
+            let reason = AbortReason::StaleIncarnation {
+                expected: member(1).segment.task,
+                actual: replacement,
+            };
+            assert_eq!(reason.name(), "parallel-stale-incarnation");
+            let wave_before = format!("{:?}", run.active_wave());
+            assert_eq!(
+                run.grant_effect(&handle, replacement),
+                Err(Refusal::Aborted(reason.clone()))
+            );
+            assert_eq!(format!("{:?}", run.active_wave()), wave_before);
+            refuses_without_change(&mut run, Refusal::Aborted(reason.clone()), |run| {
+                run.grant_effect(&handle, member(1).segment.task)
+            });
+            refuses_without_change(&mut run, Refusal::Aborted(reason), |run| {
+                run.finish_wave(&handle)
+            });
+            assert_eq!(
+                run.active_wave().unwrap().next_effect(),
+                Some(member(1).segment)
+            );
+            assert_eq!(run.committed_time(), time);
+        }
     }
 
     #[test]

@@ -206,6 +206,10 @@ pub enum Refusal {
     ClockOverflow,
     EffectAlreadyRunning(SegmentId),
     NoEffectReady,
+    WrongEffectOwner {
+        expected: DetTid,
+        actual: DetTid,
+    },
     StaleIncarnation {
         expected: TaskIncarnation,
         actual: TaskIncarnation,
@@ -283,7 +287,8 @@ impl ClosedWave {
         id: WaveId,
         committed_time: LogicalTime,
     ) -> Result<Self, Refusal> {
-        Self::build(id, permit.into_members(), committed_time, &[])
+        let (members, outstanding) = permit.into_parts();
+        Self::build(id, members, committed_time, &outstanding)
     }
 
     /// Explicit synthetic fixture for this module's protocol tests only.
@@ -299,8 +304,9 @@ impl ClosedWave {
 
     /// `members` is already in scheduler order. Neither callback readiness nor
     /// physical width participates in this constructor's membership decision.
-    /// The caller supplies all outstanding obligations, including custody not
-    /// represented in the run queue. A nonempty list refuses before any grant.
+    /// Controller admission checked the owned external-work inventory before
+    /// issuing the permit. Recheck it here without discarding that evidence.
+    /// Completeness of the physical inventory remains an admission obligation.
     fn build(
         id: WaveId,
         members: Vec<Member>,
@@ -528,6 +534,12 @@ impl ClosedWave {
             .position(|entry| matches!(entry.state, State::Arrived(_)))
             .ok_or(Refusal::NoEffectReady)?;
         let expected = self.entries[ordinal].member.segment.task;
+        if current.tid != expected.tid {
+            return Err(Refusal::WrongEffectOwner {
+                expected: expected.tid,
+                actual: current.tid,
+            });
+        }
         if current != expected {
             return Err(Refusal::StaleIncarnation {
                 expected,
@@ -1058,7 +1070,7 @@ mod tests {
         ));
         assert!(matches!(
             wave.grant_effect(leases[1].member.segment.task),
-            Err(Refusal::StaleIncarnation { .. })
+            Err(Refusal::WrongEffectOwner { .. })
         ));
         let first = wave.grant_effect(leases[0].member.segment.task).unwrap();
         assert!(matches!(

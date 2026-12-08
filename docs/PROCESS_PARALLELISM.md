@@ -12,17 +12,42 @@ current serial scheduler does not participate in such an authority.
 
 `RunProtocol` owns one model run's wave or serial effect. It retains that state
 when an external handle is dropped; only explicit completion can release it.
+Dropping the active non-cloneable wave handle or serial lease causes the named
+`parallel-handle-abandoned` abort, visible on the next diagnostic query or
+operation. Each grant has its own marker: dropping a completed or foreign
+handle cannot poison another grant. Lost compute/effect lease clones still
+require an explicit adapter report; the model cannot detect their loss.
 A second wave or serial grant is refused while either remains active. A missing
-endpoint, stale first effect owner or backend failure can permanently abort the
-model run with a named cause while retaining its custody diagnostics.
+endpoint, unexplained incarnation change or backend failure can permanently
+abort the model run with a named cause while retaining its custody diagnostics.
+Passing the wrong TID for the next effect is a recoverable `WrongEffectOwner`
+refusal. A changed generation or MM reported for the expected TID permanently
+aborts: no earlier authorized cancellation accounts for that change. The
+first observed abort cause is retained; drop never releases custody.
 
 Wave construction consumes an opaque, non-cloneable admission permit. The
 controller computes admission itself, derives domains from the report and binds
 the permit to the exact ordered candidates and a run-specific census epoch.
+`begin_census` binds an opaque collector before invoking observers and borrows
+the controller exclusively through collection. Completion requires an
+external-work observer, including operations started before the controller,
+and owns the resulting maps and outstanding-operation inventory. Completed
+snapshots cannot be reconstructed or relabeled with a fresh epoch. A nonempty
+inventory refuses admission before mapping and mechanism checks, and remains
+available for diagnostics. An empty inventory does not prove completeness.
 Starting a wave or serial effect advances the checked epoch, invalidating older
 censuses and permits. Public callers cannot manufacture a wave from arbitrary
-domain numbers. Current admission never mints a permit; protocol tests use
-private synthetic fixtures and do not establish physical custody.
+domain numbers. `inspect_census` derives domains in candidate order from the
+actual map report even when that report refuses admission. Missing domains and
+all mapping refusals remain visible. Current admission never mints a permit;
+protocol tests use private synthetic fixtures and do not establish physical
+custody.
+
+The collector enforces model association and excludes model grants while its
+observers run. An observer can still return cached maps or omit a physical
+operation. Actual backend freshness and stopped custody remain open under the
+named `CensusFreshness` and other execution obligations. Wrapping cached facts
+in a new observer does not satisfy those obligations.
 
 The runtime still must associate exactly one controller with a physical run,
 collect facts under retained stops, and route all execution paths through it.
@@ -67,6 +92,7 @@ boolean or by a benchmark avoiding the relevant operation:
 
 | Obligation | Evidence still required before overlap |
 | --- | --- |
+| Census freshness | Backend observations are current and collected under physical stopped custody; an epoch-bound observer invocation alone cannot prove this |
 | Interception | Stop before every syscall effect, clock/instruction result, signal delivery and lifecycle effect; no passthrough escape |
 | Native CPU identity | Mediate raw RDPID and LSL; masking CPUID advertisement does not prevent either instruction |
 | Bootstrap state | Complete provenance for inherited mappings, descriptors and native registrations |

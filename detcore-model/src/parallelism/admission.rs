@@ -57,6 +57,9 @@ pub struct TaskCensus {
 /// constructor that pretends to supply the missing execution receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnprovenMechanism {
+    /// Observers reread current backend facts under physical stopped custody;
+    /// binding their invocation to a model epoch cannot exclude cached facts.
+    CensusFreshness,
     /// Every effect/instruction/signal boundary stops before publication.
     Interception,
     /// RDPID and LSL do not expose physical CPU placement. Hiding CPUID's
@@ -95,6 +98,7 @@ impl UnprovenMechanism {
     /// Stable diagnostic name of this unsatisfied execution obligation.
     pub fn name(self) -> &'static str {
         match self {
+            Self::CensusFreshness => "parallel-census-freshness-unproven",
             Self::Interception => "parallel-effect-interception-unproven",
             Self::CpuIdentity => "parallel-raw-cpu-identity-unmediated",
             Self::BootstrapReferences => "parallel-bootstrap-references-unclassified",
@@ -116,6 +120,7 @@ impl UnprovenMechanism {
 /// mechanism work must replace each obligation with actual retained evidence,
 /// rather than remove it because a benchmark does not exercise the hazard.
 pub const UNPROVEN_MECHANISMS: &[UnprovenMechanism] = &[
+    UnprovenMechanism::CensusFreshness,
     UnprovenMechanism::Interception,
     UnprovenMechanism::CpuIdentity,
     UnprovenMechanism::BootstrapReferences,
@@ -487,6 +492,7 @@ mod tests {
             .cloned()
             .chain(
                 [
+                    UnprovenMechanism::CensusFreshness,
                     UnprovenMechanism::Interception,
                     UnprovenMechanism::CpuIdentity,
                     UnprovenMechanism::BootstrapReferences,
