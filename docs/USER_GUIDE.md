@@ -2493,9 +2493,15 @@ means binderfs listed in `/proc/filesystems`, a misc device in `/proc/misc`
 whose name contains "binder" or that the binder driver's `devices` parameter
 names, or a binder descriptor among those Hermit's guest inherits. It is
 refused, too, when any of that, or that parameter, cannot be read, when
-`/sys/module` is not visible as sysfs, where a missing parameter would not
-show that there is no binder driver, or when `/sys/module` lists the binder
-module without its `devices` parameter. The check trusts these host files as
+`/sys/module` is not visible as sysfs (a directory of another file system
+standing in for it, or sysfs present at `/sys` but `/sys/module` hidden,
+uninspectable or unlistable), where a missing parameter would not show that
+there is no binder driver, or when `/sys/module` lists the binder module
+without its `devices` parameter. Hermit's image root mounts no sysfs, so
+the launcher captures the host's `/sys/module` listing and `devices`
+parameter before it creates the container and admission inside the root
+decides from that capture; where nothing was captured, the same absence
+of a module view refuses by name. The check trusts these host files as
 the kernel presents them; a host that deliberately mounts a substitute over
 them is outside `--strict`'s threat model. Run a guest that uses binder
 without `--strict`.

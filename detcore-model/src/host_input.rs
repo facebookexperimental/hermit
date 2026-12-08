@@ -374,6 +374,50 @@ impl std::fmt::Debug for LaunchNamespaceMounts {
     }
 }
 
+/// What one binder driver's `devices` parameter said when the launcher
+/// captured it ([`BinderHostView`]): the misc device names it declares,
+/// that no binder module has one, or why one could not be read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CapturedBinderDevices {
+    /// The parameters of the binder modules that have one, joined by
+    /// commas.
+    Present(String),
+    /// None of the binder modules has one.
+    Missing,
+    /// One exists but cannot be read, and why.
+    Unreadable(String),
+}
+
+/// The host's binder view, captured by the launcher in its own mount
+/// namespace before it creates a run's container, for
+/// `crate::config::Config::binder_host_view`: which binder modules
+/// `/sys/module` listed (or why it could not be inspected) and what their
+/// `devices` parameter said. Detcore's strict KVM admission runs again
+/// inside the image root, which deliberately mounts no sysfs, so it
+/// decides the sysfs half of its check from this capture instead of a
+/// listing it cannot see there. Only its shape shows in `Debug`,
+/// because a run logs its configuration at its start.
+#[derive(Clone, Eq, PartialEq)]
+pub struct BinderHostView {
+    /// Which binder modules `/sys/module` listed, or why it could not
+    /// be inspected.
+    pub sys_module_binder_modules: Result<Vec<String>, String>,
+    /// The binder drivers' `devices` parameter, as captured.
+    pub devices: CapturedBinderDevices,
+}
+
+impl std::fmt::Debug for BinderHostView {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BinderHostView")
+            .field(
+                "sys_module_inspectable",
+                &self.sys_module_binder_modules.is_ok(),
+            )
+            .finish()
+    }
+}
+
 /// Whether `maps`, the text of a process's `/proc/<pid>/maps`, maps the file
 /// `exe` (the target of its `/proc/<pid>/exe` link) with inode number `ino`.
 /// Detcore knows a process as the root it expects when its image is the

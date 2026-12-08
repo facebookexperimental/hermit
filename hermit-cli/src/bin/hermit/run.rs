@@ -2683,6 +2683,12 @@ pub struct RunOpts {
     /// for `detcore::Config::launch_namespace_mounts`.
     #[clap(skip)]
     launch_namespace_mounts: detcore_model::host_input::LaunchNamespaceMounts,
+    /// The host's binder view, read at the same point for
+    /// `detcore::Config::binder_host_view`: the strict KVM admission runs
+    /// again inside the image root, which mounts no sysfs, so it decides
+    /// the sysfs half of its check from this capture.
+    #[clap(skip)]
+    binder_host_view: Option<detcore_model::host_input::BinderHostView>,
     /// Exact original package for both verification runs: inherited from the
     /// shared-input holder, or opened once by inline verification.
     #[cfg(all(feature = "exec-stop-launcher", feature = "liteinst"))]
@@ -21800,11 +21806,19 @@ impl RunOpts {
                 detcore_model::host_input::mount_types(&mountinfo),
             );
         }
+        // The host's binder view, at the same point: the strict KVM
+        // admission runs again inside the image root, which mounts no
+        // sysfs, so it must be read here, where this namespace still
+        // sees the host's.
+        if self.binder_host_view.is_none() {
+            self.binder_host_view = Some(detcore::capture_binder_host_view());
+        }
     }
 
     pub(super) fn effective_det_config(&self) -> DetConfig {
         let mut config = self.det_opts.det_config.clone();
         config.launch_namespace_mounts = self.launch_namespace_mounts.clone();
+        config.binder_host_view = self.binder_host_view.clone();
         if !self.allow_unsupported_syscalls
             && std::env::var(FAIL_CLOSED_ENV).is_ok_and(|value| value == "1")
         {

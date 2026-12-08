@@ -1615,6 +1615,7 @@ fn record_or_replay_config_with_timer_support(
         interrupt_at: vec![],
         happens_before: None,
         launch_namespace_mounts: Default::default(),
+        binder_host_view: None,
         record_host_inputs: false,
         host_input_log: None,
         host_input_snapshots: Vec::new(),
