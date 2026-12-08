@@ -66331,6 +66331,7 @@ fn a_childs_sigchld_ends_a_sleep_beside_a_yielding_worker_under_chaos() {
 ///   sleep still lasts its full 5 s. Reading it again, the restart returned at
 ///   once (measured).
 #[test]
+#[ignore = "subject unreachable under --strict since d59c9ef0 (bead dh-4uolhq)"]
 fn a_claimed_sigchld_survives_another_signal_and_a_dropped_copy() {
     let guest = sigchld_bookkeeping_guest().to_str().unwrap().to_owned();
     // What the hook logs once it has forced its order: the send succeeded, or
@@ -78646,6 +78647,82 @@ fn a_blocking_fifo_open_waits_for_its_peer_without_holding_the_turn() {
     );
 }
 
+static FIFO_RDWR_READ_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// The guest of [`a_fifo_read_beside_its_writer_thread_returns_its_bytes`].
+fn fifo_rdwr_read_guest() -> &'static Path {
+    FIFO_RDWR_READ_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("fifo-rdwr-read");
+        fs::create_dir_all(&build_root).expect("failed to create fifo-rdwr-read directory");
+        let guest = build_root.join("fifo_rdwr_read");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(repository.join("tests/c/fifo_rdwr_read.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile fifo-rdwr-read guest");
+        assert!(
+            output.status.success(),
+            "fifo-rdwr-read guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+/// A thread's blocking read of a FIFO its process opened `O_RDWR` returns the
+/// four bytes another thread writes 100 ms later, natively and under
+/// `hermit run --strict` (https://github.com/facebookexperimental/hermit/issues/585).
+/// On Linux an `O_RDWR` open of a FIFO never waits for a peer (fs/pipe.c
+/// `fifo_open`), and the read waits on the pipe until the write fills it
+/// (`pipe_read`, `pipe_write`). Under Hermit the reader enters `read` while the
+/// writer is still stopped in `clone3`, which never runs again: the run makes
+/// no progress until a wall bound ends it. The FIFO is made in a directory
+/// private to this test. The Hermit run has a CPU-time budget for its work and
+/// a wall backstop only for a hang that burns no CPU. Ignored until #585 is
+/// fixed; the fix removes the ignore in the same change.
+#[test]
+#[ignore = "hermit#585: a thread's blocking read of a FIFO its process opened O_RDWR holds the turn, so the writer thread never runs and the run hangs until the wall backstop (https://github.com/facebookexperimental/hermit/issues/585)"]
+fn a_fifo_read_beside_its_writer_thread_returns_its_bytes() {
+    let guest = fifo_rdwr_read_guest();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let native = Command::new(guest)
+        .arg(directory.path().join("native.fifo"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run the fifo-rdwr-read guest natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), "read 4\n", "native");
+    let fifo = directory.path().join("hermit.fifo");
+    let mut command = hermit_command(&[
+        "run",
+        "--strict",
+        "--",
+        guest.to_str().expect("guest path is UTF-8"),
+        fifo.to_str().expect("FIFO path is UTF-8"),
+    ]);
+    let evidence = directory.path().join("hermit");
+    let status = kvm_cancellation::bounded_command_with_budgets(
+        &mut command,
+        &evidence,
+        Duration::from_secs(30),
+        Duration::from_secs(120),
+        "fifo-rdwr-read CPU budget",
+    );
+    let out = fs::read_to_string(evidence.join("stdout")).unwrap_or_default();
+    let err = fs::read_to_string(evidence.join("stderr")).unwrap_or_default();
+    assert!(
+        status.success(),
+        "{status:?}\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    assert_eq!(out, "read 4\n", "stderr:\n{err}");
+}
+
 /// The waiting opens of `a_blocking_fifo_open_waits_for_its_peer_without_holding_the_turn`
 /// whose number is not yet published, the exclusive open and the open beside
 /// a sleeping writer, split from it so that each test fits nextest's
@@ -79918,11 +79995,17 @@ fn assert_discard_at_send_rows_on(backend: Option<&str>, rows: &[(&str, &str, Op
 /// rejoined the run queue, and a replay of it readmits the call there, however
 /// the host times it.
 ///
-/// `signalfd-inread` is the row of the test above whose readmission is
-/// host-timed (https://github.com/rrnewton/hermit/issues/4359): the worker's
-/// backgrounded signalfd read is woken by main's signal, and the scheduler
-/// readmits it at whatever pass first finds it finished, before or after it
-/// skips global time ahead during main's sleep. A race probe makes the
+/// The guest's worker waits in FUTEX_WAIT under `--debug-futex-mode=external`
+/// (`inwait-futex`), so the wait runs in the kernel outside the schedule; main
+/// wakes it after its 100 ms sleep, and the scheduler readmits it at whatever
+/// pass first finds it finished, before or after it skips global time ahead.
+/// Until d59c9ef0 this was the signalfd read of `signalfd-inread`, whose
+/// readmission was host-timed (https://github.com/rrnewton/hermit/issues/4359);
+/// a blocking signalfd read now waits in Detcore's turns and is never
+/// readmitted, and an external futex wait is the guest-internal call that
+/// Hermit still runs outside the schedule. `signalfd-inread`'s own result
+/// stays covered: `a_signal_discarded_by_its_named_task_or_namespace_init_reaches_no_take`
+/// requires its native line under `--strict`. A race probe makes the
 /// scheduler miss a finished call at half its checks, an order host timing
 /// alone can produce (docs/RACE_PROBES.md), and each run draws its own probe
 /// seed. The recording must store its readmissions, and every replay must
@@ -79947,9 +80030,10 @@ fn a_preemption_replay_readmits_a_backgrounded_call_where_its_recording_did() {
             "--base-env=minimal",
             &epoch,
             &record_flag,
+            "--debug-futex-mode=external",
         ];
         args.extend(replay_flag.as_deref());
-        args.extend(["--", guest.as_str(), "signalfd-inread"]);
+        args.extend(["--", guest.as_str(), "inwait-futex"]);
         let output = hermit_test::hermit_output(
             &format!("hermit {args:?} under probe seed {probe_seed}"),
             hermit_command(&args)
@@ -79959,7 +80043,7 @@ fn a_preemption_replay_readmits_a_backgrounded_call_where_its_recording_did() {
                 .stdin(Stdio::null()),
         );
         assert_success(&output, &args);
-        assert_eq!(stdout(&output), "signalfd-inread: read 128 0, signal 12\n");
+        assert_eq!(stdout(&output), "inwait-futex: woken, handled 0\n");
         output
     };
     // The readmissions and time skips of a run, in order.
@@ -80197,6 +80281,13 @@ fn a_perturbed_replay_exits_with_the_desync_error_line() {
     assert!(errors[0].contains(" observed="), "{log}");
 }
 
+/// The readmission comes from the guest's FUTEX_WAIT under
+/// `--debug-futex-mode=external` (`inwait-futex`). Until d59c9ef0 it came
+/// from the signalfd read of `signalfd-inread`; a blocking signalfd read now
+/// waits in Detcore's turns and is never readmitted, so this subject became
+/// unreachable through signalfd. `signalfd-inread`'s own result stays
+/// covered: `a_signal_discarded_by_its_named_task_or_namespace_init_reaches_no_take`
+/// requires its native line under `--strict`.
 #[test]
 fn a_schedule_replay_that_leaves_its_readmissions_ends_there_strict_by_default() {
     let _guard = hermit_run_guard();
@@ -80204,9 +80295,14 @@ fn a_schedule_replay_that_leaves_its_readmissions_ends_there_strict_by_default()
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let epoch = format!("--epoch={}", detcore_model::config::CANONICAL_TEST_EPOCH);
     let run = |extra: &[&str]| {
-        let mut args = vec!["run", "--base-env=minimal", &epoch];
+        let mut args = vec![
+            "run",
+            "--base-env=minimal",
+            &epoch,
+            "--debug-futex-mode=external",
+        ];
         args.extend(extra);
-        args.extend(["--", guest.as_str(), "signalfd-inread"]);
+        args.extend(["--", guest.as_str(), "inwait-futex"]);
         let output = hermit_test::hermit_output(
             &format!("hermit {args:?}"),
             hermit_command(&args)
@@ -80288,6 +80384,14 @@ fn a_schedule_replay_that_leaves_its_readmissions_ends_there_strict_by_default()
 /// format 3 without its background starts, as main's schedule replays
 /// re-record, keeps its readmissions: followed as recorded, it succeeds with
 /// no departure, and edited the same way it is left and ends the run.
+///
+/// The readmission comes from the guest's FUTEX_WAIT under
+/// `--debug-futex-mode=external` (`inwait-futex`). Until d59c9ef0 it came
+/// from the signalfd read of `signalfd-inread`; a blocking signalfd read now
+/// waits in Detcore's turns and is never readmitted, so this subject became
+/// unreachable through signalfd. `signalfd-inread`'s own result stays
+/// covered: `a_signal_discarded_by_its_named_task_or_namespace_init_reaches_no_take`
+/// requires its native line under `--strict`.
 #[test]
 fn a_preemption_replay_that_leaves_its_readmissions_is_marked_or_ends_strict_by_default() {
     let _guard = hermit_run_guard();
@@ -80295,9 +80399,14 @@ fn a_preemption_replay_that_leaves_its_readmissions_is_marked_or_ends_strict_by_
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let epoch = format!("--epoch={}", detcore_model::config::CANONICAL_TEST_EPOCH);
     let run = |extra: &[&str]| {
-        let mut args = vec!["run", "--base-env=minimal", &epoch];
+        let mut args = vec![
+            "run",
+            "--base-env=minimal",
+            &epoch,
+            "--debug-futex-mode=external",
+        ];
         args.extend(extra);
-        args.extend(["--", guest.as_str(), "signalfd-inread"]);
+        args.extend(["--", guest.as_str(), "inwait-futex"]);
         let output = hermit_test::hermit_output(
             &format!("hermit {args:?}"),
             hermit_command(&args)
