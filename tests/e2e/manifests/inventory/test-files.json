@@ -1814,6 +1814,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/overlay_layers_two_fs.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/overlay_layers_two_fs.c is owned by hermit-cli/tests/cli.rs: run_ptrace_an_overlay_spanning_file_systems_without_xino_stops_by_name compiles this guest, which mounts an overlay whose lower and upper layers are two tmpfs instances with xino off and prints whether a lower file shows the overlay's device; the test requires the native output under unshare, and under hermit run --strict the stop by name at the mount, since Linux shows such files on anonymous devices it reuses outside any call Detcore follows. It remains a guest fixture because a generic manifest cannot assert a refusal."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/own_pid_tid.c",
       "runner": "hermit-cli/tests/record_replay.rs",
       "why": "tests/c/own_pid_tid.c is owned by hermit-cli/tests/record_replay.rs: shared_own_getters_preserve_record_replay_stream compiles this guest, checks repeated own PID/TID answers and exact shared-root output, and requires full canonical INFO and I/O record/replay parity. It is a test-owned fixture, not a separately selected manifest workload."

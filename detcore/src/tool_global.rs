@@ -8845,6 +8845,7 @@ impl GlobalState {
             );
             (reply, devices.fresh)
         };
+        crate::procfs_inode::note_mount_change();
         // A new superblock's files are not the ones the pool knew on its raw
         // device: forget those before anything numbers the new ones.
         if !fresh.is_empty() {
