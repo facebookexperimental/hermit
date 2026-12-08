@@ -691,13 +691,13 @@ impl StartOpts {
         // `hermit run`, and precedes the mounts that go into it.
         let mut plan = vec![PlannedMount::hermit(container_proc_mount())];
         plan.extend(identity_mounts);
-        plan.extend(user_mounts.into_iter().cloned().map(PlannedMount::caller));
+        plan.extend(user_mounts.into_iter().cloned().map(PlannedMount::hermit));
         plan.extend(backend_mounts.into_iter().map(PlannedMount::backend));
         plan.extend(dev_shm.map(PlannedMount::hermit));
         plan.extend(
             into_dev_shm
                 .into_iter()
-                .map(|mount| PlannedMount::caller(mount.clone().touch_target())),
+                .map(|mount| PlannedMount::hermit(mount.clone().touch_target())),
         );
         plan.extend(
             private_mqueue(self.mount.iter().map(Mount::get_target))?.map(PlannedMount::hermit),

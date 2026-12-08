@@ -30306,17 +30306,19 @@ fn guest_mount_and_user_namespaces_read_as_on_linux() {
     }
 }
 
-/// A host mount below one the caller's own mount covers is no input of the
-/// run. The outside, an `unshare -Urm` standing in for the host, mounts a
-/// tmpfs at `covered` with another at `covered/x`; the run covers `covered`
-/// with its own `--mount type=tmpfs,target=...`. While the guest waits, the
-/// outside unmounts `covered/x` and removes its directory, which detaches
-/// the guest namespace's copy of that mount (a removed mountpoint detaches
-/// its mounts in every namespace), as logind's removal of `/run/user/<uid>`
-/// at a logout does under `--mount type=tmpfs,target=/run`. The guest's
-/// next mount call follows the host's detach with a warning and the run
-/// finishes. Before the host's `covered` was left out of the guest's mount
-/// table, it was a mount the guest is shown, and the run stopped by name.
+/// A host mount below one the caller's own mount covers may vanish without
+/// stopping the run. The outside, an `unshare -Urm` standing in for the
+/// host, mounts a tmpfs at `covered` with another at `covered/x`; the run
+/// covers `covered` with its own `--mount type=tmpfs,target=...`. While the
+/// guest waits, the outside unmounts `covered/x` and removes its directory,
+/// which detaches the guest namespace's copy of that mount (a removed
+/// mountpoint detaches its mounts in every namespace), as logind's removal
+/// of `/run/user/<uid>` at a logout does under
+/// `--mount type=tmpfs,target=/run`. The host's `covered` stays in the
+/// guest's mount table under the caller's tmpfs, as Linux lists a covered
+/// mount. The vanished mount is neither shown nor an operand of the guest's
+/// next mount call, so Detcore's mount model follows the host's detach with
+/// a warning (its reconcile) and the run finishes.
 #[test]
 fn a_host_mount_below_a_callers_covering_mount_may_vanish() {
     let _guard = hermit_run_guard();
@@ -30370,18 +30372,17 @@ echo "exit=$?"
     );
 }
 
-/// The covered host mount stays out of the guest's mount table only while
-/// it is covered; a guest that removes the cover still meets the host's
-/// changes below it. The outside (an `unshare -Urm` standing in for the
-/// host) mounts a tmpfs at `covered` with another at `covered/x`; the run
-/// covers `covered` with its own tmpfs. The guest unmounts that tmpfs,
-/// exposing the host's `covered`, and waits; the outside unmounts
-/// `covered/x` and removes it; the guest then binds `covered`
-/// non-recursively, which Linux refuses while it holds a locked child and
-/// allows once it holds none. The result depends on the host's timing, so
-/// the run stops by name.
+/// A guest that removes a caller's covering tmpfs still meets the host's
+/// changes below the host mount it exposes. The outside (an `unshare -Urm`
+/// standing in for the host) mounts a tmpfs at `covered` with another at
+/// `covered/x`; the run covers `covered` with its own tmpfs. The guest
+/// unmounts that tmpfs, exposing the host's `covered`, and waits; the
+/// outside unmounts `covered/x` and removes it; the guest then binds
+/// `covered` non-recursively, which Linux refuses while it holds a locked
+/// child and allows once it holds none. The result depends on the host's
+/// timing, so the run stops by name.
 #[test]
-fn a_guest_that_uncovers_a_hidden_host_mount_still_stops_on_its_host_changes() {
+fn a_guest_that_uncovers_a_covered_host_mount_still_stops_on_its_host_changes() {
     let _guard = hermit_run_guard();
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let fixture = r#"
