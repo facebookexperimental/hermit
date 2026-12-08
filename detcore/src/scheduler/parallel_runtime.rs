@@ -5,21 +5,55 @@
 
 //! Experimental physical compute cohorts. A compute reply never grants Tool
 //! effects. All members stop before their callbacks are admitted in logical
-//! identity order. Raw arrival counters are diagnostic, not precise PMU
-//! endpoints: precise alignment and the existing RCB accounting run under the
+//! identity order. The backend keeps timer transport and precision alignment
+//! inside computation and reports only Tool-visible endpoints. Their clock
+//! samples are diagnostic here; ordinary RCB accounting still runs under the
 //! exclusive effect owner, once, in that same order.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::task::Poll;
 
+use futures::task::AtomicWaker;
 use reverie::MemoryMap;
-use tokio::sync::Notify;
 
 use super::*;
 use crate::types::DetTime;
 use crate::types::MmId;
+
+/// A coalescing wake permit for the single parallel controller. This never
+/// selects a guest: after a wake the controller rechecks scheduler custody.
+/// Keep it executor-independent, as required for shared Detcore code.
+#[derive(Debug, Default)]
+pub(super) struct ControllerWake {
+    pending: AtomicBool,
+    waiter: AtomicWaker,
+}
+
+impl ControllerWake {
+    pub(super) fn notify_one(&self) {
+        self.pending.store(true, Ordering::Release);
+        self.waiter.wake();
+    }
+
+    async fn notified(&self) {
+        futures::future::poll_fn(|cx| {
+            // Register first: a notification racing this poll either wakes
+            // this waiter or leaves a permit consumed by the following swap.
+            self.waiter.register(cx.waker());
+            if self.pending.swap(false, Ordering::Acquire) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
 
 #[derive(Debug)]
 struct Ready {
@@ -79,7 +113,7 @@ pub(crate) struct ParallelRuntime {
     parked_pollers: BTreeSet<DetTid>,
     final_clocks: BTreeMap<(DetTid, DetTid, u64), DetTime>,
     failed: Option<String>,
-    pub(super) changed: Arc<Notify>,
+    pub(super) changed: Arc<ControllerWake>,
 }
 
 impl ParallelRuntime {
@@ -95,7 +129,7 @@ impl ParallelRuntime {
             parked_pollers: BTreeSet::new(),
             final_clocks: BTreeMap::new(),
             failed: None,
-            changed: Arc::new(Notify::new()),
+            changed: Arc::new(ControllerWake::default()),
         }
     }
 
@@ -409,14 +443,13 @@ impl ParallelRuntime {
 
     fn retire_or_park_effect(&mut self, tid: DetTid) {
         self.end_spawn_burst_for(tid);
-        if let Some(wave) = &mut self.wave {
-            if let Some(member) = wave
+        if let Some(wave) = &mut self.wave
+            && let Some(member) = wave
                 .members
                 .iter_mut()
                 .find(|m| m.tid == tid && matches!(m.stage, Stage::Effect))
-            {
-                member.stage = Stage::Done;
-            }
+        {
+            member.stage = Stage::Done;
         }
         if self.serial_owner == Some(tid) {
             self.serial_owner = None;
@@ -426,7 +459,7 @@ impl ParallelRuntime {
 }
 
 enum Action {
-    Wait(Arc<Notify>),
+    Wait(Arc<ControllerWake>),
     Skipped,
     Selected(DetTid, Ivar<SchedRequest>, Ivar<SchedResponse>),
     Failed(String),
@@ -459,18 +492,16 @@ impl Scheduler {
             if let Some(error) = &runtime.failed {
                 return Action::Failed(error.clone());
             }
-            if let Some(wave) = &runtime.wave {
-                if wave.members.iter().any(|member| {
+            if let Some(wave) = &runtime.wave
+                && wave.members.iter().any(|member| {
                     !self.next_turns.contains_key(&member.tid)
                         && matches!(
                             member.stage,
                             Stage::Waiting | Stage::Computing | Stage::Arrived(_)
                         )
-                }) {
-                    return Action::Failed(
-                        "parallel-compute-member-disappeared-before-effect".into(),
-                    );
-                }
+                })
+            {
+                return Action::Failed("parallel-compute-member-disappeared-before-effect".into());
             }
             if runtime.computing() {
                 return Action::Wait(runtime.changed.clone());
@@ -484,7 +515,7 @@ impl Scheduler {
             }
             if !self.parallel_requests_quiesced(runtime) {
                 // request_put and retirement notify under the scheduler lock.
-                // Notify retains a permit if either runs before we await it;
+                // The wake retains a permit if either runs before we await it;
                 // recheck custody rather than wait forever on a retired Ivar.
                 return Action::Wait(runtime.changed.clone());
             }
@@ -569,10 +600,11 @@ impl Scheduler {
             }
             runtime.admit_effect();
             if let Some(owner) = runtime.effect_owner() {
-                if let Some(turn) = self.next_turns.get(&owner).cloned() {
-                    if !turn.req.is_empty() && self.run_queue.tentative_pop_tid(owner).is_some() {
-                        return Action::Selected(owner, turn.req, turn.resp);
-                    }
+                if let Some(turn) = self.next_turns.get(&owner).cloned()
+                    && !turn.req.is_empty()
+                    && self.run_queue.tentative_pop_tid(owner).is_some()
+                {
+                    return Action::Selected(owner, turn.req, turn.resp);
                 }
                 return Action::Wait(runtime.changed.clone());
             }
@@ -663,9 +695,44 @@ pub(super) async fn do_parallel_turn(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Context;
+
     use futures::FutureExt;
+    use futures::task::ArcWake;
 
     use super::*;
+
+    #[test]
+    fn controller_wake_wakes_a_registered_waiter_and_coalesces_early_notifications() {
+        #[derive(Default)]
+        struct WakeCount(AtomicUsize);
+        impl ArcWake for WakeCount {
+            fn wake_by_ref(this: &Arc<Self>) {
+                this.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let changed = ControllerWake::default();
+        let count = Arc::new(WakeCount::default());
+        let waker = futures::task::waker(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut waiting = Box::pin(changed.notified());
+        assert!(waiting.poll_unpin(&mut cx).is_pending());
+        changed.notify_one();
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        assert!(waiting.poll_unpin(&mut cx).is_ready());
+        drop(waiting);
+
+        changed.notify_one();
+        changed.notify_one();
+        assert!(changed.notified().now_or_never().is_some());
+        assert!(changed.notified().now_or_never().is_none());
+        // The pending poll above was dropped. A later notification must still
+        // be available to its replacement without an executor or another event.
+        changed.notify_one();
+        assert!(changed.notified().now_or_never().is_some());
+    }
 
     fn tid(value: i32) -> DetTid {
         DetTid::from_raw(value)
@@ -731,7 +798,7 @@ mod tests {
         assert!(changed.notified().now_or_never().is_none());
 
         // Publish between deciding to wait and registering the waiter. The
-        // stored Notify permit must wake that later wait without another event.
+        // stored wake permit must wake that later wait without another event.
         scheduler.request_put(&newborn, Resources::new(tid(5)), &time);
         assert!(changed.notified().now_or_never().is_some());
         assert!(matches!(
