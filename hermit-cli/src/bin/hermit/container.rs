@@ -396,79 +396,6 @@ fn installations_of(plan: &[PlannedMount]) -> Vec<Installation> {
         .collect()
 }
 
-// AUTONOMOUS-BOT-IMPLEMENTED
-// TODO-HUMAN-REVIEW(nested-containers-A4cost): review the container mount
-// table's membership rule for host mounts a caller's own mount covers.
-/// The host rows a caller's own mount (`--mount`, `--bind`;
-/// [`PlannedMount::caller`]) covers at its own mountpoint, which the guest's
-/// container mount table never shows: below each row a caller's installation
-/// created at its target, every row at that same mountpoint that no
-/// installation created (`installed`), down to, but never including, the
-/// namespace's root. `rows` are those the plan was recorded from.
-///
-/// The host's `/run` under `--mount type=tmpfs,target=/run` is the case:
-/// with the caller's tmpfs over it, no guest path reaches the host's `/run`
-/// or any mount below it until the guest unmounts that tmpfs. Hermit cannot
-/// take such host mounts out of the namespace before the guest starts: the
-/// host mounts copied into the container's mount namespace are locked to
-/// their parents, because the namespace belongs to the container's user
-/// namespace (`lock_mnt_tree`, from `copy_mnt_ns`), and a locked mount can
-/// be neither unmounted on its own, lazily or not (`can_umount`: `EINVAL`),
-/// nor moved (`do_move_mount`: `EINVAL`); measured on Linux 7.1 under
-/// `unshare -Urm` for `/run/user/<uid>` and `/run`. Not showing it is what
-/// [`IdentityGuard::discard_mounts_shadowed_by`] does for a Hermit mount a
-/// caller's mount shadows, and what the table does for every host mount
-/// outside its rule: whether the host has a mount there, and what is below
-/// it, is the host's business. The caller's mount is then shown hanging from
-/// the nearest row the table shows above the covered one, as it would in a
-/// namespace without that host mount.
-///
-/// What this decides beyond the rendering: a host mount below the covered
-/// one is then a hidden mount under a hidden parent, so a host that removes
-/// its mountpoint (logind's removal of `/run/user/<uid>` at a logout detaches
-/// the namespace's copy) is followed with a warning instead of stopping the
-/// run, unless a guest call made, named or consulted that mount (Detcore's
-/// reconcile, `MountRpc::Reconcile`).
-fn host_rows_covered_by_caller_mounts(
-    rows: &[detcore_model::container_mounts::ContainerMount],
-    plan: &[PlannedMount],
-    installations: &[Installation],
-    installed: &std::collections::BTreeSet<u64>,
-) -> std::collections::BTreeSet<u64> {
-    let by_id = rows
-        .iter()
-        .map(|row| (row.raw_mount_id, row))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let mut covered = std::collections::BTreeSet::new();
-    for (planned, installation) in plan.iter().zip(installations) {
-        if !planned.caller {
-            continue;
-        }
-        for id in &installation.ids {
-            let Some(row) = by_id.get(id) else {
-                continue;
-            };
-            // Only the row at the caller's target: a recursive bind's copies
-            // below it cover nothing of the host's.
-            if !installation.mountpoints.contains(&row.mountpoint) {
-                continue;
-            }
-            let mut below = by_id.get(&row.raw_parent_id);
-            while let Some(host) = below {
-                if host.mountpoint != row.mountpoint
-                    || installed.contains(&host.raw_mount_id)
-                    || !by_id.contains_key(&host.raw_parent_id)
-                    || !covered.insert(host.raw_mount_id)
-                {
-                    break;
-                }
-                below = by_id.get(&host.raw_parent_id);
-            }
-        }
-    }
-    covered
-}
-
 /// Whether `field` is one Detcore's mountinfo sanitizer accepts: an absolute
 /// path with no ASCII control byte or space (the kernel escapes space, tab,
 /// newline and backslash; other control bytes it leaves, and the sanitizer
@@ -773,10 +700,6 @@ pub(super) struct PlannedMount {
     /// one: it is the guest's working directory, shown as the caller's mount
     /// there is on every other backend.
     pub(super) backend: bool,
-    /// Whether it is one of the caller's own mounts (`--mount`, `--bind`),
-    /// whose cover hides the host mounts at its mountpoint from the guest's
-    /// mount table ([`host_rows_covered_by_caller_mounts`]).
-    pub(super) caller: bool,
 }
 
 impl PlannedMount {
@@ -785,16 +708,6 @@ impl PlannedMount {
         Self {
             mount,
             backend: false,
-            caller: false,
-        }
-    }
-
-    /// One of the caller's own mounts (`--mount`, `--bind`).
-    pub(super) fn caller(mount: Mount) -> Self {
-        Self {
-            mount,
-            backend: false,
-            caller: true,
         }
     }
 
@@ -803,7 +716,6 @@ impl PlannedMount {
         Self {
             mount,
             backend: true,
-            caller: false,
         }
     }
 
@@ -1086,7 +998,7 @@ impl IdentityGuard {
         &self,
         current: Vec<detcore_model::container_mounts::ContainerMount>,
     ) -> Result<Option<ContainerMountTable>, Error> {
-        let (mut rows, installed, never_shown, fresh) = match &self.plan {
+        let (mut rows, installed, backend, fresh) = match &self.plan {
             MountPlan::Unrecorded => return Ok(None),
             MountPlan::Recorded(_, _, None) => {
                 anyhow::bail!(
@@ -1102,16 +1014,7 @@ impl IdentityGuard {
                     .filter(|(planned, _)| !is_bind_mount(&planned.mount))
                     .flat_map(|(_, installation)| installation.ids.iter().copied())
                     .collect::<std::collections::BTreeSet<_>>();
-                // Never shown: a backend's own rows, and the host rows a
-                // caller's own mount covers at its mountpoint.
-                let mut never_shown = backend;
-                never_shown.extend(host_rows_covered_by_caller_mounts(
-                    rows,
-                    plan,
-                    installations,
-                    &installed,
-                ));
-                (current, installed, never_shown, fresh)
+                (current, installed, backend, fresh)
             }
             MountPlan::ImageRoot => {
                 // Every row under an image root is one the setup installed.
@@ -1170,7 +1073,7 @@ impl IdentityGuard {
             .iter()
             .filter(|row| row.is_ephemeral_host_seed() && !installed.contains(&row.raw_mount_id))
             .map(|row| row.raw_mount_id)
-            .chain(never_shown)
+            .chain(backend)
             .collect();
         let base = hermit::base_mountpoint_mount_ids();
         Ok(Some(ContainerMountTable::select(
@@ -7577,82 +7480,6 @@ mod tests {
         if !privileged {
             fs::set_permissions(host.join("sudoers.d"), fs::Permissions::from_mode(0o700)).unwrap();
         }
-    }
-
-    /// A host mount a caller's own mount covers at its mountpoint is never
-    /// shown, and the caller's mount hangs from the nearest row shown above
-    /// it: `--mount type=tmpfs,target=/run` over the host's `/run`, whose
-    /// `/run/user/<uid>` a logout removes. The host mounts below stay hidden
-    /// under a hidden parent. The same tmpfs as one of Hermit's own mounts
-    /// leaves the host's `/run` shown, as Hermit's container `/proc` leaves
-    /// the host's `/proc`; a caller's mount where the host has none covers
-    /// nothing, and one at `/` never hides the namespace's root.
-    #[test]
-    fn a_callers_mount_hides_the_host_mount_it_covers() {
-        let rows = detcore_model::container_mounts::parse_container_mounts(
-            b"1 0 0:1 / / rw - btrfs /dev/root rw\n\
-              6 1 0:5 / /proc rw - proc proc rw\n\
-              7 1 0:10 / /run rw,nosuid,nodev - tmpfs tmpfs rw\n\
-              30 7 0:30 / /run/user/1000 rw - tmpfs tmpfs rw\n\
-              31 30 0:31 / /run/user/1000/doc rw - fuse portal rw\n\
-              40 6 0:40 / /proc rw - proc proc rw\n\
-              41 7 0:41 / /run rw - tmpfs none rw\n\
-              42 1 0:42 / /opt rw - tmpfs none rw\n\
-              43 1 0:43 / / rw - tmpfs none rw\n",
-        )
-        .expect("the rows parse");
-        let installation = |id: u64, mountpoint: &[u8]| Installation {
-            ids: vec![id],
-            mountpoints: vec![mountpoint.to_vec()],
-            sources: Vec::new(),
-            backend: false,
-        };
-        let installations = vec![
-            installation(40, b"/proc"),
-            installation(41, b"/run"),
-            installation(42, b"/opt"),
-            installation(43, b"/"),
-        ];
-        let table_with = |run: PlannedMount| {
-            let plan = vec![
-                PlannedMount::hermit(container_proc_mount()),
-                run,
-                PlannedMount::caller(Mount::tmpfs("/opt")),
-                PlannedMount::caller(Mount::tmpfs("/")),
-            ];
-            let mut guard = IdentityGuard::empty();
-            guard.plan = MountPlan::Recorded(plan, installations.clone(), Some(rows.clone()));
-            guard
-                .container_mount_table_of(rows.clone())
-                .expect("a recorded plan's table")
-                .expect("a recorded plan has a table")
-        };
-        let parent_of = |table: &ContainerMountTable, id: u64| {
-            table
-                .mounts
-                .iter()
-                .find(|row| row.raw_mount_id == id)
-                .map(|row| row.raw_parent_id)
-        };
-
-        let table = table_with(PlannedMount::caller(Mount::tmpfs("/run")));
-        assert_eq!(
-            table.shown_mount_ids(),
-            std::collections::BTreeSet::from([1, 6, 40, 41, 42, 43])
-        );
-        assert_eq!(parent_of(&table, 41), Some(1));
-        assert_eq!(parent_of(&table, 40), Some(6));
-        assert_eq!(table.shown_mount_id(7), 1);
-        assert_eq!(table.shown_mount_id(30), 1);
-        assert_eq!(table.shown_mount_id(31), 1);
-
-        let table = table_with(PlannedMount::hermit(Mount::tmpfs("/run")));
-        assert_eq!(
-            table.shown_mount_ids(),
-            std::collections::BTreeSet::from([1, 6, 7, 40, 41, 42, 43])
-        );
-        assert_eq!(parent_of(&table, 41), Some(7));
-        assert_eq!(table.shown_mount_id(30), 7);
     }
 
     /// Under an image root every row is the setup's and the table shows it,
