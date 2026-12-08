@@ -50388,6 +50388,7 @@ fn run_with_post_publication_stall(stall_ms: u64, budget_ms: Option<&str>) -> (O
             stall_ms.to_string(),
         )
         .env_remove("HERMIT_FINALIZE_BUDGET_MS")
+        .env_remove("HERMIT_FINALIZE_CPU_BUDGET_MS")
         .stdin(Stdio::null());
     if let Some(budget) = budget_ms {
         command.env("HERMIT_FINALIZE_BUDGET_MS", budget);
@@ -50421,12 +50422,24 @@ fn a_teardown_stall_after_publication_completes_within_the_default_budget() {
 
 /// A child that does not exit within the finalize budget is cancelled, and the
 /// error says so and names the budget, so it cannot be mistaken for a guest
-/// killed by SIGKILL. The override bounds the wait: a 10 s stall under a
-/// 500 ms budget ends long before the stall would.
+/// killed by SIGKILL. The override bounds the wait: a 30 s stall under a
+/// 500 ms budget is cancelled while the child is still in the stall.
+///
+/// No assertion depends on how long anything took (dh-0bspvp). The stall is
+/// 60 times the budget, so the backstop fires first on any host where the
+/// parent runs at all. That it fired during the stall is read from what it
+/// observed: the error is the cancellation's, and its report shows the child
+/// still in user code ("not in exit"), sampled before the SIGKILL. The child's
+/// observation after the SIGKILL is not asserted: the post-cancel wait is the
+/// same 500 ms, so a slow kernel teardown leaves it Pending rather than
+/// Reaped. That a child exiting within its budget completes normally is
+/// checked by
+/// `a_teardown_stall_after_publication_completes_within_the_default_budget`,
+/// through the same budget code an override uses.
 #[test]
 fn a_child_that_outlives_the_finalize_budget_is_cancelled_with_the_budget_named() {
     let _lock = HERMIT_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (output, elapsed) = run_with_post_publication_stall(10_000, Some("500"));
+    let (output, _) = run_with_post_publication_stall(30_000, Some("500"));
     let stderr = stderr(&output);
     // EXIT-CLASS: hermit
     assert_eq!(output.status.code(), Some(125), "{stderr}");
@@ -50438,23 +50451,14 @@ fn a_child_that_outlives_the_finalize_budget_is_cancelled_with_the_budget_named(
         stderr.contains("this error reports a teardown stall"),
         "{stderr}"
     );
-    assert!(
-        elapsed < Duration::from_secs(8),
-        "cancellation waited for the stall instead of the budget: {elapsed:?}"
-    );
-
     // The wall backstop reports what the child's threads were doing, so a
     // stall in the kernel's teardown names its wait (dh-0bspvp). This child
-    // sleeps in user code.
+    // was still sleeping in its stall, in user code.
     assert!(
         stderr.contains("child threads before the cancellation: thread "),
         "{stderr}"
     );
     assert!(stderr.contains(" not in exit"), "{stderr}");
-
-    // Within the overridden budget, the same kind of stall completes.
-    let (output, _) = run_with_post_publication_stall(200, Some("5000"));
-    assert!(output.status.success(), "{}", self::stderr(&output));
 }
 
 /// dh-0bspvp: the inner tier of the finalize wait is CPU time, which load
