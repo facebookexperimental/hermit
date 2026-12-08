@@ -365,6 +365,7 @@ static GROUP_EXIT_SIGNAL_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_WAIT_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXEC_WITH_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_READ_SIGNAL_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static ALARM_RECEIVER_REACH_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_SPINNER_AND_NEW_THREAD_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4028,6 +4029,31 @@ fn signal_permits_per_thread_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "signal-permits-per-thread guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn open_own_exe_guest() -> &'static Path {
+    OPEN_OWN_EXE_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("open-own-exe");
+        fs::create_dir_all(&build_root).expect("failed to create the open-own-exe guest directory");
+        let guest = build_root.join("open_own_exe");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/open_own_exe.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the open-own-exe guest");
+        assert!(
+            output.status.success(),
+            "open-own-exe guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -27536,6 +27562,62 @@ fn run_kvm_a_parked_wait_leaves_nothing_to_refuse_an_exec() {
             );
         }
     }
+}
+
+/// tests/c/open_own_exe.c: open("/proc/self/exe") for reading opens the
+/// program the process runs (fs/proc/base.c `proc_exe_link`), as crun and
+/// runc open it to copy themselves before they run a container. KVM's Linux
+/// provider answered ELOOP, and `crun --version` failed under podman. Each
+/// run must print Linux's line and reach bitwise parity with INFO messages
+/// compared, on KVM and on ptrace, the reference.
+fn run_open_own_exe(backend: &str) {
+    let _guard = hermit_run_guard();
+    let guest = open_own_exe_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        backend,
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), "exe: elf=1 same=1 offset=0\n", "{backend}");
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{backend}: {verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "{backend}: no INFO messages compared: {verdict}"
+        );
+    }
+}
+
+#[test]
+fn run_kvm_open_own_exe_reads_the_running_program() {
+    if kvm_unavailable("run_kvm_open_own_exe_reads_the_running_program") {
+        eprintln!("skipping the KVM open-own-exe case: /dev/kvm is unavailable");
+        return;
+    }
+    run_open_own_exe("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_open_own_exe_reads_the_running_program() {
+    run_open_own_exe("--backend=ptrace");
 }
 
 /// A guest's `/proc/self/uid_map`, `gid_map` and `setgroups` on KVM read as

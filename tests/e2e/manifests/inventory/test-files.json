@@ -1705,6 +1705,12 @@
       "why": "tests/c/omitted_procfs_names.c is owned by hermit-cli/tests/cli.rs: the CLI tests detcore_omits_the_procfs_names_outside_the_level_on_every_backend and detcore_omits_the_procfs_names_outside_the_level_on_dbt (DBT's runs, https://github.com/rrnewton/hermit/issues/4783) run it (the first of them natively too, to show that the host has the omitted names) on ptrace, DBT, KVM and e9patch preprocessing with ptrace at --proc=standard and --proc=minimal (verified at L2; SaBRe, LiteInst and in-guest-trap are named as not yet, with their issues), on ptrace without virtualized metadata, and under record and replay. They require /proc names in no level (kallsyms, kcore, sysvipc, sys/kernel/core_pattern and others), and at minimal the standard level's names, to fail as Linux fails a missing procfs name through the calls and spellings it tries, listings to leave them out, and the level's names to stay (https://github.com/rrnewton/hermit/issues/4266). Each run's expected output names the checks it cannot make there (KVM's own /proc, the KVM backend's missing calls, record and replay, the kernel's listings without virtualized metadata). It stays a fixture because a generic manifest cannot compare one guest across backends, levels and modes."
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/open_own_exe.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/open_own_exe.c is owned by hermit-cli/tests/cli.rs: run_kvm_open_own_exe_reads_the_running_program and run_ptrace_open_own_exe_reads_the_running_program run it on the KVM and ptrace backends, where the guest opens /proc/self/exe for reading twice, as crun and runc do to copy their own program, and checks that it reads as its own ELF file, names the same file as argv[0] and opens at offset 0. It requires a run --strict --verify --verify-strict run with exact output at bitwise parity on both backends, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/openat2_refusal.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
