@@ -14106,12 +14106,30 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .refuse_unserviceable_operation(guest, sysno, Errno::ENOSYS)
                 .await;
         }
+        // A signalfd `handle_signalfd4` made physically nonblocking: a
+        // logically blocking read waits in Detcore's turns and a logically
+        // nonblocking one is made once, as `read`'s
+        // (`execute_nonblockable_fd_syscall`); one made on a physically
+        // blocking descriptor (record/replay's) is the kernel's one call.
+        let polled = guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.physically_nonblocking())
+            .unwrap_or(false);
         loop {
             let before =
                 crate::syscalls::signal::capture_signalfd_buffer(guest, &extents, usize::MAX);
-            let result = self
-                .record_or_replay_preserving_tool_errors(guest, call)
-                .await;
+            let result = match call.into() {
+                Syscall::Readv(readv) if polled => {
+                    self.execute_nonblockable_fd_syscall(guest, readv).await
+                }
+                Syscall::Preadv2(preadv2) if polled => {
+                    self.execute_nonblockable_fd_syscall(guest, preadv2).await
+                }
+                _ => {
+                    self.record_or_replay_preserving_tool_errors(guest, call)
+                        .await
+                }
+            };
             match result {
                 Ok(read) if read > 0 => {
                     let Some(kept) = self
@@ -14435,6 +14453,11 @@ impl<T: RecordOrReplay> Detcore<T> {
                 rng_output,
             )
             .await
+        } else if fd_type == FdType::Signalfd && physically_nonblocking {
+            // Where no child-exit ledger reconciles the records, a signalfd
+            // `handle_signalfd4` made physically nonblocking reads as `read`'s
+            // does: a logically blocking read waits in Detcore's turns.
+            self.execute_nonblockable_fd_syscall(guest, call).await
         } else if fd_type == FdType::Inotify {
             // As `read`: a blocking readv with nothing queued waits in
             // Detcore's turns, never in the kernel holding this thread's turn
@@ -14670,6 +14693,11 @@ impl<T: RecordOrReplay> Detcore<T> {
                 rng_output,
             )
             .await
+        } else if detfd.ty() == FdType::Signalfd && offset == -1 && detfd.physically_nonblocking() {
+            // As `readv` of such a signalfd where no child-exit ledger
+            // reconciles its records: a logically blocking read waits in
+            // Detcore's turns.
+            self.execute_nonblockable_fd_syscall(guest, call).await
         } else if detfd.ty() == FdType::Inotify && offset == -1 {
             // At the current offset (-1) an inotify descriptor reads as
             // `readv` does (`do_preadv2` calls `do_readv`), so its rename
@@ -15915,9 +15943,10 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// still recorded and replayed, with the kernel given `flags | O_NONBLOCK`
     /// in record and the recorded result returned in replay; a FIONBIO returns
     /// before `record_or_replay`, so neither phase records or applies it. Other
-    /// sockets, eventfds and inotify instances stay external in record/replay
-    /// (`handle_eventfd2` and `handle_inotify_init1` make those two physically
-    /// nonblocking only outside it). A pipe whose
+    /// sockets, eventfds, inotify instances and signalfds stay external in
+    /// record/replay (`handle_eventfd2`, `handle_inotify_init1` and
+    /// `handle_signalfd4` make those three physically nonblocking only outside
+    /// it). A pipe whose
     /// physical O_NONBLOCK came from the guest rather than from Detcore is also
     /// kept nonblocking; in record/replay the only such pipes are `pipe2` pipes,
     /// which Detcore has already made nonblocking.
@@ -15935,7 +15964,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                 FdType::Socket if internal_socket => {
                     !self.cfg.recordreplay_modes || physically_nonblocking
                 }
-                FdType::Socket | FdType::Eventfd | FdType::Inotify => !self.cfg.recordreplay_modes,
+                FdType::Socket | FdType::Eventfd | FdType::Inotify | FdType::Signalfd => {
+                    !self.cfg.recordreplay_modes
+                }
                 _ => false,
             }
     }
@@ -21083,7 +21114,27 @@ impl<T: RecordOrReplay> Detcore<T> {
             let pending = crate::syscalls::helpers::pending_real_time_among(guest, mask).await;
             crate::syscalls::helpers::act_on_pending_real_time(guest, pending, mask, 0).await;
         }
-        let signalfd = self.record_or_replay(guest, call).await? as RawFd;
+        // A new signalfd is physically nonblocking, as an eventfd is
+        // (`handle_eventfd2`), and the guest's flags stay in the model, so
+        // F_GETFL and F_SETFL keep the guest's own O_NONBLOCK
+        // (`keeps_physically_nonblocking`). A logically blocking read then
+        // waits in Detcore's turns, each attempt a nonblocking read at a
+        // deterministic point (`execute_nonblockable_fd_syscall`'s
+        // nonblockize-and-retry), instead of in the kernel outside the
+        // schedule, where the moment the kernel queued the signal (a child's
+        // physical exit, on the host's timing) decided at which turn the
+        // reader came back: conmon's SIGCHLD signalfd read rejoined the
+        // schedule one turn later in some runs of an identical invocation. A
+        // call on an existing signalfd (`ufd` not -1) changes only its mask,
+        // and record/replay keeps its blocking descriptors, as for an eventfd.
+        let internally_nonblocking =
+            call.fd() == -1 && self.cfg.use_nonblocking_sockets() && !self.cfg.recordreplay_modes;
+        let injected = if internally_nonblocking {
+            call.with_flags(call.flags() | syscalls::SfdFlags::SFD_NONBLOCK)
+        } else {
+            call
+        };
+        let signalfd = self.record_or_replay(guest, injected).await? as RawFd;
         // A real-time timer expiration this descriptor, or a copy a fork
         // inherits, could read is never kept pending
         // (`Scheduler::real_time_expiration_fate`), a `SIGEV_THREAD_ID`
@@ -21144,6 +21195,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                 self.add_fd(guest, signalfd, creation_flags, FdType::Signalfd)
                     .await?;
             }
+        }
+        if internally_nonblocking {
+            self.maybe_set_nonblocking_fd(guest, signalfd);
         }
         // Its fdinfo's `sigmask:`, which no call reads back: the mask this
         // call set, which Linux keeps without SIGKILL and SIGSTOP
@@ -24994,6 +25048,42 @@ mod test {
                     assert_eq!(
                         tool.keeps_physically_nonblocking(
                             crate::fd::FdType::Inotify,
+                            false,
+                            physically_nonblocking,
+                            false
+                        ),
+                        sequentialize_threads && !recordreplay_modes,
+                        "sequentialize_threads {sequentialize_threads}, record/replay \
+                         {recordreplay_modes}, physically nonblocking {physically_nonblocking}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A signalfd stays physically nonblocking through the guest's F_SETFL and
+    /// FIONBIO wherever `handle_signalfd4` made it so at creation, as an
+    /// eventfd or an inotify instance does: with sequentialized threads,
+    /// outside record and replay. A guest that clears O_NONBLOCK on it then
+    /// still reads it in Detcore's turns rather than in the kernel outside the
+    /// schedule. Elsewhere the guest's request reaches the kernel.
+    #[test]
+    fn signalfds_stay_physically_nonblocking_where_detcore_waits() {
+        for sequentialize_threads in [false, true] {
+            for recordreplay_modes in [false, true] {
+                let tool = crate::Detcore {
+                    detpid: crate::types::DetPid::from_raw(3),
+                    cfg: crate::Config {
+                        sequentialize_threads,
+                        recordreplay_modes,
+                        ..Default::default()
+                    },
+                    record_or_replay: crate::record_or_replay::NoopTool,
+                };
+                for physically_nonblocking in [false, true] {
+                    assert_eq!(
+                        tool.keeps_physically_nonblocking(
+                            crate::fd::FdType::Signalfd,
                             false,
                             physically_nonblocking,
                             false
