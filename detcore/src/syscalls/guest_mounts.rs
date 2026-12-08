@@ -1394,16 +1394,19 @@ impl<T: RecordOrReplay> Detcore<T> {
     }
 
     /// The model's rendering of `/proc/<task>/mountinfo` (or `mounts`), when
-    /// the task's mount namespace is modeled (step H).
+    /// the task's mount namespace is modeled (step H): `Ok(None)` when it is
+    /// not, `Err(reason)` when the model holds it but cannot place the
+    /// task's root (a refusal by name).
     pub(crate) async fn modeled_mount_table<G: Guest<Self>>(
         &self,
         guest: &mut G,
         task: detcore_model::pid::DetTid,
         mounts: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>, String> {
         match crate::tool_global::guest_mounts(guest, MountRpc::Render { task, mounts }).await {
-            MountReply::Rendered(bytes) => bytes,
-            _ => None,
+            MountReply::Rendered(bytes) => Ok(bytes),
+            MountReply::Refuse { reason, .. } => Err(reason),
+            _ => Ok(None),
         }
     }
 }

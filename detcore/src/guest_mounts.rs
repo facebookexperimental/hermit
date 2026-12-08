@@ -1025,7 +1025,14 @@ impl GuestMountState {
                 devices,
                 presentation,
             ),
-            MountRpc::Render { task, mounts } => MountReply::Rendered(self.render(task, mounts)),
+            MountRpc::Render { task, mounts } => match self.render(task, mounts) {
+                Ok(bytes) => MountReply::Rendered(bytes),
+                Err(reason) => MountReply::Refuse {
+                    errno: libc::EPERM,
+                    reason,
+                    unsupported: true,
+                },
+            },
             MountRpc::ReserveOverlayTempNames { count, taken } => MountReply::OverlayTempNames {
                 numbers: self.draw_overlay_temp_names(count, &taken),
             },
@@ -1968,14 +1975,36 @@ impl GuestMountState {
     /// `/proc/<task>/mountinfo` or `mounts`, rendered by the model for the
     /// task's namespace and root, presented: the guest's mount numbers and
     /// devices in place of the model's, without the mounts it is never
-    /// shown, and the run's peer-group numbers (`peer_numbers`).
-    fn render(&mut self, task: DetTid, mounts: bool) -> Option<Vec<u8>> {
-        let ns = self.ns_of(task)?;
-        let viewer_root = nsm::PathInNs {
-            mount: self.model.namespace_root(ns)?,
-            below_root: Vec::new(),
+    /// shown, and the run's peer-group numbers (`peer_numbers`). `task` is
+    /// the task the file names, whoever reads it: `mounts_open_common`
+    /// (fs/proc_namespace.c) takes that task's namespace and root
+    /// (`get_fs_root`), and `show_mountinfo` writes each mount point from
+    /// that root and skips the mounts outside it (`seq_path_root`). `Ok(None)`
+    /// when the model does not hold the namespace; `Err` (a refusal by name)
+    /// when it does but cannot place the task's root, since a rendering from
+    /// any other root would not be Linux's.
+    fn render(&mut self, task: DetTid, mounts: bool) -> Result<Option<Vec<u8>>, String> {
+        let Some(ns) = self.ns_of(task) else {
+            return Ok(None);
         };
-        self.render_numbered(ns, &viewer_root, mounts)
+        let Some(namespace_root) = self.model.namespace_root(ns) else {
+            return Ok(None);
+        };
+        if !self.root_placed(task, ns) {
+            return Err(
+                "the task changed its root with chroot to a place the mount model does not \
+                 hold, so its mount table cannot be shown from its root"
+                    .to_owned(),
+            );
+        }
+        let viewer_root = match self.moved_root(task, ns) {
+            Some(root) => root.clone(),
+            None => nsm::PathInNs {
+                mount: namespace_root,
+                below_root: Vec::new(),
+            },
+        };
+        Ok(self.render_numbered(ns, &viewer_root, mounts))
     }
 
     /// Number the peer groups of the namespace `task` was just seeded in, in
@@ -2346,7 +2375,13 @@ mod tests {
             ),
             MountReply::Seeded
         );
-        let text = String::from_utf8(state.render(task, false).expect("rendered")).unwrap();
+        let text = String::from_utf8(
+            state
+                .render(task, false)
+                .expect("placed")
+                .expect("rendered"),
+        )
+        .unwrap();
         let shown = text
             .lines()
             .find(|line| line.contains(" /shown "))
@@ -2386,7 +2421,13 @@ mod tests {
             state.handle(task, rpc, &mut pool, &mut devs, &view, &presentation)
         };
         let row = |state: &mut GuestMountState, task: DetTid, point: &str| -> String {
-            let text = String::from_utf8(state.render(task, false).expect("rendered")).unwrap();
+            let text = String::from_utf8(
+                state
+                    .render(task, false)
+                    .expect("placed")
+                    .expect("rendered"),
+            )
+            .unwrap();
             text.lines()
                 .find(|line| line.split(' ').nth(4) == Some(point))
                 .unwrap_or_else(|| panic!("no row at {point}:\n{text}"))
@@ -2632,7 +2673,13 @@ mod tests {
             } => assert!(summary.contains("created 1 shown"), "{summary}"),
             other => panic!("expected a commit, got {other:?}"),
         }
-        let text = String::from_utf8(state.render(task, false).expect("rendered")).unwrap();
+        let text = String::from_utf8(
+            state
+                .render(task, false)
+                .expect("placed")
+                .expect("rendered"),
+        )
+        .unwrap();
         assert!(text.contains(" /mnt/sys "), "{text}");
         assert!(!text.contains("security"), "{text}");
     }
@@ -2756,6 +2803,116 @@ mod tests {
                 ..
             } => {}
             other => panic!("expected a refusal by name, got {other:?}"),
+        }
+    }
+
+    /// `/proc/<task>/mountinfo` is shown from the root of the task it names,
+    /// as `show_mountinfo` writes it (`seq_path_root`, fs/proc_namespace.c):
+    /// only the mounts under that root, at paths relative to it, whoever
+    /// reads the file; a task whose root the model cannot place is refused
+    /// by name, never shown the namespace from another root.
+    #[test]
+    fn mountinfo_is_shown_from_the_named_tasks_root() {
+        let view = shown_view(&[10, 13, 14]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let (jailed, other) = (DetTid::from_raw(3), DetTid::from_raw(5));
+        let mut state = GuestMountState::default();
+        let handle = |state: &mut GuestMountState, sender: DetTid, rpc: MountRpc| {
+            state.handle(
+                sender,
+                rpc,
+                &mut Pool(0),
+                &mut Devs(0),
+                &view,
+                &presentation,
+            )
+        };
+        let seed = KernelTable {
+            ns_id: 77,
+            mounts: vec![
+                km(100, 99, 10, "/", 1),
+                km(103, 100, 13, "/data", 4),
+                km(104, 103, 14, "/data/x", 5),
+            ],
+        };
+        assert_eq!(
+            handle(
+                &mut state,
+                jailed,
+                MountRpc::Seed {
+                    table: seed,
+                    now: (0, 0)
+                }
+            ),
+            MountReply::Seeded
+        );
+        let jail = WireFact {
+            kernel_mount_id: 103,
+            path: b"/".to_vec(),
+            file_type: WireFileType::Directory,
+            is_mount_root: true,
+            final_is_symlink: false,
+        };
+        assert_eq!(
+            handle(&mut state, jailed, MountRpc::Chroot { root: Some(jail) }),
+            MountReply::Seeded
+        );
+        let points = |reply: MountReply| -> Vec<String> {
+            let MountReply::Rendered(Some(text)) = reply else {
+                panic!("not rendered: {reply:?}");
+            };
+            String::from_utf8(text)
+                .unwrap()
+                .lines()
+                .map(|line| line.split(' ').nth(4).unwrap().to_owned())
+                .collect()
+        };
+        let render = |task: DetTid| MountRpc::Render {
+            task,
+            mounts: false,
+        };
+        // The jailed task's own reading, and another task's reading of it.
+        for sender in [jailed, other] {
+            assert_eq!(
+                points(handle(&mut state, sender, render(jailed))),
+                ["/", "/x"]
+            );
+        }
+        // The other task's own root is the namespace's.
+        assert_eq!(
+            points(handle(&mut state, jailed, render(other))),
+            ["/", "/data", "/data/x"]
+        );
+        // `mounts` follows the same root.
+        let MountReply::Rendered(Some(listing)) = handle(
+            &mut state,
+            other,
+            MountRpc::Render {
+                task: jailed,
+                mounts: true,
+            },
+        ) else {
+            panic!("not rendered");
+        };
+        let listed: Vec<String> = String::from_utf8(listing)
+            .unwrap()
+            .lines()
+            .map(|line| line.split(' ').nth(1).unwrap().to_owned())
+            .collect();
+        assert_eq!(listed, ["/", "/x"]);
+        // A root the model cannot place: a refusal by name.
+        let unplaced = DetTid::from_raw(7);
+        assert_eq!(
+            handle(&mut state, unplaced, MountRpc::Chroot { root: None }),
+            MountReply::Seeded
+        );
+        match handle(&mut state, other, render(unplaced)) {
+            MountReply::Refuse {
+                errno: libc::EPERM,
+                unsupported: true,
+                ..
+            } => {}
+            reply => panic!("expected a refusal by name, got {reply:?}"),
         }
     }
 
