@@ -570,6 +570,45 @@ pub enum MountRpc {
         /// The outcome.
         outcome: Result<(), String>,
     },
+    /// Appended last, so the earlier variants keep their wire tags. The
+    /// sender is about to make a cgroup namespace (an unshare or clone with
+    /// CLONE_NEWCGROUP) from the cgroup it is in, `path` as its
+    /// `/proc/self/cgroup` names it: the new namespace is rooted there
+    /// (`copy_cgroup_ns`). Handled by Detcore's record of namespaces
+    /// (`OtherNamespaces::prepare_cgroup_root`), which both the reading and
+    /// the rendering of cgroup mounts consult ([`ReaderCgroupRoots`]).
+    PrepareCgroupRoot {
+        /// The sender's cgroup, from its own cgroup namespace's root.
+        path: Vec<u8>,
+    },
+}
+
+/// The cgroup-namespace roots of the task a guest-mount request comes from,
+/// from Detcore's record of namespaces (`OtherNamespaces::cgroup_root_of`),
+/// as paths from the container's cgroup namespace root (empty for that
+/// root). Linux names a cgroup mount's root from the reader's cgroup
+/// namespace root (`cgroup_show_path`), in a `statmount` reading and in
+/// `mountinfo` alike, so the model holds cgroup roots from the container's
+/// root, reads them from the reader's and renders them for the reader's.
+/// `None`: a namespace whose root Detcore did not learn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReaderCgroupRoots {
+    /// The root of the namespace the task lives in.
+    pub(crate) current: Option<Vec<u8>>,
+    /// The root of the namespace it is about to make, if it prepared one
+    /// (`MountRpc::PrepareCgroupRoot`): an unshare with CLONE_NEWCGROUP reads
+    /// its table back from there.
+    pub(crate) pending: Option<Vec<u8>>,
+}
+
+impl Default for ReaderCgroupRoots {
+    /// A task of the container's own cgroup namespace.
+    fn default() -> Self {
+        Self {
+            current: Some(Vec::new()),
+            pending: None,
+        }
+    }
 }
 
 /// A directory as the performer identified it with `statx`: its device
@@ -1019,6 +1058,9 @@ pub(crate) struct GuestMountState {
     /// The host mounts the host detached that the model followed as host
     /// input, for the run's summary (`RunSummary::host_mounts_followed`).
     followed: Vec<detcore_model::summary::FollowedHostMount>,
+    /// The cgroup-namespace roots of the task whose request is being
+    /// handled ([`ReaderCgroupRoots`]), set before each request.
+    reader_cgroup: ReaderCgroupRoots,
     /// The static view's mount-point prefix rewrites
     /// (`StaticView::mountpoint_rewrites`), kept from the first seed.
     mountpoint_rewrites: Vec<(Vec<u8>, Vec<u8>)>,
@@ -1223,6 +1265,11 @@ impl GuestMountState {
     }
 
     /// Answer one request from the guest half.
+    /// The cgroup-namespace roots of the task whose request comes next.
+    pub(crate) fn set_reader_cgroup(&mut self, roots: ReaderCgroupRoots) {
+        self.reader_cgroup = roots;
+    }
+
     pub(crate) fn handle(
         &mut self,
         task: DetTid,
@@ -1242,6 +1289,13 @@ impl GuestMountState {
                 self.prepare(task, kernel_ns)
             }
             MountRpc::Seed { table, now } => {
+                let table = match Self::cgroup_roots_from_reader(
+                    self.reader_cgroup.current.as_deref(),
+                    &table,
+                ) {
+                    Ok(table) => table.into_owned(),
+                    Err(detail) => return MountReply::Diverged { detail },
+                };
                 match self.seed(&table, now, numbering, devices, view) {
                     Ok(()) => {
                         self.number_seeded_peer_groups(task);
@@ -1282,6 +1336,8 @@ impl GuestMountState {
                 self.chroot(task, root.as_ref());
                 MountReply::Seeded
             }
+            // Detcore's record of namespaces takes it (`tool_global`).
+            MountRpc::PrepareCgroupRoot { .. } => MountReply::Seeded,
             MountRpc::TrackOverlay {
                 kernel_mount_id,
                 work,
@@ -1975,7 +2031,12 @@ impl GuestMountState {
             Ok(table) => table,
             Err(detail) => return MountReply::Diverged { detail },
         };
-        let table = &*table;
+        let table =
+            match Self::cgroup_roots_from_reader(self.reader_cgroup.current.as_deref(), &table) {
+                Ok(normalized) => normalized.into_owned(),
+                Err(detail) => return MountReply::Diverged { detail },
+            };
+        let table = &table;
         if self.ns_by_kernel.get(&table.ns_id) != Some(&ns) {
             return MountReply::Diverged {
                 detail: "the reading is of another mount namespace than the caller's".to_owned(),
@@ -2314,6 +2375,36 @@ impl GuestMountState {
         let parents = host_detach_parents(&self.model, &detached);
         self.host_changed.extend(parents);
         Ok(())
+    }
+
+    /// `table` with every cgroup mount's root restated from the container's
+    /// cgroup namespace root, the form the model holds (`cgroup_from_reader`):
+    /// Linux names a cgroup mount's root from the reading task's cgroup
+    /// namespace root (`cgroup_show_path`), here `reader`. A reading with a
+    /// cgroup mount by a task whose namespace root Detcore did not learn
+    /// (`None`) stops the run by name: the model cannot place that root.
+    fn cgroup_roots_from_reader<'t>(
+        reader: Option<&[u8]>,
+        table: &'t KernelTable,
+    ) -> Result<std::borrow::Cow<'t, KernelTable>, String> {
+        if !table.mounts.iter().any(|m| is_cgroup_fs(&m.fs_type)) {
+            return Ok(std::borrow::Cow::Borrowed(table));
+        }
+        let Some(reader) = reader else {
+            return Err(
+                "a task whose cgroup namespace root Detcore did not learn read a cgroup mount, \
+                 whose root Linux names from that namespace's root"
+                    .to_owned(),
+            );
+        };
+        if reader.is_empty() {
+            return Ok(std::borrow::Cow::Borrowed(table));
+        }
+        let mut table = table.clone();
+        for row in table.mounts.iter_mut().filter(|m| is_cgroup_fs(&m.fs_type)) {
+            row.root = cgroup_from_reader(reader, &row.root);
+        }
+        Ok(std::borrow::Cow::Owned(table))
     }
 
     /// Roots the host renamed, outside the guest's calls, on mounts the model
@@ -2860,6 +2951,25 @@ impl GuestMountState {
                 unsupported: true,
             };
         }
+        // An unshare that makes a cgroup namespace reads its table back from
+        // the new namespace's root, which the caller prepared
+        // (`MountRpc::PrepareCgroupRoot`); every other reading is from the
+        // caller's own (a clone's child table is read by the caller).
+        let reader_cgroup = match op {
+            MountOp::UnshareMountNs { flags } if flags & libc::CLONE_NEWCGROUP as u64 != 0 => {
+                self.reader_cgroup.pending.clone()
+            }
+            _ => self.reader_cgroup.current.clone(),
+        };
+        let outcome = match Self::cgroup_roots_from_reader(reader_cgroup.as_deref(), &outcome.table)
+        {
+            Ok(std::borrow::Cow::Borrowed(_)) => outcome,
+            Ok(std::borrow::Cow::Owned(table)) => Outcome {
+                result: outcome.result,
+                table,
+            },
+            Err(detail) => return diverged(detail),
+        };
         let outcome = match self.rebased_on_namespace_root(task, ns, &outcome.table) {
             Ok(std::borrow::Cow::Borrowed(_)) => outcome,
             Ok(std::borrow::Cow::Owned(table)) => Outcome {
@@ -3281,6 +3391,24 @@ impl GuestMountState {
                 below_root: Vec::new(),
             },
         };
+        // Linux names a cgroup mount's root from the reader's cgroup
+        // namespace root (`cgroup_show_path`); a reader whose root Detcore
+        // did not learn cannot be shown one.
+        if self.reader_cgroup.current.is_none()
+            && self.model.mounts_in(ns).into_iter().any(|m| {
+                self.presented.contains_key(&m.id)
+                    && self
+                        .model
+                        .superblock(m.sb)
+                        .is_some_and(|sb| is_cgroup_fs(&sb.facts.fs_type))
+            })
+        {
+            return Err(
+                "the reader's cgroup namespace root is not known to Detcore, and Linux names a \
+                 cgroup mount's root from it"
+                    .to_owned(),
+            );
+        }
         Ok(self.render_numbered(ns, &viewer_root, mounts))
     }
 
@@ -3379,7 +3507,25 @@ impl GuestMountState {
             let root = parts.next()?;
             let point = parts.next()?;
             let tail = parts.next()?;
-            out.extend_from_slice(root);
+            // A cgroup mount's root, which the model holds from the
+            // container's cgroup namespace root, as the reader's namespace
+            // names it (`cgroup_show_path`).
+            let cgroup_root = self
+                .model
+                .mount(id)
+                .filter(|m| {
+                    self.model
+                        .superblock(m.sb)
+                        .is_some_and(|sb| is_cgroup_fs(&sb.facts.fs_type))
+                })
+                .and_then(|m| {
+                    let reader = self.reader_cgroup.current.as_deref()?;
+                    Some(mountinfo_escape(&cgroup_for_reader(reader, &m.root)))
+                });
+            match &cgroup_root {
+                Some(shown) => out.extend_from_slice(shown),
+                None => out.extend_from_slice(root),
+            }
             out.push(b' ');
             out.extend_from_slice(&self.presented_mount_point(point));
             out.push(b' ');
@@ -3466,6 +3612,83 @@ fn host_detach_parents(model: &nsm::Model, detached: &[nsm::MountId]) -> Vec<nsm
         .filter(|(id, parent)| parent != id && !gone.contains(parent))
         .map(|(_, parent)| parent)
         .collect()
+}
+
+/// Whether a mount of filesystem type `fs_type` names its root from the
+/// reader's cgroup namespace root (`cgroup_show_path`).
+fn is_cgroup_fs(fs_type: &[u8]) -> bool {
+    fs_type == b"cgroup2" || fs_type == b"cgroup"
+}
+
+/// The components of a cgroup path, `..` resolved lexically and kept where
+/// it climbs above the start (a namespace rooted below a mount's root names
+/// that root with leading `/..`).
+fn cgroup_components(path: &[u8]) -> Vec<&[u8]> {
+    let mut out: Vec<&[u8]> = Vec::new();
+    for part in path.split(|b| *b == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." if out.last().is_some_and(|last| *last != b"..") => {
+                out.pop();
+            }
+            _ => out.push(part),
+        }
+    }
+    out
+}
+
+fn cgroup_path(components: &[&[u8]]) -> Vec<u8> {
+    if components.is_empty() {
+        return b"/".to_vec();
+    }
+    let mut out = Vec::new();
+    for part in components {
+        out.push(b'/');
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+/// A cgroup mount's root `root`, as Linux names it to a reader whose cgroup
+/// namespace is rooted at `reader` (a path from the container's cgroup
+/// namespace root), restated from the container's root.
+fn cgroup_from_reader(reader: &[u8], root: &[u8]) -> Vec<u8> {
+    let mut joined = reader.to_vec();
+    joined.push(b'/');
+    joined.extend_from_slice(root);
+    cgroup_path(&cgroup_components(&joined))
+}
+
+/// The inverse of [`cgroup_from_reader`]: `root` (from the container's cgroup
+/// namespace root) as a reader rooted at `reader` names it, as
+/// `kernfs_path_from_node` writes it: `/..` for each level from `reader` up
+/// to their common ancestor, then the rest of `root`; `/` for the same place.
+fn cgroup_for_reader(reader: &[u8], root: &[u8]) -> Vec<u8> {
+    let reader = cgroup_components(reader);
+    let root = cgroup_components(root);
+    let common = reader
+        .iter()
+        .zip(root.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut out: Vec<&[u8]> = vec![b".."; reader.len() - common];
+    out.extend_from_slice(&root[common..]);
+    cgroup_path(&out)
+}
+
+/// `bytes` escaped as `show_mountinfo` escapes a path (`seq_escape` of
+/// space, tab, newline and backslash, in octal).
+fn mountinfo_escape(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for byte in bytes {
+        match byte {
+            b' ' | b'\t' | b'\n' | b'\\' => {
+                out.extend_from_slice(format!("\\{byte:03o}").as_bytes())
+            }
+            _ => out.push(*byte),
+        }
+    }
+    out
 }
 
 fn nsm_join(base: &[u8], rel: &[u8]) -> Vec<u8> {
@@ -4119,6 +4342,150 @@ mod tests {
         ) {
             MountReply::Diverged { detail } => assert!(detail.contains("shown"), "{detail}"),
             other => panic!("not stopped: {other:?}"),
+        }
+    }
+
+    /// unshare(CLONE_NEWCGROUP|CLONE_NEWNS) in one call (the presentation
+    /// subagent's finding): Linux names a cgroup mount's root from the
+    /// reader's cgroup namespace root (`cgroup_show_path`), so the copy of a
+    /// cgroup2 mount rooted at `/`, read back by a caller whose new
+    /// namespace is rooted at `/sub`, shows `/..`. The model holds roots from
+    /// the container's namespace root: the commit restates the reading from
+    /// the caller's prepared root, and the rendering names the root for each
+    /// reader. A reader whose namespace root Detcore did not learn stops the
+    /// run by name when it reads a cgroup mount, and is refused a rendering.
+    #[test]
+    fn a_cgroup_mount_root_is_named_from_the_readers_cgroup_namespace() {
+        let mut view = shown_view(&[10]);
+        view.shown.as_mut().expect("shown rows").insert(
+            11,
+            ShownRow {
+                root: b"/".to_vec(),
+                fstype: b"cgroup2".to_vec(),
+                source: b"none".to_vec(),
+                super_options: b"rw".to_vec(),
+            },
+        );
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let task = DetTid::from_raw(3);
+        let cgroup = |m: KernelMount| KernelMount {
+            fs_type: b"cgroup2".to_vec(),
+            ..m
+        };
+        let seed = KernelTable {
+            ns_id: 77,
+            mounts: vec![km(100, 99, 10, "/", 1), cgroup(km(101, 100, 11, "/c", 2))],
+        };
+        let mut state = GuestMountState::default();
+        let handle = |state: &mut GuestMountState, rpc: MountRpc| {
+            state.handle(task, rpc, &mut Pool(0), &mut Devs(0), &view, &presentation)
+        };
+        assert_eq!(
+            handle(
+                &mut state,
+                MountRpc::Seed {
+                    table: seed,
+                    now: (0, 0),
+                }
+            ),
+            MountReply::Seeded
+        );
+        handle(
+            &mut state,
+            MountRpc::Prepare {
+                kernel_ns: 77,
+                cap_sys_admin: true,
+            },
+        );
+        // The caller moved into /sub and prepared its new namespace's root.
+        state.set_reader_cgroup(ReaderCgroupRoots {
+            current: Some(Vec::new()),
+            pending: Some(b"/sub".to_vec()),
+        });
+        let mut copy = cgroup(km(201, 200, 21, "/c", 2));
+        copy.root = b"/..".to_vec();
+        let reply = handle(
+            &mut state,
+            MountRpc::Commit {
+                op: MountOp::UnshareMountNs {
+                    flags: (libc::CLONE_NEWNS | libc::CLONE_NEWCGROUP) as u64,
+                },
+                facts: Vec::new(),
+                outcome: Outcome {
+                    result: Ok(0),
+                    table: KernelTable {
+                        ns_id: 88,
+                        mounts: vec![km(200, 199, 20, "/", 1), copy],
+                    },
+                },
+                now: (0, 0),
+            },
+        );
+        assert!(
+            matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+            "{reply:?}"
+        );
+        let cgroup_row = |state: &mut GuestMountState, reader: Option<&[u8]>| {
+            state.set_reader_cgroup(ReaderCgroupRoots {
+                current: reader.map(<[u8]>::to_vec),
+                pending: None,
+            });
+            state.render(task, false)
+        };
+        // From the caller's new namespace, rooted at /sub: `/..`.
+        let text = String::from_utf8(
+            cgroup_row(&mut state, Some(b"/sub"))
+                .expect("rendered")
+                .expect("a namespace"),
+        )
+        .unwrap();
+        let row = text
+            .lines()
+            .find(|line| line.contains(" /c "))
+            .unwrap_or_else(|| panic!("no cgroup row:\n{text}"));
+        assert!(row.contains(" /.. /c "), "{row}");
+        // From the container's own namespace: `/`.
+        let text = String::from_utf8(
+            cgroup_row(&mut state, Some(b""))
+                .expect("rendered")
+                .expect("a namespace"),
+        )
+        .unwrap();
+        assert!(text.contains(" / /c "), "{text}");
+        // A reader whose namespace root Detcore did not learn: refused.
+        assert!(cgroup_row(&mut state, None).is_err());
+        match handle(
+            &mut state,
+            MountRpc::Reconcile {
+                table: KernelTable {
+                    ns_id: 88,
+                    mounts: vec![km(200, 199, 20, "/", 1), cgroup(km(201, 200, 21, "/c", 2))],
+                },
+                operands: Vec::new(),
+            },
+        ) {
+            MountReply::Diverged { detail } => {
+                assert!(detail.contains("cgroup namespace root"), "{detail}")
+            }
+            other => panic!("not stopped: {other:?}"),
+        }
+    }
+
+    /// The cgroup paths Linux names from a reader's namespace root, and back
+    /// (`kernfs_path_from_node`): a root above the reader's is named with
+    /// leading `/..`, which is kept above the container's root too.
+    #[test]
+    fn cgroup_roots_restate_between_readers() {
+        let cases: [(&[u8], &[u8], &[u8]); 5] = [
+            (b"", b"/", b"/"),
+            (b"/sub", b"/", b"/.."),
+            (b"/sub", b"/sub/x", b"/x"),
+            (b"/a/b", b"/a/c", b"/../c"),
+            (b"/sub", b"/../../h", b"/../../../h"),
+        ];
+        for (reader, container, shown) in cases {
+            assert_eq!(cgroup_for_reader(reader, container), shown.to_vec());
+            assert_eq!(cgroup_from_reader(reader, shown), container.to_vec());
         }
     }
 

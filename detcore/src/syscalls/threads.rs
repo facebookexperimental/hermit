@@ -2550,6 +2550,12 @@ impl<T: RecordOrReplay> Detcore<T> {
             let sysno = Syscall::from(clone_family).number();
             self.require_cap_sys_admin(guest, sysno).await?;
         }
+        // A new cgroup namespace is rooted at the caller's cgroup: the record
+        // of namespaces takes it before the clone, for the child's namespace
+        // (the guest-mount model reads and renders cgroup mounts from it).
+        if flags.contains(CloneFlags::CLONE_NEWCGROUP) {
+            Box::pin(self.prepare_cgroup_root(guest)).await;
+        }
         let ctid = child_tid_clear_address(flags, child_tid);
         // Without sequentialized threads a sibling can run while this call
         // does, and rewrite the clone's arguments after they are read here or
