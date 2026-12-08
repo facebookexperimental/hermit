@@ -9754,21 +9754,6 @@ impl<T: RecordOrReplay> Detcore<T> {
             (Ok(first), Err(_)) => Some(first..=RawFd::MAX),
             _ => None,
         };
-        if !cloexec {
-            if let Some(refusal) = self
-                .refuse_close_of_waited_listener(guest, Sysno::close_range, first..=last)
-                .await
-            {
-                return refusal;
-            }
-            if let Some(range) = range.clone()
-                && let Some(refusal) = self
-                    .refuse_flock_close(guest, Sysno::close_range, range)
-                    .await
-            {
-                return refusal;
-            }
-        }
         // A table another task shares is split first, by the kernel's own
         // `unshare(CLONE_FILES)` (`unshare_fd`, the `dup_fd` Linux's
         // close_range also makes first), and Detcore's record with it
@@ -9783,6 +9768,27 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .lock()
                 .unwrap()
                 .may_be_shared();
+        // The close refusals concern closes in the caller's own table. A
+        // close in a copy of a shared table drops no reference the shared
+        // table keeps: a blocking accept that waits on a listener there goes
+        // on waiting, and a locked description keeps the shared table's
+        // reference, as on Linux. Made before the split, so a refused call
+        // changes nothing.
+        if !cloexec && !copies {
+            if let Some(refusal) = self
+                .refuse_close_of_waited_listener(guest, Sysno::close_range, first..=last)
+                .await
+            {
+                return refusal;
+            }
+            if let Some(range) = range.clone()
+                && let Some(refusal) = self
+                    .refuse_flock_close(guest, Sysno::close_range, range)
+                    .await
+            {
+                return refusal;
+            }
+        }
         let mut copied = false;
         let call = if copies {
             let split = Syscall::from_raw(

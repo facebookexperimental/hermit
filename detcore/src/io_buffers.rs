@@ -1352,6 +1352,23 @@ mod event_tests {
         /// What this fake scheduler answers to `GlobalRequest::UnshareTaskCheck`:
         /// whether another thread of the caller's process is live.
         other_live_thread: bool,
+        /// The effective capability set this fake kernel's `capget` reports
+        /// for the caller; `None` where no capget is expected.
+        effective_capabilities: Option<u64>,
+        /// What this fake kernel answers an injected `unshare` with instead
+        /// of 0 ([`Self::unshare_injections`]), as a Linux provider that does
+        /// not implement it answers `ENOSYS`.
+        unshare_errno: Option<Errno>,
+        /// Enabled by a close_range row that is performed: the arguments of
+        /// each injected `close_range`, which this fake kernel answers with 0.
+        close_range_injections: Option<Vec<(usize, usize, usize)>>,
+        /// What this fake ledger answers `GlobalRequest::FlockCloseCheck`
+        /// with, and how many it was asked.
+        flock_close_refusal: Option<String>,
+        flock_close_checks: Mutex<usize>,
+        /// Each `GlobalRequest::UnshareNamespaces` (flags, `unshares_fs`,
+        /// `owner_may_differ`): the namespaces a performed unshare records.
+        namespace_records: Mutex<Vec<(u64, bool, bool)>>,
         /// The record-lock changes that arrived
         /// (`GlobalRequest::RecordLockWait`, `record_lock_waits`).
         record_lock_waits: Mutex<Vec<crate::record_lock_waits::RecordLockWaitOp>>,
@@ -1520,6 +1537,26 @@ mod event_tests {
                         crate::scheduler::other_namespaces::UnshareTaskCheck::Admit
                     })
                 }
+                GlobalRequest::FlockCloseCheck(..) => {
+                    *self.flock_close_checks.lock().unwrap() += 1;
+                    GlobalResponse::FlockCloseCheck(self.flock_close_refusal.clone())
+                }
+                GlobalRequest::UnshareNamespaces(flags, unshares_fs, owner_may_differ) => {
+                    self.namespace_records.lock().unwrap().push((
+                        flags,
+                        unshares_fs,
+                        owner_may_differ,
+                    ));
+                    assert_eq!(
+                        flags,
+                        libc::CLONE_NEWUTS as u64,
+                        "this fake scheduler numbers a UTS namespace alone"
+                    );
+                    GlobalResponse::UnshareNamespaces(vec![(
+                        crate::scheduler::other_namespaces::NamespaceKind::Uts,
+                        1,
+                    )])
+                }
                 GlobalRequest::RecordLockWait(op) => {
                     self.record_lock_waits.lock().unwrap().push(op);
                     GlobalResponse::RecordLockWait(crate::record_lock_waits::Verdict::Noted)
@@ -1653,6 +1690,27 @@ mod event_tests {
                 && let Some(injected) = self.unshare_injections.as_mut()
             {
                 injected.push(args.arg0);
+                return self.unshare_errno.map_or(Ok(0), Err);
+            }
+            if number == Sysno::close_range
+                && let Some(injected) = self.close_range_injections.as_mut()
+            {
+                injected.push((args.arg0, args.arg1, args.arg2));
+                return Ok(0);
+            }
+            if number == Sysno::capget
+                && let Some(effective) = self.effective_capabilities
+            {
+                // `cap_capget`'s two data words, each `effective`,
+                // `permitted`, `inheritable`: the low and the high 32 bits.
+                let mut words = [0_u8; 24];
+                for (word, half) in [(0, effective as u32), (3, (effective >> 32) as u32)] {
+                    for set in [word, word + 1] {
+                        words[set * 4..set * 4 + 4].copy_from_slice(&half.to_ne_bytes());
+                    }
+                }
+                let at = args.arg1;
+                self.memory.0.lock().unwrap()[at..at + words.len()].copy_from_slice(&words);
                 return Ok(0);
             }
             if matches!(
@@ -1846,6 +1904,12 @@ mod event_tests {
             unshare_injections: None,
             private_tables: Mutex::new(0),
             other_live_thread: false,
+            effective_capabilities: None,
+            namespace_records: Mutex::new(Vec::new()),
+            unshare_errno: None,
+            close_range_injections: None,
+            flock_close_refusal: None,
+            flock_close_checks: Mutex::new(0),
             record_lock_waits: Mutex::new(Vec::new()),
         };
         (tool, guest)
@@ -2050,6 +2114,361 @@ mod event_tests {
                     !before.lock().unwrap().may_be_shared(),
                     "the shared table counts one holder fewer"
                 );
+            }
+        }
+    }
+
+    /// `unshare(CLONE_NEWUTS | CLONE_FILES)` in one call, from a thread whose
+    /// descriptor table another thread of its process holds too. Linux
+    /// applies the mask atomically (`ksys_unshare`): `unshare_fd` copies the
+    /// table, then `unshare_nsproxy_namespaces` makes the UTS namespace if
+    /// the caller holds `CAP_SYS_ADMIN` over its user namespace, and
+    /// otherwise fails the whole call with `EPERM`, the copy discarded.
+    /// Detcore makes the UTS namespace itself, so it checks the capability
+    /// itself (`Detcore::require_cap_sys_admin`, from an injected `capget`,
+    /// which this fake kernel answers), before anything is performed:
+    /// - with `CAP_SYS_ADMIN`, the kernel performs `CLONE_FILES` alone (the
+    ///   injected mask), the caller's new UTS namespace is recorded
+    ///   (`GlobalRequest::UnshareNamespaces`) and is an INFO event, and the
+    ///   table is copied (`Detcore::unshare_descriptor_table`);
+    /// - without it, `EPERM`, and nothing is performed, recorded or copied.
+    ///
+    /// This restores, with its real outcome, the row of this mask that pinned
+    /// the old bare `EPERM` refusal of every unshare.
+    #[tokio::test(flavor = "current_thread")]
+    async fn unshare_of_a_uts_namespace_and_the_descriptor_table_in_one_call() {
+        for cap_sys_admin in [true, false] {
+            let (_tool, mut guest) = event_guest(FdType::Regular, None);
+            guest.unshare_injections = Some(Vec::new());
+            const CAP_SYS_ADMIN: u32 = 21;
+            guest.effective_capabilities = Some(if cap_sys_admin { 1 << CAP_SYS_ADMIN } else { 0 });
+            let pid = guest.thread.detpid.unwrap();
+            // A thread of process 1 that is not its leader, whose table a
+            // second thread holds too.
+            guest.thread.dettid = DetTid::from_raw(2);
+            guest.thread.file_metadata.lock().unwrap().join_holder(pid);
+            let before = Arc::clone(&guest.thread.file_metadata);
+            let output = InfoCapture(Arc::new(Mutex::new(Vec::new())));
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(output.clone())
+                .finish();
+            let _subscriber = tracing::subscriber::set_default(subscriber);
+            // Inside hermit-cli's container, where Detcore's namespace records
+            // hold (a namespace-making mask is refused by name outside it).
+            guest.config.in_hermit_container = true;
+            let tool = <Detcore as Tool>::new(guest.pid(), &guest.config);
+            let flags = (libc::CLONE_NEWUTS | libc::CLONE_FILES) as usize;
+            let call = Syscall::from_raw(Sysno::unshare, SyscallArgs::new(flags, 0, 0, 0, 0, 0));
+            let result = tool
+                .handle_syscall_event(&mut guest, call)
+                .await
+                .map_err(|error| error.into_errno().expect("an errno"));
+            let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+            let copied = !Arc::ptr_eq(&before, &guest.thread.file_metadata);
+            let records = guest.namespace_records.lock().unwrap().clone();
+            if !cap_sys_admin {
+                assert_eq!(result, Err(Errno::EPERM));
+                assert_eq!(
+                    guest.unshare_injections.as_deref(),
+                    Some(&[][..]),
+                    "nothing is performed"
+                );
+                assert_eq!(records, [], "no namespace is recorded");
+                assert!(!copied, "the table is not copied");
+                assert!(!guest.thread.namespaces_differ);
+                assert!(text.contains("lacks CAP_SYS_ADMIN"), "{text}");
+                continue;
+            }
+            assert_eq!(result, Ok(0), "{text}");
+            assert_eq!(
+                guest.unshare_injections.as_deref(),
+                Some(&[libc::CLONE_FILES as usize][..]),
+                "the kernel performs CLONE_FILES alone"
+            );
+            assert_eq!(
+                records,
+                [(libc::CLONE_NEWUTS as u64, false, false)],
+                "the caller's new UTS namespace is recorded"
+            );
+            assert!(guest.thread.namespaces_differ);
+            assert!(text.contains("unshare made uts namespace 1"), "{text}");
+            assert!(copied, "the shared table is copied");
+            assert!(
+                text.contains("unshared its descriptor table: a copy of its own"),
+                "{text}"
+            );
+            assert_eq!(*guest.private_tables.lock().unwrap(), 1);
+            assert!(!guest.thread.file_metadata.lock().unwrap().may_be_shared());
+        }
+    }
+
+    /// `unshare(CLONE_NEWUSER)` first waits, in the caller's turn, until the
+    /// kernel's thread group of its process counts it alone
+    /// (`Detcore::await_kernel_thread_group`, reading `Threads:` of the
+    /// process's `/proc/<pid>/status`), so that the kernel's own
+    /// `thread_group_empty` check follows the schedule's record and not the
+    /// host's timing. Where that count cannot be read, the call is refused by
+    /// name before anything is performed (this fixture allows unsupported
+    /// operations, so the refusal is `EPERM`), not performed on a guess that
+    /// the kernel counts the caller alone (seat finding N2). Here the
+    /// process's number names no host task: it is above Linux's largest
+    /// `pid_max` (`PID_MAX_LIMIT`, 4194304).
+    #[tokio::test(flavor = "current_thread")]
+    async fn unshare_newuser_refuses_by_name_where_the_kernels_thread_count_cannot_be_read() {
+        let (_tool, mut guest) = event_guest(FdType::Regular, None);
+        guest.unshare_injections = Some(Vec::new());
+        guest.config.in_hermit_container = true;
+        // Guest task IDs name host tasks, as under ptrace.
+        guest.config.backend.provides_process_signal_control = false;
+        guest.thread.detpid = Some(DetPid::from_raw(0x7fff_0000));
+        let output = InfoCapture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(output.clone())
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let tool = <Detcore as Tool>::new(guest.pid(), &guest.config);
+        let call = Syscall::from_raw(
+            Sysno::unshare,
+            SyscallArgs::new(libc::CLONE_NEWUSER as usize, 0, 0, 0, 0, 0),
+        );
+        let result = tool
+            .handle_syscall_event(&mut guest, call)
+            .await
+            .map_err(|error| error.into_errno().expect("an errno"));
+        let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(result, Err(Errno::EPERM), "{text}");
+        assert_eq!(
+            guest.unshare_injections.as_deref(),
+            Some(&[][..]),
+            "nothing is performed"
+        );
+        assert!(
+            text.contains(
+                "unshare(CLONE_NEWUSER): Detcore cannot read the kernel's thread count of the \
+                 caller's process (/proc/2147418112/status: "
+            ),
+            "{text}"
+        );
+        assert!(text.contains("named refusal"), "{text}");
+    }
+
+    /// A Linux provider that does not implement `unshare` answers the
+    /// performed call with `ENOSYS`, which Linux has not given since 2.6.16:
+    /// Detcore refuses the call by name (docs/ARCHITECTURE.md principle 6;
+    /// this fixture allows unsupported operations, so the guest receives
+    /// `ENOSYS`), never as a Linux answer, and its record does not change
+    /// (seat findings F5 and F6, whose evidence was a KVM reproduction line):
+    /// - `unshare(CLONE_FILES)` from a thread whose table another thread
+    ///   holds: the commit's guard (`Detcore::commit_other_namespaces`) comes
+    ///   before the record's copy, so the table is not copied;
+    /// - `close_range(fd, fd, CLOSE_RANGE_UNSHARE)` from such a thread:
+    ///   Detcore splits the table first with the kernel's own
+    ///   `unshare(CLONE_FILES)`, and its `ENOSYS` refuses the call before
+    ///   anything is closed (no `close_range` reaches this fake kernel, which
+    ///   would panic), so the descriptor stays and the table is not copied.
+    #[tokio::test(flavor = "current_thread")]
+    async fn enosys_from_a_performed_unshare_is_a_named_refusal() {
+        for close_range in [false, true] {
+            let (_tool, mut guest) = event_guest(FdType::Regular, None);
+            guest.unshare_injections = Some(Vec::new());
+            guest.unshare_errno = Some(Errno::ENOSYS);
+            let pid = guest.thread.detpid.unwrap();
+            // A thread of process 1 that is not its leader, whose table a
+            // second thread holds too.
+            guest.thread.dettid = DetTid::from_raw(2);
+            guest.thread.file_metadata.lock().unwrap().join_holder(pid);
+            let before = Arc::clone(&guest.thread.file_metadata);
+            let output = InfoCapture(Arc::new(Mutex::new(Vec::new())));
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(output.clone())
+                .finish();
+            let _subscriber = tracing::subscriber::set_default(subscriber);
+            let tool = <Detcore as Tool>::new(guest.pid(), &guest.config);
+            const CLOSE_RANGE_UNSHARE: usize = 1 << 1;
+            let call = if close_range {
+                Syscall::from_raw(
+                    Sysno::close_range,
+                    SyscallArgs::new(FD as usize, FD as usize, CLOSE_RANGE_UNSHARE, 0, 0, 0),
+                )
+            } else {
+                Syscall::from_raw(
+                    Sysno::unshare,
+                    SyscallArgs::new(libc::CLONE_FILES as usize, 0, 0, 0, 0, 0),
+                )
+            };
+            let result = tool
+                .handle_syscall_event(&mut guest, call)
+                .await
+                .map_err(|error| error.into_errno().expect("an errno"));
+            let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(
+                result,
+                Err(Errno::ENOSYS),
+                "close_range={close_range}: {text}"
+            );
+            assert_eq!(
+                guest.unshare_injections.as_deref(),
+                Some(&[libc::CLONE_FILES as usize][..]),
+                "close_range={close_range}: the kernel's unshare(CLONE_FILES) was asked"
+            );
+            assert!(
+                text.contains("does not implement")
+                    && text.contains("(ENOSYS)")
+                    && text.contains("named refusal"),
+                "close_range={close_range}: {text}"
+            );
+            assert!(
+                Arc::ptr_eq(&before, &guest.thread.file_metadata),
+                "close_range={close_range}: the table is not copied"
+            );
+            assert!(
+                before.lock().unwrap().file_handles.contains_key(&FD),
+                "close_range={close_range}: the descriptor stays"
+            );
+            assert_eq!(*guest.private_tables.lock().unwrap(), 0);
+        }
+    }
+
+    /// close_range's close refusals on a descriptor table another thread of
+    /// the caller's process holds too, from that thread: a close of a
+    /// listener a blocking accept waits on (`Detcore::refuse_close_of_waited_listener`),
+    /// and, where no host lock decides a file (this fixture is KVM-like), a
+    /// close that would drop the last reference of a locked description
+    /// (`Detcore::refuse_flock_close`, which asks the lock ledger; this fake
+    /// one refuses). Without CLOSE_RANGE_UNSHARE the close acts on the shared
+    /// table, and each is refused by name (this fixture allows unsupported
+    /// operations, so the refusal is `EOPNOTSUPP`) before anything is
+    /// performed. With it, Linux closes in the caller's copy (`dup_fd`), which
+    /// drops no reference the shared table keeps: the accept goes on waiting
+    /// there, the locked description keeps its reference, and neither
+    /// refusal applies. Detcore splits the table (an injected
+    /// `unshare(CLONE_FILES)` and the record's copy), then closes in the copy
+    /// alone; the shared table keeps the descriptor (and its accept wait).
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_range_refuses_closes_in_a_shared_table_but_not_in_its_copy() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Held {
+            WaitedListener,
+            LockedDescription,
+        }
+        const CLOSE_RANGE_UNSHARE: usize = 1 << 1;
+        for held in [Held::WaitedListener, Held::LockedDescription] {
+            for unshare in [false, true] {
+                let (_tool, mut guest) = event_guest(FdType::Regular, None);
+                guest.unshare_injections = Some(Vec::new());
+                guest.close_range_injections = Some(Vec::new());
+                let pid = guest.thread.detpid.unwrap();
+                // A thread of process 1 that is not its leader, whose table a
+                // second thread holds too.
+                guest.thread.dettid = DetTid::from_raw(2);
+                guest.thread.file_metadata.lock().unwrap().join_holder(pid);
+                match held {
+                    Held::WaitedListener => {
+                        guest
+                            .thread
+                            .file_metadata
+                            .lock()
+                            .unwrap()
+                            .add_accept_wait(FD);
+                    }
+                    Held::LockedDescription => {
+                        // A flock the model decided through this description.
+                        guest
+                            .thread
+                            .with_detfd(FD, |detfd| {
+                                detfd.set_flock_identity(crate::fd::FlockIdentity {
+                                    dev: 1,
+                                    ino: 123,
+                                    own_flock: None,
+                                    modelled: true,
+                                })
+                            })
+                            .unwrap();
+                        guest.flock_close_refusal = Some("the fake ledger's refusal".to_owned());
+                    }
+                }
+                let shared = Arc::clone(&guest.thread.file_metadata);
+                let output = InfoCapture(Arc::new(Mutex::new(Vec::new())));
+                let subscriber = tracing_subscriber::fmt()
+                    .without_time()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::INFO)
+                    .with_writer(output.clone())
+                    .finish();
+                let _subscriber = tracing::subscriber::set_default(subscriber);
+                let tool = <Detcore as Tool>::new(guest.pid(), &guest.config);
+                let flags = if unshare { CLOSE_RANGE_UNSHARE } else { 0 };
+                let call = Syscall::from_raw(
+                    Sysno::close_range,
+                    SyscallArgs::new(FD as usize, FD as usize, flags, 0, 0, 0),
+                );
+                let result = tool
+                    .handle_syscall_event(&mut guest, call)
+                    .await
+                    .map_err(|error| error.into_errno().expect("an errno"));
+                let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+                let case = format!("{held:?}, unshare={unshare}");
+                let copied = !Arc::ptr_eq(&shared, &guest.thread.file_metadata);
+                assert!(
+                    shared.lock().unwrap().file_handles.contains_key(&FD),
+                    "{case}: the shared table keeps the descriptor"
+                );
+                if !unshare {
+                    assert_eq!(result, Err(Errno::EOPNOTSUPP), "{case}: {text}");
+                    assert_eq!(
+                        guest.close_range_injections.as_deref(),
+                        Some(&[][..]),
+                        "{case}: nothing is performed"
+                    );
+                    assert!(!copied, "{case}");
+                    if held == Held::LockedDescription {
+                        assert_eq!(*guest.flock_close_checks.lock().unwrap(), 1, "{case}");
+                    }
+                    continue;
+                }
+                assert_eq!(result, Ok(0), "{case}: {text}");
+                assert_eq!(
+                    guest.unshare_injections.as_deref(),
+                    Some(&[libc::CLONE_FILES as usize][..]),
+                    "{case}: the table is split first"
+                );
+                assert_eq!(
+                    guest.close_range_injections.as_deref(),
+                    Some(&[(FD as usize, FD as usize, 0)][..]),
+                    "{case}: then the call is performed on the copy, without UNSHARE"
+                );
+                assert!(copied, "{case}: the record is copied");
+                assert!(
+                    !guest
+                        .thread
+                        .file_metadata
+                        .lock()
+                        .unwrap()
+                        .file_handles
+                        .contains_key(&FD),
+                    "{case}: the copy no longer holds the descriptor"
+                );
+                assert_eq!(
+                    *guest.flock_close_checks.lock().unwrap(),
+                    0,
+                    "{case}: the ledger is not asked"
+                );
+                if held == Held::WaitedListener {
+                    assert_eq!(
+                        shared.lock().unwrap().waited_listener_in(0..=u32::MAX),
+                        Some(FD),
+                        "{case}: the accept still waits in the shared table"
+                    );
+                }
             }
         }
     }

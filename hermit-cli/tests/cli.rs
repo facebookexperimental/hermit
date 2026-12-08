@@ -375,6 +375,7 @@ static PARKED_WAIT_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXEC_WITH_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PIVOT_ROOT_WITHOUT_PROC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static EXIT_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static CLOSE_RELEASE_ORDER_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static MEMFD_SEALS_FEXECVE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -3606,6 +3607,11 @@ fn user_ns_fsid_rows_guest() -> &'static Path {
 /// `tests/c/close_range_unshare_rows.c`, built once per test process.
 fn close_range_unshare_rows_guest() -> &'static Path {
     CLOSE_RANGE_UNSHARE_ROWS_GUEST.get_or_init(|| compile_c_guest("close_range_unshare_rows"))
+}
+
+/// `tests/c/close_release_order.c`, built once per test process.
+fn close_release_order_guest() -> &'static Path {
+    CLOSE_RELEASE_ORDER_GUEST.get_or_init(|| compile_c_guest("close_release_order"))
 }
 
 /// `tests/c/setns_rows.c`, built once per test process.
@@ -16523,6 +16529,57 @@ fn run_ptrace_an_exit_releases_descriptors_in_linux_order() {
     run_exit_release_order("--backend=ptrace");
 }
 
+/// tests/c/close_release_order.c: a child holds the only write ends of three
+/// pipes, whose read ends the parent's epoll watches, and closes them all
+/// with one call: its exit, a close_range(2) (also one from descriptor 0,
+/// holding pipe 0's write end there), or an exec closing them as
+/// close-on-exec (also with pipe 0's write end at descriptor 0). Linux closes
+/// the descriptors upwards but runs each final fput as task work, last in,
+/// first out, so the epoll lists the highest descriptor's pipe first, and
+/// descriptor 0's last: `2 1 0` in every mode. The parent closes its own
+/// write ends before the child acts, so the order is the call's, whatever
+/// the schedule (the reproducer this replaces raced the parent's closes
+/// against the child's, and under Hermit's schedule the parent's single
+/// closes came last, which natively prints `0 1 2` too once the parent's
+/// return from fork is delayed). The guest's native output is checked first;
+/// then each backend's at L2. KVM's Linux provider released close_range's
+/// and exec's descriptors upwards (`0 1 2`) until Reverie 0756fd3.
+fn run_close_release_order(backend: &str) {
+    let guest = close_release_order_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let expected = "exit: ready 2 1 0\n\
+                    close_range: ready 2 1 0\n\
+                    close_range from 0: ready 2 1 0\n\
+                    exec: ready 2 1 0\n\
+                    exec closing 0: ready 2 1 0\n";
+    let native = Command::new(guest)
+        .output()
+        .expect("run close-release-order natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(String::from_utf8_lossy(&native.stdout), expected, "native");
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        run_l2_shell_script(backend, &format!("{guest}; echo rc=$?")),
+        format!("{expected}rc=0\n"),
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_one_calls_closes_release_descriptors_in_linux_order() {
+    if kvm_unavailable("run_kvm_one_calls_closes_release_descriptors_in_linux_order") {
+        eprintln!("skipping the KVM close release order case: /dev/kvm is unavailable");
+        return;
+    }
+    run_close_release_order("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_one_calls_closes_release_descriptors_in_linux_order() {
+    run_close_release_order("--backend=ptrace");
+}
+
 /// tests/c/memfd_seals_fexecve.c: memfd seals (F_ADD_SEALS, F_GET_SEALS,
 /// a write refused after F_SEAL_WRITE, a memfd that takes no seals), then
 /// execveat of the sealed memfd with AT_EMPTY_PATH, as podman's re-exec of a
@@ -18362,10 +18419,11 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
 /// (`newpid-set-tid`). Commit 163fe384 moved the only guest-level case of
 /// this refusal, chosen_guest_ids' `nested`, to Linux's earlier EINVAL (a
 /// CLONE_NEWPID clone after unshare(CLONE_NEWPID), `copy_pid_ns`), which
-/// stays asserted here and in the `--no-namespace` test above (cold review
-/// of 98cefe1d, item 4 finding 2). Hermit's own namespaces, so neither a
-/// chosen-ID rule nor `--no-namespace`'s refusal of a guest's unshare comes
-/// first.
+/// stays asserted here, in Hermit's own namespaces (cold review of
+/// 98cefe1d, item 4 finding 2), where neither a chosen-ID rule nor a
+/// refusal of the guest's unshare comes first. Under `--no-namespace` the
+/// guest's unshare(CLONE_NEWPID) is itself refused by name since 3fa72535,
+/// which the `--no-namespace` test above asserts instead.
 #[test]
 fn clone3_set_tid_in_a_guest_made_pid_namespace_is_refused_by_name() {
     let guest = chosen_guest_ids_guest()
@@ -29238,11 +29296,16 @@ fn run_ptrace_a_child_exit_settles_before_its_sigchld() {
 /// A strict verify run of `guest`, at bitwise parity with INFO messages
 /// compared: its standard output.
 fn strict_verified_stdout(guest: &Path) -> String {
+    strict_verified_stdout_of(guest, &[])
+}
+
+/// [`strict_verified_stdout`] of `guest` run with `guest_args`.
+fn strict_verified_stdout_of(guest: &Path, guest_args: &[&str]) -> String {
     let guest = guest.to_str().expect("guest path should be UTF-8");
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let report = directory.path().join("verify.json");
     let report_arg = report.to_str().expect("report path should be UTF-8");
-    let args = [
+    let mut args = vec![
         "--backend=ptrace",
         "run",
         "--strict",
@@ -29255,6 +29318,7 @@ fn strict_verified_stdout(guest: &Path) -> String {
         "--",
         guest,
     ];
+    args.extend_from_slice(guest_args);
     let output = hermit(&args);
     assert_success(&output, &args);
     let verdict: serde_json::Value =
@@ -29281,7 +29345,10 @@ fn strict_verified_stdout(guest: &Path) -> String {
 /// (`Scheduler::unshare_task_check`): EINVAL beside a live thread, 0 alone
 /// and 0 right after a thread was joined (natively that row is racy, EINVAL
 /// in 2 of 8 runs measured on devbig449 while the kernel had not yet
-/// released the thread; Hermit gives Linux's usual 0 every time), and
+/// released the thread; Hermit gives Linux's usual 0 every time), 0 for
+/// `CLONE_VM` once a vfork child (glibc's posix_spawn) has exec'd or exited
+/// (`ThreadTree::mm_shares`; 200 of 200 native runs printed 0, and before,
+/// Detcore refused it by name for the rest of the caller's life), and
 /// EINVAL before EPERM for a caller without CAP_SYS_ADMIN. Strict verify at
 /// bitwise parity, printing what Linux prints.
 #[test]
@@ -29312,6 +29379,9 @@ fn run_ptrace_unshare_of_task_sharing_flags_follows_linux() {
          alone unshare(CLONE_FS): 0\n\
          alone fcntl(kept, F_GETFD): 0\n\
          child status: 0\n\
+         after posix_spawn's exec, unshare(CLONE_VM): 0\n\
+         after a vfork child's exit, unshare(CLONE_VM): 0\n\
+         vfork child status: 0\n\
          without CAP_SYS_ADMIN, unshare(CLONE_NEWUTS|CLONE_THREAD) beside a thread: -1 Invalid argument\n\
          without CAP_SYS_ADMIN, unshare(CLONE_NEWUTS): -1 Operation not permitted\n\
          done\n"
@@ -29375,9 +29445,108 @@ fn run_ptrace_close_range_unshare_acts_on_the_callers_copy() {
     );
 }
 
+/// tests/c/close_range_unshare_rows.c's after-join mode: once a process's
+/// only other thread has exited, its table is no longer shared, so
+/// close_range(3, ~0U, CLOSE_RANGE_UNSHARE) closes in the process's own
+/// table, which keeps the capacity descriptor 200 gave it (end offset 258,
+/// where a copy would show 66), as on Linux, whose exit drops the thread's
+/// reference (`exit_files`). The exit leaves the table's holders in every
+/// run (`ThreadState::release_table_at_exit`), also where Detcore does not
+/// let a table go with its last holder: under --no-sequentialize-threads the
+/// stale holder made this a named refusal (seat finding N1). The same lines
+/// under strict verify, at bitwise parity.
+#[test]
+fn run_ptrace_close_range_unshare_after_a_joined_thread_keeps_the_table() {
+    let _guard = hermit_run_guard();
+    let expected = "after join close_range(3, ~0U, UNSHARE): 0\n\
+                    after join /proc/self/fd: 0 1 2 (end offset 258)\n";
+    let guest = close_range_unshare_rows_guest();
+    let guest_arg = guest.to_str().expect("guest path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--no-sequentialize-threads",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--",
+        guest_arg,
+        "after-join",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), expected, "--no-sequentialize-threads");
+    assert_eq!(
+        strict_verified_stdout_of(guest, &["after-join"]),
+        expected,
+        "--strict"
+    );
+}
+
+/// On KVM, whose Linux provider does not implement unshare(2)
+/// (reverie-linuxemu's dispatch has no unshare arm), a guest that unshares a
+/// descriptor table another thread shares stops by name at the first such
+/// call under `--strict`, never taking ENOSYS for a Linux answer: Linux has
+/// implemented unshare since 2.6.16. unshare_task_rows.c's thread meets the
+/// commit's guard (`Detcore::commit_other_namespaces`) at its
+/// unshare(CLONE_FILES); close_range_unshare_rows.c's thread meets the split
+/// `Detcore::handle_close_range` makes first at its
+/// close_range(CLOSE_RANGE_UNSHARE). This commits the KVM evidence of seat
+/// findings F5 and F6 (until now reproduction lines in ed0760ad and
+/// cfd83797); the event test enosys_from_a_performed_unshare_is_a_named_refusal
+/// checks that nothing changes.
+#[test]
+fn run_kvm_unshare_of_a_shared_descriptor_table_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_unshare_of_a_shared_descriptor_table_is_refused_by_name") {
+        eprintln!("skipping the KVM descriptor-table unshare refusal: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    for (guest, refusal) in [
+        (
+            unshare_task_rows_guest(),
+            "unshare(flags=CLONE_FILES): the Linux provider beneath this backend does not \
+             implement it (ENOSYS); named refusal",
+        ),
+        (
+            close_range_unshare_rows_guest(),
+            "close_range(CLOSE_RANGE_UNSHARE) on a descriptor table another task shares: the \
+             Linux provider beneath this backend does not implement unshare(CLONE_FILES) \
+             (ENOSYS)",
+        ),
+    ] {
+        let guest = guest.to_str().expect("guest path should be UTF-8");
+        let args = [
+            "--backend=kvm",
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--",
+            guest,
+        ];
+        let output = hermit(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{guest}: stdout:\n{}\nstderr:\n{}",
+            stdout(&output),
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(refusal),
+            "{guest}: no named refusal:\n{}",
+            stderr(&output)
+        );
+    }
+}
+
 /// tests/c/setns_refusal_rows.c: the setns(2) calls Detcore refuses by name
 /// (`Detcore::handle_setns`): into a user, PID, mount or time namespace
-/// through the nsfs file of its namespace link, and through a pidfd. With
+/// through the nsfs file of its namespace link, through a pidfd, and through
+/// an nsfs file Detcore did not see opened by a namespace link, which it
+/// cannot name (`Detcore::setns_unrecorded`): one reopened through
+/// `/proc/self/fd`, and one opened through a symlink to the link (natively,
+/// in its own namespaces, both enter: 0). With
 /// `--allow-unsupported-syscalls` each refusal is logged by its reason and the
 /// guest receives EPERM, while an O_PATH namespace descriptor gets Linux's
 /// EBADF first. Without the flag, under `--strict`, the run stops at the
@@ -29408,9 +29577,20 @@ fn run_ptrace_setns_refuses_by_name_what_it_does_not_model() {
          pidfd_open: ok\n\
          setns(pidfd, CLONE_NEWUTS): -1 Operation not permitted\n\
          setns(O_PATH uts, CLONE_NEWUTS): -1 Bad file descriptor\n\
+         reopen uts through /proc/self/fd: ok\n\
+         setns(uts reopened through /proc/self/fd, CLONE_NEWUTS): -1 Operation not permitted\n\
+         open uts through a symlink: ok\n\
+         setns(uts through a symlink, CLONE_NEWUTS): -1 Operation not permitted\n\
          done\n"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .matches("setns through an nsfs file Detcore did not see opened by a namespace link")
+            .count(),
+        2,
+        "the reopened and the symlinked descriptor are each refused by name:\n{stderr}"
+    );
     for reason in [
         "setns into a user namespace: Detcore does not follow a task's move between user namespaces",
         "setns into a PID namespace",
@@ -29572,7 +29752,9 @@ fn run_ptrace_the_guest_starts_with_its_launchers_signal_dispositions_on_a_first
 /// tests/c/setns_rows.c: setns(2) through the nsfs files of namespace links
 /// (`Detcore::handle_setns`). In namespaces it first makes for itself, the
 /// guest enters UTS namespaces in turn by their descriptors (Detcore's own
-/// on every backend), from a child too, gets Linux's EINVAL for a wrong
+/// on every backend), from a child too, through a namespace file a child
+/// opened and sent by SCM_RIGHTS (the receipt names the sender's open file
+/// description, which records the namespace), gets Linux's EINVAL for a wrong
 /// nstype and for a file that is no namespace file, EBADF for a closed
 /// descriptor, EPERM without CAP_SYS_ADMIN, and goes back into its first IPC,
 /// cgroup and network namespaces, which the kernel holds. A strict verify run
@@ -29622,6 +29804,8 @@ fn run_ptrace_setns_enters_namespaces_by_their_nsfs_files() {
          \x20 child after it: hostname is the namespace's own: yes\n\
          child status: 76\n\
          parent still: hostname is the namespace's own: yes\n\
+         setns(uts received by SCM_RIGHTS, CLONE_NEWUTS): 0\n\
+         \x20 after it: hostname is the namespace's own: yes\n\
          setns(uts1, CLONE_NEWIPC): -1 Invalid argument\n\
          setns(directory, 0): -1 Invalid argument\n\
          setns(closed fd, 0): -1 Bad file descriptor\n\
