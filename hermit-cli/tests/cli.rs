@@ -363,6 +363,9 @@ static SIGNAL_THEN_SIBLING_EXIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SIGNAL_PERMITS_PER_THREAD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GROUP_EXIT_SIGNAL_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_WAIT_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static EXEC_WITH_BLOCKED_SIBLING_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static CLONE_PIDFD_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static OPEN_OWN_EXE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_READ_SIGNAL_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static ALARM_RECEIVER_REACH_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_SPINNER_AND_NEW_THREAD_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -4026,6 +4029,83 @@ fn signal_permits_per_thread_guest() -> &'static Path {
         assert!(
             output.status.success(),
             "signal-permits-per-thread guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn open_own_exe_guest() -> &'static Path {
+    OPEN_OWN_EXE_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("open-own-exe");
+        fs::create_dir_all(&build_root).expect("failed to create the open-own-exe guest directory");
+        let guest = build_root.join("open_own_exe");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/open_own_exe.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the open-own-exe guest");
+        assert!(
+            output.status.success(),
+            "open-own-exe guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn clone_pidfd_vfork_guest() -> &'static Path {
+    CLONE_PIDFD_VFORK_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("clone-pidfd-vfork");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the clone-pidfd-vfork guest directory");
+        let guest = build_root.join("clone_pidfd_vfork");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/clone_pidfd_vfork.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the clone-pidfd-vfork guest");
+        assert!(
+            output.status.success(),
+            "clone-pidfd-vfork guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+fn exec_with_blocked_sibling_guest() -> &'static Path {
+    EXEC_WITH_BLOCKED_SIBLING_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("exec-with-blocked-sibling");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create the exec-with-blocked-sibling guest directory");
+        let guest = build_root.join("exec_with_blocked_sibling");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(repository.join("tests/c/exec_with_blocked_sibling.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile the exec-with-blocked-sibling guest");
+        assert!(
+            output.status.success(),
+            "exec-with-blocked-sibling guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -27492,6 +27572,274 @@ fn run_kvm_a_parked_wait_leaves_nothing_to_refuse_an_exec() {
             );
         }
     }
+}
+
+/// tests/c/open_own_exe.c: open("/proc/self/exe") for reading opens the
+/// program the process runs (fs/proc/base.c `proc_exe_link`), as crun and
+/// runc open it to copy themselves before they run a container. KVM's Linux
+/// provider answered ELOOP, and `crun --version` failed under podman. Each
+/// run must print Linux's line and reach bitwise parity with INFO messages
+/// compared, on KVM and on ptrace, the reference.
+fn run_open_own_exe(backend: &str) {
+    let _guard = hermit_run_guard();
+    let guest = open_own_exe_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        backend,
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(stdout(&output), "exe: elf=1 same=1 offset=0\n", "{backend}");
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{backend}: {verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "{backend}: no INFO messages compared: {verdict}"
+        );
+    }
+}
+
+#[test]
+fn run_kvm_open_own_exe_reads_the_running_program() {
+    if kvm_unavailable("run_kvm_open_own_exe_reads_the_running_program") {
+        eprintln!("skipping the KVM open-own-exe case: /dev/kvm is unavailable");
+        return;
+    }
+    run_open_own_exe("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_open_own_exe_reads_the_running_program() {
+    run_open_own_exe("--backend=ptrace");
+}
+
+/// A guest's `/proc/self/uid_map`, `gid_map` and `setgroups` on KVM read as
+/// on ptrace, the reference: the user namespace the run's container sets up,
+/// whose maps the kernel prints for a reader inside it
+/// (kernel/user_namespace.c). KVM's Linux provider answered every one with
+/// EACCES, and podman warned that it could not read its user namespace
+/// mappings. The text names the host's ids, so the test compares the two
+/// backends' bytes rather than fixed text, and requires each run to reach
+/// bitwise parity with INFO messages compared.
+#[test]
+fn run_kvm_user_namespace_files_read_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_user_namespace_files_read_as_on_ptrace") {
+        eprintln!("skipping the KVM user-namespace files case: /dev/kvm is unavailable");
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let mut outputs = Vec::new();
+    for backend in ["--backend=ptrace", "--backend=kvm"] {
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let report = directory.path().join("verify.json");
+        let report_arg = report.to_str().expect("report path should be UTF-8");
+        let args = [
+            backend,
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            report_arg,
+            "--",
+            "/bin/cat",
+            "/proc/self/uid_map",
+            "/proc/self/gid_map",
+            "/proc/self/setgroups",
+        ];
+        let output = hermit(&args);
+        assert_success(&output, &args);
+        let verdict: serde_json::Value = serde_json::from_slice(
+            &fs::read(&report).expect("strict verification wrote no verdict"),
+        )
+        .expect("strict verification verdict is valid JSON");
+        assert_eq!(verdict["bitwise_parity"], true, "{backend}: {verdict}");
+        for side in ["left", "right"] {
+            assert!(
+                verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+                "{backend}: no INFO messages compared: {verdict}"
+            );
+        }
+        outputs.push(stdout(&output));
+    }
+    assert_eq!(
+        outputs[1], outputs[0],
+        "KVM's user-namespace files differ from ptrace's"
+    );
+    assert_eq!(
+        outputs[0].lines().count(),
+        3,
+        "uid_map, gid_map and setgroups: {:?}",
+        outputs[0]
+    );
+}
+
+/// tests/c/clone_pidfd_vfork.c: clone(CLONE_PIDFD) in the shapes Go's
+/// os/exec uses (its checkClonePidfd probe, CLONE_VM|CLONE_VFORK|CLONE_PIDFD
+/// with exit signal 0, and its forkExec spawn with SIGCHLD), a fork with
+/// CLONE_PIDFD, and Linux's EINVAL and EFAULT checks (kernel/fork.c). The
+/// pidfd is close-on-exec, in the parent's table only, and names the child.
+/// KVM refused every CLONE_PIDFD clone by name, which stopped podman at Go's
+/// probe. Every mode must print Linux's line and reach bitwise parity with
+/// INFO messages compared, on KVM and on ptrace, the reference.
+fn run_clone_pidfd_vfork(backend: &str) {
+    let _guard = hermit_run_guard();
+    let guest = clone_pidfd_vfork_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let cases = [
+        ("probe", "probe: pid=1 pidfd=1 cloexec=1\n"),
+        (
+            "spawn",
+            "spawn: pid=1 pidfd=1 cloexec=1 exited=1 status=0\n",
+        ),
+        (
+            "fork",
+            "fork: pid=1 pidfd=1 cloexec=1 signal0=0 exited=1 status=7\n",
+        ),
+        (
+            "einval",
+            "einval: settid=-1 EINVAL detached=-1 EINVAL word=-1\n",
+        ),
+        ("efault", "efault: clone=-1 EFAULT wait=-1 ECHILD\n"),
+    ];
+    for (mode, expected) in cases {
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let report = directory.path().join("verify.json");
+        let report_arg = report.to_str().expect("report path should be UTF-8");
+        let args = [
+            backend,
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            report_arg,
+            "--",
+            guest,
+            mode,
+        ];
+        let output = hermit(&args);
+        assert_success(&output, &args);
+        assert_eq!(stdout(&output), expected, "{backend} {mode}");
+        let verdict: serde_json::Value = serde_json::from_slice(
+            &fs::read(&report).expect("strict verification wrote no verdict"),
+        )
+        .expect("strict verification verdict is valid JSON");
+        assert_eq!(
+            verdict["bitwise_parity"], true,
+            "{backend} {mode}: {verdict}"
+        );
+        for side in ["left", "right"] {
+            assert!(
+                verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+                "{backend} {mode}: no INFO messages compared: {verdict}"
+            );
+        }
+    }
+}
+
+#[test]
+fn run_kvm_clone_pidfd_gives_the_parent_a_pidfd() {
+    if kvm_unavailable("run_kvm_clone_pidfd_gives_the_parent_a_pidfd") {
+        eprintln!("skipping the KVM clone-pidfd case: /dev/kvm is unavailable");
+        return;
+    }
+    run_clone_pidfd_vfork("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_clone_pidfd_gives_the_parent_a_pidfd() {
+    run_clone_pidfd_vfork("--backend=ptrace");
+}
+
+/// tests/c/exec_with_blocked_sibling.c: the main thread of a two-thread
+/// process execs while its other thread is blocked in `epoll_wait`, a pipe
+/// read, `pthread_cond_wait` or `pause`. Linux's exec kills that thread
+/// wherever it is blocked (`de_thread`, fs/exec.c) and goes on. On KVM the
+/// blocked thread's Tool callback waits for a turn that the exec, which
+/// holds the turn, never gives up, and reverie-kvm waited for it to finish
+/// before replacing the image, so the run hung after the first line
+/// (dh-g9fxwh; `cargo` through its rustup proxy hung the same way). Every
+/// run must print Linux's two lines and reach bitwise parity with INFO
+/// messages compared, on KVM and on ptrace, the reference.
+fn run_exec_with_blocked_sibling(backend: &str) {
+    let _guard = hermit_run_guard();
+    let guest = exec_with_blocked_sibling_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    for mode in ["epoll", "pipe", "futex", "pause"] {
+        let expected = format!("{mode}: exec with the sibling blocked\nafter {mode}: rc=0\n");
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let report = directory.path().join("verify.json");
+        let report_arg = report.to_str().expect("report path should be UTF-8");
+        let args = [
+            backend,
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            report_arg,
+            "--",
+            guest,
+            mode,
+        ];
+        let output = hermit(&args);
+        assert_success(&output, &args);
+        assert_eq!(stdout(&output), expected, "{backend} {mode}");
+        let verdict: serde_json::Value = serde_json::from_slice(
+            &fs::read(&report).expect("strict verification wrote no verdict"),
+        )
+        .expect("strict verification verdict is valid JSON");
+        assert_eq!(
+            verdict["bitwise_parity"], true,
+            "{backend} {mode}: {verdict}"
+        );
+        for side in ["left", "right"] {
+            assert!(
+                verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+                "{backend} {mode}: no INFO messages compared: {verdict}"
+            );
+        }
+    }
+}
+
+#[test]
+fn run_kvm_an_exec_ends_a_blocked_sibling() {
+    if kvm_unavailable("run_kvm_an_exec_ends_a_blocked_sibling") {
+        eprintln!("skipping the KVM exec-with-blocked-sibling case: /dev/kvm is unavailable");
+        return;
+    }
+    run_exec_with_blocked_sibling("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_an_exec_ends_a_blocked_sibling() {
+    run_exec_with_blocked_sibling("--backend=ptrace");
 }
 
 /// tests/c/parked_read_signal_then_exec.c on KVM: a parked pipe read during

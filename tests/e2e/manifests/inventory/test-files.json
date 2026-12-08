@@ -313,6 +313,12 @@
       "why": "tests/c/clone_pidfd.c is owned by hermit-cli/tests/cli.rs: a pidfd from a fork-like clone(CLONE_PIDFD) or clone3's pidfd field must be a pidfd Detcore knows, so pidfd_send_signal through it kills the child, a polled waitid(P_PIDFD) reaps it, it is close-on-exec and the child lacks it, while CLONE_VM, vfork and CLONE_FILES clones, whose pidfds stay untracked, still run as on Linux (https://github.com/rrnewton/hermit/issues/4430). It remains a fixture because the integration test checks exit codes and stdout per mode, one of them at L2."
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/clone_pidfd_vfork.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/clone_pidfd_vfork.c is owned by hermit-cli/tests/cli.rs: run_kvm_clone_pidfd_gives_the_parent_a_pidfd and run_ptrace_clone_pidfd_gives_the_parent_a_pidfd run it on the KVM and ptrace backends, where clone(CLONE_PIDFD) runs in the shapes Go's os/exec uses (its checkClonePidfd probe, CLONE_VM|CLONE_VFORK|CLONE_PIDFD with exit signal 0, and its forkExec spawn with SIGCHLD, both from assembly so the vfork child uses no stack), as a fork with CLONE_PIDFD whose child must not have the pidfd, and with Linux's EINVAL and EFAULT checks. Each mode requires a run --strict --verify --verify-strict run with exact output at bitwise parity on both backends, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/close_range_fds.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
@@ -623,6 +629,12 @@
       "path": "tests/c/exec_pipe_state.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (portable CI)",
       "why": "tests/c/exec_pipe_state.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (portable CI): Blocking pipe EOF across exec and nonblocking I/O contracts are calibrated under strict verification for ptrace and DBT"
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/exec_with_blocked_sibling.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/exec_with_blocked_sibling.c is owned by hermit-cli/tests/cli.rs: run_kvm_an_exec_ends_a_blocked_sibling and run_ptrace_an_exec_ends_a_blocked_sibling run it on the KVM and ptrace backends, where the main thread of a two-thread process execs itself while the other thread is blocked in epoll_wait, a pipe read, pthread_cond_wait or pause. Linux's exec kills that thread wherever it is blocked (de_thread) and goes on; on KVM the blocked thread's Tool callback waited for a turn the exec never gives up, and the run hung after its first line (dh-g9fxwh). Each mode requires a run --strict --verify --verify-strict run with exact two-line output at bitwise parity on both backends, so it remains a guest fixture rather than a manifest cell."
     },
     {
       "disposition": "guest-fixture",
@@ -1691,6 +1703,12 @@
       "path": "tests/c/omitted_procfs_names.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/omitted_procfs_names.c is owned by hermit-cli/tests/cli.rs: the CLI tests detcore_omits_the_procfs_names_outside_the_level_on_every_backend and detcore_omits_the_procfs_names_outside_the_level_on_dbt (DBT's runs, https://github.com/rrnewton/hermit/issues/4783) run it (the first of them natively too, to show that the host has the omitted names) on ptrace, DBT, KVM and e9patch preprocessing with ptrace at --proc=standard and --proc=minimal (verified at L2; SaBRe, LiteInst and in-guest-trap are named as not yet, with their issues), on ptrace without virtualized metadata, and under record and replay. They require /proc names in no level (kallsyms, kcore, sysvipc, sys/kernel/core_pattern and others), and at minimal the standard level's names, to fail as Linux fails a missing procfs name through the calls and spellings it tries, listings to leave them out, and the level's names to stay (https://github.com/rrnewton/hermit/issues/4266). Each run's expected output names the checks it cannot make there (KVM's own /proc, the KVM backend's missing calls, record and replay, the kernel's listings without virtualized metadata). It stays a fixture because a generic manifest cannot compare one guest across backends, levels and modes."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/open_own_exe.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/open_own_exe.c is owned by hermit-cli/tests/cli.rs: run_kvm_open_own_exe_reads_the_running_program and run_ptrace_open_own_exe_reads_the_running_program run it on the KVM and ptrace backends, where the guest opens /proc/self/exe for reading twice, as crun and runc do to copy their own program, and checks that it reads as its own ELF file, names the same file as argv[0] and opens at offset 0. It requires a run --strict --verify --verify-strict run with exact output at bitwise parity on both backends, so it remains a guest fixture rather than a manifest cell."
     },
     {
       "disposition": "manifest-test",
