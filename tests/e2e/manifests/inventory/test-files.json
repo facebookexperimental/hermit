@@ -2528,6 +2528,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/realtime_sibling_signal.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/realtime_sibling_signal.c is owned by hermit-cli/tests/cli.rs: run_kvm_a_realtime_signal_to_a_sibling_thread_reads_as_on_ptrace and run_ptrace_a_realtime_signal_to_a_sibling_thread compile this guest, in which one thread sends SIGRTMIN+2, SIGRTMIN+1 twice and SIGUSR1 with tgkill(2) to a sibling that blocks them and then unblocks them, and require a run --strict --verify --verify-strict run at bitwise parity printing Linux's lines: every real-time instance queued, the standard signal first and the real-time ones in ascending order, each with tgkill's SI_TKILL siginfo. It remains a guest fixture because its CLI test checks bitwise parity and the exact transcript on each backend."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/realtime_signals.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/realtime_signals.c is owned by hermit-cli/tests/cli.rs: The Rust CLI integration test realtime_signals_are_delivered_with_their_values_and_verify compiles this guest, which queues realtime signals to itself with sigqueue values and wakes a thread asleep in sigsuspend with SIGRTMIN+1, then cancels a thread with glibc pthread_cancel (signal 32), and requires the exact handler order, values and SI_QUEUE codes Linux gives together with --verify-strict bitwise parity (https://github.com/rrnewton/reverie/issues/207); it remains a guest fixture because a generic manifest cannot assert this exact output."
