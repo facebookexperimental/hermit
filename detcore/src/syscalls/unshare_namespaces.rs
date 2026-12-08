@@ -42,9 +42,10 @@
 //! `/proc/<pid>/cgroup` relative to the root (`0::/`), which a new cgroup
 //! namespace's root is.
 //!
-//! **Refused by name** ([`Detcore::refuse_unserviceable_operation_because`]):
-//! `CLONE_NEWNET` (Detcore keys ports and its socket cookie run-wide) and
-//! `CLONE_NEWTIME` (Detcore's virtual clock is one for the run). A mask
+//! **Refused by name**, as every namespace operation Detcore does not model
+//! (`syscalls::namespace_refusal`): `CLONE_NEWNET` (Detcore keys ports and its
+//! socket cookie run-wide), `CLONE_NEWTIME` (Detcore's virtual clock is one
+//! for the run), and any flag of the mask no handler names. A mask
 //! naming any of the flags that unshare no namespace
 //! (`CLONE_THREAD`, `CLONE_FS`, `CLONE_SIGHAND`, `CLONE_VM`, `CLONE_FILES`,
 //! `CLONE_SYSVSEM`) keeps the answer Detcore gave before, `EPERM`
@@ -175,8 +176,15 @@ impl<T: RecordOrReplay> Detcore<T> {
                     flags,
                     reason
                 );
-                return Err(self.refuse_unshare(guest, Errno::EPERM, reason).await);
+                return Err(self.refuse_unshare_by_name(guest, flags).await);
             }
+        }
+        // A flag inside `UNSHARE_FLAGS` that names nothing this module, the
+        // mount model or the residual above handles (none at Linux 7.1; a
+        // newer kernel's) is refused by name, never performed: the injected
+        // unshare carries the guest's whole mask.
+        if flags & !(OTHER_NAMESPACE_FLAGS | MOUNT_NAMESPACE_FLAGS) != 0 {
+            return Err(self.refuse_unshare_by_name(guest, flags).await);
         }
         let new_user = flags & libc::CLONE_NEWUSER as u64 != 0;
         let plan = OtherNsPlan {
@@ -235,7 +243,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         if plan.flags & libc::CLONE_NEWPID as u64 != 0 && plan.children_differed {
             let reason = "unshare(CLONE_NEWPID) succeeded for a task whose children PID namespace already differed from its own, which Linux refuses (copy_pid_ns): the performer and Detcore's record disagree";
             detlog!("[dtid {}] {}", dettid, reason);
-            return Err(self.refuse_unshare(guest, Errno::EINVAL, reason).await);
+            return Err(self
+                .refuse_unshare_divergence(guest, Errno::EINVAL, reason)
+                .await);
         }
         let Some(made) = crate::tool_global::unshare_namespaces(
             guest,
@@ -270,22 +280,37 @@ impl<T: RecordOrReplay> Detcore<T> {
         Ok(())
     }
 
-    /// Refuse an `unshare` by name: the reason on stderr and in the log, then
-    /// the unsupported-operation policy, which ends a fail-closed run and
-    /// otherwise gives the guest `fallback`
-    /// ([`Self::refuse_unserviceable_operation_because`], which also marks
-    /// the call refused in the histogram).
-    async fn refuse_unshare<G: Guest<Self>>(
+    /// Refuse `unshare(flags)` by name, as every namespace operation Detcore
+    /// does not model is refused (`syscalls::namespace_refusal`): the run
+    /// stops under the default fail-closed policy; with
+    /// `--allow-unsupported-syscalls` the guest receives `EPERM`.
+    async fn refuse_unshare_by_name<G: Guest<Self>>(&self, guest: &mut G, flags: u64) -> Error {
+        let call = Syscall::from_raw(
+            Sysno::unshare,
+            reverie::syscalls::SyscallArgs::new(flags as usize, 0, 0, 0, 0, 0),
+        );
+        match self.refuse_namespace_operation(guest, call).await {
+            Err(error) => error,
+            Ok(_) => Errno::EPERM.into(),
+        }
+    }
+
+    /// Report a performed `unshare` whose outcome Detcore's record says Linux
+    /// would not have given (`reason`) as a named divergence: the reason on
+    /// stderr and in the log, then the unsupported-operation policy, which
+    /// ends a fail-closed run and otherwise gives the guest `fallback`
+    /// ([`Self::refuse_unserviceable_operation_because`]).
+    async fn refuse_unshare_divergence<G: Guest<Self>>(
         &self,
         guest: &mut G,
         fallback: Errno,
         reason: &str,
     ) -> Error {
-        tracing::error!("[detcore, dtid {}] {}", guest.thread_state().dettid, reason);
-        if guest.config().panic_on_unsupported_syscalls {
-            use std::io::Write as _;
-            let _ = writeln!(crate::util::RetryingStderr, "hermit: {reason}");
-        }
+        let dettid = guest.thread_state().dettid;
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!("[dtid {dettid}] {reason}"),
+        );
         match self
             .refuse_unserviceable_operation_because(guest, Sysno::unshare, fallback, reason)
             .await

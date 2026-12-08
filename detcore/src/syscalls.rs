@@ -44,6 +44,7 @@ pub(crate) use io::tool_runs_in_guest_process;
 pub(crate) mod memory;
 mod misc;
 mod namespace;
+pub(crate) mod namespace_refusal;
 pub(crate) use namespace::anonymous_object_devices;
 pub(crate) use namespace::guest_task_procfs;
 pub(crate) mod binder;
