@@ -100,6 +100,13 @@ fn canonical_namespace_target(path: &Path) -> Option<&'static [u8]> {
     canonical_namespace_name(namespace)
 }
 
+/// Whether `path` spells a namespace link (`/proc/<pid>/ns/<name>`,
+/// `/proc/<pid>/task/<tid>/ns/<name>`, with `self` and `thread-self`): a
+/// cheap test before [`Detcore::nsfs_target_of`].
+pub(crate) fn is_namespace_link_spelling(path: &Path) -> bool {
+    namespace_link_subject(path).is_some()
+}
+
 /// Whose namespace link a `/proc` spelling names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NamespaceLinkSubject {
@@ -1086,6 +1093,45 @@ impl<T: RecordOrReplay> Detcore<T> {
             Some(None) => Some(Err(Errno::ENOENT)),
             None => Some(Ok(fixed.to_vec())),
         }
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-setns): the namespace an nsfs file
+    // opened by a namespace link names.
+    /// The namespace an nsfs file opened by the namespace link spelled `path`
+    /// names, as Detcore numbers it (`other_namespaces::NsfsTarget`): the one
+    /// the link shows at the open, by the same subject task and record as
+    /// [`Self::namespace_link_target`]. `None` for a spelling that names no
+    /// namespace link, for a task the procfs instance does not show (the
+    /// open fails then), and for a `pid_for_children` link with no target.
+    pub(crate) async fn nsfs_target_of<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        path: &Path,
+    ) -> Option<crate::scheduler::other_namespaces::NsfsTarget> {
+        use crate::scheduler::other_namespaces::NamespaceLinks;
+        use crate::scheduler::other_namespaces::NsfsTarget;
+        let (subject, name) = namespace_link_subject(path)?;
+        let own_thread = guest.thread_state().dettid;
+        let task = match subject {
+            NamespaceLinkSubject::OwnProcess => self.own_detpid(guest),
+            NamespaceLinkSubject::OwnThread => own_thread,
+            NamespaceLinkSubject::Task(number) => {
+                self.namespace_link_task(guest, path, number).await?
+            }
+        };
+        let containers = NamespaceLinks {
+            pid_for_children: Some(0),
+            ..Default::default()
+        };
+        let links = if task == own_thread && !guest.thread_state().namespaces_differ {
+            containers
+        } else {
+            crate::tool_global::namespace_links(guest, task)
+                .await
+                .unwrap_or(containers)
+        };
+        NsfsTarget::of_link(&links, name)
     }
 
     async fn canonicalize_namespace_readlink_result<G>(

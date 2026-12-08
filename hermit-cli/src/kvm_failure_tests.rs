@@ -469,7 +469,7 @@ fn kvm_named_refusals_are_policy_refusals_and_other_errors_stay_failures() {
         preemption_recording: Err("recording control".to_owned()),
         summary: Ok(()),
     };
-    let refusals: [fn() -> reverie_kvm::Error; 3] = [
+    let refusals: [fn() -> reverie_kvm::Error; 5] = [
         || reverie_kvm::Error::PotentiallyBlockingZeroRead { fd: 3 },
         || reverie_kvm::Error::BlockingInotifyRead { fd: 4 },
         // A shared-file operation the program asked for and the backend
@@ -478,6 +478,11 @@ fn kvm_named_refusals_are_policy_refusals_and_other_errors_stay_failures() {
             operation: "shared-file fork snapshot",
             reason: "another thread of the process is alive",
         },
+        // An exec that killed a thread whose signal removal its Tool had
+        // not acknowledged.
+        || reverie_kvm::Error::ExecDuringSignalAcknowledgment { tid: 5 },
+        // An exec by a thread other than its process's first thread.
+        || reverie_kvm::Error::GuestThreadExecUnsupported,
     ];
     let failures: [fn() -> reverie_kvm::Error; 4] = [
         || reverie_kvm::Error::UnexpectedVcpuExit("hlt".to_owned()),

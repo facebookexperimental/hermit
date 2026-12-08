@@ -1085,6 +1085,19 @@ pub(crate) const fn is_detcore_kept_state_syscall(sysno: Sysno) -> bool {
     matches!(sysno, Sysno::sethostname | Sysno::setdomainname)
 }
 
+/// Syscalls that read the state [`is_detcore_kept_state_syscall`] changes,
+/// which Detcore answers from its record rather than the kernel: `uname`,
+/// whose node and domain names are the caller's UTS namespace's in that
+/// record. A backend that lets the guest execute one outside
+/// `Detcore::handle_syscall_event` reads the kernel's names instead, which
+/// differ from the record once a guest has made a UTS namespace or named
+/// one, since a guest never changes the kernel's: such a backend refuses
+/// these where determinism is claimed (the DBT copied pre-exec child, under
+/// `--strict`).
+pub(crate) const fn is_detcore_kept_state_read_syscall(sysno: Sysno) -> bool {
+    matches!(sysno, Sysno::uname)
+}
+
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(#722): Deterministic EPERM refusal set.
 /// Privileged system-administration syscalls that mutate global kernel or host

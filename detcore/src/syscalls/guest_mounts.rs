@@ -46,6 +46,7 @@ use reverie::syscalls::SyscallArgs;
 use reverie::syscalls::SyscallInfo;
 use reverie::syscalls::Sysno;
 
+use crate::guest_mounts::DirIdentity;
 use crate::guest_mounts::KernelMount;
 use crate::guest_mounts::KernelTable;
 use crate::guest_mounts::MountOp;
@@ -56,11 +57,23 @@ use crate::guest_mounts::WireFact;
 use crate::guest_mounts::WireFileType;
 use crate::record_or_replay::RecordOrReplay;
 use crate::tool_local::Detcore;
+use crate::types::DetTid;
 
 /// `listmount(2)`: list from the root of the caller's namespace.
 const LSMT_ROOT: u64 = u64::MAX;
 /// `struct mnt_id_req`, first version (no namespace ID: the caller's).
 const MNT_ID_REQ_SIZE_VER0: u32 = 24;
+/// `struct mnt_id_req` with `mnt_ns_id`: the namespace to list or to state
+/// a mount of, by its ID (Linux 6.11).
+const MNT_ID_REQ_SIZE_VER1: u32 = 32;
+/// `PIDFD_GET_MNT_NAMESPACE`, `_IO(PIDFS_IOCTL_MAGIC, 3)`: an nsfs
+/// descriptor of the mount namespace of the task a pidfd names.
+const PIDFD_GET_MNT_NAMESPACE: usize = 0xff03;
+/// `NS_GET_MNTNS_ID`, `_IOR(NSIO, 0x5, __u64)`: the ID of the mount
+/// namespace an nsfs descriptor names.
+const NS_GET_MNTNS_ID: usize = 0x8008_b705;
+/// `PIDFD_THREAD` (`O_EXCL`): a pidfd for any thread, not only a leader.
+const PIDFD_THREAD: usize = 0o200;
 /// `statmount(2)` request mask: superblock and mount basics, propagation
 /// source, root, mount point, filesystem type, namespace ID, filesystem
 /// options and source.
@@ -101,6 +114,8 @@ const DATA_OFFSET: usize = 144 * 1024;
 const DATA_LEN: usize = 16 * 1024;
 /// `capget`'s header (8 bytes) then its two data words (24 bytes).
 const CAP_OFFSET: usize = NAME_OFFSET + 2048;
+/// `NS_GET_MNTNS_ID`'s answer (8 bytes).
+const NS_ID_OFFSET: usize = CAP_OFFSET + 64;
 
 /// A transient private mapping in the calling thread.
 struct Scratch {
@@ -248,9 +263,23 @@ impl<T: RecordOrReplay> Detcore<T> {
         // namespace): the reading is then not one state of the table, so it
         // is taken again, a bounded number of times. What the model makes
         // of the consistent reading is unchanged.
+        self.read_table_in(guest, scratch, list_from, None).await
+    }
+
+    /// [`Self::read_table`] of the namespace the kernel numbers `in_ns`, when
+    /// given, rather than the caller's: listed from that namespace's root
+    /// (`grab_requested_root`), so its mount points are from that root, the
+    /// form every reading of a namespace takes.
+    async fn read_table_in<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        list_from: Option<u64>,
+        in_ns: Option<u64>,
+    ) -> Result<KernelTable, PerformerFailure> {
         let mut attempts = 0;
         loop {
-            match self.read_table_once(guest, scratch, list_from).await {
+            match self.read_table_once(guest, scratch, list_from, in_ns).await {
                 Err(PerformerFailure::Other(detail))
                     if detail.starts_with(VANISHED_DURING_READ) && attempts < 3 =>
                 {
@@ -266,14 +295,29 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         scratch: &Scratch,
         list_from: Option<u64>,
+        in_ns: Option<u64>,
     ) -> Result<KernelTable, PerformerFailure> {
+        // A `struct mnt_id_req`: `mnt_id` and `param`, and the namespace when
+        // it is not the caller's.
+        let request = |mnt_id: u64, param: u64| -> Vec<u8> {
+            let mut req = vec![0_u8; if in_ns.is_some() { 32 } else { 24 }];
+            let size = if in_ns.is_some() {
+                MNT_ID_REQ_SIZE_VER1
+            } else {
+                MNT_ID_REQ_SIZE_VER0
+            };
+            req[0..4].copy_from_slice(&size.to_le_bytes());
+            req[8..16].copy_from_slice(&mnt_id.to_le_bytes());
+            req[16..24].copy_from_slice(&param.to_le_bytes());
+            if let Some(ns) = in_ns {
+                req[24..32].copy_from_slice(&ns.to_le_bytes());
+            }
+            req
+        };
         let mut ids: Vec<u64> = Vec::new();
         let mut last = 0_u64;
         loop {
-            let mut req = [0_u8; 24];
-            req[0..4].copy_from_slice(&MNT_ID_REQ_SIZE_VER0.to_le_bytes());
-            req[8..16].copy_from_slice(&list_from.unwrap_or(LSMT_ROOT).to_le_bytes());
-            req[16..24].copy_from_slice(&last.to_le_bytes());
+            let req = request(list_from.unwrap_or(LSMT_ROOT), last);
             guest
                 .memory()
                 .write_exact(scratch.addr_mut(REQ_OFFSET), &req)
@@ -312,10 +356,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let mut mounts = Vec::with_capacity(ids.len());
         let mut ns_id = 0;
         for id in ids {
-            let mut req = [0_u8; 24];
-            req[0..4].copy_from_slice(&MNT_ID_REQ_SIZE_VER0.to_le_bytes());
-            req[8..16].copy_from_slice(&id.to_le_bytes());
-            req[16..24].copy_from_slice(&STATMOUNT_MASK.to_le_bytes());
+            let req = request(id, STATMOUNT_MASK);
             guest
                 .memory()
                 .write_exact(scratch.addr_mut(REQ_OFFSET), &req)
@@ -744,12 +785,15 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// performer injects): refused by name through the same policy as every
     /// named refusal (the run stops; with `--allow-unsupported-syscalls` the
     /// guest gets `EPERM`), never Linux's answer and never a divergence. The
-    /// rule is about the provider's answer, not about a backend.
+    /// rule is about the provider's answer, not about a backend. `declined`
+    /// is the reason a provider that carries the call for other tasks gave
+    /// for declining it for this one, which the refusal names instead.
     async fn refuse_provider_unimplemented<G: Guest<Self>>(
         &self,
         guest: &mut G,
         call: Syscall,
         injected: &'static str,
+        declined: Option<&'static str>,
     ) -> Result<i64, Error> {
         let sysno = call.number();
         let (_, raw) = call.into_parts();
@@ -771,14 +815,16 @@ impl<T: RecordOrReplay> Detcore<T> {
             };
             crate::syscalls::namespace_refusal::describe_call(sysno, args, &mut string)
         };
-        crate::detlog!(
-            "[mounts] {} refused: the Linux provider beneath this backend does not implement {}",
-            sysno,
-            injected
-        );
+        let why = match declined {
+            Some(diagnostic) => format!("the Linux provider declines {injected}: {diagnostic}"),
+            None => {
+                format!("the Linux provider beneath this backend does not implement {injected}")
+            }
+        };
+        crate::detlog!("[mounts] {} refused: {}", sysno, why);
         let reason = format!(
-            "{described}: the Linux provider beneath this backend does not implement {injected} \
-             (named refusal; with --allow-unsupported-syscalls the guest receives EPERM)"
+            "{described}: {why} (named refusal; with --allow-unsupported-syscalls the guest \
+             receives EPERM)"
         );
         crate::syscalls::helpers::report_refusal_reason(
             self.cfg.panic_on_unsupported_syscalls,
@@ -800,6 +846,22 @@ impl<T: RecordOrReplay> Detcore<T> {
         op: MountOp,
         paths: &[(usize, bool)],
     ) -> Result<i64, Error> {
+        self.guest_mount_transition_performing(guest, call, call, op, paths)
+            .await
+    }
+
+    /// [`Self::guest_mount_transition`] of the guest's `call`, performing
+    /// `performed` in its place: an `unshare`'s mask less the bits Detcore
+    /// performs itself (`handle_unshare_mount_ns`). Refusals and
+    /// divergences name the guest's call.
+    async fn guest_mount_transition_performing<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+        performed: Syscall,
+        op: MountOp,
+        paths: &[(usize, bool)],
+    ) -> Result<i64, Error> {
         let scratch = match self.map_scratch(guest).await {
             Ok(scratch) => scratch,
             Err(failure) => {
@@ -809,10 +871,170 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         };
         let outcome = self
-            .transition_with_scratch(guest, &scratch, call, &op, paths)
+            .transition_with_scratch(guest, &scratch, performed, &op, paths)
             .await;
         self.unmap_scratch(guest, scratch).await;
         self.finish_transition(guest, call, outcome).await
+    }
+
+    /// After a clone with CLONE_NEWNS that the kernel made, before the child
+    /// runs: the model makes the child's namespace as Linux made it
+    /// (`copy_mnt_ns`, as for an unshare: propagation of the copies, locks
+    /// only under a less privileged owner, the shown and hidden mounts
+    /// carried over), checked against the child's table, which the parent
+    /// reads now by the namespace's ID (`MountOp::CloneMountNs`). `child_tid`
+    /// is the child as the caller's PID namespace numbers it, `child` as
+    /// Detcore does. A clone the model cannot follow is said by name, and
+    /// the child's mount-family calls are then refused by name
+    /// (`GuestMountState::prepare`); a disagreement stops the run by name.
+    pub(crate) async fn model_clone_mount_ns<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        flags: u64,
+        child_tid: i32,
+        child: DetTid,
+    ) -> Result<(), Error> {
+        let op = MountOp::CloneMountNs {
+            flags,
+            child: child.as_raw(),
+        };
+        let outcome = match self.map_scratch(guest).await {
+            Ok(scratch) => {
+                let outcome = self
+                    .clone_with_scratch(guest, &scratch, &op, child_tid)
+                    .await;
+                self.unmap_scratch(guest, scratch).await;
+                outcome
+            }
+            Err(failure) => failure.before_perform(),
+        };
+        let not_followed = |why: String| {
+            tracing::warn!(
+                "[mounts] {}: the child's mount namespace is not modeled ({why}); its \
+                 mount-family calls are refused by name",
+                op.describe()
+            );
+            crate::detlog!("[mounts] {} not modeled: {}", op.describe(), why);
+        };
+        match outcome {
+            Transition::Guest(_) => Ok(()),
+            Transition::Refused(why) => {
+                not_followed(why);
+                Ok(())
+            }
+            Transition::ProviderUnsupported(call) => {
+                not_followed(format!(
+                    "the Linux provider beneath this backend does not implement {call}"
+                ));
+                Ok(())
+            }
+            Transition::ProviderDeclined(call, diagnostic) => {
+                not_followed(format!(
+                    "the Linux provider beneath this backend declined {call}: {diagnostic}"
+                ));
+                Ok(())
+            }
+            Transition::Diverged(what, detail) => self
+                .mount_divergence(guest, sysno, what, &detail)
+                .await
+                .map(|_| ()),
+        }
+    }
+
+    async fn clone_with_scratch<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        op: &MountOp,
+        child_tid: i32,
+    ) -> Transition {
+        // The parent's namespace, seeded or checked as before any call; a
+        // clone leaves it as it was.
+        if let Err(outcome) = self.prepare_transition(guest, scratch, op, &[]).await {
+            return outcome;
+        }
+        let child_ns = match self.mount_ns_id_of(guest, scratch, child_tid).await {
+            Ok(id) => id,
+            Err(failure) => return failure.before_perform(),
+        };
+        let table = match self
+            .read_table_in(guest, scratch, None, Some(child_ns))
+            .await
+        {
+            Ok(table) => table,
+            Err(failure) => return failure.before_perform(),
+        };
+        let now = self.mount_clock(guest);
+        let reply = crate::tool_global::guest_mounts(
+            guest,
+            MountRpc::Commit {
+                op: op.clone(),
+                facts: Vec::new(),
+                outcome: Outcome {
+                    result: Ok(i64::from(child_tid)),
+                    table,
+                },
+                now,
+            },
+        )
+        .await;
+        match reply {
+            MountReply::Committed { summary, .. } => {
+                crate::detlog!("[mounts] committed {}", summary);
+                Transition::Guest(Ok(0))
+            }
+            MountReply::Refuse { reason, .. } => Transition::Refused(reason),
+            MountReply::Diverged { detail } => Transition::Diverged("commit", detail),
+            other => Transition::Diverged("commit", format!("{other:?}")),
+        }
+    }
+
+    /// The kernel's ID of the mount namespace of the task the caller's PID
+    /// namespace numbers `pid`: through a pidfd (`PIDFD_GET_MNT_NAMESPACE`,
+    /// then `NS_GET_MNTNS_ID` on the namespace descriptor), with no procfs.
+    async fn mount_ns_id_of<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        pid: i32,
+    ) -> Result<u64, PerformerFailure> {
+        let pidfd = guest
+            .inject_with_retry(raw(
+                Sysno::pidfd_open,
+                [pid as usize, PIDFD_THREAD, 0, 0, 0, 0],
+            ))
+            .await
+            .map_err(|e| failed("pidfd_open", "pidfd_open of the child", e))?
+            as usize;
+        let nsfd = guest
+            .inject_with_retry(raw(
+                Sysno::ioctl,
+                [pidfd, PIDFD_GET_MNT_NAMESPACE, 0, 0, 0, 0],
+            ))
+            .await;
+        let _ = guest
+            .inject_with_retry(raw(Sysno::close, [pidfd, 0, 0, 0, 0, 0]))
+            .await;
+        let nsfd = nsfd.map_err(|e| failed("ioctl", "PIDFD_GET_MNT_NAMESPACE", e))? as usize;
+        let asked = guest
+            .inject_with_retry(raw(
+                Sysno::ioctl,
+                [nsfd, NS_GET_MNTNS_ID, scratch.at(NS_ID_OFFSET), 0, 0, 0],
+            ))
+            .await;
+        let _ = guest
+            .inject_with_retry(raw(Sysno::close, [nsfd, 0, 0, 0, 0, 0]))
+            .await;
+        asked.map_err(|e| failed("ioctl", "NS_GET_MNTNS_ID", e))?;
+        let mut id = [0_u8; 8];
+        guest
+            .memory()
+            .read_exact(scratch.addr(NS_ID_OFFSET), &mut id)
+            .map_err(|e| {
+                PerformerFailure::Other(format!("reading NS_GET_MNTNS_ID's answer: {e}"))
+            })?;
+        Ok(u64::from_le_bytes(id))
     }
 
     /// The root a `chroot` of the guest's `path` gives, identified as an
@@ -849,12 +1071,108 @@ impl<T: RecordOrReplay> Detcore<T> {
             Transition::Guest(result) => result,
             Transition::Refused(reason) => self.refuse_mount_by_name(guest, call, &reason).await,
             Transition::ProviderUnsupported(name) => {
-                self.refuse_provider_unimplemented(guest, call, name).await
+                self.refuse_provider_unimplemented(guest, call, name, None)
+                    .await
+            }
+            Transition::ProviderDeclined(name, diagnostic) => {
+                self.refuse_provider_unimplemented(guest, call, name, Some(diagnostic))
+                    .await
             }
             Transition::Diverged(what, detail) => {
                 self.mount_divergence(guest, sysno, what, &detail).await
             }
         }
+    }
+
+    /// The start of every transition: the caller's namespace and
+    /// capability for the model (`MountRpc::Prepare`), then a seed of a
+    /// namespace met for the first time, or a check of the model against a
+    /// fresh reading outside any transition. `Ok(list_from)`, the mount to
+    /// list the caller's namespace from (`MountReply::Prepared`), or the
+    /// transition's outcome when it cannot go on.
+    async fn prepare_transition<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        op: &MountOp,
+        facts: &[Result<WireFact, i32>],
+    ) -> Result<Option<u64>, Transition> {
+        let kernel_ns = match self.kernel_ns_id(guest, scratch).await {
+            Ok(id) => id,
+            Err(failure) => return Err(failure.before_perform()),
+        };
+        let cap_sys_admin = match self.caller_holds_cap_sys_admin(guest, scratch).await {
+            Ok(held) => held,
+            Err(failure) => return Err(failure.before_perform()),
+        };
+        let list_from = match crate::tool_global::guest_mounts(
+            guest,
+            MountRpc::Prepare {
+                kernel_ns,
+                cap_sys_admin,
+            },
+        )
+        .await
+        {
+            MountReply::Prepared {
+                needs_seed: false,
+                list_from,
+            } => {
+                // A reading before the call, outside any transition: the
+                // host may have detached hidden mounts since the last one
+                // (a removed mount point detaches its mounts everywhere).
+                let table = match self.read_table(guest, scratch, list_from).await {
+                    Ok(table) => table,
+                    Err(failure) => return Err(failure.before_perform()),
+                };
+                // The operands were identified before this reading: a call
+                // whose operand the host detached in between depends on it.
+                let operands = facts
+                    .iter()
+                    .flatten()
+                    .map(|fact| fact.kernel_mount_id)
+                    .collect();
+                match crate::tool_global::guest_mounts(
+                    guest,
+                    MountRpc::Reconcile { table, operands },
+                )
+                .await
+                {
+                    MountReply::Seeded => {}
+                    MountReply::Diverged { detail } => {
+                        return Err(Transition::Diverged("reconcile", detail));
+                    }
+                    other => return Err(Transition::Diverged("reconcile", format!("{other:?}"))),
+                }
+                list_from
+            }
+            MountReply::Prepared {
+                needs_seed: true,
+                list_from,
+            } => {
+                let table = match self.read_table(guest, scratch, list_from).await {
+                    Ok(table) => table,
+                    Err(failure) => return Err(failure.before_perform()),
+                };
+                let now = self.mount_clock(guest);
+                match crate::tool_global::guest_mounts(guest, MountRpc::Seed { table, now }).await {
+                    MountReply::Seeded => {}
+                    MountReply::Diverged { detail } => {
+                        return Err(Transition::Diverged("seed", detail));
+                    }
+                    other => return Err(Transition::Diverged("seed", format!("{other:?}"))),
+                }
+                list_from
+            }
+            MountReply::Refuse { reason, .. } => {
+                crate::detlog!("[mounts] {} refused: {}", op.describe(), reason);
+                return Err(Transition::Refused(format!(
+                    "the mount model does not cover it ({reason})"
+                )));
+            }
+            other => return Err(Transition::Diverged("prepare", format!("{other:?}"))),
+        };
+        Ok(list_from)
     }
 
     async fn transition_with_scratch<G: Guest<Self>>(
@@ -881,69 +1199,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
         }
         // Seed the caller's namespace from the kernel at its first
-        // transition (step C).
-        let kernel_ns = match self.kernel_ns_id(guest, scratch).await {
-            Ok(id) => id,
-            Err(failure) => return failure.before_perform(),
-        };
-        let cap_sys_admin = match self.caller_holds_cap_sys_admin(guest, scratch).await {
-            Ok(held) => held,
-            Err(failure) => return failure.before_perform(),
-        };
-        let list_from = match crate::tool_global::guest_mounts(
-            guest,
-            MountRpc::Prepare {
-                kernel_ns,
-                cap_sys_admin,
-            },
-        )
-        .await
-        {
-            MountReply::Prepared {
-                needs_seed: false,
-                list_from,
-            } => {
-                // A reading before the call, outside any transition: the
-                // host may have detached hidden mounts since the last one
-                // (a removed mount point detaches its mounts everywhere).
-                let table = match self.read_table(guest, scratch, list_from).await {
-                    Ok(table) => table,
-                    Err(failure) => return failure.before_perform(),
-                };
-                match crate::tool_global::guest_mounts(guest, MountRpc::Reconcile { table }).await {
-                    MountReply::Seeded => {}
-                    MountReply::Diverged { detail } => {
-                        return Transition::Diverged("reconcile", detail);
-                    }
-                    other => return Transition::Diverged("reconcile", format!("{other:?}")),
-                }
-                list_from
-            }
-            MountReply::Prepared {
-                needs_seed: true,
-                list_from,
-            } => {
-                let table = match self.read_table(guest, scratch, list_from).await {
-                    Ok(table) => table,
-                    Err(failure) => return failure.before_perform(),
-                };
-                let now = self.mount_clock(guest);
-                match crate::tool_global::guest_mounts(guest, MountRpc::Seed { table, now }).await {
-                    MountReply::Seeded => {}
-                    MountReply::Diverged { detail } => {
-                        return Transition::Diverged("seed", detail);
-                    }
-                    other => return Transition::Diverged("seed", format!("{other:?}")),
-                }
-                list_from
-            }
-            MountReply::Refuse { reason, .. } => {
-                crate::detlog!("[mounts] {} refused: {}", op.describe(), reason);
-                return Transition::Refused(format!(
-                    "the mount model does not cover it ({reason})"
-                ));
-            }
-            other => return Transition::Diverged("prepare", format!("{other:?}")),
+        // transition (step C), or check the model against a fresh reading.
+        let list_from = match self.prepare_transition(guest, scratch, op, &facts).await {
+            Ok(list_from) => list_from,
+            Err(outcome) => return outcome,
         };
         let decision = crate::tool_global::guest_mounts(
             guest,
@@ -1004,23 +1263,45 @@ impl<T: RecordOrReplay> Detcore<T> {
             other => return Transition::Diverged("decide", format!("{other:?}")),
         }
         crate::detlog!("[mounts] {} admitted", op.describe());
-        // An overlay an unmount removes leaves its own temporary files in its
-        // work directory (`present_overlay_temp_names`): note where, before
-        // the mount is gone.
-        let overlay_workdir = match (op, facts.first()) {
-            (MountOp::Umount { .. }, Some(Ok(fact))) => match self
-                .overlay_workdir(guest, scratch, fact.kernel_mount_id)
-                .await
-            {
-                Ok(workdir) => workdir,
+        // An unmount can release a guest overlay's superblock, after which
+        // its temporary names are presented (`present_released_overlays`):
+        // watch each guest overlay the caller reaches for the kernel's
+        // release, before the call.
+        let watch = match op {
+            MountOp::Umount { .. } => match self.watch_guest_overlays(guest, scratch).await {
+                Ok(watch) => watch,
                 Err(failure) => return failure.before_perform(),
             },
             _ => None,
         };
         // Perform: the guest's own call, as made.
         let result = guest.inject_with_retry(call).await;
+        // A provider that carries this call for other tasks but declines it
+        // for this one names why with a typed refusal, taken before another
+        // injection replaces it.
+        let declined = if result == Err(Errno::ENOSYS) {
+            guest
+                .take_unsupported_refusal()
+                .filter(|refusal| refusal.errno == Errno::ENOSYS)
+                .map(|refusal| refusal.diagnostic)
+        } else {
+            None
+        };
+        // The superblocks the call shut down: the kernel did so before the
+        // caller next returned to user space, which every injection does
+        // first (`cleanup_mnt` from `task_work`, fs/namespace.c).
+        let released = match watch {
+            Some(watch) => match self.released_overlays(guest, scratch, watch).await {
+                Ok(released) => released,
+                Err(failure) => return failure.after_perform("overlay temporary names"),
+            },
+            None => ReleasedOverlays::default(),
+        };
         if result == Err(Errno::ENOSYS) {
-            return Transition::ProviderUnsupported(call.number().name());
+            return match declined {
+                Some(diagnostic) => Transition::ProviderDeclined(call.number().name(), diagnostic),
+                None => Transition::ProviderUnsupported(call.number().name()),
+            };
         }
         let table = match self.read_table(guest, scratch, list_from).await {
             Ok(table) => table,
@@ -1056,9 +1337,14 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
                 // AUTONOMOUS-BOT-IMPLEMENTED
                 if result.is_ok()
-                    && let Some(workdir) = overlay_workdir
+                    && is_new_overlay(op)
+                    && let Err(failure) = self.track_new_overlay(guest, scratch, call).await
+                {
+                    return failure.after_perform("overlay temporary names");
+                }
+                if result.is_ok()
                     && let Err(failure) = self
-                        .present_overlay_temp_names(guest, scratch, &workdir)
+                        .present_released_overlays(guest, scratch, released)
                         .await
                 {
                     return failure.after_perform("overlay temporary names");
@@ -1076,11 +1362,11 @@ impl<T: RecordOrReplay> Detcore<T> {
 
     /// The work directory of the overlay mount the kernel numbers
     /// `kernel_mount_id` (its `workdir=` option, `overlay_workdir_option`),
-    /// or `None` for any other filesystem and for an overlay without an
-    /// upper layer, which has no work directory. Read before the unmount,
-    /// while the mount exists. A step that fails is a failure by name, so
-    /// the unmount is refused rather than performed with the overlay's
-    /// temporary names left as the host gave them.
+    /// or `None` for an overlay without an upper layer, which has no work
+    /// directory. Read right after the `mount` that created it, in the
+    /// mounter, whose root and working directory the kernel resolved the
+    /// option from. A step that fails, or a mount that is not an overlay,
+    /// is a failure by name.
     async fn overlay_workdir<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -1095,7 +1381,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             .memory()
             .write_exact(scratch.addr_mut(REQ_OFFSET), &req)
             .map_err(|e| {
-                PerformerFailure::Other(format!("staging the overlay check's statmount: {e}"))
+                PerformerFailure::Other(format!("staging the new overlay's statmount: {e}"))
             })?;
         guest
             .inject_with_retry(raw(
@@ -1110,19 +1396,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                 ],
             ))
             .await
-            .map_err(|errno| {
-                failed(
-                    "statmount",
-                    "statmount of the mount to unmount (overlay check)",
-                    errno,
-                )
-            })?;
+            .map_err(|errno| failed("statmount", "statmount of the new overlay mount", errno))?;
         let mut head = [0_u8; 4];
         guest
             .memory()
             .read_exact(scratch.addr(STATMOUNT_OFFSET), &mut head)
             .map_err(|e| {
-                PerformerFailure::Other(format!("reading the overlay check's statmount: {e}"))
+                PerformerFailure::Other(format!("reading the new overlay's statmount: {e}"))
             })?;
         let size = (u32::from_le_bytes(head) as usize).clamp(STATMOUNT_HEADER, STATMOUNT_LEN);
         let mut buf = vec![0_u8; size];
@@ -1130,41 +1410,463 @@ impl<T: RecordOrReplay> Detcore<T> {
             .memory()
             .read_exact(scratch.addr(STATMOUNT_OFFSET), &mut buf)
             .map_err(|e| {
-                PerformerFailure::Other(format!("reading the overlay check's statmount: {e}"))
+                PerformerFailure::Other(format!("reading the new overlay's statmount: {e}"))
             })?;
         let mask = le_u64(&buf, 8);
-        if mask & STATMOUNT_FS_TYPE == 0 {
-            return Err(PerformerFailure::Other(
-                "statmount of the mount to unmount gave no filesystem type (overlay check)"
-                    .to_owned(),
-            ));
-        }
         let strings = &buf[STATMOUNT_HEADER..];
-        if sm_string(strings, le_u32(&buf, 36)) != b"overlay" {
-            return Ok(None);
+        if mask & STATMOUNT_FS_TYPE == 0 || sm_string(strings, le_u32(&buf, 36)) != b"overlay" {
+            return Err(PerformerFailure::Other(
+                "the mount an overlay mount created does not read back as an overlay".to_owned(),
+            ));
         }
         // An overlay always shows its layers: no options is a failed reading.
         if mask & STATMOUNT_MNT_OPTS == 0 {
             return Err(PerformerFailure::Other(
-                "statmount gave no options for the overlay to unmount".to_owned(),
+                "statmount gave no options for the new overlay".to_owned(),
             ));
         }
         overlay_workdir_option(&sm_string(strings, le_u32(&buf, 4)))
             .map_err(PerformerFailure::Other)
     }
 
-    /// Present the temporary files an unmounted overlay left in its work
-    /// directory's `work` subdirectory under names of this run's own.
+    /// The identity `statx` gives of the object `path` (a NUL-terminated
+    /// string at scratch offset `path_at`) names from `dirfd` with `flags`,
+    /// with its `stx_mnt_id` (unique), or Linux's errno for the lookup.
+    async fn statx_identity<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        dirfd: usize,
+        path_at: usize,
+        flags: i32,
+    ) -> Result<Result<(DirIdentity, u32, u64), Errno>, PerformerFailure> {
+        const STATX_INO: u32 = 0x100;
+        const STATX_BTIME: u32 = 0x800;
+        let mask = STATX_TYPE | STATX_INO | STATX_BTIME | STATX_MNT_ID_UNIQUE;
+        match guest
+            .inject_with_retry(raw(
+                Sysno::statx,
+                [
+                    dirfd,
+                    scratch.at(path_at),
+                    flags as usize,
+                    mask as usize,
+                    scratch.at(STATX_OFFSET),
+                    0,
+                ],
+            ))
+            .await
+        {
+            Ok(_) => {}
+            Err(Errno::ENOSYS) => return Err(PerformerFailure::Unimplemented("statx")),
+            Err(errno) => return Ok(Err(errno)),
+        }
+        let mut stx = [0_u8; 256];
+        guest
+            .memory()
+            .read_exact(scratch.addr(STATX_OFFSET), &mut stx)
+            .map_err(|e| PerformerFailure::Other(format!("reading statx's answer: {e}")))?;
+        Ok(Ok(statx_dir_identity(&stx)))
+    }
+
+    /// Stage `bytes` and a NUL at scratch offset `at`, within `room` bytes.
+    fn stage_path<G: Guest<Self>>(
+        guest: &mut G,
+        scratch: &Scratch,
+        at: usize,
+        room: usize,
+        bytes: &[u8],
+    ) -> Result<(), PerformerFailure> {
+        let shown = String::from_utf8_lossy(bytes).into_owned();
+        if bytes.len() + 1 > room || bytes.contains(&0) {
+            return Err(PerformerFailure::Other(format!(
+                "the path {shown} does not fit the performer's buffer"
+            )));
+        }
+        let mut staged = bytes.to_vec();
+        staged.push(0);
+        guest
+            .memory()
+            .write_exact(scratch.addr_mut(at), &staged)
+            .map_err(|e| PerformerFailure::Other(format!("staging {shown}: {e}")))
+    }
+
+    /// After a committed `mount` that created an overlay (`call`, the
+    /// guest's own): identify the overlay's `work` directory, where
+    /// overlayfs keeps its temporary files, and have the model guard it
+    /// (`MountRpc::TrackOverlay`) until their names are presented. It is
+    /// identified here, in the mounter, right after the call: the kernel
+    /// resolved the `workdir=` option from this task's root and working
+    /// directory a moment ago, and no guest code ran since. The mount just
+    /// made does not cover it (the overlay's own layers are found before it
+    /// is attached), which the identification checks. An overlay without
+    /// an upper layer has no work directory and nothing to guard.
+    async fn track_new_overlay<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        call: Syscall,
+    ) -> Result<(), PerformerFailure> {
+        let (_, args) = call.into_parts();
+        // The new mount: the topmost at the call's target, which `mount(2)`
+        // resolves following a final symlink.
+        let kernel_mount_id = match self.identify(guest, scratch, args.arg1, true).await? {
+            Ok(fact) if fact.is_mount_root => fact.kernel_mount_id,
+            Ok(_) => {
+                return Err(PerformerFailure::Other(
+                    "the target of a committed overlay mount is not a mount root".to_owned(),
+                ));
+            }
+            Err(errno) => {
+                return Err(PerformerFailure::Other(format!(
+                    "the target of a committed overlay mount cannot be found again: {errno}"
+                )));
+            }
+        };
+        let Some(workdir) = self
+            .overlay_workdir(guest, scratch, kernel_mount_id)
+            .await?
+        else {
+            return Ok(());
+        };
+        let mut work = workdir;
+        work.extend_from_slice(b"/work");
+        let shown = String::from_utf8_lossy(&work).into_owned();
+        Self::stage_path(guest, scratch, DATA_OFFSET, DATA_LEN, &work)?;
+        let (identity, mode, mount_id) = match self
+            .statx_identity(
+                guest,
+                scratch,
+                libc::AT_FDCWD as usize,
+                DATA_OFFSET,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+            .await?
+        {
+            Ok(found) => found,
+            Err(errno) => {
+                return Err(PerformerFailure::Other(format!(
+                    "the new overlay's work directory {shown} cannot be found: {errno}"
+                )));
+            }
+        };
+        if WireFileType::from_mode(mode) != WireFileType::Directory || mount_id == kernel_mount_id {
+            return Err(PerformerFailure::Other(format!(
+                "{shown} is not the new overlay's work directory (not a directory, or on the \
+                 overlay itself)"
+            )));
+        }
+        let path = match self
+            .kernel_path(
+                guest,
+                scratch,
+                scratch.at(DATA_OFFSET),
+                false,
+                WireFileType::Directory,
+            )
+            .await?
+        {
+            Ok(path) => path,
+            Err(errno) => {
+                return Err(PerformerFailure::Other(format!(
+                    "naming the new overlay's work directory {shown}: {errno}"
+                )));
+            }
+        };
+        match crate::tool_global::guest_mounts(
+            guest,
+            MountRpc::TrackOverlay {
+                kernel_mount_id,
+                work: identity,
+                path,
+            },
+        )
+        .await
+        {
+            MountReply::Seeded => Ok(()),
+            MountReply::Diverged { detail } => Err(PerformerFailure::Other(detail)),
+            other => Err(PerformerFailure::Other(format!(
+                "tracking the new overlay's work directory: {other:?}"
+            ))),
+        }
+    }
+
+    /// Before an unmount: watch, in one inotify instance, a mount of each
+    /// guest overlay the caller reaches (`MountRpc::OverlayWatches`), so the
+    /// kernel's own report (`IN_UNMOUNT`, sent when it shuts a superblock
+    /// down: `fsnotify_sb_delete` from `generic_shutdown_super`, fs/super.c)
+    /// says which superblocks the call released, whichever of their mounts
+    /// went last and however (the target, a submount a lazy unmount
+    /// detached with it, a copy propagation removed). A watch holds no
+    /// mount, so it keeps nothing alive. Each watched path is checked to
+    /// reach the very mount the model named before it is watched.
+    ///
+    /// The host first finishes every exit the schedule granted
+    /// (`Detcore::await_granted_exit_teardowns`): a task's exit releases
+    /// its mount namespace's mounts on the host's timing (`put_mnt_ns` from
+    /// `exit_task_namespaces`), so without that whether this call's mount
+    /// was the last would follow the host's timing. Where that cannot be
+    /// established the release seen is not trusted, and nothing is renamed.
+    async fn watch_guest_overlays<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+    ) -> Result<Option<OverlayWatch>, PerformerFailure> {
+        const IN_DELETE_SELF: usize = 0x400;
+        const IN_ONLYDIR: usize = 0x0100_0000;
+        const IN_DONT_FOLLOW: usize = 0x0200_0000;
+        let candidates =
+            match crate::tool_global::guest_mounts(guest, MountRpc::OverlayWatches).await {
+                MountReply::OverlayWatches(candidates) => candidates,
+                other => {
+                    return Err(PerformerFailure::Other(format!(
+                        "the guest overlays to watch: {other:?}"
+                    )));
+                }
+            };
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let trusted = self
+            .await_granted_exit_teardowns(
+                guest,
+                "an unmount of a mount namespace holding a guest overlay was made before the \
+                 host had torn down every process whose exit the schedule granted: the backend \
+                 did not report the teardown in time, so whether the unmount released the \
+                 overlay may follow the host's timing (its temporary names stay guarded)",
+            )
+            .await;
+        let fd = guest
+            .inject_with_retry(raw(
+                Sysno::inotify_init1,
+                [
+                    (libc::IN_NONBLOCK | libc::IN_CLOEXEC) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            ))
+            .await
+            .map_err(|errno| failed("inotify_init1", "watching the guest overlays", errno))?
+            as usize;
+        let mut watch = OverlayWatch {
+            fd,
+            wds: Vec::new(),
+            trusted,
+        };
+        for (sb, path, kernel_mount_id) in candidates {
+            let added = async {
+                Self::stage_path(guest, scratch, PATH_OFFSET, PATH_LEN, &path)?;
+                match self
+                    .statx_identity(
+                        guest,
+                        scratch,
+                        libc::AT_FDCWD as usize,
+                        PATH_OFFSET,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                    .await?
+                {
+                    Ok((_, _, reached)) if reached == kernel_mount_id => {}
+                    // Not reachable as the model holds it (covered, or gone):
+                    // no watch, so this call presents none of its names.
+                    _ => return Ok(None),
+                }
+                let wd = guest
+                    .inject_with_retry(raw(
+                        Sysno::inotify_add_watch,
+                        [
+                            fd,
+                            scratch.at(PATH_OFFSET),
+                            IN_DELETE_SELF | IN_ONLYDIR | IN_DONT_FOLLOW,
+                            0,
+                            0,
+                            0,
+                        ],
+                    ))
+                    .await
+                    .map_err(|errno| {
+                        failed(
+                            "inotify_add_watch",
+                            &format!(
+                                "watching the guest overlay at {}",
+                                String::from_utf8_lossy(&path)
+                            ),
+                            errno,
+                        )
+                    })?;
+                Ok::<Option<i32>, PerformerFailure>(Some(wd as i32))
+            }
+            .await;
+            match added {
+                Ok(Some(wd)) => watch.wds.push((wd, sb)),
+                Ok(None) => {}
+                Err(failure) => {
+                    let _ = guest
+                        .inject_with_retry(raw(Sysno::close, [fd, 0, 0, 0, 0, 0]))
+                        .await;
+                    return Err(failure);
+                }
+            }
+        }
+        Ok(Some(watch))
+    }
+
+    /// After the unmount: the superblocks of `watch` the kernel shut down
+    /// (an `IN_UNMOUNT` for its watch), read without blocking; the inotify
+    /// instance is closed.
+    async fn released_overlays<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        watch: OverlayWatch,
+    ) -> Result<ReleasedOverlays, PerformerFailure> {
+        const EVENTS_LEN: usize = 32 * 1024;
+        let read = async {
+            let mut released = Vec::new();
+            loop {
+                let n = match guest
+                    .inject_with_retry(raw(
+                        Sysno::read,
+                        [watch.fd, scratch.at(STATMOUNT_OFFSET), EVENTS_LEN, 0, 0, 0],
+                    ))
+                    .await
+                {
+                    Ok(n) => n as usize,
+                    Err(Errno::EAGAIN) => break,
+                    Err(errno) => {
+                        return Err(failed(
+                            "read",
+                            "reading the guest overlays' inotify events",
+                            errno,
+                        ));
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                let mut buf = vec![0_u8; n];
+                guest
+                    .memory()
+                    .read_exact(scratch.addr(STATMOUNT_OFFSET), &mut buf)
+                    .map_err(|e| {
+                        PerformerFailure::Other(format!("reading the inotify events: {e}"))
+                    })?;
+                for wd in unmounted_watches(&buf).map_err(PerformerFailure::Other)? {
+                    if let Some((_, sb)) = watch.wds.iter().find(|(w, _)| *w == wd)
+                        && !released.contains(sb)
+                    {
+                        released.push(*sb);
+                    }
+                }
+            }
+            Ok(released)
+        }
+        .await;
+        let closed = guest
+            .inject_with_retry(raw(Sysno::close, [watch.fd, 0, 0, 0, 0, 0]))
+            .await;
+        let released = read?;
+        closed.map_err(|errno| failed("close", "closing the inotify instance", errno))?;
+        Ok(ReleasedOverlays {
+            released,
+            trusted: watch.trusted,
+        })
+    }
+
+    /// Present the temporary names of each guest overlay a committed
+    /// unmount released (`released`, `released_overlays`), in its `work`
+    /// directory, found where the mounter identified it, from the caller's
+    /// root (`MountRpc::OverlaysReleased`), and checked to be that very
+    /// directory: never the `workdir=` option resolved again from the
+    /// unmounting task's root, which can name an unrelated directory. A
+    /// directory the caller cannot reach, or finds to be another, is not
+    /// touched: it stays guarded, with why (`MountRpc::OverlayPresentation`).
+    /// So does every overlay the kernel did not release (another mount of
+    /// it, or a file open in it, keeps it alive): overlayfs leaves changing
+    /// an overlay's work directory while it is mounted undefined
+    /// (Documentation/filesystems/overlayfs.rst, "Changes to underlying
+    /// filesystems"), and it would draw new names from the host's counter
+    /// again. A failed rename is a failure by name.
+    async fn present_released_overlays<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        released: ReleasedOverlays,
+    ) -> Result<(), PerformerFailure> {
+        if released.released.is_empty() {
+            return Ok(());
+        }
+        let outcomes: Vec<(u64, Result<(), String>)> = if !released.trusted {
+            released
+                .released
+                .iter()
+                .map(|sb| {
+                    (
+                        *sb,
+                        Err(
+                            "the host had not torn down every exit the schedule granted when it \
+                             was released, so the release may follow the host's timing"
+                                .to_owned(),
+                        ),
+                    )
+                })
+                .collect()
+        } else {
+            let found = match crate::tool_global::guest_mounts(
+                guest,
+                MountRpc::OverlaysReleased {
+                    released: released.released.clone(),
+                },
+            )
+            .await
+            {
+                MountReply::OverlaysToPresent(found) => found,
+                other => {
+                    return Err(PerformerFailure::Other(format!(
+                        "finding the released overlays' work directories: {other:?}"
+                    )));
+                }
+            };
+            let mut outcomes = Vec::with_capacity(found.len());
+            for (sb, identity, path) in found {
+                let outcome = match path {
+                    None => {
+                        Err("its work directory lies outside the unmounting task's root".to_owned())
+                    }
+                    Some(path) => {
+                        self.present_overlay_temp_names(guest, scratch, identity, &path)
+                            .await?
+                    }
+                };
+                outcomes.push((sb, outcome));
+            }
+            outcomes
+        };
+        for (sb, outcome) in outcomes {
+            crate::tool_global::guest_mounts(guest, MountRpc::OverlayPresentation { sb, outcome })
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Present the temporary names a released overlay left in its `work`
+    /// directory, at `path` from the caller's root, under names of this
+    /// run's own: `Ok(Err(why))` when `path` does not lead to the directory
+    /// `identity` names.
     ///
     /// overlayfs names them `#%x` of one counter for the whole host
     /// (`ovl_tempname`, fs/overlayfs/dir.c: a static `atomic_t`), and keeps
-    /// one, the whiteout it links new whiteouts to, after the unmount, so the
-    /// name a guest lists there depends on every overlay the host ever used:
-    /// podman's storage probes list and remove it. Once the mount is gone
-    /// the files are the guest's ordinary files, which only the kernel
-    /// named, so Detcore renames each, in the order the host counter gave
-    /// them (`overlay_temp_names`), to `#` and the hex of the next number of
-    /// the run's one sequence (`MountRpc::ReserveOverlayTempNames`: from
+    /// one, the whiteout it links new whiteouts to, after the unmount
+    /// (`ovl_free_fs` drops it without unlinking it), so the name a guest
+    /// lists there depends on every overlay the host ever used: podman's
+    /// storage probes list and remove it. Once the superblock is gone the
+    /// files are the guest's ordinary files, which only the kernel named, so
+    /// Detcore renames each, in the order the host counter gave them
+    /// (`overlay_temp_names`), to `#` and the hex of the next number of the
+    /// run's one sequence (`MountRpc::ReserveOverlayTempNames`: from
     /// 0x8000_0000, never restarted, passing over names the directory
     /// holds), with `renameat2(RENAME_NOREPLACE)`. Any such value is one a
     /// kernel could have given; the sequence starts high so that the host's
@@ -1173,27 +1875,17 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// (the unmount itself is done): never names left as the host gave them
     /// in silence.
     // TODO-HUMAN-REVIEW(nested-containers-s2): overlayfs temporary names in
-    // an unmounted overlay's work directory renamed to run-local ones.
+    // a released overlay's work directory renamed to run-local ones.
     async fn present_overlay_temp_names<G: Guest<Self>>(
         &self,
         guest: &mut G,
         scratch: &Scratch,
-        workdir: &[u8],
-    ) -> Result<(), PerformerFailure> {
-        let mut path = workdir.to_vec();
-        path.extend_from_slice(b"/work");
-        let shown = String::from_utf8_lossy(&path).into_owned();
-        if path.len() + 1 > PATH_LEN {
-            return Err(PerformerFailure::Other(format!(
-                "the overlay work directory {shown} exceeds the performer's buffer"
-            )));
-        }
-        path.push(0);
-        guest
-            .memory()
-            .write_exact(scratch.addr_mut(PATH_OFFSET), &path)
-            .map_err(|e| PerformerFailure::Other(format!("staging {shown}: {e}")))?;
-        let dirfd = guest
+        identity: DirIdentity,
+        path: &[u8],
+    ) -> Result<Result<(), String>, PerformerFailure> {
+        let shown = String::from_utf8_lossy(path).into_owned();
+        Self::stage_path(guest, scratch, PATH_OFFSET, PATH_LEN, path)?;
+        let dirfd = match guest
             .inject_with_retry(raw(
                 Sysno::openat,
                 [
@@ -1207,22 +1899,41 @@ impl<T: RecordOrReplay> Detcore<T> {
                 ],
             ))
             .await
-            .map_err(|errno| {
-                failed(
-                    "openat",
-                    &format!("opening {shown} after the unmount"),
-                    errno,
-                )
-            })? as usize;
-        let renamed = self
-            .rename_overlay_temp_names(guest, scratch, dirfd, &shown)
-            .await;
+        {
+            Ok(fd) => fd as usize,
+            Err(Errno::ENOSYS) => return Err(PerformerFailure::Unimplemented("openat")),
+            Err(errno) => {
+                return Ok(Err(format!(
+                    "its work directory is not at {shown} from the unmounting task's root \
+                     ({errno})"
+                )));
+            }
+        };
+        let presented = async {
+            Self::stage_path(guest, scratch, NAME_OFFSET, 8, b"")?;
+            match self
+                .statx_identity(guest, scratch, dirfd, NAME_OFFSET, libc::AT_EMPTY_PATH)
+                .await?
+            {
+                Ok((found, _, _)) if found == identity => {}
+                _ => {
+                    return Ok(Err(format!(
+                        "{shown} from the unmounting task's root is another directory than its \
+                         work directory"
+                    )));
+                }
+            }
+            self.rename_overlay_temp_names(guest, scratch, dirfd, &shown)
+                .await
+                .map(Ok)
+        }
+        .await;
         let closed = guest
             .inject_with_retry(raw(Sysno::close, [dirfd, 0, 0, 0, 0, 0]))
             .await;
-        renamed?;
+        let presented = presented?;
         closed.map_err(|errno| failed("close", &format!("closing {shown}"), errno))?;
-        Ok(())
+        Ok(presented)
     }
 
     /// The renames of `present_overlay_temp_names` in the open directory
@@ -1394,16 +2105,19 @@ impl<T: RecordOrReplay> Detcore<T> {
     }
 
     /// The model's rendering of `/proc/<task>/mountinfo` (or `mounts`), when
-    /// the task's mount namespace is modeled (step H).
+    /// the task's mount namespace is modeled (step H): `Ok(None)` when it is
+    /// not, `Err(reason)` when the model holds it but cannot place the
+    /// task's root (a refusal by name).
     pub(crate) async fn modeled_mount_table<G: Guest<Self>>(
         &self,
         guest: &mut G,
         task: detcore_model::pid::DetTid,
         mounts: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>, String> {
         match crate::tool_global::guest_mounts(guest, MountRpc::Render { task, mounts }).await {
-            MountReply::Rendered(bytes) => bytes,
-            _ => None,
+            MountReply::Rendered(bytes) => Ok(bytes),
+            MountReply::Refuse { reason, .. } => Err(reason),
+            _ => Ok(None),
         }
     }
 }
@@ -1417,9 +2131,92 @@ enum Transition {
     /// The Linux provider beneath the backend does not implement this
     /// injected call: a refusal by name.
     ProviderUnsupported(&'static str),
+    /// The Linux provider carries the guest's call for other tasks but
+    /// declined it for this one, for the reason its typed refusal gives
+    /// (`reverie::UnsupportedRefusal::diagnostic`): a refusal by name.
+    ProviderDeclined(&'static str, &'static str),
     /// A divergence or a performer failure after the call was performed:
     /// the run stops.
     Diverged(&'static str, String),
+}
+
+/// The inotify instance `watch_guest_overlays` watches guest overlays
+/// with, open in the calling thread for one unmount: each watch descriptor
+/// with the superblock it watches, and whether a release it reports can be
+/// trusted to follow the schedule.
+struct OverlayWatch {
+    fd: usize,
+    wds: Vec<(i32, u64)>,
+    trusted: bool,
+}
+
+/// The guest overlays an unmount released (`released_overlays`).
+#[derive(Default)]
+struct ReleasedOverlays {
+    released: Vec<u64>,
+    trusted: bool,
+}
+
+/// Whether `op` creates a new overlay: `mount(2)` of type `overlay`, not a
+/// bind, move, remount or propagation change.
+fn is_new_overlay(op: &MountOp) -> bool {
+    matches!(op, MountOp::Mount { fstype: Some(fstype), flags, .. }
+        if fstype.as_slice() == b"overlay"
+            && flags
+                & (linux_ns_model::MS_BIND
+                    | linux_ns_model::MS_MOVE
+                    | linux_ns_model::MS_REMOUNT
+                    | linux_ns_model::MS_SHARED
+                    | linux_ns_model::MS_PRIVATE
+                    | linux_ns_model::MS_SLAVE
+                    | linux_ns_model::MS_UNBINDABLE)
+                == 0)
+}
+
+/// From a `struct statx` answer: the object's identity (device, inode
+/// number, birth time where `STATX_BTIME` is reported), its mode and its
+/// unique mount ID.
+fn statx_dir_identity(stx: &[u8; 256]) -> (DirIdentity, u32, u64) {
+    const STATX_BTIME: u32 = 0x800;
+    let btime =
+        (le_u32(stx, 0) & STATX_BTIME != 0).then(|| (le_u64(stx, 80) as i64, le_u32(stx, 88)));
+    (
+        DirIdentity {
+            dev: libc::makedev(le_u32(stx, 136), le_u32(stx, 140)),
+            ino: le_u64(stx, 32),
+            btime,
+        },
+        u32::from(u16::from_le_bytes([stx[28], stx[29]])),
+        le_u64(stx, 144),
+    )
+}
+
+/// The watch descriptors of the `IN_UNMOUNT` events in an inotify `read`
+/// answer (`struct inotify_event`: `wd`, `mask`, `cookie`, `len`, then
+/// `len` bytes of name), or what is wrong with it.
+fn unmounted_watches(buf: &[u8]) -> Result<Vec<i32>, String> {
+    const IN_UNMOUNT: u32 = 0x2000;
+    let mut wds = Vec::new();
+    let mut at = 0;
+    while at < buf.len() {
+        let header = buf
+            .get(at..at + 16)
+            .ok_or_else(|| format!("an inotify event cut short at byte {at}"))?;
+        let wd = i32::from_le_bytes(header[0..4].try_into().expect("4 bytes"));
+        let mask = le_u32(header, 4);
+        let len = le_u32(header, 12) as usize;
+        if at + 16 + len > buf.len() {
+            return Err(format!(
+                "an inotify event of {len} name bytes at byte {at} of {}",
+                buf.len()
+            ));
+        }
+        if mask & IN_UNMOUNT != 0 && !wds.contains(&wd) {
+            wds.push(wd);
+        }
+        at += 16 + len;
+    }
+    Ok(wds)
 }
 
 /// `unshare(2)`'s mount-namespace flag.
@@ -1458,8 +2255,11 @@ const MS_MGC_VAL: u64 = 0xc0ed_0000;
 /// `\134`). The value it shows is the mounter's own spelling, in which
 /// overlayfs takes a backslash to escape the next character (`ovl_unescape`,
 /// which `ovl_mount_dir` applies before its lookup), so both are undone, in
-/// that order. A value the kernel does not write, and a relative path,
-/// which names nothing Detcore can find after the unmount, are errors.
+/// that order. A value the kernel does not write is an error. A relative
+/// path is the mounter's own spelling, which the kernel resolved from its
+/// working directory (`kern_path`, `ovl_mount_dir`), as
+/// `Detcore::track_new_overlay` resolves it, in the mounter, right after the
+/// call.
 fn overlay_workdir_option(options: &[u8]) -> Result<Option<Vec<u8>>, String> {
     let Some(shown) = options
         .split(|b| *b == b',')
@@ -1475,10 +2275,9 @@ fn overlay_workdir_option(options: &[u8]) -> Result<Option<Vec<u8>>, String> {
         )
     })?;
     let path = overlay_unescape(&spelled);
-    if path.first() != Some(&b'/') {
+    if path.is_empty() {
         return Err(format!(
-            "the overlay's work directory {:?} is relative: it cannot be found after the \
-             unmount",
+            "the overlay's workdir option {:?} is empty",
             lossy()
         ));
     }
@@ -1593,6 +2392,291 @@ fn overlay_temp_renames(temps: Vec<Vec<u8>>, numbers: &[u64]) -> Vec<(Vec<u8>, V
         .zip(numbers)
         .map(|(old, number)| (old, format!("#{number:x}").into_bytes()))
         .collect()
+}
+
+/// One operand through which a call can read a directory's entries or
+/// look a name up in one (`overlay_work_operands`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkOperand {
+    /// A descriptor whose directory the call lists (`getdents`).
+    Listed(i32),
+    /// A path from `dirfd`: each of its components that can be an
+    /// overlayfs temporary name is looked up in the directory before it.
+    Named { dirfd: i32, path: usize },
+    /// A path from `dirfd` whose object the call watches for entry events,
+    /// which name the entries (`inotify_add_watch`).
+    Watched { dirfd: i32, path: usize },
+}
+
+/// Whether a call numbered `sysno` has an operand
+/// [`overlay_work_operands`] reads. Reads the number only.
+pub(crate) fn may_read_overlay_work(sysno: Sysno) -> bool {
+    !overlay_work_operand_slots(sysno).is_empty()
+}
+
+/// Where a call numbered `sysno` carries what [`WorkOperand`] describes:
+/// `(kind, dirfd argument or None for AT_FDCWD, path or descriptor
+/// argument)`. Kind 0 lists, 1 names, 2 watches.
+fn overlay_work_operand_slots(sysno: Sysno) -> &'static [(u8, Option<usize>, usize)] {
+    match sysno {
+        #[cfg(target_arch = "x86_64")]
+        Sysno::getdents => &[(0, None, 0)],
+        Sysno::getdents64 => &[(0, None, 0)],
+        #[cfg(target_arch = "x86_64")]
+        Sysno::open
+        | Sysno::creat
+        | Sysno::stat
+        | Sysno::lstat
+        | Sysno::access
+        | Sysno::readlink
+        | Sysno::unlink
+        | Sysno::rmdir
+        | Sysno::mkdir
+        | Sysno::mknod
+        | Sysno::chmod
+        | Sysno::chown
+        | Sysno::lchown
+        | Sysno::utime
+        | Sysno::utimes => &[(1, None, 0)],
+        #[cfg(target_arch = "x86_64")]
+        Sysno::rename | Sysno::link => &[(1, None, 0), (1, None, 1)],
+        #[cfg(target_arch = "x86_64")]
+        Sysno::symlink => &[(1, None, 1)],
+        Sysno::truncate
+        | Sysno::chdir
+        | Sysno::chroot
+        | Sysno::statfs
+        | Sysno::execve
+        | Sysno::getxattr
+        | Sysno::lgetxattr
+        | Sysno::setxattr
+        | Sysno::lsetxattr
+        | Sysno::listxattr
+        | Sysno::llistxattr
+        | Sysno::removexattr
+        | Sysno::lremovexattr
+        | Sysno::umount2 => &[(1, None, 0)],
+        Sysno::openat
+        | Sysno::openat2
+        | Sysno::newfstatat
+        | Sysno::statx
+        | Sysno::faccessat
+        | Sysno::faccessat2
+        | Sysno::readlinkat
+        | Sysno::unlinkat
+        | Sysno::mkdirat
+        | Sysno::mknodat
+        | Sysno::fchmodat
+        | Sysno::fchmodat2
+        | Sysno::fchownat
+        | Sysno::utimensat
+        | Sysno::futimesat
+        | Sysno::execveat
+        | Sysno::name_to_handle_at => &[(1, Some(0), 1)],
+        Sysno::renameat | Sysno::renameat2 | Sysno::linkat => &[(1, Some(0), 1), (1, Some(2), 3)],
+        Sysno::symlinkat => &[(1, Some(1), 2)],
+        Sysno::mount => &[(1, None, 0), (1, None, 1)],
+        Sysno::inotify_add_watch => &[(2, None, 1)],
+        _ => &[],
+    }
+}
+
+/// The operands of `call` through which it can read a directory's entries
+/// or look a name up in one: what `Detcore::refuse_overlay_work_access`
+/// checks against the guest overlays' `work` directories.
+fn overlay_work_operands(call: &Syscall) -> Vec<WorkOperand> {
+    let (sysno, args) = call.into_parts();
+    let args = [
+        args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, args.arg5,
+    ];
+    overlay_work_operand_slots(sysno)
+        .iter()
+        .map(|&(kind, dirfd, at)| {
+            let dirfd = dirfd.map_or(libc::AT_FDCWD, |slot| args[slot] as i32);
+            match kind {
+                0 => WorkOperand::Listed(args[at] as i32),
+                1 => WorkOperand::Named {
+                    dirfd,
+                    path: args[at],
+                },
+                _ => WorkOperand::Watched {
+                    dirfd,
+                    path: args[at],
+                },
+            }
+        })
+        .collect()
+}
+
+/// The directories, as paths from the same `dirfd`, in which `path` looks
+/// up a component that can be an overlayfs temporary name
+/// (`overlay_temp_number`): the path before each such component (`.` for
+/// a first component of a relative path, `/` for one of an absolute path).
+fn temp_name_parents(path: &[u8]) -> Vec<Vec<u8>> {
+    let mut parents = Vec::new();
+    let mut at = 0;
+    while at < path.len() {
+        let end = path[at..]
+            .iter()
+            .position(|b| *b == b'/')
+            .map_or(path.len(), |n| at + n);
+        if overlay_temp_number(&path[at..end]).is_some() {
+            let parent = match path[..at].iter().rposition(|b| *b != b'/') {
+                Some(last) => path[..=last].to_vec(),
+                None if path.first() == Some(&b'/') => b"/".to_vec(),
+                None => b".".to_vec(),
+            };
+            if !parents.contains(&parent) {
+                parents.push(parent);
+            }
+        }
+        at = end + 1;
+    }
+    parents
+}
+
+impl<T: RecordOrReplay> Detcore<T> {
+    /// Refuse by name a guest call that reads the `work` directory of an
+    /// overlay a guest mounted whose temporary names Detcore has not
+    /// presented (`MountRpc::GuardedWorkDirs`): a listing of it
+    /// (`getdents`), a lookup of a name that can be one of overlayfs's
+    /// temporary names in it (by any spelling of the directory: it is
+    /// identified by the kernel, by device, inode number and birth time),
+    /// or a watch on it, whose events name its entries. overlayfs names
+    /// those files from one counter for the whole host (`ovl_tempname`,
+    /// fs/overlayfs/dir.c), so they would differ between runs.
+    ///
+    /// Refused, not presented under other names: while an overlay is
+    /// mounted its work directory is overlayfs's own scratch space (created
+    /// mode 000, `ovl_workdir_create`), where it keeps creating and
+    /// renaming host-named files, and Linux leaves using an overlay's
+    /// underlying directories while it is mounted undefined
+    /// (Documentation/filesystems/overlayfs.rst, "Changes to underlying
+    /// filesystems"); a translation of every name in both directions would
+    /// model overlayfs's private state for programs that depend on
+    /// undefined behaviour. Once the kernel released the overlay and
+    /// Detcore presented its names, the directory is the guest's ordinary
+    /// directory. `None`: the call reads no guarded directory.
+    ///
+    /// A path whose final component is a symlink to a temporary name in a
+    /// guarded directory is not seen here: making one needs the name, which
+    /// only a refused listing or lookup gives.
+    pub(crate) async fn refuse_overlay_work_access<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: &Syscall,
+    ) -> Option<Result<i64, Error>> {
+        // What to identify: (dirfd, path from it, flags).
+        let mut probes: Vec<(i32, Vec<u8>, i32)> = Vec::new();
+        for operand in overlay_work_operands(call) {
+            match operand {
+                WorkOperand::Listed(fd) => probes.push((fd, Vec::new(), libc::AT_EMPTY_PATH)),
+                WorkOperand::Named { dirfd, path } => {
+                    if let Ok(Some(path)) = Self::guest_string(guest, path) {
+                        for parent in temp_name_parents(&path) {
+                            probes.push((dirfd, parent, 0));
+                        }
+                    }
+                }
+                WorkOperand::Watched { dirfd, path } => {
+                    if let Ok(Some(path)) = Self::guest_string(guest, path)
+                        && !path.is_empty()
+                    {
+                        probes.push((dirfd, path, 0));
+                    }
+                }
+            }
+        }
+        if probes.is_empty() {
+            return None;
+        }
+        let guarded = match crate::tool_global::guest_mounts(guest, MountRpc::GuardedWorkDirs).await
+        {
+            MountReply::GuardedWorkDirs(guarded) if !guarded.is_empty() => guarded,
+            _ => return None,
+        };
+        // A transient mapping for the lookups, as the mount performer uses
+        // (its address never reaches the guest); without one nothing can be
+        // identified, which is a refusal by name, never a pass.
+        let scratch = match self.map_scratch(guest).await {
+            Ok(scratch) => scratch,
+            Err(_) => {
+                let sysno = call.number();
+                return Some(
+                    self.refuse_unserviceable_operation_because(
+                        guest,
+                        sysno,
+                        Errno::EPERM,
+                        &format!(
+                            "{sysno} may read a guest overlay's work directory, and Detcore \
+                             could not map the memory to check which directory it reads"
+                        ),
+                    )
+                    .await,
+                );
+            }
+        };
+        let mut found = None;
+        for (dirfd, path, flags) in probes {
+            let Some(identity) = self
+                .probe_identity(guest, &scratch, dirfd, &path, flags)
+                .await
+            else {
+                continue;
+            };
+            if let Some((_, why)) = guarded.iter().find(|(work, _)| *work == identity) {
+                found = Some(why.clone());
+                break;
+            }
+        }
+        self.unmap_scratch(guest, scratch).await;
+        let why = found?;
+        let sysno = call.number();
+        let reason = format!(
+            "{sysno} reads the work directory of an overlay a guest mounted ({why}): overlayfs \
+             names its temporary files there from one counter for the whole host (ovl_tempname, \
+             fs/overlayfs/dir.c), so they would differ between runs, and Linux leaves using an \
+             overlay's underlying directories while it is mounted undefined \
+             (Documentation/filesystems/overlayfs.rst)"
+        );
+        crate::detlog!(
+            "[mounts] {} refused: it reads a guarded overlay work directory",
+            sysno
+        );
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!(
+                "[dtid {}] {reason} (named refusal; with --allow-unsupported-syscalls the guest \
+                 receives EPERM)",
+                guest.thread_state().dettid
+            ),
+        );
+        Some(
+            self.refuse_unserviceable_operation_because(guest, sysno, Errno::EPERM, &reason)
+                .await,
+        )
+    }
+
+    /// The identity of what `path` names from `dirfd` (with `flags`, for
+    /// `statx`), or `None` when it cannot be read: a lookup that fails
+    /// reads nothing.
+    async fn probe_identity<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        scratch: &Scratch,
+        dirfd: i32,
+        path: &[u8],
+        flags: i32,
+    ) -> Option<DirIdentity> {
+        Self::stage_path(guest, scratch, PATH_OFFSET, PATH_LEN, path).ok()?;
+        match self
+            .statx_identity(guest, scratch, dirfd as usize, PATH_OFFSET, flags)
+            .await
+        {
+            Ok(Ok((identity, _, _))) => Some(identity),
+            _ => None,
+        }
+    }
 }
 
 /// Whether the guest-mount handling owns `sysno`: the mount family Detcore
@@ -1718,8 +2802,10 @@ impl<T: RecordOrReplay> Detcore<T> {
 
     /// `unshare(2)` with `CLONE_NEWNS` (step E): the mount namespace through
     /// the model, the other namespace flags through their own handling
-    /// (`unshare_namespaces`), and one real `unshare` with all the flags,
-    /// as Linux applies them together.
+    /// (`unshare_namespaces`), and one real `unshare` of every flag the
+    /// kernel performs, as Linux applies them together
+    /// ([`newns_performed_flags`]): the guest's mask less the UTS bit, which
+    /// Detcore keeps alone on every backend.
     async fn handle_unshare_mount_ns<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -1746,17 +2832,80 @@ impl<T: RecordOrReplay> Detcore<T> {
         let plan = self
             .decide_other_namespaces(guest, flags & !NEWNS_COMPANION_FLAGS)
             .await?;
+        let performed_flags = newns_performed_flags(plan.performed_flags(), flags);
+        let performed = if performed_flags == flags {
+            call
+        } else {
+            Syscall::from_raw(
+                Sysno::unshare,
+                SyscallArgs::new(performed_flags as usize, 0, 0, 0, 0, 0),
+            )
+        };
         let result = self
-            .guest_mount_transition(guest, call, MountOp::UnshareMountNs { flags }, &[])
+            .guest_mount_transition_performing(
+                guest,
+                call,
+                performed,
+                MountOp::UnshareMountNs { flags },
+                &[],
+            )
             .await;
         self.commit_other_namespaces(guest, plan, &result).await?;
         result
     }
 }
 
+/// The mask the one real `unshare` of an `unshare(flags)` with `CLONE_NEWNS`
+/// performs: the other-namespace plan's (`OtherNsPlan::performed_flags`,
+/// the guest's mask less the bits Detcore performs itself, the UTS bit), with
+/// `CLONE_NEWNS` and the companion bits the guest asked for. The model is
+/// still told the guest's whole mask (`MountOp::UnshareMountNs`). Before,
+/// the guest's whole mask was performed, so `CLONE_NEWUTS` reached the
+/// kernel, against the rule that a guest never changes the kernel's UTS
+/// namespace (cold review of 98cefe1d, item 4 finding 1).
+fn newns_performed_flags(plan_performed: u64, flags: u64) -> u64 {
+    plan_performed | CLONE_NEWNS | (flags & NEWNS_COMPANION_FLAGS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The real `unshare` of a mask with `CLONE_NEWNS` performs the mount
+    /// namespace, the kinds the kernel holds and the companion bits, and
+    /// never `CLONE_NEWUTS`, which Detcore keeps alone on every backend.
+    /// The input is what the other-namespace plan performs for the mask
+    /// (the guest's, less the companions, less the virtual bits). crun's
+    /// combined unshare is the case the review named; before, the guest's
+    /// whole mask was performed.
+    #[test]
+    fn an_unshare_with_clone_newns_never_performs_the_uts_bit() {
+        use crate::syscalls::unshare_namespaces::VIRTUAL_NAMESPACE_FLAGS;
+        let ns = |flags: libc::c_int| flags as u64;
+        let crun = ns(libc::CLONE_NEWNS
+            | libc::CLONE_NEWUTS
+            | libc::CLONE_NEWIPC
+            | libc::CLONE_NEWPID
+            | libc::CLONE_NEWNET
+            | libc::CLONE_NEWCGROUP);
+        for flags in [
+            crun,
+            crun | ns(libc::CLONE_NEWUSER),
+            ns(libc::CLONE_NEWNS | libc::CLONE_NEWUTS),
+            ns(libc::CLONE_NEWNS | libc::CLONE_NEWUTS | libc::CLONE_FS | libc::CLONE_SYSVSEM),
+            ns(libc::CLONE_NEWNS),
+            ns(libc::CLONE_NEWNS | libc::CLONE_NEWPID),
+        ] {
+            let plan_performed = (flags & !NEWNS_COMPANION_FLAGS) & !VIRTUAL_NAMESPACE_FLAGS;
+            let performed = newns_performed_flags(plan_performed, flags);
+            assert_eq!(performed & ns(libc::CLONE_NEWUTS), 0, "{flags:#x}");
+            assert_eq!(
+                performed,
+                flags & !ns(libc::CLONE_NEWUTS),
+                "{flags:#x}: everything else is the guest's own mask"
+            );
+        }
+    }
 
     #[test]
     fn an_overlay_work_directory_is_read_as_the_kernel_writes_it() {
@@ -1790,11 +2939,18 @@ mod tests {
             overlay_workdir_option(b"lowerdir=/a:/b,redirect_dir=nofollow"),
             Ok(None)
         );
-        // What the kernel does not write, and a relative path, are errors.
+        // What the kernel does not write, and an empty value, are errors.
         assert!(overlay_workdir_option(br"upperdir=/u,workdir=/w\,x").is_err());
         assert!(overlay_workdir_option(br"upperdir=/u,workdir=/w\12").is_err());
         assert!(overlay_workdir_option(br"upperdir=/u,workdir=/w\400").is_err());
-        assert!(overlay_workdir_option(b"upperdir=u,workdir=w").is_err());
+        assert!(overlay_workdir_option(b"upperdir=/u,workdir=").is_err());
+        // A relative path is the mounter's spelling, resolved from its working
+        // directory right after the mount (`Detcore::track_new_overlay`), as
+        // the kernel resolved it.
+        assert_eq!(
+            overlay_workdir_option(b"upperdir=u,workdir=w"),
+            Ok(Some(b"w".to_vec()))
+        );
     }
 
     #[test]
@@ -1873,5 +3029,336 @@ mod tests {
         unterminated[19..len].fill(b'x');
         assert!(dirent_names(&unterminated).is_err());
         assert_eq!(dirent_names(&[]), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn temporary_name_lookups_are_found_in_every_component() {
+        let parents = |path: &[u8]| -> Vec<Vec<u8>> { temp_name_parents(path) };
+        assert_eq!(parents(b"#5"), vec![b".".to_vec()]);
+        assert_eq!(parents(b"#5/"), vec![b".".to_vec()]);
+        assert_eq!(parents(b"/#5"), vec![b"/".to_vec()]);
+        assert_eq!(parents(b"/w/work/#38d"), vec![b"/w/work".to_vec()]);
+        assert_eq!(parents(b"w//work//#38d"), vec![b"w//work".to_vec()]);
+        // A component that is looked up, then left: still looked up.
+        assert_eq!(parents(b"work/#5/.."), vec![b"work".to_vec()]);
+        assert_eq!(parents(b"a/#1/#2/x"), vec![b"a".to_vec(), b"a/#1".to_vec()]);
+        // Not overlayfs's names.
+        assert!(parents(b"/w/work/#0369").is_empty());
+        assert!(parents(b"/w/work/x#1").is_empty());
+        assert!(parents(b"").is_empty());
+    }
+
+    #[test]
+    fn only_unmount_events_name_a_released_superblock() {
+        let event = |wd: i32, mask: u32, name: &[u8]| {
+            let len = name.len().next_multiple_of(16);
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&wd.to_le_bytes());
+            bytes.extend_from_slice(&mask.to_le_bytes());
+            bytes.extend_from_slice(&0_u32.to_le_bytes());
+            bytes.extend_from_slice(&(len as u32).to_le_bytes());
+            let mut padded = name.to_vec();
+            padded.resize(len, 0);
+            bytes.extend_from_slice(&padded);
+            bytes
+        };
+        const IN_DELETE_SELF: u32 = 0x400;
+        const IN_UNMOUNT: u32 = 0x2000;
+        const IN_IGNORED: u32 = 0x8000;
+        let mut buf = event(2, IN_DELETE_SELF, b"");
+        buf.extend(event(1, IN_UNMOUNT, b""));
+        buf.extend(event(1, IN_IGNORED, b""));
+        buf.extend(event(3, 0x100, b"#5"));
+        assert_eq!(unmounted_watches(&buf), Ok(vec![1]));
+        assert_eq!(unmounted_watches(&[]), Ok(vec![]));
+        assert!(unmounted_watches(&buf[..buf.len() - 1]).is_err());
+        assert!(unmounted_watches(&buf[..10]).is_err());
+    }
+
+    #[test]
+    fn the_operands_that_can_read_a_work_directory() {
+        let call = |sysno: Sysno, args: [usize; 6]| raw(sysno, args);
+        assert_eq!(
+            overlay_work_operands(&call(Sysno::getdents64, [7, 0x1000, 4096, 0, 0, 0])),
+            vec![WorkOperand::Listed(7)]
+        );
+        assert_eq!(
+            overlay_work_operands(&call(Sysno::openat, [5, 0x2000, 0, 0, 0, 0])),
+            vec![WorkOperand::Named {
+                dirfd: 5,
+                path: 0x2000
+            }]
+        );
+        assert_eq!(
+            overlay_work_operands(&call(Sysno::renameat2, [5, 0x2000, 6, 0x3000, 0, 0])),
+            vec![
+                WorkOperand::Named {
+                    dirfd: 5,
+                    path: 0x2000
+                },
+                WorkOperand::Named {
+                    dirfd: 6,
+                    path: 0x3000
+                }
+            ]
+        );
+        assert_eq!(
+            overlay_work_operands(&call(Sysno::inotify_add_watch, [3, 0x2000, 2, 0, 0, 0])),
+            vec![WorkOperand::Watched {
+                dirfd: libc::AT_FDCWD,
+                path: 0x2000
+            }]
+        );
+        assert!(!may_read_overlay_work(Sysno::read));
+        assert!(may_read_overlay_work(Sysno::getdents64));
+        assert!(may_read_overlay_work(Sysno::newfstatat));
+    }
+
+    #[test]
+    fn a_new_overlay_is_a_mount_of_type_overlay_that_makes_a_filesystem() {
+        let mount = |fstype: &[u8], flags: u64| MountOp::Mount {
+            source: Some(b"overlay".to_vec()),
+            target: b"/m".to_vec(),
+            fstype: Some(fstype.to_vec()),
+            flags,
+            data: None,
+        };
+        assert!(is_new_overlay(&mount(b"overlay", 0)));
+        assert!(is_new_overlay(&mount(
+            b"overlay",
+            linux_ns_model::MS_NOSUID
+        )));
+        assert!(!is_new_overlay(&mount(
+            b"overlay",
+            linux_ns_model::MS_REMOUNT
+        )));
+        assert!(!is_new_overlay(&mount(b"overlay", linux_ns_model::MS_BIND)));
+        assert!(!is_new_overlay(&mount(
+            b"overlay",
+            linux_ns_model::MS_PRIVATE
+        )));
+        assert!(!is_new_overlay(&mount(b"tmpfs", 0)));
+    }
+
+    #[test]
+    fn a_statx_answer_gives_the_directory_identity() {
+        let mut stx = [0_u8; 256];
+        stx[0..4].copy_from_slice(&(0x1_u32 | 0x100 | 0x800 | 0x4000).to_le_bytes());
+        stx[28..30].copy_from_slice(&(libc::S_IFDIR as u16).to_le_bytes());
+        stx[32..40].copy_from_slice(&4242_u64.to_le_bytes());
+        stx[80..88].copy_from_slice(&1_700_000_000_i64.to_le_bytes());
+        stx[88..92].copy_from_slice(&5_u32.to_le_bytes());
+        stx[136..140].copy_from_slice(&8_u32.to_le_bytes());
+        stx[140..144].copy_from_slice(&1_u32.to_le_bytes());
+        stx[144..152].copy_from_slice(&99_u64.to_le_bytes());
+        let (identity, mode, mount) = statx_dir_identity(&stx);
+        assert_eq!(
+            identity,
+            DirIdentity {
+                dev: libc::makedev(8, 1),
+                ino: 4242,
+                btime: Some((1_700_000_000, 5)),
+            }
+        );
+        assert_eq!(WireFileType::from_mode(mode), WireFileType::Directory);
+        assert_eq!(mount, 99);
+        // Without STATX_BTIME in the answer's mask there is no birth time.
+        stx[0..4].copy_from_slice(&(0x1_u32 | 0x100).to_le_bytes());
+        assert_eq!(statx_dir_identity(&stx).0.btime, None);
+    }
+
+    /// A thread whose injected calls answer from a script, for the rename
+    /// steps of `rename_overlay_temp_names`: `getdents64` lists `listing`
+    /// once (into the guest's buffer, which is this process's memory), the
+    /// run's sequence answers `numbers`, and `renameat2` fails with `rename`.
+    struct RenameGuest {
+        config: crate::Config,
+        thread: crate::ThreadState<()>,
+        listing: std::sync::Mutex<Option<Vec<u8>>>,
+        numbers: Vec<u64>,
+        rename: Errno,
+        renames: std::sync::Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+    }
+
+    #[reverie::tool]
+    impl reverie::GlobalRPC<crate::GlobalState> for RenameGuest {
+        async fn send_rpc(
+            &self,
+            message: <crate::GlobalState as reverie::GlobalTool>::Request,
+        ) -> <crate::GlobalState as reverie::GlobalTool>::Response {
+            match message.2 {
+                crate::tool_global::GlobalRequest::GuestMounts(rpc)
+                    if matches!(*rpc, MountRpc::ReserveOverlayTempNames { .. }) =>
+                {
+                    (
+                        None,
+                        crate::tool_global::GlobalResponse::GuestMounts(Box::new(
+                            MountReply::OverlayTempNames {
+                                numbers: self.numbers.clone(),
+                            },
+                        )),
+                    )
+                }
+                other => panic!("an unexpected RPC: {other:?}"),
+            }
+        }
+        fn config(&self) -> &crate::Config {
+            &self.config
+        }
+    }
+
+    #[reverie::tool]
+    impl Guest<Detcore<crate::record_or_replay::NoopTool>> for RenameGuest {
+        type Memory = reverie::syscalls::LocalMemory;
+        type Stack = crate::syscall_hot_path_tests::UnusedStack;
+        fn pid(&self) -> reverie::Pid {
+            reverie::Pid::from_raw(4343)
+        }
+        fn tid(&self) -> reverie::Pid {
+            reverie::Pid::from_raw(4343)
+        }
+        fn ppid(&self) -> Option<reverie::Pid> {
+            None
+        }
+        fn memory(&self) -> reverie::syscalls::LocalMemory {
+            reverie::syscalls::LocalMemory::new()
+        }
+        fn thread_state(&self) -> &crate::ThreadState<()> {
+            &self.thread
+        }
+        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<()> {
+            &mut self.thread
+        }
+        async fn regs(&mut self) -> libc::user_regs_struct {
+            panic!("no registers")
+        }
+        async fn stack(&mut self) -> crate::syscall_hot_path_tests::UnusedStack {
+            panic!("no scratch stack")
+        }
+        async fn daemonize(&mut self) {
+            panic!("no daemonizing")
+        }
+        async fn inject<S: SyscallInfo>(&mut self, call: S) -> Result<i64, Errno> {
+            let (sysno, args) = call.into_parts();
+            match sysno {
+                Sysno::getdents64 => match self.listing.lock().unwrap().take() {
+                    Some(listing) => {
+                        // SAFETY: the buffer is the test's own scratch, at
+                        // least as long as the count passed.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                listing.as_ptr(),
+                                args.arg1 as *mut u8,
+                                listing.len(),
+                            );
+                        }
+                        Ok(listing.len() as i64)
+                    }
+                    None => Ok(0),
+                },
+                Sysno::renameat2 => {
+                    // SAFETY: both names are NUL-terminated in the scratch.
+                    let name = |at: usize| unsafe {
+                        std::ffi::CStr::from_ptr(at as *const libc::c_char)
+                            .to_bytes()
+                            .to_vec()
+                    };
+                    self.renames
+                        .lock()
+                        .unwrap()
+                        .push((name(args.arg1), name(args.arg3)));
+                    Err(self.rename)
+                }
+                other => panic!("an unexpected injection: {other:?}"),
+            }
+        }
+        async fn inject_with_purpose<S: SyscallInfo>(
+            &mut self,
+            call: S,
+            _purpose: reverie::InjectionPurpose,
+        ) -> Result<i64, Error> {
+            self.inject(call).await.map_err(Error::from)
+        }
+        async fn inject_restartable<S: SyscallInfo>(&mut self, call: S) -> Result<i64, Errno> {
+            self.inject(call).await
+        }
+        async fn tail_inject<S: SyscallInfo>(&mut self, _call: S) -> reverie::Never {
+            panic!("no tail injection")
+        }
+        fn injected_syscalls(&self) -> Option<u64> {
+            None
+        }
+        fn pidfd_self_spelling(&self) -> reverie::PidfdSelfSpelling {
+            reverie::PidfdSelfSpelling::Unknown
+        }
+        fn set_timer(&mut self, _: reverie::TimerSchedule) -> Result<(), Error> {
+            panic!("no timer")
+        }
+        fn set_timer_precise(&mut self, _: reverie::TimerSchedule) -> Result<(), Error> {
+            panic!("no timer")
+        }
+        fn read_clock(&mut self) -> Result<u64, Error> {
+            panic!("no clock")
+        }
+    }
+
+    /// A rename of a released overlay's temporary file that fails (fault
+    /// injected: `renameat2` answers `EIO`) is a failure by name, which,
+    /// after the unmount, stops the run as a guest-mount divergence named
+    /// "overlay temporary names", with the directory and both names: never
+    /// the host's name left in place in silence.
+    #[test]
+    fn a_failed_rename_stops_the_run_by_name() {
+        let config = crate::Config::default();
+        let mut thread =
+            crate::ThreadState::new(detcore_model::pid::DetPid::from_raw(4343), &config, ());
+        thread.detpid = Some(detcore_model::pid::DetPid::from_raw(4343));
+        let listing: Vec<u8> = [&b"."[..], b"..", b"#369"]
+            .iter()
+            .enumerate()
+            .flat_map(|(ino, name)| dirent(ino as u64 + 100, name))
+            .collect();
+        let mut guest = RenameGuest {
+            config: config.clone(),
+            thread,
+            listing: std::sync::Mutex::new(Some(listing)),
+            numbers: vec![0x8000_0000],
+            rename: Errno::EIO,
+            renames: std::sync::Mutex::new(Vec::new()),
+        };
+        let tool: Detcore<crate::record_or_replay::NoopTool> =
+            <Detcore<crate::record_or_replay::NoopTool> as reverie::Tool>::new(
+                reverie::Pid::from_raw(4343),
+                &config,
+            );
+        let memory = vec![0_u8; SCRATCH_LEN];
+        let scratch = Scratch {
+            base: memory.as_ptr() as usize,
+        };
+        let failure = futures::executor::block_on(tool.rename_overlay_temp_names(
+            &mut guest,
+            &scratch,
+            9,
+            "/t/w/work",
+        ))
+        .expect_err("a failed rename is a failure");
+        assert_eq!(
+            guest.renames.lock().unwrap().clone(),
+            vec![(b"#369".to_vec(), b"#80000000".to_vec())]
+        );
+        match failure.after_perform("overlay temporary names") {
+            Transition::Diverged(what, detail) => {
+                assert_eq!(what, "overlay temporary names");
+                assert!(
+                    detail.contains("renaming #369 to #80000000 in /t/w/work"),
+                    "{detail}"
+                );
+                assert!(
+                    detail.contains("Input/output error") || detail.contains("EIO"),
+                    "{detail}"
+                );
+            }
+            _ => panic!("a failed rename after the unmount must stop the run by name"),
+        }
     }
 }

@@ -3332,7 +3332,13 @@ impl ProcfsFile {
     /// (Claude re-check of https://github.com/rrnewton/hermit/pull/4386).
     ///
     /// A task's `statm`, `io` and `arch_status` likewise: their bytes are the
-    /// same for every task and every procfs mount.
+    /// same for every task and every procfs mount. And `sys/kernel/hostname`
+    /// and `domainname`, which show the reader's UTS namespace whichever
+    /// procfs mount holds them (the sysctl handler reads the caller's
+    /// `nsproxy`, kernel/utsname_sysctl.c): before, a spelling that reached
+    /// them through another procfs mount was not classified, and read the
+    /// kernel's names rather than Detcore's record (cold review of
+    /// 98cefe1d, item 4 finding 4).
     pub(crate) fn may_be_named_by_provenance(&self) -> bool {
         matches!(
             self.kind,
@@ -3340,6 +3346,7 @@ impl ProcfsFile {
                 | ProcfsKind::Statm
                 | ProcfsKind::ProcessIo
                 | ProcfsKind::ArchStatus
+                | ProcfsKind::UtsName(_)
         )
     }
 
@@ -3860,6 +3867,21 @@ impl ProcfsFile {
     /// now. Nothing for any other file or position.
     pub(crate) fn drop_schedstat_snapshot_for_read_at(&mut self, position: u64) {
         if self.kind == ProcfsKind::TaskSchedstat && position == 0 {
+            self.contents = None;
+        }
+    }
+
+    /// Drop the snapshot of a file whose bytes Linux formats anew at every
+    /// read, at any position: the UTS namespace's host or domain name, which
+    /// the sysctl handler copies from the reader's namespace at each read
+    /// (`proc_sys_call_handler` -> `proc_do_uts_string`,
+    /// kernel/utsname_sysctl.c), so a read after `sethostname` shows the new
+    /// name. The next read takes the snapshot again, from Detcore's record
+    /// at that read (`ProcfsSnapshotContext::uts_name`). Before, the first
+    /// read's snapshot served every later read of the description (cold
+    /// review of 98cefe1d, item 4 finding 4). Nothing for any other file.
+    pub(crate) fn drop_snapshot_formatted_at_every_read(&mut self) {
+        if matches!(self.kind, ProcfsKind::UtsName(_)) {
             self.contents = None;
         }
     }
@@ -13905,6 +13927,55 @@ total_commit_ms 0\n"
     /// caller looked up, and a newline (`comm_show`); a rename the caller
     /// looks up for a later read at 0 renders again, while a sequential read
     /// keeps the buffered name, as `seq_read_iter` does.
+    /// `/proc/sys/kernel/hostname` and `domainname` show the reader's UTS
+    /// name from Detcore's record anew at every read, as Linux's sysctl
+    /// handler formats them at each read: a read after `sethostname`, at the
+    /// same position or another, shows the new name, where the first read's
+    /// snapshot used to serve every later read. They may also be classified
+    /// by the procfs entry a descriptor reaches, since every procfs mount
+    /// shows the reader's names (cold review of 98cefe1d, item 4 finding 4).
+    /// Any other file keeps its snapshot.
+    #[test]
+    fn a_uts_name_file_renders_the_record_at_every_read() {
+        let render = |file: &mut ProcfsFile, name: &[u8]| {
+            file.initialize(
+                b"kernel-name\n".to_vec(),
+                ProcfsSnapshotContext {
+                    uts_name: Some(name.to_vec()),
+                    ..ProcfsSnapshotContext::default()
+                },
+            );
+        };
+        for (path, domain) in [
+            ("/proc/sys/kernel/hostname", false),
+            ("/proc/sys/kernel/domainname", true),
+        ] {
+            let mut file = ProcfsFile::from_path(Path::new(path)).unwrap();
+            assert_eq!(file.uts_name_kind(), Some(domain), "{path}");
+            assert!(file.may_be_named_by_provenance(), "{path}");
+            assert!(file.needs_snapshot(), "{path}");
+            render(&mut file, b"before");
+            assert_eq!(file.take(3), Some(b"bef".to_vec()), "{path}");
+            // The next read, wherever it is, takes the record again.
+            file.drop_snapshot_formatted_at_every_read();
+            assert!(file.needs_snapshot(), "{path}");
+            render(&mut file, b"after");
+            assert_eq!(file.take(64), Some(b"er\n".to_vec()), "{path}");
+        }
+        let mut uptime = ProcfsFile::from_path(Path::new("/proc/uptime")).unwrap();
+        assert!(!uptime.may_be_named_by_provenance());
+        uptime.initialize(
+            b"1.00 1.00\n".to_vec(),
+            ProcfsSnapshotContext {
+                virtual_uptime_seconds: 5,
+                ..ProcfsSnapshotContext::default()
+            },
+        );
+        assert!(!uptime.needs_snapshot());
+        uptime.drop_snapshot_formatted_at_every_read();
+        assert!(!uptime.needs_snapshot());
+    }
+
     #[test]
     fn a_rendered_comm_snapshot_is_the_recorded_name_and_follows_seq_file() {
         let named = |name: &[u8]| task_stat::TaskStat {

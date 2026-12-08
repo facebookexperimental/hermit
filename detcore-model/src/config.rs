@@ -805,7 +805,7 @@ pub struct Config {
     /// call through it from its model; an open, stat or statx of the guest's
     /// that reaches the directory otherwise fails as `/proc/fs` does. `None`
     /// where the guest's procfs is the kernel's (ptrace, the in-guest
-    /// backends: nothing is mounted, see [`Self::container_procfs`]), and
+    /// backends: nothing is mounted, see [`Self::in_hermit_container`]), and
     /// where hermit-cli mounted none or a later mount covers it:
     /// `--no-namespace`, `--namespace-only`, record and replay, a user mount
     /// over the placeholder, every library caller, and every older
@@ -816,16 +816,22 @@ pub struct Config {
     #[clap(skip)]
     pub directory_placeholder: Option<PathBuf>,
 
-    /// Whether the guest runs in hermit-cli's container, whose procfs mount
-    /// at `/proc` is its own (every container hermit-cli runs a guest in, not
-    /// `--no-namespace`, not a library caller, not an older configuration).
-    /// Where the guest's procfs is the kernel's (ptrace), Detcore serves
-    /// `/proc` itself and the caller's own `/proc/<pid>/fd` then, each on a
-    /// descriptor on that procfs's root, and serves neither without it.
-    /// Runtime provenance, not a user option.
-    #[serde(default)]
+    /// Whether the guest runs in hermit-cli's container: the user, mount, PID
+    /// and other namespaces hermit-cli made for the run, with its own procfs
+    /// mounted at `/proc` (every container hermit-cli runs a guest in; not
+    /// `--no-namespace`, where the guest runs in its launcher's namespaces,
+    /// not a library caller, not an older configuration). Detcore's records
+    /// of the guest's own namespaces assume that container, so the guest's
+    /// mount-family calls and every namespace-making `unshare` are modelled
+    /// only here and are refused by name elsewhere. Where the guest's procfs
+    /// is the kernel's (ptrace), Detcore serves `/proc` itself and the
+    /// caller's own `/proc/<pid>/fd` here, each on a descriptor on that
+    /// procfs's root, and serves neither elsewhere. Runtime provenance, not a
+    /// user option. Serialized under its first name, `container_procfs`, so
+    /// recordings and configurations read and write the same key.
+    #[serde(default, rename = "container_procfs")]
     #[clap(skip)]
-    pub container_procfs: bool,
+    pub in_hermit_container: bool,
 
     /// Sequentialize thread execution deterministically.
     #[clap(long)]
@@ -8827,7 +8833,7 @@ mod tests {
         assert!(restored.container_mount_table.is_none());
         assert!(restored.mountinfo_mount_namespace.is_none());
         assert!(restored.directory_placeholder.is_none());
-        assert!(!restored.container_procfs);
+        assert!(!restored.in_hermit_container);
     }
 
     /// Lone slice ends are processed without stops only where a slice end

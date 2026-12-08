@@ -1201,6 +1201,17 @@ struct OpenFileDescription {
     #[serde(default)]
     net_namespace: Option<crate::scheduler::other_namespaces::NetNamespace>,
     // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-setns): the namespace an nsfs file
+    // names.
+    /// The namespace this nsfs file names, as Detcore numbers it, where the
+    /// guest opened it by a namespace link (`/proc/<pid>/ns/<name>`); `None`
+    /// for every other file, and for an nsfs file reached another way. The
+    /// file holds its namespace for its whole life, through `dup`, `fork`
+    /// and `exec`, as Linux's does, and `setns` enters it. See
+    /// `nsfs_target`.
+    #[serde(default)]
+    nsfs_target: Option<crate::scheduler::other_namespaces::NsfsTarget>,
+    // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(#2373)
     /// The `flock(2)` mode this open file description currently holds, as the
     /// bare `LOCK_SH`/`LOCK_EX` constant, or `None` when it holds no lock.
@@ -1462,6 +1473,7 @@ impl std::fmt::Debug for OpenFileDescription {
         debug.field("send_timeout", &self.send_timeout);
         debug.field("socket_family", &self.socket_family);
         debug.field("net_namespace", &self.net_namespace);
+        debug.field("nsfs_target", &self.nsfs_target);
         debug.field("flock_mode", &self.flock_mode);
         debug.field("flock_mode_known", &self.flock_mode_known);
         debug.field("flock_mode_ever_known", &self.flock_mode_ever_known);
@@ -1856,6 +1868,7 @@ impl DetFd {
                 send_timeout: SendTimeout::None,
                 socket_family: 0,
                 net_namespace: None,
+                nsfs_target: None,
                 flock_mode: None,
                 flock_mode_known: true,
                 flock_mode_ever_known: true,
@@ -2643,6 +2656,16 @@ impl DetFd {
         self.with_description(|d| {
             if let Some(procfs) = d.procfs.as_mut() {
                 procfs.drop_schedstat_snapshot_for_read_at(position);
+            }
+        });
+    }
+
+    /// Drop the snapshot of a file Linux formats anew at every read
+    /// (`ProcfsFile::drop_snapshot_formatted_at_every_read`), before a read.
+    pub(crate) fn procfs_drop_snapshot_formatted_at_every_read(&self) {
+        self.with_description(|d| {
+            if let Some(procfs) = d.procfs.as_mut() {
+                procfs.drop_snapshot_formatted_at_every_read();
             }
         });
     }
@@ -4169,6 +4192,21 @@ impl DetFd {
     /// container's (and for a socket whose creation Detcore did not see).
     pub(crate) fn net_namespace(&self) -> Option<crate::scheduler::other_namespaces::NetNamespace> {
         self.with_description(|d| d.net_namespace)
+    }
+
+    /// Record the namespace this nsfs file names, which the guest just opened
+    /// by a namespace link.
+    pub(crate) fn set_nsfs_target(
+        &self,
+        target: Option<crate::scheduler::other_namespaces::NsfsTarget>,
+    ) {
+        self.with_description(|d| d.nsfs_target = target);
+    }
+
+    /// The namespace this nsfs file names, where the guest opened it by a
+    /// namespace link; `None` otherwise.
+    pub(crate) fn nsfs_target(&self) -> Option<crate::scheduler::other_namespaces::NsfsTarget> {
+        self.with_description(|d| d.nsfs_target)
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED

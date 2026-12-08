@@ -685,6 +685,20 @@ pub struct Resources {
     /// the call runs (`Scheduler::background_kernel_signalfd_reads`).
     #[serde(default)]
     pub(crate) read_fd: Option<(detcore_model::fd::FilesId, i32)>,
+    /// On a polling request, the signals whose queueing, for this thread's
+    /// process or for this thread, can complete an attempt without
+    /// interrupting the wait: the masks of the signalfds a `read`, `readv`,
+    /// `preadv2`, `poll` or `ppoll` reads or polls; every signalfd the
+    /// caller's table holds for an epoll or select wait, whose members
+    /// Detcore does not follow; and the set an `rt_sigtimedwait` waits for.
+    /// Linux's `signalfd_notify` wakes every signalfd reader of a process
+    /// when a signal is queued, whichever thread the signal picks, and a
+    /// `sigtimedwait` waiter is woken by a signal of its set; the scheduler
+    /// readies such a poller at the send that queues one
+    /// (`Scheduler::ready_signal_pollers`), instead of leaving it to its
+    /// backoff. 0 for every other request.
+    #[serde(default)]
+    pub(crate) signal_wake_mask: u64,
     /// Set on a polling request whose attempts fail or succeed only through
     /// guest actions: a retry on a guest-held socketpair end, a pipe or FIFO
     /// classified as internal, or a FIFO open waiting for
@@ -916,6 +930,12 @@ impl fmt::Debug for Resources {
         if self.replay_served_from_log {
             debug.field("replay_served_from_log", &true);
         }
+        if self.signal_wake_mask != 0 {
+            debug.field(
+                "signal_wake_mask",
+                &format_args!("{:#x}", self.signal_wake_mask),
+            );
+        }
         if self.polls_guest_state_only {
             debug.field("polls_guest_state_only", &true);
         }
@@ -1003,6 +1023,7 @@ impl Resources {
             replay_served_from_log: false,
             reads_signalfd: false,
             read_fd: None,
+            signal_wake_mask: 0,
             polls_guest_state_only: false,
             polls_a_named_fifo: false,
             relies_on_guest_held_marks: false,
@@ -1077,6 +1098,7 @@ impl Resources {
         self.private_sigchld_decides |= other.private_sigchld_decides;
         self.replay_served_from_log |= other.replay_served_from_log;
         self.polls_guest_state_only |= other.polls_guest_state_only;
+        self.signal_wake_mask |= other.signal_wake_mask;
         self.polls_a_named_fifo |= other.polls_a_named_fifo;
         self.relies_on_guest_held_marks |= other.relies_on_guest_held_marks;
         self.passes_descriptors_out |= other.passes_descriptors_out;

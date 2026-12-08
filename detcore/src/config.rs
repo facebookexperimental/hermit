@@ -525,12 +525,47 @@ mod tests {
         // 71 and this one refuse each other. after(71); digest computed at
         // this head.
         (72, "c71cd84b9073f559", "878bf500cb907b38"),
+        // Adds `UtsAuthorityOver` and `EnterNamespace` and their responses:
+        // setns(2) through the nsfs files Detcore saw opened
+        // (nested-containers). A build at 72 and this one refuse each
+        // other. after(72); digest computed at this head.
+        (73, "2ec2c8122ad93977", "878bf500cb907b38"),
+        // Adds `PrivateTable` and its response: a task's unshare of its
+        // descriptor table (unshare(CLONE_FILES), close_range with
+        // CLOSE_RANGE_UNSHARE) marks its process's tables private in the lock
+        // ledger. A build at 73 and this one refuse each other. after(73);
+        // digest computed at this head.
+        (74, "46f2d20580ad9d9d", "878bf500cb907b38"),
+        // Brings the guest-mount model's messages, which
+        // `GlobalRequest::GuestMounts` and its response carry boxed, and the
+        // types they carry into the digest (domain 15, `GUEST_MOUNTS_WIRE`):
+        // d687cfa4 had appended `MountRpc::ReserveOverlayTempNames` with the
+        // revision unchanged, since the digest did not read guest_mounts.rs.
+        // Adds `MountRpc::TrackOverlay`, `GuardedWorkDirs`, `OverlayWatches`,
+        // `OverlaysReleased` and `OverlayPresentation`, their answers, and
+        // `DirIdentity` (the review of 98cefe1d, section 2). A build at 74 and
+        // this one refuse each other. after(74); digest computed at this head.
+        (75, "bff2766ec387972a", "878bf500cb907b38"),
+        // Adds `MountOp::CloneMountNs` (a clone with CLONE_NEWNS, committed
+        // as the model's copy of the caller's namespace) and the operands
+        // field of `MountRpc::Reconcile` (the kernel mount IDs of the call's
+        // operands, identified before the reading: a call whose operand the
+        // host detached depends on it). Both are guest-mount messages, which
+        // domain 15 (`GUEST_MOUNTS_WIRE`) covers. A build at 75 and this one
+        // refuse each other. after(75); digest computed at this head.
+        (76, "41e054ef1124e7c3", "878bf500cb907b38"),
+        // Adds `Resources::signal_wake_mask`: the scheduler readies a
+        // signalfd reader or an rt_sigtimedwait waiter at the send that
+        // queues a signal it waits for (nested-containers, the signalfd wake).
+        // A build at 76 and this one refuse each other. after(76); digest
+        // computed at this head.
+        (77, "41e054ef1124e7c3", "5281b09240644c36"),
         // Adds `RecordLockWait` and its response: the waiting POSIX record
         // locks Detcore keeps for Linux's deadlock check
         // (`record_lock_waits`), whose payload types the digest now covers
-        // (`RECORD_LOCK_WAIT_WIRE`). A build at 72 and this one refuse each
-        // other. after(72); digest computed at this head.
-        (73, "783df999430a801b", "878bf500cb907b38"),
+        // (domain 16, `RECORD_LOCK_WAIT_WIRE`). A build at 77 and this one
+        // refuse each other. after(77); digest computed at this head.
+        (78, "fb1a117da57be222", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
@@ -649,6 +684,24 @@ mod tests {
     /// `procfs_selector_opener` this revision adds.
     const OPEN_FILE_MODEL_WIRE: [&str; 1] = ["struct OpenFileDescription {"];
 
+    /// The guest-mount model's messages, in guest_mounts.rs, which
+    /// `GlobalRequest::GuestMounts` and `GlobalResponse::GuestMounts` carry
+    /// boxed, and every type they carry from there: bincode encodes all of
+    /// them by position. The enums' own digest sees only the boxes, so
+    /// before these were digested a variant appended to `MountRpc`
+    /// (`ReserveOverlayTempNames`, d687cfa4) left the revision unchanged.
+    const GUEST_MOUNTS_WIRE: [&str; 9] = [
+        "pub enum MountRpc {",
+        "pub enum MountReply {",
+        "pub struct KernelMount {",
+        "pub struct KernelTable {",
+        "pub enum WireFileType {",
+        "pub struct WireFact {",
+        "pub enum MountOp {",
+        "pub struct Outcome {",
+        "pub struct DirIdentity {",
+    ];
+
     /// The types record_lock_waits.rs defines that
     /// `GlobalRequest::RecordLockWait` and its response carry: the holder
     /// `F_GETLK` named, the change, and the verdict.
@@ -705,10 +758,11 @@ mod tests {
     /// `source` and `task_stat`, of 2b-3's in `source`, of the SIGALRM
     /// control in `source` (`SIGALRM_CONTROL_WIRE`), of the lock types in
     /// procfs/locks.rs (`PROCFS_LOCKS_WIRE`), of the procfs open file model
-    /// in procfs.rs (`PROCFS_FILE_WIRE`), and of the open file description
-    /// the shared open-file model encodes, in fd.rs (`OPEN_FILE_MODEL_WIRE`):
-    /// their variants, fields, payload types, order and attributes, not
-    /// their documentation.
+    /// in procfs.rs (`PROCFS_FILE_WIRE`), of the open file description
+    /// the shared open-file model encodes, in fd.rs (`OPEN_FILE_MODEL_WIRE`),
+    /// and of the guest-mount model's messages, in guest_mounts.rs
+    /// (`GUEST_MOUNTS_WIRE`): their variants, fields, payload types, order
+    /// and attributes, not their documentation.
     fn definition_digest(
         source: &str,
         payload: &str,
@@ -741,6 +795,7 @@ mod tests {
         let procfs_locks = wire_items(include_str!("procfs/locks.rs"), &PROCFS_LOCKS_WIRE);
         let procfs_file = wire_items(include_str!("procfs.rs"), &PROCFS_FILE_WIRE);
         let open_file_model = wire_items(include_str!("fd.rs"), &OPEN_FILE_MODEL_WIRE);
+        let guest_mounts = wire_items(include_str!("guest_mounts.rs"), &GUEST_MOUNTS_WIRE);
         let record_lock_waits =
             wire_items(include_str!("record_lock_waits.rs"), &RECORD_LOCK_WAIT_WIRE);
         fnv_domains(&[
@@ -756,7 +811,8 @@ mod tests {
             (12, procfs_locks.as_bytes()),
             (13, procfs_file.as_bytes()),
             (14, open_file_model.as_bytes()),
-            (15, record_lock_waits.as_bytes()),
+            (15, guest_mounts.as_bytes()),
+            (16, record_lock_waits.as_bytes()),
         ])
     }
 

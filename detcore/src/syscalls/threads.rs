@@ -2811,6 +2811,23 @@ impl<T: RecordOrReplay> Detcore<T> {
             child_dettid
         );
 
+        // A new mount namespace: the mount model makes its copy now, before
+        // the child is registered and can run, against the child's table as
+        // the clone left it. A CLONE_VFORK child registers and runs first, so
+        // its namespace is not modeled and its mount-family calls are refused
+        // by name.
+        if !is_vfork && flags.contains(CloneFlags::CLONE_NEWNS) {
+            let sysno = Syscall::from(clone_family).number();
+            Box::pin(self.model_clone_mount_ns(
+                guest,
+                sysno,
+                flags.bits(),
+                res as i32,
+                child_dettid,
+            ))
+            .await?;
+        }
+
         if !is_vfork {
             create_child_thread(guest, child_dettid, ctid, Some(flags), exit_signal, None).await;
             // The clone made the namespace: note its owner, in the turn that

@@ -84,6 +84,79 @@ fn copied_child_reads_clock_or_limit(sysno: Sysno, args: *const u64) -> bool {
     }
 }
 
+/// The descriptor a read-family call reads from, from its argument array:
+/// `read`, `readv`, `pread64`, `preadv` and `preadv2` read their first
+/// argument, `sendfile` its second. `None` for every other call, and for a
+/// missing array.
+fn copied_child_read_descriptor(sysno: Sysno, args: *const u64) -> Option<i32> {
+    let index = match sysno {
+        Sysno::read | Sysno::readv | Sysno::pread64 | Sysno::preadv | Sysno::preadv2 => 0,
+        Sysno::sendfile => 1,
+        _ => return None,
+    };
+    if args.is_null() {
+        return None;
+    }
+    // SAFETY: Reverie's DYNAMORIO client passes its live six-element syscall
+    // argument array for the duration of this callback.
+    Some(unsafe { args.add(index).read() } as i32)
+}
+
+/// procfs's `statfs` magic number (`PROC_SUPER_MAGIC`).
+const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+
+/// Whether descriptor `fd` is a procfs `sys/kernel/hostname` or
+/// `sys/kernel/domainname`, wherever that procfs is mounted: the kernel's
+/// link for it ends with that path, and `fstatfs` says procfs. Raw calls on
+/// stack buffers only, as everything this gate runs in a copied child. A
+/// descriptor either call fails for is not one.
+fn copied_child_descriptor_is_uts_name_file(fd: i32) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    let mut path = [0_u8; 32];
+    let prefix = b"/proc/self/fd/";
+    path[..prefix.len()].copy_from_slice(prefix);
+    let mut digits = [0_u8; 10];
+    let mut count = 0;
+    let mut value = fd as u32;
+    loop {
+        digits[count] = b'0' + (value % 10) as u8;
+        count += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for index in 0..count {
+        path[prefix.len() + index] = digits[count - 1 - index];
+    }
+    let mut target = [0_u8; 256];
+    // SAFETY: a NUL-terminated path and a writable buffer, both on this
+    // stack for the duration of the call.
+    let length = unsafe {
+        libc::syscall(
+            libc::SYS_readlinkat,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            target.as_mut_ptr(),
+            target.len(),
+        )
+    };
+    if length <= 0 || length as usize >= target.len() {
+        return false;
+    }
+    let link = &target[..length as usize];
+    if !(link.ends_with(b"/sys/kernel/hostname") || link.ends_with(b"/sys/kernel/domainname")) {
+        return false;
+    }
+    // SAFETY: a zeroed statfs on this stack, written by the kernel.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let status = unsafe { libc::syscall(libc::SYS_fstatfs, fd, &raw mut fs) };
+    status == 0 && fs.f_type as i64 == PROC_SUPER_MAGIC
+}
+
 pub(super) unsafe fn copied_action(
     sysnum: i64,
     args: *const u64,
@@ -332,16 +405,42 @@ pub(super) unsafe fn copied_action(
     if strict && copied_child_reads_clock_or_limit(sysno, args) {
         return COPIED_ACTION_FAIL_CLOSED;
     }
+    // uname FAILS CLOSED IN STRICT MODE BECAUSE DETCORE ANSWERS IT FROM ITS
+    // RECORD, NOT THE KERNEL. The UTS namespace is Detcore's alone on every
+    // backend: the root and forked children read the node and domain names
+    // of their UTS namespace from Detcore's record, which a guest's unshare
+    // or sethostname changes and the kernel never sees. A copied child
+    // cannot enter Detcore, so its native uname would read the kernel's
+    // names, its container's, where its parent reads the record's (cold
+    // review of 98cefe1d, item 8 finding 2; the setters below were closed
+    // before). No fixed errno is faithful, since uname succeeds in the
+    // root. The same names in procfs: a copied child cannot open
+    // sys/kernel/hostname or domainname (the open family never runs
+    // natively here), but it can read a descriptor its parent opened, which
+    // names the kernel's file, whose bytes Detcore replaces only in a call
+    // it handles. Strict-only, as the reads of Detcore's state above.
+    if strict && detcore::is_detcore_kept_state_read_syscall(sysno) {
+        emit(b"detcore-dynamorio: refusing uname in copied child: Detcore answers it from its record of the UTS namespace, which a copied child cannot reach\n");
+        return COPIED_ACTION_FAIL_CLOSED;
+    }
+    if strict
+        && copied_child_read_descriptor(sysno, args)
+            .is_some_and(copied_child_descriptor_is_uts_name_file)
+    {
+        emit(b"detcore-dynamorio: refusing a read of procfs sys/kernel/hostname or domainname in copied child: Detcore answers it from its record of the UTS namespace, which a copied child cannot reach\n");
+        return COPIED_ACTION_FAIL_CLOSED;
+    }
     if detcore::is_deterministically_refused_syscall(sysno)
         && (strict || !detcore::is_strict_only_deterministic_refusal_syscall(sysno))
     {
         return COPIED_ACTION_FAIL_CLOSED;
     }
-    // Detcore answers these from state it keeps itself (the UTS namespace's
+    // Detcore performs these on state it keeps itself (the UTS namespace's
     // host and domain names), which a copied child cannot reach: a native
     // call would change the kernel's names while uname answers from Detcore's
     // record. Fail closed under either policy, as the copied child did while
-    // Detcore refused them with a fixed errno.
+    // Detcore refused them with a fixed errno. (uname itself is refused above,
+    // in strict mode.)
     if detcore::is_detcore_kept_state_syscall(sysno) {
         return COPIED_ACTION_FAIL_CLOSED;
     }
@@ -1041,7 +1140,6 @@ mod tests {
         "timerfd_settime",
         "times",
         "tkill",
-        "uname",
         "userfaultfd",
         "utime",
         "utimensat",
@@ -1126,6 +1224,91 @@ mod tests {
             assert!(take_diagnostics().is_empty());
         }
 
+        COPIED_PANIC_ON_UNSUPPORTED.store(saved, Ordering::Release);
+    }
+
+    /// uname fails closed in a strict copied child: Detcore answers it from
+    /// its record of the UTS namespace, which a copied child cannot reach,
+    /// and a native uname would read the kernel's names, which a guest
+    /// never changes (cold review of 98cefe1d, item 8 finding 2). Non-strict
+    /// keeps native behaviour, as for the other reads of Detcore's state.
+    #[test]
+    fn copied_child_refuses_uname_in_strict_mode() {
+        let _guard = COPIED_CHILD_POLICY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let saved = COPIED_PANIC_ON_UNSUPPORTED.load(Ordering::Acquire);
+        assert!(detcore::is_determinized_syscall(Sysno::uname));
+        for (strict, expected) in [(true, 1), (false, 0)] {
+            COPIED_PANIC_ON_UNSUPPORTED.store(strict, Ordering::Release);
+            let _ = take_diagnostics();
+            assert_eq!(
+                copied_child_action(Sysno::uname.id() as i64),
+                expected,
+                "uname in a copied child, strict={strict}"
+            );
+            let diagnostic = take_diagnostics();
+            assert_eq!(
+                diagnostic.contains("refusing uname in copied child"),
+                strict,
+                "strict={strict}: {diagnostic:?}"
+            );
+        }
+        COPIED_PANIC_ON_UNSUPPORTED.store(saved, Ordering::Release);
+    }
+
+    /// A strict copied child cannot open procfs's sys/kernel/hostname or
+    /// domainname, but it can read a descriptor for one its parent opened,
+    /// which names the kernel's file: such a read fails closed, through
+    /// read, readv, pread64, preadv, preadv2 and sendfile, while a read of
+    /// any other descriptor stays native. A descriptor the call does not
+    /// name (here the test's standard input in a copied read's first
+    /// argument slot) is not one either.
+    #[test]
+    fn copied_child_refuses_a_read_of_a_uts_name_file_in_strict_mode() {
+        use std::os::fd::AsRawFd;
+        let _guard = COPIED_CHILD_POLICY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let saved = COPIED_PANIC_ON_UNSUPPORTED.load(Ordering::Acquire);
+        let hostname = std::fs::File::open("/proc/sys/kernel/hostname").unwrap();
+        let domainname = std::fs::File::open("/proc/sys/kernel/domainname").unwrap();
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let ostype = std::fs::File::open("/proc/sys/kernel/ostype").unwrap();
+        let reads = [
+            (Sysno::read, 0),
+            (Sysno::readv, 0),
+            (Sysno::pread64, 0),
+            (Sysno::preadv, 0),
+            (Sysno::preadv2, 0),
+            (Sysno::sendfile, 1),
+        ];
+        for (strict, refused) in [(true, 1), (false, 0)] {
+            COPIED_PANIC_ON_UNSUPPORTED.store(strict, Ordering::Release);
+            for (sysno, slot) in reads {
+                for (file, expected) in [
+                    (&hostname, refused),
+                    (&domainname, refused),
+                    (&null, 0),
+                    (&ostype, 0),
+                ] {
+                    let mut args = [u64::MAX; 6];
+                    args[slot] = file.as_raw_fd() as u64;
+                    let _ = take_diagnostics();
+                    assert_eq!(
+                        copied_child_action_with_args(sysno.id() as i64, args),
+                        expected,
+                        "{sysno} of descriptor {} in a copied child, strict={strict}",
+                        file.as_raw_fd()
+                    );
+                    assert_eq!(
+                        take_diagnostics().contains("refusing a read of procfs"),
+                        expected == 1,
+                        "{sysno}, strict={strict}"
+                    );
+                }
+            }
+        }
         COPIED_PANIC_ON_UNSUPPORTED.store(saved, Ordering::Release);
     }
 

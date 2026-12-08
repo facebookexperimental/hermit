@@ -987,7 +987,7 @@ fn args_flag(args: &syscalls::SyscallArgs, index: usize) -> i32 {
 impl<T: RecordOrReplay> Detcore<T> {
     /// Whether Detcore serves placeholder directories in this run: where the
     /// object it opens for one exists ([`PlaceholderObject`]: the container's
-    /// own procfs, `DetConfig::container_procfs`, where the guest's procfs is
+    /// own procfs, `DetConfig::in_hermit_container`, where the guest's procfs is
     /// the kernel's; the placeholder directory hermit-cli mounted,
     /// `DetConfig::directory_placeholder`, where it is not, which neither
     /// `--no-namespace`, a library caller nor a user mount over it leaves),
@@ -999,7 +999,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     fn serves_placeholders<G: Guest<Self>>(guest: &G) -> bool {
         let config = guest.config();
         let object_exists = match Self::placeholder_object(guest) {
-            PlaceholderObject::ProcfsRoot => config.container_procfs,
+            PlaceholderObject::ProcfsRoot => config.in_hermit_container,
             PlaceholderObject::Placeholder => config.directory_placeholder.is_some(),
         };
         object_exists
@@ -2831,7 +2831,10 @@ impl<T: RecordOrReplay> Detcore<T> {
     // GNU declares this kernel word as i64, musl as u64; retain its bits in
     // the common signed result, including filesystem magic values with bit 63 set.
     #[allow(clippy::unnecessary_cast)]
-    async fn inject_fstatfs_type<G: Guest<Self>>(guest: &mut G, fd: RawFd) -> Result<i64, Errno> {
+    pub(crate) async fn inject_fstatfs_type<G: Guest<Self>>(
+        guest: &mut G,
+        fd: RawFd,
+    ) -> Result<i64, Errno> {
         let fstatfs = |buf: AddrMut<'_, libc::statfs>| {
             syscalls::Fstatfs::new().with_fd(fd).with_buf(Some(buf))
         };

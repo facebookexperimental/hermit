@@ -4488,6 +4488,17 @@ impl GlobalState {
             }
             return (None, R::RecordHostMutation(()));
         }
+        // Which guest overlays' `work` directories a guest must not read
+        // (`Detcore::refuse_overlay_work_access`): like the observations
+        // above, it reads model state that changes only at mount-family
+        // commits, in their callers' turns, and moves no clock, so a guest's
+        // directory listings and lookups take no extra scheduling point.
+        if let GlobalRequest::GuestMounts(rpc) = &request
+            && matches!(**rpc, crate::guest_mounts::MountRpc::GuardedWorkDirs)
+        {
+            let reply = self.guest_mounts.lock().unwrap().guarded();
+            return (None, R::GuestMounts(Box::new(reply)));
+        }
         // A determinism loss is recorded where verification reads it, and,
         // like the observations above, moves no clock: whether the host made
         // a guest-side handler lose determinism must not change guest time.
@@ -6047,6 +6058,15 @@ impl GlobalState {
                         scope == SignalScope::Thread,
                     );
                     scheduler.notify_signal_pending(dettid, SigWrapper(signal));
+                    // Every signalfd reader of the target, and a sigtimedwait of
+                    // the signal, waits no longer than this commit point
+                    // (`Scheduler::ready_signal_pollers`).
+                    scheduler.ready_signal_pollers_for_guest_send(
+                        dettid,
+                        SigWrapper(signal),
+                        scope == SignalScope::Thread,
+                        target_process,
+                    );
                     let dbt = self.cfg.backend.requires_thread_directed_process_signals;
                     // kill, rt_sigqueueinfo and a pidfd without
                     // PIDFD_SIGNAL_THREAD name a process; tgkill, tkill,
@@ -6531,6 +6551,25 @@ impl GlobalState {
             GlobalRequest::UtsAuthority(task) => {
                 let sched = self.lock_rpc_scheduler(false).await;
                 R::UtsAuthority(sched.thread_tree.uts_authority(task))
+            }
+            GlobalRequest::UtsAuthorityOver(task, id) => {
+                let sched = self.lock_rpc_scheduler(false).await;
+                R::UtsAuthorityOver(sched.thread_tree.uts_authority_over(task, id))
+            }
+            GlobalRequest::EnterNamespace(kind, id) => {
+                let mut sched = self.lock_rpc_scheduler(false).await;
+                R::EnterNamespace(sched.thread_tree.other_namespaces.enter(dtid, kind, id))
+            }
+            GlobalRequest::PrivateTable => {
+                // The ledger is locked after `sched`, never before it.
+                let sched = self.lock_rpc_scheduler(false).await;
+                let process = sched.thread_tree.process_of(dtid).unwrap_or(dtid);
+                self.lock_ledger
+                    .lock()
+                    .unwrap()
+                    .mark_private_tables(process);
+                drop(sched);
+                R::PrivateTable(())
             }
             GlobalRequest::UtsNames(task) => {
                 let sched = self.lock_rpc_scheduler(false).await;
@@ -7926,6 +7965,7 @@ impl GlobalState {
                     replay_served_from_log: false,
                     reads_signalfd: false,
                     read_fd: None,
+                    signal_wake_mask: 0,
                     polls_guest_state_only: false,
                     polls_a_named_fifo: false,
                     relies_on_guest_held_marks: false,
@@ -9334,9 +9374,18 @@ pub enum SignalScope {
 /// adds `RecordProcfsInstance` and `ProcfsInstanceTask`, the PID namespace a
 /// guest-mounted procfs instance numbers tasks in. 72 adds
 /// `ExitTeardownsPending`, which a waiting record lock's try asks before it
-/// is made. 73 adds `RecordLockWait`, the waiting POSIX record locks kept for
-/// Linux's deadlock check. 73 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 73;
+/// is made. 73 adds `UtsAuthorityOver` and `EnterNamespace`, the records a
+/// `setns` through an nsfs file asks and changes. 74 adds `PrivateTable`, a
+/// task's unshare of its descriptor table. 75 brings the guest-mount model's
+/// messages into the digest (`GUEST_MOUNTS_WIRE`) and adds the guest overlays'
+/// lifetime record (`TrackOverlay`, `GuardedWorkDirs`, `OverlayWatches`,
+/// `OverlaysReleased`, `OverlayPresentation`, `DirIdentity`). 76 adds
+/// `MountOp::CloneMountNs` and the operands of `MountRpc::Reconcile`. 77 adds
+/// `Resources::signal_wake_mask`, by which the scheduler readies a signalfd
+/// reader or an `rt_sigtimedwait` waiter at the send that queues one of its
+/// signals. 78 adds `RecordLockWait`, the waiting POSIX record locks kept for
+/// Linux's deadlock check. 78 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 78;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10469,6 +10518,17 @@ pub enum GlobalRequest {
     /// waiting record lock's try (`Detcore::record_lock_attempt`). Appended
     /// last.
     ExitTeardownsPending,
+    /// Whether the task holds `CAP_SYS_ADMIN` over the user namespace that
+    /// owns the UTS namespace with this number, which its `setns` would
+    /// enter (`ThreadTree::uts_authority_over`). Appended last.
+    UtsAuthorityOver(DetTid, u32),
+    /// The sender's `setns` entered the existing namespace of this kind with
+    /// this number (`OtherNamespaces::enter`). Appended last.
+    EnterNamespace(crate::scheduler::other_namespaces::NamespaceKind, u32),
+    /// The sender unshared its descriptor table, so its process has a thread
+    /// with a table of its own (`procfs::locks::LockLedger::mark_private_tables`,
+    /// `Detcore::unshare_descriptor_table`). Appended last.
+    PrivateTable,
     /// A change to the guest's waiting POSIX record-lock requests, for
     /// Linux's deadlock check (`record_lock_waits`). Appended last.
     RecordLockWait(crate::record_lock_waits::RecordLockWaitOp),
@@ -10958,6 +11018,13 @@ pub enum GlobalResponse {
     ProcfsInstanceTask(Option<DetTid>),
     /// The answer to `GlobalRequest::ExitTeardownsPending`. Appended last.
     ExitTeardownsPending(bool),
+    /// The answer to `GlobalRequest::UtsAuthorityOver`. Appended last.
+    UtsAuthorityOver(crate::scheduler::other_namespaces::UtsAuthority),
+    /// The answer to `GlobalRequest::EnterNamespace`: whether the record
+    /// changed. Appended last.
+    EnterNamespace(bool),
+    /// The answer to `GlobalRequest::PrivateTable`. Appended last.
+    PrivateTable(()),
     /// The answer to `GlobalRequest::RecordLockWait`. Appended last.
     RecordLockWait(crate::record_lock_waits::Verdict),
 }
@@ -11847,6 +11914,65 @@ where
         GlobalResponse::SetUtsName(namespace) => Some(namespace),
         GlobalResponse::ThreadExited => None,
         other => panic!("unexpected response to SetUtsName: {other:?}"),
+    }
+}
+
+/// The sender unshared its descriptor table (`GlobalRequest::PrivateTable`).
+pub(crate) async fn mark_private_table<G, T>(guest: &mut G)
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::PrivateTable)
+        .await
+        .1
+    {
+        GlobalResponse::PrivateTable(()) | GlobalResponse::ThreadExited => {}
+        other => panic!("unexpected response to PrivateTable: {other:?}"),
+    }
+}
+
+/// Whether `task` holds `CAP_SYS_ADMIN` over the user namespace that owns the
+/// UTS namespace numbered `id` (`GlobalRequest::UtsAuthorityOver`), or `None`
+/// for a sender the scheduler no longer knows.
+pub(crate) async fn uts_authority_over<G, T>(
+    guest: &mut G,
+    task: DetTid,
+    id: u32,
+) -> Option<crate::scheduler::other_namespaces::UtsAuthority>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::UtsAuthorityOver(task, id))
+        .await
+        .1
+    {
+        GlobalResponse::UtsAuthorityOver(authority) => Some(authority),
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to UtsAuthorityOver: {other:?}"),
+    }
+}
+
+/// The sender's `setns` entered the namespace of `kind` numbered `id`
+/// (`GlobalRequest::EnterNamespace`): whether the record changed, or `None`
+/// for a sender the scheduler no longer knows.
+pub(crate) async fn enter_namespace<G, T>(
+    guest: &mut G,
+    kind: crate::scheduler::other_namespaces::NamespaceKind,
+    id: u32,
+) -> Option<bool>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::EnterNamespace(kind, id))
+        .await
+        .1
+    {
+        GlobalResponse::EnterNamespace(changed) => Some(changed),
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to EnterNamespace: {other:?}"),
     }
 }
 

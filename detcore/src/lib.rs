@@ -752,6 +752,16 @@ pub fn is_detcore_kept_state_syscall(sysno: Sysno) -> bool {
     syscall_classification::is_detcore_kept_state_syscall(sysno)
 }
 
+/// Returns whether `sysno` reads the state [`is_detcore_kept_state_syscall`]
+/// names, which Detcore answers from its record rather than the kernel
+/// (`uname`). A backend that executes a guest syscall outside
+/// `handle_syscall_event` reads the kernel's names instead, so it refuses
+/// these where determinism is claimed: the only consumer is the DBT copied
+/// pre-exec child policy, under `--strict`.
+pub fn is_detcore_kept_state_read_syscall(sysno: Sysno) -> bool {
+    syscall_classification::is_detcore_kept_state_read_syscall(sysno)
+}
+
 /// Returns whether `sysno` is refused by the default fail-closed policy but
 /// forwarded under the explicit compatibility opt-out. The legacy
 /// `strict_only` name is retained for API compatibility.
@@ -7794,6 +7804,19 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
             } else {
                 None
             };
+            // A guest overlay's work directory, where overlayfs names files from a
+            // host-wide counter, is not read until Detcore presents its names
+            // (`refuse_overlay_work_access`). The test reads the syscall number
+            // only; the check sends one query, which moves no clock, and only for
+            // a listing or a name that can be a temporary one.
+            let overlay_work_refusal = if sigalrm_refusal.is_none()
+                && rendered_procfs_answer.is_none()
+                && crate::syscalls::guest_mounts::may_read_overlay_work(call.number())
+            {
+                Box::pin(self.refuse_overlay_work_access(guest, &call)).await
+            } else {
+                None
+            };
             // This handler's future is as large as the largest future it awaits,
             // and every syscall moves the whole of it once, into the box the Tool
             // trait returns it in, whichever arm runs. `handle_openat`'s future is
@@ -7810,6 +7833,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     syscall_histogram::mark_refused::<T, _>(guest);
                     Err(sigalrm_refusal.expect("checked").into())
                 }
+                _ if overlay_work_refusal.is_some() => overlay_work_refusal.expect("checked"),
                 _ if rendered_procfs_answer.is_some() => rendered_procfs_answer.expect("checked"),
                 SyscallClassification::PassThrough if call.number() == Sysno::chroot => {
                     // The new root, identified from the old one before the
@@ -8074,7 +8098,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // handler's future).
                 //
                 // Only where the guest runs in hermit-cli's container
-                // (`DetConfig::container_procfs`), whose user and mount
+                // (`DetConfig::in_hermit_container`), whose user and mount
                 // namespaces Hermit created and the model assumes (the guest
                 // is root in its user namespace, and the launch namespace is
                 // the container's). Without it (`--no-namespace`, a library
@@ -8082,7 +8106,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // performed call would change the host's mount table: these
                 // calls then keep the named refusal of the arms below.
                 SyscallClassification::Determinized
-                    if self.cfg.container_procfs
+                    if self.cfg.in_hermit_container
                         && (crate::syscalls::guest_mounts::is_guest_mount_call(call.number())
                             || (call.number() == Sysno::unshare
                                 && call.into_parts().1.arg0 as u64
@@ -8099,6 +8123,16 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // (`syscalls::namespace_refusal`; docs/ARCHITECTURE.md
                 // principle 6). Ahead of the privileged-admin and
                 // mount-namespace arms below, which would answer a bare EPERM.
+                // setns(2) through the nsfs files Detcore saw opened
+                // (`syscalls::unshare_namespaces`, `Detcore::handle_setns`),
+                // where the guest runs in hermit-cli's container, whose
+                // namespaces the records start from. In its own box, as the
+                // mount calls are.
+                SyscallClassification::Determinized
+                    if call.number() == Sysno::setns && self.cfg.in_hermit_container =>
+                {
+                    Box::pin(self.handle_setns(guest, call)).await
+                }
                 SyscallClassification::Determinized
                     if crate::syscalls::namespace_refusal::is_named_namespace_refusal(
                         call.number(),
@@ -8190,6 +8224,25 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     let result = match unshare_answer(flags) {
                         UnshareAnswer::NoOp => Ok(0),
                         UnshareAnswer::Invalid => Err(Error::Errno(Errno::EINVAL)),
+                        // A namespace-making mask outside hermit-cli's
+                        // container (`DetConfig::in_hermit_container`:
+                        // `--no-namespace`, a library caller) is refused by
+                        // name: the call would run in the launcher's
+                        // namespaces, while Detcore's records of the guest's
+                        // namespaces (user, PID, UTS, IPC, cgroup, network
+                        // and mount) assume that container. The mount kinds
+                        // already reached the refusal below; this covers the
+                        // others (cold review of 98cefe1d, item 8 finding 1).
+                        // A mask of the task-sharing flags alone makes no
+                        // namespace and keeps its answer.
+                        UnshareAnswer::Refused
+                            if !self.cfg.in_hermit_container
+                                && flags
+                                    & crate::syscalls::unshare_namespaces::NAMESPACE_MAKING_FLAGS
+                                    != 0 =>
+                        {
+                            self.refuse_namespace_operation(guest, call).await
+                        }
                         // TEMPORARY (nested-containers lane, d2): a mask
                         // without CLONE_NEWNS is decided, performed and
                         // committed by `syscalls::unshare_namespaces` until
@@ -8967,14 +9020,18 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                                     .to_owned(),
                             )
                         } else {
-                            match self.audit_write_refusal(
-                                guest,
-                                s.fd(),
-                                Sysno::sendto,
-                                &[vec![(s.buf().map_or(0, |buf| buf.as_raw()), s.size())]],
-                            ) {
+                            let datagram =
+                                [vec![(s.buf().map_or(0, |buf| buf.as_raw()), s.size())]];
+                            match self.audit_write_refusal(guest, s.fd(), Sysno::sendto, &datagram)
+                            {
                                 Some(refusal) => refusal,
-                                None => self.handle_sendrecv(guest, s).await,
+                                None => match self
+                                    .link_creation_refusal(guest, s.fd(), Sysno::sendto, &datagram)
+                                    .await
+                                {
+                                    Some(refusal) => refusal,
+                                    None => self.handle_sendrecv(guest, s).await,
+                                },
                             }
                         };
                         self.note_send_without_control(guest, send, &result);
@@ -9376,8 +9433,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 Box::pin(Self::unmap_orphaned_staging_pages(guest)).await;
             }
 
-            // With asynchronous exit completion, a descriptor that would make this
-            // guest serve another guest's exit ends the run before anything
+            // Where the schedule waits for an exit (asynchronous exit
+            // completion, or the publication hold), a descriptor that would make
+            // this guest serve another guest's exit ends the run before anything
             // observes the result (crate::exit_dependencies), as a binder
             // descriptor does under --strict
             // (`Detcore::refuse_strict_binder_descriptors`).

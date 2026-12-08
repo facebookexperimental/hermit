@@ -39,6 +39,11 @@ isolation report. It is prototype evidence, not a CI suite.
   fixture.
 - `repro/sigchld_epoll.c`: the minimal reproduction of
   https://github.com/facebookexperimental/hermit/issues/579.
+- `repro/sigchld_signalfd.c`: a parent waiting on a blocking SIGCHLD signalfd
+  (by `read` in its main thread or a second thread, `poll` or `epoll_wait`)
+  while its children exit and record their exit times, as conmon reads one;
+  before the signalfd was made physically nonblocking the read rejoined the
+  schedule at a host-timed turn.
 - `scripts/guest-l2.sh BIN OUTDIR GUEST [ARGS...]`: one guest, as one
   `run --strict --verify --verify-strict --verify-json` run and one
   `--log info` run, each with a fresh work tmpfs at the guest's `/tmp/w`.
@@ -63,6 +68,36 @@ Every Hermit run goes through `$SAFEHERMIT` (default `safehermit` on PATH).
   NSS by binding a files-only `nsswitch.conf` into Hermit's private `/etc`.
   This holds an input fixed; it relaxes nothing in Hermit.
 - The base image and, for S2, the S1-built image are files pinned by sha256.
+- The guest's stdout and stderr: a pipe, never a host file. Hermit hands the
+  guest the inherited descriptors, and `fstat` of a regular file shows its
+  size. When the output file also held safehermit's own preamble (run ids and
+  CPU probe values, whose length varies per run), that size reached the guest:
+  podman read 2595 bytes in one run and 2596 in another. The scripts therefore
+  pipe the guest's output through `cat` into the result file, and take the exit
+  status from `PIPESTATUS[0]`. This holds an input fixed; it relaxes nothing in
+  Hermit.
+- safehermit's resource options: `fresh-tally.sh` uses the same ones as
+  `accept.sh` (`--sh-cpu-cores 8` and the memory, task and CPU-time bounds). A
+  cgroup2 filesystem the guest mounts shows the launcher's cgroup limits, and
+  every Go runtime start in S2 reads `/sys/fs/cgroup/cpu.max`: `max 100000`
+  under a plain launch against `800000 100000` under `--sh-cpu-cores 8`, which
+  moved S2's output times. Equal options hold that input fixed across the
+  scripts. Hermit itself should not show the launcher's cgroup to the guest;
+  that is an open defect, not a pin it can rely on.
+- The working directory: every run starts from `/` (the scripts make their
+  paths absolute and `cd /` before safehermit). The guest inherits Hermit's
+  working directory, and its length changes how much work the guest's shell
+  does at start-up. Measured on S1: started from one directory, 32 of 32
+  runs gave image `13dd1920...`; started from another, 9 of 9 gave
+  `2a242230...`, with the first step already 930 ns later.
+- Signal dispositions: as safehermit's transient unit leaves them. The guest
+  starts with `SigIgn: 0000000180300000`: SIGTTIN and SIGTTOU, which Hermit
+  sets, and signals 32 and 33, which the unit leaves ignored. The value was
+  identical whether the script ran plain, under `env --default-signal`, or
+  under `nohup`, so the scripts' own dispositions do not reach the guest
+  through safehermit. Hermit passes inherited dispositions through on
+  purpose (`nohup hermit run prog` keeps SIGHUP ignored), so they are a
+  launch input and must be declared, not reset.
 
 ## Results measured at hermit 7224039f, reverie d2010d5 (devbig449)
 
