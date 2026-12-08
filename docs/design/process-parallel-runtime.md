@@ -53,6 +53,19 @@ alignment tail costs more stepping. Default timers retain their original
 notification formula; added policy bookkeeping still needs host-cost
 measurement.
 
+The selected transport uses Linux's task-attached synchronous `TRAP_PERF`
+sampling notification, with no fasync fallback. An event cookie identifies its
+own reports before ordinary SIGTRAP handling. Only the sampling event is
+replaced after exec; the continuous counting event survives unchanged. The
+effective and saved masks must leave SIGTRAP unblocked at ordinary compute
+resumption. Unsupported event attributes, blocked masks and owned asynchronous
+or retired-event reports fail by name. These checks do not yet qualify signal
+handlers that change their masks, nonleader exec, or timer notifications during
+injected syscalls. Cookies correlate reports, not authenticate hostile siginfo.
+The native comparison confirmed kernel support but reproduced no late stop in
+either transport; it does not establish a delivery advantage or fix the failed
+Hermit matrix. The fresh matrix remains required.
+
 The conservative mapping check permits physical width greater than one only
 for distinct, single-threaded processes with distinct address spaces, complete
 valid mapping descriptions, and no shared writable mapping. Unknown mappings,
@@ -103,6 +116,10 @@ may execute a mapping-changing syscall while another member computes.
     stepping for additional interrupt-delivery headroom. It does not accept a
     late count or alter virtual-time precision. An unbounded host delay can
     still cause a named refusal.
+11. Feature-on sampling requires Linux `sigtrap` and `remove_on_exec` support
+    and an unblocked SIGTRAP. The default transport remains unchanged. General
+    caught-signal and exec-transfer support needs further validation; the
+    synchronous mechanism does not relax the exact branch endpoint.
 
 The existing work/span report remains this feature's measurement component.
 It estimates work and paths through recognized dependencies; omitted
@@ -143,3 +160,8 @@ The tenth pair refused a timer already 7,618 branches past its target before
 precision stepping; fourteen cells were not run. That matrix remains failed
 and incomplete. The earlier-notification policy needs a new complete matrix;
 the accepted prefix is not a substitute for it.
+
+That policy's next matrix accepted two pairs and refused a notification 2,246
+branches past the unchanged target; twenty-one cells remained unrun. It is
+also failed and incomplete. The synchronous transport's focused backend tests
+do not establish a passing Hermit matrix.

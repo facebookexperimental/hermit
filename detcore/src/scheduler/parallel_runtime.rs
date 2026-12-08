@@ -545,11 +545,18 @@ impl Scheduler {
                         // Otherwise the last unparked owner can keep polling
                         // forever, never reaching the all-parked reset below.
                         || self.run_queue.tids().any(|tid| *tid != owner);
+                    // Step 4 backs off a failed poll, then publishes its
+                    // runnable retry with poll_attempt == 0. Its retained
+                    // upgraded_from_attempt describes the old failure, not a
+                    // second kernel attempt: keep custody until that retry
+                    // can run. A new failed attempt files poll_attempt > 0.
                     let yielded_poll = self.next_turns[&owner]
                         .req
                         .try_read_with(|request| {
                             request.as_ref().is_ok_and(|rs| {
-                                Self::is_polling_turn(rs) && Self::waits_after_a_failed_attempt(rs)
+                                Self::is_polling_turn(rs)
+                                    && rs.poll_attempt > 0
+                                    && Self::waits_after_a_failed_attempt(rs)
                             })
                         })
                         .unwrap_or(false);
@@ -1037,6 +1044,129 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_step4_upgraded_poll_gets_its_retry_before_ready_computation() {
+        let (mut scheduler, time) = scheduler();
+        let peer = tid(3);
+        let owner = tid(5);
+        register(&mut scheduler, peer, true);
+        let request = register(&mut scheduler, owner, true);
+        let ready = scheduler
+            .parallel_runtime
+            .as_mut()
+            .unwrap()
+            .ready(peer, peer, MmId::initial(peer), None, 0)
+            .unwrap();
+        let mut failed_poll = Resources::new(owner);
+        failed_poll.insert(ResourceID::InternalIOPolling, Permission::W);
+        failed_poll.poll_attempt = 1;
+        request.put(Ok(failed_poll.clone()));
+        let mut prepared = false;
+        let Action::Selected(selected, _, response) =
+            scheduler.parallel_action(&time, &Err(SkipTurn), &mut prepared)
+        else {
+            panic!("the pending poll backoff must be selected before a compute cohort");
+        };
+        assert_eq!(selected, owner);
+
+        // Use the real scheduler transition: backoff grants nothing and
+        // replaces the pending request with a runnable, provenance-tagged one.
+        assert!(
+            scheduler
+                .step4_resource_block(owner, &failed_poll, &response)
+                .is_err()
+        );
+        assert!(response.try_read().is_none());
+        let upgraded = scheduler.next_turns[&owner]
+            .req
+            .try_read()
+            .unwrap()
+            .unwrap();
+        assert_eq!(upgraded.poll_attempt, 0);
+        assert_eq!(upgraded.upgraded_from_attempt, 1);
+        assert!(!upgraded.previous_attempt_made_progress);
+        assert!(ready.try_read().is_none());
+
+        let mut prepared = false;
+        assert!(
+            matches!(
+                scheduler.parallel_action(&time, &Err(SkipTurn), &mut prepared),
+                Action::Selected(selected, _, _) if selected == owner
+            ),
+            "a step4-upgraded poll must receive its actual retry before Ready computation"
+        );
+        assert!(
+            ready.try_read().is_none(),
+            "a pending kernel retry must keep the Ready peer stopped"
+        );
+    }
+
+    #[test]
+    fn a_new_failed_poll_after_a_grant_yields_to_ready_computation() {
+        let (mut scheduler, time) = scheduler();
+        let peer = tid(3);
+        let owner = tid(5);
+        register(&mut scheduler, peer, true);
+        let request = register(&mut scheduler, owner, true);
+        let ready = scheduler
+            .parallel_runtime
+            .as_mut()
+            .unwrap()
+            .ready(peer, peer, MmId::initial(peer), None, 0)
+            .unwrap();
+        let mut first_attempt = Resources::new(owner);
+        first_attempt.insert(ResourceID::InternalIOPolling, Permission::W);
+        request.put(Ok(first_attempt.clone()));
+        let mut prepared = false;
+        let Action::Selected(selected, _, response) =
+            scheduler.parallel_action(&time, &Err(SkipTurn), &mut prepared)
+        else {
+            panic!("the initial poll attempt must receive an effect turn");
+        };
+        assert_eq!(selected, owner);
+        assert!(
+            scheduler
+                .step4_resource_block(owner, &first_attempt, &response)
+                .is_ok()
+        );
+        assert!(
+            scheduler
+                .step5_guest_unblock(owner, &first_attempt, &response)
+                .is_ok()
+        );
+        scheduler.note_granted_turn(&first_attempt, &time);
+        let requeue = scheduler.requeue_after(&first_attempt);
+        scheduler.step6_reenquue(owner, requeue);
+        assert!(matches!(response.try_read(), Some(SchedResponse::Go(_))));
+        assert!(ready.try_read().is_none());
+
+        // Model the next Tool request after that granted kernel attempt
+        // returns EAGAIN. Its live retry counter, unlike the upgraded request
+        // above, reports a new failed attempt and must release the peer.
+        let mut failed_poll = Resources::new(owner);
+        failed_poll.insert(ResourceID::InternalIOPolling, Permission::W);
+        failed_poll.poll_attempt = 1;
+        let next_request = scheduler.next_turns[&owner].req.clone();
+        scheduler.request_put(&next_request, failed_poll, &time);
+        let mut prepared = false;
+        assert!(matches!(
+            scheduler.parallel_action(&time, &Ok(first_attempt), &mut prepared),
+            Action::Wait(_)
+        ));
+        assert!(
+            matches!(ready.try_read(), Some(Ok(_))),
+            "a new failed kernel attempt must release Ready computation"
+        );
+        assert!(
+            scheduler
+                .parallel_runtime
+                .as_ref()
+                .unwrap()
+                .parked_pollers
+                .contains(&owner)
+        );
     }
 
     #[test]
