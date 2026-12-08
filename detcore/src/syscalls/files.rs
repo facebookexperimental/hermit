@@ -16510,17 +16510,18 @@ impl<T: RecordOrReplay> Detcore<T> {
 
     /// One try of a waiting record lock ([`Self::wait_for_record_lock`]), in
     /// the caller's turn: `probe`, its nonblocking form, made through the
-    /// recording once the host has torn down every process whose exit the
-    /// schedule granted ([`Self::await_granted_exit_teardowns`]). Linux
-    /// releases an exiting process's record locks in `exit_files`, which the
-    /// host runs at its own moment after Detcore grants the exit, so without
-    /// the wait a try just after a holder's exit found the lock held in one
-    /// run and free in another, and the virtual time the waiter took it
-    /// followed the host. With it, the try's answer is a function of the
-    /// schedule: every exit granted before this turn has released its locks,
-    /// and no later one has begun. Not covered, a named limitation: a holder
-    /// that dies by a signal without an exit grant, whose death the scheduler
-    /// records only at its host-timed deregistration.
+    /// recording once the host has torn down every process whose death the
+    /// schedule fixed ([`Self::await_granted_exit_teardowns`]): a granted
+    /// exit, a SIGKILL retired at its sender's turn, or a delivered signal
+    /// whose default action ends the process
+    /// (`Scheduler::granted_exit_processes`). Linux releases
+    /// a dying process's record locks in `exit_files`, which the host runs at
+    /// its own moment after the turn that fixed the death, so without the
+    /// wait a try just after a holder's death found the lock held in one run
+    /// and free in another, and the virtual time the waiter took it followed
+    /// the host. With it, the try's answer is a function of the schedule:
+    /// every death fixed before this turn has released its locks, and no
+    /// later one has begun.
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(nested-containers-s2): a waiting record lock's try
     // made after the host teardown of every granted exit.
@@ -16535,7 +16536,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     }
 
     /// Hold the caller's turn until the backend has reported the host
-    /// teardown of every process whose exit the scheduler granted and whose
+    /// teardown of every process whose death the scheduler fixed and whose
     /// parent has not reaped it (`tool_global::exit_teardowns_pending`), on
     /// the backends that report teardowns (ptrace and e9patch with ptrace when
     /// the tracer consumes the final status; LiteInst and in-guest-trap at the

@@ -6841,14 +6841,26 @@ impl Scheduler {
         }
     }
 
-    /// Every process whose exit the scheduler granted and whose parent has
-    /// not reaped it, in order: the exits the schedule has fixed whose host
-    /// teardown may still be under way (a reaped one's is done, since Linux
-    /// publishes an exit only after `exit_files`).
+    /// Every process whose death the schedule has fixed and whose parent has
+    /// not reaped it, in order: the deaths whose host teardown may still be
+    /// under way (a reaped one's is done, since Linux publishes an exit only
+    /// after `exit_files`). That is a granted exit (an `exit` or `exit_group`
+    /// that ends its process, or the victims of a SIGKILL retired at the
+    /// sender's turn, `sigkill_retirement`) and the delivery of a signal whose
+    /// default action ends the process (`fatal_signal_doomed`, recorded in the
+    /// delivering thread's own turn by `commit_fatal_delivery`, never for a
+    /// PID namespace's init, which `get_signal` does not end): each is decided
+    /// in a committed turn, while the host tears the process down, and
+    /// releases its record locks in `exit_files`, at a moment of its own.
     pub(crate) fn granted_exit_processes(&self) -> Vec<DetPid> {
-        let mut processes: Vec<DetPid> = self.thread_tree.granted_exits.iter().copied().collect();
-        processes.sort();
-        processes
+        let processes: std::collections::BTreeSet<DetPid> = self
+            .thread_tree
+            .granted_exits
+            .iter()
+            .chain(&self.fatal_signal_doomed)
+            .copied()
+            .collect();
+        processes.into_iter().collect()
     }
 
     /// Record that the scheduler granted `detpid`'s exit, as its final Exit
@@ -25535,6 +25547,20 @@ mod test {
                 DetPid::from_raw(7),
                 DetPid::from_raw(9)
             ]
+        );
+    }
+
+    /// A death the schedule fixed by a delivered fatal signal is waited for
+    /// as a granted exit is, once each (`Detcore::record_lock_attempt`).
+    #[test]
+    fn granted_exit_processes_lists_deaths_by_a_delivered_fatal_signal() {
+        let mut sched = Scheduler::new(&Config::default());
+        sched.grant_exit_for_test(DetPid::from_raw(4));
+        sched.record_committed_fatal_signal(DetPid::from_raw(6));
+        sched.record_committed_fatal_signal(DetPid::from_raw(4));
+        assert_eq!(
+            sched.granted_exit_processes(),
+            vec![DetPid::from_raw(4), DetPid::from_raw(6)]
         );
     }
 

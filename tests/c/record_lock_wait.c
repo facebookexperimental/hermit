@@ -17,6 +17,10 @@
 //     timer's signal ends the wait with EINTR.
 //  4. The same with SA_RESTART: the handler runs, the wait restarts, and the
 //     child takes the lock once its parent releases it.
+//  5. A child waits on a lock another child holds; the parent kills the
+//     holder with SIGTERM, whose default action ends it, and the waiter takes
+//     the lock once the holder's exit_files has released it.
+//  6. The same with SIGKILL.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -184,6 +188,49 @@ static void signal_during_wait(int restart) {
   close(fd);
 }
 
+static void holder_killed(int sig, int number) {
+  int ready[2], done[2];
+  must(pipe(ready) == 0 && pipe(done) == 0, "pipe");
+  pid_t holder = fork();
+  must(holder >= 0, "fork");
+  if (holder == 0) {
+    int fd = open_file();
+    must(set_lock(fd, F_SETLK, F_WRLCK) == 0, "holder F_SETLK");
+    char c = 'L';
+    must(write(ready[1], &c, 1) == 1, "write ready");
+    sleep_ms(10000);
+    _exit(0);
+  }
+  char c = 0;
+  must(read(ready[0], &c, 1) == 1, "read ready");
+  pid_t waiter = fork();
+  must(waiter >= 0, "fork");
+  if (waiter == 0) {
+    int fd = open_file();
+    char r = set_lock(fd, F_SETLKW, F_WRLCK) == 0 ? 'T' : 'F';
+    must(write(done[1], &r, 1) == 1, "write done");
+    _exit(0);
+  }
+  // The waiter waits on the holder's lock by now.
+  sleep_ms(200);
+  must(kill(holder, sig) == 0, "kill");
+  int holder_status = wait_child(holder);
+  must(read(done[0], &c, 1) == 1, "read done");
+  int waiter_status = wait_child(waiter);
+  printf(
+      "%d holder killed by %s: waiter %s, holder status 0x%x, waiter status 0x%x\n",
+      number,
+      sig == SIGKILL ? "SIGKILL" : "SIGTERM",
+      c == 'T' ? "took the lock" : "failed",
+      holder_status,
+      waiter_status);
+  fflush(stdout);
+  close(ready[0]);
+  close(ready[1]);
+  close(done[0]);
+  close(done[1]);
+}
+
 int main(int argc, char** argv) {
   const char* dir = argc > 1 ? argv[1] : "/tmp";
   snprintf(path, sizeof path, "%s/record_lock_wait.lock", dir);
@@ -194,6 +241,8 @@ int main(int argc, char** argv) {
   holder_exits();
   signal_during_wait(0);
   signal_during_wait(1);
+  holder_killed(SIGTERM, 5);
+  holder_killed(SIGKILL, 6);
   unlink(path);
   printf("done\n");
   return 0;

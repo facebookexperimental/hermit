@@ -27957,11 +27957,13 @@ fn run_ptrace_a_child_exit_settles_before_its_sigchld() {
 /// (`Detcore::wait_for_record_lock`: tries of `F_SETLK` with virtual-clock
 /// backoff): a child takes the lock its parent releases after a sleep, a
 /// parent takes the lock its child releases by exiting (each try made after
-/// the host teardown of every granted exit, `Detcore::record_lock_attempt`),
-/// a timer's SIGALRM ends a wait with EINTR when its handler lacks
-/// SA_RESTART, and with SA_RESTART the wait restarts and takes the lock. A
-/// strict verify run must reach bitwise parity with INFO messages compared
-/// and print what Linux prints.
+/// the host teardown of every death the schedule fixed,
+/// `Detcore::record_lock_attempt`), a timer's SIGALRM ends a wait with EINTR
+/// when its handler lacks SA_RESTART, with SA_RESTART the wait restarts and
+/// takes the lock, and a waiter takes the lock of a holder its parent kills
+/// with SIGTERM (a delivered default-fatal signal) or SIGKILL. A strict
+/// verify run must reach bitwise parity with INFO messages compared and
+/// print what Linux prints.
 #[test]
 fn run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_signal() {
     let _guard = hermit_run_guard();
@@ -28008,6 +28010,8 @@ fn run_ptrace_a_waiting_record_lock_is_taken_after_its_holder_and_ended_by_a_sig
          2 holder exits: parent took the lock, status 0x0\n\
          3 no SA_RESTART: child Interrupted system call, 1 alarm(s), status 0x0\n\
          4 SA_RESTART: child took the lock, 1 alarm(s), status 0x0\n\
+         5 holder killed by SIGTERM: waiter took the lock, holder status 0xf, waiter status 0x0\n\
+         6 holder killed by SIGKILL: waiter took the lock, holder status 0x9, waiter status 0x0\n\
          done\n"
     );
 }
