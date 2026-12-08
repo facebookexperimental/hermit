@@ -878,8 +878,12 @@ mod tests {
                     if prepublished {
                         assert!(exited.record_exited_child_process_cpu_time(child));
                     }
-                    let mut future =
-                        Box::pin(complete_selected_emulated_wait4(&mut guest, call, child));
+                    let mut future = Box::pin(complete_selected_emulated_wait4(
+                        &mut guest,
+                        call,
+                        child,
+                        child.as_raw(),
+                    ));
                     if !prepublished {
                         let wakes = Arc::new(CpuPublicationWake::default());
                         let waker = std::task::Waker::from(Arc::clone(&wakes));
@@ -909,7 +913,8 @@ mod tests {
                     );
                     assert!(!guest.thread.has_exited_child_process_cpu_time(child));
                     assert!(matches!(
-                        complete_selected_emulated_wait4(&mut guest, call, child).await,
+                        complete_selected_emulated_wait4(&mut guest, call, child, child.as_raw())
+                            .await,
                         Err(Error::Tool(_))
                     ));
                     assert_eq!(guest.injected_wait4.len(), 1);
@@ -933,7 +938,8 @@ mod tests {
             let mut guest = CompletionGuest::new(result, false);
             let mut exited = unpublished_child(&mut guest);
             assert!(exited.record_exited_child_process_cpu_time(child));
-            let actual = complete_selected_emulated_wait4(&mut guest, call, child).await;
+            let actual =
+                complete_selected_emulated_wait4(&mut guest, call, child, child.as_raw()).await;
             assert!(matches!(actual, Err(Error::Tool(_))));
             assert_eq!(guest.injected_wait4.len(), 1);
             assert_eq!(guest.injected_wait4[0].pid(), 7);
@@ -966,12 +972,17 @@ mod tests {
         let call = syscalls::Wait4::new().with_pid(7);
         let mut guest = CompletionGuest::new(Ok(7), false);
         assert!(matches!(
-            complete_selected_emulated_wait4(&mut guest, call, child).await,
+            complete_selected_emulated_wait4(&mut guest, call, child, child.as_raw()).await,
             Err(Error::Tool(_))
         ));
         assert!(guest.injected_wait4.is_empty());
         let mut exited = unpublished_child(&mut guest);
-        let mut future = Box::pin(complete_selected_emulated_wait4(&mut guest, call, child));
+        let mut future = Box::pin(complete_selected_emulated_wait4(
+            &mut guest,
+            call,
+            child,
+            child.as_raw(),
+        ));
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         assert!(future.as_mut().poll(&mut cx).is_pending());
         drop(future);
@@ -991,7 +1002,7 @@ mod tests {
         );
         assert!(exited.record_exited_child_process_cpu_time(child));
         assert_eq!(
-            complete_selected_emulated_wait4(&mut guest, call, child)
+            complete_selected_emulated_wait4(&mut guest, call, child, child.as_raw())
                 .await
                 .unwrap(),
             7

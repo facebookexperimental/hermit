@@ -451,6 +451,7 @@ async fn backend_failure_blocks_rpc_clock_and_child_registration_at_admission() 
                 0,
                 None,
                 Some(DEFAULT_PRIORITY),
+                None,
             )
         ),
     ));
@@ -490,6 +491,7 @@ async fn backend_failure_blocks_registration_that_passed_earlier_header_admissio
             physical_ids: None,
             maybe_priority: Some(DEFAULT_PRIORITY),
             parent_is_kernel_blocked: false,
+            child_nspid: None,
         },
     ));
     assert!(futures::poll!(rpc.as_mut()).is_pending());

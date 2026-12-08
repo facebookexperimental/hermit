@@ -1605,6 +1605,7 @@ async fn reused_exec_worker_start_waits_for_parent_registration_before_clock_or_
                 0,
                 None,
                 Some(DEFAULT_PRIORITY - 1),
+                None,
             ),
         ),
     ));
@@ -1821,6 +1822,7 @@ async fn reused_exec_worker_vfork_registration_requires_creation_mode(
                     wrong_flags,
                     libc::SIGCHLD,
                     Some(DEFAULT_PRIORITY),
+                    None,
                 ),
             ),
         )
@@ -1869,6 +1871,7 @@ async fn reused_exec_worker_vfork_registration_requires_creation_mode(
                     valid_flags,
                     libc::SIGCHLD,
                     Some(DEFAULT_PRIORITY),
+                    None,
                 ),
             ),
         )

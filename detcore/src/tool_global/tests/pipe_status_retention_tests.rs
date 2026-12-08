@@ -75,6 +75,7 @@ async fn register(state: &GlobalState, child: DetTid, flags: Option<CloneFlags>)
         physical_ids: None,
         maybe_priority: Some(DEFAULT_PRIORITY),
         parent_is_kernel_blocked: false,
+        child_nspid: None,
     };
     assert!(matches!(
         state
