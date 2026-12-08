@@ -31206,8 +31206,10 @@ fn guest_mount_and_user_namespaces_read_as_on_linux() {
 /// `--mount type=tmpfs,target=/run`. The host's `covered` stays in the
 /// guest's mount table under the caller's tmpfs, as Linux lists a covered
 /// mount. The vanished mount is neither shown nor an operand of the guest's
-/// next mount call, so Detcore's mount model follows the host's detach with
-/// a warning (its reconcile) and the run finishes.
+/// next mount call, so Detcore's mount model follows the host's detach (its
+/// reconcile), names it outside the compared output (a
+/// `HERMIT_HOST_MOUNT_FOLLOWED` line on Hermit's stderr and the summary's
+/// `host_mounts_followed`), and the run finishes.
 #[test]
 fn a_host_mount_below_a_callers_covering_mount_may_vanish() {
     let _guard = hermit_run_guard();
@@ -31218,8 +31220,8 @@ fn a_host_mount_below_a_callers_covering_mount_may_vanish() {
 hermit=$1; dir=$2; d=$dir/covered
 mkdir "$d" && mount -t tmpfs none "$d" && mkdir "$d/x" && mount -t tmpfs none "$d/x" \
     && mkfifo "$dir/ready" "$dir/release" || { echo setup-failed; exit 0; }
-timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z \
-    --mount "type=tmpfs,target=$d" -- /bin/sh -c '
+timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z --base-env=minimal \
+    --summary-json "$dir/summary.json" --mount "type=tmpfs,target=$d" -- /bin/sh -c '
         mkdir -p /tmp/a /tmp/b && mount --bind /tmp/a /tmp/b && echo seeded > "$1" \
             && cat "$2" > /dev/null && umount /tmp/b && echo guest-ok
     ' guest "$dir/ready" "$dir/release" > "$dir/out" 2> "$dir/err" &
@@ -31255,9 +31257,34 @@ echo "exit=$?"
         "fixture: {output:?}\nhermit stderr:\n{guest_stderr}"
     );
     assert_eq!(guest_stdout, "guest-ok\n", "hermit stderr:\n{guest_stderr}");
+    // Followed and named, outside the compared output: one
+    // HERMIT_HOST_MOUNT_FOLLOWED line on Hermit's stderr, and the summary's
+    // record of the covered mount.
+    assert_eq!(
+        guest_stderr
+            .matches("HERMIT_HOST_MOUNT_FOLLOWED count=1 ")
+            .count(),
+        1,
+        "the host's detach is followed and named; hermit stderr:\n{guest_stderr}"
+    );
     assert!(
-        guest_stderr.contains("the host detached 1 hidden mount(s)"),
-        "the host's detach is followed with a warning; hermit stderr:\n{guest_stderr}"
+        guest_stderr.contains(":covered:"),
+        "hermit stderr:\n{guest_stderr}"
+    );
+    let summary: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(directory.path().join("summary.json")).unwrap_or_default(),
+    )
+    .unwrap_or_else(|error| panic!("the run's summary is not JSON ({error}):\n{guest_stderr}"));
+    let followed = summary["host_mounts_followed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no host_mounts_followed in the summary: {summary}"));
+    assert_eq!(followed.len(), 1, "{summary}");
+    assert_eq!(followed[0]["reason"], "covered", "{summary}");
+    assert!(
+        followed[0]["mount_point"]
+            .as_str()
+            .is_some_and(|point| point.ends_with("/covered/x")),
+        "{summary}"
     );
 }
 
