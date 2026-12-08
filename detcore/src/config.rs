@@ -567,6 +567,12 @@ mod tests {
         // and this one refuse each other. after(77); digest computed at this
         // head.
         (78, "1bead8c58518b17c", "5281b09240644c36"),
+        // Adds `DeclareInitialSignals` and its response: the signal state the
+        // guest's first image starts with, a declared input of the run, for
+        // its summary and a recording's metadata (nested-containers, the
+        // launcher's ignored signals). A build at 78 and this one refuse each
+        // other. after(78); digest computed at this head.
+        (79, "0c1b63fcd0503088", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

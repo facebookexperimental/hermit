@@ -16507,6 +16507,187 @@ fn run_kvm_a_mount_in_the_first_namespace_is_refused_by_name() {
     );
 }
 
+/// Signal 33's bit in a signal set (`SigIgn`, `InitialSignals::ignored`).
+const SIGNAL_33: u64 = 1 << 32;
+
+/// `hermit_command(args)`, run with signal 33 ignored in hermit's own process
+/// when `ignore` holds and at its default action when not, as two launchers
+/// leave it: safehermit's systemd-run service ignores it, an interactive
+/// shell does not. A raw `rt_sigaction`, because glibc refuses signals 32
+/// and 33.
+fn hermit_with_signal_33(args: &[&str], ignore: bool) -> Output {
+    let mut command = hermit_command(args);
+    let handler = if ignore { libc::SIG_IGN } else { libc::SIG_DFL };
+    // SAFETY: the callback makes one rt_sigaction system call with a value on
+    // its own stack; it allocates nothing and is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            // The kernel's sigaction: handler, flags, restorer and mask.
+            let action: [u64; 4] = [handler as u64, 0, 0, 0];
+            if libc::syscall(
+                libc::SYS_rt_sigaction,
+                33,
+                action.as_ptr(),
+                std::ptr::null_mut::<u64>(),
+                8,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let action = if ignore { "ignored" } else { "at its default" };
+    hermit_test::hermit_output(
+        &format!("hermit {args:?} with signal 33 {action}"),
+        &mut command,
+    )
+}
+
+/// The `SigIgn` mask a guest printed from its `/proc/self/status`.
+fn printed_sigign(stdout: &str) -> u64 {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("SigIgn:"))
+        .map(|mask| u64::from_str_radix(mask.trim(), 16).expect("SigIgn is hexadecimal"))
+        .unwrap_or_else(|| panic!("the guest printed no SigIgn line:\n{stdout}"))
+}
+
+/// The signal state a guest starts with is a declared input of the run.
+/// Hermit leaves what its launcher gave (a guest inherits ignored signals
+/// across `execve`, as `nohup` relies on) and declares it in the run's
+/// summary (`initial_signals`). Two launchers, one ignoring signal 33 and one
+/// not, give guests that see different `SigIgn` masks, and summaries that
+/// declare exactly what each guest saw, so the differing input is visible.
+#[test]
+fn the_launchers_signal_state_is_a_declared_input() {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let run = |ignore: bool| {
+        let summary = directory.path().join(format!("summary-{ignore}.json"));
+        let summary_arg = summary.to_str().expect("summary path is UTF-8").to_owned();
+        let args = [
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--summary-json",
+            summary_arg.as_str(),
+            "--",
+            "/bin/sh",
+            "-c",
+            "grep '^SigIgn:' /proc/self/status",
+        ];
+        let output = hermit_with_signal_33(&args, ignore);
+        assert_success(&output, &args);
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&summary).unwrap()).unwrap();
+        let declared = json["initial_signals"]["ignored"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("the summary declares no initial_signals: {json}"));
+        (printed_sigign(&stdout(&output)), declared)
+    };
+    let (seen_default, declared_default) = run(false);
+    let (seen_ignored, declared_ignored) = run(true);
+    assert_eq!(
+        seen_default & SIGNAL_33,
+        0,
+        "a launcher that leaves signal 33 at its default gave a guest that ignores it"
+    );
+    assert_eq!(
+        seen_ignored & SIGNAL_33,
+        SIGNAL_33,
+        "Hermit must leave a signal its launcher ignored ignored in the guest"
+    );
+    assert_eq!(
+        declared_default, seen_default,
+        "the summary declares what the guest saw"
+    );
+    assert_eq!(
+        declared_ignored, seen_ignored,
+        "the summary declares what the guest saw"
+    );
+    assert_eq!(
+        declared_default ^ declared_ignored,
+        SIGNAL_33,
+        "the two declared inputs must differ in signal 33 alone"
+    );
+}
+
+/// A replay starts its guest with the signal state its recording declared
+/// (`hermit::guest_signals::start_with`), as it replays the recorded
+/// arguments and environment, not with what the replay's own launcher left.
+/// Recorded under a launcher that ignores signal 33 and replayed under one
+/// that does not, the replay's guest starts with signal 33 ignored, as
+/// Detcore's declaration in the replay's log shows (the guest's own read of
+/// `/proc/self/status` is replayed from the recording either way).
+#[test]
+fn a_replay_starts_its_guest_with_the_recorded_signal_state() {
+    let _guard = hermit_run_guard();
+    let data = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let directory = data.path().to_str().expect("data path is UTF-8").to_owned();
+    let record_args = [
+        "record",
+        "start",
+        "--data-dir",
+        directory.as_str(),
+        "--base-env=minimal",
+        "--",
+        "/bin/sh",
+        "-c",
+        "grep '^SigIgn:' /proc/self/status",
+    ];
+    let record = hermit_with_signal_33(&record_args, true);
+    assert_success(&record, &record_args);
+    let metadata_path = fs::read_dir(data.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("metadata.json"))
+        .find(|candidate| candidate.is_file())
+        .expect("no recording metadata.json");
+    let metadata: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
+    let recorded = &metadata["initial_signals"];
+    let (ignored, blocked) = (
+        recorded["ignored"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("the recording declares no initial_signals: {recorded}")),
+        recorded["blocked"].as_u64().expect("a declared mask"),
+    );
+    assert_eq!(ignored & SIGNAL_33, SIGNAL_33, "{recorded}");
+    let log = data.path().join("replay.log");
+    let log_arg = log.to_str().expect("log path is UTF-8").to_owned();
+    let replay_args = [
+        "--log",
+        "info",
+        "--log-file",
+        log_arg.as_str(),
+        "replay",
+        "--autopilot",
+        "--data-dir",
+        directory.as_str(),
+    ];
+    let replay = hermit_with_signal_33(&replay_args, false);
+    assert_success(&replay, &replay_args);
+    assert_eq!(
+        printed_sigign(&stdout(&replay)),
+        printed_sigign(&stdout(&record)),
+        "the replay's guest printed another SigIgn"
+    );
+    let declared = format!(
+        "the guest starts with signal state SigIgn {ignored:016x}, SigBlk {blocked:016x} (a \
+         declared input)"
+    );
+    let replayed = fs::read_to_string(&log).unwrap();
+    assert!(
+        replayed.contains(&declared),
+        "the replay's guest did not start with the recorded signal state ({declared}); its \
+         declarations: {:?}",
+        replayed
+            .lines()
+            .filter(|line| line.contains("signal state"))
+            .collect::<Vec<_>>()
+    );
+}
+
 /// The mountpoints of `mountinfo`'s rows, in order.
 fn mountinfo_mountpoints(mountinfo: &str) -> Vec<String> {
     mountinfo
