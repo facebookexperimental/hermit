@@ -1352,6 +1352,12 @@ mod event_tests {
         /// What this fake scheduler answers to `GlobalRequest::UnshareTaskCheck`:
         /// whether another thread of the caller's process is live.
         other_live_thread: bool,
+        /// The effective capability set this fake kernel's `capget` reports
+        /// for the caller; `None` where no capget is expected.
+        effective_capabilities: Option<u64>,
+        /// Each `GlobalRequest::UnshareNamespaces` (flags, `unshares_fs`,
+        /// `owner_may_differ`): the namespaces a performed unshare records.
+        namespace_records: Mutex<Vec<(u64, bool, bool)>>,
     }
 
     impl EventGuest {
@@ -1517,6 +1523,22 @@ mod event_tests {
                         crate::scheduler::other_namespaces::UnshareTaskCheck::Admit
                     })
                 }
+                GlobalRequest::UnshareNamespaces(flags, unshares_fs, owner_may_differ) => {
+                    self.namespace_records.lock().unwrap().push((
+                        flags,
+                        unshares_fs,
+                        owner_may_differ,
+                    ));
+                    assert_eq!(
+                        flags,
+                        libc::CLONE_NEWUTS as u64,
+                        "this fake scheduler numbers a UTS namespace alone"
+                    );
+                    GlobalResponse::UnshareNamespaces(vec![(
+                        crate::scheduler::other_namespaces::NamespaceKind::Uts,
+                        1,
+                    )])
+                }
                 request => panic!("unexpected readv event RPC: {request:?}"),
             };
             (None, response)
@@ -1646,6 +1668,21 @@ mod event_tests {
                 && let Some(injected) = self.unshare_injections.as_mut()
             {
                 injected.push(args.arg0);
+                return Ok(0);
+            }
+            if number == Sysno::capget
+                && let Some(effective) = self.effective_capabilities
+            {
+                // `cap_capget`'s two data words, each `effective`,
+                // `permitted`, `inheritable`: the low and the high 32 bits.
+                let mut words = [0_u8; 24];
+                for (word, half) in [(0, effective as u32), (3, (effective >> 32) as u32)] {
+                    for set in [word, word + 1] {
+                        words[set * 4..set * 4 + 4].copy_from_slice(&half.to_ne_bytes());
+                    }
+                }
+                let at = args.arg1;
+                self.memory.0.lock().unwrap()[at..at + words.len()].copy_from_slice(&words);
                 return Ok(0);
             }
             if matches!(
@@ -1839,6 +1876,8 @@ mod event_tests {
             unshare_injections: None,
             private_tables: Mutex::new(0),
             other_live_thread: false,
+            effective_capabilities: None,
+            namespace_records: Mutex::new(Vec::new()),
         };
         (tool, guest)
     }
@@ -2033,6 +2072,93 @@ mod event_tests {
                     "the shared table counts one holder fewer"
                 );
             }
+        }
+    }
+
+    /// `unshare(CLONE_NEWUTS | CLONE_FILES)` in one call, from a thread whose
+    /// descriptor table another thread of its process holds too. Linux
+    /// applies the mask atomically (`ksys_unshare`): `unshare_fd` copies the
+    /// table, then `unshare_nsproxy_namespaces` makes the UTS namespace if
+    /// the caller holds `CAP_SYS_ADMIN` over its user namespace, and
+    /// otherwise fails the whole call with `EPERM`, the copy discarded.
+    /// Detcore makes the UTS namespace itself, so it checks the capability
+    /// itself (`Detcore::require_cap_sys_admin`, from an injected `capget`,
+    /// which this fake kernel answers), before anything is performed:
+    /// - with `CAP_SYS_ADMIN`, the kernel performs `CLONE_FILES` alone (the
+    ///   injected mask), the caller's new UTS namespace is recorded
+    ///   (`GlobalRequest::UnshareNamespaces`) and is an INFO event, and the
+    ///   table is copied (`Detcore::unshare_descriptor_table`);
+    /// - without it, `EPERM`, and nothing is performed, recorded or copied.
+    ///
+    /// This restores, with its real outcome, the row of this mask that pinned
+    /// the old bare `EPERM` refusal of every unshare.
+    #[tokio::test(flavor = "current_thread")]
+    async fn unshare_of_a_uts_namespace_and_the_descriptor_table_in_one_call() {
+        for cap_sys_admin in [true, false] {
+            let (_tool, mut guest) = event_guest(FdType::Regular, None);
+            guest.unshare_injections = Some(Vec::new());
+            const CAP_SYS_ADMIN: u32 = 21;
+            guest.effective_capabilities = Some(if cap_sys_admin { 1 << CAP_SYS_ADMIN } else { 0 });
+            let pid = guest.thread.detpid.unwrap();
+            // A thread of process 1 that is not its leader, whose table a
+            // second thread holds too.
+            guest.thread.dettid = DetTid::from_raw(2);
+            guest.thread.file_metadata.lock().unwrap().join_holder(pid);
+            let before = Arc::clone(&guest.thread.file_metadata);
+            let output = InfoCapture(Arc::new(Mutex::new(Vec::new())));
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(output.clone())
+                .finish();
+            let _subscriber = tracing::subscriber::set_default(subscriber);
+            // Inside hermit-cli's container, where Detcore's namespace records
+            // hold (a namespace-making mask is refused by name outside it).
+            guest.config.in_hermit_container = true;
+            let tool = <Detcore as Tool>::new(guest.pid(), &guest.config);
+            let flags = (libc::CLONE_NEWUTS | libc::CLONE_FILES) as usize;
+            let call = Syscall::from_raw(Sysno::unshare, SyscallArgs::new(flags, 0, 0, 0, 0, 0));
+            let result = tool
+                .handle_syscall_event(&mut guest, call)
+                .await
+                .map_err(|error| error.into_errno().expect("an errno"));
+            let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+            let copied = !Arc::ptr_eq(&before, &guest.thread.file_metadata);
+            let records = guest.namespace_records.lock().unwrap().clone();
+            if !cap_sys_admin {
+                assert_eq!(result, Err(Errno::EPERM));
+                assert_eq!(
+                    guest.unshare_injections.as_deref(),
+                    Some(&[][..]),
+                    "nothing is performed"
+                );
+                assert_eq!(records, [], "no namespace is recorded");
+                assert!(!copied, "the table is not copied");
+                assert!(!guest.thread.namespaces_differ);
+                assert!(text.contains("lacks CAP_SYS_ADMIN"), "{text}");
+                continue;
+            }
+            assert_eq!(result, Ok(0), "{text}");
+            assert_eq!(
+                guest.unshare_injections.as_deref(),
+                Some(&[libc::CLONE_FILES as usize][..]),
+                "the kernel performs CLONE_FILES alone"
+            );
+            assert_eq!(
+                records,
+                [(libc::CLONE_NEWUTS as u64, false, false)],
+                "the caller's new UTS namespace is recorded"
+            );
+            assert!(guest.thread.namespaces_differ);
+            assert!(text.contains("unshare made uts namespace 1"), "{text}");
+            assert!(copied, "the shared table is copied");
+            assert!(
+                text.contains("unshared its descriptor table: a copy of its own"),
+                "{text}"
+            );
+            assert_eq!(*guest.private_tables.lock().unwrap(), 1);
+            assert!(!guest.thread.file_metadata.lock().unwrap().may_be_shared());
         }
     }
 
