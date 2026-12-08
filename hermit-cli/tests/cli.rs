@@ -16770,6 +16770,54 @@ fn run_kvm_a_bind_of_procfs_is_refused_by_name() {
     assert!(!stdout(&output).contains("rc="), "{}", stdout(&output));
 }
 
+/// A fork after a pivot_root into a root without `/dev`, and an exec of a
+/// program reached through bind mounts of `/usr` and `/lib64`: Linux prints
+/// the program's line. The subshell must fork for `printf`, which is not its
+/// last command. On KVM a forked process needs a new VM, and the backend
+/// opened `/dev/kvm` by absolute path from the forking task's own host
+/// thread, whose root the pivot had moved: the fork ended the run as an
+/// internal failure ("KVM operation failed: No such file or directory"). The
+/// device is now opened relative to a handle on the host root, taken before
+/// any guest code (reverie-kvm-core's `kvm_device`). Linux's lines on each
+/// backend, at L2.
+fn run_guest_fork_after_a_pivot(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        set -e
+        mkdir -p /tmp/fp/new/old /tmp/fp/new/usr /tmp/fp/new/lib64
+        cd /
+        unshare -m sh -c '
+            cd /
+            mount --make-rprivate /
+            mount --rbind /tmp/fp/new /tmp/fp/new
+            mount --rbind /usr /tmp/fp/new/usr
+            mount --rbind /lib64 /tmp/fp/new/lib64
+            (cd /tmp/fp/new && pivot_root . old && /usr/bin/printf "forked: %s\n" ok && echo "subshell: done")
+            echo "inner: done"
+        '
+        echo done
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        "forked: ok\nsubshell: done\ninner: done\ndone\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_a_fork_after_a_pivot_reads_as_on_ptrace() {
+    if kvm_unavailable("run_kvm_a_fork_after_a_pivot_reads_as_on_ptrace") {
+        eprintln!("skipping the KVM fork-after-pivot case: /dev/kvm is unavailable");
+        return;
+    }
+    run_guest_fork_after_a_pivot("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_a_fork_after_a_pivot() {
+    run_guest_fork_after_a_pivot("--backend=ptrace");
+}
+
 /// On KVM a read below a procfs the guest mounted (`mount -t proc proc DIR`)
 /// reaches the host's procfs, which the Linux provider exposes no file
 /// system of: its EACCES carries the typed refusal `Procfs`, and Detcore
