@@ -13,6 +13,7 @@ pub mod build_info;
 pub mod canonical_test_epoch;
 pub mod cpu_profile;
 pub mod host_capability;
+pub mod parallelism;
 
 /// Exit status for a run HERMIT DELIBERATELY REFUSED, as distinct from one
 /// where hermit itself broke.
