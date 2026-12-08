@@ -20631,14 +20631,9 @@ impl RunOpts {
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(nested-containers-M3): the guest's root is a
             // per-run overlay over the cached tree, writable, fresh for each
-            // run (`ImageOverlay`). An audited run keeps the read-only root:
-            // its output listing records the paths the guest could write
-            // (`audit_roots`), and does not yet record an upper layer.
-            let overlay = if self.audit.is_none() {
-                Some(crate::app::container::ImageOverlay::create(&rootfs)?)
-            } else {
-                None
-            };
+            // run (`ImageOverlay`). An audited run's listing walks that whole
+            // root (`audit_roots`).
+            let overlay = Some(crate::app::container::ImageOverlay::create(&rootfs)?);
             let (mut container, mut identity_sources) = image_container(
                 &rootfs,
                 tmpfs,
