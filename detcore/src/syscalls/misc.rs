@@ -1112,8 +1112,8 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// registered, an exited thread, a process already reaped, automatically
     /// or by the namespace's init) is ESRCH; a negative one too, as Linux
     /// finds no task for it (`Scheduler::group_or_session_of`). A caller in a
-    /// nested PID namespace, whose ids are not the model's, is answered by the
-    /// kernel as before.
+    /// nested PID namespace is answered from the same model in its own
+    /// namespace's numbers ([`Self::nested_group_or_session`]).
     // TODO-HUMAN-REVIEW(PR-b3a4c): Review the group and session model answers
     // (slice B3a-4c of https://github.com/rrnewton/hermit/issues/4266).
     pub async fn handle_group_or_session_getter<G: Guest<Self>>(
@@ -1121,10 +1121,18 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: reverie::syscalls::Syscall,
     ) -> Result<i64, Error> {
-        if guest.thread_state().nested_pid_namespace {
-            return Ok(guest.inject(call).await?);
-        }
         let (sysno, args) = reverie::syscalls::SyscallInfo::into_parts(call);
+        if guest.thread_state().nested_pid_namespace {
+            #[cfg(target_arch = "x86_64")]
+            let pid = if sysno == Sysno::getpgrp {
+                0
+            } else {
+                args.arg0 as libc::pid_t
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let pid = args.arg0 as libc::pid_t;
+            return self.nested_group_or_session(guest, sysno, pid).await;
+        }
         #[cfg(target_arch = "x86_64")]
         let pid = if sysno == Sysno::getpgrp {
             0
@@ -1144,6 +1152,68 @@ impl<T: RecordOrReplay> Detcore<T> {
         let answer =
             crate::tool_global::group_or_session_of(guest, task, sysno == Sysno::getsid).await;
         Ok(i64::from(answer.ok_or(Errno::ESRCH)?.as_raw()))
+    }
+
+    /// [`Self::handle_group_or_session_getter`] for a caller in a nested PID
+    /// namespace. Linux looks `pid` up in the caller's namespace
+    /// (`find_task_by_vpid`) and answers the group or session leader's pid in
+    /// that namespace (`task_pgrp_vnr`, `task_session_vnr`): 0 where the
+    /// leader is not visible there, as a namespace init's inherited group is
+    /// not. Answered from Detcore's model, which `setpgid` and `setsid` keep
+    /// for nested callers too, through its PID namespaces
+    /// (`tool_global::guest_pid`, `tool_global::local_pid`), the same on every
+    /// backend: these calls are Detcore's on every backend, and KVM, which
+    /// keeps no copy of their answers, refused the one Detcore injected here,
+    /// which ended the run (https://github.com/rrnewton/hermit/issues/4531).
+    /// A pid Detcore cannot translate is refused by name.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-4531): a nested caller's group and
+    // session ids from Detcore's model, in its namespace's numbers.
+    async fn nested_group_or_session<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        pid: libc::pid_t,
+    ) -> Result<i64, Error> {
+        use crate::scheduler::pid_namespaces::GuestPidAnswer;
+        let dettid = guest.thread_state().dettid;
+        let untranslatable = |what: String| {
+            tracing::error!(
+                "[detcore, dtid {dettid}] {sysno} from a nested PID namespace is not supported: \
+                 {what} (https://github.com/rrnewton/hermit/issues/4155)",
+            );
+        };
+        let task = match pid {
+            0 => guest.thread_state().detpid.expect("detpid unset"),
+            pid if pid < 0 => return Err(Errno::ESRCH.into()),
+            pid => match crate::tool_global::guest_pid(guest, pid).await {
+                GuestPidAnswer::Task { task, .. } => DetPid::from_raw(task.as_raw()),
+                GuestPidAnswer::NoSuchPid => return Err(Errno::ESRCH.into()),
+                GuestPidAnswer::Untranslatable(reason) => {
+                    untranslatable(reason);
+                    return self
+                        .refuse_unserviceable_operation(guest, sysno, Errno::ENOSYS)
+                        .await;
+                }
+            },
+        };
+        let leader = crate::tool_global::group_or_session_of(guest, task, sysno == Sysno::getsid)
+            .await
+            .ok_or(Errno::ESRCH)?;
+        if leader == crate::scheduler::OUTSIDE_NAMESPACE {
+            return Ok(0);
+        }
+        match crate::tool_global::local_pid(guest, crate::types::DetTid::from_raw(leader.as_raw()))
+            .await
+        {
+            Ok(Some(local)) => Ok(i64::from(local)),
+            Ok(None) => Ok(0),
+            Err(reason) => {
+                untranslatable(reason);
+                self.refuse_unserviceable_operation(guest, sysno, Errno::ENOSYS)
+                    .await
+            }
+        }
     }
 
     /// setpgid system call, answered as Linux answers it from Detcore's model
@@ -1798,19 +1868,14 @@ mod tests {
             }
         }
 
-        /// The tripwire for the calls KVM leaves to the Tool, on the path of
-        /// the clone3 race (https://github.com/rrnewton/hermit/issues/4531):
-        /// a getpgrp from a nested PID namespace, the one Detcore handler
-        /// that passes one of them through to the backend, comes back with
-        /// the backend's `ToolDecided` refusal, and the tripwire then panics
-        /// with its internal-failure marker. The test calls the handler and
-        /// then the tripwire directly; it does not cover the tripwire's call
-        /// site in `handle_syscall_event`.
+        /// A nested PID namespace's own `getpgrp` (aarch64: `getpgid`) is
+        /// answered from Detcore's model, never injected: KVM leaves these
+        /// calls to the Tool and refused the one this handler used to pass
+        /// through, which ended the run
+        /// (https://github.com/rrnewton/hermit/issues/4531). A caller whose
+        /// process the model does not know has no such task: ESRCH.
         #[tokio::test]
-        #[should_panic(expected = "HERMIT_INTERNAL_FAILURE class=tool-decided-injection")]
-        async fn an_injected_tool_decided_call_ends_the_run() {
-            // Any group or session getter will do; aarch64 has getpgid, not
-            // getpgrp.
+        async fn a_nested_group_getter_is_answered_from_the_model_not_injected() {
             #[cfg(target_arch = "x86_64")]
             let (sysno, call) = (
                 Sysno::getpgrp,
@@ -1840,11 +1905,51 @@ mod tests {
                 expected: sysno,
             };
             let result = tool.handle_group_or_session_getter(&mut guest, call).await;
-            assert_eq!(*guest.injections.lock().unwrap(), 1);
+            assert_eq!(*guest.injections.lock().unwrap(), 0);
             assert!(
-                matches!(result, Err(Error::Errno(Errno::ENOSYS))),
+                matches!(result, Err(Error::Errno(Errno::ESRCH))),
                 "{result:?}"
             );
+            assert_eq!(guest.recorded, None);
+        }
+
+        /// The tripwire for the calls KVM leaves to the Tool: a backend's
+        /// `ToolDecided` refusal of a call Detcore injected (no handler passes
+        /// one through since the nested group getters answer from the model,
+        /// https://github.com/rrnewton/hermit/issues/4531) panics with the
+        /// tripwire's internal-failure marker. The test injects the call and
+        /// then calls the tripwire directly; it does not cover the tripwire's
+        /// call site in `handle_syscall_event`.
+        #[tokio::test]
+        #[should_panic(expected = "HERMIT_INTERNAL_FAILURE class=tool-decided-injection")]
+        async fn an_injected_tool_decided_call_ends_the_run() {
+            #[cfg(target_arch = "x86_64")]
+            let (sysno, call) = (
+                Sysno::getpgrp,
+                reverie::syscalls::Syscall::Getpgrp(reverie::syscalls::Getpgrp::new()),
+            );
+            #[cfg(not(target_arch = "x86_64"))]
+            let (sysno, call) = (
+                Sysno::getpgid,
+                reverie::syscalls::Syscall::Getpgid(reverie::syscalls::Getpgid::new()),
+            );
+            let process = DetPid::from_raw(23);
+            let config = Config::default();
+            let global = GlobalState::init_global_state(&config).await;
+            let mut thread = crate::ThreadState::new(process, &config, ());
+            thread.detpid = Some(process);
+            let mut guest = MirrorGuest {
+                config: &config,
+                global: &global,
+                thread,
+                sender: Tid::from_raw(process.as_raw()),
+                answer: Err(Errno::ENOSYS),
+                refusal: Some(reverie::UnsupportedOperation::ToolDecided),
+                recorded: None,
+                injections: Mutex::new(0),
+                expected: sysno,
+            };
+            assert_eq!(guest.inject(call).await, Err(Errno::ENOSYS));
             crate::syscalls::helpers::fail_on_tool_decided_injection::<
                 crate::record_or_replay::NoopTool,
                 _,
