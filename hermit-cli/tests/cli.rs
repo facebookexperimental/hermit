@@ -82284,24 +82284,9 @@ fn proc_other_process_stat_native_with(
     let mut command = Command::new(proc_other_process_stat_guest());
     without_core_dumps(&mut command);
     configure(&mut command);
-    // A runner may ignore SIGPIPE/SIGXFSZ. Those dispositions survive exec
-    // and appear in a zombie's sigignore field; they are not guest inputs.
-    // SAFETY: only the child is changed, using async-signal-safe calls.
-    unsafe {
-        command.pre_exec(|| {
-            let mut default = std::mem::zeroed::<libc::sigaction>();
-            default.sa_sigaction = libc::SIG_DFL;
-            if libc::sigemptyset(&mut default.sa_mask) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            for signal in [libc::SIGPIPE, libc::SIGXFSZ] {
-                if libc::sigaction(signal, &default, std::ptr::null_mut()) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
+    // Whatever the runner ignores would appear in a zombie's sigignore field;
+    // it is not a guest input.
+    with_default_signal_dispositions(&mut command);
     let output = command
         .args(args)
         .stdin(Stdio::null())
@@ -82400,6 +82385,51 @@ fn without_core_dumps(command: &mut Command) {
     }
 }
 
+/// Sets every signal to its default action in the process `command` starts,
+/// just before exec, so that the program starts with Linux's default
+/// dispositions whoever runs the test. An ignored disposition survives exec
+/// (a handler does not), so a child otherwise inherits whatever its runner
+/// ignores: a non-interactive shell starts a job with `&` with SIGINT and
+/// SIGQUIT ignored, and runners often ignore SIGPIPE. Every signal from 1 to
+/// `SIGRTMAX()` is reset except SIGKILL and SIGSTOP, which cannot be changed.
+/// The reset uses the x86_64 `rt_sigaction` system call directly, because
+/// the C library's `sigaction` refuses the signals it keeps for itself (32
+/// and 33 in glibc), and an inherited ignore of those survives exec too. The
+/// signal mask needs no reset: `Command` empties it in the child, and fork
+/// clears pending signals.
+fn with_default_signal_dispositions(command: &mut Command) {
+    // The x86_64 kernel's signal set, `_NSIG` (64) bits.
+    const KERNEL_SIGSET_BYTES: usize = 8;
+    // Read before fork, so that the child makes only system calls.
+    let last = libc::SIGRTMAX();
+    // SAFETY: the callback changes only the child about to exec, and makes
+    // only rt_sigaction system calls, which are async-signal-safe, with the
+    // x86_64 argument list (signal, new action, old action, set size).
+    // `default` is an all-zero x86_64 kernel `struct sigaction` (handler,
+    // flags, restorer and mask, 32 bytes): SIG_DFL, no flags, an empty mask.
+    unsafe {
+        command.pre_exec(move || {
+            let default = [0u64; 4];
+            for signal in 1..=last {
+                if signal == libc::SIGKILL || signal == libc::SIGSTOP {
+                    continue;
+                }
+                if libc::syscall(
+                    libc::SYS_rt_sigaction,
+                    libc::c_long::from(signal),
+                    default.as_ptr(),
+                    std::ptr::null_mut::<u64>(),
+                    KERNEL_SIGSET_BYTES,
+                ) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
 /// The other-process stat guest's transcript under Hermit on `backend` at
 /// L2 ([`guest_transcript_at_l2`]).
 fn proc_other_process_stat_at_l2(backend: &str) -> String {
@@ -82413,8 +82443,10 @@ fn proc_other_process_stat_at_l2(backend: &str) -> String {
 /// `guest`'s transcript, run with `guest_args` under Hermit on `backend` at
 /// L2: two runs at bitwise parity under `--verify-strict`, with the same
 /// nonzero number of INFO records compared. Hermit runs under
-/// [`without_core_dumps`], as the native run does, and its guest processes
-/// inherit that limit.
+/// [`without_core_dumps`] and [`with_default_signal_dispositions`], as the
+/// native runs of the stat, status and cmdline guests do, and its guest
+/// processes inherit both: Hermit keeps the signal policy it inherits, so
+/// without the reset its guest would start with the runner's ignored signals.
 fn guest_transcript_at_l2(backend: &str, guest: &Path, guest_args: &[&str]) -> String {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let report = directory.path().join(format!("{backend}.json"));
@@ -82438,6 +82470,7 @@ fn guest_transcript_at_l2(backend: &str, guest: &Path, guest_args: &[&str]) -> S
     .collect::<Vec<_>>();
     let mut command = hermit_command(&args);
     without_core_dumps(&mut command);
+    with_default_signal_dispositions(&mut command);
     let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
     assert_success(&output, &args);
     let verdict: serde_json::Value =
@@ -82454,7 +82487,12 @@ fn guest_transcript_at_l2(backend: &str, guest: &Path, guest_args: &[&str]) -> S
 }
 
 /// An ignored disposition survives exec. The native control must establish
-/// its own SIGPIPE/SIGXFSZ preconditions, including when a runner ignores both.
+/// its own preconditions when a runner ignores signals: here every signal
+/// from 1 to 31 that can be ignored, among them SIGPIPE and SIGXFSZ, which
+/// runners often ignore, and SIGINT and SIGQUIT, which a non-interactive
+/// shell ignores in a job it starts with `&`. A zombie's sigignore field
+/// shows signals 1 to 31, so any of these that reached the guest would fail
+/// its zombie line.
 #[test]
 fn native_other_process_stat_is_independent_of_ignored_pipe_and_file_size_signals() {
     for backend in ["ptrace", "kvm"] {
@@ -82469,7 +82507,9 @@ fn native_other_process_stat_is_independent_of_ignored_pipe_and_file_size_signal
                     if libc::sigemptyset(&mut ignored.sa_mask) == -1 {
                         return Err(std::io::Error::last_os_error());
                     }
-                    for signal in [libc::SIGPIPE, libc::SIGXFSZ] {
+                    for signal in
+                        (1..32).filter(|&signal| signal != libc::SIGKILL && signal != libc::SIGSTOP)
+                    {
                         let mut observed = std::mem::zeroed::<libc::sigaction>();
                         if libc::sigaction(signal, &ignored, std::ptr::null_mut()) == -1
                             || libc::sigaction(signal, std::ptr::null(), &mut observed) == -1
@@ -82584,7 +82624,11 @@ fn proc_other_process_status_native() -> String {
     const ZOMBIE: &str = "Name,State,Tgid,Ngid,Pid,PPid,TracerPid,Uid,Gid,Groups,NStgid,NSpid,\
         NSpgid,NSsid,Kthread,Threads,Cpus_allowed,Cpus_allowed_list,Mems_allowed,\
         Mems_allowed_list,voluntary_ctxt_switches,nonvoluntary_ctxt_switches";
-    let output = Command::new(proc_other_process_status_guest())
+    let mut command = Command::new(proc_other_process_status_guest());
+    // As on Hermit's side (`guest_transcript_at_l2`): the runner's ignored
+    // signals are not guest inputs.
+    with_default_signal_dispositions(&mut command);
+    let output = command
         .stdin(Stdio::null())
         .output()
         .expect("run the other-process status guest natively");
@@ -82731,7 +82775,10 @@ const PROC_OTHER_PROCESS_CMDLINE_LINES: &[&str] = &[
 /// line first ([`PROC_OTHER_PROCESS_CMDLINE_LINES`]), so a host that
 /// answers otherwise fails here rather than in the comparison.
 fn proc_other_process_cmdline_native() -> String {
-    let output = Command::new(proc_other_process_cmdline_guest())
+    let mut command = Command::new(proc_other_process_cmdline_guest());
+    // As on Hermit's side (`guest_transcript_at_l2`).
+    with_default_signal_dispositions(&mut command);
+    let output = command
         .stdin(Stdio::null())
         .output()
         .expect("run the other-process cmdline guest natively");
