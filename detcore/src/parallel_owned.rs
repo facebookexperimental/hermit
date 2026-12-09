@@ -8,6 +8,7 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::parallel_access::AccessBase;
 use crate::parallel_files::DescriptorBinding;
 use crate::parallel_files::FileWriteTicket;
 use crate::parallel_files::FreshFileProof;
@@ -16,6 +17,7 @@ use crate::parallel_info::PendingInfo;
 use crate::scheduler::parallel_runtime::LogicalLocalGrant;
 use crate::scheduler::parallel_runtime::LogicalLocalReady;
 use crate::types::OpenFileId;
+use crate::types::RawInode;
 
 /// Retained from the authenticated original entry until the backend's Ready.
 #[derive(Debug, Clone)]
@@ -27,6 +29,21 @@ pub(crate) struct LocalWrite {
     pub(crate) handling: bool,
     pub(crate) attempted: bool,
     pub(crate) completed: bool,
+}
+
+/// The original call and copied lookup, carried by the existing OwnedFile RPC.
+/// The scheduler authenticates owner/custody; inode comes from the pinned probe.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(missing_docs)]
+pub struct MetadataQuery {
+    pub(crate) owner: LeaseOwner,
+    pub(crate) number: u64,
+    pub(crate) args: [usize; 6],
+    pub(crate) path: Vec<u8>,
+    pub(crate) base: Option<AccessBase>,
+    pub(crate) descriptor: Option<DescriptorBinding>,
+    pub(crate) fd_slot: Option<(i32, OpenFileId)>,
+    pub(crate) inode: RawInode,
 }
 
 /// Internal RPCs; no caller-provided boolean discharges ownership or custody.
@@ -41,6 +58,7 @@ pub enum Request {
     },
     Status(Option<OpenFileId>),
     Access(crate::parallel_access::Query),
+    Metadata(MetadataQuery),
     Begin {
         region: u64,
         boundary: u64,

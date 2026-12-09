@@ -86,6 +86,7 @@ mod parallel_access;
 mod parallel_directory;
 mod parallel_files;
 mod parallel_inputs;
+mod parallel_metadata;
 mod parallel_owned;
 mod parallel_profile;
 

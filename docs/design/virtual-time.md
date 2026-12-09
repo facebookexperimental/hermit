@@ -568,8 +568,30 @@ before the effect and in the accounted answer path. Binary record/replay refuses
 the new query policy by name in both modes; feature-OFF record/replay remains on
 its original path. `tests/c/parallel_private_tmpfs_access.c` covers native root
 queries, and the `untracked` case of `parallel_owned_access.c` checks that an
-ordinary no-lease query retains its native result. General metadata observation
-while a file lease remains outstanding is still refused.
+ordinary no-lease query retains its native result.
+
+The metadata extension handles `stat`, `lstat`, `fstat`, `newfstatat` and `statx`
+while leases remain, under the existing ordered, exclusive effect turn. A private
+one-use grant retains a kernel object and the original call/lookup binding. The
+scheduler authenticates the task incarnation and requires actual native
+completion followed by Ready. The object must be either the creator's exact
+original descriptor/path, or an ordinary regular object whose physical identity
+is disjoint from every retained lease, including closed-but-unjoined leases.
+Another spelling or descriptor cannot borrow creator authority. Directory and
+symlink objects, unknown backing, unresolved lookups, replacement, stale owners
+and unsupported syscall shapes refuse by name. The original Linux syscall and
+existing metadata canonicalization still supply the result; the grant adds no
+content, alias, namespace or permission-query authority and no clock change.
+
+The focused `tests/c/parallel_owned_metadata.c` fixture exercises all five syscall
+families against a settled creator file and a separate regular input. Its three
+strict captures have pairwise complete-INFO parity. This establishes only that
+narrow path: metadata syscalls are still serialized, not concurrent kernel
+operations. GCC reaches a successful stat of its `cc1` executable, then refuses
+an execute-permission query on that outside file while a lease remains. General
+outside-file permission observations and compiler completion remain unsupported.
+The binary recorder/replayer policy remains the same named refusal; the OFF
+path keeps its original handlers. Integration still owes the full lint checks.
 
 Before a fresh create can change the namespace, the scheduler checks the live
 task incarnation, exclusive effect custody, private MM, single-threaded process,

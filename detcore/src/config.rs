@@ -506,7 +506,13 @@ mod tests {
         // the compiled Rust revision guard; all prior tuples remain intact.
         (70, "fe0bb42741925862", "878bf500cb907b38"),
         (71, "feccf4b95dc0c826", "878bf500cb907b38"),
+        // Revision 72 matches 7f5c6aea. The later prototype 5de975bf added
+        // Request::Access without advancing this row, so 72 does NOT describe
+        // that WIP range through c00de4ab. The existing digest test detects it;
+        // revision 73 below restores compatibility rejection for current shapes.
         (72, "8b8d729d951ae729", "878bf500cb907b38"),
+        // Ordered regular-object metadata in the existing OwnedFile protocol.
+        (73, "c9ef0d1e67b4c152", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
@@ -642,7 +648,11 @@ mod tests {
     /// The owned-file RPC and its new positional payload types. Existing model
     /// identities such as MmId and OpenFileId are not recursively inventoried
     /// here (dh-uxyyj); these items cover the new protocol's own layouts.
-    const OWNED_RPC_WIRE: [&str; 2] = ["pub enum Request {", "pub enum Response {"];
+    const OWNED_RPC_WIRE: [&str; 3] = [
+        "pub enum Request {",
+        "pub enum Response {",
+        "pub struct MetadataQuery {",
+    ];
     const OWNED_FILE_WIRE: [&str; 5] = [
         "pub struct OwnedTaskId(",
         "pub struct LeaseOwner {",

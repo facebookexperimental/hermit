@@ -143,6 +143,14 @@ pub(crate) struct ParallelRuntime {
 }
 
 impl ParallelRuntime {
+    fn metadata_native_ready(&self) -> Result<(), String> {
+        if self.local_native.is_empty() {
+            Ok(())
+        } else {
+            Err("logical-owned-file-metadata-native-not-ready".into())
+        }
+    }
+
     pub(super) fn owns_files(&self) -> bool {
         self.logical
             .as_ref()
@@ -1166,6 +1174,14 @@ impl Scheduler {
                 owner_matches(query.owner)?;
                 Ok(Response::Access(runtime.owned_files.access(&query)))
             }
+            Request::Metadata(query) => {
+                owner_matches(query.owner)?;
+                // Complete only records the actual result. Ready removes the
+                // native custody entry; a stopped or completed owner is not enough.
+                runtime.metadata_native_ready()?;
+                runtime.owned_files.metadata(&query)?;
+                Ok(Response::Done)
+            }
             Request::Status(open_file) => Ok(Response::Status {
                 outstanding: runtime.owned_files.guard_observer().is_err(),
                 owns: runtime.owned_files.owns_process(process),
@@ -1916,6 +1932,69 @@ mod tests {
     use futures::task::ArcWake;
 
     use super::*;
+
+    #[test]
+    fn metadata_requires_ready_after_actual_completion() {
+        let mut runtime = ParallelRuntime::new(2, false);
+        let proof = crate::parallel_files::tests::proof(5, 1, 100);
+        let binding = proof.binding();
+        runtime
+            .owned_files
+            .mint(proof, DetPid::from_raw(3))
+            .unwrap();
+        let ticket = runtime.owned_files.begin_write(binding, 1).unwrap();
+        runtime
+            .owned_files
+            .complete_write(ticket, binding, 1)
+            .unwrap();
+        runtime
+            .local_native
+            .insert(binding.owner.thread, (ticket, true));
+        assert_eq!(
+            runtime.metadata_native_ready().err().as_deref(),
+            Some("logical-owned-file-metadata-native-not-ready"),
+            "actual completion without Ready is insufficient"
+        );
+        runtime.local_native.remove(&binding.owner.thread);
+        assert_eq!(runtime.metadata_native_ready(), Ok(()));
+    }
+
+    #[test]
+    fn metadata_requires_ready_not_just_actual_completion() {
+        let mut runtime = ParallelRuntime::new(2, false);
+        assert_eq!(runtime.metadata_native_ready(), Ok(()));
+        let proof = crate::parallel_files::tests::proof(5, 1, 100);
+        let binding = proof.binding();
+        runtime
+            .owned_files
+            .mint(proof, DetPid::from_raw(3))
+            .unwrap();
+        let ticket = runtime.owned_files.begin_write(binding, 1).unwrap();
+        runtime
+            .local_native
+            .insert(binding.owner.thread, (ticket, false));
+        assert_eq!(
+            runtime.metadata_native_ready().err().as_deref(),
+            Some("logical-owned-file-metadata-native-not-ready"),
+            "actual completion is required"
+        );
+        runtime
+            .owned_files
+            .complete_write(ticket, binding, 1)
+            .unwrap();
+        runtime
+            .local_native
+            .get_mut(&binding.owner.thread)
+            .unwrap()
+            .1 = true;
+        assert_eq!(
+            runtime.metadata_native_ready().err().as_deref(),
+            Some("logical-owned-file-metadata-native-not-ready"),
+            "actual completion without Ready is insufficient"
+        );
+        runtime.local_native.remove(&binding.owner.thread);
+        assert_eq!(runtime.metadata_native_ready(), Ok(()));
+    }
 
     #[test]
     fn controller_wake_wakes_a_registered_waiter_and_coalesces_early_notifications() {

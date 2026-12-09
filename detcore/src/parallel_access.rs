@@ -145,7 +145,11 @@ fn refusal(reason: &str) -> Error {
     anyhow::anyhow!("logical-owned-file-access-{reason}").into()
 }
 
-fn lookup_base<T>(state: &ThreadState<T>, path: &[u8], dirfd: i32) -> Option<AccessBase> {
+pub(crate) fn lookup_base<T>(
+    state: &ThreadState<T>,
+    path: &[u8],
+    dirfd: i32,
+) -> Option<AccessBase> {
     if path.starts_with(b"/") {
         Some(AccessBase::Absolute)
     } else if dirfd == libc::AT_FDCWD {
@@ -165,6 +169,10 @@ where
 }
 
 impl PermissionWitness {
+    pub(crate) fn metadata_lookup(&self, path: &[u8], base: Option<&AccessBase>) -> bool {
+        !path.is_empty() && path == self.path && base == Some(&self.base)
+    }
+
     /// Registry checks owner incarnation and life first. Empty-path authority
     /// additionally requires the exact still-open descriptor binding.
     pub(crate) fn answer(&self, query: &Query, live_descriptor: bool) -> Option<Decision> {

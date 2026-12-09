@@ -225,6 +225,7 @@ enum OwnedEffect {
     RequireInputFd(i32),
     RequireReadOnlyOpenProof,
     RequireFreshCreateEligibility,
+    RequireMetadataGrant,
     BaseProfile,
 }
 
@@ -282,11 +283,10 @@ fn classify_owned_effect(number: Sysno, args: &SyscallArgs, access: OwnedAccess)
         Sysno::write if access.leased => Refuse,
         Sysno::execve if access.outstanding => Refuse,
         Sysno::fork | Sysno::clone if access.owns => Refuse,
-        Sysno::readlink | Sysno::readlinkat | Sysno::fstat | Sysno::newfstatat | Sysno::statx
-            if access.outstanding =>
-        {
-            Refuse
+        number if access.outstanding && crate::parallel_metadata::is_query(number) => {
+            RequireMetadataGrant
         }
+        Sysno::readlink | Sysno::readlinkat if access.outstanding => Refuse,
         _ => BaseProfile,
     }
 }
@@ -384,6 +384,10 @@ where
                 // Derived from the real scheduler/task/file-table state,
                 // before the native O_EXCL create; Mint checks it again.
                 return crate::tool_global::owned_file_prepare_create(guest).await;
+            }
+            // AUTONOMOUS-BOT-IMPLEMENTED: ordered regular-object metadata.
+            OwnedEffect::RequireMetadataGrant => {
+                return crate::parallel_metadata::check_shape(*call);
             }
             OwnedEffect::BaseProfile => {}
         }
@@ -814,22 +818,39 @@ mod tests {
     }
 
     #[test]
-    fn owned_metadata_and_readlink_refuse_while_any_lease_remains() {
+    fn owned_metadata_requires_grant_and_readlink_stays_refused() {
         let args = effect_args([10, 0x1234, 32, 0, 0, 0]);
         let (config, state) = profile_state();
-        for number in [
-            Sysno::readlink,
-            Sysno::readlinkat,
-            Sysno::fstat,
-            Sysno::newfstatat,
-            Sysno::statx,
-        ] {
+        for number in [Sysno::readlink, Sysno::readlinkat] {
             assert_eq!(
                 classify_owned_effect(number, &args, owned_access(false)),
                 OwnedEffect::BaseProfile
             );
             base_profile(&state, &config, number, &args, false).unwrap();
             assert_owned_refused(number, &args, owned_access(true));
+        }
+        for number in [Sysno::fstat, Sysno::newfstatat, Sysno::statx] {
+            assert_eq!(
+                classify_owned_effect(number, &args, owned_access(false)),
+                OwnedEffect::BaseProfile
+            );
+            base_profile(&state, &config, number, &args, false).unwrap();
+            assert_eq!(
+                classify_owned_effect(number, &args, owned_access(true)),
+                OwnedEffect::RequireMetadataGrant,
+                "metadata cannot dispatch without an object grant"
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        for number in [Sysno::stat, Sysno::lstat] {
+            assert_eq!(
+                classify_owned_effect(number, &args, owned_access(true)),
+                OwnedEffect::RequireMetadataGrant
+            );
+            assert!(
+                base_profile(&state, &config, number, &args, false).is_err(),
+                "no-lease legacy profile unchanged"
+            );
         }
         #[cfg(target_arch = "x86_64")]
         {

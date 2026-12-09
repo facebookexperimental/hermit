@@ -15634,6 +15634,24 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: StatFamily,
     ) -> Result<i64, Error> {
+        // TODO-HUMAN-REVIEW(PR-pending): ordered object proof adds metadata only.
+        if !guest.config().parallel_owned_files() {
+            return self.handle_stat_family_inner(guest, call, None).await;
+        }
+        let mut grant =
+            Box::pin(crate::parallel_metadata::prepare(self, guest, call.into())).await?;
+        let result = self
+            .handle_stat_family_inner(guest, call, grant.as_mut())
+            .await;
+        Box::pin(crate::parallel_metadata::finish(guest, grant, result)).await
+    }
+
+    async fn handle_stat_family_inner<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: StatFamily,
+        grant: Option<&mut crate::parallel_metadata::Grant>,
+    ) -> Result<i64, Error> {
         if guest.config().virtualize_metadata {
             // NB: let kernel handle error codes, it's not easy to do so without
             // kernel because there're many corner cases. i.e.: even access
@@ -15672,6 +15690,16 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .descriptor()
                 .and_then(|fd| stdio_inode_override(guest, fd));
             let stat: libc::stat = guest.memory().read_value(statptr.0)?;
+            if let Some(grant) = grant {
+                Box::pin(crate::parallel_metadata::observe(
+                    self,
+                    guest,
+                    Some(grant),
+                    call.into(),
+                    DetStat::from(&stat),
+                ))
+                .await?;
+            }
             // The placeholder directory, reached through a spelling the
             // `--proc` level table could not resolve: hidden, as `/proc/fs`
             // is (`descriptor_directory`). Until its identity is learnt, the
@@ -15748,6 +15776,21 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Statx,
     ) -> Result<i64, Error> {
+        if !guest.config().parallel_owned_files() {
+            return self.handle_statx_inner(guest, call, None).await;
+        }
+        let mut grant =
+            Box::pin(crate::parallel_metadata::prepare(self, guest, call.into())).await?;
+        let result = self.handle_statx_inner(guest, call, grant.as_mut()).await;
+        Box::pin(crate::parallel_metadata::finish(guest, grant, result)).await
+    }
+
+    async fn handle_statx_inner<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Statx,
+        grant: Option<&mut crate::parallel_metadata::Grant>,
+    ) -> Result<i64, Error> {
         // Whether `statx` accepts its arguments, which it checks before it
         // looks at any file.
         let renderable = statx_arguments_valid(
@@ -15800,6 +15843,25 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .descriptor()
                 .and_then(|fd| stdio_inode_override(guest, fd));
             let stat: reverie::syscalls::linux_abi::Statx = guest.memory().read_value(statptr.0)?;
+            if grant.is_some()
+                && stat.stx_mask & (libc::STATX_TYPE | libc::STATX_INO)
+                    != (libc::STATX_TYPE | libc::STATX_INO)
+            {
+                return Err(anyhow::anyhow!(
+                    "logical-owned-file-metadata-statx-identity-unavailable"
+                )
+                .into());
+            }
+            if let Some(grant) = grant {
+                Box::pin(crate::parallel_metadata::observe(
+                    self,
+                    guest,
+                    Some(grant),
+                    call.into(),
+                    DetStat::from(stat),
+                ))
+                .await?;
+            }
             // The placeholder directory, reached through a spelling the
             // `--proc` level table could not resolve: hidden, as `/proc/fs`
             // is (`descriptor_directory`), asked as for the other stat calls
