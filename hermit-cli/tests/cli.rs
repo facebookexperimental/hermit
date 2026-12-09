@@ -83781,10 +83781,11 @@ fn plain_runs_open_ptys_from_a_devpts_of_their_own() {
 /// which skip its index, and under `hermit record` the guest's `ttyname(0)`
 /// is the host's name, which the replay, run with no terminal, reproduces
 /// from the recording (tests/c/pty_names.c, its stdin a pseudo-terminal this
-/// test opens). Under `hermit run`, `ttyname(0)` of an inherited terminal
-/// finds no name, before and after this change: Detcore gives a standard
-/// stream its own inode in `fstat`, which differs from the one `stat` of the
-/// path gives, so glibc's check that the name is the descriptor's fails.
+/// test opens). Under `hermit run` too: the terminal's node and the standard
+/// stream present one identity (`Config::inherited_terminals`), so glibc's
+/// check that the name is the descriptor's holds. Before, Detcore gave the
+/// stream its own inode in `fstat` (1000) and the node the run's next pool
+/// number, and the run printed "stdin not a terminal".
 #[test]
 fn an_inherited_terminal_keeps_its_host_name_in_the_runs_devpts() {
     use std::os::fd::AsRawFd;
@@ -83858,12 +83859,464 @@ fn an_inherited_terminal_keeps_its_host_name_in_the_runs_devpts() {
         .stdin(Stdio::from(slave)),
     );
     assert!(run.status.success(), "run: {run:?}");
-    assert_eq!(
-        stdout(&run),
-        format!("{names}stdin not a terminal\n{listing}"),
-        "run"
-    );
+    assert_eq!(stdout(&run), expected, "run: {}", stderr(&run));
     drop(master);
+}
+
+static TTY_IDENTITY_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// tests/c/tty_identity.c, compiled once.
+fn tty_identity_guest() -> &'static str {
+    TTY_IDENTITY_GUEST
+        .get_or_init(|| compile_c_guest("tty_identity"))
+        .to_str()
+        .expect("guest path is UTF-8")
+}
+
+/// A pseudo-terminal this test opens: its master, its slave, and the slave's
+/// index `N` (`/dev/pts/N`), from the slave's device number (the UNIX98 slave
+/// majors 136 to 143, include/uapi/linux/major.h).
+fn open_test_pty() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd, u32) {
+    use std::os::fd::AsRawFd;
+    use std::os::fd::FromRawFd;
+    use std::os::fd::OwnedFd;
+
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: openpty writes the two descriptors it opens; no name, settings
+    // or size are asked for.
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
+    // SAFETY: openpty returned both descriptors to this test, which owns them.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    // SAFETY: an all-zero stat is a valid value for fstat to overwrite.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat writes the live `stat` for the open `slave`.
+    assert_eq!(unsafe { libc::fstat(slave.as_raw_fd(), &mut stat) }, 0);
+    let index = (libc::major(stat.st_rdev) - 136) * 256 + libc::minor(stat.st_rdev);
+    (master, slave, index)
+}
+
+/// `command` run with a new pseudo-terminal on all three standard streams:
+/// its exit status, the terminal's index, and what it wrote there, read from
+/// the master until its last slave closed, without the carriage returns the
+/// line discipline adds (`ONLCR`).
+fn on_a_terminal(mut command: Command) -> (std::process::ExitStatus, u32, String) {
+    let (master, slave, index) = open_test_pty();
+    let slave_copy = || Stdio::from(slave.try_clone().expect("duplicate the slave"));
+    command
+        .stdin(slave_copy())
+        .stdout(slave_copy())
+        .stderr(slave_copy());
+    let mut child = command.spawn().expect("start the command on the terminal");
+    // The command keeps its copies of the slave until dropped, and the read
+    // below ends only when no slave is left open.
+    drop(command);
+    drop(slave);
+    let reader = thread::spawn(move || {
+        let mut master = fs::File::from(master);
+        let mut written = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            match master.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => written.extend_from_slice(&buffer[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                // Linux's answer once every slave has closed.
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) => panic!("read the terminal's master: {error}"),
+            }
+        }
+        written
+    });
+    let status = child.wait().expect("wait for the command");
+    let written = reader.join().expect("the master's reader panicked");
+    (
+        status,
+        index,
+        String::from_utf8_lossy(&written).replace('\r', ""),
+    )
+}
+
+/// The lines tests/c/tty_identity.c writes, out of everything on a terminal.
+fn tty_identity_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| line.starts_with("fd ") || line.starts_with("terminals:"))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+/// `ttyname` and `tty` name a terminal the guest inherits on its standard
+/// input under `hermit run`, as natively, under `hermit record` and in its
+/// replay, which runs with no terminal (tests/c/tty_identity.c fdinfo and
+/// /usr/bin/tty, their stdin a pseudo-terminal this test opens, stdout and
+/// stderr pipes). The run's devpts binds the terminal's node at its host name,
+/// and the node's stat, the descriptor's fstat and its fdinfo present one
+/// identity in each mode, so glibc's check that the name is the descriptor's
+/// (`is_mytty`) holds. Before, under `hermit run`, the fstat showed the
+/// standard stream's own inode (1000) and the node's stat the run's next pool
+/// number, so `ttyname` failed with ENODEV and `tty` printed "not a tty"; and
+/// under `hermit record` and its replay the fdinfo showed 1000 where the
+/// fstat showed the host's inode.
+#[test]
+fn ttyname_and_tty_name_an_inherited_terminal_under_run_record_and_replay() {
+    let guest = tty_identity_guest();
+    let (master, slave, index) = open_test_pty();
+    let name = format!("/dev/pts/{index}");
+    let named =
+        format!("fd 0: {name}\nfd 1: not a terminal (ENOTTY)\nfd 2: not a terminal (ENOTTY)\n");
+    let tty = format!("{name}\n");
+    let terminal = || Stdio::from(slave.try_clone().expect("duplicate the slave"));
+    for (program, args, expected) in [
+        (guest, &["fdinfo"][..], &named),
+        ("/usr/bin/tty", &[][..], &tty),
+    ] {
+        let native = Command::new(program)
+            .args(args)
+            .stdin(terminal())
+            .output()
+            .expect("run natively");
+        assert!(native.status.success(), "native {program}: {native:?}");
+        assert_eq!(&stdout(&native), expected, "native {program}");
+        let run = hermit_test::hermit_output(
+            &format!("hermit run --strict {program}, stdin a terminal"),
+            hermit_command(
+                &[
+                    "run",
+                    "--strict",
+                    "--epoch=2026-01-01T00:00:00Z",
+                    "--base-env=minimal",
+                    "--",
+                    program,
+                ]
+                .into_iter()
+                .chain(args.iter().copied())
+                .collect::<Vec<_>>(),
+            )
+            .stdin(terminal()),
+        );
+        assert!(run.status.success(), "run {program}: {run:?}");
+        assert_eq!(&stdout(&run), expected, "run {program}: {}", stderr(&run));
+        let data = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let data_dir = format!("--data-dir={}", data.path().display());
+        let record = hermit_test::hermit_output(
+            &format!("hermit record start {program}, stdin a terminal"),
+            hermit_command(
+                &[
+                    "--log=off",
+                    "record",
+                    "start",
+                    "--record-timeout=60",
+                    &data_dir,
+                    "--",
+                    program,
+                ]
+                .into_iter()
+                .chain(args.iter().copied())
+                .collect::<Vec<_>>(),
+            )
+            .stdin(terminal()),
+        );
+        assert!(record.status.success(), "record {program}: {record:?}");
+        assert_eq!(&stdout(&record), expected, "record {program}");
+        let replay = hermit_test::hermit_output(
+            &format!("hermit replay {program}, no terminal"),
+            hermit_command(&["--log=off", "replay", "--autopilot", &data_dir]).stdin(Stdio::null()),
+        );
+        assert!(replay.status.success(), "replay {program}: {replay:?}");
+        assert_eq!(&stdout(&replay), expected, "replay {program}");
+    }
+    drop(master);
+}
+
+/// On the KVM backend too, `ttyname` and `tty` name a terminal the guest
+/// inherits on its standard input under `hermit run --strict`, and its fdinfo
+/// shows the inode its fstat shows: the identity is Detcore's, the same on
+/// every backend (tests/c/tty_identity.c fdinfo and /usr/bin/tty). Before,
+/// `ttyname` failed with ENODEV there as on ptrace.
+#[test]
+fn run_kvm_ttyname_and_tty_name_an_inherited_terminal() {
+    if !Path::new("/dev/kvm").exists() {
+        eprintln!("skipping the KVM inherited-terminal case: /dev/kvm is unavailable");
+        return;
+    }
+    let guest = tty_identity_guest();
+    let (master, slave, index) = open_test_pty();
+    let name = format!("/dev/pts/{index}");
+    let named =
+        format!("fd 0: {name}\nfd 1: not a terminal (ENOTTY)\nfd 2: not a terminal (ENOTTY)\n");
+    let tty = format!("{name}\n");
+    for (program, args, expected) in [
+        (guest, &["fdinfo"][..], &named),
+        ("/usr/bin/tty", &[][..], &tty),
+    ] {
+        let run = hermit_test::hermit_output(
+            &format!("hermit --backend=kvm run --strict {program}, stdin a terminal"),
+            hermit_command(
+                &[
+                    "--backend=kvm",
+                    "run",
+                    "--strict",
+                    "--epoch=2026-01-01T00:00:00Z",
+                    "--base-env=minimal",
+                    "--",
+                    program,
+                ]
+                .into_iter()
+                .chain(args.iter().copied())
+                .collect::<Vec<_>>(),
+            )
+            .stdin(Stdio::from(slave.try_clone().expect("duplicate the slave"))),
+        );
+        assert!(run.status.success(), "kvm run {program}: {run:?}");
+        assert_eq!(
+            &stdout(&run),
+            expected,
+            "kvm run {program}: {}",
+            stderr(&run)
+        );
+    }
+    drop(master);
+}
+
+/// A terminal the guest inherits on all three standard streams, as an
+/// interactive shell hands it, is one file under `hermit run`, as natively:
+/// `ttyname` names it on each, and the three descriptors' fstats present one
+/// device and inode, the ones its node's stat and each descriptor's fdinfo
+/// present (tests/c/tty_identity.c fdinfo, whose output this test reads from
+/// the terminal's master); under `hermit record` and in its replay, run with
+/// no terminal, as well. Before, the three fstats showed the streams' own
+/// inodes (1000, 1001 and 1002) under `hermit run`, and `ttyname` failed with
+/// ENODEV on each; under record and replay the fdinfo showed 1000, 1001 and
+/// 1002 where the fstats showed the host's inode.
+#[test]
+fn an_inherited_terminal_on_every_standard_stream_is_one_file_in_every_mode() {
+    let guest = tty_identity_guest();
+    let expected = |index: u32| {
+        let name = format!("/dev/pts/{index}");
+        format!("fd 0: {name}\nfd 1: {name}\nfd 2: {name}\nterminals: one file\n")
+    };
+    let mut native = Command::new(guest);
+    native.arg("fdinfo").env_clear();
+    let (status, index, text) = on_a_terminal(native);
+    assert!(status.success(), "native: {status:?}\n{text}");
+    assert_eq!(
+        tty_identity_lines(&text),
+        expected(index),
+        "native:\n{text}"
+    );
+    let (status, index, text) = on_a_terminal(hermit_command(&[
+        "--log=off",
+        "run",
+        "--strict",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--base-env=minimal",
+        "--",
+        guest,
+        "fdinfo",
+    ]));
+    assert!(status.success(), "run: {status:?}\n{text}");
+    assert_eq!(tty_identity_lines(&text), expected(index), "run:\n{text}");
+    let data = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data_dir = format!("--data-dir={}", data.path().display());
+    let (status, index, text) = on_a_terminal(hermit_command(&[
+        "--log=off",
+        "record",
+        "start",
+        "--record-timeout=60",
+        &data_dir,
+        "--",
+        guest,
+        "fdinfo",
+    ]));
+    assert!(status.success(), "record: {status:?}\n{text}");
+    assert_eq!(
+        tty_identity_lines(&text),
+        expected(index),
+        "record:\n{text}"
+    );
+    let replay = hermit_test::hermit_output(
+        "hermit replay of a recording on a terminal, no terminal",
+        hermit_command(&["--log=off", "replay", "--autopilot", &data_dir]).stdin(Stdio::null()),
+    );
+    assert!(replay.status.success(), "replay: {replay:?}");
+    assert_eq!(
+        tty_identity_lines(&stdout(&replay)),
+        expected(index),
+        "replay"
+    );
+}
+
+/// The identity an inherited terminal presents under `hermit run` is the
+/// run's own, not the host's numbers for its node: two runs at once, each on
+/// a pseudo-terminal of its own (two host nodes with two host inodes), present
+/// the same device and inode for it, and each names its own terminal
+/// (tests/c/tty_identity.c numbers).
+#[test]
+fn an_inherited_terminal_presents_the_same_identity_on_any_host_terminal() {
+    use std::os::fd::AsRawFd;
+
+    let guest = tty_identity_guest();
+    let terminals: Vec<_> = (0..2).map(|_| open_test_pty()).collect();
+    let host_inodes: Vec<u64> = terminals
+        .iter()
+        .map(|(_, slave, _)| {
+            // SAFETY: an all-zero stat is a valid value for fstat to overwrite.
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: fstat writes the live `stat` for the open slave.
+            assert_eq!(unsafe { libc::fstat(slave.as_raw_fd(), &mut stat) }, 0);
+            stat.st_ino
+        })
+        .collect();
+    assert_ne!(host_inodes[0], host_inodes[1], "two host terminals");
+    let runs: Vec<_> = terminals
+        .into_iter()
+        .map(|(master, slave, index)| {
+            thread::spawn(move || {
+                let run = hermit_test::hermit_output(
+                    "hermit run --strict tty_identity numbers, stdin a terminal",
+                    hermit_command(&[
+                        "run",
+                        "--strict",
+                        "--epoch=2026-01-01T00:00:00Z",
+                        "--base-env=minimal",
+                        "--",
+                        guest,
+                        "numbers",
+                    ])
+                    .stdin(Stdio::from(slave)),
+                );
+                drop(master);
+                (index, run)
+            })
+        })
+        .collect();
+    let mut identities = Vec::new();
+    for run in runs {
+        let (index, run) = run.join().expect("a run panicked");
+        assert!(run.status.success(), "run: {run:?}");
+        let text = stdout(&run);
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next(),
+            Some(format!("fd 0: /dev/pts/{index}").as_str()),
+            "{text}\n{}",
+            stderr(&run)
+        );
+        let identity = lines.next().unwrap_or_default().to_owned();
+        assert!(identity.starts_with("fd 0: dev "), "{text}");
+        identities.push(identity);
+    }
+    assert_eq!(identities[0], identities[1]);
+}
+
+/// Without a container (`--no-namespace`, which `--strict` refuses), the
+/// guest finds an inherited terminal's node in the host's own devpts, where no
+/// mount covers it: `ttyname` names it, and `/dev/pts` lists the node with the
+/// inode its stat, its stream's fstat and its fdinfo present, as natively
+/// (tests/c/tty_identity.c listing fdinfo). Before, `ttyname` failed with
+/// ENODEV.
+#[test]
+fn without_a_container_an_inherited_terminals_node_is_listed_as_itself() {
+    let guest = tty_identity_guest();
+    let (master, slave, index) = open_test_pty();
+    let expected = format!(
+        "fd 0: /dev/pts/{index}\nfd 0: listed as itself\nfd 1: not a terminal (ENOTTY)\n\
+         fd 2: not a terminal (ENOTTY)\n"
+    );
+    let terminal = || Stdio::from(slave.try_clone().expect("duplicate the slave"));
+    let native = Command::new(guest)
+        .args(["listing", "fdinfo"])
+        .stdin(terminal())
+        .output()
+        .expect("run natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), expected, "native");
+    let run = hermit_test::hermit_output(
+        "hermit run --no-namespace tty_identity listing fdinfo, stdin a terminal",
+        hermit_command(&[
+            "run",
+            "--no-namespace",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--base-env=minimal",
+            "--",
+            guest,
+            "listing",
+            "fdinfo",
+        ])
+        .stdin(terminal()),
+    );
+    assert!(run.status.success(), "run: {run:?}");
+    assert_eq!(stdout(&run), expected, "run: {}", stderr(&run));
+    drop(master);
+}
+
+/// With no terminal on its standard streams, `ttyname` and `tty` answer as
+/// Linux does, natively and under `hermit run`: ENOTTY, and "not a tty" with
+/// exit status 1, for a null device and for a pipe on stdin. Under `--verify`,
+/// whose two runs get `/dev/null` for a terminal on Hermit's stdin and a
+/// capture of their output (`reserve_output_stdin_snapshot`), two runs at once,
+/// each with a terminal on Hermit's stdin, each reach L2 and see no terminal.
+#[test]
+fn with_no_inherited_terminal_ttyname_and_tty_answer_as_linux() {
+    let guest = tty_identity_guest();
+    let none = "fd 0: not a terminal (ENOTTY)\nfd 1: not a terminal (ENOTTY)\n\
+                fd 2: not a terminal (ENOTTY)\n";
+    for stdin in ["null", "pipe"] {
+        let input = || match stdin {
+            "null" => Stdio::null(),
+            _ => Stdio::piped(),
+        };
+        for (program, expected, code) in [(guest, none, 0), ("/usr/bin/tty", "not a tty\n", 1)] {
+            let native = Command::new(program)
+                .stdin(input())
+                .output()
+                .expect("run natively");
+            assert_eq!(
+                native.status.code(),
+                Some(code),
+                "native {program}: {native:?}"
+            );
+            assert_eq!(stdout(&native), expected, "native {program}, stdin {stdin}");
+            let run = hermit_test::hermit_output(
+                &format!("hermit run --strict {program}, stdin {stdin}"),
+                hermit_command(&[
+                    "run",
+                    "--strict",
+                    "--epoch=2026-01-01T00:00:00Z",
+                    "--base-env=minimal",
+                    "--",
+                    program,
+                ])
+                .stdin(input()),
+            );
+            assert_eq!(run.status.code(), Some(code), "run {program}: {run:?}");
+            assert_eq!(stdout(&run), expected, "run {program}, stdin {stdin}");
+        }
+    }
+    let runs: Vec<_> = (0..2)
+        .map(|_| {
+            thread::spawn(move || {
+                let (master, slave, _) = open_test_pty();
+                let transcript =
+                    guest_transcript_at_l2_with("ptrace", Path::new(guest), &[], |command| {
+                        command.stdin(Stdio::from(slave));
+                    });
+                drop(master);
+                transcript
+            })
+        })
+        .collect();
+    for run in runs {
+        assert_eq!(run.join().expect("an L2 run panicked"), none);
+    }
 }
 
 static PTY_READ_VMIN_VTIME_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -93401,6 +93854,17 @@ fn proc_other_process_stat_at_l2(backend: &str) -> String {
 /// [`without_core_dumps`], as the native run does, and its guest processes
 /// inherit that limit.
 fn guest_transcript_at_l2(backend: &str, guest: &Path, guest_args: &[&str]) -> String {
+    guest_transcript_at_l2_with(backend, guest, guest_args, |_| {})
+}
+
+/// [`guest_transcript_at_l2`], with Hermit's command also set up by
+/// `configure` (its stdin, say).
+fn guest_transcript_at_l2_with(
+    backend: &str,
+    guest: &Path,
+    guest_args: &[&str],
+    configure: impl FnOnce(&mut Command),
+) -> String {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let report = directory.path().join(format!("{backend}.json"));
     let report_arg = report.to_str().expect("report path is UTF-8").to_owned();
@@ -93423,6 +93887,7 @@ fn guest_transcript_at_l2(backend: &str, guest: &Path, guest_args: &[&str]) -> S
     .collect::<Vec<_>>();
     let mut command = hermit_command(&args);
     without_core_dumps(&mut command);
+    configure(&mut command);
     let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
     assert_success(&output, &args);
     let verdict: serde_json::Value =
