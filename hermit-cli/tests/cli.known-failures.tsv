@@ -1,0 +1,44 @@
+# Known-failure ledger of hermit-cli/tests/cli.rs on the default backend (ptrace). It lists the
+# cli tests that fail on every host validation runs them on, each with its tracking issue and the
+# way it must fail. The format is documented in ci/manifest-plan/src/known_gaps.rs (a rows-only
+# ledger, Scope::RowsOnly); the receipt qualifier and the scorecard read it.
+#
+# This file is the one place these tests are named. test.cli and test.cli_on_host leave every row
+# out of their runs by name: ci/run-nextest-counted.sh reads this file at run time, through
+# HERMIT_NEXTEST_EXCLUDE_LEDGER, which the DAG generator writes from the declaration
+# (`ci/kvm-gap-ledger.rs filterset` prints the filter). test.cli_known_failures runs the failed rows
+# alone, each once, with no retry (ci/kvm-gap-ledger.rs, which reads this file through
+# HERMIT_KNOWN_GAP_LEDGER). A row that fails exactly as it says is a non-blocking diagnostic
+# failure (KNOWN-GAP), never a pass. A row that passes (GAP-NOW-PASSING) or fails some other way
+# (GAP-WRONG-FAILURE) fails test.cli_known_failures by name. A stale row is removed, not kept:
+# delete it, and test.cli runs the test as a required one again.
+#
+# A host-limited test is not a row. One that needs a facility some hosts lack (a binder
+# filesystem, the in-guest Detcore runtime, a branch counter --strict accepts) stays
+# #[ignore = "host-limited: ..."] in the suite and runs with --run-ignored where the host has it
+# (docs/TESTING_ENVIRONMENTS.md). A row is a test whose subject is unreachable, which no host can
+# pass.
+#
+# A signature is text the failure's output must show, with RUST_BACKTRACE=0; in it \n is a
+# newline, \\ a backslash and <N> any run of digits.
+#
+# The ledger can only shrink; `make lint-checks` (lint-check-known-gap-ledgers) holds it to its
+# history. "baseline" marks a row present, unchanged, since the ledger was introduced. A row added
+# later, or one whose outcome or signature changes, carries the full URL of a specific approving
+# comment, review or commit in its approval field, and its commit message binds that URL to the
+# row with a line
+#     KVM-Gap-Approval: <URL> <id>
+#
+# Gaps:
+# sigchld-claim       The claimed-SIGCHLD bookkeeping test's hook cannot force the order it tests
+#                     under --strict since d59c9ef0 (bead dh-4uolhq): every row of the test fails
+#                     with "the hook did not force its order".
+# strict-readmission  A strict preemption replay's record holds no readmission since d59c9ef0: the
+#                     test's readmission came from a blocking signalfd read, which now waits in
+#                     Detcore's turns, and every other route is refused under --strict or records
+#                     none (bead dh-q98azv). The test fails with "no readmission recorded".
+id	gap	issue	outcome	signature	approval
+# description	hermit-run::cli$a_claimed_sigchld_survives_another_signal_and_a_dropped_copy	a claimed SIGCHLD's bookkeeping beside another signal and a dropped copy
+# description	hermit-run::cli$a_strict_preemption_replay_that_leaves_its_readmissions_ends_there	a strict preemption replay that leaves the readmissions it recorded
+hermit-run::cli$a_claimed_sigchld_survives_another_signal_and_a_dropped_copy	sigchld-claim	https://github.com/facebookexperimental/hermit/issues/586	failed	the hook did not force its order	baseline
+hermit-run::cli$a_strict_preemption_replay_that_leaves_its_readmissions_ends_there	strict-readmission	https://github.com/facebookexperimental/hermit/issues/587	failed	no readmission recorded	baseline

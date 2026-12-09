@@ -34,9 +34,19 @@
 //!    is never a pass, a failure or a diagnostic; it is filtered out. Turning a row skipped is
 //!    changing it, so it needs a bound approval; deleting a skipped row makes its test required.
 //!
+//! A rows-only ledger (`known_gaps::Scope::RowsOnly`, such as
+//! `hermit-cli/tests/cli.known-failures.tsv`) holds known failures of a suite that other nodes run
+//! on the default backend: those nodes leave every row out by name (`filterset`, which
+//! `ci/run-nextest-counted.sh` reads through `HERMIT_NEXTEST_EXCLUDE_LEDGER`), and the ledger's own
+//! node runs the rows alone, each of which must fail as its row says. Conditions 1 to 3 and 5 hold
+//! for it as above; condition 4 is the excluding nodes' own. Its labels name no backend:
+//! `KNOWN-GAP`, `GAP-WRONG-FAILURE`, `GAP-NOW-PASSING` and `GAP-SKIPPED`.
+//!
 //! Subcommands:
 //! - `check` applies the static rules to a ledger and its suite's source. This script's unit
 //!   tests also apply them to every declared ledger.
+//! - `filterset` prints the Nextest filter expression naming every row of a rows-only ledger, for
+//!   the nodes that run the rest of its suite to leave out.
 //! - `history` applies them too, and then the history rules
 //!   ([`hermit_manifest_plan::known_gaps::judge_history`]).
 //! - `run` is the node. It reads its ledger from `HERMIT_KNOWN_GAP_LEDGER`, which the DAG writes
@@ -86,6 +96,39 @@ mod rust_script_prelude;
 /// Nextest's exit status when every test ran and at least one failed.
 const NEXTEST_TEST_FAILURES: i32 = 100;
 
+/// The words the node's log and results give each verdict. A KVM node keeps the labels its
+/// readers know; any other node's name no backend.
+struct Labels {
+    known: &'static str,
+    wrong: &'static str,
+    passing: &'static str,
+    required_fail: &'static str,
+    skipped: &'static str,
+    unproven: &'static str,
+}
+
+fn labels(declaration: &Declaration) -> Labels {
+    if declaration.backend == "kvm" {
+        Labels {
+            known: "KNOWN-KVM-GAP",
+            wrong: "KVM-GAP-WRONG-FAILURE",
+            passing: "KVM-GAP-NOW-PASSING",
+            required_fail: "KVM-REQUIRED-FAIL",
+            skipped: "KVM-GAP-SKIPPED",
+            unproven: "KVM-BACKEND-UNPROVEN",
+        }
+    } else {
+        Labels {
+            known: "KNOWN-GAP",
+            wrong: "GAP-WRONG-FAILURE",
+            passing: "GAP-NOW-PASSING",
+            required_fail: "REQUIRED-FAIL",
+            skipped: "GAP-SKIPPED",
+            unproven: "BACKEND-UNPROVEN",
+        }
+    }
+}
+
 fn usage() -> &'static str {
     "usage:\n  \
      kvm-gap-ledger.rs check [LEDGER]\n      \
@@ -96,6 +139,11 @@ fn usage() -> &'static str {
      added or changed after its introduction carries an approval URL that a commit-message\n      \
      line `KVM-Gap-Approval: URL ID` binds to it. Needs the whole first-parent history since\n      \
      the ledger's introduction and a working tree whose ledger and suite match HEAD.\n  \
+     kvm-gap-ledger.rs filterset LEDGER\n      \
+     Print the Nextest filter expression naming every row of LEDGER, a rows-only ledger, as\n      \
+     test(=NAME) | ...; nothing for a ledger with no row. A node that runs the rest of the\n      \
+     ledger's suite leaves them out with it (ci/run-nextest-counted.sh, from\n      \
+     HERMIT_NEXTEST_EXCLUDE_LEDGER).\n  \
      kvm-gap-ledger.rs run -- NEXTEST_ARGS...\n      \
      The validation node. Reads its ledger from HERMIT_KNOWN_GAP_LEDGER, prints KVM-GAP-SKIPPED\n      \
      for each skipped row and leaves those tests out by name, lists the suite with NEXTEST_ARGS,\n      \
@@ -105,7 +153,8 @@ fn usage() -> &'static str {
      DAGRUN_TEST_COUNTS_PATH. NEXTEST_EXPECTED_EXECUTED, when set, pins the number of required tests.\n      \
      NEXTEST_ARGS select the suite and carry no filter expression: the node chooses its tests.\n      \
      Exits 0 only when every required test passed, the backend-proof test proved the backend,\n      \
-     and every gap row it ran failed as its row says.\n\n\
+     and every gap row it ran failed as its row says. For a rows-only ledger it runs the gap\n      \
+     rows alone, with no backend proof and no required test.\n\n\
      Exit status: 0 pass, 1 refused (a rule broken, or the node failed), 2 could not decide."
 }
 
@@ -123,9 +172,32 @@ fn read_declared(
         known_gaps::parse(&text).map_err(|error| format!("{}: {error}", declaration.ledger))?;
     let source = fs::read_to_string(root.join(declaration.suite_source))
         .map_err(|error| format!("cannot read {}: {error}", declaration.suite_source))?;
-    let tests = known_gaps::suite_tests(&source)
+    let tests = known_gaps::declared_tests(declaration, &source, &rows)
         .map_err(|error| format!("{}: {error}", declaration.suite_source))?;
     Ok((rows, tests))
+}
+
+/// `filterset`: the filter expression naming every row of `ledger`, a rows-only ledger, printed
+/// on one line, or nothing for a ledger with no row.
+fn filterset(root: &Path, ledger: &str) -> Result<bool, String> {
+    let declaration = known_gaps::declaration_for_ledger(ledger).ok_or_else(|| {
+        format!(
+            "{ledger} is not a declared known-gap ledger (ci/manifest-plan/src/known_gaps.rs DECLARATIONS)"
+        )
+    })?;
+    if !declaration.rows_only() {
+        return Err(format!(
+            "{ledger} is a whole-suite ledger: its node runs every test of the suite, and no other node leaves its rows out"
+        ));
+    }
+    let (rows, tests) = read_declared(root, declaration)?;
+    if let Some(errors) = static_violations(declaration, &rows, &tests) {
+        return Err(format!("{ledger} breaks its rules:\n{errors}"));
+    }
+    if let Some(filter) = known_gaps::rows_filter(declaration, &rows) {
+        println!("{filter}");
+    }
+    Ok(true)
 }
 
 /// The static rules' violations, one indented line each, or `None`.
@@ -163,6 +235,12 @@ fn check(root: &Path, ledger: Option<&str>) -> Result<bool, String> {
     for declaration in selected(ledger)? {
         let (rows, tests) = read_declared(root, declaration)?;
         match static_violations(declaration, &rows, &tests) {
+            None if declaration.rows_only() => println!(
+                "kvm-gap-ledger: {}: {} gap row(s), which {} leave out of the rest of the suite; every static rule holds",
+                declaration.ledger,
+                rows.len(),
+                declaration.excluding_nodes().join(" and ")
+            ),
             None => println!(
                 "kvm-gap-ledger: {}: {} gap row(s), {} required test(s); every static rule holds",
                 declaration.ledger,
@@ -342,7 +420,7 @@ fn history_of(root: &Path, declaration: &Declaration) -> Result<History, String>
         };
         let source = file_at(root, &commit, declaration.suite_source)?
             .ok_or_else(|| format!("{} is missing at {commit}", declaration.suite_source))?;
-        let tests = known_gaps::suite_tests(&source)
+        let tests = known_gaps::declared_tests(declaration, &source, &rows)
             .map_err(|error| format!("{} at {commit}: {error}", declaration.suite_source))?;
         versions.push(Version {
             position,
@@ -556,15 +634,14 @@ fn plan(
     population: &BTreeSet<String>,
     expected_required: Option<usize>,
 ) -> Result<BTreeSet<String>, String> {
-    let proof = format!(
-        "{}{}",
-        declaration.id_prefix, declaration.backend_proof_test
-    );
-    if !population.contains(&proof) {
-        return Err(format!(
-            "the backend-proof test {proof} is not in the run's selection; without it nothing shows that the run was on --backend={}",
-            declaration.backend
-        ));
+    if let Some(proof) = declaration.backend_proof_test() {
+        let proof = format!("{}{proof}", declaration.id_prefix);
+        if !population.contains(&proof) {
+            return Err(format!(
+                "the backend-proof test {proof} is not in the run's selection; without it nothing shows that the run was on --backend={}",
+                declaration.backend
+            ));
+        }
     }
     let (run, not_run): (Vec<&Row>, Vec<&Row>) = rows.iter().partition(|row| row.outcome.is_run());
     let ids = |rows: Vec<&Row>| {
@@ -775,15 +852,17 @@ fn judge(
             return Err(format!("the counted run reports {} twice", result.id));
         }
     }
-    let proof_id = format!(
-        "{}{}",
-        declaration.id_prefix, declaration.backend_proof_test
-    );
-    if !by_id.contains_key(proof_id.as_str()) {
-        return Err(format!(
-            "the counted run reports no result for the backend-proof test {proof_id}; without it nothing shows that the run was on --backend={}",
-            declaration.backend
-        ));
+    let label = labels(declaration);
+    let proof_id = declaration
+        .backend_proof_test()
+        .map(|proof| format!("{}{proof}", declaration.id_prefix));
+    if let Some(proof_id) = &proof_id {
+        if !by_id.contains_key(proof_id.as_str()) {
+            return Err(format!(
+                "the counted run reports no result for the backend-proof test {proof_id}; without it nothing shows that the run was on --backend={}",
+                declaration.backend
+            ));
+        }
     }
     let reported = by_id
         .keys()
@@ -840,7 +919,7 @@ fn judge(
         }
         let id = id.to_string();
         match gaps.get(id.as_str()) {
-            None if result.passed && id == proof_id => {
+            None if result.passed && proof_id.as_deref() == Some(id.as_str()) => {
                 let proved = evidence.proof.is_some_and(|lines| {
                     !lines.is_empty() && lines.iter().all(|line| line == backend)
                 });
@@ -858,7 +937,8 @@ fn judge(
                         Some(lines) => format!("the backend proof {lines:?}"),
                     };
                     lines.push(format!(
-                        "KVM-BACKEND-UNPROVEN {id}: it passed, but left {seen} where its verified runs must each record {backend:?}; the suite may not have run on --backend={backend}"
+                        "{} {id}: it passed, but left {seen} where its verified runs must each record {backend:?}; the suite may not have run on --backend={backend}",
+                        label.unproven
                     ));
                     out.push(TestResult::with_attempt_results(
                         id,
@@ -884,7 +964,8 @@ fn judge(
             None => {
                 required_failed += 1;
                 lines.push(format!(
-                    "KVM-REQUIRED-FAIL {id}: a required test failed on --backend={backend} ({}; it {}), so the node fails; it may join {ledger} only with a bound approval",
+                    "{} {id}: a required test failed on --backend={backend} ({}; it {}), so the node fails; it may join {ledger} only with a bound approval",
+                    label.required_fail,
                     end.outcome.value(),
                     end.detail
                 ));
@@ -903,8 +984,8 @@ fn judge(
             Some(row) if result.passed => {
                 gaps_passing += 1;
                 lines.push(format!(
-                    "KVM-GAP-NOW-PASSING {id} {} {}: now passing, promote to required: delete its row from {ledger} and raise the node's pinned count",
-                    row.gap, row.issue
+                    "{} {id} {} {}: now passing, promote to required: delete its row from {ledger} and raise the node's pinned count",
+                    label.passing, row.gap, row.issue
                 ));
                 out.push(TestResult::with_attempt_results(
                     id,
@@ -935,7 +1016,7 @@ fn judge(
                     .is_none_or(|signature| known_gaps::signature_matches(signature, output));
                 if end.outcome == expected && signature_shown {
                     gaps_known += 1;
-                    lines.push(format!("KNOWN-KVM-GAP {id} {} {}", row.gap, row.issue));
+                    lines.push(format!("{} {id} {} {}", label.known, row.gap, row.issue));
                     let shown = match row.signature.as_deref() {
                         Some(signature) => format!(", and its output shows {signature:?}"),
                         None => String::new(),
@@ -950,7 +1031,7 @@ fn judge(
                                 end.detail
                             ),
                         )?,
-                        format!("KNOWN-KVM-GAP {} {}", row.gap, row.issue),
+                        format!("{} {} {}", label.known, row.gap, row.issue),
                     )?);
                 } else {
                     gaps_wrong += 1;
@@ -969,8 +1050,8 @@ fn judge(
                         format!("{}: it {}", end.outcome.value(), end.detail)
                     };
                     lines.push(format!(
-                        "KVM-GAP-WRONG-FAILURE {id} {} {}: it failed, but not as its known gap: expected {wanted}, got {got}. A different failure is not the known gap, so the node fails",
-                        row.gap, row.issue
+                        "{} {id} {} {}: it failed, but not as its known gap: expected {wanted}, got {got}. A different failure is not the known gap, so the node fails",
+                        label.wrong, row.gap, row.issue
                     ));
                     out.push(TestResult::with_attempt_results(
                         id,
@@ -989,9 +1070,11 @@ fn judge(
     }
     let ok = required_failed == 0 && gaps_wrong == 0 && gaps_passing == 0;
     lines.push(format!(
-        "{ledger} on --backend={backend}: {} required test(s), {required_passed} passed and {required_failed} failed; {} gap row(s) run, {gaps_known} failed as known (KNOWN-KVM-GAP, never counted as passes), {gaps_wrong} failed another way and {gaps_passing} passed; {skipped} skipped row(s) not run (KVM-GAP-SKIPPED); {}",
+        "{ledger} on --backend={backend}: {} required test(s), {required_passed} passed and {required_failed} failed; {} gap row(s) run, {gaps_known} failed as known ({}, never counted as passes), {gaps_wrong} failed another way and {gaps_passing} passed; {skipped} skipped row(s) not run ({}); {}",
         required_passed + required_failed,
         gaps_known + gaps_wrong + gaps_passing,
+        label.known,
+        label.skipped,
         if ok { "PASS" } else { "FAIL" }
     ));
     let results = TestResults::diagnostic(
@@ -1055,16 +1138,71 @@ fn nextest_list(root: &Path, nextest_args: &[String]) -> Result<serde_json::Valu
         .map_err(|error| format!("the Nextest list is not JSON: {error}"))
 }
 
-/// The Nextest filter expression that leaves the ledger's skipped rows out of the run, each named
-/// exactly by its test function, or `None` when no row is skipped.
-fn skip_filter(declaration: &Declaration, rows: &[Row]) -> Option<String> {
-    let tests = rows
-        .iter()
-        .filter(|row| !row.outcome.is_run())
-        .filter_map(|row| row.test(declaration.id_prefix))
-        .map(|test| format!("test(={test})"))
-        .collect::<Vec<_>>();
-    (!tests.is_empty()).then(|| format!("not ({})", tests.join(" | ")))
+/// The Nextest filter expression that chooses the node's tests: for a whole-suite ledger, the
+/// suite less its skipped rows, each named exactly by its test function, or `None` when no row is
+/// skipped; for a rows-only ledger, its run rows alone.
+fn node_filter(declaration: &Declaration, rows: &[Row]) -> Option<String> {
+    if declaration.rows_only() {
+        known_gaps::rows_filter(declaration, rows.iter().filter(|row| row.outcome.is_run()))
+    } else {
+        known_gaps::rows_filter(declaration, rows.iter().filter(|row| !row.outcome.is_run()))
+            .map(|skipped| format!("not ({skipped})"))
+    }
+}
+
+/// The population a rows-only node's run will execute, from Nextest's list: exactly its run
+/// rows, each listed, not ignored and selected, and no other test selected.
+fn listed_rows(
+    list: &serde_json::Value,
+    declaration: &Declaration,
+    run_rows: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, String> {
+    let binary = declaration
+        .id_prefix
+        .strip_suffix('$')
+        .ok_or_else(|| format!("{} does not end with $", declaration.id_prefix))?;
+    let cases = list
+        .pointer(&format!("/rust-suites/{binary}/testcases"))
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| format!("the Nextest list has no testcases of {binary}"))?;
+    let mut selected = BTreeSet::new();
+    let mut problems = Vec::new();
+    for (test, case) in cases {
+        let id = format!("{}{test}", declaration.id_prefix);
+        let matches = case
+            .pointer("/filter-match/status")
+            .and_then(serde_json::Value::as_str)
+            == Some("matches");
+        let ignored = case
+            .get("ignored")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| format!("{binary} {test} has no boolean ignored field"))?;
+        match (run_rows.contains(&id), matches, ignored) {
+            (true, true, false) => {
+                selected.insert(id);
+            }
+            (true, _, true) => problems.push(format!("{id} is #[ignore]d in the built suite")),
+            (true, false, false) => problems.push(format!("{id} is not selected")),
+            (false, true, _) => problems.push(format!("{id} is selected but is not a row")),
+            (false, false, _) => {}
+        }
+    }
+    for id in run_rows.difference(
+        &cases
+            .keys()
+            .map(|test| format!("{}{test}", declaration.id_prefix))
+            .collect(),
+    ) {
+        problems.push(format!("{id} is not in Nextest's list of {binary}"));
+    }
+    if !problems.is_empty() {
+        return Err(format!(
+            "the run would not execute exactly the gap rows of {}: {}",
+            declaration.ledger,
+            problems.join("; ")
+        ));
+    }
+    Ok(selected)
 }
 
 /// `nextest_args` with `-E filter` added before any `--`, after which Nextest passes arguments to
@@ -1123,10 +1261,18 @@ fn counted_run(
     // census-base-suite-missing like any other node's, instead of comparing
     // nothing while the ledger row says it compared. A run given no base
     // checks its own population only.
+    if !declaration.rows_only() {
+        // A rows-only node's rows run as the nodes that run the rest of its suite run them, on
+        // the default backend, so it names none and proves none.
+        command
+            .env("HERMIT_TEST_BACKEND", declaration.backend)
+            .env(known_gaps::BACKEND_PROOF_ENV, &paths.proof);
+    }
     command
         .args(nextest_args)
-        .env("HERMIT_TEST_BACKEND", declaration.backend)
-        .env(known_gaps::BACKEND_PROOF_ENV, &paths.proof)
+        // The node runs its own selection: an exclusion meant for another node would leave its
+        // rows out of their own run.
+        .env_remove(known_gaps::EXCLUDE_LEDGER_ENV)
         .env("NEXTEST_RETRIES", "0")
         .env("HERMIT_NEXTEST_FAIL_FAST", "0")
         .env("RUST_BACKTRACE", "0")
@@ -1183,9 +1329,11 @@ fn run(nextest_args: &[String]) -> Result<bool, String> {
         declaration.backend,
         skipped.len()
     );
+    let label = labels(declaration);
     for row in &skipped {
         println!(
-            "KVM-GAP-SKIPPED {} {} {}: not run on --backend={} (approval {})",
+            "{} {} {} {}: not run on --backend={} (approval {})",
+            label.skipped,
             row.id,
             row.gap,
             row.issue,
@@ -1201,7 +1349,21 @@ fn run(nextest_args: &[String]) -> Result<bool, String> {
         .filter_map(|row| row.test(declaration.id_prefix))
         .map(str::to_string)
         .collect::<BTreeSet<_>>();
-    let nextest_args = with_filter(nextest_args, skip_filter(declaration, &rows).as_deref());
+    let filter = node_filter(declaration, &rows);
+    if declaration.rows_only() && filter.is_none() {
+        // No gap row to run: the excluding nodes run the whole suite.
+        println!(
+            "kvm-gap-ledger: {ledger} has no gap row to run; {} run the whole suite",
+            declaration.excluding_nodes().join(" and ")
+        );
+        if let Some(path) = env::var_os("DAGRUN_TEST_COUNTS_PATH").filter(|path| !path.is_empty()) {
+            TestResults::diagnostic(0, 0, Vec::new())?
+                .write_diagnostic_typed(Path::new(&path))
+                .map_err(|error| format!("cannot write the node's results: {error}"))?;
+        }
+        return Ok(true);
+    }
+    let nextest_args = with_filter(nextest_args, filter.as_deref());
     let expected_required = match env::var("NEXTEST_EXPECTED_EXECUTED") {
         Ok(value) => Some(
             value
@@ -1213,12 +1375,17 @@ fn run(nextest_args: &[String]) -> Result<bool, String> {
             return Err("NEXTEST_EXPECTED_EXECUTED is not UTF-8".into());
         }
     };
-    let population = listed_population(
-        &nextest_list(&root, &nextest_args)?,
-        declaration,
-        &tests,
-        &skipped_tests,
-    )?;
+    let list = nextest_list(&root, &nextest_args)?;
+    let population = if declaration.rows_only() {
+        let run_rows = rows
+            .iter()
+            .filter(|row| row.outcome.is_run())
+            .map(|row| row.id.clone())
+            .collect::<BTreeSet<_>>();
+        listed_rows(&list, declaration, &run_rows)?
+    } else {
+        listed_population(&list, declaration, &tests, &skipped_tests)?
+    };
     plan(declaration, &rows, &population, expected_required)?;
     let scratch = env::temp_dir().join(format!(
         "kvm-gap-ledger-{}-{}",
@@ -1372,6 +1539,9 @@ fn main() -> ExitCode {
         [command, ledger] if command == "history" => {
             root().and_then(|root| history(&root, Some(ledger)))
         }
+        [command, ledger] if command == "filterset" => {
+            root().and_then(|root| filterset(&root, ledger))
+        }
         [command, separator, nextest_args @ ..] if command == "run" && separator == "--" => {
             run(nextest_args)
         }
@@ -1412,7 +1582,9 @@ mod tests {
         suite_source: "suite.rs",
         id_prefix: "pkg::suite$",
         backend: "kvm",
-        backend_proof_test: "proof",
+        scope: known_gaps::Scope::Suite {
+            backend_proof_test: "proof",
+        },
     };
     const ISSUE: &str = "https://github.com/rrnewton/hermit/issues/4929";
     const REFUSAL: &str = "unsupported_preemption: --backend=kvm refuses --max-timeslice";
@@ -1554,12 +1726,183 @@ mod tests {
             let (rows, tests) = read_declared(&root, declaration).unwrap();
             assert_eq!(static_violations(declaration, &rows, &tests), None);
             let required = known_gaps::required(declaration, &rows, &tests);
-            assert!(
-                !required.is_empty(),
-                "{}: the suite less the ledger has no required tests",
-                declaration.ledger
+            // A rows-only node requires nothing itself: its excluding nodes require the rest.
+            assert_eq!(
+                required.is_empty(),
+                declaration.rows_only(),
+                "{}: {} required test(s)",
+                declaration.ledger,
+                required.len()
             );
         }
+    }
+
+    /// The cli ledger's rows each fail by name (an ordinary failure with a signature: the node
+    /// runs every row, so none is skipped) and name an issue of the export the tests ship in, and
+    /// its comments say that a host-limited test is not a row. The rows themselves are named in
+    /// the ledger alone: this test keeps no copy of them.
+    #[test]
+    fn the_cli_known_failures_fail_by_name_with_their_issues() {
+        let declaration =
+            known_gaps::declaration_for_ledger("hermit-cli/tests/cli.known-failures.tsv").unwrap();
+        assert!(declaration.rows_only());
+        let (rows, _) = read_declared(&repository(), declaration).unwrap();
+        assert!(!rows.is_empty());
+        for row in &rows {
+            assert_eq!(row.outcome, Outcome::Failed, "{}", row.id);
+            assert!(row.signature.is_some(), "{}", row.id);
+            assert!(
+                row.issue
+                    .starts_with("https://github.com/facebookexperimental/hermit/issues/"),
+                "{}: {}",
+                row.id,
+                row.issue
+            );
+        }
+        let text = fs::read_to_string(repository().join(declaration.ledger)).unwrap();
+        assert!(
+            text.contains("A host-limited test is not a row"),
+            "the ledger says where host-limited tests stay"
+        );
+    }
+
+    /// A rows-only node of the example suite.
+    const ROWS_ONLY: Declaration = Declaration {
+        node: "test.example_known_failures",
+        ledger: "suite.known-failures.tsv",
+        suite_source: "suite.rs",
+        id_prefix: "pkg::suite$",
+        backend: "ptrace",
+        scope: known_gaps::Scope::RowsOnly {
+            excluding_nodes: &["test.example"],
+        },
+    };
+
+    /// A rows-only node selects exactly its run rows from Nextest's list, and refuses a list that
+    /// leaves one out, ignores one, or selects any other test.
+    #[test]
+    fn a_rows_only_population_is_exactly_its_run_rows() {
+        let rows = [id("g"), id("t2")].into_iter().collect::<BTreeSet<_>>();
+        let list = |g: (bool, &str), other: &str| {
+            serde_json::json!({"rust-suites": {"pkg::suite": {"testcases": {
+                "a": {"ignored": false, "filter-match": {"status": other}},
+                "g": {"ignored": g.0, "filter-match": {"status": g.1}},
+                "t2": {"ignored": false, "filter-match": {"status": "matches"}}
+            }}}})
+        };
+        assert_eq!(
+            listed_rows(&list((false, "matches"), "mismatch"), &ROWS_ONLY, &rows).unwrap(),
+            rows
+        );
+        for (g, other, problem) in [
+            (
+                (false, "mismatch"),
+                "mismatch",
+                "pkg::suite$g is not selected",
+            ),
+            ((true, "matches"), "mismatch", "pkg::suite$g is #[ignore]d"),
+            (
+                (false, "matches"),
+                "matches",
+                "pkg::suite$a is selected but is not a row",
+            ),
+        ] {
+            let error = listed_rows(&list(g, other), &ROWS_ONLY, &rows).unwrap_err();
+            assert!(error.contains(problem), "{error}");
+        }
+        let error = listed_rows(
+            &serde_json::json!({"rust-suites": {"pkg::suite": {"testcases": {
+                "g": {"ignored": false, "filter-match": {"status": "matches"}}
+            }}}}),
+            &ROWS_ONLY,
+            &rows,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("pkg::suite$t2 is not in Nextest's list"),
+            "{error}"
+        );
+        // Its filter selects the run rows; a whole-suite node's leaves its skipped rows out.
+        let mut all = self::rows();
+        all.push(skipped_row("s"));
+        assert_eq!(
+            node_filter(&ROWS_ONLY, &all).as_deref(),
+            Some("test(=g) | test(=t2)")
+        );
+        assert_eq!(
+            node_filter(&DECLARATION, &all).as_deref(),
+            Some("not (test(=s))")
+        );
+    }
+
+    /// A rows-only node judges its rows alone: one failing as its row says is a KNOWN-GAP
+    /// diagnostic, never a pass, with no backend proof and no required test; one that passes, or
+    /// fails another way, fails the node by name. Its labels name no backend.
+    #[test]
+    fn a_rows_only_node_judges_its_rows_alone() {
+        let population = [id("g"), id("t2")].into_iter().collect::<BTreeSet<_>>();
+        let judge_rows = |g_passed: bool, g_output: &str| {
+            let all = report(&[("g", g_passed, 1), ("t2", false, 1)]);
+            let ends = [
+                (
+                    id("g"),
+                    if g_passed {
+                        end(TestAttemptOutcome::Passed, "")
+                    } else {
+                        end(TestAttemptOutcome::Failed, "exited with status 101")
+                    },
+                ),
+                (
+                    id("t2"),
+                    end(
+                        TestAttemptOutcome::CpuTimeout,
+                        "was stopped by its CPU budget: 22.0 s of CPU used against a budget of 22.0 s",
+                    ),
+                ),
+            ]
+            .into_iter()
+            .collect();
+            let outputs = [(id("g"), g_output.to_string())].into_iter().collect();
+            judge(
+                &ROWS_ONLY,
+                &rows(),
+                &population,
+                &Evidence {
+                    all: &all,
+                    status: NEXTEST_TEST_FAILURES,
+                    ends: &ends,
+                    outputs: &outputs,
+                    proof: None,
+                },
+            )
+            .unwrap()
+        };
+        let verdict = judge_rows(false, "positive=3 samples=20 progress=19882\n");
+        assert!(verdict.ok, "{:?}", verdict.lines);
+        assert!(
+            verdict.lines.iter().all(|line| !line.contains("KVM")),
+            "{:?}",
+            verdict.lines
+        );
+        assert!(
+            verdict
+                .lines
+                .iter()
+                .any(|line| line.starts_with("KNOWN-GAP pkg::suite$g G "))
+        );
+        assert!(!result(&verdict, "g").passed && !result(&verdict, "g").is_blocking_failure());
+        let verdict = judge_rows(true, "");
+        assert!(!verdict.ok);
+        assert!(result(&verdict, "g").is_blocking_failure());
+        assert!(verdict.lines.iter().any(|line| {
+            line.starts_with("GAP-NOW-PASSING pkg::suite$g") && line.contains("now passing")
+        }));
+        let verdict = judge_rows(false, "thread panicked: a crash\n");
+        assert!(!verdict.ok);
+        assert!(verdict.lines.iter().any(|line| {
+            line.starts_with("GAP-WRONG-FAILURE pkg::suite$g")
+                && line.contains("lacks the signature")
+        }));
     }
 
     /// The deadline_slice_cap ledger's rows name their gaps' issues. Its rows, the lettered gaps
@@ -1719,11 +2062,11 @@ mod tests {
     #[test]
     fn skipped_rows_are_left_out_by_an_exact_filter() {
         let mut rows = rows();
-        assert_eq!(skip_filter(&DECLARATION, &rows), None);
+        assert_eq!(node_filter(&DECLARATION, &rows), None);
         let args = ["-p".to_string(), "pkg".to_string()];
         assert_eq!(with_filter(&args, None), args);
         rows.extend([skipped_row("s1"), skipped_row("s2")]);
-        let filter = skip_filter(&DECLARATION, &rows).unwrap();
+        let filter = node_filter(&DECLARATION, &rows).unwrap();
         assert_eq!(filter, "not (test(=s1) | test(=s2))");
         assert_eq!(
             with_filter(&args, Some(&filter)),

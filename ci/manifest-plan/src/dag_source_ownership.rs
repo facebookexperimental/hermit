@@ -198,6 +198,20 @@ pub const POST_SPLIT_CORE_NODES: &[ExtensionNode] = &[
         ],
         populations: &[],
     },
+    // The cli suite's known-failure ledger node (dh-0scq0w): it runs the rows
+    // test.cli and test.cli_on_host leave out, on test.cli's build.
+    ExtensionNode {
+        tag: "test.cli_known_failures",
+        labels: &["full", "portable"],
+        deps: &[
+            "build.e2e_artifact_in_pinned_root",
+            "build.rust_scripts_in_pinned_root",
+            "gate.manifest",
+            "pre.reverie_pin",
+            "setup.pinned_root_fetch",
+        ],
+        populations: &[],
+    },
     ExtensionNode {
         tag: "test.hermit_native_exec",
         labels: &["full", "portable"],

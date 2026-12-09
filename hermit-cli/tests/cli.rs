@@ -70942,8 +70942,14 @@ fn a_childs_sigchld_ends_a_sleep_beside_a_yielding_worker_under_chaos() {
 ///   not read the request again: another thread zeroed it 50 ms in, and the
 ///   sleep still lasts its full 5 s. Reading it again, the restart returned at
 ///   once (measured).
+///
+/// A known failure: its subject is unreachable under `--strict` since
+/// d59c9ef0 (bead dh-4uolhq), and every row fails with "the hook did not
+/// force its order". It is a row of the cli known-failure ledger,
+/// hermit-cli/tests/cli.known-failures.tsv, so test.cli leaves it out by name
+/// and test.cli_known_failures runs it once against that signature: a pass,
+/// or a failure of another kind, fails that node.
 #[test]
-#[ignore = "subject unreachable under --strict since d59c9ef0 (bead dh-4uolhq)"]
 fn a_claimed_sigchld_survives_another_signal_and_a_dropped_copy() {
     let guest = sigchld_bookkeeping_guest().to_str().unwrap().to_owned();
     // What the hook logs once it has forced its order: the send succeeded, or
@@ -87075,9 +87081,21 @@ fn a_preemption_replay_that_leaves_its_readmissions_is_marked_or_ends_strict_by_
 /// there, by name, whether or not `--die-on-desync` is given: a strict replay
 /// may not succeed after readmitting a call by host timing. The record as it
 /// was is followed to a successful end. Needs a branch counter `--strict`
-/// accepts, which many VMs lack, so it is host-limited.
+/// accepts, which many VMs lack.
+///
+/// A known failure since d59c9ef0: the readmission came from the signalfd
+/// read of `signalfd-inread`, and a blocking signalfd read now waits in
+/// Detcore's turns and is never readmitted. The route the other readmission
+/// tests took, a FUTEX_WAIT under `--debug-futex-mode=external`, is refused
+/// under `--strict` (strict-external-futex-mode), and a blocking read of a
+/// host pipe records no readmission either, so on a host whose counter
+/// `--strict` accepts the record has none and the test fails by name ("no
+/// readmission recorded"). It is a row of the cli known-failure ledger,
+/// hermit-cli/tests/cli.known-failures.tsv, so test.cli leaves it out by name
+/// and test.cli_known_failures runs it once against that signature. Until
+/// d59c9ef0 it was ignored as host-limited, which hid that its subject had
+/// become unreachable on hosts with a counter (seat B, finding F6).
 #[test]
-#[ignore = "host-limited: needs a branch counter --strict accepts; run with --run-ignored only (docs/TESTING_ENVIRONMENTS.md)"]
 fn a_strict_preemption_replay_that_leaves_its_readmissions_ends_there() {
     let _guard = hermit_run_guard();
     let guest = guest_discard_at_send_guest().to_str().unwrap().to_owned();
@@ -87107,8 +87125,16 @@ fn a_strict_preemption_replay_that_leaves_its_readmissions_ends_there() {
     let mut recording: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
     let inner = hermit_test::recorded_preemption_inner_mut(&mut recording);
+    // Checked before indexing: serde_json panics on an index past the end of
+    // an array, which would hide the cause.
+    let readmitted = inner["rejoins"]
+        .as_array()
+        .and_then(|rejoins| rejoins.first())
+        .and_then(|rejoin| rejoin["calls"].as_array())
+        .and_then(|calls| calls.first())
+        .is_some_and(|first| first[1].is_u64());
+    assert!(readmitted, "no readmission recorded: {}", inner["rejoins"]);
     let call = &mut inner["rejoins"][0]["calls"][0][1];
-    assert!(call.is_u64(), "no readmission recorded: {recording}");
     *call = serde_json::json!(999_999);
     let edited = directory.path().join("edited.json");
     fs::write(&edited, recording.to_string()).unwrap();

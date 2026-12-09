@@ -6,6 +6,7 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 readonly SCRIPT_DIR
 readonly RESULT_WRITER="$SCRIPT_DIR/nextest-test-results.rs"
 readonly TIMEOUT_CONFIG_WRITER="$SCRIPT_DIR/nextest-timeout-config.rs"
+readonly KNOWN_GAP_LEDGER="$SCRIPT_DIR/kvm-gap-ledger.rs"
 readonly PREBUILT_RUST_SCRIPT="$SCRIPT_DIR/rust-script-bin/rust-script"
 # shellcheck source=scripts/lib/landing_branch.sh
 source "$SCRIPT_DIR/../scripts/lib/landing_branch.sh"
@@ -438,6 +439,28 @@ function run_nextest {
     local -a inventory_arguments=()
     local -a launch_arguments=()
     shift 7
+    # A node that runs the rest of a rows-only known-failure ledger's suite
+    # (test.cli beside test.cli_known_failures) leaves every row of that
+    # ledger out by name, read from the ledger at run time, so the ledger is
+    # the one place those tests are named. HERMIT_NEXTEST_EXCLUDE_LEDGER names
+    # it (the DAG generator writes it from the declaration in
+    # ci/manifest-plan/src/known_gaps.rs), `kvm-gap-ledger.rs filterset`
+    # prints the rows' filter, and `not (...)` of it is ANDed with the node's
+    # own filtersets as a case filter is (merge_case_filter). A ledger that
+    # cannot be read, or breaks its rules, refuses the run.
+    if [[ -n ${HERMIT_NEXTEST_EXCLUDE_LEDGER:-} ]]; then
+        local ledger_rows
+        if ! ledger_rows=$(run_rust_script "$KNOWN_GAP_LEDGER" filterset "$HERMIT_NEXTEST_EXCLUDE_LEDGER"); then
+            printf 'run-nextest-counted: cannot read the rows of %s to leave out (HERMIT_NEXTEST_EXCLUDE_LEDGER)\n' "$HERMIT_NEXTEST_EXCLUDE_LEDGER" >&2
+            return 2
+        fi
+        if [[ -n $ledger_rows ]]; then
+            printf 'run-nextest-counted: leaving out the rows of %s: %s\n' "$HERMIT_NEXTEST_EXCLUDE_LEDGER" "$ledger_rows" >&2
+            local -a excluded_args=()
+            merge_case_filter excluded_args "not ($ledger_rows)" "$@" || return $?
+            set -- "${excluded_args[@]}"
+        fi
+    fi
     # Case selection (validate --tests): HERMIT_NEXTEST_FILTER_EXPR holds a
     # nextest filter expression selecting exactly the recorded cases, ANDed
     # with the node's own filtersets (merge_case_filter). The inventory and
@@ -1109,6 +1132,43 @@ PYEOF
     [[ $(<"$scratch/list-arguments") == "$(printf '%s\n' --locked --color never \
         --message-format json --profile ci -p suite --filter-expr \
         '((kind(lib))) & (test(=failure))' -- --skip skipme)" ]] || { self_test_failed "$LINENO"; return 1; }
+    # A rows-only known-failure ledger's rows (HERMIT_NEXTEST_EXCLUDE_LEDGER)
+    # are left out with one more AND, under the case filter, as the ledger's
+    # `filterset` prints them; a ledger that cannot be read refuses the run
+    # before anything is listed.
+    eval "unexcluded_run_rust_script() $(declare -f run_rust_script | sed -n '/^{/,$p')"
+    function run_rust_script {
+        if [[ $1 == *kvm-gap-ledger.rs && ${2:-} == filterset ]]; then
+            [[ ${3:-} == known.tsv ]] || return 2
+            printf '%s\n' 'test(=skipme2)'
+            return 0
+        fi
+        unexcluded_run_rust_script "$@"
+    }
+    mkdir "$scratch/excluded-attempts"
+    status=0
+    HERMIT_NEXTEST_EXCLUDE_LEDGER=known.tsv \
+        HERMIT_NEXTEST_FILTER_EXPR='test(=failure)' HERMIT_NEXTEST_SELECTED_CASES='suite$failure' \
+        TMPDIR="$scratch" DAGRUN_TEST_COUNTS_PATH="$scratch/excluded-counts.json" \
+        run_nextest "$scratch/excluded-events" "$wall_multiplier" "$cpu_wrapper" \
+        "$scratch/excluded-attempts" "$scratch/excluded-binary-map.json" \
+        "$scratch/excluded-inventory.json" "$scratch/excluded-cpu.json" \
+        --profile ci -p suite -E 'kind(lib)' -j 1 --retries 2 -- --skip skipme \
+        >/dev/null 2>"$scratch/excluded.stderr" || status=$?
+    [[ $status == 100 ]] || { self_test_failed "$LINENO"; return 1; }
+    [[ $(<"$scratch/list-arguments") == "$(printf '%s\n' --locked --color never \
+        --message-format json --profile ci -p suite --filter-expr \
+        '((((kind(lib))) & (not (test(=skipme2))))) & (test(=failure))' -- --skip skipme)" ]] || { self_test_failed "$LINENO"; return 1; }
+    grep -q 'leaving out the rows of known.tsv: test(=skipme2)' "$scratch/excluded.stderr" || { self_test_failed "$LINENO"; return 1; }
+    status=0
+    HERMIT_NEXTEST_EXCLUDE_LEDGER=unreadable.tsv TMPDIR="$scratch" \
+        run_nextest "$scratch/unreadable-events" "$wall_multiplier" "$cpu_wrapper" \
+        "$scratch/unreadable-attempts" "$scratch/unreadable-binary-map.json" \
+        "$scratch/unreadable-inventory.json" "$scratch/unreadable-cpu.json" \
+        --profile ci -p suite -j 1 >/dev/null 2>"$scratch/unreadable.stderr" || status=$?
+    [[ $status == 2 ]] || { self_test_failed "$LINENO"; return 1; }
+    grep -q 'cannot read the rows of unreadable.tsv to leave out' "$scratch/unreadable.stderr" || { self_test_failed "$LINENO"; return 1; }
+    eval "run_rust_script() $(declare -f unexcluded_run_rust_script | sed -n '/^{/,$p')"
     # Budget re-resolution: the first prepared run refuses on a moved
     # context (before any test executes), the counted runner re-resolves
     # once and the run proceeds. The captured run stderr must sit beside

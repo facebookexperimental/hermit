@@ -23,8 +23,37 @@
         }
       ],
       "ledger": "hermit-cli/tests/deadline_slice_cap.kvm-gaps.tsv",
+      "left_out_by": [],
       "node": "privileged-test.deadline_slice_cap_kvm",
       "required_tests": 43
+    },
+    {
+      "backend": "ptrace",
+      "known_gaps": [
+        {
+          "gap": "sigchld-claim",
+          "id": "hermit-run::cli$a_claimed_sigchld_survives_another_signal_and_a_dropped_copy",
+          "issue": "https://github.com/facebookexperimental/hermit/issues/586",
+          "outcome": "failed",
+          "signature": "the hook did not force its order",
+          "status": "known-gap"
+        },
+        {
+          "gap": "strict-readmission",
+          "id": "hermit-run::cli$a_strict_preemption_replay_that_leaves_its_readmissions_ends_there",
+          "issue": "https://github.com/facebookexperimental/hermit/issues/587",
+          "outcome": "failed",
+          "signature": "no readmission recorded",
+          "status": "known-gap"
+        }
+      ],
+      "ledger": "hermit-cli/tests/cli.known-failures.tsv",
+      "left_out_by": [
+        "test.cli",
+        "test.cli_on_host"
+      ],
+      "node": "test.cli_known_failures",
+      "required_tests": 0
     }
   ],
   "schema": 1

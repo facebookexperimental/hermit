@@ -199,23 +199,110 @@ pub struct Declaration {
     pub suite_source: &'static str,
     /// What every structured-result id of the suite starts with: `<package>::<binary>$`.
     pub id_prefix: &'static str,
-    /// The backend the node runs the suite on, the value of the suite's `HERMIT_TEST_BACKEND`.
+    /// The backend the node runs the suite on: for [`Scope::Suite`], the value of the suite's
+    /// `HERMIT_TEST_BACKEND`; for [`Scope::RowsOnly`], the backend its rows run on, as the nodes
+    /// that run the rest of the suite run it.
     pub backend: &'static str,
-    /// The required test that proves the run was on [`Declaration::backend`]: given
-    /// [`BACKEND_PROOF_ENV`], it appends the backend its verified run showed, one line per run.
-    pub backend_proof_test: &'static str,
+    /// Which tests of the suite the node runs.
+    pub scope: Scope,
 }
+
+/// Which tests of its suite a ledger's node runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Scope {
+    /// The whole suite less the skipped rows: every test that is not a row is required, so a new
+    /// test is required by default. `backend_proof_test` is the required test that proves the run
+    /// was on [`Declaration::backend`]: given [`BACKEND_PROOF_ENV`], it appends the backend its
+    /// verified run showed, one line per run.
+    Suite { backend_proof_test: &'static str },
+    /// The ledger's run rows alone, each of which must fail as its row says. The rest of the suite
+    /// runs in `excluding_nodes`, which leave every row of the ledger out by name, with the filter
+    /// expression [`rows_filter`] builds from the ledger at run time (`ci/kvm-gap-ledger.rs
+    /// filterset`, which `ci/run-nextest-counted.sh` reads through [`EXCLUDE_LEDGER_ENV`]). So the
+    /// ledger is the one place its rows are named. Its rows name top-level tests of the suite
+    /// source, which [`row_tests`] finds without parsing the rest of it, so the source may use
+    /// forms [`suite_tests`] refuses (`#[cfg]`, `#[path]` modules).
+    RowsOnly {
+        excluding_nodes: &'static [&'static str],
+    },
+}
+
+impl Declaration {
+    /// The test that proves the backend, for a [`Scope::Suite`] node.
+    pub fn backend_proof_test(&self) -> Option<&'static str> {
+        match self.scope {
+            Scope::Suite { backend_proof_test } => Some(backend_proof_test),
+            Scope::RowsOnly { .. } => None,
+        }
+    }
+
+    /// Whether the node runs only the ledger's rows ([`Scope::RowsOnly`]).
+    pub fn rows_only(&self) -> bool {
+        matches!(self.scope, Scope::RowsOnly { .. })
+    }
+
+    /// The nodes that run the rest of a [`Scope::RowsOnly`] node's suite, leaving its rows out.
+    pub fn excluding_nodes(&self) -> &'static [&'static str] {
+        match self.scope {
+            Scope::Suite { .. } => &[],
+            Scope::RowsOnly { excluding_nodes } => excluding_nodes,
+        }
+    }
+}
+
+/// The step environment variable through which a node that runs the rest of a
+/// [`Scope::RowsOnly`] node's suite names that node's ledger: `ci/run-nextest-counted.sh` leaves
+/// every row of it out of the run by name. The DAG generator writes it from
+/// [`Scope::RowsOnly::excluding_nodes`].
+pub const EXCLUDE_LEDGER_ENV: &str = "HERMIT_NEXTEST_EXCLUDE_LEDGER";
 
 /// Every node held to a known-gap ledger. The DAG generator refuses a gap-ledger producer missing
 /// here, and any other node that sets [`LEDGER_ENV`].
-pub const DECLARATIONS: &[Declaration] = &[Declaration {
-    node: "privileged-test.deadline_slice_cap_kvm",
-    ledger: "hermit-cli/tests/deadline_slice_cap.kvm-gaps.tsv",
-    suite_source: "hermit-cli/tests/deadline_slice_cap.rs",
-    id_prefix: "hermit-run::deadline_slice_cap$",
-    backend: "kvm",
-    backend_proof_test: "capped_schedules_verify_bitwise",
-}];
+pub const DECLARATIONS: &[Declaration] = &[
+    Declaration {
+        node: "privileged-test.deadline_slice_cap_kvm",
+        ledger: "hermit-cli/tests/deadline_slice_cap.kvm-gaps.tsv",
+        suite_source: "hermit-cli/tests/deadline_slice_cap.rs",
+        id_prefix: "hermit-run::deadline_slice_cap$",
+        backend: "kvm",
+        scope: Scope::Suite {
+            backend_proof_test: "capped_schedules_verify_bitwise",
+        },
+    },
+    Declaration {
+        node: "test.cli_known_failures",
+        ledger: "hermit-cli/tests/cli.known-failures.tsv",
+        suite_source: "hermit-cli/tests/cli.rs",
+        id_prefix: "hermit-run::cli$",
+        backend: "ptrace",
+        scope: Scope::RowsOnly {
+            excluding_nodes: &["test.cli", "test.cli_on_host"],
+        },
+    },
+];
+
+/// The [`Scope::RowsOnly`] declaration whose rows `node` leaves out, if any.
+pub fn excluded_ledger_of(node: &str) -> Option<&'static Declaration> {
+    DECLARATIONS
+        .iter()
+        .find(|declaration| declaration.excluding_nodes().contains(&node))
+}
+
+/// The Nextest filter expression naming each of `rows`' tests exactly, `test(=<name>) | ...`, or
+/// `None` for no row. A [`Scope::RowsOnly`] node runs its run rows with it, the nodes that run
+/// the rest of its suite leave all its rows out with `not (...)`, and a [`Scope::Suite`] node
+/// leaves its skipped rows out the same way.
+pub fn rows_filter<'a>(
+    declaration: &Declaration,
+    rows: impl IntoIterator<Item = &'a Row>,
+) -> Option<String> {
+    let tests = rows
+        .into_iter()
+        .filter_map(|row| row.test(declaration.id_prefix))
+        .map(|test| format!("test(={test})"))
+        .collect::<Vec<_>>();
+    (!tests.is_empty()).then(|| tests.join(" | "))
+}
 
 /// The declaration of `node`, if it has a ledger.
 pub fn declaration_for_node(node: &str) -> Option<&'static Declaration> {
@@ -920,9 +1007,88 @@ pub fn suite_tests(source: &str) -> Result<BTreeMap<String, bool>, String> {
     Ok(tests)
 }
 
+/// The tests a [`Scope::RowsOnly`] ledger's rows name, each with whether it is ignored, read from
+/// the suite's source without parsing the rest of it: for each row, the top-level `fn` of its
+/// test's name, if the attributes right above it (attribute, comment and documentation lines,
+/// back to the first other line) include `#[test]`; ignored when they also include `#[ignore]` or
+/// `#[ignore = "..."]`. A row's test that no such `fn` declares is left out, so [`check`] reports
+/// it. Refused: a row naming a test in a module (a `::` path), and a name the source declares as a
+/// top-level `fn` more than once. The node checks the rows against Nextest's own list of the built
+/// suite, which is authoritative.
+pub fn row_tests(
+    source: &str,
+    rows: &[Row],
+    id_prefix: &str,
+) -> Result<BTreeMap<String, bool>, String> {
+    let lines = source.lines().collect::<Vec<_>>();
+    let mut tests = BTreeMap::new();
+    for row in rows {
+        let Some(test) = row.test(id_prefix) else {
+            continue;
+        };
+        if test.contains("::") {
+            return Err(format!(
+                "{}: a rows-only ledger names top-level tests of its suite source; {test} is in a module",
+                row.id
+            ));
+        }
+        let mut found = None;
+        for (index, line) in lines.iter().enumerate() {
+            if declared_fn(line) != Some(test) {
+                continue;
+            }
+            if found.is_some() {
+                return Err(format!(
+                    "{}: the suite source declares a top-level fn {test} more than once",
+                    row.id
+                ));
+            }
+            let mut is_test = false;
+            let mut ignored = false;
+            for above in lines[..index].iter().rev() {
+                if above.starts_with("//") {
+                    continue;
+                }
+                // One attribute per line, compacted as `suite_tests` compacts them; a line that
+                // is not a whole attribute ends the walk, so a test whose attributes it cannot
+                // read is reported missing, never taken for another.
+                let attribute = compact(above);
+                if !(attribute.starts_with("#[") && attribute.ends_with(']')) {
+                    break;
+                }
+                if attribute == "#[test]" {
+                    is_test = true;
+                } else if attribute == "#[ignore]" || is_string_valued(&attribute, "ignore") {
+                    ignored = true;
+                }
+            }
+            found = Some(is_test.then_some(ignored));
+        }
+        if let Some(Some(ignored)) = found {
+            tests.insert(test.to_string(), ignored);
+        }
+    }
+    Ok(tests)
+}
+
+/// The tests of `source`, `declaration`'s suite source, that the rules see: every test for a
+/// [`Scope::Suite`] ledger ([`suite_tests`]), its rows' tests for a [`Scope::RowsOnly`] one
+/// ([`row_tests`]).
+pub fn declared_tests(
+    declaration: &Declaration,
+    source: &str,
+    rows: &[Row],
+) -> Result<BTreeMap<String, bool>, String> {
+    if declaration.rows_only() {
+        row_tests(source, rows, declaration.id_prefix)
+    } else {
+        suite_tests(source)
+    }
+}
+
 /// The static rules of one version: every row names a test of the suite that is not ignored, and
-/// the backend-proof test is a test of the suite, not ignored and not a row. Returns every
-/// violation.
+/// for a [`Scope::Suite`] node the backend-proof test is a test of the suite, not ignored and not
+/// a row. Returns every violation.
 pub fn check(
     declaration: &Declaration,
     rows: &[Row],
@@ -949,18 +1115,17 @@ pub fn check(
             Some(false) => {}
         }
     }
-    let proof = format!(
-        "{}{}",
-        declaration.id_prefix, declaration.backend_proof_test
-    );
-    match tests.get(declaration.backend_proof_test) {
+    let Some(backend_proof_test) = declaration.backend_proof_test() else {
+        return errors;
+    };
+    let proof = format!("{}{backend_proof_test}", declaration.id_prefix);
+    match tests.get(backend_proof_test) {
         None => errors.push(format!(
-            "{}: the backend-proof test is not in {}",
-            declaration.backend_proof_test, declaration.suite_source
+            "{backend_proof_test}: the backend-proof test is not in {}",
+            declaration.suite_source
         )),
         Some(true) => errors.push(format!(
-            "{}: the backend-proof test is #[ignore]d",
-            declaration.backend_proof_test
+            "{backend_proof_test}: the backend-proof test is #[ignore]d"
         )),
         Some(false) => {}
     }
@@ -973,12 +1138,16 @@ pub fn check(
     errors
 }
 
-/// The suite's required tests in one version: every test that is not ignored and not a row.
+/// The suite's required tests in one version: every test that is not ignored and not a row. A
+/// [`Scope::RowsOnly`] node requires none: the nodes that run the rest of its suite require it.
 pub fn required(
     declaration: &Declaration,
     rows: &[Row],
     tests: &BTreeMap<String, bool>,
 ) -> BTreeSet<String> {
+    if declaration.rows_only() {
+        return BTreeSet::new();
+    }
     let gaps = rows
         .iter()
         .map(|row| row.id.as_str())
@@ -1203,7 +1372,9 @@ mod tests {
         suite_source: "suite.rs",
         id_prefix: "pkg::suite$",
         backend: "kvm",
-        backend_proof_test: "proof",
+        scope: Scope::Suite {
+            backend_proof_test: "proof",
+        },
     };
     const ISSUE: &str = "https://github.com/rrnewton/hermit/issues/4954";
     const APPROVAL: &str = "https://github.com/rrnewton/hermit/issues/4954#issuecomment-3456789012";
@@ -1750,11 +1921,22 @@ mod tests {
         // `required`); no pinned total is asserted here any more.
         assert!(DECLARATIONS.iter().all(|declaration| {
             declaration.id_prefix.ends_with('$')
-                && is_test_id(&format!(
-                    "{}{}",
-                    declaration.id_prefix, declaration.backend_proof_test
-                ))
+                && declaration
+                    .backend_proof_test()
+                    .is_none_or(|proof| is_test_id(&format!("{}{proof}", declaration.id_prefix)))
         }));
+        // A rows-only node's excluding nodes are its suite's other nodes, never itself, and each
+        // leaves out one ledger only.
+        for declaration in DECLARATIONS
+            .iter()
+            .filter(|declaration| declaration.rows_only())
+        {
+            assert!(!declaration.excluding_nodes().is_empty(), "{declaration:?}");
+            for node in declaration.excluding_nodes() {
+                assert_ne!(*node, declaration.node);
+                assert_eq!(excluded_ledger_of(node), Some(declaration));
+            }
+        }
         // Every declaration is a gap-ledger producer of the DAG and every producer has one; the
         // generator checks the second half for each node it materializes.
         assert_eq!(
@@ -1767,6 +1949,95 @@ mod tests {
                 .copied()
                 .collect::<BTreeSet<_>>()
         );
+    }
+
+    const ROWS_ONLY: Declaration = Declaration {
+        node: "test.example_known_failures",
+        ledger: "suite.known-failures.tsv",
+        suite_source: "suite.rs",
+        id_prefix: "pkg::suite$",
+        backend: "ptrace",
+        scope: Scope::RowsOnly {
+            excluding_nodes: &["test.example"],
+        },
+    };
+
+    fn row(test: &str, outcome: &str, signature: &str) -> String {
+        format!("pkg::suite${test}\tg\t{ISSUE}\t{outcome}\t{signature}\tbaseline")
+    }
+
+    /// A rows-only ledger's rows are found in a source the whole-suite parser refuses, and checked
+    /// as a whole-suite ledger's are, with no backend proof and no required test.
+    #[test]
+    fn a_rows_only_ledger_reads_only_its_rows_tests() {
+        let source = concat!(
+            "#![allow(clippy::all)]\n",
+            "#[cfg(feature = \"x\")]\n",
+            "#[path = \"common/y.rs\"]\n",
+            "mod y;\n",
+            "#[test]\n",
+            "/// A doc comment between the attributes.\n",
+            "fn failing() {}\n",
+            "#[ignore = \"host-limited\"]\n",
+            "#[test]\n",
+            "fn host_limited() {}\n",
+            "fn helper() {}\n",
+            "#[cfg(target_arch = \"x86_64\")]\n",
+            "#[test]\n",
+            "fn other() {}\n",
+        );
+        assert!(
+            suite_tests(source).is_err(),
+            "the whole-suite parser refuses #[cfg]"
+        );
+        let rows = parse(&ledger(&[
+            &row("failing", "failed", "it failed"),
+            &row("helper", "failed", "x"),
+            &row("host_limited", "failed", "x"),
+            &row("missing", "failed", "x"),
+        ]))
+        .unwrap();
+        let tests = row_tests(source, &rows, ROWS_ONLY.id_prefix).unwrap();
+        assert_eq!(
+            tests,
+            BTreeMap::from([
+                ("failing".to_string(), false),
+                ("host_limited".to_string(), true)
+            ])
+        );
+        let errors = check(&ROWS_ONLY, &rows, &tests);
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors[0].starts_with("pkg::suite$helper: suite.rs declares no test helper"));
+        assert!(errors[1].starts_with("pkg::suite$host_limited: the test is #[ignore]d"));
+        assert!(errors[2].starts_with("pkg::suite$missing: suite.rs declares no test missing"));
+        let only_failing = parse(&ledger(&[&row("failing", "failed", "it failed")])).unwrap();
+        assert!(check(&ROWS_ONLY, &only_failing, &tests).is_empty());
+        assert!(required(&ROWS_ONLY, &only_failing, &tests).is_empty());
+        // A module path is refused, and so is a name declared twice.
+        let module = parse(&ledger(&[&row("y::inner", "failed", "x")])).unwrap();
+        assert!(row_tests(source, &module, ROWS_ONLY.id_prefix).is_err());
+        let twice = format!("{source}#[test]\nfn failing() {{}}\n");
+        assert!(row_tests(&twice, &only_failing, ROWS_ONLY.id_prefix).is_err());
+    }
+
+    /// The filter names each row's test exactly, skipped rows included when they are given, and
+    /// nothing for no row.
+    #[test]
+    fn the_rows_filter_names_each_rows_test_exactly() {
+        let rows = parse(&ledger(&[
+            &row("a", "failed", "x"),
+            &row("b", "skipped", "-"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            rows_filter(&ROWS_ONLY, &rows).as_deref(),
+            Some("test(=a) | test(=b)")
+        );
+        assert_eq!(
+            rows_filter(&ROWS_ONLY, rows.iter().filter(|row| row.outcome.is_run())).as_deref(),
+            Some("test(=a)")
+        );
+        assert_eq!(rows_filter(&ROWS_ONLY, &[]), None);
     }
 
     /// The suite source of a few tests, with `extra` appended.
