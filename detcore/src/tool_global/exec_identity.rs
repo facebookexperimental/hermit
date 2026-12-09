@@ -184,7 +184,8 @@ impl GlobalState {
             time.as_nanos(),
             time.inherited_nanos(),
         );
-        self.account_deregistered_thread(&mut sched, thread, &time);
+        // The owned-file profile refuses nonleader exec before its effect.
+        self.account_deregistered_thread(&mut sched, thread, &time, None);
         (None, GlobalResponse::RetireExec(true))
     }
 }

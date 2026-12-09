@@ -6462,6 +6462,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     thread_start_entered: false,
                     parallel_compute_wave: None,
                     parallel_local_write: None,
+                    parallel_owned_task: None,
                     parallel_owned_descriptors: Default::default(),
                     parallel_owned_file_owner: None,
                     vfork_origin: if clone_flags.contains(CloneFlags::CLONE_VFORK) {
@@ -7351,6 +7352,14 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         call: Syscall,
     ) -> Result<i64, Error> {
         if self.cfg.logical_parallel_frontiers() {
+            if self.cfg.parallel_owned_files()
+                && matches!(call, Syscall::Execve(_) | Syscall::Execveat(_))
+                && guest.thread_state().detpid != Some(guest.thread_state().dettid)
+            {
+                // No task-incarnation transfer is implemented for nonleader
+                // exec in this profile, even before the first file lease.
+                return Err(anyhow::anyhow!("logical-owned-file-nonleader-exec-obligation").into());
+            }
             if self.cfg.parallel_owned_files()
                 && let Some(local) = guest.thread_state_mut().parallel_local_write.as_mut()
                 && !local.handling
@@ -9752,6 +9761,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 &self.cfg,
                 global_state,
                 deregistration,
+                thread_state.parallel_owned_task,
             )
             .await;
         }

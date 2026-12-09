@@ -6448,6 +6448,10 @@ pub struct ThreadState<T> {
     pub(crate) parallel_compute_wave: Option<u64>,
     #[serde(skip)]
     pub(crate) parallel_local_write: Option<crate::parallel_owned::LocalWrite>,
+    /// Issued by the actual scheduler startup grant. Separate from backend
+    /// signal capabilities; retained across same-thread exec, never inherited.
+    #[serde(skip)]
+    pub(crate) parallel_owned_task: Option<crate::parallel_files::OwnedTaskId>,
     #[serde(skip)]
     pub(crate) parallel_owned_file_owner: Option<crate::parallel_files::LeaseOwner>,
     #[serde(skip)]
@@ -8148,6 +8152,7 @@ impl<T> ThreadState<T> {
             thread_start_entered: false,
             parallel_compute_wave: None,
             parallel_local_write: None,
+            parallel_owned_task: None,
             parallel_owned_file_owner: None,
             parallel_owned_descriptors: BTreeMap::new(),
             vfork_origin: None, // The root thread.

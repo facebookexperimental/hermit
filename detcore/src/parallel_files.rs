@@ -16,7 +16,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use reverie::Guest;
-use reverie::SignalTaskIdentity;
 use reverie::syscalls::Openat;
 use serde::Deserialize;
 use serde::Serialize;
@@ -55,6 +54,7 @@ pub(crate) enum OwnedFileError {
     WrongCompletion,
     NativeWriteFailed,
     SequenceExhausted,
+    TaskIdentityExhausted,
     ObserverBeforeJoin,
     OwnerRetired,
     WrongParent,
@@ -82,6 +82,7 @@ impl std::fmt::Display for OwnedFileError {
             Self::WrongCompletion => "logical-owned-file-wrong-completion",
             Self::NativeWriteFailed => "logical-owned-file-native-write-failed",
             Self::SequenceExhausted => "logical-owned-file-sequence-exhausted",
+            Self::TaskIdentityExhausted => "logical-owned-file-task-incarnation-exhausted",
             Self::ObserverBeforeJoin => "logical-owned-file-observer-before-join",
             Self::OwnerRetired => "logical-owned-file-owner-retired",
             Self::WrongParent => "logical-owned-file-wrong-parent",
@@ -99,6 +100,63 @@ impl From<OwnedFileError> for reverie::Error {
     }
 }
 
+/// Run-local task incarnation issued only at an authenticated scheduler start.
+/// This equality binding grants neither native execution nor stopped custody.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OwnedTaskId(u64);
+
+/// Live registrations plus a monotonic allocator which survives retirement.
+/// Numeric TID reuse therefore cannot reproduce an earlier task incarnation.
+#[derive(Debug, Default)]
+pub(crate) struct TaskRegistrations {
+    sequence: u64,
+    current: BTreeMap<DetTid, (DetPid, OwnedTaskId)>,
+}
+
+impl TaskRegistrations {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.current.is_empty()
+    }
+
+    pub(crate) fn register(
+        &mut self,
+        thread: DetTid,
+        process: DetPid,
+    ) -> Result<OwnedTaskId, OwnedFileError> {
+        if self.current.contains_key(&thread) {
+            return Err(OwnedFileError::IdentityReused);
+        }
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or(OwnedFileError::TaskIdentityExhausted)?;
+        let identity = OwnedTaskId(sequence);
+        self.current.insert(thread, (process, identity));
+        self.sequence = sequence;
+        Ok(identity)
+    }
+
+    pub(crate) fn current(&self, thread: DetTid) -> Option<(DetPid, OwnedTaskId)> {
+        self.current.get(&thread).copied()
+    }
+
+    pub(crate) fn matches(&self, thread: DetTid, identity: Option<OwnedTaskId>) -> bool {
+        self.current(thread).map(|(_, current)| current) == identity
+    }
+
+    pub(crate) fn retire(
+        &mut self,
+        thread: DetTid,
+        identity: Option<OwnedTaskId>,
+    ) -> Result<(), OwnedFileError> {
+        if !self.matches(thread, identity) {
+            return Err(OwnedFileError::WrongOwner);
+        }
+        self.current.remove(&thread);
+        Ok(())
+    }
+}
+
 /// Equality bindings from actual retained task state. These are not a caller's
 /// assertion that the MM/files table is private; custody must prove that too.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -107,18 +165,18 @@ pub struct LeaseOwner {
     pub(crate) process: DetPid,
     pub(crate) mm: MmId,
     pub(crate) files: FilesId,
-    pub(crate) lifetime: SignalTaskIdentity,
+    pub(crate) lifetime: OwnedTaskId,
 }
 
 impl LeaseOwner {
     pub(crate) fn from_thread_state<T>(state: &ThreadState<T>) -> Result<Self, OwnedFileError> {
         let process = state.detpid.ok_or(OwnedFileError::OwnerUnavailable)?;
         let lifetime = state
-            .signal_task_identity
+            .parallel_owned_task
             .ok_or(OwnedFileError::OwnerUnavailable)?;
         // Initial profile has one thread per process, with no exec or aliases
         // while owning a lease. Unknown/nonleader ownership does not qualify.
-        if process != state.dettid || lifetime.process.tgid != lifetime.tid {
+        if process != state.dettid {
             return Err(OwnedFileError::OwnerUnavailable);
         }
         Ok(Self {
@@ -525,8 +583,8 @@ mod tests {
     // proofs. The syscall fixture and production helper establish Linux facts.
     fn proof(process: i32, sequence: u64, ino: u64) -> FreshFileProof {
         let id = DetPid::from_raw(process);
-        let physical = reverie::Pid::from_raw(1000 + process);
         let files = FilesId::initial(id);
+        let lifetime = TaskRegistrations::default().register(id, id).unwrap();
         FreshFileProof {
             binding: DescriptorBinding {
                 owner: LeaseOwner {
@@ -534,14 +592,7 @@ mod tests {
                     process: id,
                     mm: MmId::initial(id),
                     files,
-                    lifetime: SignalTaskIdentity {
-                        process: reverie::SignalProcessId {
-                            tgid: physical,
-                            generation: 1,
-                        },
-                        tid: physical,
-                        task_generation: 1,
-                    },
+                    lifetime,
                 },
                 slot: FdSlot { files, fd: 3 },
                 open_file: OpenFileId::new(id, sequence),
@@ -553,6 +604,74 @@ mod tests {
 
     fn parent() -> DetPid {
         DetPid::from_raw(1)
+    }
+
+    #[test]
+    fn task_registrations_never_reuse_retired_or_sibling_incarnations() {
+        let mut tasks = TaskRegistrations::default();
+        let first = DetTid::from_raw(2);
+        let sibling = DetTid::from_raw(3);
+        assert!(tasks.matches(first, None));
+        tasks.retire(first, None).unwrap();
+        let old = tasks.register(first, first).unwrap();
+        assert_ne!(old.0, 0);
+        assert!(!tasks.matches(first, None));
+        assert_eq!(tasks.current(first), Some((first, old)));
+        assert_eq!(
+            tasks.register(first, first),
+            Err(OwnedFileError::IdentityReused)
+        );
+        let other = tasks.register(sibling, first).unwrap();
+        assert_ne!(old, other);
+        assert_eq!(tasks.current(sibling), Some((first, other)));
+        tasks.retire(first, Some(old)).unwrap();
+        assert!(!tasks.matches(first, Some(old)));
+        let replacement = tasks.register(first, first).unwrap();
+        assert_ne!(replacement, old);
+        assert_ne!(replacement, other);
+        assert!(tasks.matches(first, Some(replacement)));
+    }
+
+    #[test]
+    fn stale_or_missing_task_retirement_cannot_remove_the_replacement() {
+        let mut tasks = TaskRegistrations::default();
+        let thread = DetTid::from_raw(2);
+        let old = tasks.register(thread, thread).unwrap();
+        tasks.retire(thread, Some(old)).unwrap();
+        let replacement = tasks.register(thread, thread).unwrap();
+        for stale in [Some(old), None] {
+            assert_eq!(tasks.retire(thread, stale), Err(OwnedFileError::WrongOwner));
+            assert_eq!(tasks.current(thread), Some((thread, replacement)));
+        }
+        tasks.retire(thread, Some(replacement)).unwrap();
+        assert_eq!(
+            tasks.retire(thread, Some(old)),
+            Err(OwnedFileError::WrongOwner)
+        );
+        assert_eq!(
+            tasks.retire(thread, Some(replacement)),
+            Err(OwnedFileError::WrongOwner)
+        );
+        tasks.retire(thread, None).unwrap();
+    }
+
+    #[test]
+    fn task_incarnation_exhaustion_refuses_without_partial_registration() {
+        let mut tasks = TaskRegistrations {
+            sequence: u64::MAX - 1,
+            current: BTreeMap::new(),
+        };
+        let first = DetTid::from_raw(2);
+        let next = DetTid::from_raw(3);
+        let last = tasks.register(first, first).unwrap();
+        assert_eq!(last.0, u64::MAX);
+        tasks.retire(first, Some(last)).unwrap();
+        assert_eq!(
+            tasks.register(next, next),
+            Err(OwnedFileError::TaskIdentityExhausted)
+        );
+        assert_eq!(tasks.current(next), None);
+        assert_eq!(tasks.sequence, u64::MAX);
     }
 
     #[test]
@@ -620,7 +739,7 @@ mod tests {
             Err(OwnedFileError::WrongOwner)
         );
         changed = binding;
-        changed.owner.lifetime.task_generation += 1;
+        changed.owner.lifetime.0 += 1;
         assert_eq!(
             registry.begin_write(changed, 1),
             Err(OwnedFileError::WrongOwner)

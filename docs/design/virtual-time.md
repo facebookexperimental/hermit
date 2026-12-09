@@ -494,6 +494,16 @@ operations refuse before their effects while leases remain outstanding.
 Creation, close, exit and successful parent join remain ordered. This is a
 prototype for independent files, not general filesystem concurrency.
 
+The successful scheduler startup grant issues a checked, nonreused task
+incarnation. Every lease request is checked against that live registration;
+consuming deregistration carries the same identity so delayed cleanup cannot
+retire a later task with the same numeric TID. This is separate from signal
+capabilities, which ptrace does not supply. Same-thread exec retains the task
+identity while replacing its MM; nonleader exec refuses before its effect in
+this profile. The first real file probe refused at its first open when the
+earlier implementation required the unavailable signal identity; it completed
+no write and established no parity.
+
 An admitted write settles only its owner's continuous progress and operation
 cost. It does not join the peer's clock or publish a global floor. Native custody
 lasts through the actual stopped Ready callback; issuing or returning from an

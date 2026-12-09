@@ -136,6 +136,7 @@ pub(crate) struct ParallelRuntime {
     failed: Option<String>,
     logical: Option<logical_progress::LogicalProgress>,
     logical_ignored_children: BTreeMap<(DetPid, i32), LogicalIgnoredChild>,
+    owned_file_tasks: crate::parallel_files::TaskRegistrations,
     pub(crate) owned_files: crate::parallel_files::OwnedFileRegistry,
     local_native: BTreeMap<DetTid, (crate::parallel_files::FileWriteTicket, bool)>,
     pub(super) changed: Arc<ControllerWake>,
@@ -162,6 +163,7 @@ impl ParallelRuntime {
             failed: None,
             logical: None,
             logical_ignored_children: BTreeMap::new(),
+            owned_file_tasks: crate::parallel_files::TaskRegistrations::default(),
             owned_files: crate::parallel_files::OwnedFileRegistry::default(),
             local_native: BTreeMap::new(),
             changed: Arc::new(ControllerWake::default()),
@@ -672,6 +674,9 @@ impl Scheduler {
         if let Some(reason) = &runtime.failed {
             return Err(reason.clone());
         }
+        if !runtime.owned_file_tasks.is_empty() {
+            return Err("logical-owned-file-live-task-registration-at-exit".into());
+        }
         if !runtime.local_native.is_empty() || runtime.owned_files.has_outstanding() {
             return Err("logical-owned-file-unsettled-lease-at-exit".into());
         }
@@ -952,6 +957,67 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Mint a lifetime only after this task's authenticated startup grant.
+    /// Its MM is checked now, not retained as its lifetime: same-thread exec
+    /// changes the MM while preserving the registered task incarnation.
+    pub(crate) fn register_owned_file_task(
+        &mut self,
+        tid: DetTid,
+        process: DetPid,
+        mm: MmId,
+    ) -> Result<crate::parallel_files::OwnedTaskId, String> {
+        if self.backend_failed()
+            || self.thread_is_logically_killed(tid)
+            || self.registered_process(tid) != Some(process)
+            || self.thread_mm(tid) != Some(mm)
+            || !self.rpc_incarnation_matches(tid, mm)
+        {
+            return Err("logical-owned-file-task-registration-stale".into());
+        }
+        self.logical_effect_is_exclusive(tid)?;
+        let runtime = self
+            .parallel_runtime
+            .as_mut()
+            .ok_or("logical-owned-file-controller-unavailable")?;
+        if !runtime.owns_files() {
+            return Err("logical-owned-file-policy-disabled".into());
+        }
+        runtime
+            .owned_file_tasks
+            .register(tid, process)
+            .map_err(|error| error.to_string())
+    }
+
+    /// A consuming owner must name the exact live registration. Both absent
+    /// is permitted only for cleanup before a successful startup grant.
+    pub(crate) fn owned_file_task_matches(
+        &self,
+        tid: DetTid,
+        identity: Option<crate::parallel_files::OwnedTaskId>,
+    ) -> bool {
+        self.parallel_runtime.as_ref().map_or_else(
+            || identity.is_none(),
+            |runtime| runtime.owned_file_tasks.matches(tid, identity),
+        )
+    }
+
+    /// Called after existing incarnation and once-only deregistration checks.
+    /// Stale cleanup cannot retire a later task which reused the numeric TID.
+    pub(crate) fn retire_owned_file_task(
+        &mut self,
+        tid: DetTid,
+        identity: Option<crate::parallel_files::OwnedTaskId>,
+    ) -> Result<(), String> {
+        match self.parallel_runtime.as_mut() {
+            Some(runtime) => runtime
+                .owned_file_tasks
+                .retire(tid, identity)
+                .map_err(|error| error.to_string()),
+            None if identity.is_none() => Ok(()),
+            None => Err("logical-owned-file-owner-unavailable".into()),
+        }
+    }
+
     /// Authenticate an effect prehook against the controller's actual custody.
     /// Held peer callbacks remain allowed: they cannot resume until this owner
     /// returns Ready or parks. Bootstrap uses the same exclusive serial grant.
@@ -978,8 +1044,13 @@ impl Scheduler {
             .parallel_runtime
             .as_mut()
             .ok_or("logical-owned-file-controller-unavailable")?;
+        let registered_task = runtime.owned_file_tasks.current(tid);
         let owner_matches = |owner: crate::parallel_files::LeaseOwner| {
-            if owner.thread == tid && owner.process == process && owner.mm == mm {
+            if owner.thread == tid
+                && owner.process == process
+                && owner.mm == mm
+                && registered_task == Some((process, owner.lifetime))
+            {
                 Ok(())
             } else {
                 Err("logical-owned-file-wrong-owner".to_owned())
@@ -1699,6 +1770,156 @@ mod tests {
         resources.insert(ResourceID::SleepUntil(deadline), Permission::RW);
         request.put(Ok(resources));
         scheduler.file_timed_wait(thread, deadline);
+    }
+
+    #[test]
+    fn owned_task_startup_selection_establishes_exclusive_registration_custody() {
+        let config = Config {
+            experimental_parallel_processes: 2,
+            experimental_parallel_policy:
+                detcore_model::config::ExperimentalParallelPolicy::LogicalOwnedFiles,
+            ..Config::default()
+        };
+        let mut scheduler = Scheduler::new(&config);
+        let time = Arc::new(Mutex::new(GlobalTime::new(&config)));
+        let thread = tid(3);
+        let mm = MmId::initial(thread);
+        let request = register(&mut scheduler, thread, true);
+        scheduler.record_thread_mm(thread, mm);
+        let mut resources = Resources::new(thread);
+        resources.insert(ResourceID::MemAddrSpace(thread), Permission::RW);
+        scheduler.request_put(&request, resources, &time);
+        let mut prepared = false;
+        assert!(matches!(
+            scheduler.parallel_action(&time, &Err(SkipTurn), &mut prepared),
+            Action::Selected(selected, _, _) if selected == thread
+        ));
+        assert!(scheduler.logical_effect_is_exclusive(thread).is_ok());
+        // This exercises the controller's genuine startup selection; the
+        // Tool RPC caller mints only after the selected start has been granted.
+        let identity = scheduler
+            .register_owned_file_task(thread, thread, mm)
+            .unwrap();
+        assert!(scheduler.owned_file_task_matches(thread, Some(identity)));
+    }
+
+    #[test]
+    fn owned_file_finish_refuses_an_unretired_task_registration() {
+        let config = Config {
+            experimental_parallel_processes: 2,
+            experimental_parallel_policy:
+                detcore_model::config::ExperimentalParallelPolicy::LogicalOwnedFiles,
+            ..Config::default()
+        };
+        let mut scheduler = Scheduler::new(&config);
+        let thread = tid(3);
+        // Fault-injection control: lose the ordinary scheduler entries but
+        // retain this registration. Empty queues must not hide the lost exit.
+        let identity = scheduler
+            .parallel_runtime
+            .as_mut()
+            .unwrap()
+            .owned_file_tasks
+            .register(thread, thread)
+            .unwrap();
+        assert_eq!(
+            scheduler.finish_parallel_owned(),
+            Err("logical-owned-file-live-task-registration-at-exit".into())
+        );
+        scheduler
+            .retire_owned_file_task(thread, Some(identity))
+            .unwrap();
+        scheduler.finish_parallel_owned().unwrap();
+    }
+
+    #[test]
+    fn owned_task_registration_requires_start_custody_and_checks_lease_incarnation() {
+        let config = Config {
+            experimental_parallel_processes: 2,
+            experimental_parallel_policy:
+                detcore_model::config::ExperimentalParallelPolicy::LogicalOwnedFiles,
+            ..Config::default()
+        };
+        let mut scheduler = Scheduler::new(&config);
+        let first = tid(3);
+        let other = tid(5);
+        let mm = MmId::initial(first);
+        assert!(scheduler.owned_file_task_matches(first, None));
+        scheduler.retire_owned_file_task(first, None).unwrap();
+        assert_eq!(
+            scheduler.register_owned_file_task(first, first, mm),
+            Err("logical-owned-file-task-registration-stale".into())
+        );
+        register(&mut scheduler, first, true);
+        scheduler.record_thread_mm(first, mm);
+        assert_eq!(
+            scheduler.register_owned_file_task(first, first, mm),
+            Err("logical-effect-without-exclusive-custody".into())
+        );
+        // The existing startup bootstrap owns the exclusive serial effect.
+        scheduler.parallel_runtime.as_mut().unwrap().serial_owner = Some(first);
+        assert_eq!(
+            scheduler.register_owned_file_task(first, other, mm),
+            Err("logical-owned-file-task-registration-stale".into())
+        );
+        assert_eq!(
+            scheduler.register_owned_file_task(first, first, mm.for_exec(first)),
+            Err("logical-owned-file-task-registration-stale".into())
+        );
+        let first_id = scheduler
+            .register_owned_file_task(first, first, mm)
+            .unwrap();
+        assert!(scheduler.owned_file_task_matches(first, Some(first_id)));
+        assert!(!scheduler.owned_file_task_matches(first, None));
+        assert_eq!(
+            scheduler.register_owned_file_task(first, first, mm),
+            Err("logical-owned-file-identity-reused".into())
+        );
+
+        register(&mut scheduler, other, true);
+        scheduler.record_thread_mm(other, MmId::initial(other));
+        scheduler.parallel_runtime.as_mut().unwrap().serial_owner = Some(other);
+        let other_id = scheduler
+            .register_owned_file_task(other, other, MmId::initial(other))
+            .unwrap();
+        assert_ne!(first_id, other_id);
+        scheduler.parallel_runtime.as_mut().unwrap().serial_owner = Some(first);
+        let mut owner = crate::parallel_files::LeaseOwner {
+            thread: first,
+            process: first,
+            mm,
+            files: crate::types::FilesId::initial(first),
+            lifetime: other_id,
+        };
+        assert_eq!(
+            scheduler.owned_file_request(first, mm, crate::parallel_owned::Request::Exit(owner)),
+            Err("logical-owned-file-wrong-owner".into())
+        );
+        assert_eq!(
+            scheduler.retire_owned_file_task(first, Some(other_id)),
+            Err("logical-owned-file-wrong-owner-incarnation".into())
+        );
+        assert!(scheduler.owned_file_task_matches(first, Some(first_id)));
+
+        // An MM replacement does not mint a new task lifetime. This checks
+        // the registry binding; it does not simulate a native exec handoff.
+        let replacement_mm = mm.for_exec(first);
+        scheduler.record_thread_mm(first, replacement_mm);
+        owner.mm = replacement_mm;
+        owner.lifetime = first_id;
+        assert_eq!(
+            scheduler.owned_file_request(
+                first,
+                replacement_mm,
+                crate::parallel_owned::Request::Exit(owner),
+            ),
+            Ok(crate::parallel_owned::Response::Done)
+        );
+        scheduler
+            .retire_owned_file_task(first, Some(first_id))
+            .unwrap();
+        assert!(!scheduler.owned_file_task_matches(first, Some(first_id)));
+        assert!(scheduler.owned_file_task_matches(first, None));
     }
 
     #[test]

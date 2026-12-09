@@ -213,32 +213,71 @@ mod tests {
 
     #[test]
     fn retained_info_keeps_debug_span_snapshot_and_complete_bytes() {
+        fn info_event() {
+            tracing::info!(payload = "first\nsecond", "retained");
+        }
+        fn events(info: impl FnOnce()) {
+            let span = tracing::debug_span!("owner", value = 1);
+            let _entered = span.enter();
+            info();
+            span.record("value", 2);
+            tracing::debug!("ordinary debug");
+            tracing::warn!("ordinary warning");
+        }
+        let bodies = |bytes: &[u8]| -> Vec<String> {
+            std::str::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .map(|line| line.split_once(' ').unwrap().1.to_owned())
+                .collect()
+        };
+
         installed();
+        let stock = Bytes::default();
+        let stock_writer = stock.clone();
+        let original = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::new("debug"))
+            .with_writer(move || stock_writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(original, || events(info_event));
+        let stock_bytes = stock.0.lock().unwrap().clone();
+        let expected = bodies(&stock_bytes);
+        assert_eq!(expected.len(), 3, "stock bytes: {stock_bytes:?}");
+
         let bytes = Bytes::default();
         let (subscriber, emit, status) =
             subscriber(EnvFilter::new("debug"), bytes.clone(), false, no_failure()).unwrap();
         let pending = detcore::parallel_info::PendingInfo::new().unwrap();
         tracing::subscriber::with_default(subscriber, || {
-            let span = tracing::debug_span!("owner", value = 1);
-            let _entered = span.enter();
-            pending.during(|| tracing::info!(payload = "first\nsecond", "retained"));
-            assert!(bytes.0.lock().unwrap().is_empty());
-            span.record("value", 2);
-            tracing::debug!("ordinary debug");
-            tracing::warn!("ordinary warning");
+            events(|| {
+                pending.during(info_event);
+                let immediate = bytes.0.lock().unwrap().clone();
+                assert!(immediate.is_empty(), "premature INFO bytes: {immediate:?}");
+            });
         });
         let records = pending.seal().unwrap();
-        assert_eq!(records.len(), 1);
+        assert_eq!(records.len(), 1, "retained records: {records:?}");
         let text = String::from_utf8(records[0].clone()).unwrap();
         assert!(text.contains(" INFO owner{value=1}:"), "{text}");
-        assert!(!text.contains("value=2"));
-        assert!(text.contains("retained"));
-        assert!(text.contains("first"));
-        assert!(text.contains("second"));
+        assert!(!text.contains("value=2"), "{text}");
+        assert!(text.contains("retained"), "{text}");
+        assert!(text.contains("first"), "{text}");
+        assert!(text.contains("second"), "{text}");
         let before = bytes.0.lock().unwrap().clone();
         let before_text = String::from_utf8(before.clone()).unwrap();
-        assert!(before_text.contains("DEBUG owner{value=2}:"));
-        assert!(before_text.contains("ordinary warning"));
+        // Stock DefaultFields::add_fields appends each update, rather than
+        // replacing its earlier value. The retained INFO must still keep only
+        // the original fields; later DEBUG/WARN keep the appended update.
+        assert!(
+            before_text.contains("DEBUG owner{value=1 value=2}:"),
+            "{before_text}"
+        );
+        assert!(before_text.contains("ordinary warning"), "{before_text}");
+        // Independent emissions differ in their host timestamp only. Compare
+        // every remaining byte against stock, including both updated spans.
+        assert_eq!(bodies(&records[0]), expected[..1]);
+        assert_eq!(bodies(&before), expected[1..]);
         pending.check_sealed().unwrap();
         // Even inside another active collection, committed bytes bypass capture.
         let other = detcore::parallel_info::PendingInfo::new().unwrap();

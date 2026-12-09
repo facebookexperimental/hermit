@@ -4480,6 +4480,19 @@ impl GlobalState {
             }
             request => request,
         };
+        // Only the owned-file profile carries a scheduler-issued lifetime.
+        // Preserve the legacy deregistration's wire shape and debug records.
+        let (request, owned_task) = match request {
+            GlobalRequest::DeregisterOwnedTask(id, owner) => {
+                if !self.cfg.parallel_owned_files() {
+                    crate::scheduler::exit_on_scheduler_refusal(
+                        "logical-owned-file-deregistration-without-profile",
+                    );
+                }
+                (GlobalRequest::DeregisterThread(owner), Some(id))
+            }
+            request => (request, None),
+        };
         // An admitted restart code's entry in the unsupported-use summary
         // (`report_admitted_restart_code`). It comes from a backend hook with
         // no access to the guest, so its clock is zero and carries no time:
@@ -4899,6 +4912,13 @@ impl GlobalState {
                     "deregistration must belong to its sender"
                 );
                 assert_eq!(owner.mm, request_mm, "deregistration must retain its MmId");
+                if self.cfg.parallel_owned_files()
+                    && !sched.owned_file_task_matches(dtid, owned_task)
+                {
+                    // A delayed callback must not publish a clock or retire
+                    // a later registration that reused the numeric TID/MM.
+                    return (None, R::DeregisterThread(()));
+                }
                 // A vfork child torn down before its registration completed
                 // (it died before its first stop, or its registration was
                 // refused) never registers; the barrier of the vfork that
@@ -5022,7 +5042,7 @@ impl GlobalState {
             }
         }
         if let Some(deregistration) = tombstoned_deregistration {
-            self.recv_deregister_thread(from, deregistration, &guest_time)
+            self.recv_deregister_thread(from, deregistration, &guest_time, owned_task)
                 .await;
             return (None, R::DeregisterThread(()));
         }
@@ -5032,6 +5052,9 @@ impl GlobalState {
         // threads' own clock happens through shared memory.)
         #[allow(clippy::unit_arg)]
         let resp = match request {
+            GlobalRequest::DeregisterOwnedTask(..) => {
+                unreachable!("owned deregistration unwrapped before admission")
+            }
             GlobalRequest::ComputeRegionReady { .. }
             | GlobalRequest::ComputeRegionArrived { .. }
             | GlobalRequest::LogicalComputeReady { .. }
@@ -5799,7 +5822,21 @@ impl GlobalState {
                         let granted_offset =
                             sched.take_granted_replay_instruction_offset(dettid, first_slice);
                         sched.forget_replay_timeslice(&dettid);
-                        let response = R::StartNewThread(history, first_slice);
+                        let response = if self.cfg.parallel_owned_files() {
+                            if from.as_raw() != dettid.as_raw() {
+                                crate::scheduler::exit_on_scheduler_refusal(
+                                    "logical-owned-file-start-wrong-sender",
+                                );
+                            }
+                            let identity = sched
+                                .register_owned_file_task(dettid, detpid, request_mm)
+                                .unwrap_or_else(|error| {
+                                    crate::scheduler::exit_on_scheduler_refusal(&error)
+                                });
+                            R::StartOwnedTask(identity, history, first_slice)
+                        } else {
+                            R::StartNewThread(history, first_slice)
+                        };
                         let response = match granted_offset {
                             Some(offset) => {
                                 R::WithReplayInstructionOffset(offset, Box::new(response))
@@ -5822,7 +5859,7 @@ impl GlobalState {
                     .unwrap()
                     .remove(&deregistration.dettid);
                 R::DeregisterThread(
-                    self.recv_deregister_thread(from, deregistration, &guest_time)
+                    self.recv_deregister_thread(from, deregistration, &guest_time, owned_task)
                         .await,
                 )
             }
@@ -8130,9 +8167,15 @@ impl GlobalState {
         _from: Tid,
         mut deregistration: ThreadDeregistration,
         final_time: &DetTime,
+        owned_task: Option<crate::parallel_files::OwnedTaskId>,
     ) {
         // Keep the same scheduler -> pending-exec lock order as reconnect.
         let mut sched = self.sched.lock().unwrap();
+        if self.cfg.parallel_owned_files()
+            && !sched.owned_file_task_matches(deregistration.dettid, owned_task)
+        {
+            return;
+        }
         let ThreadDeregistration {
             dettid, detpid, mm, ..
         } = &deregistration;
@@ -8179,7 +8222,7 @@ impl GlobalState {
 
         // Invariant: will only be called when sequentialize-threads is on.
         assert!(self.cfg.sequentialize_threads);
-        self.account_deregistered_thread(&mut sched, deregistration, final_time);
+        self.account_deregistered_thread(&mut sched, deregistration, final_time, owned_task);
     }
 
     /// Consume final statistics and registration while holding admission closed.
@@ -8189,6 +8232,7 @@ impl GlobalState {
         sched: &mut Scheduler,
         deregistration: ThreadDeregistration,
         final_time: &DetTime,
+        owned_task: Option<crate::parallel_files::OwnedTaskId>,
     ) {
         let ThreadDeregistration {
             dettid,
@@ -8205,7 +8249,10 @@ impl GlobalState {
             passed_descriptors_out,
             wait_status,
         } = deregistration;
-        if !sched.rpc_incarnation_matches(dettid, mm) {
+        if !sched.rpc_incarnation_matches(dettid, mm)
+            || (self.cfg.parallel_owned_files()
+                && !sched.owned_file_task_matches(dettid, owned_task))
+        {
             debug!(
                 "[detcore, dtid {}] ignoring deregistration from retired exec incarnation {:?}",
                 dettid, mm,
@@ -8224,6 +8271,11 @@ impl GlobalState {
                 dettid
             );
             return;
+        }
+        if self.cfg.parallel_owned_files() {
+            sched
+                .retire_owned_file_task(dettid, owned_task)
+                .unwrap_or_else(|error| crate::scheduler::exit_on_scheduler_refusal(&error));
         }
         if let Some(runtime) = &mut sched.parallel_runtime {
             // The consuming owner's final accounted snapshot, after incarnation
@@ -9263,8 +9315,10 @@ pub enum SignalScope {
 /// with their settlement, grant, continuous-clock and timeslice payloads
 /// covered by the wire digest. 67 adds the region-bound ignored-child signal
 /// transport request, which never publishes a clock or ends compute.
-/// 67 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 67;
+/// 68 adds owned-file authority and native-completion messages, including
+/// scheduler-issued task identities at startup and consuming deregistration.
+/// 68 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 68;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10401,6 +10455,9 @@ pub enum GlobalRequest {
     },
     /// Clock-neutral ownership and native-completion protocol for the explicit file profile.
     OwnedFile(crate::parallel_owned::Request),
+    /// Actual consuming owner, with the identity issued by StartOwnedTask.
+    /// Appended so the feature-off deregistration and wire tags stay unchanged.
+    DeregisterOwnedTask(crate::parallel_files::OwnedTaskId, ThreadDeregistration),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10870,6 +10927,12 @@ pub enum GlobalResponse {
     LogicalDiscardChildSignal(Result<(), String>),
     /// Authenticated file authority; does not publish the shared clock.
     OwnedFile(Result<crate::parallel_owned::Response, String>),
+    /// Actual startup grant in the owned-file profile only. Appended last.
+    StartOwnedTask(
+        crate::parallel_files::OwnedTaskId,
+        Option<ThreadHistory>,
+        Option<LogicalTime>,
+    ),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -13064,6 +13127,16 @@ where
         )
         .await;
         let (start, first_slice_offset) = match resp.1 {
+            GlobalResponse::StartOwnedTask(identity, preempts, first_slice) => {
+                let state = guest.thread_state_mut();
+                if !cfg.parallel_owned_files() || state.parallel_owned_task.is_some() {
+                    crate::scheduler::exit_on_scheduler_refusal(
+                        "logical-owned-file-invalid-start-identity",
+                    );
+                }
+                state.parallel_owned_task = Some(identity);
+                ((preempts, first_slice), None)
+            }
             GlobalResponse::WithReplayInstructionOffset(offset, response) => match *response {
                 GlobalResponse::StartNewThread(preempts, first_slice) => {
                     ((preempts, first_slice), Some(offset))
@@ -13075,6 +13148,11 @@ where
             }
             _ => unreachable!(),
         };
+        if cfg.parallel_owned_files() && guest.thread_state().parallel_owned_task.is_none() {
+            crate::scheduler::exit_on_scheduler_refusal(
+                "logical-owned-file-start-without-identity",
+            );
+        }
         if let Some(offset) = first_slice_offset {
             guest.thread_state_mut().replay_instruction_offset = Some(offset);
         }
@@ -13145,7 +13223,7 @@ pub(crate) fn finish_thread_start<G, T>(
 /// `thread_start_request` unwraps after `send_and_update_time`.
 fn is_start_answer(response: &GlobalResponse) -> bool {
     match response {
-        GlobalResponse::StartNewThread(..) => true,
+        GlobalResponse::StartNewThread(..) | GlobalResponse::StartOwnedTask(..) => true,
         GlobalResponse::WithReplayInstructionOffset(_, answer) => {
             matches!(**answer, GlobalResponse::StartNewThread(..))
         }
@@ -13469,6 +13547,7 @@ pub(crate) async fn deregister_thread<R>(
     cfg: &Config,
     reverie: &R,
     thread: ThreadDeregistration,
+    owned_task: Option<crate::parallel_files::OwnedTaskId>,
 ) where
     // Note, this is called from a context where we DON'T have a full, operable `Guest`.
     R: GlobalRPC<GlobalState>,
@@ -13479,7 +13558,15 @@ pub(crate) async fn deregister_thread<R>(
         let resp = reverie
             .send_rpc((threads_time, mm, {
                 // The thread's last count; its slot is free for a later thread.
-                let request = counted_request(GlobalRequest::DeregisterThread(thread));
+                let request = if cfg.parallel_owned_files() {
+                    match owned_task {
+                        Some(id) => GlobalRequest::DeregisterOwnedTask(id, thread),
+                        None => GlobalRequest::DeregisterThread(thread),
+                    }
+                } else {
+                    GlobalRequest::DeregisterThread(thread)
+                };
+                let request = counted_request(request);
                 crate::detlog::release_forwarded_count();
                 request
             }))
@@ -18814,6 +18901,7 @@ mod tests {
                     wait_status: 0,
                 },
                 &DetTime::zero(),
+                None,
             );
             assert_eq!(
                 cleanup.complete_observed_locked(&mut sched, &current),
@@ -26065,6 +26153,7 @@ mod tests {
                     wait_status: 0,
                 },
                 &DetTime::zero(),
+                None,
             )
             .await;
         assert!(state.pending_exec_states.lock().unwrap().is_empty());
@@ -27656,6 +27745,7 @@ mod tests {
                     wait_status: 0,
                 },
                 &DetTime::zero(),
+                None,
             )
             .await;
         assert!(state.pending_exec_states.lock().unwrap().is_empty());
@@ -27689,6 +27779,7 @@ mod tests {
                     wait_status: 0,
                 },
                 &DetTime::zero(),
+                None,
             )
             .await;
         assert!(state.pending_exec_states.lock().unwrap().is_empty());

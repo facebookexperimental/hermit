@@ -491,6 +491,13 @@ mod tests {
         // effect callback and carries no clock publication. Measured by the
         // wire-definition control; all prior tuples remain unchanged.
         (67, "2933e5344c88902e", "878bf500cb907b38"),
+        // Records the owned-file request/response variants, omitted from the
+        // prototype's initial revision update, together with the appended
+        // StartOwnedTask/DeregisterOwnedTask incarnation messages. Domain 16
+        // binds their owned-file and local-effect payload definitions; the
+        // existing ThreadDeregistration layout is unchanged. Measured from
+        // the formatted source with the same text-digest algorithm.
+        (68, "375b671aad3c1451", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
@@ -623,15 +630,32 @@ mod tests {
     const DET_TIME_WIRE: [&str; 1] = ["pub struct DetTime {"];
     const TIMESLICE_STATS_WIRE: [&str; 1] = ["pub struct TimesliceStats {"];
 
+    /// The owned-file RPC and its new positional payload types. Existing model
+    /// identities such as MmId and OpenFileId are not recursively inventoried
+    /// here (dh-uxyyj); these items cover the new protocol's own layouts.
+    const OWNED_RPC_WIRE: [&str; 2] = ["pub enum Request {", "pub enum Response {"];
+    const OWNED_FILE_WIRE: [&str; 5] = [
+        "pub struct OwnedTaskId(",
+        "pub struct LeaseOwner {",
+        "pub struct DescriptorBinding {",
+        "pub struct FreshFileProof {",
+        "pub struct FileWriteTicket {",
+    ];
+    const OWNED_PROGRESS_WIRE: [&str; 2] = [
+        "pub struct LogicalLocalGrant {",
+        "pub struct LogicalLocalReady {",
+    ];
+
     /// The lines of code of the item `source` declares, unindented, on the
     /// line `header`: the attributes just above it (its derives and serde
     /// attributes decide its encoding), the header, and its body through
-    /// the closing brace without comments or blank lines.
+    /// the closing brace without comments or blank lines. A header ending in
+    /// `(` selects a single-line tuple declaration, including its field types.
     fn wire_item(source: &str, header: &str) -> Vec<String> {
         let lines: Vec<&str> = source.lines().collect();
         let at = lines
             .iter()
-            .position(|line| *line == header)
+            .position(|line| *line == header || (header.ends_with('(') && line.starts_with(header)))
             .unwrap_or_else(|| panic!("{header} is declared"));
         let attributes = lines[..at]
             .iter()
@@ -642,6 +666,10 @@ mod tests {
             .iter()
             .map(|line| (*line).to_owned())
             .collect();
+        if header.ends_with('(') {
+            assert!(lines[at].ends_with(';'), "{header} is a single-line tuple");
+            return code;
+        }
         code.extend(
             lines[at + 1..]
                 .iter()
@@ -671,6 +699,15 @@ mod tests {
         .join("\n")
     }
 
+    fn owned_file_wire(rpc: &str, files: &str, progress: &str) -> String {
+        [
+            wire_items(rpc, &OWNED_RPC_WIRE),
+            wire_items(files, &OWNED_FILE_WIRE),
+            wire_items(progress, &OWNED_PROGRESS_WIRE),
+        ]
+        .join("\n")
+    }
+
     /// A digest of the code of `GlobalRequest` and `GlobalResponse` in
     /// `source`, of the StoreExclusive payload's types in `payload`, of the
     /// scheduled event's wire items in `schedule`, of the trace reply's
@@ -682,7 +719,9 @@ mod tests {
     /// in procfs.rs (`PROCFS_FILE_WIRE`), and of the open file description
     /// the shared open-file model encodes, in fd.rs (`OPEN_FILE_MODEL_WIRE`),
     /// and of the logical computation replies and their clock/statistics
-    /// payloads (`LOGICAL_PROGRESS_WIRE`, `DET_TIME_WIRE`, `TIMESLICE_STATS_WIRE`):
+    /// payloads (`LOGICAL_PROGRESS_WIRE`, `DET_TIME_WIRE`, `TIMESLICE_STATS_WIRE`),
+    /// and the owned-file protocol (`OWNED_RPC_WIRE`, `OWNED_FILE_WIRE`,
+    /// `OWNED_PROGRESS_WIRE`):
     /// their variants, fields, payload types, order and attributes, not their
     /// documentation.
     fn definition_digest(
@@ -698,19 +737,30 @@ mod tests {
             detcore_model::TIME_RS_SOURCE,
             detcore_model::SUMMARY_RS_SOURCE,
         );
-        definition_digest_with_logical_wire(
-            source, payload, schedule, replayer, host_input, task_stat, &logical,
+        let owned = owned_file_wire(
+            include_str!("parallel_owned.rs"),
+            include_str!("parallel_files.rs"),
+            include_str!("scheduler/logical_progress.rs"),
+        );
+        definition_digest_with_parallel_wire(
+            source,
+            payload,
+            schedule,
+            replayer,
+            host_input,
+            task_stat,
+            (&logical, &owned),
         )
     }
 
-    fn definition_digest_with_logical_wire(
+    fn definition_digest_with_parallel_wire(
         source: &str,
         payload: &str,
         schedule: &str,
         replayer: &str,
         host_input: &str,
         task_stat: &str,
-        logical: &str,
+        parallel: (&str, &str),
     ) -> String {
         let request = definition(source, "pub enum GlobalRequest {").join("\n");
         let response = definition(source, "pub enum GlobalResponse {").join("\n");
@@ -749,7 +799,8 @@ mod tests {
             (12, procfs_locks.as_bytes()),
             (13, procfs_file.as_bytes()),
             (14, open_file_model.as_bytes()),
-            (15, logical.as_bytes()),
+            (15, parallel.0.as_bytes()),
+            (16, parallel.1.as_bytes()),
         ])
     }
 
@@ -1255,10 +1306,21 @@ mod tests {
             detcore_model::TIME_RS_SOURCE,
             detcore_model::SUMMARY_RS_SOURCE,
         ];
+        let owned = owned_file_wire(
+            include_str!("parallel_owned.rs"),
+            include_str!("parallel_files.rs"),
+            inputs[0],
+        );
         let digest = |inputs: [&str; 3]| {
             let logical = logical_progress_wire(inputs[0], inputs[1], inputs[2]);
-            definition_digest_with_logical_wire(
-                source, payload, schedule, replayer, host_input, task_stat, &logical,
+            definition_digest_with_parallel_wire(
+                source,
+                payload,
+                schedule,
+                replayer,
+                host_input,
+                task_stat,
+                (&logical, &owned),
             )
         };
         let original = digest(inputs);
@@ -1294,6 +1356,80 @@ mod tests {
                 "{header} docs are not wire fields"
             );
         }
+    }
+
+    #[test]
+    fn owned_file_payload_fields_change_the_global_rpc_digest() {
+        let source = include_str!("tool_global.rs");
+        let payload = include_str!("store_exclusive.rs");
+        let schedule = detcore_model::SCHEDULE_RS_SOURCE;
+        let replayer = include_str!("scheduler/replayer.rs");
+        let host_input = detcore_model::HOST_INPUT_RS_SOURCE;
+        let task_stat = include_str!("procfs/task_stat.rs");
+        let inputs = [
+            include_str!("parallel_owned.rs"),
+            include_str!("parallel_files.rs"),
+            include_str!("scheduler/logical_progress.rs"),
+        ];
+        let logical = logical_progress_wire(
+            inputs[2],
+            detcore_model::TIME_RS_SOURCE,
+            detcore_model::SUMMARY_RS_SOURCE,
+        );
+        let digest = |inputs: [&str; 3]| {
+            let owned = owned_file_wire(inputs[0], inputs[1], inputs[2]);
+            definition_digest_with_parallel_wire(
+                source,
+                payload,
+                schedule,
+                replayer,
+                host_input,
+                task_stat,
+                (&logical, &owned),
+            )
+        };
+        let original = digest(inputs);
+        assert_eq!(
+            original,
+            definition_digest(source, payload, schedule, replayer, host_input, task_stat),
+            "the production digest uses these owned-file payload sources"
+        );
+        for (index, headers) in [
+            (0, OWNED_RPC_WIRE.as_slice()),
+            (1, OWNED_FILE_WIRE.as_slice()),
+            (2, OWNED_PROGRESS_WIRE.as_slice()),
+        ] {
+            for header in headers {
+                let added = if header.ends_with('(') {
+                    inputs[index].replacen(header, &format!("{header}u32, "), 1)
+                } else {
+                    inputs[index].replacen(header, &format!("{header}\n    added: u32,"), 1)
+                };
+                assert_ne!(added, inputs[index], "{header} mutation is exercised");
+                let mut changed = inputs;
+                changed[index] = &added;
+                assert_ne!(digest(changed), original, "{header} fields are covered");
+
+                // Insert documentation above attributes, preserving their
+                // adjacency to the declaration and therefore their encoding.
+                let first_attribute = inputs[index][..inputs[index].find(header).unwrap()]
+                    .rfind("\n\n")
+                    .map_or(0, |at| at + 2);
+                let mut documented = inputs[index].to_owned();
+                documented.insert_str(first_attribute, "/// Documentation only.\n");
+                changed[index] = &documented;
+                assert_eq!(digest(changed), original, "{header} docs are not fields");
+            }
+        }
+        let retyped = inputs[1].replacen(
+            "pub struct OwnedTaskId(u64);",
+            "pub struct OwnedTaskId(u32);",
+            1,
+        );
+        assert_ne!(retyped, inputs[1], "the tuple field mutation is exercised");
+        let mut changed = inputs;
+        changed[1] = &retyped;
+        assert_ne!(digest(changed), original, "tuple field types are covered");
     }
 
     /// The published fingerprint is the configuration's extended with the
