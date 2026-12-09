@@ -30787,13 +30787,25 @@ fn run_ptrace_container_runtime_calls_read_as_determinized() {
 /// each, from the kernel (from Detcore's own capability check for UTS), as
 /// Linux gives an unprivileged caller, by every call; and in a user namespace
 /// of the launcher's own each is made. Natively an unprivileged caller makes
-/// only the user namespace.
+/// only the user namespace. The unprivileged launcher's answers need a
+/// launcher the kernel refuses: one that can make a PID namespace natively
+/// (the pinned validation root runs tests as root) skips them by name.
 #[test]
 fn run_no_namespace_clone_and_unshare_agree_on_every_namespace_kind() {
     let _guard = hermit_run_guard();
     let guest = futex_c_guest(&NAMESPACE_KIND_CALLS_GUEST, "namespace_kind_calls")
         .to_str()
         .expect("guest path should be UTF-8");
+    // What the kernel answers this launcher, natively.
+    let native = Command::new(guest)
+        .args(["unshare", "pid"])
+        .output()
+        .expect("run the namespace guest natively");
+    let unprivileged = match stdout(&native).as_str() {
+        "unshare pid: Operation not permitted\n" => true,
+        "unshare pid: ok\n" => false,
+        other => panic!("natively: {other:?}\n{}", stderr(&native)),
+    };
     let kinds = [
         ("user", "CLONE_NEWUSER", true),
         ("mnt", "CLONE_NEWNS", true),
@@ -30859,7 +30871,7 @@ fn run_no_namespace_clone_and_unshare_agree_on_every_namespace_kind() {
                     text.contains(&reason),
                     "{args:?}: no named refusal:\n{text}"
                 );
-            } else {
+            } else if unprivileged {
                 assert_success(&output, &args);
                 assert_eq!(stdout(&output), eperm, "{args:?}:\n{text}");
                 assert!(
@@ -30868,6 +30880,13 @@ fn run_no_namespace_clone_and_unshare_agree_on_every_namespace_kind() {
                 );
             }
         }
+    }
+    if !unprivileged {
+        record_test_skip(
+            "run_no_namespace_clone_and_unshare_agree_on_every_namespace_kind",
+            "this launcher makes a PID namespace natively (unshare pid: ok), so the EPERM an \
+             unprivileged launcher's guest gets cannot be shown; the refused kinds were checked",
+        );
     }
     // In a user namespace of the launcher's own the admitted kinds are made.
     // (A clone with CLONE_NEWUTS while Detcore chooses the task IDs, as it
