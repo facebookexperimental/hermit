@@ -305,31 +305,6 @@ pub enum MountOp {
 }
 
 impl MountOp {
-    // AUTONOMOUS-BOT-IMPLEMENTED
-    // TODO-HUMAN-REVIEW(nested-containers-C): only a new superblock gets a
-    // fresh device.
-    /// Whether the call makes a new superblock: a `mount(2)` of a new file
-    /// system of a type whose superblock Linux never shares between mounts
-    /// (`get_tree_nodev`: tmpfs, mm/shmem.c; proc, fs/proc/root.c; devpts,
-    /// fs/devpts/inode.c; overlay, fs/overlayfs/super.c). A bind, a move, a
-    /// remount, a propagation change and a namespace's copies make none, and
-    /// neither, as far as Detcore can tell, does a mount of sysfs, mqueue or
-    /// cgroup2, whose superblock the kernel keeps per namespace and shares
-    /// (`get_tree_keyed`), so the files a guest already saw on it keep their
-    /// numbers.
-    pub(crate) fn makes_new_superblock(&self) -> bool {
-        const NEVER_SHARED: &[&[u8]] = &[b"tmpfs", b"proc", b"devpts", b"overlay"];
-        const NO_NEW_MOUNT: u64 = libc::MS_BIND
-            | libc::MS_MOVE
-            | libc::MS_REMOUNT
-            | libc::MS_SHARED
-            | libc::MS_PRIVATE
-            | libc::MS_SLAVE
-            | libc::MS_UNBINDABLE;
-        matches!(self, Self::Mount { fstype: Some(fstype), flags, .. }
-            if flags & NO_NEW_MOUNT == 0 && NEVER_SHARED.contains(&fstype.as_slice()))
-    }
-
     /// The call's name, for refusal lines and log events.
     pub fn call_name(&self) -> &'static str {
         match self {
@@ -823,9 +798,9 @@ pub(crate) trait DeviceNumbering {
     fn number(&mut self, raw: u64) -> u64;
     /// The next presented device, for a superblock the guest just created
     /// whose raw device is `raw` (Linux reuses anonymous device numbers):
-    /// only a new one (`MountOp::makes_new_superblock`), never an existing
-    /// superblock the guest is shown for the first time, whose files keep
-    /// their numbers.
+    /// only one the model says the call created (`nsm::Committed`'s
+    /// `new_superblocks`), never an existing superblock the guest is shown
+    /// for the first time, whose files keep their numbers.
     fn fresh(&mut self, raw: u64) -> u64;
 }
 
@@ -1407,6 +1382,7 @@ impl GuestMountState {
                 now,
                 numbering,
                 devices,
+                view,
                 presentation,
             ),
             MountRpc::Render { task, mounts } => match self.render(task, mounts) {
@@ -3174,6 +3150,7 @@ impl GuestMountState {
         now: (i64, i32),
         numbering: &mut dyn MountNumbering,
         devices: &mut dyn DeviceNumbering,
+        view: &StaticView,
         presentation: &DetPresentation,
     ) -> MountReply {
         let diverged = |detail: String| MountReply::Diverged { detail };
@@ -3342,7 +3319,6 @@ impl GuestMountState {
             };
         drop(ids);
         self.overlays_attached_before = overlays_attached_before;
-        let new_superblock = op.makes_new_superblock();
         let by_unique: BTreeMap<u64, &KernelMount> = outcome
             .table
             .mounts
@@ -3429,18 +3405,26 @@ impl GuestMountState {
                 if let Some(number) = numbering.fresh(u64::from(row.classic_id)) {
                     self.presented.insert(*created, number);
                 }
-                // A superblock the guest is shown for the first time: a new
-                // one the call made gets a fresh device (and the run forgets
-                // what it knew of the raw device, `DeviceNumbering::fresh`);
-                // an existing one, which a keyed type's mount or a copy
-                // shows, keeps the number its files already have.
+                // AUTONOMOUS-BOT-IMPLEMENTED
+                // TODO-HUMAN-REVIEW(nested-containers-C): fresh unless the
+                // model proves the superblock existing.
+                // A superblock the guest is shown for the first time: one the
+                // model says the call created (`new_superblocks`: a new
+                // filesystem's, the kernel reusing none) gets a fresh device,
+                // and the run forgets what it knew of the raw device
+                // (`DeviceNumbering::fresh`), since Linux hands a new
+                // superblock the lowest free anonymous device; one the model
+                // proves existing (a bind's or a copy's source, a keyed
+                // type's reused superblock) keeps the number its files
+                // already have, through the seed's proven device rewrites.
                 if let std::collections::btree_map::Entry::Vacant(slot) =
                     self.presented_dev.entry(sb)
                 {
-                    let dev = if new_superblock {
-                        devices.fresh(row.raw_device())
+                    let raw = row.raw_device();
+                    let dev = if committed.new_superblocks.contains(&sb) {
+                        devices.fresh(raw)
                     } else {
-                        devices.number(row.raw_device())
+                        devices.number(view.device_rewrites.get(&raw).copied().unwrap_or(raw))
                     };
                     slot.insert((libc::major(dev), libc::minor(dev)));
                 }
@@ -4098,11 +4082,16 @@ mod tests {
         }
     }
 
-    /// Only a new superblock gets a fresh device: a guest's cgroup2 and
-    /// mqueue mounts, which land on host superblocks the guest is never
-    /// shown, keep the numbers their raw devices have (Linux keeps those
-    /// files' identities), while a tmpfs, a new superblock, is numbered
-    /// afresh.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-C)
+    /// Only a superblock the model says the call created gets a fresh
+    /// device: a guest's cgroup2 and mqueue mounts, which land on host
+    /// superblocks the guest is never shown (the kernel reuses keyed ones),
+    /// keep the numbers their raw devices have, through the seed's proven
+    /// device rewrites (Linux keeps those files' identities), while a tmpfs
+    /// and a keyed type's new superblock (sysfs in a network namespace of the
+    /// guest's own, mqueue in a new IPC namespace) are numbered afresh, as
+    /// Linux hands each the lowest free anonymous device.
     #[test]
     fn only_a_new_superblock_gets_a_fresh_device() {
         let keyed = |mut m: KernelMount, fs_type: &str| {
@@ -4114,7 +4103,11 @@ mod tests {
             keyed(km(101, 100, 11, "/sys/fs/cgroup", 2), "cgroup2"),
             keyed(km(102, 100, 12, "/dev/mqueue", 3), "mqueue"),
         ];
-        let view = shown_view(&[10]);
+        let raw = |minor| km(0, 0, 0, "/", minor).raw_device();
+        let mut view = shown_view(&[10]);
+        // The cgroup2 superblock's stat device differs from its mountinfo
+        // device, as the seed proved.
+        view.device_rewrites.insert(raw(2), raw(42));
         let presentation = DetPresentation { memory: 1 << 30 };
         let task = DetTid::from_raw(3);
         let mut state = GuestMountState::default();
@@ -4141,6 +4134,8 @@ mod tests {
             (103, 13, "/cg", "cgroup2", 2),
             (104, 14, "/mq", "mqueue", 3),
             (105, 15, "/t", "tmpfs", 9),
+            (106, 16, "/s", "sysfs", 20),
+            (107, 17, "/mq2", "mqueue", 21),
         ] {
             state.handle(
                 task,
@@ -4190,10 +4185,15 @@ mod tests {
                 "{target}: {reply:?}"
             );
         }
-        let raw = |minor| km(0, 0, 0, "/", minor).raw_device();
         assert_eq!(
             devices.0,
-            vec![("number", raw(2)), ("number", raw(3)), ("fresh", raw(9))]
+            vec![
+                ("number", raw(42)),
+                ("number", raw(3)),
+                ("fresh", raw(9)),
+                ("fresh", raw(20)),
+                ("fresh", raw(21)),
+            ]
         );
     }
 

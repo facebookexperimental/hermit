@@ -3703,6 +3703,12 @@
       "why": "tests/c/stdio_lseek_identity.c is owned by hermit-cli/tests/cli.rs and hermit-cli/tests/run_evidence.rs: The dedicated suites compile the guest and control inherited output descriptors to assert unseekable standard-stream identity and its recorded execution evidence."
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/superblock_device_identity.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/superblock_device_identity.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_new_keyed_superblock_takes_a_fresh_device compiles this guest and, in a network namespace of the guest's own, requires that a kept descriptor keeps its identity through a second sysfs mount that reuses the superblock (native output under unshare -Urpf --mount-proc, and bitwise parity on ptrace), and that a new sysfs superblock mounted after an unmounted tmpfs never shares the tmpfs root's identity under Hermit (a fresh device). It remains a guest fixture because a generic manifest cannot assert these outputs."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/symlink_ops.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
