@@ -486,8 +486,10 @@ or a retained-poll backend test alone do not establish this runtime capability.
 
 The additional experimental policy `logical-owned-files` uses the same compute
 controller but admits bounded native writes under retained, exclusive file
-leases. It is restricted to single-threaded, childless writers that themselves
-created a regular file with `O_CREAT|O_EXCL|O_WRONLY`. The actual successful open,
+leases. It is restricted to single-threaded, childless creators that themselves
+created a regular file with `O_CREAT|O_EXCL` and one of `O_RDONLY`, `O_WRONLY`,
+or `O_RDWR`. Freshness does not depend on access mode: even a read-only open
+can create a new, empty file. The actual successful open,
 fresh fstat, descriptor incarnation, file table, open-file description and
 device/inode identity establish each lease. The dispatch table is intended to
 refuse other observers and alias-producing operations before their effects
@@ -496,6 +498,21 @@ that this table lacked direct row/negative-guest coverage; its observer/alias
 fence claim is not yet supported by those tests.
 Creation, close, exit and successful parent join remain ordered. This is a
 prototype for independent files, not general filesystem concurrency.
+
+The access-mode extension does not grant creator reads. While its lease is
+outstanding, creator `read`, `pread64`, and file-backed `mmap` each refuse before
+their effect with `logical-owned-file-observer-alias-or-ungranted-effect` (inside
+the `logical-frontier-effect-unsupported` error naming the syscall). They do not
+fall through to the ordinary input path, even for an empty read-only file.
+Read-own-writes support is deferred in
+[dh-mtp0ke](https://github.com/rrnewton/dev-hermit-beads/blob/main/issues/dh-mtp0ke.md).
+This includes authenticating the creator and object across awaits and settling
+prior writes through Ready before an observation; no such support is claimed here.
+Access mode 3, `O_TMPFILE`, and creation without `O_EXCL` remain refused. In
+particular, `O_TMPFILE|O_EXCL` has unnamed-file/linking semantics, not the named
+exclusive-create proof used here. Other flag exclusions remain unchanged.
+If the named path already exists, the actual ordered open returns Linux's
+`EEXIST`; a failed open produces no creation proof or lease and changes no bytes.
 
 Before a fresh create can change the namespace, the scheduler checks the live
 task incarnation, exclusive effect custody, private MM, single-threaded process,
@@ -616,6 +633,10 @@ two 4096-byte writes per child, then all 16384 bytes and EOF after joins.
 It does not inspect mtime while a lease is held; that integration check remains
 open. Runtime qualification is separate from compiling this experimental
 policy.
+`tests/c/parallel_owned_fresh_create.c` adds all three exclusive-create access
+modes, writes through both writable modes, existing-path `EEXIST` controls,
+and separate unsupported creator-read/pread/mmap and nonexclusive-create cases.
+Its parent checks metadata, all bytes, and EOF only after each child joins.
 
 The opt-in `--experimental-parallel-policy=logical-frontiers` implementation
 uses the existing process-parallelism controller and leaves `precise` as the

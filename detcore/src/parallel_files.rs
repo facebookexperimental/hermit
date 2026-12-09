@@ -226,7 +226,7 @@ impl DescriptorBinding {
         if kind != FdType::Regular
             || stat.mode & libc::S_IFMT != libc::S_IFREG
             || stat.nlink != 1
-            || flags & libc::O_ACCMODE != libc::O_WRONLY
+            || !supported_access_mode(flags)
             || flags & (libc::O_APPEND | libc::O_NONBLOCK | libc::O_DIRECT) != 0
         {
             return Err(OwnedFileError::NotFreshRegular);
@@ -261,10 +261,22 @@ impl FreshFileProof {
     }
 }
 
+fn supported_access_mode(flags: i32) -> bool {
+    matches!(
+        flags & libc::O_ACCMODE,
+        libc::O_RDONLY | libc::O_WRONLY | libc::O_RDWR
+    )
+}
+
+/// Exclusive creation proves freshness independently of descriptor access mode.
+/// This does not grant reads or mappings of the new file. O_TMPFILE has different
+/// O_EXCL semantics and remains outside this named-file creation profile.
 pub(crate) fn fresh_create_flags(flags: i32) -> bool {
-    let required = libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY;
-    let optional = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_LARGEFILE;
-    flags & required == required && flags & !(required | optional) == 0
+    let required = libc::O_CREAT | libc::O_EXCL;
+    let optional = libc::O_ACCMODE | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_LARGEFILE;
+    supported_access_mode(flags)
+        && flags & required == required
+        && flags & !(required | optional) == 0
 }
 
 fn check_created_stat(binding: DescriptorBinding, stat: DetStat) -> Result<(), OwnedFileError> {
@@ -1075,6 +1087,43 @@ mod tests {
         registry.exit(b_binding.owner).unwrap();
         registry.join(parent(), b_binding.owner.process).unwrap();
         registry.guard_observer().unwrap();
+    }
+
+    #[test]
+    fn fresh_exclusive_creation_accepts_read_only_access() {
+        assert!(fresh_create_flags(
+            libc::O_RDONLY | libc::O_CREAT | libc::O_EXCL
+        ));
+    }
+
+    #[test]
+    fn fresh_exclusive_creation_accepts_write_only_access() {
+        assert!(fresh_create_flags(
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL
+        ));
+    }
+
+    #[test]
+    fn fresh_exclusive_creation_accepts_read_write_access() {
+        assert!(fresh_create_flags(
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL
+        ));
+    }
+
+    #[test]
+    fn every_access_mode_requires_named_exclusive_creation() {
+        for mode in [libc::O_RDONLY, libc::O_WRONLY, libc::O_RDWR] {
+            assert!(!fresh_create_flags(mode | libc::O_CREAT));
+            assert!(!fresh_create_flags(mode | libc::O_EXCL));
+            assert!(!fresh_create_flags(mode | libc::O_TMPFILE));
+            assert!(!fresh_create_flags(mode | libc::O_TMPFILE | libc::O_EXCL));
+            assert!(!fresh_create_flags(
+                mode | libc::O_TMPFILE | libc::O_CREAT | libc::O_EXCL
+            ));
+        }
+        assert!(!fresh_create_flags(
+            libc::O_ACCMODE | libc::O_CREAT | libc::O_EXCL
+        ));
     }
 
     #[test]

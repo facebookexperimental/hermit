@@ -589,6 +589,84 @@ mod tests {
         assert_owned_refused(Sysno::openat, &nonexclusive, owned_access(false));
     }
 
+    fn assert_exclusive_create_mode_requires_eligibility(mode: i32) {
+        for extra in [0, libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_LARGEFILE] {
+            let flags = libc::O_CREAT | libc::O_EXCL | mode | extra;
+            let args = effect_args([libc::AT_FDCWD as usize, 0x1234, flags as usize, 0o600, 0, 0]);
+            for outstanding in [false, true] {
+                assert_eq!(
+                    classify_owned_effect(Sysno::openat, &args, owned_access(outstanding)),
+                    OwnedEffect::RequireFreshCreateEligibility,
+                    "exclusive create access mode {mode}, flags {flags:#x}, outstanding {outstanding}"
+                );
+            }
+            let nonexclusive = SyscallArgs {
+                arg2: (flags & !libc::O_EXCL) as usize,
+                ..args
+            };
+            assert_owned_refused(Sysno::openat, &nonexclusive, owned_access(false));
+        }
+    }
+
+    #[test]
+    fn owned_readonly_exclusive_create_requires_runtime_eligibility_before_effect() {
+        assert_exclusive_create_mode_requires_eligibility(libc::O_RDONLY);
+    }
+
+    #[test]
+    fn owned_readwrite_exclusive_create_requires_runtime_eligibility_before_effect() {
+        assert_exclusive_create_mode_requires_eligibility(libc::O_RDWR);
+    }
+
+    #[test]
+    fn owned_exclusive_create_refuses_invalid_access_mode() {
+        let flags = libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_RDWR;
+        let args = effect_args([libc::AT_FDCWD as usize, 0x1234, flags as usize, 0o600, 0, 0]);
+        for outstanding in [false, true] {
+            assert_owned_refused(Sysno::openat, &args, owned_access(outstanding));
+        }
+    }
+
+    #[test]
+    fn owned_fresh_file_read_refuses_before_input_proof() {
+        let (_, state) = profile_state();
+        let args = effect_args([10, 0x1234, 32, 0, 0, 0]);
+        assert_owned_refused(
+            Sysno::read,
+            &args,
+            OwnedAccess::from_state(&state, 10, true, true, true),
+        );
+    }
+
+    #[test]
+    fn owned_fresh_file_pread_refuses_before_input_proof() {
+        let (_, state) = profile_state();
+        let args = effect_args([10, 0x1234, 32, 0, 0, 0]);
+        assert_owned_refused(
+            Sysno::pread64,
+            &args,
+            OwnedAccess::from_state(&state, 10, true, true, true),
+        );
+    }
+
+    #[test]
+    fn owned_fresh_file_mmap_refuses_before_input_proof() {
+        let (_, state) = profile_state();
+        let args = effect_args([
+            0,
+            4096,
+            libc::PROT_READ as usize,
+            libc::MAP_PRIVATE as usize,
+            10,
+            0,
+        ]);
+        assert_owned_refused(
+            Sysno::mmap,
+            &args,
+            OwnedAccess::from_state(&state, 10, true, true, true),
+        );
+    }
+
     #[test]
     fn owned_reads_require_actual_input_proof_except_guest_held_pipe() {
         let args = effect_args([10, 0x1234, 32, 0, 0, 0]);
