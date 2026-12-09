@@ -9696,8 +9696,10 @@ pub enum SignalScope {
 /// each PID namespace (`Guest::namespace_pids`). 87 adds
 /// `EnterPidNamespaceForChildren`, the record of a setns into a PID namespace,
 /// and `ProcessNamespaceLinks`, the namespaces a setns through a pidfd enters.
-/// 87 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 87;
+/// 88 adds `ProcfsFile::owner_process`, the process a `limits` or
+/// `oom_score_adj` file's open bound it to, and retypes `ProcfsKind::Limits`
+/// and `ProcfsKind::Oom`. 88 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 88;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a

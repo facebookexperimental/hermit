@@ -627,6 +627,14 @@ mod tests {
         // through a pidfd enters. A build at 86 and this one refuse each
         // other. after(86); digest computed at this head.
         (87, "86c2f2896a1023b8", "5281b09240644c36"),
+        // 88: `ProcfsFile::owner_process`, the process a `limits` or
+        // `oom_score_adj` file's spelling named at its open, which every
+        // message carrying a `ProcfsFile` now holds; and, which the digest
+        // cannot see, `ProcfsKind::Limits(bool)` becomes `Limits` and
+        // `ProcfsKind::Oom(OomFile, bool)` becomes `Oom(OomFile)`. A build at
+        // 87 and this one refuse each other. after(87); digest computed at
+        // this head.
+        (88, "4eed98e367c4c4cf", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

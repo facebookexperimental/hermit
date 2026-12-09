@@ -22,8 +22,10 @@
 //!   (#n1118): lowering below the minimum (or, through `oom_adj`, below the
 //!   current value) needs `CAP_SYS_RESOURCE` in the initial user namespace,
 //!   a writer with it also sets the minimum, and the value reaches every
-//!   other process that shares the writer's address space, unless the
-//!   writer or that process is a `vfork` child that has not yet exec'd;
+//!   other process that shares the target's address space, unless the
+//!   target or that process is a `vfork` child that has not yet exec'd; the
+//!   target is the process the file's spelling named at its open, the
+//!   writer's own or another's;
 //! - a read formats the value at that read (`oom_score_adj_read`,
 //!   `oom_adj_read`, #n1254 and #n1096).
 //!
@@ -70,6 +72,17 @@ pub(crate) enum OomFile {
     Adj,
     /// `oom_score`, computed from host memory: refused by name.
     Score,
+}
+
+impl OomFile {
+    /// The file's name in a task directory.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            OomFile::ScoreAdj => "oom_score_adj",
+            OomFile::Adj => "oom_adj",
+            OomFile::Score => "oom_score",
+        }
+    }
 }
 
 /// One process's value and minimum (`signal_struct::oom_score_adj`,
@@ -140,23 +153,26 @@ impl OomRecord {
         }
     }
 
-    /// The process's value, or 0 for one the record does not know.
-    pub(crate) fn value(&self, pid: DetPid) -> i16 {
-        self.lock().get(&pid).map_or(0, |state| state.adj)
+    /// The process's value; `None` for one the record does not know.
+    pub(crate) fn value(&self, pid: DetPid) -> Option<i16> {
+        self.lock().get(&pid).map(|state| state.adj)
     }
 
-    /// `__set_oom_adj` (fs/proc/base.c #n1118) for a write by process
-    /// `writer` to its own file, whose writer has `CAP_SYS_RESOURCE` in the
-    /// initial user namespace (`capable`) or not.
+    /// `__set_oom_adj` (fs/proc/base.c #n1118) for a write to process
+    /// `target`'s file, the writer's own or another's, by a writer with
+    /// `CAP_SYS_RESOURCE` in the initial user namespace (`capable`) or not:
+    /// the minimum and the current value compared are the target's, and the
+    /// capability is the writer's (`capable()`, `has_capability_noaudit(current,
+    /// ...)`). `ESRCH` for a target the record does not know.
     pub(crate) fn set(
         &self,
-        writer: DetPid,
+        target: DetPid,
         value: i32,
         legacy: bool,
         capable: bool,
     ) -> Result<(), Errno> {
         let mut processes = self.lock();
-        let state = *processes.get(&writer).ok_or(Errno::ESRCH)?;
+        let state = *processes.get(&target).ok_or(Errno::ESRCH)?;
         let lowers = if legacy {
             value < i32::from(state.adj)
         } else {
@@ -168,8 +184,8 @@ impl OomRecord {
         }
         let value = value as i16;
         let sets_min = !legacy && capable;
-        // Every other process sharing the writer's address space, unless the
-        // writer or it is a vfork child (`!task->vfork_done`,
+        // Every other process sharing the target's address space, unless the
+        // target or it is a vfork child (`!task->vfork_done`,
         // `!p->vfork_done && process_shares_mm(p, mm)`).
         let sharers: Vec<DetPid> = if state.vfork_child {
             Vec::new()
@@ -177,12 +193,12 @@ impl OomRecord {
             processes
                 .iter()
                 .filter(|(pid, other)| {
-                    **pid != writer && other.mm == state.mm && !other.vfork_child
+                    **pid != target && other.mm == state.mm && !other.vfork_child
                 })
                 .map(|(pid, _)| *pid)
                 .collect()
         };
-        for pid in std::iter::once(writer).chain(sharers) {
+        for pid in std::iter::once(target).chain(sharers) {
             let process = processes.get_mut(&pid).expect("listed above");
             process.adj = value;
             if sets_min {
@@ -351,7 +367,7 @@ mod tests {
         // Raising needs nothing; lowering below the minimum needs the
         // capability, which also moves the minimum.
         record.set(parent, 300, false, false).unwrap();
-        assert_eq!(record.value(parent), 300);
+        assert_eq!(record.value(parent), Some(300));
         assert_eq!(record.set(parent, -1, false, false), Err(Errno::EACCES));
         record.set(parent, 100, false, false).unwrap();
         record.set(parent, -500, false, true).unwrap();
@@ -367,16 +383,22 @@ mod tests {
         record.inherit(parent, child, mm(11), false);
         record.inherit(parent, vforked, mm(10), true);
         record.inherit(parent, other, mm(10), false);
-        assert_eq!(record.value(child), -500);
+        assert_eq!(record.value(child), Some(-500));
         record.set(parent, 50, false, false).unwrap();
-        assert_eq!(record.value(other), 50);
-        assert_eq!(record.value(vforked), -500);
-        assert_eq!(record.value(child), -500);
+        assert_eq!(record.value(other), Some(50));
+        assert_eq!(record.value(vforked), Some(-500));
+        assert_eq!(record.value(child), Some(-500));
         record.set(vforked, 70, false, false).unwrap();
-        assert_eq!((record.value(vforked), record.value(parent)), (70, 50));
+        assert_eq!(
+            (record.value(vforked), record.value(parent)),
+            (Some(70), Some(50))
+        );
         // After its exec it no longer shares, and keeps its value.
         record.at_exec(vforked, mm(12));
         record.set(parent, 60, false, false).unwrap();
-        assert_eq!((record.value(vforked), record.value(other)), (70, 60));
+        assert_eq!(
+            (record.value(vforked), record.value(other)),
+            (Some(70), Some(60))
+        );
     }
 }

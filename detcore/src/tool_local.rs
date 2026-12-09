@@ -6300,6 +6300,24 @@ impl LiveTasks {
         self.exited.contains(&tid)
     }
 
+    /// The process of task `tid`, while the record holds it (from its
+    /// clone's return until its process is reaped); `None` for a task it
+    /// does not hold, and for every task where which are live is unknown.
+    pub(crate) fn process_of(&self, tid: DetTid) -> Option<DetPid> {
+        if self.unknown {
+            return None;
+        }
+        self.tasks.get(&tid).copied()
+    }
+
+    /// Whether process `pid` is gone: the record holds none of its tasks,
+    /// as after the wait that reaps it (Linux's `get_proc_task` then finds no
+    /// task for its procfs files, `ESRCH`). `false` where which tasks are
+    /// live is unknown.
+    pub(crate) fn process_is_gone(&self, pid: DetPid) -> bool {
+        !self.unknown && !self.tasks.values().any(|process| *process == pid)
+    }
+
     /// `creator` enters a clone, before the child can exist.
     pub(crate) fn begin_clone(&mut self, creator: DetTid) {
         *self.creating.entry(creator).or_default() += 1;

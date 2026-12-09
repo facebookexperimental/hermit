@@ -177,6 +177,34 @@ fn classify_timer_slack_binding(
     Ok(())
 }
 
+/// The named reason a process's `limits` or `oom_score_adj` file (`name`),
+/// opened as `spelling`, shows or takes no value, with the rule it broke:
+/// `owner` is the process its open bound it to
+/// (`Detcore::procfs_owner_process`), and `own` the caller's process.
+fn procfs_owner_refusal(
+    name: &str,
+    spelling: &str,
+    owner: Option<crate::types::DetPid>,
+    own: crate::types::DetPid,
+    rule: &str,
+) -> String {
+    match owner {
+        None => format!(
+            "/proc/<pid>/{name} opened as {spelling}: at its open the spelling named no process \
+             the run holds (the rule: self, thread-self, or the number of a task of the run in \
+             the guest's PID namespace, with task/<tid> below it; a nested PID namespace's \
+             numbers are its own), so Detcore cannot tell whose file it is"
+        ),
+        Some(owner) if owner != own => format!(
+            "/proc/<pid>/{name} opened as {spelling} names process {owner}, not the caller's own \
+             process {own}: {rule}"
+        ),
+        Some(owner) => {
+            format!("/proc/<pid>/{name} opened as {spelling} names process {owner}: {rule}")
+        }
+    }
+}
+
 fn parse_timer_slack_write(bytes: &[u8]) -> Result<u64, Errno> {
     // `kstrtoull_from_user` copies at most sign + 64 binary digits + newline,
     // then accepts decimal digits with one optional leading '+' and one
@@ -5418,13 +5446,31 @@ impl<T: RecordOrReplay> Detcore<T> {
         Ok(total as i64)
     }
 
+    /// A named refusal of a write to a process's `oom_score_adj` file, with
+    /// its reason on stderr (`report_refusal_reason`) as well as in the run's
+    /// refusal.
+    async fn refuse_procfs_record_write<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        reason: &str,
+    ) -> Result<i64, Error> {
+        let dettid = guest.thread_state().dettid;
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!("[dtid {dettid}] write: {reason}"),
+        );
+        self.refuse_unserviceable_operation_because(guest, Sysno::write, Errno::EACCES, reason)
+            .await
+    }
+
     /// The `oom_score_adj` or `oom_adj` file `fd` is, whose writes Detcore
-    /// serves from its record (`oom_score_adj`).
+    /// serves from its record (`oom_score_adj`), and the process its open
+    /// bound it to.
     fn oom_write_file<G: Guest<Self>>(
         &self,
         guest: &G,
         fd: RawFd,
-    ) -> Result<Option<(crate::oom_score_adj::OomFile, bool)>, Errno> {
+    ) -> Result<Option<(crate::oom_score_adj::OomFile, Option<crate::types::DetPid>)>, Errno> {
         guest.thread_state().with_detfd(fd, |detfd| {
             detfd
                 .procfs_oom_file()
@@ -5451,16 +5497,12 @@ impl<T: RecordOrReplay> Detcore<T> {
             Err(error) => {
                 let reason = format!(
                     "oom_score_adj: Detcore cannot tell whether the writer has CAP_SYS_RESOURCE \
-                     in the initial user namespace (its user namespace link: {error})"
+                     in the initial user namespace, which a write lowering the value needs \
+                     (__set_oom_adj): its user namespace link: {error}"
                 );
-                self.refuse_unserviceable_operation_because(
-                    guest,
-                    Sysno::write,
-                    Errno::EACCES,
-                    &reason,
-                )
-                .await
-                .map(|_| false)
+                self.refuse_procfs_record_write(guest, &reason)
+                    .await
+                    .map(|_| false)
             }
         }
     }
@@ -5471,13 +5513,17 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// Detcore's record and never the kernel's (`oom_score_adj_write`,
     /// `oom_adj_write`, fs/proc/base.c). Each call reads at most 12 bytes
     /// and returns how many it read; a vectored write stops at the first
-    /// short or failed call.
+    /// short or failed call. The value set is that of `owner`, the process
+    /// the file's spelling named at its open, the writer's own or another
+    /// (`__set_oom_adj` sets the task of the file's inode); a process gone
+    /// since is `ESRCH`, as `get_proc_task` finds no task; and a file whose
+    /// open named no process the run holds is refused by name.
     async fn write_oom<G: Guest<Self>>(
         &self,
         guest: &mut G,
         fd: RawFd,
         file: crate::oom_score_adj::OomFile,
-        own: bool,
+        owner: Option<crate::types::DetPid>,
         segments: Vec<(Option<u64>, usize)>,
         vectored: bool,
     ) -> Result<i64, Error> {
@@ -5487,21 +5533,36 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .then_some(())
                 .ok_or(Errno::EBADF)
         })??;
-        if !own {
-            let reason = format!(
-                "{file:?}: Detcore serves writes to the oom_score_adj files from its record for \
-                 the writer's own process (/proc/self, /proc/thread-self) only"
+        let spelling = guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.path())?
+            .map_or_else(|| "?".to_owned(), |path| path.display().to_string());
+        let own_process = self.own_detpid(guest);
+        let Some(process) = owner else {
+            let reason = procfs_owner_refusal(file.name(), &spelling, None, own_process, "");
+            return self.refuse_procfs_record_write(guest, &reason).await;
+        };
+        if guest
+            .thread_state()
+            .live_tasks
+            .lock()
+            .expect("live tasks mutex poisoned")
+            .process_is_gone(process)
+        {
+            return Err(Errno::ESRCH.into());
+        }
+        let record = std::sync::Arc::clone(&guest.thread_state().oom);
+        if record.value(process).is_none() {
+            let reason = procfs_owner_refusal(
+                file.name(),
+                &spelling,
+                Some(process),
+                own_process,
+                "Detcore's oom_score_adj record holds no such process",
             );
-            return self
-                .refuse_unserviceable_operation_because(guest, Sysno::write, Errno::EACCES, &reason)
-                .await;
+            return self.refuse_procfs_record_write(guest, &reason).await;
         }
         let capable = self.capable_sys_resource(guest).await?;
-        let process = guest
-            .thread_state()
-            .detpid
-            .unwrap_or(guest.thread_state().dettid);
-        let record = std::sync::Arc::clone(&guest.thread_state().oom);
         let mut remaining: usize = segments.iter().map(|(_, len)| *len).sum();
         let mut total: i64 = 0;
         for (address, len) in segments {
@@ -6308,10 +6369,17 @@ impl<T: RecordOrReplay> Detcore<T> {
             Some(true) => true,
             // An O_RDWR description is itself a reader and a writer of the
             // FIFO (`fifo_open` counts it in both `r_counter` and
-            // `w_counter`, fs/pipe.c), so another thread reading or writing
-            // through it is the guest peer a blocking call waits for
+            // `w_counter`, fs/pipe.c), so another guest task reading or
+            // writing through it is the guest peer a blocking call waits for
             // (https://github.com/facebookexperimental/hermit/issues/585).
-            Some(false) => reads_and_writes || crate::fifo_peer::guest_holds_peer(tid, fd, peer),
+            // Held by the caller alone, it is no peer of itself: whatever
+            // comes is from the FIFO's other holders, which may be host
+            // processes only (`exec 3<>fifo`,
+            // https://github.com/rrnewton/hermit/issues/4426).
+            Some(false) => {
+                (reads_and_writes && crate::fifo_peer::guest_shares_description(tid, fd))
+                    || crate::fifo_peer::guest_holds_peer(tid, fd, peer)
+            }
             None => false,
         };
         if !joins {
@@ -9468,6 +9536,28 @@ impl<T: RecordOrReplay> Detcore<T> {
                         .expect("thread identity request lost its procfs file")
                         .bind_thread_identity(tgid, tid, ppid);
                 }
+                // A process's `limits` and its `oom_score_adj` files belong to
+                // the process their spelling named at the open, `self` and
+                // `thread-self` resolved then, as Linux binds the inode to its
+                // task at lookup (`Detcore::procfs_owner_process`, the one
+                // rule for both): a descriptor that a fork or a transfer
+                // carries stays that process's. A spelling that names no such
+                // file, as a reopen through a descriptor link
+                // (`/proc/self/fd/N`) does, is bound by the descriptor's link,
+                // where the tool reads it and its numbers are the guest's: the
+                // link names the file the descriptor reached, `self` resolved.
+                if let Some(filename) = procfs.as_ref().and_then(ProcfsFile::owner_process_name) {
+                    let owner = self
+                        .procfs_owner_process(guest, &procfs_spelling, filename)
+                        .or_else(|| {
+                            resolved_open_path(&self.cfg.backend, guest.pid().as_raw(), fd)
+                                .and_then(|link| self.procfs_owner_process(guest, &link, filename))
+                        });
+                    procfs
+                        .as_mut()
+                        .expect("a classified procfs file disappeared")
+                        .bind_owner_process(owner);
+                }
                 // A task's `schedstat` describes the task its path named at
                 // the open, `self` and `thread-self` resolved then, as Linux
                 // resolves them at lookup, and a directory descriptor's task as
@@ -12517,23 +12607,63 @@ impl<T: RecordOrReplay> Detcore<T> {
         // (`guest_seccomp`).
         // A `limits` of the reader's own process shows its virtual resource
         // limits, which getrlimit and prlimit64 answer
-        // (`procfs::render_limits`).
-        let guest_limits = {
-            let limits = guest
+        // (`procfs::render_limits`); and an `oom_score_adj` or `oom_adj` the
+        // value of the process it names in Detcore's record. Which process
+        // a file names its open decided (`Detcore::procfs_owner_process`).
+        let (limits_owner, oom_file) = guest.thread_state().with_detfd(call.fd(), |detfd| {
+            (detfd.procfs_limits_owner(), detfd.procfs_oom_file())
+        })?;
+        let spelling = || {
+            guest
                 .thread_state()
-                .resource_limits
-                .lock()
-                .expect("resource limits mutex poisoned");
-            Some(
-                (0..16)
+                .with_detfd(call.fd(), |detfd| detfd.path())
+                .ok()
+                .flatten()
+                .map_or_else(|| "?".to_owned(), |path| path.display().to_string())
+        };
+        let own_process = self.own_detpid(guest);
+        let guest_limits = limits_owner.map(|owner| match owner {
+            Some(owner) if owner == own_process => {
+                let limits = guest
+                    .thread_state()
+                    .resource_limits
+                    .lock()
+                    .expect("resource limits mutex poisoned");
+                Ok((0..16)
                     .map(|resource| {
                         limits
                             .get(resource)
                             .map_or((0, 0), |limit| (limit.current, limit.maximum))
                     })
-                    .collect::<Vec<_>>(),
-            )
-        };
+                    .collect::<Vec<_>>())
+            }
+            owner => Err(procfs_owner_refusal(
+                "limits",
+                &spelling(),
+                owner,
+                own_process,
+                "Detcore keeps a process's resource limits in that process's own state, so it \
+                 renders only the reader's own process's limits",
+            )),
+        });
+        let guest_oom = oom_file.map(|(file, owner)| match owner {
+            Some(owner) => guest.thread_state().oom.value(owner).ok_or_else(|| {
+                procfs_owner_refusal(
+                    file.name(),
+                    &spelling(),
+                    Some(owner),
+                    own_process,
+                    "Detcore's oom_score_adj record holds no such process",
+                )
+            }),
+            None => Err(procfs_owner_refusal(
+                file.name(),
+                &spelling(),
+                None,
+                own_process,
+                "",
+            )),
+        });
         let guest_seccomp_status = mask_thread.and_then(|thread| {
             let record = std::sync::Arc::clone(&guest.thread_state().guest_seccomp);
             self.guest_seccomp_status(&record, crate::types::DetTid::from_raw(thread))
@@ -12632,14 +12762,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     fdinfo_locks: fdinfo_locks.clone(),
                     guest_seccomp_status,
                     guest_limits: guest_limits.clone(),
-                    guest_oom: Some(
-                        guest.thread_state().oom.value(
-                            guest
-                                .thread_state()
-                                .detpid
-                                .unwrap_or(guest.thread_state().dettid),
-                        ),
-                    ),
+                    guest_oom: guest_oom.clone(),
                 },
             );
         })?;
@@ -14575,13 +14698,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .write_timer_slack(guest, call.fd(), call.buf(), call.len())
                 .await;
         }
-        if let Some((file, own)) = self.oom_write_file(guest, call.fd())? {
+        if let Some((file, owner)) = self.oom_write_file(guest, call.fd())? {
             return self
                 .write_oom(
                     guest,
                     call.fd(),
                     file,
-                    own,
+                    owner,
                     vec![(call.buf().map(|buf| buf.as_raw() as u64), call.len())],
                     false,
                 )
@@ -14737,7 +14860,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         // An oom_score_adj file is seekable and its `.write` ignores the
         // position (fs/proc/base.c): a pwrite is a write at any offset.
-        if let Some((file, own)) = self.oom_write_file(guest, call.fd())? {
+        if let Some((file, owner)) = self.oom_write_file(guest, call.fd())? {
             if call.offset() < 0 {
                 return Err(Errno::EINVAL.into());
             }
@@ -14746,7 +14869,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     guest,
                     call.fd(),
                     file,
-                    own,
+                    owner,
                     vec![(call.buf().map(|buf| buf.as_raw() as u64), call.len())],
                     false,
                 )
@@ -14857,14 +14980,14 @@ impl<T: RecordOrReplay> Detcore<T> {
             let iovecs = read_iovecs(&guest.memory(), call.iov(), call.len())?;
             return self.writev_timer_slack(guest, call.fd(), iovecs, 0).await;
         }
-        if let Some((file, own)) = self.oom_write_file(guest, call.fd())? {
+        if let Some((file, owner)) = self.oom_write_file(guest, call.fd())? {
             let iovecs = read_iovecs(&guest.memory(), call.iov(), call.len())?;
             let segments = iovecs
                 .iter()
                 .map(|iovec| (Some(iovec.base as u64), iovec.len))
                 .collect();
             return self
-                .write_oom(guest, call.fd(), file, own, segments, true)
+                .write_oom(guest, call.fd(), file, owner, segments, true)
                 .await;
         }
         if self.audit_send_outside_turn(guest, call.fd(), call) {
@@ -15743,7 +15866,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 Err(Errno::ESPIPE.into())
             };
         }
-        if let Some((file, own)) = self.oom_write_file(guest, call.fd())? {
+        if let Some((file, owner)) = self.oom_write_file(guest, call.fd())? {
             if vectored_offset(call.pos_l(), call.pos_h()) < 0 {
                 return Err(Errno::EINVAL.into());
             }
@@ -15753,7 +15876,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .map(|iovec| (Some(iovec.base as u64), iovec.len))
                 .collect();
             return self
-                .write_oom(guest, call.fd(), file, own, segments, true)
+                .write_oom(guest, call.fd(), file, owner, segments, true)
                 .await;
         }
 
@@ -15826,7 +15949,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Result<i64, Error> {
         // A file with `.write` and no `.write_iter` takes no RWF_ flag but
         // RWF_HIPRI (`do_loop_readv_writev`).
-        if let Some((file, own)) = self.oom_write_file(guest, call.fd())? {
+        if let Some((file, owner)) = self.oom_write_file(guest, call.fd())? {
             if vectored_offset(call.pos_l(), call.pos_h()) < -1 {
                 return Err(Errno::EINVAL.into());
             }
@@ -15839,7 +15962,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .map(|iovec| (Some(iovec.base as u64), iovec.len))
                 .collect();
             return self
-                .write_oom(guest, call.fd(), file, own, segments, true)
+                .write_oom(guest, call.fd(), file, owner, segments, true)
                 .await;
         }
         if self.timer_slack_binding(guest, call.fd())?.is_some() {

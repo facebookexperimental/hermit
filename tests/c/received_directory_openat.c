@@ -32,7 +32,8 @@
  * /proc/mounts and /proc/self/mountinfo read.
  *
  * Below a received /proc/self directory, a name the --proc level omits
- * (limits at minimal) is absent too, through openat, fstatat and faccessat.
+ * (personality, in no level) is absent too, through openat, fstatat and
+ * faccessat.
  *
  * A thread with a descriptor table of its own (a clone without CLONE_FILES)
  * receives /proc at a number that, in the thread group leader's table, is a
@@ -414,11 +415,12 @@ int main(int argc, char** argv) {
       received = pass_to_self(pair, self);
       close(self);
       if (received >= 0) {
-        check_omitted_below(received, "limits", "/proc/self/limits", "a received /proc/self");
+        check_omitted_below(received, "personality", "/proc/self/personality",
+                            "a received /proc/self");
         close(received);
       }
-      say("a received /proc/self at minimal: limits is absent below it, as at its absolute "
-          "spelling");
+      say("a received /proc/self at minimal: personality is absent below it, as at its "
+          "absolute spelling");
     }
     int ns = open("/proc/self/ns", O_RDONLY | O_DIRECTORY);
     CHECK(ns >= 0, "open /proc/self/ns: %s", strerror(errno));

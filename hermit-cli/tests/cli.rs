@@ -13583,8 +13583,8 @@ fn detcore_renders_its_procfs_files_on(test: &str, among: &[&str]) -> Vec<&'stat
 /// spellings read (Detcore renders them; KVM keeps no copy, package K slice
 /// K3b); below a received `/proc/self/ns` and `/proc/self/fd`, the
 /// namespace, socket and pipe links read as their absolute spellings, which
-/// Detcore canonicalizes; below a received `/proc/self`, `limits` (which
-/// `minimal` omits) is absent; and a thread with a descriptor table of its
+/// Detcore canonicalizes; below a received `/proc/self`, `personality` (in
+/// no level) is absent; and a thread with a descriptor table of its
 /// own finds the `/proc` it received at a number its process's table gives
 /// another directory, which a lookup by `/proc/self/fd/N` (the leader's
 /// table) would misname. The guest checks the same natively first, then
@@ -80238,6 +80238,128 @@ fn fifo_rdwr_read_guest() -> &'static Path {
         );
         guest
     })
+}
+
+static PROCFS_OWN_PROCESS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+fn procfs_own_process_guest() -> &'static Path {
+    PROCFS_OWN_PROCESS_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("procfs-own-process-by-number");
+        fs::create_dir_all(&build_root).expect("failed to create procfs-own-process directory");
+        let guest = build_root.join("procfs_own_process_by_number");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(repository.join("tests/c/procfs_own_process_by_number.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile procfs-own-process guest");
+        assert!(
+            output.status.success(),
+            "procfs-own-process guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+/// What `tests/c/procfs_own_process_by_number.c` prints on Linux.
+const PROCFS_OWN_PROCESS_OUTPUT: &str = "\
+write /proc/<pid>/oom_score_adj 500: ok
+read /proc/self/oom_score_adj: 500
+read /proc/<pid>/oom_score_adj: 500
+write /proc/<pid>/task/<tid>/oom_score_adj 600: ok
+read /proc/<pid>/oom_score_adj: 600
+write /proc/<tid>/oom_score_adj (second thread) 700: ok
+read /proc/<tid>/oom_score_adj (second thread): 700
+read /proc/thread-self/oom_score_adj (second thread): 700
+read /proc/<pid>/task/<tid>/oom_score_adj (second thread): 700
+read /proc/<tid>/limits (second thread): same as /proc/self/limits
+read /proc/<pid>/task/<tid>/limits (second thread): same as /proc/self/limits
+read /proc/self/oom_score_adj: 700
+read /proc/<pid>/oom_adj: 11
+read /proc/<pid>/limits: same as /proc/self/limits
+child: write 800 through its parent's /proc/self/oom_score_adj: ok
+read /proc/self/oom_score_adj (child): 700
+read /proc/self/oom_score_adj: 800
+write /proc/<other>/oom_score_adj 900: ok
+read /proc/<other>/oom_score_adj: 900
+write /proc/<other>/oom_score_adj -1000: Permission denied
+read /proc/self/oom_score_adj (other process): 900
+write /proc/<other>/oom_score_adj after its reap: No such process
+read /proc/self/oom_score_adj: 800
+write /proc/self/fd/<fd> of /proc/self/oom_score_adj 550: ok
+read /proc/self/oom_score_adj: 550
+";
+
+/// A process reaches its own `oom_score_adj` and `limits` by every spelling
+/// of its own process, as on Linux (`proc_pid_lookup`, `proc_task_lookup`,
+/// fs/proc/base.c): its pid, `task/<tid>` below it, a thread's own tid at the
+/// top of `/proc`, and `thread-self`, not only `/proc/self`. LTP writes
+/// "-1000" to `/proc/<its pid>/oom_score_adj`; before the one rule for whose
+/// file a spelling names (`procfs::process_named_at`), Detcore took only
+/// `self` and `thread-self` as the writer's own and refused that write, so
+/// the run stopped with exit 122 and printed no reason. Also as Linux: a
+/// descriptor opened as `/proc/self/oom_score_adj` stays the opener's after
+/// a fork; a process sets another's value, which that process then reads,
+/// and lowering it below the target's minimum without `CAP_SYS_RESOURCE` is
+/// `EACCES` (`__set_oom_adj`); a write through a descriptor of a process
+/// reaped since is `ESRCH`; and a reopen through a descriptor's link names
+/// the same file. Checked against Linux's output, natively, and
+/// at L2 on ptrace. KVM's own /proc refuses these files until Detcore renders
+/// them on every backend.
+#[test]
+fn a_process_reaches_its_own_oom_score_adj_and_limits_by_every_spelling() {
+    let guest = procfs_own_process_guest();
+    let native = Command::new(guest)
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run the procfs-own-process guest natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), PROCFS_OWN_PROCESS_OUTPUT, "native");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path is UTF-8");
+    let mut command = hermit_command(&[
+        "run",
+        "--strict",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--base-env=minimal",
+        "--",
+        guest.to_str().expect("guest path is UTF-8"),
+    ]);
+    let evidence = directory.path().join("hermit");
+    let status = kvm_cancellation::bounded_command_with_budgets(
+        &mut command,
+        &evidence,
+        Duration::from_secs(60),
+        Duration::from_secs(240),
+        "procfs-own-process CPU budget",
+    );
+    let out = fs::read_to_string(evidence.join("stdout")).unwrap_or_default();
+    let err = fs::read_to_string(evidence.join("stderr")).unwrap_or_default();
+    assert!(
+        status.success(),
+        "{status:?}\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    assert_eq!(out, PROCFS_OWN_PROCESS_OUTPUT, "stderr:\n{err}");
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("read the verification report"))
+            .expect("parse the verification report");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    let compared = &verdict["compared_log_messages"];
+    assert!(
+        compared["left"].as_u64().is_some_and(|count| count > 0)
+            && compared["left"] == compared["right"],
+        "compared no INFO messages: {verdict}"
+    );
 }
 
 static PTY_READ_GUEST: OnceLock<PathBuf> = OnceLock::new();
