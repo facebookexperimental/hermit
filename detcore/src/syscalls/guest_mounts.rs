@@ -298,6 +298,17 @@ fn procfs_object_in_tool_view(
     })
 }
 
+/// The outcome of the first process's reading at its exit
+/// ([`Detcore::reconcile_mounts_at_exit`]).
+enum ExitReading {
+    /// Read and reconciled.
+    Taken,
+    /// Read, and the reconcile found a divergence: the run stops by name.
+    Diverged(String),
+    /// Not read, or not to the end: why.
+    NotTaken(String),
+}
+
 /// The failure of injected call `call`: unimplemented on `ENOSYS`, else
 /// described by `what`.
 fn failed(call: &'static str, what: &str, errno: Errno) -> PerformerFailure {
@@ -309,6 +320,17 @@ fn failed(call: &'static str, what: &str, errno: Errno) -> PerformerFailure {
 }
 
 impl PerformerFailure {
+    /// The failure in words.
+    fn describe(&self) -> String {
+        match self {
+            Self::Unimplemented(call) => format!("the Linux provider does not implement {call}"),
+            Self::Declined(call, diagnostic) => {
+                format!("the Linux provider declined {call}: {diagnostic}")
+            }
+            Self::Other(detail) => detail.clone(),
+        }
+    }
+
     /// Before anything is performed: a refusal by name.
     fn before_perform(self) -> Transition {
         match self {
@@ -1174,17 +1196,22 @@ impl<T: RecordOrReplay> Detcore<T> {
 
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(nested-containers-A-M1): the first process's mount
-    // namespace is reconciled once more at its exit.
+    // namespace is reconciled once more at its exit, and the model is told
+    // whether it was.
     /// At the exit of the guest's first process, which ends the run: its
     /// mount namespace, where the model holds it, is read once more and
     /// reconciled as before a call ([`MountRpc::Reconcile`], with no
     /// operand). A host detach after the guest's last mount-family call is
     /// then applied, followed or stops the run by name as one before a call
     /// is (milestone seat A, finding A-M1), so the run's count of followed
-    /// host mounts is complete. A namespace only other processes are in is
+    /// host mounts is complete. The model is told the outcome
+    /// ([`MountRpc::ExitReconciled`]): taken, or not and why, where the
+    /// reading could not be taken or finished (delta review, seat A M1), which
+    /// the run's summary records (`RunSummary::exit_reconcile_not_taken`); a
+    /// first process that ends without `exit_group` tells nothing, which the
+    /// summary records too. A namespace only other processes are in is
     /// reconciled at their own calls. Nothing outside Hermit's container,
-    /// where no guest mount is modeled, or where the model holds no
-    /// namespace yet.
+    /// where no guest mount is modeled.
     pub(crate) async fn reconcile_mounts_at_exit<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -1192,34 +1219,54 @@ impl<T: RecordOrReplay> Detcore<T> {
         if !guest.is_root_process() || !self.cfg.in_hermit_container {
             return Ok(());
         }
-        let Ok(scratch) = self.map_scratch(guest).await else {
-            return Ok(());
+        let outcome = match self.map_scratch(guest).await {
+            Ok(scratch) => {
+                let outcome = self.reconcile_at_exit_with(guest, &scratch).await;
+                self.unmap_scratch(guest, scratch).await;
+                outcome
+            }
+            Err(failure) => ExitReading::NotTaken(format!(
+                "mapping the reading's scratch page failed: {}",
+                failure.describe()
+            )),
         };
-        let outcome = self.reconcile_at_exit_with(guest, &scratch).await;
-        self.unmap_scratch(guest, scratch).await;
+        let told = match &outcome {
+            ExitReading::Taken | ExitReading::Diverged(_) => Ok(()),
+            ExitReading::NotTaken(reason) => Err(reason.clone()),
+        };
+        crate::tool_global::guest_mounts(guest, MountRpc::ExitReconciled { outcome: told }).await;
         match outcome {
-            Ok(()) => Ok(()),
-            Err(detail) => self
+            ExitReading::Diverged(detail) => self
                 .mount_divergence(guest, Sysno::exit_group, "reconcile at exit", &detail)
                 .await
                 .map(|_| ()),
+            ExitReading::Taken | ExitReading::NotTaken(_) => Ok(()),
         }
     }
 
-    /// [`Self::reconcile_mounts_at_exit`] with a scratch page: `Err` with the
-    /// reason the run stops.
+    /// [`Self::reconcile_mounts_at_exit`] with a scratch page.
     async fn reconcile_at_exit_with<G: Guest<Self>>(
         &self,
         guest: &mut G,
         scratch: &Scratch,
-    ) -> Result<(), String> {
-        // A reading the caller cannot take is not a divergence the model
-        // found: the namespace is left as the last call left it.
-        let Ok(kernel_ns) = self.kernel_ns_id(guest, scratch).await else {
-            return Ok(());
+    ) -> ExitReading {
+        let kernel_ns = match self.kernel_ns_id(guest, scratch).await {
+            Ok(id) => id,
+            Err(failure) => {
+                return ExitReading::NotTaken(format!(
+                    "reading the first process's mount namespace ID failed: {}",
+                    failure.describe()
+                ));
+            }
         };
-        let Ok(cap_sys_admin) = self.caller_holds_cap_sys_admin(guest, scratch).await else {
-            return Ok(());
+        let cap_sys_admin = match self.caller_holds_cap_sys_admin(guest, scratch).await {
+            Ok(held) => held,
+            Err(failure) => {
+                return ExitReading::NotTaken(format!(
+                    "reading the first process's capability failed: {}",
+                    failure.describe()
+                ));
+            }
         };
         let list_from = match crate::tool_global::guest_mounts(
             guest,
@@ -1234,10 +1281,30 @@ impl<T: RecordOrReplay> Detcore<T> {
                 needs_seed: false,
                 list_from,
             } => list_from,
-            _ => return Ok(()),
+            // A namespace the model does not hold has nothing to reconcile:
+            // where it holds none at all, no mount-family call was made, and
+            // the summary records nothing (`exit_reconcile_not_taken`).
+            MountReply::Prepared {
+                needs_seed: true, ..
+            } => {
+                return ExitReading::NotTaken(
+                    "the first process's mount namespace is not one the model holds".to_owned(),
+                );
+            }
+            other => {
+                return ExitReading::NotTaken(format!(
+                    "the model did not prepare the first process's namespace: {other:?}"
+                ));
+            }
         };
-        let Ok(table) = self.read_table(guest, scratch, list_from).await else {
-            return Ok(());
+        let table = match self.read_table(guest, scratch, list_from).await {
+            Ok(table) => table,
+            Err(failure) => {
+                return ExitReading::NotTaken(format!(
+                    "reading the first process's mount table failed: {}",
+                    failure.describe()
+                ));
+            }
         };
         match crate::tool_global::guest_mounts(
             guest,
@@ -1248,8 +1315,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         )
         .await
         {
-            MountReply::Diverged { detail } => Err(detail),
-            _ => Ok(()),
+            MountReply::Diverged { detail } => ExitReading::Diverged(detail),
+            _ => ExitReading::Taken,
         }
     }
 
@@ -3824,6 +3891,10 @@ mod tests {
         /// (`false` once they run out), and how many were asked.
         teardowns: std::sync::Mutex<std::collections::VecDeque<bool>>,
         teardown_queries: std::sync::atomic::AtomicUsize,
+        /// Where set, the guest-mount model's requests are kept (their debug
+        /// form) and answered `Seeded`, and an injected `mmap` or `munmap`
+        /// is this process's own: for the exit reconcile's reading.
+        mount_requests: Option<std::sync::Mutex<Vec<String>>>,
     }
 
     impl RenameGuest {
@@ -3842,6 +3913,7 @@ mod tests {
                 refusal: None,
                 teardowns: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 teardown_queries: std::sync::atomic::AtomicUsize::new(0),
+                mount_requests: None,
             }
         }
     }
@@ -3872,6 +3944,22 @@ mod tests {
                     (
                         None,
                         crate::tool_global::GlobalResponse::ExitTeardownsPending(pending),
+                    )
+                }
+                crate::tool_global::GlobalRequest::GuestMounts(rpc)
+                    if self.mount_requests.is_some() =>
+                {
+                    self.mount_requests
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .push(format!("{rpc:?}"));
+                    (
+                        None,
+                        crate::tool_global::GlobalResponse::GuestMounts(Box::new(
+                            MountReply::Seeded,
+                        )),
                     )
                 }
                 other => panic!("an unexpected RPC: {other:?}"),
@@ -3945,6 +4033,21 @@ mod tests {
                     Err(self.rename)
                 }
                 Sysno::statx => Err(self.statx),
+                // SAFETY: an anonymous mapping, and its unmapping, of this
+                // process's own memory, standing for the guest's.
+                Sysno::mmap if self.mount_requests.is_some() => Errno::result(unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        args.arg1,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    ) as i64
+                }),
+                Sysno::munmap if self.mount_requests.is_some() => Errno::result(unsafe {
+                    libc::munmap(args.arg0 as *mut libc::c_void, args.arg1) as i64
+                }),
                 other => panic!("an unexpected injection: {other:?}"),
             }
         }
@@ -4152,6 +4255,7 @@ mod tests {
                 refusal,
                 teardowns: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 teardown_queries: std::sync::atomic::AtomicUsize::new(0),
+                mount_requests: None,
             };
             let memory = vec![0_u8; SCRATCH_LEN];
             let scratch = Scratch {
@@ -4172,6 +4276,37 @@ mod tests {
                 (other, _) => panic!("declined={declined}: {other:?}"),
             }
         }
+    }
+
+    /// The exit reconcile of the guest's first process, whose reading of its
+    /// mount namespace fails (fault injected: the `statx` of its root
+    /// answers `EPERM`), tells the model why it was not taken, which the
+    /// run's summary then records (delta review, seat A M1): never a
+    /// reading passed over in silence.
+    #[test]
+    fn an_exit_reconcile_whose_reading_fails_is_recorded_as_not_taken() {
+        let config = crate::Config {
+            in_hermit_container: true,
+            ..Default::default()
+        };
+        let mut guest = RenameGuest {
+            statx: Errno::EPERM,
+            mount_requests: Some(std::sync::Mutex::new(Vec::new())),
+            ..RenameGuest::new(config.clone())
+        };
+        let tool: Detcore<crate::record_or_replay::NoopTool> =
+            <Detcore<crate::record_or_replay::NoopTool> as reverie::Tool>::new(
+                reverie::Pid::from_raw(4343),
+                &config,
+            );
+        futures::executor::block_on(tool.reconcile_mounts_at_exit(&mut guest)).unwrap();
+        let requests = guest.mount_requests.unwrap().into_inner().unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.contains("ExitReconciled") && request.contains("statx")),
+            "{requests:?}"
+        );
     }
 
     /// A rename of a released overlay's temporary file that fails (fault

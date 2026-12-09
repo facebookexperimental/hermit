@@ -222,6 +222,11 @@ pub struct RuntimeStats {
     /// when none was.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_mounts_followed: Vec<detcore_model::summary::FollowedHostMount>,
+    /// Why the run's first process's mount namespace was not reconciled at
+    /// its end, from its summary (`RunSummary::exit_reconcile_not_taken`):
+    /// an L2 claim requires it absent in both runs. Absent when it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_reconcile_not_taken: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

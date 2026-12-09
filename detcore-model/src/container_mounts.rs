@@ -374,11 +374,12 @@ pub struct ContainerMountTable {
     #[serde(default)]
     pub mounts_locked: bool,
     /// Where [`Self::mounts_locked`]: the kernel's IDs (nsfs inode numbers)
-    /// of the PID, network and IPC namespaces of Hermit's container, which
-    /// stay owned by the container's user namespace, one level above the
-    /// guest's. Linux refuses the guest a new `proc`, `sysfs` or `mqueue`
-    /// instance in one of them (EPERM: each needs CAP_SYS_ADMIN over the
-    /// namespace's owner). 0 where unknown.
+    /// of the PID, network and IPC namespaces the guest starts in, where a
+    /// user namespace above the guest's owns one. Linux refuses the guest a
+    /// new `proc`, `sysfs` or `mqueue` instance in such a namespace (EPERM:
+    /// each needs CAP_SYS_ADMIN over the namespace's owner). 0 where the
+    /// guest's own user namespace owns it, as in a container whose setup
+    /// makes them in the nested user namespace, or where unknown.
     #[serde(default)]
     pub container_pid_ns: u64,
     #[serde(default)]

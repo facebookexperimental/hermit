@@ -685,6 +685,7 @@ fn runtime_stats(summary: &RunSummary) -> RuntimeStats {
             .map(|histogram| histogram.compact()),
         initial_signals: summary.initial_signals,
         host_mounts_followed: summary.host_mounts_followed.clone(),
+        exit_reconcile_not_taken: summary.exit_reconcile_not_taken.clone(),
     }
 }
 
@@ -2624,6 +2625,27 @@ fn comparison_evidence_line(comparison: &ComparisonSpec) -> Option<String> {
     })
 }
 
+/// Why either run's first process's mount namespace was not reconciled at
+/// its end (`HERMIT_EXIT_RECONCILE_NOT_TAKEN`), when either was not: outside
+/// the compared output, so the human report names it, and an L2 claim
+/// requires it absent.
+fn exit_reconcile_not_taken_line(runtime: Option<&VerificationRuntime>) -> Option<String> {
+    let runtime = runtime?;
+    let reason =
+        |run: Option<&RuntimeStats>| run.and_then(|stats| stats.exit_reconcile_not_taken.clone());
+    let (first, second) = (reason(runtime.run1.as_ref()), reason(runtime.run2.as_ref()));
+    if first.is_none() && second.is_none() {
+        return None;
+    }
+    let shown = |reason: Option<String>| reason.unwrap_or_else(|| "taken".to_owned());
+    Some(format!(
+        ":: exit reconcile not taken (HERMIT_EXIT_RECONCILE_NOT_TAKEN), outside the comparison: \
+         run 1: {}; run 2: {}; no L2 claim holds",
+        shown(first),
+        shown(second)
+    ))
+}
+
 /// The count of the host mounts each run followed as host input
 /// (`HERMIT_HOST_MOUNT_FOLLOWED`), when either run followed any. The follow
 /// lines are outside the compared output (a line on Hermit's stderr and the
@@ -2719,6 +2741,9 @@ fn write_verification_announcement(
     }
     if let Some(followed) = host_mounts_followed_line(outcome.runtime.as_ref()) {
         writeln!(out, "{followed}")?;
+    }
+    if let Some(not_taken) = exit_reconcile_not_taken_line(outcome.runtime.as_ref()) {
+        writeln!(out, "{not_taken}")?;
     }
     match outcome.verdict {
         Verdict::Matched => {
@@ -4756,6 +4781,7 @@ mod tests {
                     reason: "covered".to_owned(),
                 })
                 .collect(),
+            exit_reconcile_not_taken: None,
         };
         let runtime = |run1: Option<u64>, run2: Option<u64>| VerificationRuntime {
             run1: run1.map(stats),

@@ -20721,14 +20721,13 @@ impl RunOpts {
         self.network
             .configure(&mut container, self.analyze_networking);
         // The init locks the mounts (`IdentityGuard::lock_mounts_in_init`).
-        container.writable_sysfs();
+        container.lock_mounts_later().writable_sysfs();
 
         let PreparedMounts {
             mounts,
             mut identity_sources,
         } = self.mounts(tmpfs)?;
-        identity_sources
-            .lock_mounts_in_init(self.network.uses_local_namespace(self.analyze_networking));
+        identity_sources.lock_mounts_in_init();
         // Detcore's placeholder directory, where the backend needs one, right
         // after the container's own `/proc`, which holds its mount point,
         // unless a later mount of the plan covers it, as the setup resolves

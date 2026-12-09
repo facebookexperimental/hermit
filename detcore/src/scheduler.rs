@@ -25472,6 +25472,10 @@ impl Scheduler {
                 // GlobalState adds the host mounts the guest-mount model
                 // followed (`GuestMountState::followed_host_mounts`).
                 host_mounts_followed: Vec::new(),
+                // GlobalState asks the guest-mount model whether the first
+                // process's namespace was reconciled at its end
+                // (`GuestMountState::exit_reconcile_not_taken`).
+                exit_reconcile_not_taken: None,
                 // GlobalState names the files the exclusive rewrite left
                 // unchanged for want of mapping symbols (aarch64).
                 exclusive_rewrite_unmarked: Vec::new(),
