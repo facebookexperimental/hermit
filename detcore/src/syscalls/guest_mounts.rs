@@ -2600,7 +2600,13 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// system's, not the instance's.
     async fn record_procfs_instance<G: Guest<Self>>(&self, guest: &mut G, device: Option<u64>) {
         match device {
-            Some(device) => crate::tool_global::record_procfs_instance(guest, device).await,
+            Some(device) => {
+                crate::tool_global::record_procfs_instance(guest, device).await;
+                // Lookups that reach the instance are then decided as its
+                // (`procfs_inode::noted_procfs_instance`,
+                // `files::procfs_instance`).
+                procfs_inode::note_procfs_instance(device);
+            }
             None => tracing::warn!(
                 "[mounts] the mount table read back after a procfs instance mounted in a nested \
                  PID namespace shows no new procfs mount: it numbers tasks as the container's \

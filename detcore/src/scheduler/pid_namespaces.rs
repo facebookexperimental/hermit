@@ -95,6 +95,57 @@ pub struct PidNamespaces {
     procfs_instances: BTreeMap<u64, PidNamespace>,
 }
 
+/// How a recorded procfs instance numbers its tasks
+/// ([`PidNamespaces::procfs_instance_view`]). Linux gives an instance the PID
+/// namespace its mounter is active in (`proc_fill_super` keeps
+/// `task_active_pid_ns(current)`, fs/proc/root.c), and every pid it shows is
+/// a pid in that namespace, whoever reads it: `self` and `thread-self` are
+/// the reader's numbers there (`proc_self_get_link`, fs/proc/self.c), a
+/// `<pid>` name is looked up there (`proc_pid_lookup`, fs/proc/base.c), and
+/// the root lists only that namespace's tasks (`proc_pid_readdir`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProcfsInstanceView {
+    /// The instance's namespace: `None` for the container's, where every
+    /// task's pid is its DetTid.
+    pub namespace: PidNamespace,
+    /// Every task Detcore records in that namespace or one below it, with
+    /// its pid there (empty for the container's namespace). A reaped task
+    /// stays until its DetTid names another task
+    /// ([`PidNamespaces::forget`]), as its pid does in the namespace.
+    pub members: Vec<(DetTid, i32)>,
+    /// Some task's pids could not be recorded
+    /// ([`PidNamespaces::mark_untranslatable`]): such a task can be in the
+    /// namespace without being among `members`.
+    pub untranslatable: bool,
+}
+
+impl ProcfsInstanceView {
+    /// The task this view shows as `pid` (`pid` positive), or `None` where
+    /// its namespace has none.
+    pub fn resolve(&self, pid: i32) -> Option<DetTid> {
+        match self.namespace {
+            None => Some(DetTid::from_raw(pid)),
+            Some(_) => self
+                .members
+                .iter()
+                .find(|(_, local)| *local == pid)
+                .map(|(task, _)| *task),
+        }
+    }
+
+    /// `task`'s pid in this view, or `None` where it is not visible there.
+    pub fn localize(&self, task: DetTid) -> Option<i32> {
+        match self.namespace {
+            None => Some(task.as_raw()),
+            Some(_) => self
+                .members
+                .iter()
+                .find(|(member, _)| *member == task)
+                .map(|(_, local)| *local),
+        }
+    }
+}
+
 /// What a pid named by a guest in a nested namespace names.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GuestPidAnswer {
@@ -265,6 +316,35 @@ impl PidNamespaces {
         self.resolve(self.procfs_instances.get(&device).copied().flatten(), pid)
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-procfs-instance): the numbers a
+    // recorded procfs instance shows, for Detcore to serve it.
+    /// How the procfs instance on raw device `device` numbers its tasks
+    /// ([`ProcfsInstanceView`]), where it was recorded
+    /// ([`Self::record_procfs_instance`]); `None` for an instance never
+    /// recorded, which is no instance Detcore knows a namespace for.
+    pub fn procfs_instance_view(&self, device: u64) -> Option<ProcfsInstanceView> {
+        let namespace = *self.procfs_instances.get(&device)?;
+        let members = match namespace {
+            None => Vec::new(),
+            Some(init) => self
+                .levels
+                .iter()
+                .filter_map(|(task, levels)| {
+                    levels
+                        .iter()
+                        .find(|(level, _)| *level == init)
+                        .map(|(_, pid)| (*task, *pid))
+                })
+                .collect(),
+        };
+        Some(ProcfsInstanceView {
+            namespace,
+            members,
+            untranslatable: !self.untranslatable.is_empty(),
+        })
+    }
+
     /// The task a guest in `namespace` names by `pid`, or `None` when no task
     /// of that namespace has that pid (Linux answers ESRCH). `pid` must be
     /// positive.
@@ -346,6 +426,38 @@ mod tests {
         // A later instance on a reused device replaces the earlier one.
         ns.record_procfs_instance(14, t(4));
         assert_eq!(ns.resolve_in_procfs(14, 1), Some(t(4)));
+    }
+
+    /// A recorded instance's view names every task of its namespace and the
+    /// ones below it by its pid there, and only those; an instance mounted
+    /// in the container's namespace is the identity; one never recorded has
+    /// no view.
+    #[test]
+    fn a_procfs_instance_view_numbers_its_namespace() {
+        let mut ns = family();
+        ns.record_procfs_instance(14, t(7));
+        ns.record_procfs_instance(15, t(5));
+        ns.record_procfs_instance(16, t(2));
+        let grandchild = ns.procfs_instance_view(14).unwrap();
+        assert_eq!(grandchild.namespace, Some(t(6)));
+        assert_eq!(grandchild.members, vec![(t(6), 1), (t(7), 2)]);
+        assert_eq!(grandchild.resolve(1), Some(t(6)));
+        assert_eq!(grandchild.resolve(3), None);
+        assert_eq!(grandchild.localize(t(7)), Some(2));
+        assert_eq!(grandchild.localize(t(5)), None);
+        assert!(!grandchild.untranslatable);
+        let outer = ns.procfs_instance_view(15).unwrap();
+        assert_eq!(
+            outer.members,
+            vec![(t(4), 1), (t(5), 2), (t(6), 3), (t(7), 4)]
+        );
+        let container = ns.procfs_instance_view(16).unwrap();
+        assert_eq!(container.namespace, None);
+        assert_eq!(container.resolve(5), Some(t(5)));
+        assert_eq!(container.localize(t(9)), Some(9));
+        assert_eq!(ns.procfs_instance_view(17), None);
+        ns.mark_untranslatable(t(8), "wrapped".to_owned());
+        assert!(ns.procfs_instance_view(14).unwrap().untranslatable);
     }
 
     #[test]

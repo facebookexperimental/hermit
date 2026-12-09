@@ -17885,6 +17885,82 @@ print("pid 1 is the caller:", os.readlink("/proc/1/ns/pid") == own)
     );
 }
 
+/// crun's container process mounts the container's procfs on `ROOTFS/proc`
+/// through a descriptor link, then takes an `O_PATH` handle on it
+/// (`open_mount_target`) and checks that the handle's descriptor link names
+/// a path below `ROOTFS` (`check_fd_under_path`); podman's read-only paths
+/// take handles on system directories below it the same way. Detcore serves
+/// such an instance's root and its system directories on placeholders, as it
+/// serves the run's `/proc`: the descriptor link names where the instance's
+/// mount puts the directory (`d_path`), `fstatfs` and `statfs` show
+/// `PROC_SUPER_MAGIC`, and `fstat` agrees with `stat`. Before, on KVM the
+/// `O_PATH` open reached the Linux provider's procfs refusal and was refused
+/// by name (podman run's stop at crun's dtid 125 #110). Linux's lines on each
+/// backend, at L2. The system's `/usr/bin/python3`, as in
+/// [`run_guest_bind_of_procfs`].
+fn run_procfs_instance_root_identity(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        mkdir -p /tmp/ci/proc
+        unshare -m -p -f /usr/bin/python3 -c '
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REC, MS_PRIVATE = 2, 4, 8, 1 << 14, 1 << 18
+def answer(r):
+    return 0 if r == 0 else os.strerror(ctypes.get_errno())
+class StatFs(ctypes.Structure):
+    _fields_ = [("f_type", ctypes.c_long), ("rest", ctypes.c_long * 15)]
+def magic(call, operand):
+    s = StatFs()
+    return hex(s.f_type) if call(operand, ctypes.byref(s)) == 0 else os.strerror(ctypes.get_errno())
+def step(name, f):
+    try:
+        print(name, f())
+    except OSError as e:
+        print(name, "error", e.strerror)
+print("private /:", answer(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None)))
+root = os.open("/tmp/ci", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+covered = os.open("proc", os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root)
+print("mount proc:", answer(libc.mount(b"proc", b"/proc/self/fd/%d" % covered, b"proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, None)))
+os.close(covered)
+step("readlink rootfs/proc:", lambda: os.readlink("/tmp/ci/proc"))
+fd = os.open("proc", os.O_PATH | os.O_CLOEXEC, dir_fd=root)
+step("fd link:", lambda: os.readlink("/proc/self/fd/%d" % fd))
+step("fstatfs:", lambda: magic(libc.fstatfs, fd))
+step("statfs path:", lambda: magic(libc.statfs, b"/tmp/ci/proc"))
+step("fstat mode:", lambda: oct(os.fstat(fd).st_mode))
+step("fstat is stat:", lambda: os.fstat(fd).st_ino == os.stat("/tmp/ci/proc").st_ino)
+again = os.open("/proc/self/fd/%d" % fd, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+step("reopened link:", lambda: os.readlink("/proc/self/fd/%d" % again))
+sys = os.open("sys", os.O_PATH | os.O_CLOEXEC, dir_fd=fd)
+step("sys link:", lambda: os.readlink("/proc/self/fd/%d" % sys))
+step("sys fstatfs:", lambda: magic(libc.fstatfs, sys))
+'
+        echo "rc=$?"
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        "private /: 0\nmount proc: 0\nreadlink rootfs/proc: error Invalid argument\n\
+         fd link: /tmp/ci/proc\nfstatfs: 0x9fa0\nstatfs path: 0x9fa0\nfstat mode: 0o40555\n\
+         fstat is stat: True\nreopened link: /tmp/ci/proc\nsys link: /tmp/ci/proc/sys\n\
+         sys fstatfs: 0x9fa0\nrc=0\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_a_procfs_instance_root_is_named_by_its_mount() {
+    if kvm_unavailable("run_kvm_a_procfs_instance_root_is_named_by_its_mount") {
+        return;
+    }
+    run_procfs_instance_root_identity("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_a_procfs_instance_root_is_named_by_its_mount() {
+    run_procfs_instance_root_identity("--backend=ptrace");
+}
+
 /// A bind of a procfs instance the guest mounted (`mount -t proc proc DIR`,
 /// then `mount --bind DIR DIR2`) on KVM is refused by name: the mount model
 /// identifies an operand on the run's own procfs only, and the new instance

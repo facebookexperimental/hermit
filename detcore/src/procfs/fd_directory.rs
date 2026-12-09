@@ -157,18 +157,25 @@ pub enum PlaceholderDirectory {
     /// same directory for every task, with the facts of the object the
     /// lookup reached ([`SystemPlaceholder`]). Last, as [`Self::Task`] is.
     System(SystemPlaceholder),
+    /// A directory of a procfs instance a guest task in a nested PID
+    /// namespace mounted (`PidNamespaces::record_procfs_instance`): its root,
+    /// or a system-wide directory below it ([`InstancePlaceholder`]). Last,
+    /// as [`Self::System`] is.
+    Instance(InstancePlaceholder),
 }
 
 impl PlaceholderDirectory {
     /// The directory's absolute guest path: `/proc`, or the descriptor
     /// directory's (`/proc/<pid>/fd`), which is what Linux's
-    /// `/proc/self/fd/N` link to it reads.
+    /// `/proc/self/fd/N` link to it reads; for a directory of a procfs
+    /// instance, where the instance's mount put it ([`InstancePath`]).
     pub(crate) fn canonical(&self) -> PathBuf {
         match self {
             Self::Root => PathBuf::from("/proc"),
             Self::Descriptors(binding) => binding.canonical(),
             Self::Task(binding) => binding.canonical(),
             Self::System(directory) => directory.canonical(),
+            Self::Instance(instance) => instance.path.path(),
         }
     }
 
@@ -182,6 +189,7 @@ impl PlaceholderDirectory {
             Self::Descriptors(binding) => binding.lookup_base(caller),
             Self::Task(binding) => binding.lookup_base(caller),
             Self::System(directory) => directory.canonical(),
+            Self::Instance(instance) => instance.path.path(),
         }
     }
 
@@ -206,7 +214,79 @@ impl PlaceholderDirectory {
                     .then_some((binding.tid, binding.thread_incarnation)),
             },
             Self::System(placeholder) => PlaceholderLockKey::System(placeholder.directory),
+            Self::Instance(instance) => PlaceholderLockKey::Instance {
+                device: instance.device,
+                directory: instance.system.map(|system| system.directory),
+            },
         }
+    }
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-procfs-instance): a directory of a
+// recorded procfs instance, served on a placeholder.
+/// A directory of a procfs instance that a guest task in a nested PID
+/// namespace mounted (`mount -t proc`, crun's container procfs), which
+/// Detcore recorded with that namespace
+/// (`PidNamespaces::record_procfs_instance`) and serves as it serves the
+/// run's `/proc`, numbered in that namespace: Linux gives the instance its
+/// mounter's active PID namespace (`proc_fill_super`, fs/proc/root.c). The
+/// directory is the instance's root, or one of the system-wide directories
+/// below it, which are the same for every instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstancePlaceholder {
+    /// The instance's raw device (its superblock's), which keys the
+    /// namespace it numbers its tasks in (`PidNamespaces::procfs_instance_view`).
+    pub(crate) device: u64,
+    /// Where the directory is in the guest's tree, from the opener's root.
+    pub(crate) path: InstancePath,
+    /// Which directory: `None` for the instance's root, else the system-wide
+    /// directory below it, with the facts of the object the lookup reached.
+    pub(crate) system: Option<SystemPlaceholder>,
+}
+
+/// The guest path of a directory of a procfs instance
+/// ([`InstancePlaceholder::path`]): the path where the instance's mount put
+/// the directory, from the opener's root, as the kernel names the object the
+/// open reached (`d_path`), interned so that a placeholder stays a value that
+/// copies (descriptor tables, the lock ledger and the global RPC carry
+/// placeholders by value). One table per tool process, which only grows: one
+/// entry per path a guest opened such a directory at.
+///
+/// Linux names an open directory from the reader's root at every read of its
+/// descriptor link; this is the path at the open. A guest that moves the
+/// mount or changes its root afterwards (a `pivot_root` that makes the
+/// instance its `/proc`) still reads the path of the open: a named residual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstancePath(u32);
+
+/// The paths [`InstancePath`]s name, by index.
+static INSTANCE_PATHS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+impl InstancePath {
+    /// The interned name of `path`, an absolute guest path.
+    pub(crate) fn intern(path: &Path) -> Self {
+        let mut paths = INSTANCE_PATHS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = match paths.iter().position(|known| known == path) {
+            Some(index) => index,
+            None => {
+                paths.push(path.to_path_buf());
+                paths.len() - 1
+            }
+        };
+        Self(u32::try_from(index).expect("fewer than 2^32 procfs instance paths"))
+    }
+
+    /// The path.
+    pub(crate) fn path(&self) -> PathBuf {
+        INSTANCE_PATHS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(self.0 as usize)
+            .cloned()
+            .expect("an instance path is made by interning one")
     }
 }
 
@@ -372,6 +452,15 @@ pub enum PlaceholderLockKey {
     },
     /// A system-wide directory (`/proc/sys`, ...). Last, as `Task` is.
     System(SystemDirectory),
+    /// A directory of a procfs instance (its root, or a system-wide
+    /// directory below it), an inode of that instance's own. Last, as
+    /// `System` is.
+    Instance {
+        /// The instance's raw device.
+        device: u64,
+        /// The system-wide directory, `None` for the root.
+        directory: Option<SystemDirectory>,
+    },
 }
 
 /// Which of the caller's own descriptor directories the absolute guest path

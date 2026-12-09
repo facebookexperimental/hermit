@@ -656,6 +656,14 @@ mod tests {
         // to 91 at its merge onto 90). A build at 90 and this one refuse each
         // other. after(90); digest computed at the merge head.
         (91, "14e1cb5b1d2b6d21", "5281b09240644c36"),
+        // 92: GlobalRequest::ProcfsInstanceView and its response, the PID
+        // namespace a recorded procfs instance numbers its tasks in and each
+        // member's pid there, and PlaceholderDirectory::Instance and
+        // PlaceholderLockKey::Instance, a directory of such an instance that
+        // Detcore serves on a placeholder (KVM-P, stage 2 step (a); the number
+        // on its own base, renumbered at merge). A build at 91 and this one
+        // refuse each other. after(91); digest computed at this head.
+        (92, "ae15e67d4b5b2ae7", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

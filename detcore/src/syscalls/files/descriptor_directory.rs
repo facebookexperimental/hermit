@@ -139,6 +139,8 @@ use crate::fd::PlaceholderState;
 use crate::procfs::fd_directory;
 use crate::procfs::fd_directory::DescriptorDirectoryBinding;
 use crate::procfs::fd_directory::DescriptorDirectoryTable;
+use crate::procfs::fd_directory::InstancePath;
+use crate::procfs::fd_directory::InstancePlaceholder;
 use crate::procfs::fd_directory::PlaceholderDirectory;
 use crate::procfs::fd_directory::SystemDirectory;
 use crate::procfs::fd_directory::SystemObject;
@@ -214,6 +216,10 @@ pub(super) enum OpenedDirectory {
     /// (`/proc/sys`, ...), by the object a lookup reaches
     /// ([`Detcore::system_directory_reached`]), with that object's facts.
     System(SystemPlaceholder),
+    /// The root of a procfs instance a guest task in a nested PID namespace
+    /// mounted, or a system-wide directory below it, by the object a lookup
+    /// reaches ([`Detcore::system_directory_reached`]).
+    Instance(InstancePlaceholder),
 }
 
 /// The calls whose path operands are each looked up relative to a directory
@@ -1776,7 +1782,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         directory: &PlaceholderDirectory,
     ) -> bool {
         match directory {
-            PlaceholderDirectory::Root | PlaceholderDirectory::System(_) => true,
+            PlaceholderDirectory::Root
+            | PlaceholderDirectory::System(_)
+            | PlaceholderDirectory::Instance(_) => true,
             PlaceholderDirectory::Descriptors(binding) => Self::bound_task(guest, binding).await.1,
             PlaceholderDirectory::Task(binding) => Self::bound_own_task(guest, binding).await.1,
         }
@@ -2105,6 +2113,29 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             OpenedDirectory::Root => PlaceholderDirectory::Root,
             OpenedDirectory::System(directory) => PlaceholderDirectory::System(directory),
+            // A device this process noted is one the registry recorded with
+            // the namespace the instance numbers its tasks in; one it does
+            // not know (a device reused since) is no instance Detcore serves.
+            OpenedDirectory::Instance(instance) => {
+                if crate::tool_global::procfs_instance_view(guest, instance.device)
+                    .await
+                    .is_none()
+                {
+                    return self
+                        .refuse_placeholder_call(
+                            guest,
+                            Sysno::openat,
+                            Errno::EACCES,
+                            &format!(
+                                "an open of {}, on a procfs instance this run's records do \
+                                 not hold, whose PID namespace Detcore does not know",
+                                instance.path.path().display()
+                            ),
+                        )
+                        .await;
+                }
+                PlaceholderDirectory::Instance(instance)
+            }
             OpenedDirectory::Reopened(directory) => directory,
             OpenedDirectory::Task(kind, process, thread) => PlaceholderDirectory::Task(
                 self.task_directory_binding(guest, kind, (process, thread))
@@ -2153,9 +2184,11 @@ impl<T: RecordOrReplay> Detcore<T> {
                 // may not act as its owner, and a sysctl directory to every
                 // caller (`test_perm` of its 0555 table entry): EACCES.
                 let unwritable = match directory {
-                    PlaceholderDirectory::System(system) => {
-                        system.is_sysctl() || !placeholder_owner_or_capable(&directory)?
-                    }
+                    PlaceholderDirectory::System(system)
+                    | PlaceholderDirectory::Instance(InstancePlaceholder {
+                        system: Some(system),
+                        ..
+                    }) => system.is_sysctl() || !placeholder_owner_or_capable(&directory)?,
                     _ => false,
                 };
                 return Err(if immutable {
@@ -3254,6 +3287,19 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &G,
         directory: &SystemPlaceholder,
     ) -> Result<(Vec<DirEntry>, DirectoryInodes, DirectoryOrder), Error> {
+        self.system_snapshot_keyed(guest, directory, Self::procfs_key_device(guest))
+    }
+
+    /// [`Self::system_placeholder_snapshot`], with inode numbers keyed by
+    /// `device`: the run's procfs key device ([`Self::procfs_key_device`]),
+    /// or a procfs instance's own raw device for a directory of it, whose
+    /// entries are inodes of that instance's superblock on Linux.
+    fn system_snapshot_keyed<G: Guest<Self>>(
+        &self,
+        guest: &G,
+        directory: &SystemPlaceholder,
+        device: u64,
+    ) -> Result<(Vec<DirEntry>, DirectoryInodes, DirectoryOrder), Error> {
         use crate::procfs::listing;
         let names = listing::entries(
             &directory.modeled(),
@@ -3261,7 +3307,6 @@ impl<T: RecordOrReplay> Detcore<T> {
             &listing::ListingFacts::default(),
         )
         .unwrap_or_default();
-        let device = Self::procfs_key_device(guest);
         let within = directory.within();
         let canonical = directory.canonical();
         let session_files = self.rendered_files(guest);
@@ -3468,6 +3513,27 @@ impl<T: RecordOrReplay> Detcore<T> {
                 PlaceholderDirectory::System(directory) => {
                     self.system_placeholder_snapshot(guest, directory)?
                 }
+                PlaceholderDirectory::Instance(InstancePlaceholder {
+                    device,
+                    system: Some(directory),
+                    ..
+                }) => self.system_snapshot_keyed(guest, directory, *device)?,
+                PlaceholderDirectory::Instance(InstancePlaceholder { system: None, .. }) => {
+                    drop(_serving);
+                    return self
+                        .refuse_placeholder_call(
+                            guest,
+                            call.number(),
+                            Errno::EACCES,
+                            &format!(
+                                "a listing of {}, the root of a procfs instance a task in a \
+                                 nested PID namespace mounted, which lists that namespace's \
+                                 tasks by their pids there: Detcore does not number them yet",
+                                state.directory.canonical().display()
+                            ),
+                        )
+                        .await;
+                }
                 _ => self.root_placeholder_snapshot(guest, fd).await?,
             };
             let mut entries = Some(entries);
@@ -3586,14 +3652,25 @@ impl<T: RecordOrReplay> Detcore<T> {
         &self,
         guest: &mut G,
     ) -> Result<DetStat, Error> {
-        let (mode, uid, gid) = super::rendered_procfs::guest_procfs_root()?;
         let device = Self::procfs_key_device(guest);
-        let within = PathBuf::from("/");
         let raw = if procfs_inode::tool_can_name_guest_descriptors(&self.cfg.backend) {
             procfs_inode::PROC_ROOT_INO
         } else {
-            procfs_inode::path_inode(device, &within).ino
+            procfs_inode::path_inode(device, Path::new("/")).ino
         };
+        self.root_metadata_keyed(guest, device, raw).await
+    }
+
+    /// [`Self::root_placeholder_metadata`], with the inode number keyed by
+    /// `device` and the raw number `raw` its `.` entry gets.
+    async fn root_metadata_keyed<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        device: u64,
+        raw: u64,
+    ) -> Result<DetStat, Error> {
+        let (mode, uid, gid) = super::rendered_procfs::guest_procfs_root()?;
+        let within = PathBuf::from("/");
         let inodes = DirectoryInodes::new(device, Some(ProcfsDirectory::new(within)));
         let (host, name) = inodes.entry_inode(b".", raw);
         let mark = crate::tool_global::directory_snapshot_mark(guest).await;
@@ -3645,6 +3722,9 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             PlaceholderDirectory::System(directory) => {
                 self.system_directory_metadata(guest, directory).await
+            }
+            PlaceholderDirectory::Instance(instance) => {
+                self.instance_directory_metadata(guest, instance).await
             }
         }
     }
@@ -3737,8 +3817,19 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         directory: &SystemPlaceholder,
     ) -> Result<DetStat, Error> {
+        self.system_metadata_keyed(guest, directory, Self::procfs_key_device(guest))
+            .await
+    }
+
+    /// [`Self::system_directory_metadata`], with the inode number keyed by
+    /// `device` ([`Self::system_snapshot_keyed`]).
+    async fn system_metadata_keyed<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        directory: &SystemPlaceholder,
+        device: u64,
+    ) -> Result<DetStat, Error> {
         let kernel = directory.object;
-        let device = Self::procfs_key_device(guest);
         let mark = crate::tool_global::directory_snapshot_mark(guest).await;
         let ino = self
             .directory_inode(guest, device, &directory.within(), mark)
@@ -3765,6 +3856,39 @@ impl<T: RecordOrReplay> Detcore<T> {
             ctime: epoch,
             mtime: epoch,
         })
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-procfs-instance): a procfs
+    // instance's directory has the instance's own identity.
+    /// The metadata of a directory of a procfs instance (`instance`): as the
+    /// run's `/proc` answers the same directory (its mode, owner, links, size
+    /// and blocks: [`Self::root_placeholder_metadata`],
+    /// [`Self::system_directory_metadata`]), with the instance's own identity,
+    /// as Linux gives each instance a superblock of its own
+    /// (`proc_fill_super`): its device, the number the run's device pool
+    /// gives the instance's raw device, which every `stat` and the guest's
+    /// mount table show for it (`tool_global::determinize_device`), and an
+    /// inode number keyed by that raw device, so that no `stat` finds it the
+    /// same object as `/proc`.
+    async fn instance_directory_metadata<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        instance: &InstancePlaceholder,
+    ) -> Result<DetStat, Error> {
+        let mut stat = match &instance.system {
+            None => {
+                let raw = procfs_inode::path_inode(instance.device, Path::new("/")).ino;
+                self.root_metadata_keyed(guest, instance.device, raw)
+                    .await?
+            }
+            Some(directory) => {
+                self.system_metadata_keyed(guest, directory, instance.device)
+                    .await?
+            }
+        };
+        stat.dev = crate::tool_global::determinize_device(guest, instance.device).await;
+        Ok(stat)
     }
 
     /// The metadata of the caller's `/proc/self` or `/proc/thread-self` link
@@ -3833,7 +3957,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         let position = match state.directory {
             PlaceholderDirectory::Root
             | PlaceholderDirectory::Task(_)
-            | PlaceholderDirectory::System(_) => guest
+            | PlaceholderDirectory::System(_)
+            | PlaceholderDirectory::Instance(_) => guest
                 .thread_state()
                 .with_detfd(fd, |detfd| detfd.directory_stream_position())?,
             PlaceholderDirectory::Descriptors(_) => state.position,
@@ -4419,7 +4544,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             PlaceholderDirectory::Root
             | PlaceholderDirectory::Task(_)
-            | PlaceholderDirectory::System(_) => {
+            | PlaceholderDirectory::System(_)
+            | PlaceholderDirectory::Instance(_) => {
                 let current = guest
                     .thread_state()
                     .with_detfd(fd, |detfd| detfd.directory_stream_position())?;
@@ -5093,7 +5219,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         state: PlaceholderState,
     ) -> Result<i64, Error> {
         let owned = match state.directory {
-            PlaceholderDirectory::Root | PlaceholderDirectory::System(_) => None,
+            PlaceholderDirectory::Root
+            | PlaceholderDirectory::System(_)
+            | PlaceholderDirectory::Instance(_) => None,
             PlaceholderDirectory::Descriptors(binding) => Some(binding.pid),
             PlaceholderDirectory::Task(binding) => Some(binding.pid),
         };
@@ -5153,8 +5281,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         // directory is its own; otherwise it is answered as global root's
         // `/proc` is.
         let owned = match &state.directory {
-            PlaceholderDirectory::Root => false,
-            PlaceholderDirectory::System(_) => placeholder_owner_or_capable(&state.directory)?,
+            PlaceholderDirectory::Root
+            | PlaceholderDirectory::Instance(InstancePlaceholder { system: None, .. }) => false,
+            PlaceholderDirectory::System(_)
+            | PlaceholderDirectory::Instance(InstancePlaceholder {
+                system: Some(_), ..
+            }) => placeholder_owner_or_capable(&state.directory)?,
             PlaceholderDirectory::Descriptors(_) | PlaceholderDirectory::Task(_) => true,
         };
         if owned {
@@ -5187,10 +5319,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         // directory to no one (`test_perm` of its 0555 table entry), and
         // another only to a caller that may override its owner's mode.
         let unwritable = match directory {
-            PlaceholderDirectory::Root => true,
-            PlaceholderDirectory::System(system) => {
-                system.is_sysctl() || !placeholder_owner_or_capable(directory)?
-            }
+            PlaceholderDirectory::Root
+            | PlaceholderDirectory::Instance(InstancePlaceholder { system: None, .. }) => true,
+            PlaceholderDirectory::System(system)
+            | PlaceholderDirectory::Instance(InstancePlaceholder {
+                system: Some(system),
+                ..
+            }) => system.is_sysctl() || !placeholder_owner_or_capable(directory)?,
             PlaceholderDirectory::Descriptors(_) | PlaceholderDirectory::Task(_) => false,
         };
         if unwritable && mode & libc::W_OK != 0 {
@@ -5386,7 +5521,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             PlaceholderDirectory::Descriptors(_) => state.position as i64,
             PlaceholderDirectory::Root
             | PlaceholderDirectory::Task(_)
-            | PlaceholderDirectory::System(_) => guest
+            | PlaceholderDirectory::System(_)
+            | PlaceholderDirectory::Instance(_) => guest
                 .thread_state()
                 .with_detfd(fd, |detfd| detfd.directory_stream_position())
                 .map_or(0, |position| position as i64),
@@ -5541,6 +5677,11 @@ impl<T: RecordOrReplay> Detcore<T> {
                 PlaceholderObject::ProcfsRoot => {
                     let (within, logical) = match &directory {
                         PlaceholderDirectory::Root => (Vec::new(), PathBuf::from("/proc")),
+                        // A procfs instance's directory is open on itself
+                        // (Detcore opens one only where the guest's procfs
+                        // is not the kernel's, `system_directory_reached`):
+                        // its names are below it.
+                        PlaceholderDirectory::Instance(_) => (Vec::new(), directory.canonical()),
                         PlaceholderDirectory::Descriptors(binding) => {
                             let within = binding.within().into_os_string().into_encoded_bytes();
                             (within[1..].to_vec(), binding.canonical())
@@ -5722,6 +5863,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             rest = tail;
             match directory {
                 PlaceholderDirectory::Root => logical = b"/proc".to_vec(),
+                // Open on the directory itself, as the root placeholder is.
+                PlaceholderDirectory::Instance(_) => {
+                    logical = directory.canonical().into_os_string().into_encoded_bytes();
+                }
                 PlaceholderDirectory::Descriptors(binding) => {
                     let within = binding.within().into_os_string().into_encoded_bytes();
                     out.extend_from_slice(&within);
@@ -6162,7 +6307,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             match super::rendered_procfs::kernel_stat(decided, follow) {
                 Ok(stat)
                     if stat.st_mode & libc::S_IFMT == libc::S_IFDIR
-                        && super::rendered_procfs::proc_device() == Some(stat.st_dev) => {}
+                        && (super::rendered_procfs::proc_device() == Some(stat.st_dev)
+                            || procfs_inode::noted_procfs_instance(stat.st_dev)) => {}
                 Err(Errno::ELOOP) => {}
                 _ => return Ok(None),
             }
@@ -6178,17 +6324,55 @@ impl<T: RecordOrReplay> Detcore<T> {
         else {
             return Ok(None);
         };
-        if reached.name() == Path::new("/proc") {
-            return Ok(Some(PlaceholderDirectory::Root));
-        }
-        Ok(
-            SystemDirectory::named(reached.name(), self.cfg.proc_level).map(|directory| {
-                PlaceholderDirectory::System(SystemPlaceholder {
+        let system = if reached.name() == Path::new("/proc") {
+            None
+        } else {
+            match SystemDirectory::named(reached.name(), self.cfg.proc_level) {
+                Some(directory) => Some(SystemPlaceholder {
                     directory,
                     object: self.system_object(&reached, directory),
+                }),
+                None => return Ok(None),
+            }
+        };
+        match reached.instance() {
+            None => Ok(Some(
+                system.map_or(PlaceholderDirectory::Root, PlaceholderDirectory::System),
+            )),
+            Some(device) => Ok(self.instance_directory_path(guest, &reached).map(|path| {
+                PlaceholderDirectory::Instance(InstancePlaceholder {
+                    device,
+                    path: InstancePath::intern(&path),
+                    system,
                 })
-            }),
-        )
+            })),
+        }
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-procfs-instance): where a procfs
+    // instance's directory is in the guest's tree.
+    /// The guest path of the directory of a procfs instance that a lookup
+    /// reached (`reached`, [`InstancePlaceholder::path`]): the path the kernel
+    /// names for it in the tool's view, which shares the guest's mount
+    /// namespace ([`super::rendered_procfs::GuestProcfs`]), made relative to
+    /// the guest's root there (`Detcore::guest_root_in_view`), as Linux names
+    /// a directory by the mount it was reached through, from the reader's
+    /// root (`d_path`). `None` where Detcore cannot tell the guest's root, or
+    /// the directory is not below it.
+    fn instance_directory_path<G: Guest<Self>>(
+        &self,
+        guest: &G,
+        reached: &super::rendered_procfs::ReachedDirectory,
+    ) -> Option<PathBuf> {
+        let kernel = reached.kernel_path()?;
+        match self.guest_root_in_view(guest)? {
+            None => Some(kernel),
+            Some(root) => kernel
+                .strip_prefix(&root)
+                .ok()
+                .map(|below| Path::new("/").join(below)),
+        }
     }
 
     /// The facts of the procfs directory object `reached`, which a lookup
@@ -6260,6 +6444,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                 Ok(OpenedDirectory::System(directory))
             }
             Ok(Some(PlaceholderDirectory::Root)) => Ok(OpenedDirectory::Root),
+            Ok(Some(PlaceholderDirectory::Instance(instance))) => {
+                Ok(OpenedDirectory::Instance(instance))
+            }
             Ok(_) => return None,
             Err(errno) => Err(errno),
         };
@@ -6275,8 +6462,14 @@ impl<T: RecordOrReplay> Detcore<T> {
             // before `build_open_flags`), so `O_TMPFILE` and the access mode
             // are dropped and the open is a path-only one.
             None => opened.and_then(|opened| {
-                let tmpfile = matches!(opened, OpenedDirectory::System(_))
-                    && flags.contains(OFlag::O_TMPFILE)
+                let tmpfile = matches!(
+                    opened,
+                    OpenedDirectory::System(_)
+                        | OpenedDirectory::Instance(InstancePlaceholder {
+                            system: Some(_),
+                            ..
+                        })
+                ) && flags.contains(OFlag::O_TMPFILE)
                     && !flags.contains(OFlag::O_PATH);
                 if tmpfile && super::rendered_procfs::on_read_only_mount(&decided) {
                     Err(Errno::EROFS)
@@ -6593,13 +6786,16 @@ fn placeholder_owner_or_capable(directory: &PlaceholderDirectory) -> Result<bool
     const OVERFLOW_ID: u32 = 65534;
     match directory {
         PlaceholderDirectory::Descriptors(_) | PlaceholderDirectory::Task(_) => Ok(true),
-        PlaceholderDirectory::Root => {
+        PlaceholderDirectory::Root
+        | PlaceholderDirectory::Instance(InstancePlaceholder { system: None, .. }) => {
             let (_, uid, gid) = super::rendered_procfs::guest_procfs_root()?;
             Ok(uid != OVERFLOW_ID && gid != OVERFLOW_ID)
         }
-        PlaceholderDirectory::System(system) => {
-            Ok(system.object.uid != OVERFLOW_ID && system.object.gid != OVERFLOW_ID)
-        }
+        PlaceholderDirectory::System(system)
+        | PlaceholderDirectory::Instance(InstancePlaceholder {
+            system: Some(system),
+            ..
+        }) => Ok(system.object.uid != OVERFLOW_ID && system.object.gid != OVERFLOW_ID),
     }
 }
 
@@ -6617,11 +6813,16 @@ fn placeholder_owner_or_capable(directory: &PlaceholderDirectory) -> Result<bool
 fn placeholder_lease_owner(directory: &PlaceholderDirectory) -> Result<bool, Errno> {
     match directory {
         PlaceholderDirectory::Descriptors(_) | PlaceholderDirectory::Task(_) => Ok(true),
-        PlaceholderDirectory::Root => {
+        PlaceholderDirectory::Root
+        | PlaceholderDirectory::Instance(InstancePlaceholder { system: None, .. }) => {
             let (_, uid, _) = super::rendered_procfs::guest_procfs_root()?;
             Ok(uid == 0)
         }
-        PlaceholderDirectory::System(system) => Ok(system.object.uid == 0),
+        PlaceholderDirectory::System(system)
+        | PlaceholderDirectory::Instance(InstancePlaceholder {
+            system: Some(system),
+            ..
+        }) => Ok(system.object.uid == 0),
     }
 }
 

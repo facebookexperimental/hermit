@@ -860,10 +860,12 @@ fn kernel_lookup(path: &[u8]) -> Option<WalkFd> {
 
 /// The name of the procfs directory that a lookup of the absolute path `path`
 /// reaches, without following a final symbolic link, if it reaches one: a
-/// directory on the guest's procfs mount ([`proc_device`]), named by the
-/// mount it was reached through ([`procfs_directory_named`], as ptrace
-/// names a procfs file), with every symbolic link and `..` on the way
-/// resolved. The tool runs in the guest's mount namespace ([`GuestProcfs`]),
+/// directory on the guest's procfs mount ([`proc_device`]), or on a procfs
+/// instance a guest task in a nested PID namespace mounted
+/// (`procfs_inode::noted_procfs_instance`, which [`ReachedDirectory::instance`]
+/// tells), named by the mount it was reached through
+/// ([`procfs_directory_named`], as ptrace names a procfs file), with every
+/// symbolic link and `..` on the way resolved. The tool runs in the guest's mount namespace ([`GuestProcfs`]),
 /// so this is the object the guest's own lookup reaches: a user mount over
 /// part of `/proc` reaches its own objects, on another device; a bind mount
 /// of one procfs directory over another, or onto a directory outside
@@ -904,7 +906,10 @@ pub(super) fn procfs_directory_reached(
     }
     // SAFETY: the call succeeded and initialized the structure.
     let stat = unsafe { stat.assume_init() };
-    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR || proc_device() != Some(stat.st_dev) {
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR
+        || (proc_device() != Some(stat.st_dev)
+            && !crate::procfs_inode::noted_procfs_instance(stat.st_dev))
+    {
         return Ok(None);
     }
     Ok(procfs_directory_named(fd.0, &stat).map(|name| ReachedDirectory { fd, stat, name }))
@@ -933,6 +938,22 @@ impl ReachedDirectory {
     /// The object's metadata, from its own descriptor.
     pub(super) fn stat(&self) -> &libc::stat {
         &self.stat
+    }
+
+    /// The raw device of the procfs instance the directory is on, where that
+    /// is not the guest's own procfs ([`proc_device`]): one a guest task
+    /// in a nested PID namespace mounted (`procfs_inode::noted_procfs_instance`).
+    pub(super) fn instance(&self) -> Option<u64> {
+        (proc_device() != Some(self.stat.st_dev)).then_some(self.stat.st_dev)
+    }
+
+    /// The path the kernel names for the object in the tool's view (its
+    /// `/proc/thread-self/fd` link, `d_path` from the tool's root): where the
+    /// mount it was reached through puts it.
+    pub(super) fn kernel_path(&self) -> Option<PathBuf> {
+        crate::host_fs::read_link(format!("/proc/thread-self/fd/{}", self.fd.0))
+            .ok()
+            .filter(|path| path.is_absolute())
     }
 
     /// Whether the object has no entry `name`: Linux's lookup of the name in
