@@ -2653,13 +2653,18 @@ pub(super) struct RenderedTarget {
 }
 
 impl<T: RecordOrReplay> Detcore<T> {
-    /// Whether Detcore renders procfs files for this guest thread now.
+    /// Whether Detcore renders procfs files for this guest thread now: not
+    /// under record and replay, and after a `chroot` or `pivot_root` changed
+    /// its root, only while its `/proc` is still the run's own procfs
+    /// ([`Self::changed_root_keeps_run_procfs`]), whose `/proc` spellings
+    /// name the files the tool's do.
     pub(crate) fn renders_procfs<G: Guest<Self>>(&self, guest: &G) -> bool {
         !self.cfg.recordreplay_modes
-            && !guest
+            && (!guest
                 .thread_state()
                 .changed_root
                 .load(std::sync::atomic::Ordering::SeqCst)
+                || Self::changed_root_keeps_run_procfs(guest))
     }
 
     /// What Detcore's process table says now of the task the rendered
@@ -2810,7 +2815,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         // A path through a bind of the run's procfs the guest made is the
         // file its `/proc` spelling names.
-        let respelled = crate::procfs_inode::respelled_below_procfs_bind(path);
+        let respelled = Self::procfs_bind_spelling(guest, path);
         let path = respelled.as_deref().unwrap_or(path);
         let resolved;
         // A spelling that goes on past `/proc/locks` or an fdinfo, which
@@ -6223,7 +6228,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Result<(), Error> {
         let (statfs, _) = GuestProcfs::statfs()?;
         let statfs = match reached
-            .filter(|path| crate::procfs_inode::respelled_below_procfs_bind(path).is_some())
+            .filter(|path| Self::procfs_bind_spelling(guest, path).is_some())
             .and_then(procfs_mount_flags_at)
         {
             Some(flags) => GuestProcfs::with_flags(statfs, flags),

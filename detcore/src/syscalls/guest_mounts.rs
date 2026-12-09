@@ -795,7 +795,14 @@ impl<T: RecordOrReplay> Detcore<T> {
         follow: bool,
         refusal: &reverie::UnsupportedRefusal,
     ) -> Option<WireFact> {
-        if refusal.operation != reverie::UnsupportedOperation::Procfs || !self.renders_procfs(guest)
+        // The guest's path is looked up in the tool's view, which is the
+        // guest's only while its root is the tool's.
+        if refusal.operation != reverie::UnsupportedOperation::Procfs
+            || !self.renders_procfs(guest)
+            || guest
+                .thread_state()
+                .changed_root
+                .load(std::sync::atomic::Ordering::SeqCst)
         {
             return None;
         }

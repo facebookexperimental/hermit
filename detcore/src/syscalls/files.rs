@@ -7120,7 +7120,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // A path through a bind of the run's procfs the guest made is
         // decided about as its `/proc` spelling.
         if self.renders_procfs(guest)
-            && let Some(respelled) = crate::procfs_inode::respelled_below_procfs_bind(&observed)
+            && let Some(respelled) = Self::procfs_bind_spelling(guest, &observed)
         {
             return Ok(respelled);
         }

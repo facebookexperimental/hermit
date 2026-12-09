@@ -17322,6 +17322,11 @@ fn run_ptrace_guest_ipc_and_cgroup_namespaces() {
 /// Linux's lines on each backend, at L2. Before this, KVM refused the bind
 /// by name (exit 122). The files Detcore renders read through the bind on
 /// KVM too ([`run_kvm_files_read_through_a_bind_of_procfs_as_at_proc`]).
+/// The `statfs` check runs the system's `/usr/bin/python3`: a `python3`
+/// found first on `PATH` can be a launcher that reads host state at startup
+/// (on Meta hosts fbpython reads Chef's
+/// `/var/chef/slowroll/desired_versions.json`, which Chef rewrites while a
+/// run goes on, and the two runs of `--verify` read different bytes).
 fn run_guest_bind_of_procfs(backend: &str) {
     let _guard = hermit_run_guard();
     let script = r#"
@@ -17330,7 +17335,7 @@ fn run_guest_bind_of_procfs(backend: &str) {
             mount --make-rprivate /
             mount --rbind /proc /tmp/pb/proc; echo "bind rc=$?"
             mount --bind -o ro /tmp/pb/proc/sys /tmp/pb/proc/sys; echo "sys ro bind rc=$?"
-            python3 -c "import os; print(\"sys read-only:\", os.statvfs(\"/tmp/pb/proc/sys\").f_flag & os.ST_RDONLY)"
+            /usr/bin/python3 -c "import os; print(\"sys read-only:\", os.statvfs(\"/tmp/pb/proc/sys\").f_flag & os.ST_RDONLY)"
             [ "$(stat -c %i /proc/sys)" = "$(stat -c %i /tmp/pb/proc/sys)" ] && echo "sys: same inode"
             ls /tmp/pb/proc/self/fd > /dev/null && echo "self/fd: listed"
             echo "inner: done"
@@ -17451,7 +17456,7 @@ fn run_kvm_a_file_served_only_at_proc_is_refused_by_name_through_a_bind() {
     assert_eq!(stdout(&output), "maps at /proc: read\n");
 }
 
-/// The shell script of [`run_kvm_a_procfs_read_after_a_chroot_is_refused_by_name`]
+/// The shell script of [`run_kvm_a_procfs_read_after_a_chroot_reads_the_file`]
 /// and its ptrace control: an rbind of `/` in a new mount namespace, then a
 /// `chroot` into it whose `cat` reads `/proc/sys/kernel/cap_last_cap`, a file
 /// on the run's procfs through the rbind, as buildah's chroot child does.
@@ -17464,27 +17469,142 @@ const PROCFS_READ_AFTER_CHROOT: &str = r#"
     echo done
 "#;
 
-/// On KVM, a task that changed its root with `chroot` and then reads a file on
-/// the run's procfs (here through an rbind of `/`) is refused by name: Detcore
-/// renders no procfs file under a changed root, and the Linux provider exposes
-/// no procfs file system, so nothing serves the read
-/// (`claims_backend_refusal`'s `renders_procfs`). Before, the provider's
-/// EACCES reached the guest silently (`cat: ...: Permission denied`, rc=1),
-/// where Linux reads the file, and buildah's chroot child exited 1 on it.
-/// With `--allow-unsupported-syscalls` the guest still gets that EACCES.
+/// A task that changed its root with `chroot` into an rbind of `/` reads a
+/// file on the run's procfs, as Linux does: its `/proc` is a mount of the
+/// run's own procfs (`Detcore::changed_root_keeps_run_procfs`), which
+/// Detcore serves by its `/proc` spellings as before the chroot, and on KVM
+/// the Linux provider spells a name through that mount as its own root does
+/// (reverie-linuxemu's `procfs_view`). Before, Detcore rendered no procfs
+/// file under any changed root: on KVM the read was refused by name (exit
+/// 122; at first the provider's EACCES had reached the guest silently, and
+/// buildah's chroot child exited 1 on it), and on ptrace the kernel's file
+/// passed raw. Linux's line on each backend, at L2.
+fn run_procfs_read_after_a_chroot(backend: &str) {
+    let host =
+        fs::read_to_string("/proc/sys/kernel/cap_last_cap").expect("read the host's cap_last_cap");
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        run_l2_shell_script(backend, PROCFS_READ_AFTER_CHROOT),
+        format!("bound\n{host}rc=0\ndone\n"),
+        "{backend}"
+    );
+}
+
 #[test]
-fn run_kvm_a_procfs_read_after_a_chroot_is_refused_by_name() {
-    if kvm_unavailable("run_kvm_a_procfs_read_after_a_chroot_is_refused_by_name") {
+fn run_kvm_a_procfs_read_after_a_chroot_reads_the_file() {
+    if kvm_unavailable("run_kvm_a_procfs_read_after_a_chroot_reads_the_file") {
+        return;
+    }
+    run_procfs_read_after_a_chroot("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_a_procfs_read_after_a_chroot_reads_the_file() {
+    run_procfs_read_after_a_chroot("--backend=ptrace");
+}
+
+/// On KVM, a task whose `chroot` left it a `/proc` that is not the run's
+/// procfs (here a tmpfs over it) and that reads a file of the run's procfs
+/// reached elsewhere in its root (an rbind of `/proc` at `/mnt`) is refused
+/// by name: Detcore renders no procfs file under such a root, and the Linux
+/// provider exposes no procfs file system, so nothing serves the read
+/// (`claims_backend_refusal`'s `renders_procfs`). Linux reads the file. With
+/// `--allow-unsupported-syscalls` the guest gets the provider's EACCES. On
+/// ptrace Detcore refuses the read by name too, as a procfs file reached
+/// outside the task's `/proc` (`procfs_alias`).
+#[test]
+fn run_kvm_a_procfs_read_elsewhere_under_a_chroot_without_it_is_refused_by_name() {
+    if kvm_unavailable(
+        "run_kvm_a_procfs_read_elsewhere_under_a_chroot_without_it_is_refused_by_name",
+    ) {
         return;
     }
     let _guard = hermit_run_guard();
-    for (policy, status, out) in [
-        ("--strict", Some(HERMIT_POLICY_REFUSAL_EXIT), "bound\n"),
+    let script = r#"
+        mkdir -p /tmp/r
+        unshare -m sh -c '
+            mount --make-rprivate / && mount --rbind / /tmp/r && mount -t tmpfs none /tmp/r/proc \
+                && mount --rbind /proc /tmp/r/mnt && echo bound
+            chroot /tmp/r cat /mnt/sys/kernel/cap_last_cap; echo "rc=$?"
+        '
+        echo done
+    "#;
+    for (backend, policy, status, out, message) in [
         (
+            "--backend=kvm",
+            "--strict",
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "bound\n",
+            "the task changed its root with chroot or pivot_root, and Detcore renders no procfs \
+             file under a changed root whose /proc is not the run's own procfs, so nothing serves \
+             this lookup",
+        ),
+        (
+            "--backend=kvm",
             "--allow-unsupported-syscalls",
             Some(0),
             "bound\nrc=1\ndone\n",
+            "the task changed its root with chroot or pivot_root, and Detcore renders no procfs \
+             file under a changed root whose /proc is not the run's own procfs, so nothing serves \
+             this lookup",
         ),
+        (
+            "--backend=ptrace",
+            "--strict",
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "bound\n",
+            "openat(\"/mnt/sys/kernel/cap_last_cap\"): Hermit does not present a procfs file \
+             reached outside /proc yet",
+        ),
+    ] {
+        let args = [
+            backend,
+            "run",
+            policy,
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ];
+        let output = hermit(&args);
+        assert_eq!(
+            output.status.code(),
+            status,
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(message),
+            "{backend} {policy}: {}",
+            stderr(&output)
+        );
+        assert_eq!(stdout(&output), out, "{backend} {policy}");
+    }
+}
+
+/// On KVM, an open whose name goes on through one of the task's procfs
+/// magic links (`/proc/self/cwd/hostname` from `/etc`), which the Linux
+/// provider does not follow (its `RESOLVE_NO_MAGICLINKS` lookup), is refused
+/// by name with the provider's typed procfs refusal naming the link
+/// (reverie-linuxemu's `procfs_link_refusal`), where it used to answer a bare
+/// ELOOP (`head: ... Too many levels of symbolic links`, rc=1); with
+/// `--allow-unsupported-syscalls` the guest still gets that ELOOP. Linux
+/// follows the link and opens the file, as ptrace does, at L2.
+#[test]
+fn run_kvm_an_open_through_a_procfs_magic_link_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_an_open_through_a_procfs_magic_link_is_refused_by_name") {
+        return;
+    }
+    let _guard = hermit_run_guard();
+    let script = r#"
+        cd /etc && head -c 0 /proc/self/cwd/hostname; echo "rc=$?"
+        echo done
+    "#;
+    for (policy, status, out) in [
+        ("--strict", Some(HERMIT_POLICY_REFUSAL_EXIT), ""),
+        ("--allow-unsupported-syscalls", Some(0), "rc=1\ndone\n"),
     ] {
         let args = [
             "--backend=kvm",
@@ -17495,7 +17615,7 @@ fn run_kvm_a_procfs_read_after_a_chroot_is_refused_by_name() {
             "--",
             "/bin/sh",
             "-c",
-            PROCFS_READ_AFTER_CHROOT,
+            script,
         ];
         let output = hermit(&args);
         assert_eq!(
@@ -17506,27 +17626,18 @@ fn run_kvm_a_procfs_read_after_a_chroot_is_refused_by_name() {
         );
         assert!(
             stderr(&output).contains(
-                "the task changed its root with chroot, and Detcore renders no procfs file under \
-                 a changed root, so nothing serves this lookup"
+                "openat refused by the backend: KVM: a lookup that goes on through a procfs link \
+                 (a task's cwd, root, exe or descriptor link, or a namespace link) is refused with \
+                 ELOOP"
             ),
             "{policy}: {}",
             stderr(&output)
         );
         assert_eq!(stdout(&output), out, "{policy}");
     }
-}
-
-/// The ptrace control of `run_kvm_a_procfs_read_after_a_chroot_is_refused_by_name`:
-/// the kernel serves the file through the rbind after the `chroot`, so `cat`
-/// prints the host's `cap_last_cap`, as Linux does, at L2.
-#[test]
-fn run_ptrace_a_procfs_read_after_a_chroot_reads_the_file() {
-    let host =
-        fs::read_to_string("/proc/sys/kernel/cap_last_cap").expect("read the host's cap_last_cap");
-    let _guard = hermit_run_guard();
     assert_eq!(
-        run_l2_shell_script("--backend=ptrace", PROCFS_READ_AFTER_CHROOT),
-        format!("bound\n{host}rc=0\ndone\n")
+        run_l2_shell_script("--backend=ptrace", script),
+        "rc=0\ndone\n"
     );
 }
 
