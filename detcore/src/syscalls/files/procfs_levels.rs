@@ -1058,8 +1058,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         // A path through a bind of the run's procfs the guest made is judged
         // as its `/proc` spelling, and an omitted name there is dashed in that
         // spelling, which the kernel answers as it answers at `/proc`.
+        // So is a path below a procfs instance a task in a nested PID
+        // namespace mounted, whose names the level omits as `/proc`'s
+        // (`syscalls::files::procfs_instance`).
         let observed = match root {
-            None => Self::procfs_bind_spelling(guest, &observed).unwrap_or(observed),
+            None => Self::procfs_bind_spelling(guest, &observed)
+                .or_else(|| Self::instance_level_spelling(guest, &observed))
+                .unwrap_or(observed),
             Some(_) => observed,
         };
         // The path Linux's walk reaches: through the caller's descriptor
@@ -1100,9 +1105,14 @@ impl<T: RecordOrReplay> Detcore<T> {
         let substituted = absent_prefix(named, self.cfg.proc_level).and_then(|prefix| {
             let parent = prefix.parent()?;
             let checked = self.parent_in_tool_view(guest, &to_tool(parent), root, numbers);
-            let on_procfs = std::fs::metadata(&checked)
-                .ok()
-                .is_some_and(|metadata| Some(metadata.dev()) == rendered_procfs::proc_device());
+            // The run's procfs, or a recorded procfs instance where Detcore
+            // decides the names below one (a guest's `/proc` after its
+            // `pivot_root` into a root that mounted one).
+            let on_procfs = std::fs::metadata(&checked).ok().is_some_and(|metadata| {
+                Some(metadata.dev()) == rendered_procfs::proc_device()
+                    || (Self::decides_instance_names(guest)
+                        && crate::procfs_inode::noted_procfs_instance(metadata.dev()))
+            });
             if !on_procfs {
                 return None;
             }
@@ -1525,6 +1535,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         if config.recordreplay_modes {
             return false;
         }
+        // The current call serves a name below a recorded procfs instance,
+        // respelled to the same name below the run's `/proc`
+        // (`syscalls::files::procfs_instance`): served as at the run's root.
+        if guest.thread_state().procfs_instance_call.active() {
+            return true;
+        }
         let Some(run_procfs) = crate::procfs_inode::run_procfs_device() else {
             return false;
         };
@@ -1545,6 +1561,26 @@ impl<T: RecordOrReplay> Detcore<T> {
         stat.is_some_and(|(device, inode)| {
             device == run_procfs && inode == crate::procfs_inode::PROC_ROOT_INO
         })
+    }
+
+    /// The `/proc` spelling, with the instance's own numbers, of the absolute
+    /// guest path `path` where it is below a recorded procfs instance's mount
+    /// (`procfs_inode::below_procfs_instance`), for the `--proc` level's
+    /// decision of the names it omits, which are the same in every procfs
+    /// instance: where Detcore decides the names below an instance
+    /// (`Detcore::decides_instance_names`), and only while the caller's root
+    /// is the tool's, as for [`Self::procfs_bind_spelling`].
+    fn instance_level_spelling<G: Guest<Self>>(guest: &G, path: &Path) -> Option<PathBuf> {
+        if !Self::decides_instance_names(guest)
+            || guest
+                .thread_state()
+                .changed_root
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
+        let (_, within) = crate::procfs_inode::below_procfs_instance(path)?;
+        Some(Path::new("/proc").join(within.strip_prefix("/").unwrap_or(&within)))
     }
 
     /// [`crate::procfs_inode::respelled_below_procfs_bind`] for the calling

@@ -5387,7 +5387,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             || file.is_task_comm()
             || file.is_task_status()
             || Self::io_read_allowed(guest, task).await?.is_ok();
-        Ok(Some(crate::procfs::task_stat::TaskStat {
+        let stat = crate::procfs::task_stat::TaskStat {
             pid: described,
             comm,
             facts,
@@ -5397,7 +5397,31 @@ impl<T: RecordOrReplay> Detcore<T> {
             processor: facts.cpus.current(guest.config().virtual_cpu_count()),
             cpu,
             permitted,
-        }))
+        };
+        // Read through a procfs instance of a nested PID namespace, its
+        // numbers are that namespace's (`procfs_instance`).
+        let Some(device) = guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.procfs_instance())?
+        else {
+            return Ok(Some(stat));
+        };
+        let localized = match crate::tool_global::procfs_instance_view(guest, device).await {
+            Some(view) => super::procfs_instance::localized_task_stat(
+                &view,
+                crate::types::DetTid::from_raw(described),
+                crate::types::DetTid::from_raw(task.process),
+                stat,
+            ),
+            None => Err(format!(
+                "the procfs instance task {task:?}'s file was opened through is no longer one \
+                 Detcore's records hold"
+            )),
+        };
+        match localized {
+            Ok(stat) => Ok(Some(stat)),
+            Err(reason) => Err(Self::scratch_failure(guest, Sysno::read, reason).await),
+        }
     }
 
     /// What a rendered `status` of the task `stat` describes shows beyond
@@ -5427,6 +5451,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     pub(super) async fn rendered_task_status<G: Guest<Self>>(
         &self,
         guest: &mut G,
+        fd: RawFd,
         stat: crate::procfs::task_stat::TaskStat,
     ) -> Result<crate::procfs::task_status::TaskStatus, Error> {
         use crate::procfs::task_status::StatusCapabilities;
@@ -5502,6 +5527,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             .cfg
             .virtual_cpus
             .map(|cpus| (stat.facts.cpus.allowed(cpus.get()), cpus.get()));
+        let namespace_pids = Box::pin(self.instance_namespace_pids(guest, fd)).await?;
         Ok(crate::procfs::task_status::TaskStatus {
             stat,
             groups,
@@ -5512,7 +5538,49 @@ impl<T: RecordOrReplay> Detcore<T> {
                 ambient,
             },
             cpus_allowed,
+            namespace_pids,
         })
+    }
+
+    /// For a `status` Detcore renders that was opened through a procfs
+    /// instance of a nested PID namespace (`ProcfsFile::instance`), the
+    /// pids of its task's process and of its task from that namespace
+    /// inward, which `NStgid` and `NSpid` list (`procfs_instance`); `None`
+    /// for any other descriptor. A refusal by name where the instance or the
+    /// task is no longer one Detcore's records place.
+    async fn instance_namespace_pids<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+    ) -> Result<Option<(Vec<i32>, Vec<i32>)>, Error> {
+        let (device, path) = guest.thread_state().with_detfd(fd, |detfd| {
+            (detfd.procfs_instance(), detfd.procfs_rendered_path())
+        })?;
+        let (Some(device), Some(task)) = (
+            device,
+            path.and_then(ProcfsFile::from_rendered_path)
+                .and_then(|file| file.bound_task()),
+        ) else {
+            return Ok(None);
+        };
+        let view = crate::tool_global::procfs_instance_view(guest, device).await;
+        let lists = view.and_then(|view| {
+            let process = view.pids_of(crate::types::DetTid::from_raw(task.process))?;
+            let thread = view.pids_of(crate::types::DetTid::from_raw(
+                task.thread.unwrap_or(task.process),
+            ))?;
+            Some((process, thread))
+        });
+        match lists {
+            Some(lists) => Ok(Some(lists)),
+            None => {
+                let reason = format!(
+                    "task {task:?}, whose status was opened through a procfs instance, is not in \
+                     that instance's PID namespace by Detcore's records"
+                );
+                Err(Self::scratch_failure(guest, Sysno::read, reason).await)
+            }
+        }
     }
 
     /// The reader's supplementary groups, as an injected `getgroups`

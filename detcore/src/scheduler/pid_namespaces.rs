@@ -109,10 +109,12 @@ pub struct ProcfsInstanceView {
     /// task's pid is its DetTid.
     pub namespace: PidNamespace,
     /// Every task Detcore records in that namespace or one below it, with
-    /// its pid there (empty for the container's namespace). A reaped task
-    /// stays until its DetTid names another task
-    /// ([`PidNamespaces::forget`]), as its pid does in the namespace.
-    pub members: Vec<(DetTid, i32)>,
+    /// its pids from that namespace inward: its pid there first, then in
+    /// each namespace below it down to its own, as `NSpid` lists them
+    /// (empty for the container's namespace). A reaped task stays until its
+    /// DetTid names another task ([`PidNamespaces::forget`]), as its pid
+    /// does in the namespace.
+    pub members: Vec<(DetTid, Vec<i32>)>,
     /// Some task's pids could not be recorded
     /// ([`PidNamespaces::mark_untranslatable`]): such a task can be in the
     /// namespace without being among `members`.
@@ -128,20 +130,28 @@ impl ProcfsInstanceView {
             Some(_) => self
                 .members
                 .iter()
-                .find(|(_, local)| *local == pid)
+                .find(|(_, pids)| pids.first() == Some(&pid))
                 .map(|(task, _)| *task),
         }
     }
 
     /// `task`'s pid in this view, or `None` where it is not visible there.
     pub fn localize(&self, task: DetTid) -> Option<i32> {
+        self.pids_of(task)
+            .map(|pids| pids.first().copied().unwrap_or(task.as_raw()))
+    }
+
+    /// `task`'s pids from this view's namespace inward, as `NSpid` lists them
+    /// where this view's namespace is the reader's (`[DetTid]` in the
+    /// container's), or `None` where it is not visible there.
+    pub fn pids_of(&self, task: DetTid) -> Option<Vec<i32>> {
         match self.namespace {
-            None => Some(task.as_raw()),
+            None => Some(vec![task.as_raw()]),
             Some(_) => self
                 .members
                 .iter()
                 .find(|(member, _)| *member == task)
-                .map(|(_, local)| *local),
+                .map(|(_, pids)| pids.clone()),
         }
     }
 }
@@ -331,10 +341,8 @@ impl PidNamespaces {
                 .levels
                 .iter()
                 .filter_map(|(task, levels)| {
-                    levels
-                        .iter()
-                        .find(|(level, _)| *level == init)
-                        .map(|(_, pid)| (*task, *pid))
+                    let at = levels.iter().position(|(level, _)| *level == init)?;
+                    Some((*task, levels[at..].iter().map(|(_, pid)| *pid).collect()))
                 })
                 .collect(),
         };
@@ -440,7 +448,7 @@ mod tests {
         ns.record_procfs_instance(16, t(2));
         let grandchild = ns.procfs_instance_view(14).unwrap();
         assert_eq!(grandchild.namespace, Some(t(6)));
-        assert_eq!(grandchild.members, vec![(t(6), 1), (t(7), 2)]);
+        assert_eq!(grandchild.members, vec![(t(6), vec![1]), (t(7), vec![2])]);
         assert_eq!(grandchild.resolve(1), Some(t(6)));
         assert_eq!(grandchild.resolve(3), None);
         assert_eq!(grandchild.localize(t(7)), Some(2));
@@ -449,8 +457,15 @@ mod tests {
         let outer = ns.procfs_instance_view(15).unwrap();
         assert_eq!(
             outer.members,
-            vec![(t(4), 1), (t(5), 2), (t(6), 3), (t(7), 4)]
+            vec![
+                (t(4), vec![1]),
+                (t(5), vec![2]),
+                (t(6), vec![3, 1]),
+                (t(7), vec![4, 2])
+            ]
         );
+        assert_eq!(outer.pids_of(t(7)), Some(vec![4, 2]));
+        assert_eq!(outer.localize(t(6)), Some(3));
         let container = ns.procfs_instance_view(16).unwrap();
         assert_eq!(container.namespace, None);
         assert_eq!(container.resolve(5), Some(t(5)));

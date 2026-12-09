@@ -159,6 +159,7 @@ pub(crate) mod other_process_procfs;
 #[cfg(test)]
 mod prefilter_tests;
 mod procfs_alias;
+pub(crate) mod procfs_instance;
 pub(crate) mod procfs_levels;
 pub(crate) mod procfs_numbers;
 mod rendered_fdinfo;
@@ -8575,6 +8576,31 @@ impl<T: RecordOrReplay> Detcore<T> {
             ),
             None => (observed_path, procfs_spelling, None),
         };
+        // A name below a procfs instance a task in a nested PID namespace
+        // mounted, where Detcore decides those (KVM): the same name below the
+        // run's `/proc`, each task by its DetTid, served as that is
+        // (`procfs_instance`). Its root and system-wide directories are the
+        // instance's own placeholders, found by the object below
+        // (`system_directory_opened`).
+        let instance = if path.as_os_str().is_empty() {
+            None
+        } else {
+            Box::pin(self.instance_spelling(guest, &observed_path)).await
+        };
+        let procfs_spelling = match &instance {
+            Some(spelling) => {
+                Self::enter_instance_call(guest);
+                if spelling.is_root() {
+                    procfs_spelling
+                } else {
+                    match spelling.run() {
+                        Ok(run) => run,
+                        Err(errno) => return Err(errno.into()),
+                    }
+                }
+            }
+            None => procfs_spelling,
+        };
         crate::race_probe::delay(crate::race_probe::PROCFS_SPELLING_RESOLVED).await;
         if guest.config().record_host_inputs && call.flags().contains(OFlag::O_CREAT) {
             // It may create the file it opens. Reported before the open runs,
@@ -8620,12 +8646,28 @@ impl<T: RecordOrReplay> Detcore<T> {
         // open of a rendered `comm` for writing included, which it refuses
         // with no injected call (`open_rendered_procfs`,
         // `rendered_procfs::asks_to_write_comm`).
-        if let Some(target) = rendered.filter(|target| {
+        if let Some(mut target) = rendered.filter(|target| {
             !(target.via_link && call.flags().contains(OFlag::O_PATH | OFlag::O_NOFOLLOW))
         }) {
+            // Read through an instance, it shows the instance's numbers.
+            if let Some(spelling) = &instance {
+                target.procfs.bind_instance(spelling.device);
+                target.procfs.bind_link_name(observed_path.clone());
+            }
             let result = self.open_rendered_procfs(guest, call.flags(), target).await;
             resource_release_all(guest).await;
             return result;
+        }
+        // Any other name below one of an instance's tasks (a task's
+        // directory, its descriptor directory, a file Detcore does not
+        // render): refused by name, never served with the run's numbers.
+        if let Some(spelling) = &instance
+            && spelling.names_task()
+        {
+            resource_release_all(guest).await;
+            return self
+                .refuse_instance_name(guest, Sysno::openat, &observed_path, "an open")
+                .await;
         }
         // `/proc` itself, or the caller's own descriptor directory, which
         // Detcore serves on a placeholder descriptor, listing them from its
@@ -8634,28 +8676,44 @@ impl<T: RecordOrReplay> Detcore<T> {
         // (`descriptor_directory`).
         if !path.as_os_str().is_empty()
             && !Self::starts_at_a_recorded_link(guest, call.dirfd(), &path)
-            && let Some(opened) = match self
-                .descriptor_directory_opened(
-                    guest,
-                    guest_spelled
-                        .as_ref()
-                        .map_or(&observed_path, |(observed, _)| observed),
-                    guest_spelled
-                        .as_ref()
-                        .map_or(&procfs_spelling, |(_, spelling)| spelling),
-                    call.flags(),
-                )
-                .await
-            {
-                Some(opened) => Some(opened),
-                None => self.system_directory_opened(
+            && let Some(opened) = if instance.is_some() {
+                // A procfs instance's root or one of its system-wide
+                // directories (a name below one of its tasks was refused
+                // above): its own placeholder, by the object the lookup
+                // reaches, never the run's `/proc` by the spelling (after
+                // a `pivot_root` that made the instance `/proc`).
+                self.system_directory_opened(
                     guest,
                     &path,
                     guest_spelled
                         .as_ref()
                         .map_or(&observed_path, |(observed, _)| observed),
                     call.flags(),
-                ),
+                )
+            } else {
+                match self
+                    .descriptor_directory_opened(
+                        guest,
+                        guest_spelled
+                            .as_ref()
+                            .map_or(&observed_path, |(observed, _)| observed),
+                        guest_spelled
+                            .as_ref()
+                            .map_or(&procfs_spelling, |(_, spelling)| spelling),
+                        call.flags(),
+                    )
+                    .await
+                {
+                    Some(opened) => Some(opened),
+                    None => self.system_directory_opened(
+                        guest,
+                        &path,
+                        guest_spelled
+                            .as_ref()
+                            .map_or(&observed_path, |(observed, _)| observed),
+                        call.flags(),
+                    ),
+                }
             }
         {
             let name_and_slash = descriptor_directory::ends_in_a_name_and_slash(
@@ -9516,6 +9574,20 @@ impl<T: RecordOrReplay> Detcore<T> {
                         Path::new("/proc").join(within.strip_prefix("/").unwrap_or(&within));
                     procfs = ProcfsFile::from_path(&named)
                         .filter(ProcfsFile::may_be_named_by_provenance);
+                    // Reached through a procfs instance of a nested PID
+                    // namespace, which the kernel numbers in that namespace
+                    // itself: the same file below the run's `/proc`, its task
+                    // named by its DetTid, where its bytes are the kernel's
+                    // sanitized (`procfs_instance`).
+                    if procfs.is_none() {
+                        procfs = Box::pin(self.instance_kernel_open(
+                            guest,
+                            DetStat::from(stat).dev,
+                            &within,
+                            cpus,
+                        ))
+                        .await;
+                    }
                     // A file Detcore renders or sanitizes through `/proc`
                     // that this open reached through another procfs mount
                     // (`mount -t proc proc DIR`, a bind of `/proc`) would
@@ -12791,7 +12863,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     .thread_state()
                     .with_detfd(call.fd(), |detfd| detfd.procfs_is_rendered_status())? =>
             {
-                Some(Box::pin(self.rendered_task_status(guest, stat)).await?)
+                Some(Box::pin(self.rendered_task_status(guest, call.fd(), stat)).await?)
             }
             _ => None,
         };

@@ -199,6 +199,12 @@ pub(crate) struct TaskStatus {
     /// `--virtual-cpus`; `None` reports Hermit's single CPU in a 128-bit
     /// mask, as `sched_getaffinity` answers without it.
     pub(crate) cpus_allowed: Option<(CpuSet, u32)>,
+    /// For a `status` read through a procfs instance of a nested PID
+    /// namespace, the process's and the task's pids from that namespace
+    /// inward, which `NStgid` and `NSpid` list (`task_state`'s loop over
+    /// `pid->numbers` from `ns->level`, fs/proc/array.c); `None` lists the
+    /// one number `Tgid` and `Pid` show, as for the run's `/proc`.
+    pub(crate) namespace_pids: Option<(Vec<i32>, Vec<i32>)>,
 }
 
 /// `status`'s `State` line for `stat`'s state letter (`task_state_array`,
@@ -263,8 +269,22 @@ pub(crate) fn render_status(status: &TaskStatus) -> Vec<u8> {
         .join(" ");
     groups.push(' ');
     line("Groups", groups);
-    line("NStgid", tgid.to_string());
-    line("NSpid", stat.pid.to_string());
+    let listed = |pids: &[i32]| {
+        pids.iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join("\t")
+    };
+    match &status.namespace_pids {
+        Some((tgids, pids)) => {
+            line("NStgid", listed(tgids));
+            line("NSpid", listed(pids));
+        }
+        None => {
+            line("NStgid", tgid.to_string());
+            line("NSpid", stat.pid.to_string());
+        }
+    }
     line("NSpgid", facts.process_group.to_string());
     line("NSsid", facts.session.to_string());
     line("Kthread", "0".to_owned());
@@ -378,7 +398,24 @@ mod tests {
                 ambient: None,
             },
             cpus_allowed: None,
+            namespace_pids: None,
         }
+    }
+
+    /// Read through a procfs instance of a nested PID namespace, `NStgid`
+    /// and `NSpid` list the pids from that namespace inward, tab-separated,
+    /// as Linux's `task_state` prints them; the other lines are unchanged.
+    #[test]
+    fn a_status_in_an_instances_namespace_lists_its_namespace_pids() {
+        let mut nested = status(false, false);
+        nested.namespace_pids = Some((vec![3, 1], vec![4, 2]));
+        let text = String::from_utf8(render_status(&nested)).unwrap();
+        assert!(text.contains("\nNStgid:\t3\t1\nNSpid:\t4\t2\n"), "{text}");
+        let plain = String::from_utf8(render_status(&status(false, false))).unwrap();
+        assert_eq!(
+            text.replace("NStgid:\t3\t1\nNSpid:\t4\t2", "NStgid:\t7\nNSpid:\t9"),
+            plain
+        );
     }
 
     fn names(text: &[u8]) -> Vec<String> {

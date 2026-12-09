@@ -369,6 +369,100 @@ pub(crate) fn noted_procfs_instance(device: u64) -> bool {
         .contains(&device)
 }
 
+/// The raw devices of the procfs instances this tool process recorded
+/// ([`PROCFS_INSTANCES`]).
+fn noted_procfs_instances() -> Vec<u64> {
+    PROCFS_INSTANCES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .copied()
+        .collect()
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-procfs-instance): a name below a
+// recorded procfs instance, found by the instance's mounts.
+/// The procfs instance this tool process recorded ([`PROCFS_INSTANCES`])
+/// whose mount the absolute path `path`, in the tool's view of the guest's
+/// mount namespace (`rendered_procfs::GuestProcfs`), is at or below, with
+/// the path's name within procfs: that mount's root within procfs joined to
+/// the path below its mount point, as [`respelled_below_procfs_bind`] names a
+/// path below a bind of the run's procfs. The mount is the instance mount
+/// whose mount point is the longest one at or above `path`, by the calling
+/// thread's own mount table (`/proc/thread-self`, [`procfs_mounts_at`]), read
+/// again once where the table read before places the path below none; the
+/// mount point must be the root of a mount of the instance, as the kernel's
+/// lookup of it finds (so a mount over it, or a mount point that moved, is
+/// none). `None` for any other path, and for one with a `..` component,
+/// which the kernel walks through the names before it.
+pub(crate) fn below_procfs_instance(path: &Path) -> Option<(u64, PathBuf)> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return None;
+    }
+    let task = Path::new("/proc/thread-self");
+    let devices = noted_procfs_instances();
+    let longest = |reread: bool| {
+        devices
+            .iter()
+            .filter_map(|&device| {
+                let mounts = procfs_mounts_at(task, device, reread).ok()??;
+                let mount = mounts
+                    .iter()
+                    .filter(|mount| path.starts_with(&mount.mount_point))
+                    .max_by_key(|mount| mount.mount_point.components().count())?
+                    .clone();
+                Some((device, mount))
+            })
+            .max_by_key(|(_, mount)| mount.mount_point.components().count())
+    };
+    let (device, mount) = longest(false).or_else(|| longest(true))?;
+    if kernel_stat_followed(&mount.mount_point).ok()?.st_dev != device
+        || mount_root(&mount.mount_point).ok()?? != mount.id
+    {
+        return None;
+    }
+    let below = path.strip_prefix(&mount.mount_point).ok()?;
+    Some((device, mount.root.join(below)))
+}
+
+/// Whether the calling thread's current call serves a name below a recorded
+/// procfs instance as the same name below the run's `/proc`, which the
+/// call's handler respelled it to (`syscalls::files::procfs_instance`): Detcore
+/// then serves that call as one whose `/proc` is the run's procfs
+/// (`Detcore::proc_is_run_procfs`). Set by that handler for the rest of the
+/// call and cleared at every call's entry, so it never outlives one; a new or
+/// copied thread state serves no call.
+#[derive(Debug, Default)]
+pub(crate) struct InstanceCall(std::sync::atomic::AtomicBool);
+
+impl Clone for InstanceCall {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl InstanceCall {
+    /// The current call serves a name below a recorded procfs instance.
+    pub(crate) fn enter(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A new call serves none yet.
+    pub(crate) fn clear(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the current call serves one.
+    pub(crate) fn active(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// The `/proc` spelling of the absolute guest path `path`, where it reaches
 /// an object on the run's own procfs ([`run_procfs_device`]) through a mount
 /// of it other than `/proc`: a bind of `/proc`, or of a directory below it,

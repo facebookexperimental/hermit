@@ -9773,8 +9773,9 @@ pub enum SignalScope {
 /// `OutsideFedSignalsOf`, the record and the query of an outside-fed
 /// producer's signals for the one process its owner names, and drops
 /// `OutsideFedSignals`, the query for every process, which no build sends any
-/// more. 93 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 93;
+/// more. 94 makes `ProcfsInstanceView` carry each member's pids from the
+/// instance's namespace inward. 94 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 94;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
