@@ -715,13 +715,6 @@ impl Scheduler {
         if let Some(reason) = &runtime.failed {
             return Err(reason.clone());
         }
-        if !runtime
-            .logical
-            .as_ref()
-            .is_some_and(|logical| logical.is_computing(thread))
-        {
-            self.logical_effect_is_exclusive(thread)?;
-        }
         let parent = self
             .registered_process(thread)
             .ok_or("logical-frontier-sigchld-parent-unregistered")?;
@@ -763,8 +756,8 @@ impl Scheduler {
     }
 
     /// Consume a proved notification after the ordinary dequeue ledger.
-    /// Running compute retains its entire controller state; an ordinary
-    /// non-compute signal callback must still hold exclusive effect custody.
+    /// Ordinary signal callbacks require exclusive effect custody. Only the
+    /// separate authenticated transport may run inside a compute region.
     pub(crate) fn logical_discard_child_signal(
         &mut self,
         thread: DetTid,
@@ -772,6 +765,7 @@ impl Scheduler {
         child: i32,
         status: i32,
     ) -> Result<(), String> {
+        self.logical_effect_is_exclusive(thread)?;
         let parent = self.logical_ignored_child_witness(thread, code, child, status)?;
         self.logical_consume_child_signal(thread, parent, child)
     }
@@ -817,7 +811,7 @@ impl Scheduler {
             .ok_or("logical-child-signal-controller-unavailable")?
             .check_compute_transport(thread, mm, region)?;
         let parent = self.logical_ignored_child_witness(thread, code, child, status)?;
-        self.child_exit_sigchld_control_for_receiver(
+        let answer = self.child_exit_sigchld_control_for_receiver(
             thread,
             child_exit_sigchld::ChildExitSigchldControl::Taken {
                 code,
@@ -826,6 +820,9 @@ impl Scheduler {
                 admits: true,
             },
         );
+        if answer != child_exit_sigchld::ChildExitSigchldAnswer::Claimed(false) {
+            return Err("logical-frontier-sigchld-unexpected-ledger-answer".into());
+        }
         self.logical_consume_child_signal(thread, parent, child)
     }
 
@@ -977,15 +974,14 @@ impl Scheduler {
                 let retired = !self.next_turns.contains_key(&owner);
                 let parked = !self.run_queue.contains_tid(owner);
                 if retired || parked {
-                    if runtime.logical.as_ref().unwrap().has_owner(owner) {
-                        if let Err(reason) = runtime
+                    if runtime.logical.as_ref().unwrap().has_owner(owner)
+                        && let Err(reason) = runtime
                             .logical
                             .as_mut()
                             .unwrap()
                             .retire_or_park(owner, retired)
-                        {
-                            return Action::Failed(reason);
-                        }
+                    {
+                        return Action::Failed(reason);
                     }
                     runtime.serial_owner = None;
                     if retired {
@@ -1702,7 +1698,7 @@ mod tests {
     }
 
     #[test]
-    fn ignored_child_notification_preserves_running_compute_frontier() {
+    fn ordinary_ignored_child_notification_requires_exclusive_effect_custody() {
         let (mut scheduler, parent, child, ready) = logical_child_exit_fixture();
         scheduler
             .logical_child_exit_admission(child, child)
@@ -1739,8 +1735,8 @@ mod tests {
         );
         assert_eq!(
             scheduler.logical_discard_child_signal(parent, libc::CLD_EXITED, child.as_raw(), 17),
-            Ok(()),
-            "a proved ignored child notification must not end a compute region"
+            Err("logical-effect-without-exclusive-custody".into()),
+            "only the authenticated transport may consume a signal while computing"
         );
         assert_eq!(
             format!("{:?}", scheduler.parallel_runtime.as_ref().unwrap().logical),
@@ -1843,6 +1839,39 @@ mod tests {
             );
         }
         assert!(scheduler.complete_child_exit_publication(child));
+        for (owner, field) in [(None, "SigCgt"), (Some(parent), "SigBlk"), (None, "SigIgn")] {
+            scheduler
+                .test_signal_masks
+                .insert((parent, owner, field), kernel_signal_bit(libc::SIGCHLD));
+            assert_eq!(
+                scheduler.logical_discard_child_signal_transport(
+                    parent,
+                    MmId::initial(parent),
+                    grant.region,
+                    libc::CLD_EXITED,
+                    child.as_raw(),
+                    17
+                ),
+                Err("logical-frontier-sigchld-disposition-unproven".into()),
+                "caught, blocked and explicitly ignored signals are not the default-ignore transport"
+            );
+            assert!(scheduler.child_exit_sigchld.attributed.is_empty());
+            assert!(
+                !scheduler
+                    .parallel_runtime
+                    .as_ref()
+                    .unwrap()
+                    .logical_ignored_children[&(parent, child.as_raw())]
+                    .consumed
+            );
+            assert_eq!(
+                format!("{:?}", scheduler.parallel_runtime.as_ref().unwrap().logical),
+                before
+            );
+            scheduler
+                .test_signal_masks
+                .insert((parent, owner, field), 0);
+        }
         scheduler
             .logical_discard_child_signal_transport(
                 parent,
@@ -1891,6 +1920,59 @@ mod tests {
                 )
                 .unwrap_err(),
             "logical-signal-transport-stale-region"
+        );
+    }
+
+    #[test]
+    fn ignored_child_transport_refuses_a_substituted_ledger_answer() {
+        let (mut scheduler, parent, child, ready) = logical_child_exit_fixture();
+        scheduler
+            .logical_remember_discarded_child(parent, child)
+            .unwrap();
+        scheduler.child_exit_publications_pending.insert(child);
+        assert!(scheduler.complete_child_exit_publication(child));
+        let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+        runtime.serial_owner = None;
+        runtime
+            .logical
+            .as_mut()
+            .unwrap()
+            .step(LogicalTime::ZERO, &BTreeSet::new())
+            .unwrap();
+        let grant = ready.try_read().unwrap().unwrap();
+        let before = format!("{:?}", runtime.logical);
+
+        // Fault injection: another committed send is outside this profile.
+        // The real ledger then substitutes a send-window answer. Attribution
+        // alone must not silently accept it as our original kernel copy.
+        scheduler.models_signal_targets = true;
+        scheduler.child_exit_sigchld_control(
+            parent,
+            child_exit_sigchld::ChildExitSigchldControl::SharedSent { target: parent },
+        );
+        assert_eq!(
+            scheduler.logical_discard_child_signal_transport(
+                parent,
+                MmId::initial(parent),
+                grant.region,
+                libc::CLD_EXITED,
+                child.as_raw(),
+                17
+            ),
+            Err("logical-frontier-sigchld-unexpected-ledger-answer".into()),
+            "transport must authenticate the duplicate ledger's exact answer"
+        );
+        assert!(
+            !scheduler
+                .parallel_runtime
+                .as_ref()
+                .unwrap()
+                .logical_ignored_children[&(parent, child.as_raw())]
+                .consumed
+        );
+        assert_eq!(
+            format!("{:?}", scheduler.parallel_runtime.as_ref().unwrap().logical),
+            before
         );
     }
 

@@ -3613,9 +3613,7 @@ impl GlobalTool for GlobalState {
                 let result = if sched.backend_failed() || !sched.rpc_incarnation_matches(tid, mm) {
                     Err("logical-child-signal-stale-incarnation".to_owned())
                 } else {
-                    sched
-                        .logical_effect_is_exclusive(tid)
-                        .and_then(|()| sched.logical_discard_child_signal(tid, code, child, status))
+                    sched.logical_discard_child_signal(tid, code, child, status)
                 };
                 return (None, GlobalResponse::LogicalDiscardChildSignal(result));
             }

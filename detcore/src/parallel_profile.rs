@@ -161,6 +161,21 @@ where
     }
 }
 
+/// The first profile admits only the ignored-by-default notification of an
+/// ordered child exit. No asynchronous user handler or deadline is admitted.
+pub(crate) async fn signal<G, T>(guest: &mut G, signal: i32) -> Result<(), reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    crate::tool_global::logical_effect_check(guest).await?;
+    if signal == libc::SIGCHLD && default_child_signal(guest.thread_state()) {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!("logical-frontier-signal-unsupported: {signal}").into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,20 +220,5 @@ mod tests {
         tasks.exit_reported(child);
         assert!(allowed(&tasks));
         assert!(!allowed(&LiveTasks::unknown().lock().unwrap()));
-    }
-}
-
-/// The first profile admits only the ignored-by-default notification of an
-/// ordered child exit. No asynchronous user handler or deadline is admitted.
-pub(crate) async fn signal<G, T>(guest: &mut G, signal: i32) -> Result<(), reverie::Error>
-where
-    G: Guest<Detcore<T>>,
-    T: RecordOrReplay,
-{
-    crate::tool_global::logical_effect_check(guest).await?;
-    if signal == libc::SIGCHLD && default_child_signal(guest.thread_state()) {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("logical-frontier-signal-unsupported: {signal}").into())
     }
 }

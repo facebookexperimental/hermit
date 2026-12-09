@@ -166,6 +166,7 @@ pub static BOTTOM_CFG: LazyLock<Config> = LazyLock::new(|| {
         container_procfs: true,
         sequentialize_threads: false,
         experimental_parallel_processes: 0,
+        experimental_parallel_policy: Default::default(),
         experimental_parallel_spawn_burst: false,
         runs_post_fork: DEFAULT_CFG.runs_post_fork,
         passthru_opt: false,
@@ -326,6 +327,7 @@ pub static MIDDLE_CFG: LazyLock<Config> = LazyLock::new(|| {
         container_procfs: true,
         sequentialize_threads: false,
         experimental_parallel_processes: 0,
+        experimental_parallel_policy: Default::default(),
         experimental_parallel_spawn_burst: false,
         runs_post_fork: DEFAULT_CFG.runs_post_fork,
         passthru_opt: false,
@@ -487,6 +489,7 @@ pub static TOP_CFG: LazyLock<Config> = LazyLock::new(|| {
         sequentialize_threads: true,
         // These standard configs retain the ordinary scheduling policy.
         experimental_parallel_processes: 0,
+        experimental_parallel_policy: Default::default(),
         experimental_parallel_spawn_burst: false,
         runs_post_fork: DEFAULT_CFG.runs_post_fork,
         passthru_opt: false,

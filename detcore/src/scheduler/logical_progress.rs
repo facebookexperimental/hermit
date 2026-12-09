@@ -590,12 +590,6 @@ impl LogicalProgress {
         self.owners.get(&tid).is_some_and(Owner::held)
     }
 
-    pub(super) fn is_computing(&self, tid: DetTid) -> bool {
-        self.owners
-            .get(&tid)
-            .is_some_and(|owner| matches!(owner.stage, Stage::Computing))
-    }
-
     /// A physical signal-delivery stop inside an existing region is not a
     /// progress report. Authenticate its permission without sampling, settling
     /// or changing any counter, round, checkpoint or effect sequence.
