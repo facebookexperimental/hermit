@@ -14386,6 +14386,174 @@ impl<T: RecordOrReplay> Detcore<T> {
         result
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-copy-file-range): copy_file_range
+    // handed to the kernel in the caller's turn, its destination ordered as a
+    // write's.
+    /// SYS_copy_file_range. The kernel copies between the two descriptors in
+    /// the caller's turn (fs/read_write.c, `copy_file_range` and
+    /// `vfs_copy_file_range`), so every answer is the kernel's, in its order
+    /// of checks: `EBADF` for a descriptor it cannot look up, `EFAULT` for an
+    /// offset it cannot read or write back, `EINVAL` for a flag, `EISDIR` or
+    /// `EINVAL` unless both are regular files and `EBADF` unless they are open
+    /// for reading and for writing without `O_APPEND`
+    /// (`generic_file_rw_checks`), `EXDEV` for files on two superblocks whose
+    /// filesystems do not copy between them (`generic_copy_file_checks`, since
+    /// Linux 5.19), `EINVAL` for overlapping ranges of one file, and otherwise
+    /// the number of bytes copied, which also advances the offsets as Linux
+    /// does.
+    ///
+    /// That count is deterministic. Both endpoints are regular files, which
+    /// never wait for another task, so the kernel copies to the end of the
+    /// input or `len` bytes (at most `MAX_RW_COUNT`), short only where a
+    /// filesystem's clone rounds the range to its blocks (`remap_file_range`
+    /// with `REMAP_FILE_CAN_SHORTEN`). All of that follows from the files'
+    /// sizes and contents and the run's filesystems, which Hermit takes as
+    /// fixed inputs. The guest's threads run one at a time, and the
+    /// destination's contents are ordered as a write's, so no other guest
+    /// write lands between the copy's read and its write. A copy that wrote
+    /// bytes moves the destination's virtual modification time, as a write
+    /// does. A copy from a procfs file Detcore serves is answered from
+    /// Detcore's model ([`Self::copy_from_procfs`]): `EXDEV` to another
+    /// filesystem, and 0 within procfs, whose files have size 0, as Linux
+    /// answers without reading.
+    ///
+    /// Before, Detcore answered every call `ENOSYS`, as a kernel before 4.5
+    /// does. crun falls back to `read` and `write` only on `EINVAL` and
+    /// `EXDEV` (libcrun/utils.c, `copy_from_fd_to_fd`), so `podman start` of
+    /// a container whose tmpfs mount copies the image's files up failed.
+    pub async fn handle_copy_file_range<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::CopyFileRange,
+    ) -> Result<i64, Error> {
+        let procfs_input = guest
+            .thread_state()
+            .with_detfd(call.fd_in(), |detfd| {
+                detfd.procfs_position().is_some() || detfd.record_sequence_unknown()
+            })
+            .unwrap_or(false);
+        if procfs_input {
+            return Self::copy_from_procfs(guest, call);
+        }
+        // A destination Detcore does not track is left to the kernel, which
+        // answers it (EBADF for one that is not open); one that is not a
+        // regular file is the kernel's EINVAL or EISDIR, with nothing to order.
+        let destination = guest
+            .thread_state()
+            .with_detfd(call.fd_out(), |detfd| {
+                (
+                    detfd.ty(),
+                    detfd.resource(),
+                    detfd.stat().map(|stat| stat.raw_inode()),
+                )
+            })
+            .ok()
+            .filter(|(ty, _, _)| matches!(ty, FdType::Regular | FdType::Memfd));
+        let dettid = guest.thread_state().dettid;
+        let mut resources = Resources::new(dettid);
+        let ordered = destination.is_some();
+        let out_inode = destination
+            .as_ref()
+            .and_then(|(_, _, raw_inode)| *raw_inode);
+        if let Some((_, out_resource, raw_inode)) = destination {
+            // `raw_inode` is the descriptor's cached host inode, which must be
+            // determinized before it names a resource; `touch_file` below
+            // takes it raw.
+            let out_resource = match out_resource {
+                Some(resource) => Some(resource),
+                None => match raw_inode {
+                    Some(raw) => Some(ResourceID::FileContents(
+                        determinize_inode(guest, raw).await.0,
+                    )),
+                    None => None,
+                },
+            };
+            if let Some(resource) = out_resource {
+                resources.insert(resource, Permission::W);
+            }
+        }
+        resources.fyi("copy_file_range");
+        resource_request(guest, resources).await;
+
+        let result = self
+            .record_or_replay(guest, call)
+            .await
+            .map_err(Error::from);
+        if guest.config().virtualize_metadata
+            && ordered
+            && matches!(&result, Ok(copied) if *copied > 0)
+        {
+            let inode =
+                out_inode.expect("virtualized metadata requires stat data for copy_file_range");
+            touch_file(guest, inode).await;
+        }
+        resource_release_all(guest).await;
+        result
+    }
+
+    /// [`Self::handle_copy_file_range`] from a procfs file Detcore serves,
+    /// answered from Detcore's model without the kernel, so that a replay,
+    /// whose descriptor for the file is not the kernel's procfs file, answers
+    /// as the recording did. Linux reads nothing from procfs here: it makes
+    /// its checks in its order (`copy_file_range`, `generic_file_rw_checks`,
+    /// `generic_copy_file_checks`), `EBADF` for a destination it cannot look
+    /// up, `EFAULT` for an offset it cannot read, `EINVAL` for a flag,
+    /// `EISDIR` or `EINVAL` for a destination that is not a regular file,
+    /// `EBADF` for an input not open for reading or a destination not open
+    /// for writing or open with `O_APPEND`, then `EXDEV` for a destination on
+    /// another filesystem (since Linux 5.19), and otherwise copies to the
+    /// input's size, which is 0 for procfs files: 0.
+    fn copy_from_procfs<G: Guest<Self>>(
+        guest: &mut G,
+        call: syscalls::CopyFileRange,
+    ) -> Result<i64, Error> {
+        let mode = |stat: Option<DetStat>| stat.map(|stat| stat.mode & libc::S_IFMT);
+        let input_flags = guest
+            .thread_state()
+            .with_detfd(call.fd_in(), |detfd| detfd.status_flags())?;
+        let (output_flags, output_mode, output_type, output_procfs) = guest
+            .thread_state()
+            .with_detfd(call.fd_out(), |detfd| {
+                (
+                    detfd.status_flags(),
+                    mode(detfd.stat()),
+                    detfd.ty(),
+                    detfd.procfs_position().is_some() || detfd.record_sequence_unknown(),
+                )
+            })
+            .map_err(|_| Errno::EBADF)?;
+        for offset in [call.off_in(), call.off_out()].into_iter().flatten() {
+            guest
+                .memory()
+                .read_value::<_, libc::loff_t>(offset)
+                .map_err(|_| Errno::EFAULT)?;
+        }
+        if call.flags() != 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let output_regular = match output_mode {
+            Some(mode) if mode == libc::S_IFDIR => return Err(Errno::EISDIR.into()),
+            Some(mode) => mode == libc::S_IFREG,
+            None => matches!(output_type, FdType::Regular | FdType::Memfd),
+        };
+        if !output_regular {
+            return Err(Errno::EINVAL.into());
+        }
+        let access = |flags: i32| flags & libc::O_ACCMODE;
+        if access(input_flags) == libc::O_WRONLY
+            || access(output_flags) == libc::O_RDONLY
+            || output_flags & libc::O_APPEND != 0
+        {
+            return Err(Errno::EBADF.into());
+        }
+        if output_procfs {
+            Ok(0)
+        } else {
+            Err(Errno::EXDEV.into())
+        }
+    }
+
     /// SYS_write system call.
     pub async fn handle_write<G: Guest<Self>>(
         &self,

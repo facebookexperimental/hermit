@@ -551,9 +551,10 @@ pub(crate) const fn classify_syscall(sysno: Sysno) -> SyscallClassification {
         // fall back to determinized read/write loops.
         | Sysno::sendfile
         // AUTONOMOUS-BOT-IMPLEMENTED
-        // TODO-HUMAN-REVIEW(PR-887): copy_file_range availability and behavior
-        // depend on the host kernel and filesystem pair. Return fixed ENOSYS so
-        // callers take their portable read/write fallback.
+        // TODO-HUMAN-REVIEW(nested-containers-copy-file-range): the kernel's
+        // copy between the two descriptors in the caller's turn, the
+        // destination ordered as a write (`Detcore::handle_copy_file_range`).
+        // Before, a fixed ENOSYS, which crun does not fall back from.
         | Sysno::copy_file_range
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(PR-855): Fail-closed refusal for zero-copy pipe
@@ -1628,7 +1629,6 @@ pub(crate) const fn is_deterministically_refused_syscall(sysno: Sysno) -> bool {
         || is_host_kernel_probe_syscall(sysno)
         || match sysno {
             Sysno::openat2
-            | Sysno::copy_file_range
             | Sysno::clock_settime
             | Sysno::io_uring_setup
             | Sysno::io_uring_enter
@@ -2395,11 +2395,15 @@ mod tests {
             assert_eq!(classify_syscall(sysno), SyscallClassification::Determinized);
         }
         // AUTONOMOUS-BOT-IMPLEMENTED
-        // TODO-HUMAN-REVIEW(PR-887)
+        // TODO-HUMAN-REVIEW(nested-containers-copy-file-range): handled, no
+        // longer a fixed refusal.
         assert_eq!(
             classify_syscall(Sysno::copy_file_range),
             SyscallClassification::Determinized
         );
+        assert!(!is_deterministically_refused_syscall(
+            Sysno::copy_file_range
+        ));
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(#877)
         // x86_64 only: aarch64 has readlinkat alone.
@@ -3314,7 +3318,6 @@ mod tests {
             Sysno::remap_file_pages,
             Sysno::name_to_handle_at,
             Sysno::openat2,
-            Sysno::copy_file_range,
             Sysno::clock_settime,
             // x86_64 only: futimesat and epoll_ctl_old are absent from the
             // aarch64 table.

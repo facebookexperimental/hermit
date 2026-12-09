@@ -8848,9 +8848,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     // TODO-HUMAN-REVIEW(PR-838): Review regular-file sendfile mediation.
                     Syscall::Sendfile(s) => self.handle_sendfile(guest, s).await,
                     // AUTONOMOUS-BOT-IMPLEMENTED
-                    // TODO-HUMAN-REVIEW(PR-887): Present a stable pre-4.5-kernel
-                    // boundary so callers use determinized read/write copying.
-                    Syscall::CopyFileRange(_) => Err(Error::Errno(Errno::ENOSYS)),
+                    // TODO-HUMAN-REVIEW(nested-containers-copy-file-range): the
+                    // kernel's copy in the caller's turn, the destination ordered
+                    // as a write (`handle_copy_file_range`); before, a fixed ENOSYS.
+                    Syscall::CopyFileRange(s) => self.handle_copy_file_range(guest, s).await,
                     // TODO-HUMAN-REVIEW(#794): vectored scatter/gather I/O, mirroring
                     // read/pread64/pwrite64/writev.
                     Syscall::Readv(s) if self.sock_diag_reply_fd(guest, s.fd()) => {
