@@ -381,6 +381,28 @@ results of separate runs, compare their summaries' `host_inputs` digests; for
 runs that read different host files, pin the files and rerun before calling
 a difference a Hermit divergence.
 
+## Not a class: a Linux answer Detcore gives otherwise, by name
+
+Some answers differ from Linux's on purpose and say so. They are the same in
+both runs of a `--verify`, so no comparison ever shows them; this list is where
+they are documented beside the code that gives them.
+
+- **seccomp's `SECCOMP_GET_ACTION_AVAIL`** answers `EOPNOTSUPP` for
+  `SECCOMP_RET_TRAP`, `SECCOMP_RET_KILL_THREAD`, `SECCOMP_RET_KILL_PROCESS`
+  and `SECCOMP_RET_USER_NOTIF`, which Linux offers (kernel/seccomp.c,
+  `seccomp_get_action_avail`). Detcore keeps a guest's filters itself and
+  gives effect to `ERRNO`, `TRACE`, `LOG` and `ALLOW`; a filter that returns
+  one of the first three for a call is refused by name at that call, since
+  Detcore does not yet raise seccomp's `SIGSYS`, and a filter that asks for a
+  user-notification listener is refused by name at installation. A program
+  that probes the actions first, as libseccomp does, takes its fallback for
+  the withheld ones (`detcore/src/guest_seccomp.rs`, `action_available`).
+- **`/proc/<pid>/oom_score_adj` and `oom_adj`** show and set Detcore's record
+  of the guest's value, which starts at 0, never the kernel's, whose value is
+  the launcher's; the kernel's OOM killer never sees the guest's value.
+  `/proc/<pid>/oom_score`, which the kernel computes from host memory, is
+  refused by name (`detcore/src/oom_score_adj.rs`).
+
 ## Why this class is only now visible
 
 `compare_io_buffers` became the default in

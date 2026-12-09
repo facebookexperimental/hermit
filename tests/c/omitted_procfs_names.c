@@ -220,14 +220,11 @@ static void check_absent(const char* path, int kvm_local_procfs) {
   unlink(link);
 }
 
-/* The level's names that KVM's own /proc refuses: its directories, and a
- * process's `limits` and `oom_score_adj`, which Detcore serves over the
- * kernel's file but does not yet render on every backend. A process's `io`
- * is Detcore's on every backend now. */
+/* The level's names that KVM's own /proc refuses: its directories. A
+ * process's `io`, `limits` and `oom_score_adj` are Detcore's on every
+ * backend now. */
 static int kvm_refuses(const char* path) {
-  return strcmp(path, "/proc/sys/fs") == 0 ||
-         strcmp(path, "/proc/self/limits") == 0 ||
-         strcmp(path, "/proc/self/oom_score_adj") == 0;
+  return strcmp(path, "/proc/sys/fs") == 0;
 }
 
 /* `path` opens; returns whether it was checked. */

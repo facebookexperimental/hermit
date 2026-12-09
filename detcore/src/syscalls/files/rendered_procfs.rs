@@ -1401,6 +1401,16 @@ pub(super) fn rendered_path_is_owner_only(path: &Path) -> bool {
 /// ([`FileAccess::may_write`]), not by the owner's write bit (declared).
 fn rendered_path_is_owner_writable(path: &Path) -> bool {
     crate::procfs::per_process_name(path).is_some_and(|name| name.filename == "comm")
+        || rendered_path_takes_owner_writes(path)
+}
+
+/// Whether `path` is a rendered process's `oom_score_adj` or `oom_adj`
+/// (mode 0644, `S_IRUGO|S_IWUSR` in fs/proc/base.c), whose owner may open it
+/// for writing, and whose writes Detcore answers from its record
+/// (`Detcore::write_oom`).
+fn rendered_path_takes_owner_writes(path: &Path) -> bool {
+    crate::procfs::per_process_name(path)
+        .is_some_and(|name| matches!(name.filename, "oom_score_adj" | "oom_adj"))
 }
 
 /// Where Detcore's lexical walk of an absolute `/proc` spelling that holds a
@@ -2164,6 +2174,10 @@ pub(super) struct FileAccess {
     dac_override: bool,
     /// `CAP_SYS_ADMIN`: a `security.` attribute may be changed.
     sys_admin: bool,
+    /// The file's mode lets its owner write it, and Detcore answers those
+    /// writes: a process's `oom_score_adj` and `oom_adj` (0644,
+    /// [`rendered_path_takes_owner_writes`]).
+    owner_writes: bool,
 }
 
 impl FileAccess {
@@ -2173,6 +2187,7 @@ impl FileAccess {
         readable: true,
         dac_override: false,
         sys_admin: false,
+        owner_writes: false,
     };
 
     /// The caller's own descriptor directory (mode 0500), which it owns and
@@ -2185,6 +2200,7 @@ impl FileAccess {
             readable: true,
             dac_override: true,
             sys_admin: capabilities & (1 << CAP_SYS_ADMIN) != 0,
+            owner_writes: false,
         }
     }
 
@@ -2196,15 +2212,26 @@ impl FileAccess {
             readable: true,
             dac_override: capabilities & (1 << CAP_DAC_OVERRIDE) != 0,
             sys_admin: capabilities & (1 << CAP_SYS_ADMIN) != 0,
+            owner_writes: false,
         }
     }
 
-    /// Whether the caller may write the file: every rendered file's mode
-    /// grants no one write access (0444; a fixed tunable's 0644 grants only
+    /// This access to a file whose mode lets its owner write it, and whose
+    /// writes Detcore answers ([`Self::owner_writes`]).
+    fn with_owner_writes(self) -> Self {
+        Self {
+            owner_writes: true,
+            ..self
+        }
+    }
+
+    /// Whether the caller may write the file: most rendered files' modes
+    /// grant no one write access (0444; a fixed tunable's 0644 grants only
     /// global root), so only `CAP_DAC_OVERRIDE` over an owner the caller's
-    /// namespace maps does.
+    /// namespace maps does; a process's `oom_score_adj` and `oom_adj`
+    /// (0644) its owner may write too.
     fn may_write(&self) -> bool {
-        self.dac_override
+        self.dac_override || (self.owner && self.owner_writes)
     }
 }
 
@@ -2917,6 +2944,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                 {
                     return Ok(None);
                 }
+                // A process's `limits` and its `oom_score_adj` files belong to
+                // the process the spelling names, bound now, as at a kernel
+                // open (`Detcore::procfs_owner_process`, the one rule).
+                if let Some(filename) = procfs.owner_process_name() {
+                    let owner = self.procfs_owner_process(guest, path, filename);
+                    procfs.bind_owner_process(owner);
+                }
             }
             if procfs.rendered_path(self.rendered_files(guest)).is_none() {
                 return Ok(None);
@@ -2956,13 +2990,26 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         // The descriptor is a placeholder, so the file it reopens is one
         // Detcore opened as rendered: the target keeps that state, whatever
-        // the session renders by path.
+        // the session renders by path, and the process its open bound a
+        // `limits` or `oom_score_adj` file to, as Linux's reopen reaches the
+        // same inode.
         let target = guest
             .thread_state()
-            .with_detfd(fd, |detfd| detfd.procfs_rendered_path())
+            .with_detfd(fd, |detfd| {
+                detfd
+                    .procfs_rendered_path()
+                    .map(|path| (path, detfd.procfs_owner_process()))
+            })
             .ok()
             .flatten()
-            .and_then(ProcfsFile::from_rendered_path)
+            .and_then(|(path, owner)| {
+                ProcfsFile::from_rendered_path(path).map(|mut procfs| {
+                    if procfs.owner_process_name().is_some() {
+                        procfs.bind_owner_process(owner);
+                    }
+                    procfs
+                })
+            })
             .map(|procfs| RenderedTarget {
                 procfs: procfs.into_rendered(),
                 via_link: true,
@@ -3272,7 +3319,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         } else {
             0
         };
-        Ok(FileAccess::owned_with(capabilities))
+        let access = FileAccess::owned_with(capabilities);
+        Ok(if rendered_path_takes_owner_writes(path) {
+            access.with_owner_writes()
+        } else {
+            access
+        })
     }
 
     /// The caller's capability set `set` (its low 64 bits), as `capget`
@@ -7514,6 +7566,23 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: &Syscall,
     ) -> Option<Result<i64, Error>> {
         let (sysno, args) = call.into_parts();
+        // A write to a process's `oom_score_adj` or `oom_adj` is Detcore's,
+        // from its record, which the call's handler answers
+        // (`Detcore::write_oom`): those files have a write method.
+        if matches!(
+            sysno,
+            Sysno::write | Sysno::writev | Sysno::pwrite64 | Sysno::pwritev | Sysno::pwritev2
+        ) && guest
+            .thread_state()
+            .with_detfd(args.arg0 as RawFd, |detfd| {
+                detfd
+                    .procfs_oom_file()
+                    .is_some_and(|(file, _)| file != crate::oom_score_adj::OomFile::Score)
+            })
+            .unwrap_or(false)
+        {
+            return None;
+        }
         if let Some(answer) = self.answer_rendered_procfs_write(guest, sysno, &args).await {
             return Some(answer.map_err(Error::from));
         }
@@ -8643,6 +8712,7 @@ fn could_name_rendered(path: &Path, files: RenderedFiles, renders_comm: bool) ->
             .iter()
             .filter(|name| renders_comm || **name != "comm")
             .filter(|name| files.address_space || !address_space_names.contains(*name))
+            .chain(ProcfsFile::RECORD_PER_PROCESS_NAMES.iter())
             .any(|name| name.as_bytes() == last)
         || (!last.is_empty() && last.iter().all(u8::is_ascii_digit))
 }

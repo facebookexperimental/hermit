@@ -1073,7 +1073,18 @@ impl RecordVersion {
 // all exited or exec'd now records Err(ENOSYS) where it recorded Ok(0).
 // A recording made before, with such a call, holds the other value. It
 // is refused here.
-pub(crate) const RECORD_VERSION: RecordVersion = RecordVersion(0x1b8);
+// 0x1b8 -> 0x1b9 (assigned by the nested-containers coordinator for SEC's
+// 387401dc, 74ae693a and 60919cb1): a guest's read of a process's
+// `limits` no longer returns the kernel's bytes; Detcore renders it from
+// the guest's virtual resource limits (387401dc). A write to a process's
+// `oom_score_adj` or `oom_adj` no longer reaches the kernel; Detcore keeps
+// the value in its own record and answers the write, with no kernel write
+// (74ae693a), for the process the file's spelling named at its open
+// (60919cb1). A recording made before, in which a guest read `limits` or
+// wrote one of those files, replays a different stream. It is refused
+// here. (ec58e5fd, which renders those files on every backend, changes
+// nothing under record and replay, where no procfs file is rendered.)
+pub(crate) const RECORD_VERSION: RecordVersion = RecordVersion(0x1b9);
 
 /// The last recording version whose `x86-64-v2` (named or absent)
 /// means the pre-psABI legacy table.
@@ -1102,7 +1113,7 @@ pub(crate) const LAST_PRE_PSABI_RECORD_VERSION: RecordVersion = RecordVersion(0x
 /// the version exists to prevent.
 ///
 /// RAISE THIS IN THE SAME COMMIT THAT RAISES RECORD_VERSION.
-const HIGHEST_SHIPPED_RECORD_VERSION: u32 = 0x1b8;
+const HIGHEST_SHIPPED_RECORD_VERSION: u32 = 0x1b9;
 
 const _: () = assert!(
     RECORD_VERSION.0 >= HIGHEST_SHIPPED_RECORD_VERSION,

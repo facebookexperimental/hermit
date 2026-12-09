@@ -209,6 +209,13 @@ pub(crate) fn per_process_inode(name: crate::procfs::PerProcessName) -> u64 {
     if let Some(fd) = name.filename.strip_prefix("fdinfo/") {
         return fdinfo_inode(name, fd);
     }
+    // The files Detcore answers from its per-process records (`limits`, the
+    // `oom_score_adj` files) came after the tags were full: each is hashed
+    // under the fdinfo tag by its name, whose letters no descriptor's digits
+    // spell, so no tagged file's number and no fdinfo's moves.
+    if crate::procfs::ProcfsFile::RECORD_PER_PROCESS_NAMES.contains(&name.filename) {
+        return hashed_per_process_inode(name, name.filename.as_bytes());
+    }
     let index = crate::procfs::ProcfsFile::PER_PROCESS_NAMES
         .iter()
         .position(|candidate| *candidate == name.filename)
@@ -256,6 +263,16 @@ pub(crate) fn per_process_inode(name: crate::procfs::PerProcessName) -> u64 {
 /// collide in 60 bits; Linux numbers each from a host-wide counter at its
 /// lookup (`get_next_ino`).
 fn fdinfo_inode(name: crate::procfs::PerProcessName, fd: &str) -> u64 {
+    hashed_per_process_inode(name, fd.as_bytes())
+}
+
+/// The inode number of a per-process file with no tag of its own: bit 63
+/// set and the file-index field 0, then the low 60 bits of the 64-bit FNV-1a
+/// hash of the task's numbers, their incarnations and `tail`, the file's
+/// part of its name (a descriptor's digits for an fdinfo, the file's name
+/// for one Detcore answers from its per-process records). Two such files
+/// share a number only where their hashes collide in 60 bits.
+fn hashed_per_process_inode(name: crate::procfs::PerProcessName, tail: &[u8]) -> u64 {
     let incarnation = name.incarnation.unwrap_or(crate::procfs::TaskIncarnation {
         process: 0,
         thread: None,
@@ -269,7 +286,7 @@ fn fdinfo_inode(name: crate::procfs::PerProcessName, fd: &str) -> u64 {
     let hash = fields.iter().fold(FNV_OFFSET_BASIS, |hash, field| {
         fnv1a(hash, &field.to_le_bytes())
     });
-    let hash = fnv1a(hash, fd.as_bytes());
+    let hash = fnv1a(hash, tail);
     // The low 60 bits: the width below bit 63 and the 3-bit file-index
     // field this number's layout had when `fdinfo_inode` was added (the
     // field is `TAG_BITS` wide now, and this hash takes none of it).
@@ -1803,6 +1820,73 @@ mod tests {
         }
         // The same file is the same number.
         assert_eq!(per_process_inode(name(3, None, 1, "fdinfo/3")), fdinfo);
+        // A pinned fdinfo number: hashing the files Detcore answers from its
+        // per-process records beside it moved no fdinfo's number.
+        assert_eq!(fdinfo, pinned_fdinfo_number());
+    }
+
+    /// The fdinfo number of descriptor 3 of process 3 (incarnation 1),
+    /// computed by the layout as `fdinfo_inode` had it before the files
+    /// Detcore answers from its records joined its hash.
+    fn pinned_fdinfo_number() -> u64 {
+        let hash = [3_u64, 0, 1, 0]
+            .iter()
+            .fold(FNV_OFFSET_BASIS, |hash, field| {
+                fnv1a(hash, &field.to_le_bytes())
+            });
+        1 << 63 | (fnv1a(hash, b"3") & ((1 << 60) - 1))
+    }
+
+    /// The files Detcore answers from its per-process records (`limits`, the
+    /// `oom_score_adj` files) take hashed numbers under the fdinfo tag: bit
+    /// 63 with file index 0, distinct from each other, from every tagged
+    /// file and from the task's fdinfo files, per task and incarnation; and
+    /// every tagged file keeps its number.
+    #[test]
+    fn the_record_files_take_hashed_numbers_and_move_no_other() {
+        use crate::procfs::BoundTask;
+        use crate::procfs::PerProcessName;
+        use crate::procfs::TaskIncarnation;
+        let name = |process, incarnation, filename| PerProcessName {
+            task: BoundTask {
+                process,
+                thread: None,
+            },
+            incarnation: Some(TaskIncarnation {
+                process: incarnation,
+                thread: None,
+            }),
+            filename,
+        };
+        let index = |inode: u64| (inode >> (PID_BITS * 2 + INCARNATION_BITS * 2)) & 0b111;
+        let mut seen = std::collections::BTreeSet::new();
+        for filename in crate::procfs::ProcfsFile::RECORD_PER_PROCESS_NAMES {
+            let inode = per_process_inode(name(3, 1, filename));
+            assert_eq!((inode >> 63, index(inode)), (1, 0), "{filename}");
+            assert!(seen.insert(inode), "{filename}");
+            assert_ne!(inode, per_process_inode(name(4, 1, filename)), "{filename}");
+            assert_ne!(inode, per_process_inode(name(3, 2, filename)), "{filename}");
+        }
+        for filename in crate::procfs::ProcfsFile::PER_PROCESS_NAMES {
+            assert!(
+                seen.insert(per_process_inode(name(3, 1, filename))),
+                "{filename}"
+            );
+        }
+        for fd in ["0", "1", "2", "3", "10", "255"] {
+            let fdinfo = crate::procfs::fdinfo_name(fd.parse().unwrap());
+            assert!(
+                seen.insert(per_process_inode(name(3, 1, fdinfo))),
+                "{fdinfo}"
+            );
+        }
+        // A tagged file's number is its fields: `cgroup`, tag 9.
+        assert_eq!(
+            per_process_inode(name(3, 1, "cgroup")),
+            9 << (PID_BITS * 2 + INCARNATION_BITS * 2)
+                | 3 << (PID_BITS + INCARNATION_BITS * 2)
+                | 1 << INCARNATION_BITS
+        );
     }
 
     /// An inode number of a per-process file tells apart 255 incarnations of

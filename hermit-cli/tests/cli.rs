@@ -9590,17 +9590,10 @@ fn detcore_omits_the_procfs_names_outside_the_level_on(test: &str, among: &[&str
     ];
     // KVM's own /proc refuses these level names: its directories (design
     // note, slices B3 and B4), but the caller's own task directories, which
-    // Detcore serves (package K slice K10); and a process's `limits` and
-    // `oom_score_adj`, which Detcore serves over the kernel's file
-    // (387401dc, 74ae693a) and does not yet render without it, as every
-    // per-process file it renders needs a tag its inode numbers have no
-    // room for (`procfs_inode::TAG_BITS`). A process's `io` is Detcore's on
-    // every backend (slice N3 of the kvm lane's verify-100 plan).
-    let kvm_refuses = [
-        "/proc/sys/fs",
-        "/proc/self/limits",
-        "/proc/self/oom_score_adj",
-    ];
+    // Detcore serves (package K slice K10). A process's `io` is Detcore's on
+    // every backend (slice N3 of the kvm lane's verify-100 plan), and so are
+    // its `limits` and `oom_score_adj` (dh-hdqssa).
+    let kvm_refuses = ["/proc/sys/fs"];
     // What KVM's own /proc (until slice B4 of
     // https://github.com/rrnewton/hermit/issues/4266 removes it) and its
     // missing inotify leave unchecked, which the guest names in its output.
@@ -14109,7 +14102,7 @@ fn a_recording_from_before_rendered_io_and_arch_status_is_refused_by_version() {
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
     assert_eq!(
-        metadata["version"], 0x1b8,
+        metadata["version"], 0x1b9,
         "RECORD_VERSION moved; point this test at the current version and the one before"
     );
     metadata["version"] = serde_json::json!(0x197);
@@ -14135,6 +14128,95 @@ fn a_recording_from_before_rendered_io_and_arch_status_is_refused_by_version() {
         stderr(&refused).contains("Version mismatch"),
         "a 0x197 recording was not refused by the version gate:\n{}",
         stderr(&refused)
+    );
+}
+
+static LIMITS_OOM_RECORD_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// tests/c/limits_oom_record.c: reads the process's `limits` and writes and
+/// reads back its `oom_score_adj`.
+fn limits_oom_record_guest() -> &'static Path {
+    LIMITS_OOM_RECORD_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("limits-oom-record");
+        fs::create_dir_all(&build_root).expect("failed to create limits-oom-record directory");
+        let guest = build_root.join("limits_oom_record");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/limits_oom_record.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile limits-oom-record guest");
+        assert!(
+            output.status.success(),
+            "limits-oom-record guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+/// A recording made before Detcore rendered a process's `limits` from the
+/// guest's virtual resource limits and kept its `oom_score_adj` in its own
+/// record (RECORD_VERSION 0x1b8: 387401dc, 74ae693a and 60919cb1) holds
+/// those operations differently: the read returned the kernel's bytes, and
+/// the write reached the kernel. Replayed by this binary it is refused by
+/// the version gate rather than replayed out of step. A recording this
+/// binary makes replays.
+#[test]
+fn a_recording_from_before_virtual_limits_and_oom_score_adj_is_refused_by_version() {
+    let guest = limits_oom_record_guest()
+        .to_str()
+        .expect("guest path is UTF-8")
+        .to_owned();
+    let data = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let directory = data.path().to_str().expect("data path is UTF-8");
+    let record_args = ["record", "--data-dir", directory, "--", guest.as_str()];
+    let record = hermit(&record_args);
+    assert_success(&record, &record_args);
+    assert!(
+        stdout(&record).contains("oom_score_adj: 500\n"),
+        "the recorded guest did not write its oom_score_adj:\n{}",
+        stdout(&record)
+    );
+    let replay_args = ["replay", "--autopilot", "--data-dir", directory];
+    let replay = hermit(&replay_args);
+    assert_success(&replay, &replay_args);
+    let metadata_path = {
+        let mut found = None;
+        for entry in fs::read_dir(data.path()).unwrap() {
+            let candidate = entry.unwrap().path().join("metadata.json");
+            if candidate.is_file() {
+                found = Some(candidate);
+            }
+        }
+        found.expect("no recording metadata.json")
+    };
+    let mut metadata: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
+    let recorded_version = metadata["version"].clone();
+    // 0x1b8 is of the psABI era, as this recording is, so its CPU profile
+    // fields stay: only the version decides.
+    metadata["version"] = serde_json::json!(0x1b8);
+    fs::write(&metadata_path, serde_json::to_string(&metadata).unwrap()).unwrap();
+    let refused = hermit(&replay_args);
+    assert!(
+        !refused.status.success(),
+        "a 0x1b8 recording was replayed:\n{}",
+        stderr(&refused)
+    );
+    assert!(
+        stderr(&refused).contains("Version mismatch, recording version RecordVersion(440)"),
+        "a 0x1b8 recording was not refused by the version gate:\n{}",
+        stderr(&refused)
+    );
+    assert_eq!(
+        recorded_version, 0x1b9,
+        "RECORD_VERSION moved; point this test at the current version and the one before"
     );
 }
 
@@ -61710,7 +61792,7 @@ fn the_4505_signal_guests_get_past_their_handlers_under_record() {
     };
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    assert_eq!(metadata["version"], 0x1b8, "RECORD_VERSION moved");
+    assert_eq!(metadata["version"], 0x1b9, "RECORD_VERSION moved");
     metadata["version"] = serde_json::json!(0x17f);
     // Drop the current recorder's CPU profile fields, so the era check does not fire first.
     if let Some(document) = metadata.as_object_mut() {
@@ -74179,7 +74261,7 @@ fn copy_recording(from: &Path, to: &Path) {
 /// A genuine recording made at the current RECORD_VERSION replays bit
 /// for bit. The fixture under tests/fixtures/recordings is the same
 /// static leak-reporting CPUID probe as the pre-split fixture, recorded
-/// with the same recipe at 0x1b8 (see its README), on the psABI
+/// with the same recipe at 0x1b9 (see its README), on the psABI
 /// x86-64-v2 table it binds by digest. Its guest prints a FIXED line
 /// for each of the seven bits that table hides and exits 1, so a replay
 /// on another table, or one that loses or reorders a recorded event,
@@ -74189,7 +74271,7 @@ fn copy_recording(from: &Path, to: &Path) {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn a_genuine_current_version_recording_replays_bit_for_bit() {
-    const ID: &str = "5f8c3ff5d5464effae05f17076e5c145";
+    const ID: &str = "637d5d7a4f0543d6a11ec6f2d3457a41";
     let recordings = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recordings");
     let expected =
         fs::read_to_string(recordings.join(format!("{ID}-expected-stdout.txt"))).unwrap();
@@ -74253,7 +74335,7 @@ fn a_genuine_pre_psabi_recording_is_refused_by_its_version() {
     let metadata_path = edited.data().join(ID).join("metadata.json");
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["version"] = 0x1b8.into();
+    metadata["version"] = 0x1b9.into();
     fs::write(&metadata_path, serde_json::to_string(&metadata).unwrap()).unwrap();
     let (status, stdout, stderr) = edited.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
     assert_ne!(status, Some(0), "{stderr}");
@@ -74271,7 +74353,7 @@ fn a_genuine_pre_psabi_recording_is_refused_by_its_version() {
     let metadata_path = forced.data().join(ID).join("metadata.json");
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["version"] = 0x1b8.into();
+    metadata["version"] = 0x1b9.into();
     let digest = detcore::virtual_cpuid_digest(&detcore::Config {
         cpu_profile: detcore_model::cpu_profile::CpuProfile::X86_64V2,
         ..Default::default()
@@ -74467,7 +74549,7 @@ fn the_checked_in_pre_psabi_recording_carries_no_host_environment() {
     // the current version, were made that way.
     for id in [
         "7a1b8833fde348c785270b61161d3a17",
-        "5f8c3ff5d5464effae05f17076e5c145",
+        "637d5d7a4f0543d6a11ec6f2d3457a41",
     ] {
         let metadata: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join(id).join("metadata.json")).unwrap())
@@ -80744,11 +80826,11 @@ read /proc/self/oom_score_adj: 550
 /// and lowering it below the target's minimum without `CAP_SYS_RESOURCE` is
 /// `EACCES` (`__set_oom_adj`); a write through a descriptor of a process
 /// reaped since is `ESRCH`; and a reopen through a descriptor's link names
-/// the same file. Checked against Linux's output, natively, and
-/// at L2 on ptrace. KVM's own /proc refuses these files until Detcore renders
-/// them on every backend.
+/// the same file. Checked against Linux's output, natively, and at L2 on
+/// ptrace and on KVM, where Detcore renders these files (dh-hdqssa).
 #[test]
 fn a_process_reaches_its_own_oom_score_adj_and_limits_by_every_spelling() {
+    let test = "a_process_reaches_its_own_oom_score_adj_and_limits_by_every_spelling";
     let guest = procfs_own_process_guest();
     let native = Command::new(guest)
         .stdin(Stdio::null())
@@ -80757,43 +80839,54 @@ fn a_process_reaches_its_own_oom_score_adj_and_limits_by_every_spelling() {
     assert!(native.status.success(), "native: {native:?}");
     assert_eq!(stdout(&native), PROCFS_OWN_PROCESS_OUTPUT, "native");
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let report = directory.path().join("verify.json");
-    let report_arg = report.to_str().expect("report path is UTF-8");
-    let mut command = hermit_command(&[
-        "run",
-        "--strict",
-        "--verify",
-        "--verify-strict",
-        "--verify-json",
-        report_arg,
-        "--base-env=minimal",
-        "--",
-        guest.to_str().expect("guest path is UTF-8"),
-    ]);
-    let evidence = directory.path().join("hermit");
-    let status = kvm_cancellation::bounded_command_with_budgets(
-        &mut command,
-        &evidence,
-        Duration::from_secs(60),
-        Duration::from_secs(240),
-        "procfs-own-process CPU budget",
-    );
-    let out = fs::read_to_string(evidence.join("stdout")).unwrap_or_default();
-    let err = fs::read_to_string(evidence.join("stderr")).unwrap_or_default();
+    let mut compared = Vec::new();
+    for backend in procfs_backends_among(test, &["ptrace", "kvm"]) {
+        let report = directory.path().join(format!("{backend}.json"));
+        let report_arg = report.to_str().expect("report path is UTF-8");
+        let mut command = hermit_command(&[
+            "--backend",
+            backend,
+            "run",
+            "--strict",
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            report_arg,
+            "--base-env=minimal",
+            "--",
+            guest.to_str().expect("guest path is UTF-8"),
+        ]);
+        let evidence = directory.path().join(backend);
+        let status = kvm_cancellation::bounded_command_with_budgets(
+            &mut command,
+            &evidence,
+            Duration::from_secs(60),
+            Duration::from_secs(240),
+            "procfs-own-process CPU budget",
+        );
+        let out = fs::read_to_string(evidence.join("stdout")).unwrap_or_default();
+        let err = fs::read_to_string(evidence.join("stderr")).unwrap_or_default();
+        assert!(
+            status.success(),
+            "{backend}: {status:?}\nstdout:\n{out}\nstderr:\n{err}"
+        );
+        assert_eq!(out, PROCFS_OWN_PROCESS_OUTPUT, "{backend}: stderr:\n{err}");
+        let verdict: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report).expect("read the verification report"))
+                .expect("parse the verification report");
+        assert_eq!(verdict["bitwise_parity"], true, "{backend}: {verdict}");
+        let messages = &verdict["compared_log_messages"];
+        assert!(
+            messages["left"].as_u64().is_some_and(|count| count > 0)
+                && messages["left"] == messages["right"],
+            "{backend} compared no INFO messages: {verdict}"
+        );
+        compared.push(backend);
+    }
+    eprintln!("{test} compared {compared:?}");
     assert!(
-        status.success(),
-        "{status:?}\nstdout:\n{out}\nstderr:\n{err}"
-    );
-    assert_eq!(out, PROCFS_OWN_PROCESS_OUTPUT, "stderr:\n{err}");
-    let verdict: serde_json::Value =
-        serde_json::from_slice(&fs::read(&report).expect("read the verification report"))
-            .expect("parse the verification report");
-    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
-    let compared = &verdict["compared_log_messages"];
-    assert!(
-        compared["left"].as_u64().is_some_and(|count| count > 0)
-            && compared["left"] == compared["right"],
-        "compared no INFO messages: {verdict}"
+        compared.contains(&"ptrace"),
+        "{test}: ptrace was not compared"
     );
 }
 
