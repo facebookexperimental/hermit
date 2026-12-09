@@ -59,7 +59,12 @@ fn usage() {
          on descriptor FD, which `hermit run --dap-listen` uses so that it, not\n\
          hermit-dap, reports an address it cannot listen on.\n\n\
          With --replay, hermit-dap starts and manages `hermit replay --serve-only`,\n\
-         enabling source-level stepBack and reverseContinue by replaying from the beginning."
+         enabling source-level stepBack and reverseContinue by replaying from the beginning.\n\
+         The replay serves GDB on 127.0.0.1:PORT (--gdbserver-port, default 1234), which the\n\
+         attach request's 'target' must name. With --gdbserver-port 0 each replay, the first\n\
+         and every restart, binds a free port of its own and reports it, so no other process\n\
+         can take a port between a restart's release and its bind; the attach request then\n\
+         names 127.0.0.1:0."
     );
 }
 

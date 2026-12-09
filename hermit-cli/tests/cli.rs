@@ -47906,6 +47906,15 @@ fn dap_replay_adapter(
     adapter
 }
 
+/// The gdbserver port the managed-replay tests give hermit-dap: 0, so that
+/// each replay, the first and every restart a reverse request makes, binds a
+/// free port of its own and reports it, and the attach request names
+/// 127.0.0.1:0. A fixed port from [`unused_local_port`] was free when looked
+/// at, but a test running beside could take it before the replay bound it, or
+/// between a restart's release of it and its bind again: the replay then
+/// failed with EADDRINUSE, and the test with it.
+const MANAGED_REPLAY_PORT: u16 = 0;
+
 /// A loopback port nothing is listening on right now.
 fn unused_local_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -48774,6 +48783,89 @@ fn hermit_dap_attach_keeps_the_thread_across_continue_and_stack_trace() {
     );
 }
 
+/// The port the first managed replay serves GDB on, as hermit-dap reports it
+/// in an output event ("hermit-dap: the replay serves GDB on 127.0.0.1:PORT").
+fn dap_first_replay_port(dap: &DapClient) -> u16 {
+    const SAID: &str = "hermit-dap: the replay serves GDB on 127.0.0.1:";
+    dap.transcript
+        .iter()
+        .find_map(|line| {
+            let (_, rest) = line.split_once(SAID)?;
+            let digits = rest
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>();
+            digits.parse().ok()
+        })
+        .unwrap_or_else(|| dap.fail("hermit-dap never said which port its replay serves GDB on"))
+}
+
+/// A managed replay's restart binds a free port of its own, so a port taken by
+/// another process cannot fail a reverse request. After attaching, this test
+/// takes the first replay's port itself, listening on it as a test running
+/// beside could: the first replay's gdbserver accepted its one client and
+/// listens there no more. stepBack, which restarts the replay, must still land
+/// where `hermit_dap_replay_steps_back_and_reverse_continues_through_a_recording`
+/// lands. Before, every replay bound the one port hermit-dap was given, and a
+/// restart that found it taken failed with EADDRINUSE: 13 replay tests of the
+/// 8014c187 slot run timed out waiting for a stepBack or reverseContinue, and a
+/// parallel cargo test run failed with "Failed to bind 127.0.0.1:42013 for the
+/// gdbserver ... EADDRINUSE".
+#[test]
+fn hermit_dap_replay_restarts_on_a_free_port_when_its_first_is_taken() {
+    const TEST: &str = "hermit_dap_replay_restarts_on_a_free_port_when_its_first_is_taken";
+    let Some((mut dap, _work, source, program, port)) =
+        dap_replay_session(TEST, "guest", DAP_GUEST_SOURCE, "total=5", None)
+    else {
+        return;
+    };
+    let thread = dap.attach_and_break(
+        &program,
+        &format!("127.0.0.1:{port}"),
+        &source,
+        DAP_GUEST_BREAK_LINE,
+    );
+    let in_square = [
+        ("square", DAP_GUEST_BREAK_LINE),
+        ("main", DAP_GUEST_CALL_LINE),
+    ];
+    for x in ["0", "1"] {
+        dap.call(
+            "continue",
+            serde_json::json!({"threadId": thread}),
+            DAP_TIMEOUT,
+        );
+        let what = format!("the breakpoint hit with x = {x}");
+        let stop = dap.stopped(&what, DAP_TIMEOUT);
+        dap.assert_stop(&what, &stop, &thread, "breakpoint", &in_square, ("x", x));
+    }
+    let first = dap_first_replay_port(&dap);
+    let _taken = std::net::TcpListener::bind(("127.0.0.1", first)).unwrap_or_else(|error| {
+        dap.fail(&format!(
+            "could not take the first replay's port {first} after attaching: {error}"
+        ))
+    });
+    dap.call(
+        "stepBack",
+        serde_json::json!({"threadId": thread}),
+        DAP_REVERSE_TIMEOUT,
+    );
+    let stop = dap.stopped("the stop after stepBack", DAP_REVERSE_TIMEOUT);
+    dap.assert_stop(
+        "stepBack from the second hit, with the first replay's port taken",
+        &stop,
+        &thread,
+        "step",
+        &[("main", DAP_GUEST_CALL_LINE)],
+        ("i", "1"),
+    );
+    dap.call(
+        "disconnect",
+        serde_json::json!({"terminateDebuggee": true}),
+        DAP_TIMEOUT,
+    );
+}
+
 /// Managed replay must step backward and reverse-continue through a recording,
 /// landing where the guest really was earlier.
 ///
@@ -48806,7 +48898,7 @@ fn hermit_dap_replay_steps_back_and_reverse_continues_through_a_recording() {
     let data_dir = work.path().join("recordings");
     let recording = dap_record(&program, &data_dir, "total=5");
 
-    let port = unused_local_port();
+    let port = MANAGED_REPLAY_PORT;
     let adapter = dap_replay_adapter(hermit_dap, &gdb, &recording, &data_dir, port);
     let mut dap = DapClient::spawn(adapter, work.path().join("hermit-dap.stderr"));
     let initialized = match dap.initialize() {
@@ -49982,7 +50074,7 @@ fn hermit_dap_replay_startup_failure_carries_the_replays_reason() {
         &gdb,
         "0123456789abcdef0123456789abcdef",
         &data_dir,
-        unused_local_port(),
+        MANAGED_REPLAY_PORT,
     );
     let mut dap = DapClient::spawn(adapter, work.path().join("hermit-dap.stderr"));
     let response = dap.initialize_response();
@@ -50035,7 +50127,7 @@ fn hermit_dap_replay_late_startup_failure_reaches_attach_with_its_reason() {
     fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))
         .expect("failed to make the stand-in hermit executable");
 
-    let port = unused_local_port();
+    let port = MANAGED_REPLAY_PORT;
     let data_dir = work.path().join("recordings");
     let adapter = dap_replay_adapter(
         &adapter_copy,
@@ -50109,7 +50201,7 @@ fn hermit_dap_replay_refusal_reaches_the_client() {
         &gdb,
         "no-such-recording",
         &data_dir,
-        unused_local_port(),
+        MANAGED_REPLAY_PORT,
     );
     adapter.env("PATH", &empty_path);
     let mut dap = DapClient::spawn(adapter, work.path().join("no-readelf.stderr"));
@@ -50154,7 +50246,7 @@ fn hermit_dap_replay_refusal_reaches_the_client() {
         &hookless_gdb,
         "no-such-recording",
         &data_dir,
-        unused_local_port(),
+        MANAGED_REPLAY_PORT,
     );
     let mut dap = DapClient::spawn(adapter, work.path().join("hookless.stderr"));
     let refusal = match dap.initialize() {
@@ -50181,7 +50273,7 @@ fn hermit_dap_replay_refusal_reaches_the_client() {
             &gdb,
             "no-such-recording",
             &data_dir,
-            unused_local_port(),
+            MANAGED_REPLAY_PORT,
         );
         adapter.env("PATH", &empty_path);
         DapClient::spawn(adapter, work.path().join(stderr))
@@ -50276,7 +50368,7 @@ fn hermit_dap_replay_steps_back_through_stops_off_line_breakpoints() {
     let data_dir = work.path().join("recordings");
     let recording = dap_record(&program, &data_dir, "total=5");
 
-    let port = unused_local_port();
+    let port = MANAGED_REPLAY_PORT;
     let adapter = dap_replay_adapter(hermit_dap, &gdb, &recording, &data_dir, port);
     let mut dap = DapClient::spawn(adapter, work.path().join("hermit-dap.stderr"));
     if let Err(refusal) = dap.initialize() {
@@ -50409,7 +50501,7 @@ fn hermit_dap_replay_steps_back_through_repeated_and_shared_addresses() {
     let data_dir = work.path().join("recordings");
     let recording = dap_record(&program, &data_dir, "left=0 sum=6");
 
-    let port = unused_local_port();
+    let port = MANAGED_REPLAY_PORT;
     let adapter = dap_replay_adapter(hermit_dap, &gdb, &recording, &data_dir, port);
     let mut dap = DapClient::spawn(adapter, work.path().join("hermit-dap.stderr"));
     if let Err(refusal) = dap.initialize() {
@@ -50666,7 +50758,7 @@ fn dap_replay_session(
     let (source, program) = dap_compile(work.path(), name, text);
     let data_dir = work.path().join("recordings");
     let recording = dap_record(&program, &data_dir, expected);
-    let port = unused_local_port();
+    let port = MANAGED_REPLAY_PORT;
     let mut adapter = dap_replay_adapter(hermit_dap, &gdb, &recording, &data_dir, port);
     adapter.env_remove(DAP_TEST_ONLY_DROP_LINE_ARRIVAL);
     if let Some(drop) = drop_line_arrival {

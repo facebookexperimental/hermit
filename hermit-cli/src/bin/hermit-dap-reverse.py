@@ -34,6 +34,14 @@ frames = importlib.import_module("gdb.dap.frames")
 # hermit-dap.rs defines these names before it execs this script.
 _replay_command = HERMIT_REPLAY_COMMAND  # noqa: F821
 _replay_target = HERMIT_REPLAY_TARGET  # noqa: F821
+# The address the current replay serves GDB on: _replay_target, or, when its
+# port is 0, the free port that replay bound and reported on its stderr
+# (_replay_serving). Every replay, the first and each restart, binds a port of
+# its own then, so no other process can take a fixed port between a restart's
+# release of it and its bind.
+_replay_address = None
+# The line `hermit replay --serve-only` writes once it has bound its port.
+_REPLAY_SERVING = re.compile(rb"to one gdb client on (127\.0\.0\.1:[0-9]+);")
 _client_fds = HERMIT_CLIENT_FDS  # noqa: F821
 _replay_process = None
 _setpriv = None
@@ -717,11 +725,20 @@ def _replay_failure(what):
     return "{}: {}{}".format(what, status, "; it said:\n" + reason if reason else "")
 
 
+def _replay_serving():
+    # The address the current replay reported it serves GDB on, or None
+    # before it has said.
+    found = _REPLAY_SERVING.search(bytes(_replay_tail))
+    return found.group(1).decode() if found is not None else None
+
+
 def _replay_port_listening():
     # Whether anything in this network namespace listens on the replay's TCP
     # port. Read from /proc rather than by connecting: the replay's gdbserver
     # accepts one client, and a probe connection would be that client.
-    wanted = ":{:04X}".format(int(_replay_target.rsplit(":", 1)[1]))
+    if _replay_address is None:
+        return False
+    wanted = ":{:04X}".format(int(_replay_address.rsplit(":", 1)[1]))
     for table in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
             with open(table) as rows:
@@ -743,15 +760,37 @@ def _replay_port_listening():
 _REPLAY_LISTEN_TIMEOUT = 60.0
 
 
+# Whether the first replay's port has been reported (_report_replay_address).
+_replay_address_reported = False
+
+
+def _report_replay_address():
+    # Say which port the first replay serves GDB on, once: GDB's DAP server
+    # forwards this process's stderr to the client as an output event, so a
+    # failure later names the port in play. A restart's port is not said, as
+    # the rest of a restart is kept from the client.
+    global _replay_address_reported
+    _replay_address_reported = True
+    os.write(
+        2, "hermit-dap: the replay serves GDB on {}\n".format(_replay_address).encode()
+    )
+
+
 def _await_replay_listening():
     # Wait until the replay listens, and return None, or until it exits, and
-    # return why. On a timeout, return None and let GDB's own connection
-    # attempt report what it finds.
+    # return why. A replay given port 0 is first waited for until it reports
+    # the port it bound (_replay_address). On a timeout, return None and let
+    # GDB's own connection attempt report what it finds.
+    global _replay_address
     deadline = time.monotonic() + _REPLAY_LISTEN_TIMEOUT
     while time.monotonic() < deadline:
         failure = _replay_failure("Hermit replay exited before GDB attached")
         if failure is not None:
             return failure
+        if _replay_address is None:
+            _replay_address = _replay_serving()
+            if _replay_address is not None and not _replay_address_reported:
+                _report_replay_address()
         if _replay_port_listening():
             return None
         time.sleep(0.05)
@@ -759,7 +798,9 @@ def _await_replay_listening():
 
 
 def _start_replay():
-    global _replay_process, _replay_tail, _replay_drain
+    global _replay_process, _replay_tail, _replay_drain, _replay_address
+    # A fixed port is known now; port 0's comes from this replay's report.
+    _replay_address = None if _replay_target.endswith(":0") else _replay_target
     read_end, write_end = os.pipe()
     tail = bytearray()
     try:
@@ -788,11 +829,19 @@ def _start_replay():
 
 
 def _connect_replay():
+    failure = _await_replay_listening()
+    if failure is not None:
+        raise gdb.error(failure)
+    if _replay_address is None:
+        raise gdb.error(
+            "Hermit replay never said which port it serves GDB on; it said:\n"
+            + bytes(_replay_tail).decode("utf-8", "replace").strip()
+        )
     last_error = None
     for _ in range(200):
         try:
             gdb.execute(
-                "target remote " + _replay_target, from_tty=False, to_string=True
+                "target remote " + _replay_address, from_tty=False, to_string=True
             )
             return
         except gdb.error as error:
@@ -1258,7 +1307,14 @@ def _attach(**args):
     failure = _await_replay_listening()
     if failure is not None:
         raise DAPException(failure)
-    return _original_attach(**args)
+    if _replay_address is None:
+        raise DAPException(
+            "Hermit replay never said which port it serves GDB on; it said:\n"
+            + bytes(_replay_tail).decode("utf-8", "replace").strip()
+        )
+    # GDB connects to the attach request's target: the port this replay
+    # bound, which for port 0 the client could not know.
+    return _original_attach(**dict(args, target=_replay_address))
 
 
 def _disconnect(**args):
