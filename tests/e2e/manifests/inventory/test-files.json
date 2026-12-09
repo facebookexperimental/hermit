@@ -3337,6 +3337,12 @@
       "why": "tests/c/signalfd_create.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/signalfd_received_flags.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/signalfd_received_flags.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration test a_received_signalfd_keeps_its_senders_status_flags compiles this guest, which sends a blocking signalfd over SCM_RIGHTS (a socketpair, or a connection to a listening path socket), reads the received end's status flags as the sender sets and clears O_NONBLOCK, and reads a queued SIGUSR1 through it; the test requires Linux's output natively, the same output at L2 on ptrace over the socketpair, and a named refusal over the unpaired connection."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/signalfd_threads.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (verify on ptrace and KVM; ci=true)",

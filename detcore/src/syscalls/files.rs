@@ -13513,6 +13513,39 @@ impl<T: RecordOrReplay> Detcore<T> {
         G: Guest<Self>,
         C: SyscallInfo + crate::syscalls::helpers::NonblockableSyscall + Into<Syscall> + Copy,
     {
+        // A signalfd received without the open file its sender modelled has
+        // a blocking mode Detcore cannot tell (`DetFd::blocking_mode_unknown`):
+        // its one attempt answers a read that finds a record, and one that
+        // finds nothing is refused by name under the fail-closed policy
+        // rather than answered with EAGAIN, which Linux never gives a
+        // blocking read (EAGAIN where unsupported operations are allowed).
+        let mode_unknown = guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.blocking_mode_unknown())
+            .unwrap_or(false);
+        if mode_unknown && !call.flags_forbid_waiting() {
+            let result = self.execute_nonblockable_fd_syscall(guest, call).await;
+            if !matches!(result, Err(Error::Errno(Errno::EAGAIN)))
+                || !self.cfg.panic_on_unsupported_syscalls
+            {
+                return result;
+            }
+            let reason = format!(
+                "Detcore cannot tell whether this read of signalfd descriptor {fd}, which found \
+                 nothing queued, would wait: the signalfd was received over SCM_RIGHTS without \
+                 the open file description its sender modelled, so its O_NONBLOCK may be \
+                 Detcore's own rather than the guest's"
+            );
+            tracing::error!("[detcore, dtid {}] {}", guest.thread_state().dettid, reason);
+            return self
+                .refuse_unserviceable_operation_because(
+                    guest,
+                    call.number(),
+                    Errno::EAGAIN,
+                    &reason,
+                )
+                .await;
+        }
         let waits_in_turns = guest
             .thread_state()
             .with_detfd(fd, |detfd| {
@@ -17380,14 +17413,18 @@ impl<T: RecordOrReplay> Detcore<T> {
                             detfd.blocking_mode_unknown(),
                         )
                     })?;
-                // An inotify instance received without the open file
-                // description its sender modelled may carry Detcore's own
-                // O_NONBLOCK (`DetFd::blocking_mode_unknown`): refused by
-                // name under the fail-closed policy rather than answered
-                // with a mode that may be wrong.
+                // An inotify instance or a signalfd received without the
+                // open file description its sender modelled may carry
+                // Detcore's own O_NONBLOCK (`DetFd::blocking_mode_unknown`):
+                // refused by name under the fail-closed policy rather than
+                // answered with a mode that may be wrong.
                 if mode_unknown && self.cfg.panic_on_unsupported_syscalls {
+                    let kind = match guest.thread_state().with_detfd(fd, |detfd| detfd.ty()) {
+                        Ok(FdType::Signalfd) => "signalfd",
+                        _ => "inotify",
+                    };
                     let reason = format!(
-                        "Detcore cannot tell the blocking mode of inotify descriptor {fd}: it \
+                        "Detcore cannot tell the blocking mode of {kind} descriptor {fd}: it \
                          was received over SCM_RIGHTS without the open file description its \
                          sender modelled, so its O_NONBLOCK may be Detcore's own rather than \
                          the guest's"

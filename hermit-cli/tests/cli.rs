@@ -31653,6 +31653,140 @@ fn run_ptrace_a_recorded_blocking_signalfd_read_waits_in_turns() {
     assert!(printed.lines().any(|line| line == "done"), "{printed}");
 }
 
+static SIGNALFD_RECEIVED_FLAGS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+fn signalfd_received_flags_guest() -> &'static Path {
+    SIGNALFD_RECEIVED_FLAGS_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("signalfd-received-flags");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create signalfd-received-flags directory");
+        let guest = build_root.join("signalfd_received_flags");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/signalfd_received_flags.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile signalfd-received-flags guest");
+        assert!(
+            output.status.success(),
+            "signalfd-received-flags guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+/// What `tests/c/signalfd_received_flags.c` prints on Linux, in either mode.
+const SIGNALFD_RECEIVED_FLAGS_OUTPUT: &str = "\
+received, sender blocking: blocking
+received, after the sender set O_NONBLOCK: O_NONBLOCK
+read through the received end with nothing queued: Resource temporarily unavailable
+sender, after the received end cleared it: blocking
+blocking read through the received end with SIGUSR1 queued: SIGUSR1
+";
+
+/// A signalfd received over SCM_RIGHTS is its sender's open file description
+/// (Seat B F8): over a socketpair, where the receipt joins the description
+/// the sender's table models, F_GETFL shows the O_NONBLOCK the sender left
+/// clear or set, an F_SETFL through either end shows through both, and a
+/// blocking read through the received end returns the queued signal, as on
+/// Linux, at L2 on ptrace. Over a connection Detcore does not pair (a path
+/// socket's), the receipt cannot join it: Detcore makes every signalfd
+/// physically nonblocking, so the kernel's O_NONBLOCK does not tell the
+/// guest's, and the blocking mode is unknown until the guest sets it. The
+/// guest's F_GETFL is refused by name there. Before, that receipt was left
+/// unrecorded and every call through it failed with EBADF.
+#[test]
+fn a_received_signalfd_keeps_its_senders_status_flags() {
+    let guest = signalfd_received_flags_guest();
+    for mode in ["pair", "listener"] {
+        let native = Command::new(guest)
+            .arg(mode)
+            .stdin(Stdio::null())
+            .current_dir(env!("CARGO_TARGET_TMPDIR"))
+            .output()
+            .expect("failed to run the signalfd-received-flags guest natively");
+        assert!(native.status.success(), "native {mode}: {native:?}");
+        assert_eq!(
+            stdout(&native),
+            SIGNALFD_RECEIVED_FLAGS_OUTPUT,
+            "native {mode}"
+        );
+    }
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path is UTF-8");
+    let guest_arg = guest.to_str().expect("guest path is UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest_arg,
+        "pair",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(
+        stdout(&output),
+        SIGNALFD_RECEIVED_FLAGS_OUTPUT,
+        "{}",
+        stderr(&output)
+    );
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("read the verification report"))
+            .expect("parse the verification report");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    let compared = &verdict["compared_log_messages"];
+    assert!(
+        compared["left"].as_u64().is_some_and(|count| count > 0)
+            && compared["left"] == compared["right"],
+        "compared no INFO messages: {verdict}"
+    );
+    let workdir = directory.path().to_str().expect("directory path is UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--workdir",
+        workdir,
+        "--",
+        guest_arg,
+        "listener",
+    ];
+    let output = hermit(&args);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains(
+            "Detcore cannot tell the blocking mode of signalfd descriptor 4: it was received \
+             over SCM_RIGHTS without the open file description its sender modelled"
+        ),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        !stdout(&output).contains("Bad file descriptor"),
+        "{}",
+        stdout(&output)
+    );
+}
+
 /// tests/nested-containers/repro/sigchld_signalfd.c: a parent that blocks
 /// SIGCHLD waits on a blocking SIGCHLD signalfd, as conmon does, while its
 /// children exit 5 ms apart; each child records the virtual time at which it

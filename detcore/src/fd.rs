@@ -83,6 +83,10 @@ pub enum FdType {
     Tty,
 }
 
+/// The descriptor link of a signalfd (`anon_inode:[signalfd]`), by which a
+/// received or discovered descriptor is told to be one.
+pub(crate) const SIGNALFD_LINK: &[u8] = b"anon_inode:[signalfd]";
+
 /// Whether a file of mode `mode` and device number `rdev` is a pseudo-terminal
 /// end, whatever path reached it: the master multiplexer, character device
 /// 5:2 (`TTYAUX_MAJOR`, `/dev/ptmx` and devpts' own `ptmx`), or a slave,

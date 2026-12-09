@@ -47,9 +47,14 @@
 //! instance, as the in-guest discovery records it, so its reads renumber
 //! rename cookies (`crate::syscalls::inotify`).
 //!
+//! A signalfd's link (`anon_inode:[signalfd]`) records it as a signalfd,
+//! whose blocking mode, where it was not received with the open file its
+//! sender modelled, is unknown until the guest sets it, as an inotify
+//! instance's is (`DetFd::blocking_mode_unknown`).
+//!
 //! Not recorded, as before, each named in a warning: any other anonymous
-//! inode (eventfd, signalfd, timerfd, epoll, pidfd, userfaultfd, ...), which
-//! an ordinary record would mishandle
+//! inode (eventfd, timerfd, epoll, pidfd, userfaultfd, ...), which an
+//! ordinary record would mishandle
 //! (<https://github.com/rrnewton/hermit/issues/4107>'s signalfd mode), and
 //! one whose link cannot be read; every receive on the background path; and
 //! a receive whose layout cannot be trusted (its buffers overlap so that the
@@ -1823,8 +1828,10 @@ impl<T: RecordOrReplay> Detcore<T> {
         for &fd in &delivered.fds {
             // A number another thread has closed meanwhile is not discovered.
             let _ = guest.thread_state().with_detfd(fd, |detfd| {
-                if detfd.ty() == crate::fd::FdType::Inotify
-                    && detfd.status_flags() & libc::O_NONBLOCK != 0
+                if matches!(
+                    detfd.ty(),
+                    crate::fd::FdType::Inotify | crate::fd::FdType::Signalfd
+                ) && detfd.status_flags() & libc::O_NONBLOCK != 0
                 {
                     detfd.mark_blocking_mode_unknown();
                 }
@@ -3103,8 +3110,10 @@ impl<T: RecordOrReplay> Detcore<T> {
         // blocking signalfd read held in the caller's turn, an
         // `EFD_SEMAPHORE` eventfd read twice). Its link names an inotify
         // instance, which is recorded as one, so its reads renumber rename
-        // cookies (`crate::syscalls::inotify`); any other is left unrecorded,
-        // as before. Under record and replay the link is read through the
+        // cookies (`crate::syscalls::inotify`), or a signalfd, recorded as
+        // one, so its reads go through the child-exit ledger and a blocking
+        // one waits in Detcore's turns; any other is left unrecorded, as
+        // before. Under record and replay the link is read through the
         // recording (`Self::received_descriptor_link`), so replay, whose slot
         // holds a stand-in eventfd, classifies the descriptor as the
         // recording did.
@@ -3115,6 +3124,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
         if stat.st_mode & libc::S_IFMT == 0
             && link.as_deref() != Some(crate::syscalls::inotify::INOTIFY_LINK)
+            && link.as_deref() != Some(crate::fd::SIGNALFD_LINK)
         {
             // Open, and listed in the table's descriptor directory, but not
             // modelled.
@@ -3189,6 +3199,21 @@ impl<T: RecordOrReplay> Detcore<T> {
             && facts.status_flags & libc::O_NONBLOCK != 0
             && self.cfg.use_nonblocking_sockets()
             && !self.cfg.recordreplay_modes
+        {
+            guest
+                .thread_state()
+                .with_detfd(fd, |detfd| detfd.mark_blocking_mode_unknown())?;
+        }
+        // So for a signalfd, which Detcore makes physically nonblocking in
+        // every run that sequentializes threads, record and replay included
+        // (`Detcore::handle_signalfd4`): received without the open file its
+        // sender modelled, which would carry the sender's O_NONBLOCK as
+        // Linux's shared description does, its blocking mode is unknown
+        // until the guest sets it. Before, such a receipt was left
+        // unrecorded, and every call through it failed with EBADF.
+        if link.as_deref() == Some(crate::fd::SIGNALFD_LINK)
+            && facts.status_flags & libc::O_NONBLOCK != 0
+            && self.cfg.use_nonblocking_sockets()
         {
             guest
                 .thread_state()
