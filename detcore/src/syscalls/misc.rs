@@ -1075,7 +1075,9 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// executor), and the model is the guest's answer. Any other disagreement
     /// is refused by name, never answered with the backend's errno. A caller
     /// in a nested PID namespace, whose ids are not the model's, is answered
-    /// by the kernel and mirrored, as before.
+    /// by a kernel that keeps process groups and mirrored, and by the model,
+    /// in its namespace's numbers, where the backend keeps none
+    /// ([`Self::nested_group_change_refused`]).
     // TODO-HUMAN-REVIEW(PR-b3a4c): Review setsid from the model.
     pub async fn handle_setsid<G: Guest<Self>>(
         &self,
@@ -1084,7 +1086,44 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Result<i64, Error> {
         let process = guest.thread_state().detpid.expect("detpid unset");
         let res = if guest.thread_state().nested_pid_namespace {
-            let res = guest.inject(call).await?;
+            let res = match guest.inject(call).await {
+                Ok(res) => res,
+                Err(errno) => {
+                    self.nested_group_change_refused(guest, Sysno::setsid, errno)
+                        .await?;
+                    // AUTONOMOUS-BOT-IMPLEMENTED
+                    // TODO-HUMAN-REVIEW(nested-containers-setsid): a nested
+                    // caller's setsid from the model, in its namespace's
+                    // numbers, where the backend keeps no process groups.
+                    // Linux answers EPERM where a group with the caller's id
+                    // exists, and otherwise the new session's id, the
+                    // caller's own pid in its namespace (`ksys_setsid`
+                    // returns `pid_vnr(sid)`).
+                    crate::tool_global::setsid_decision(guest, process).await?;
+                    match crate::tool_global::local_pid(
+                        guest,
+                        crate::types::DetTid::from_raw(process.as_raw()),
+                    )
+                    .await
+                    {
+                        Ok(Some(local)) => i64::from(local),
+                        Ok(None) => {
+                            return self
+                                .refuse_nested_group_change(
+                                    guest,
+                                    Sysno::setsid,
+                                    "the caller has no pid in its own PID namespace".to_owned(),
+                                )
+                                .await;
+                        }
+                        Err(reason) => {
+                            return self
+                                .refuse_nested_group_change(guest, Sysno::setsid, reason)
+                                .await;
+                        }
+                    }
+                }
+            };
             let _ = create_session(guest, process).await;
             res
         } else {
@@ -1218,9 +1257,12 @@ impl<T: RecordOrReplay> Detcore<T> {
 
     /// setpgid system call, answered as Linux answers it from Detcore's model
     /// (`ThreadTree::setpgid_decision`), and mirrored to the backend, as
-    /// `handle_setsid`. A caller in a nested PID namespace is answered by the
-    /// kernel and the model mirrors it, as before: the kernel validates, and
-    /// group-selecting waits read the model rather than host `/proc` state.
+    /// `handle_setsid`. A caller in a nested PID namespace is answered by a
+    /// kernel that keeps process groups and the model mirrors it, as before:
+    /// the kernel validates, and group-selecting waits read the model rather
+    /// than host `/proc` state. Where the backend keeps none, the model
+    /// answers, in the caller's namespace's numbers
+    /// ([`Self::nested_setpgid_decision`]).
     // TODO-HUMAN-REVIEW(PR-b3a4c): Review setpgid from the model.
     pub async fn handle_setpgid<G: Guest<Self>>(
         &self,
@@ -1237,7 +1279,18 @@ impl<T: RecordOrReplay> Detcore<T> {
             let _ = set_process_group(guest, process, group).await;
             return Ok(0);
         }
-        let res = guest.inject(call).await?;
+        let res = match guest.inject(call).await {
+            Ok(res) => res,
+            Err(errno) => {
+                self.nested_group_change_refused(guest, Sysno::setpgid, errno)
+                    .await?;
+                let (process, group) = self
+                    .nested_setpgid_decision(guest, caller, call.pid(), call.pgid())
+                    .await?;
+                let _ = set_process_group(guest, process, group).await;
+                return Ok(0);
+            }
+        };
         // A nested caller's ids are its own PID namespace's; the kernel took
         // them so, and the model records the tasks they name
         // (https://github.com/rrnewton/hermit/issues/4155).
@@ -1255,6 +1308,125 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
         let _ = set_process_group(guest, process, group).await;
         Ok(res)
+    }
+
+    /// The backend failed the `sysno` (`setsid` or `setpgid`) of a caller in
+    /// a nested PID namespace with `errno`: `Ok` where it keeps no process
+    /// groups and says so with a typed refusal
+    /// (`UnsupportedOperation::ProcessGroups`, KVM's executor), so that
+    /// Detcore's model answers the call; otherwise the kernel's errno, which
+    /// is Linux's answer. Ask before anything else is injected: the next
+    /// injection replaces the backend's record. An errno alone never stands
+    /// for that refusal, and an ENOSYS without it, which no kernel that keeps
+    /// process groups gives for these calls, is refused by name: the guest
+    /// never sees a bare ENOSYS for a call the backend did not perform.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-setsid): a nested caller's group
+    // change, answered by the model where the backend keeps no process
+    // groups.
+    async fn nested_group_change_refused<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        errno: Errno,
+    ) -> Result<(), Error> {
+        match guest.take_unsupported_refusal() {
+            Some(refusal) if refusal.operation == reverie::UnsupportedOperation::ProcessGroups => {
+                Ok(())
+            }
+            _ if errno == Errno::ENOSYS => self
+                .refuse_nested_group_change(
+                    guest,
+                    sysno,
+                    "the backend answered ENOSYS and named no reason".to_owned(),
+                )
+                .await
+                .map(|_| ()),
+            _ => Err(errno.into()),
+        }
+    }
+
+    /// Linux's answer to `setpgid(pid, pgid)` by `caller`, a process in a
+    /// nested PID namespace, from Detcore's model, where the backend keeps no
+    /// process groups (`ThreadTree::setpgid_decision`). The ids are the
+    /// caller's namespace's, and are looked up there as Linux looks them up
+    /// (`ksys_setpgid`: a zero pid is the caller and a zero group the pid; a
+    /// negative group is EINVAL; `find_task_by_vpid(pid)`, ESRCH where the
+    /// namespace has no such task; `find_vpid(pgid)`, EPERM where it has no
+    /// such group, after the checks on the process). Returns the process to
+    /// move and its group. An id the record cannot translate is refused by
+    /// name.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-setsid): a nested caller's setpgid
+    // from the model, in its namespace's numbers.
+    async fn nested_setpgid_decision<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        caller: DetPid,
+        pid: libc::pid_t,
+        pgid: libc::pid_t,
+    ) -> Result<(DetPid, DetPid), Error> {
+        use crate::scheduler::pid_namespaces::GuestPidAnswer;
+        if (if pgid == 0 { pid } else { pgid }) < 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let target = match pid {
+            0 => 0,
+            pid if pid < 0 => return Err(Errno::ESRCH.into()),
+            pid => match crate::tool_global::guest_pid(guest, pid).await {
+                GuestPidAnswer::Task { task, .. } => task.as_raw(),
+                GuestPidAnswer::NoSuchPid => return Err(Errno::ESRCH.into()),
+                GuestPidAnswer::Untranslatable(reason) => {
+                    return self
+                        .refuse_nested_group_change(guest, Sysno::setpgid, reason)
+                        .await
+                        .map(|_| unreachable!("a refusal never answers"));
+                }
+            },
+        };
+        let group = match pgid {
+            0 => Some(0),
+            pgid => match crate::tool_global::guest_pid(guest, pgid).await {
+                GuestPidAnswer::Task { task, .. } => Some(task.as_raw()),
+                GuestPidAnswer::NoSuchPid => None,
+                GuestPidAnswer::Untranslatable(reason) => {
+                    return self
+                        .refuse_nested_group_change(guest, Sysno::setpgid, reason)
+                        .await
+                        .map(|_| unreachable!("a refusal never answers"));
+                }
+            },
+        };
+        match group {
+            Some(group) => {
+                Ok(crate::tool_global::setpgid_decision(guest, caller, target, group).await?)
+            }
+            // No group with that id in the caller's namespace: the checks on
+            // the process come first, then EPERM.
+            None => {
+                crate::tool_global::setpgid_decision(guest, caller, target, 0).await?;
+                Err(Errno::EPERM.into())
+            }
+        }
+    }
+
+    /// Refuse by name a nested caller's `setsid` or `setpgid` the model
+    /// cannot answer (`reason`): an id the record cannot translate, or a
+    /// backend that failed the call without saying why.
+    async fn refuse_nested_group_change<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        reason: String,
+    ) -> Result<i64, Error> {
+        tracing::error!(
+            "[detcore, dtid {}] {} from a nested PID namespace is not supported: {} (https://github.com/rrnewton/hermit/issues/4155)",
+            guest.thread_state().dettid,
+            sysno,
+            reason,
+        );
+        self.refuse_unserviceable_operation(guest, sysno, Errno::ENOSYS)
+            .await
     }
 
     /// Give the backend a `setsid` or `setpgid` the model accepted, so that a

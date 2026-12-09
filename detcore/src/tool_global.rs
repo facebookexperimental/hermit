@@ -7021,6 +7021,11 @@ impl GlobalState {
                     .await
                     .group_or_session_of(pid, session),
             ),
+            GlobalRequest::ProcessGroupExists(group) => R::ProcessGroupExists(
+                self.lock_rpc_scheduler(false)
+                    .await
+                    .process_group_exists(group),
+            ),
             GlobalRequest::SetsidDecision(process) => R::SetsidDecision(
                 self.lock_rpc_scheduler(false)
                     .await
@@ -9791,8 +9796,9 @@ pub enum SignalScope {
 /// more. 94 makes `ProcfsInstanceView` carry each member's pids from the
 /// instance's namespace inward. 95 adds `NsfsRelated`, the namespace an
 /// `NS_GET_PARENT` or `NS_GET_USERNS` ioctl names, as the record decides it.
-/// 95 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 95;
+/// 96 adds `ProcessGroupExists`, whether Detcore's model holds a process
+/// group. 96 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 96;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10997,6 +11003,9 @@ pub enum GlobalRequest {
         bool,
         crate::scheduler::other_namespaces::NsfsRelation,
     ),
+    /// Whether this process group exists in Detcore's model
+    /// (`Scheduler::process_group_exists`). Appended last.
+    ProcessGroupExists(DetPid),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -11513,6 +11522,8 @@ pub enum GlobalResponse {
     ProcfsInstanceView(Option<crate::scheduler::pid_namespaces::ProcfsInstanceView>),
     /// The answer to `GlobalRequest::NsfsRelated`. Appended last.
     NsfsRelated(crate::scheduler::other_namespaces::NsfsRelated),
+    /// The answer to `GlobalRequest::ProcessGroupExists`. Appended last.
+    ProcessGroupExists(bool),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -15610,6 +15621,22 @@ where
     let response = send_and_update_time(guest, GlobalRequest::ProcessGroup(process)).await;
     match response.1 {
         GlobalResponse::ProcessGroup(group) => group,
+        _ => unreachable!(),
+    }
+}
+
+/// Whether process group `group` exists in Detcore's model: whether any
+/// process Linux still has belongs to it (`Scheduler::process_group_exists`).
+pub(crate) async fn process_group_exists<G, T>(guest: &mut G, group: DetPid) -> bool
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::ProcessGroupExists(group))
+        .await
+        .1
+    {
+        GlobalResponse::ProcessGroupExists(exists) => exists,
         _ => unreachable!(),
     }
 }

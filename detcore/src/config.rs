@@ -686,6 +686,13 @@ mod tests {
         // renumbered to 95 at its merge onto KVM-P's 94). A build at 94 and this
         // one refuse each other. after(94); digest computed at the merge head.
         (95, "ad958b62e1624421", "5281b09240644c36"),
+        // 96: ProcessGroupExists and its response, whether Detcore's model
+        // holds a process group, which a SIGKILL to a group the backend could
+        // not resolve asks before it is refused by name (KVM-B, 93 on its own
+        // base 0d72c785, renumbered to 96 at its merge onto 95). A build at 95
+        // and this one refuse each other. after(95); digest computed at the
+        // merge head.
+        (96, "ce26765651a593a5", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

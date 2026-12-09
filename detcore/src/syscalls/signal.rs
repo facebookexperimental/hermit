@@ -2966,7 +2966,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                 return self.send_reserved_sigkill(guest, reservation, call).await;
             }
             crate::reserved_input::before_signal_send(guest, call.sig(), false)?;
-            return Ok(self.record_or_replay(guest, call).await?);
+            let result = self.record_or_replay(guest, call).await;
+            if let (Err(Errno::ESRCH), Some(group)) = (&result, group)
+                && crate::tool_global::process_group_exists(guest, group).await
+            {
+                return self.refuse_unresolved_group_sigkill(guest, group).await;
+            }
+            return Ok(result?);
         }
         if tgid <= 0 {
             return self.refuse_group_signal(guest, tgid, call.sig()).await;
@@ -3164,6 +3170,37 @@ impl<T: RecordOrReplay> Detcore<T> {
 
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(https://github.com/rrnewton/hermit/issues/4046)
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-group-sigkill): a SIGKILL to a
+    // process group the backend cannot resolve, refused by name.
+    /// Refuse by name a guest's SIGKILL to process group `group`, which
+    /// Detcore's model holds and the backend answered ESRCH for: the
+    /// backend's process groups disagree with the model's. KVM's provider
+    /// keeps no process group a guest made (it refuses `setsid` and
+    /// `setpgid` by type, and Detcore's model answers them), so it resolves
+    /// such a group from its own records, finds none, and the group's
+    /// processes live on where Linux kills them, which leaves a waiter for
+    /// them waiting forever. The run stops on the refusal instead.
+    async fn refuse_unresolved_group_sigkill<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        group: DetPid,
+    ) -> Result<i64, Error> {
+        let reason = format!(
+            "unsupported: a SIGKILL to process group {group}, which Detcore's model holds and \
+             the backend could not resolve (ESRCH): the backend's process groups disagree with \
+             the model's (KVM's provider keeps none a guest made), so the group's processes \
+             would live on where Linux kills them (named refusal; with \
+             --allow-unsupported-syscalls the guest receives EOPNOTSUPP)"
+        );
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!("[dtid {}] kill: {reason}", guest.thread_state().dettid),
+        );
+        self.refuse_unserviceable_operation_because(guest, Sysno::kill, Errno::EOPNOTSUPP, &reason)
+            .await
+    }
+
     /// Refuse by name a `kill` to a process group (`pid` 0 for the caller's own,
     /// `-pgid` for another) or to every process it may signal (`pid` -1).
     ///
