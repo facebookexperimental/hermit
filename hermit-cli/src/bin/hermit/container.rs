@@ -670,6 +670,8 @@ pub(super) struct IdentityGuard {
     /// root, whose superblock options are shown as root's (no host
     /// uid/gid), like a recorded plan's fresh mounts.
     user_tmpfs_targets: Vec<PathBuf>,
+    private_tmpfs_receipts: Vec<(PathBuf, reverie::process::FreshTmpfsInstallation)>,
+    private_tmpfs_authority: OnceLock<std::sync::Arc<hermit::private_directory::InstalledRoots>>,
     /// The host's mount table before setup, as (mountpoint, root, device):
     /// the guest's copies of these rows are not any user bind's.
     host_rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
@@ -751,6 +753,47 @@ enum MountPlan {
 }
 
 impl IdentityGuard {
+    /// Arm receipts only for actual fresh tmpfs operations. No filesystem
+    /// inspection or path spelling can manufacture an installation receipt.
+    pub(super) fn retain_private_tmpfs(&mut self, plan: &mut [PlannedMount]) -> Result<(), Error> {
+        for planned in plan.iter_mut().filter(|planned| !planned.backend) {
+            if planned.mount.supports_fresh_tmpfs_receipt() {
+                let (mount, receipt) =
+                    planned
+                        .mount
+                        .clone()
+                        .retain_fresh_tmpfs()
+                        .map_err(|error| {
+                            anyhow!("logical-private-directory-installation-arm: {error}")
+                        })?;
+                self.private_tmpfs_receipts
+                    .push((mount.get_target().to_owned(), receipt));
+                planned.mount = mount;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn private_directory_roots(
+        &self,
+    ) -> Result<detcore_model::private_directory::PrivateDirectoryRoots, Error> {
+        use detcore_model::private_directory::PrivateDirectoryRoots;
+        if self.private_tmpfs_receipts.is_empty() {
+            return Ok(PrivateDirectoryRoots::default());
+        }
+        if let Some(roots) = self.private_tmpfs_authority.get() {
+            return Ok(PrivateDirectoryRoots(Some(roots.clone())));
+        }
+        let roots = std::sync::Arc::new(
+            hermit::private_directory::InstalledRoots::claim(&self.private_tmpfs_receipts)
+                .map_err(|reason| anyhow!("logical-private-directory-{reason}"))?,
+        );
+        self.private_tmpfs_authority
+            .set(roots.clone())
+            .map_err(|_| anyhow!("logical-private-directory-repeated-initialization"))?;
+        Ok(PrivateDirectoryRoots(Some(roots)))
+    }
+
     /// A guard that owns no backing temp files, for container configurations
     /// (e.g. `--image`) that supply their filesystem from another source and do
     /// not use the frozen-identity bind mounts.
@@ -763,6 +806,8 @@ impl IdentityGuard {
             user_mount_targets: Vec::new(),
             user_binds: Vec::new(),
             user_tmpfs_targets: Vec::new(),
+            private_tmpfs_receipts: Vec::new(),
+            private_tmpfs_authority: OnceLock::new(),
             host_rows: Vec::new(),
             plan: MountPlan::Unrecorded,
             directory_placeholder: None,
@@ -1814,6 +1859,8 @@ pub(super) fn identity_hardening_mounts_on(
             user_mount_targets: Vec::new(),
             user_binds: Vec::new(),
             user_tmpfs_targets: Vec::new(),
+            private_tmpfs_receipts: Vec::new(),
+            private_tmpfs_authority: OnceLock::new(),
             host_rows: Vec::new(),
             plan: MountPlan::Unrecorded,
             directory_placeholder: None,
@@ -7711,6 +7758,8 @@ mod tests {
             user_mount_targets: Vec::new(),
             user_binds: Vec::new(),
             user_tmpfs_targets: Vec::new(),
+            private_tmpfs_receipts: Vec::new(),
+            private_tmpfs_authority: OnceLock::new(),
             host_rows: Vec::new(),
             plan: MountPlan::Unrecorded,
             directory_placeholder: None,
@@ -7812,6 +7861,8 @@ mod tests {
             user_mount_targets: Vec::new(),
             user_binds: Vec::new(),
             user_tmpfs_targets: Vec::new(),
+            private_tmpfs_receipts: Vec::new(),
+            private_tmpfs_authority: OnceLock::new(),
             host_rows: Vec::new(),
             plan: MountPlan::Unrecorded,
             directory_placeholder: None,

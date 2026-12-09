@@ -549,7 +549,27 @@ custody and publishes no new clock. This changes no time algorithm. The extra
 native probes' cost is unmeasured. Authentic differing-real/effective-credential
 runtime coverage remains **UNVALIDATED**; distinct unit-table rows are not that
 proof. The native fixture in `tests/c/parallel_owned_access.c` is an oracle;
-this candidate has no completed unit build, ON/OFF cohort, or compiler result.
+focused unit and native controls cover the query decisions. A full OFF/ON
+repeat-parity cohort and compiler completion are not established for this extension.
+
+A separate directory-query capability covers only roots of fresh private tmpfs
+mounts installed by the launcher. A move-only installation receipt retains the
+mount namespace, mount identity, root inode and lookup context; fresh observations
+check those identities and credentials under ordered effect custody before the
+original Linux query runs. A bind, descendant, changed root or changed metadata
+cannot reuse that proof. The actual Linux return is the answer; this grants no
+directory listing, file contents, metadata-observation or alias authority.
+
+A failed candidate proof propagates its named failure without fallback. A path
+that is not a candidate keeps the prior registry decision: with no outstanding
+lease, only the pre-existing legacy x86 `access` path can pass through. This does
+not add outside-path `faccessat` or `faccessat2`. The same allowlist is checked
+before the effect and in the accounted answer path. Binary record/replay refuses
+the new query policy by name in both modes; feature-OFF record/replay remains on
+its original path. `tests/c/parallel_private_tmpfs_access.c` covers native root
+queries, and the `untracked` case of `parallel_owned_access.c` checks that an
+ordinary no-lease query retains its native result. General metadata observation
+while a file lease remains outstanding is still refused.
 
 Before a fresh create can change the namespace, the scheduler checks the live
 task incarnation, exclusive effect custody, private MM, single-threaded process,

@@ -123,6 +123,8 @@ pub enum Decision {
     Answer(i32),
     /// Not authority: the old profile must still permit its native path.
     CurrentPath,
+    /// Retained private-root proof; original query runs on the serial path.
+    OrderedDirectory,
     Refuse(String),
 }
 
@@ -205,7 +207,7 @@ impl PermissionWitness {
     }
 }
 
-async fn kernel_ids<G, T>(guest: &mut G) -> Result<[u32; 4], Error>
+pub(crate) async fn kernel_ids<G, T>(guest: &mut G) -> Result<[u32; 4], Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
@@ -377,28 +379,26 @@ where
     }
 }
 
-/// Called from both the pre-effect fence and the normal accounted syscall
-/// handler. The RPC is read-only, retains exclusive custody and publishes no
-/// clock. Repeating it cannot change a permission fact.
-pub(crate) async fn answer<G, T>(
-    guest: &mut G,
-    syscall: &Syscall,
-) -> Result<Option<Result<i64, Errno>>, Error>
+/// Select a permission fact or authenticate an ordered directory query. No
+/// native permission query runs here; the accounted handler executes it once.
+async fn decision<G, T>(guest: &mut G, syscall: &Syscall) -> Result<Decision, Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
 {
+    crate::record_or_replay::require_private_directory_query(guest.config(), T::stream_role())
+        .map_err(|reason| anyhow::anyhow!(reason))?;
     let (number, args) = (*syscall).into_parts();
     let call = AccessCall::parse(number, args).ok_or_else(|| refusal("wrong-dispatch"))?;
     if let Some(errno) = call.args_error() {
-        return Ok(Some(Err(Errno::new(errno))));
+        return Ok(Decision::Answer(errno));
     }
     let path = match read_path(guest, call.path_address) {
         Ok(path) => path,
-        Err(errno) => return Ok(Some(Err(errno))),
+        Err(errno) => return Ok(Decision::Answer(errno.into_raw())),
     };
     if path.is_empty() && call.flags & libc::AT_EMPTY_PATH as u32 == 0 {
-        return Ok(Some(Err(Errno::ENOENT)));
+        return Ok(Decision::Answer(libc::ENOENT));
     }
     let state = guest.thread_state();
     let owner = LeaseOwner::from_thread_state(state)?;
@@ -415,22 +415,80 @@ where
         descriptor,
     };
     let decision = crate::tool_global::owned_file_access(guest, query).await?;
+    if let Decision::Answer(_) = decision {
+        return Ok(decision);
+    }
+    let selected = retain_native_profile(
+        number,
+        select_directory(
+            decision,
+            crate::parallel_directory::validate(guest, &path).await,
+        )?,
+    );
+    let Decision::Refuse(reason) = selected else {
+        return Ok(selected);
+    };
+    use std::os::unix::ffi::OsStrExt;
+    Err(anyhow::anyhow!(
+        "logical-frontier-effect-unsupported: {number}: logical-owned-file-access-{reason}: dirfd={} path={:?} mode={} flags=0x{:x}",
+        call.dirfd,std::ffi::OsStr::from_bytes(&path),call.mode,call.flags,
+    ).into())
+}
+
+// The only merge of the old observer policy with new directory authority.
+// A failed proof stays failed even when the old registry says CurrentPath.
+fn select_directory(prior: Decision, proof: Result<bool, Error>) -> Result<Decision, Error> {
+    match proof? {
+        true => Ok(Decision::OrderedDirectory),
+        false => match prior {
+            Decision::CurrentPath => Ok(Decision::CurrentPath),
+            Decision::Refuse(reason) => Ok(Decision::Refuse(reason)),
+            Decision::Answer(_) | Decision::OrderedDirectory => Err(refusal("wrong-decision")),
+        },
+    }
+}
+
+// No new directory candidate means the original observer policy still applies.
+// In particular, CurrentPath does not add faccessat/faccessat2 to that policy.
+fn retain_native_profile(number: Sysno, decision: Decision) -> Decision {
     match decision {
+        Decision::CurrentPath if !legacy_access(number) => {
+            Decision::Refuse("outside-existing-native-profile".into())
+        }
+        decision => decision,
+    }
+}
+
+fn answer_selected(number: Sysno, decision: Decision) -> Result<Option<Result<i64, Errno>>, Error> {
+    match retain_native_profile(number, decision) {
         Decision::Answer(0) => Ok(Some(Ok(0))),
         Decision::Answer(errno) => Ok(Some(Err(Errno::new(errno)))),
-        Decision::CurrentPath if legacy_access(number) => Ok(None),
-        Decision::CurrentPath | Decision::Refuse(_) => {
-            use std::os::unix::ffi::OsStrExt;
-            let reason = match decision {
-                Decision::Refuse(reason) => reason,
-                _ => "outside-existing-native-profile".to_owned(),
-            };
-            Err(anyhow::anyhow!(
-                "logical-frontier-effect-unsupported: {number}: logical-owned-file-access-{reason}: dirfd={} path={:?} mode={} flags=0x{:x}",
-                call.dirfd, std::ffi::OsStr::from_bytes(&path), call.mode, call.flags,
-            ).into())
-        }
+        Decision::CurrentPath | Decision::OrderedDirectory => Ok(None),
+        Decision::Refuse(_) => Err(refusal("unauthenticated-native-query")),
     }
+}
+
+/// The pre-effect fence authenticates without executing a native query.
+pub(crate) async fn check<G, T>(guest: &mut G, syscall: &Syscall) -> Result<(), Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    decision(guest, syscall).await.map(|_| ())
+}
+
+/// The accounted handler repeats authentication. None means a proved directory
+/// or the already-permitted native profile; the caller retains ordered custody
+/// and runs the original syscall.
+pub(crate) async fn answer<G, T>(
+    guest: &mut G,
+    syscall: &Syscall,
+) -> Result<Option<Result<i64, Errno>>, Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    answer_selected(syscall.number(), decision(guest, syscall).await?)
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -495,6 +553,71 @@ mod tests {
             base: Some(AccessBase::Absolute),
             descriptor: None,
         }
+    }
+
+    #[test]
+    fn ordinary_outside_access_keeps_base_fallback() {
+        assert_eq!(
+            select_directory(Decision::CurrentPath, Ok(false)).unwrap(),
+            Decision::CurrentPath,
+            "noncandidate access must preserve the base CurrentPath decision"
+        );
+    }
+
+    #[test]
+    fn noncandidate_queries_keep_the_native_syscall_allowlist_in_both_paths() {
+        for number in [Sysno::access, Sysno::faccessat, Sysno::faccessat2] {
+            let prior = select_directory(Decision::CurrentPath, Ok(false)).unwrap();
+            let checked = retain_native_profile(number, prior);
+            if number == Sysno::access {
+                assert_eq!(checked, Decision::CurrentPath);
+                assert_eq!(
+                    answer_selected(number, Decision::CurrentPath).unwrap(),
+                    None
+                );
+            } else {
+                assert_eq!(
+                    checked,
+                    Decision::Refuse("outside-existing-native-profile".into())
+                );
+                assert_eq!(
+                    answer_selected(number, Decision::CurrentPath)
+                        .unwrap_err()
+                        .to_string(),
+                    "logical-owned-file-access-unauthenticated-native-query"
+                );
+            }
+            assert_eq!(
+                answer_selected(number, Decision::OrderedDirectory).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn noncandidate_queries_do_not_bypass_an_outstanding_lease() {
+        for reason in ["outside-logical-set", "descriptor-unproven"] {
+            let selected = select_directory(Decision::Refuse(reason.into()), Ok(false)).unwrap();
+            assert_eq!(selected, Decision::Refuse(reason.into()));
+            assert!(answer_selected(Sysno::access, selected).is_err());
+        }
+    }
+
+    #[test]
+    fn private_directory_failure_never_falls_back_to_current_path() {
+        let failed = select_directory(
+            Decision::CurrentPath,
+            Err(anyhow::anyhow!("logical-private-directory-mount-root-or-metadata-changed").into()),
+        );
+        assert_eq!(
+            failed.as_ref().err().map(ToString::to_string).as_deref(),
+            Some("logical-private-directory-mount-root-or-metadata-changed"),
+            "failed proof must remain a named refusal"
+        );
+        assert_eq!(
+            select_directory(Decision::Refuse("outside-logical-set".into()), Ok(true)).unwrap(),
+            Decision::OrderedDirectory
+        );
     }
 
     #[test]

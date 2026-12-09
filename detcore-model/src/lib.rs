@@ -404,6 +404,7 @@ pub const TIME_RS_SOURCE: &str = include_str!("time.rs");
 #[doc(hidden)]
 pub const SUMMARY_RS_SOURCE: &str = include_str!("summary.rs");
 
+pub mod private_directory;
 pub mod summary;
 pub mod syscall_histogram;
 pub mod time;

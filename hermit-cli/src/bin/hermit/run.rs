@@ -6392,6 +6392,33 @@ fn the_ptrace_runtime_guards_reverie_private_page() {
     assert_eq!(ro.effective_det_config().untraced_code_range, None);
 }
 
+#[test]
+fn private_directory_authority_is_not_claimed_when_feature_is_off() {
+    let mut identity = IdentityGuard::empty();
+    let mut plan = vec![PlannedMount::hermit(Mount::tmpfs(
+        "/uninstalled-proof-control",
+    ))];
+    identity.retain_private_tmpfs(&mut plan).unwrap();
+    // The actual authority path fails because nothing has mounted. OFF must not
+    // call it, and still completes its ordinary container metadata.
+    assert!(
+        identity
+            .private_directory_roots()
+            .unwrap_err()
+            .to_string()
+            .contains("logical-private-directory-installation-unproved")
+    );
+    let completed = complete_container_config(detcore::Config::default(), Some(&identity), None);
+    assert!(
+        completed.is_ok(),
+        "feature OFF must not attempt to claim an uninstalled proof"
+    );
+    assert!(
+        completed.unwrap().private_directory_roots.0.is_none(),
+        "feature OFF must never claim directory installation authority"
+    );
+}
+
 /// Bridge for the adapter preparation proof: the pre-launch derivations
 /// (Prepare/container/capture) only cover what the runtime receives if
 /// container completion preserves the untraced-code range unchanged.
@@ -20800,6 +20827,9 @@ impl RunOpts {
         } else {
             Some(placeholder)
         };
+        if self.det_opts.det_config.parallel_owned_files() {
+            identity_sources.retain_private_tmpfs(&mut plan)?;
+        }
         identity_sources.set_plan(&mut container, plan)?;
         identity_sources.set_directory_placeholder(placeholder);
         #[cfg(feature = "native-exec")]
@@ -23211,6 +23241,13 @@ pub(super) fn complete_container_config(
     launch_workdir: Option<&Path>,
 ) -> Result<DetConfig, Error> {
     config.inherited_seccomp = detcore::InheritedSeccomp::measure();
+    if config.parallel_owned_files() {
+        config.private_directory_roots = identity_sources
+            .map(IdentityGuard::private_directory_roots)
+            .transpose()?
+            .unwrap_or_default();
+    }
+
     // Each run of `--verify` is its own container, whose namespace numbers
     // its mounts afresh, so each builds its own table, from the same plan and
     // the same host facts. The table, the identity order and the namespace

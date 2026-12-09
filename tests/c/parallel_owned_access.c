@@ -3,7 +3,8 @@
  * Licensed under the BSD-style license in the root LICENSE file.
  *
  * Raw x86-64 Linux access/faccessat/faccessat2 controls.
- * Usage: positive|outside|closed-fd|alias ABSOLUTE_DIRECTORY.
+ * Usage: positive|outside|closed-fd|alias ABSOLUTE_DIRECTORY, or
+ *        untracked ABSOLUTE_0600_FILE.
  * DIRECTORY is an empty fixture-owned directory. Each child creates one file;
  * the parent joins it before checking exact mode, empty contents and EOF.
  * All eight access modes and all eight faccessat2 flag combinations are checked.
@@ -135,6 +136,17 @@ int fixture_entry(const unsigned long *stack) {
     const char *const *argv=(const char *const *)(stack+1);
     if (argc!=3 || argv[2][0]!='/') return 64;
     const char *scenario=argv[1];
+    if (same(scenario,"untracked")) {
+        /* A frozen, ordinary 0600 input file: no creator lease or new-directory
+         * authority is involved. The legacy access path must still query Linux. */
+        for (unsigned mode=0;mode!=8;++mode)
+            expect(call4(21,(long)argv[2],mode,0,0),mode&1 ? -13:0,80+mode);
+        char below[4096];
+        path(below,argv[2],"not-a-directory");
+        expect(call4(21,(long)below,0,0,0),-20,88);
+        static const char message[]="untracked-access complete\n";
+        return call4(1,1,(long)message,sizeof(message)-1,0)==sizeof(message)-1 ? 0:89;
+    }
     char name[4096];
     static const char *const names[]={
         "ro-600","wo-600","rw-600","ro-700","wo-700","rw-700"

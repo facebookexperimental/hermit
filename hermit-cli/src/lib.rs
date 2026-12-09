@@ -74,6 +74,7 @@ mod chosen_input_tests;
 mod fatal_core_reader_tests;
 pub mod physical_exit_watch;
 pub mod preemption_admission;
+pub(crate) mod private_directory;
 pub mod proc_mount;
 pub mod sleep_registration_admission;
 pub mod vm_teardown;

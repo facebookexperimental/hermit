@@ -640,6 +640,13 @@ pub struct Config {
     #[clap(skip)]
     pub launch_namespace_mounts: crate::host_input::LaunchNamespaceMounts,
 
+    /// Retained roots minted by actual fresh private tmpfs installations. Only
+    /// parallel owned-file permission queries consult this runtime authority.
+    /// Neither a recording nor a serialized backend config can recreate it.
+    #[serde(skip)]
+    #[clap(skip)]
+    pub private_directory_roots: crate::private_directory::PrivateDirectoryRoots,
+
     /// aarch64: the files the run's `--rewrite-exclusives` left unchanged,
     /// wholly or in part, because no mapping symbol it accepts marks their
     /// code: none, or one that is neither `$x` nor `$d`. The CLI sets it; the

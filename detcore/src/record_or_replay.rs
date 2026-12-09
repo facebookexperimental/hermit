@@ -58,6 +58,23 @@ pub fn require_chosen_input_stream(
     Ok(())
 }
 
+/// The retained private-directory capability is a plain-run facility. Binary
+/// streams do not encode its installation proof. Refuse both record and replay
+/// before any probe or native permission query; Config flags cannot override the
+/// actual inner Tool. Ordinary feature-OFF record/replay remains unchanged.
+pub fn require_private_directory_query(
+    config: &Config,
+    role: reverie::ToolStreamRole,
+) -> Result<(), &'static str> {
+    if config.parallel_owned_files()
+        && (role != reverie::ToolStreamRole::Plain || config.recordreplay_modes || config.replaying)
+    {
+        Err("logical-private-directory-binary-stream-unsupported")
+    } else {
+        Ok(())
+    }
+}
+
 /// Operational pre-start admission for raw embedding entrypoints. These have
 /// no CLI error classifier, so retain the existing policy-refusal exit 122.
 /// Pure Tool queries must use neither this function nor another exit path.

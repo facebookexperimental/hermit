@@ -362,13 +362,10 @@ where
             leased,
         );
         // A proof outcome is not a generic observer exemption. The actual
-        // accounted handler repeats this read-only registry query; unknown
-        // paths still hit a named refusal before any native access.
-        if crate::parallel_access::is_query(number)
-            && Box::pin(crate::parallel_access::answer(guest, call))
-                .await?
-                .is_some()
-        {
+        // accounted handler repeats the registry and fresh kernel validation;
+        // unknown paths still refuse before any native permission query.
+        if crate::parallel_access::is_query(number) {
+            Box::pin(crate::parallel_access::check(guest, call)).await?;
             return Ok(());
         }
         match classify_owned_effect(number, &args, access) {

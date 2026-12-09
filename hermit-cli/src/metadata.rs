@@ -1618,6 +1618,7 @@ fn record_or_replay_config_with_timer_support(
         interrupt_at: vec![],
         happens_before: None,
         launch_namespace_mounts: Default::default(),
+        private_directory_roots: Default::default(),
         record_host_inputs: false,
         host_input_log: None,
         host_input_snapshots: Vec::new(),
@@ -1896,6 +1897,57 @@ mod tests {
         assert!(config.panic_on_unsupported_syscalls);
         assert!(config.exit_on_unsupported_syscall);
         assert!(!config.shutdown_on_unsupported_syscall);
+    }
+
+    #[test]
+    fn private_directory_record_and_replay_queries_refuse_the_same_new_policy() {
+        use reverie::Tool;
+        let record = record_or_replay_config_with_timer_support(Path::new("replay-data"), Ok(()));
+        let mut replay = record.clone();
+        replay.replaying = true;
+        let roles = [
+            (hermit_record::Recorder::stream_role(), record),
+            (hermit_replay::Replayer::stream_role(), replay),
+        ];
+        let mut answers = Vec::new();
+        for (role, mut config) in roles {
+            // The existing binary format has no parallel directory authority.
+            // Its ordinary access -> handle_simple path remains selected.
+            assert!(!config.parallel_owned_files());
+            assert!(config.private_directory_roots.0.is_none());
+            assert_eq!(
+                detcore::require_private_directory_query(&config, role),
+                Ok(())
+            );
+            config.experimental_parallel_processes = 2;
+            config.experimental_parallel_policy =
+                detcore_model::config::ExperimentalParallelPolicy::LogicalOwnedFiles;
+            let answer = detcore::require_private_directory_query(&config, role);
+            assert_eq!(
+                answer,
+                Err("logical-private-directory-binary-stream-unsupported"),
+                "record and replay must refuse the new query before probing"
+            );
+            answers.push(answer);
+            config.recordreplay_modes = false;
+            config.replaying = false;
+            assert_eq!(
+                detcore::require_private_directory_query(&config, role),
+                answer,
+                "typed recorder/replayer cannot borrow plain-run authority"
+            );
+        }
+        assert_eq!(answers[0], answers[1], "record/replay refusal pair");
+        let plain = detcore::Config {
+            experimental_parallel_processes: 2,
+            experimental_parallel_policy:
+                detcore_model::config::ExperimentalParallelPolicy::LogicalOwnedFiles,
+            ..Default::default()
+        };
+        assert_eq!(
+            detcore::require_private_directory_query(&plain, reverie::ToolStreamRole::Plain),
+            Ok(())
+        );
     }
 
     /// A recording, its autopilot replay and its gdb-served replay take the
