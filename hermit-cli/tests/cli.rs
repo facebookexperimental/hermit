@@ -33334,6 +33334,39 @@ fn a_host_detach_of_a_reachable_hidden_mount_stops_the_run() {
     );
 }
 
+/// A host detach below a cover the guest made itself, then the guest's
+/// umount of that cover, stops the run by name (delta review, seat B: the
+/// cover-removal stop is reachable only through a guest-made cover once
+/// Hermit's own covers are locked, and had unit tests but no run). The
+/// guest covers the host's `d`, which holds the host's mount at `d/x`, with
+/// a tmpfs of its own, and the outside detaches `d/x` while the guest
+/// waits: no guest lookup reaches that place, so the detach is applied
+/// (followed, reason `covered`). The guest's umount of its cover would
+/// then uncover the changed place, where a lookup answers differently once
+/// the host's mount is gone, so the run stops there, by name, with the
+/// unsupported-operation policy's exit status, before the guest prints
+/// anything more.
+#[test]
+fn a_guest_umount_of_its_own_cover_over_a_host_detach_stops_the_run_by_name() {
+    let (fixture, guest_out, err, _summary) = host_detach_while_guest_waits(
+        r#"mount -t tmpfs none "$1/d" && echo ready > "$2" && cat "$3" > /dev/null && umount "$1/d" && echo after-umount"#,
+        &[],
+    );
+    assert_eq!(
+        fixture,
+        format!("exit={HERMIT_POLICY_REFUSAL_EXIT}\n"),
+        "hermit stderr:\n{err}"
+    );
+    assert!(
+        err.contains(
+            "outside any of the guest's mount calls, where no guest lookup reached, and the call \
+             uncovers that place"
+        ),
+        "the stop names why; hermit stderr:\n{err}"
+    );
+    assert_eq!(guest_out, "", "hermit stderr:\n{err}");
+}
+
 /// Under ruling (A) the guest runs in a user namespace nested in Hermit's
 /// container's, and the container's setup makes the PID, IPC and network
 /// namespaces the guest runs in inside that nested user namespace, which owns
