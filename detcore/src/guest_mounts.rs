@@ -626,6 +626,15 @@ pub enum MountRpc {
         /// The namespace's kernel ID.
         kernel_ns: u64,
     },
+    /// Appended last. The guest's first process, at its `exit_group`: its
+    /// mount namespace was read and reconciled (`Ok`), or the reading could
+    /// not be taken or finished (`Err`, why), which the run's summary records
+    /// (`GuestMountState::exit_reconcile_not_taken`). Answered with
+    /// [`MountReply::Seeded`], without logical time.
+    ExitReconciled {
+        /// Whether the reconcile was taken.
+        outcome: Result<(), String>,
+    },
 }
 
 /// The cgroup-namespace roots of the task a guest-mount request comes from,
@@ -1177,6 +1186,9 @@ pub(crate) struct GuestMountState {
     /// reach the guest; numbers are not reused, which a guest cannot tell
     /// from Linux, whose allocator is shared with the rest of the host.
     peer_numbers: BTreeMap<u64, u64>,
+    /// The guest's first process's exit reconcile, once it has told its
+    /// outcome ([`MountRpc::ExitReconciled`]).
+    exit_reconcile: Option<Result<(), String>>,
 }
 
 fn timespec((sec, nsec): (i64, i32)) -> nsm::Timespec {
@@ -1417,6 +1429,10 @@ impl GuestMountState {
             MountRpc::PrepareCgroupRoot { .. } => MountReply::Seeded,
             MountRpc::CanEnterMountNs { kernel_ns } => self.can_enter_mount_ns(kernel_ns),
             MountRpc::EnteredMountNs { kernel_ns } => self.entered_mount_ns(task, kernel_ns),
+            MountRpc::ExitReconciled { outcome } => {
+                self.exit_reconciled(outcome);
+                MountReply::Seeded
+            }
             MountRpc::TrackOverlay {
                 kernel_mount_id,
                 work,
@@ -2436,6 +2452,33 @@ impl GuestMountState {
     /// input, for the run's summary.
     pub(crate) fn followed_host_mounts(&self) -> Vec<detcore_model::summary::FollowedHostMount> {
         self.followed.clone()
+    }
+
+    /// [`MountRpc::ExitReconciled`]: the first outcome the guest's first
+    /// process tells is kept.
+    pub(crate) fn exit_reconciled(&mut self, outcome: Result<(), String>) {
+        self.exit_reconcile.get_or_insert(outcome);
+    }
+
+    /// Why the mount namespace of the guest's first process was not
+    /// reconciled at its end, for the run's summary
+    /// (`RunSummary::exit_reconcile_not_taken`): the reason its reading gave,
+    /// or, where it told nothing, that it ended without `exit_group`. `None`
+    /// where it was reconciled, and where the model holds no namespace: no
+    /// mount-family call was made, so nothing the model holds can be stale.
+    pub(crate) fn exit_reconcile_not_taken(&self) -> Option<String> {
+        if self.ns_by_kernel.is_empty() {
+            return None;
+        }
+        match &self.exit_reconcile {
+            Some(Ok(())) => None,
+            Some(Err(reason)) => Some(reason.clone()),
+            None => Some(
+                "the guest's first process ended without exit_group (killed by a signal, or \
+                 the run stopped first)"
+                    .to_owned(),
+            ),
+        }
     }
 
     /// Whether a task of `ns` has a root `chroot` moved, placed or not: a

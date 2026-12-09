@@ -578,6 +578,18 @@ pub struct RunSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_mounts_followed: Vec<FollowedHostMount>,
 
+    /// Why the mount namespace of the guest's first process was not read and
+    /// reconciled at that process's end, where the guest-mount model holds a
+    /// namespace and it was not: the reading failed, or the first process
+    /// ended without `exit_group` (killed by a signal, or the run stopped
+    /// first). A host detach after the guest's last mount-family call then
+    /// went unchecked, so an L2 claim requires this absent; it is also
+    /// named on Hermit's stderr (`HERMIT_EXIT_RECONCILE_NOT_TAKEN`). Shown
+    /// only in the full report (report metadata), never in the INFO view
+    /// that `--verify` compares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_reconcile_not_taken: Option<String>,
+
     /// Skid-overshoot events of the run's precise PMU timers: preemption
     /// points that took effect past the branch count they were programmed
     /// for, because the overflow interrupt was handled late. One event is
@@ -1022,6 +1034,7 @@ impl RunSummary {
             stdio_changed: _,
             initial_signals,
             host_mounts_followed,
+            exit_reconcile_not_taken,
             exclusive_rewrite_unmarked,
         } = self;
         if let Some(bound) = run_timeout_secs {
@@ -1055,6 +1068,16 @@ impl RunSummary {
                  input (HERMIT_HOST_MOUNT_FOLLOWED): determinism holds relative to an unchanging \
                  host filesystem for them.",
                 host_mounts_followed.len()
+            )?;
+        }
+        // Report metadata too: whether the end of the run was checked for a
+        // host detach is not a guest observation (`exit_reconcile_not_taken`).
+        if include_report_metadata && let Some(reason) = exit_reconcile_not_taken {
+            writeln!(
+                f,
+                "The guest's mount namespace was not reconciled at its first process's end \
+                 (HERMIT_EXIT_RECONCILE_NOT_TAKEN): {reason}; a host detach after its last \
+                 mount-family call went unchecked."
             )?;
         }
         if *guest_deadlock {

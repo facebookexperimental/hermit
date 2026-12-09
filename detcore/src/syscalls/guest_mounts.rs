@@ -298,6 +298,17 @@ fn procfs_object_in_tool_view(
     })
 }
 
+/// The outcome of the first process's reading at its exit
+/// ([`Detcore::reconcile_mounts_at_exit`]).
+enum ExitReading {
+    /// Read and reconciled.
+    Taken,
+    /// Read, and the reconcile found a divergence: the run stops by name.
+    Diverged(String),
+    /// Not read, or not to the end: why.
+    NotTaken(String),
+}
+
 /// The failure of injected call `call`: unimplemented on `ENOSYS`, else
 /// described by `what`.
 fn failed(call: &'static str, what: &str, errno: Errno) -> PerformerFailure {
@@ -309,6 +320,17 @@ fn failed(call: &'static str, what: &str, errno: Errno) -> PerformerFailure {
 }
 
 impl PerformerFailure {
+    /// The failure in words.
+    fn describe(&self) -> String {
+        match self {
+            Self::Unimplemented(call) => format!("the Linux provider does not implement {call}"),
+            Self::Declined(call, diagnostic) => {
+                format!("the Linux provider declined {call}: {diagnostic}")
+            }
+            Self::Other(detail) => detail.clone(),
+        }
+    }
+
     /// Before anything is performed: a refusal by name.
     fn before_perform(self) -> Transition {
         match self {
@@ -1167,17 +1189,22 @@ impl<T: RecordOrReplay> Detcore<T> {
 
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(nested-containers-A-M1): the first process's mount
-    // namespace is reconciled once more at its exit.
+    // namespace is reconciled once more at its exit, and the model is told
+    // whether it was.
     /// At the exit of the guest's first process, which ends the run: its
     /// mount namespace, where the model holds it, is read once more and
     /// reconciled as before a call ([`MountRpc::Reconcile`], with no
     /// operand). A host detach after the guest's last mount-family call is
     /// then applied, followed or stops the run by name as one before a call
     /// is (milestone seat A, finding A-M1), so the run's count of followed
-    /// host mounts is complete. A namespace only other processes are in is
+    /// host mounts is complete. The model is told the outcome
+    /// ([`MountRpc::ExitReconciled`]): taken, or not and why, where the
+    /// reading could not be taken or finished (delta review, seat A M1), which
+    /// the run's summary records (`RunSummary::exit_reconcile_not_taken`); a
+    /// first process that ends without `exit_group` tells nothing, which the
+    /// summary records too. A namespace only other processes are in is
     /// reconciled at their own calls. Nothing outside Hermit's container,
-    /// where no guest mount is modeled, or where the model holds no
-    /// namespace yet.
+    /// where no guest mount is modeled.
     pub(crate) async fn reconcile_mounts_at_exit<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -1185,34 +1212,54 @@ impl<T: RecordOrReplay> Detcore<T> {
         if !guest.is_root_process() || !self.cfg.in_hermit_container {
             return Ok(());
         }
-        let Ok(scratch) = self.map_scratch(guest).await else {
-            return Ok(());
+        let outcome = match self.map_scratch(guest).await {
+            Ok(scratch) => {
+                let outcome = self.reconcile_at_exit_with(guest, &scratch).await;
+                self.unmap_scratch(guest, scratch).await;
+                outcome
+            }
+            Err(failure) => ExitReading::NotTaken(format!(
+                "mapping the reading's scratch page failed: {}",
+                failure.describe()
+            )),
         };
-        let outcome = self.reconcile_at_exit_with(guest, &scratch).await;
-        self.unmap_scratch(guest, scratch).await;
+        let told = match &outcome {
+            ExitReading::Taken | ExitReading::Diverged(_) => Ok(()),
+            ExitReading::NotTaken(reason) => Err(reason.clone()),
+        };
+        crate::tool_global::guest_mounts(guest, MountRpc::ExitReconciled { outcome: told }).await;
         match outcome {
-            Ok(()) => Ok(()),
-            Err(detail) => self
+            ExitReading::Diverged(detail) => self
                 .mount_divergence(guest, Sysno::exit_group, "reconcile at exit", &detail)
                 .await
                 .map(|_| ()),
+            ExitReading::Taken | ExitReading::NotTaken(_) => Ok(()),
         }
     }
 
-    /// [`Self::reconcile_mounts_at_exit`] with a scratch page: `Err` with the
-    /// reason the run stops.
+    /// [`Self::reconcile_mounts_at_exit`] with a scratch page.
     async fn reconcile_at_exit_with<G: Guest<Self>>(
         &self,
         guest: &mut G,
         scratch: &Scratch,
-    ) -> Result<(), String> {
-        // A reading the caller cannot take is not a divergence the model
-        // found: the namespace is left as the last call left it.
-        let Ok(kernel_ns) = self.kernel_ns_id(guest, scratch).await else {
-            return Ok(());
+    ) -> ExitReading {
+        let kernel_ns = match self.kernel_ns_id(guest, scratch).await {
+            Ok(id) => id,
+            Err(failure) => {
+                return ExitReading::NotTaken(format!(
+                    "reading the first process's mount namespace ID failed: {}",
+                    failure.describe()
+                ));
+            }
         };
-        let Ok(cap_sys_admin) = self.caller_holds_cap_sys_admin(guest, scratch).await else {
-            return Ok(());
+        let cap_sys_admin = match self.caller_holds_cap_sys_admin(guest, scratch).await {
+            Ok(held) => held,
+            Err(failure) => {
+                return ExitReading::NotTaken(format!(
+                    "reading the first process's capability failed: {}",
+                    failure.describe()
+                ));
+            }
         };
         let list_from = match crate::tool_global::guest_mounts(
             guest,
@@ -1227,10 +1274,30 @@ impl<T: RecordOrReplay> Detcore<T> {
                 needs_seed: false,
                 list_from,
             } => list_from,
-            _ => return Ok(()),
+            // A namespace the model does not hold has nothing to reconcile:
+            // where it holds none at all, no mount-family call was made, and
+            // the summary records nothing (`exit_reconcile_not_taken`).
+            MountReply::Prepared {
+                needs_seed: true, ..
+            } => {
+                return ExitReading::NotTaken(
+                    "the first process's mount namespace is not one the model holds".to_owned(),
+                );
+            }
+            other => {
+                return ExitReading::NotTaken(format!(
+                    "the model did not prepare the first process's namespace: {other:?}"
+                ));
+            }
         };
-        let Ok(table) = self.read_table(guest, scratch, list_from).await else {
-            return Ok(());
+        let table = match self.read_table(guest, scratch, list_from).await {
+            Ok(table) => table,
+            Err(failure) => {
+                return ExitReading::NotTaken(format!(
+                    "reading the first process's mount table failed: {}",
+                    failure.describe()
+                ));
+            }
         };
         match crate::tool_global::guest_mounts(
             guest,
@@ -1241,8 +1308,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         )
         .await
         {
-            MountReply::Diverged { detail } => Err(detail),
-            _ => Ok(()),
+            MountReply::Diverged { detail } => ExitReading::Diverged(detail),
+            _ => ExitReading::Taken,
         }
     }
 

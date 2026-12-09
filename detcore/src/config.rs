@@ -627,6 +627,13 @@ mod tests {
         // through a pidfd enters. A build at 86 and this one refuse each
         // other. after(86); digest computed at this head.
         (87, "86c2f2896a1023b8", "5281b09240644c36"),
+        // 88: MountRpc::ExitReconciled, the guest's first process telling the
+        // guest-mount model whether its exit reconcile was taken, which the
+        // run's summary records (`RunSummary::exit_reconcile_not_taken`;
+        // delta review, seat A M1). A build at 87 and this one refuse each
+        // other. after(87); digest computed at 930929e65 plus this change
+        // (on 34822586).
+        (88, "0b1abd2f64eb318a", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

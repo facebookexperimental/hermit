@@ -3321,6 +3321,18 @@ impl GlobalState {
         summary.host_inputs = host_inputs;
         summary.initial_signals = self.initial_signals();
         summary.host_mounts_followed = self.guest_mounts.lock().unwrap().followed_host_mounts();
+        summary.exit_reconcile_not_taken =
+            self.guest_mounts.lock().unwrap().exit_reconcile_not_taken();
+        if let Some(reason) = &summary.exit_reconcile_not_taken {
+            use std::io::Write;
+            let _ = writeln!(
+                crate::util::RetryingStderr,
+                "HERMIT_EXIT_RECONCILE_NOT_TAKEN: exit reconcile not taken: {reason} (the mount \
+                 namespace of the guest's first process was not reconciled at its end: a host \
+                 detach after its last mount-family call went unchecked, so no L2 claim holds \
+                 for this run)"
+            );
+        }
         if let Some(replay) = &self.replay_host_inputs {
             summary.host_inputs_changed = replay.lock().unwrap().changes().to_vec();
         }
@@ -4669,6 +4681,20 @@ impl GlobalState {
         {
             let reply = self.guest_mounts.lock().unwrap().guarded();
             return (None, R::GuestMounts(Box::new(reply)));
+        }
+        // The outcome of the first process's exit reconcile, for the run's
+        // summary: like the observations above, it moves no clock.
+        if let GlobalRequest::GuestMounts(rpc) = &request
+            && let crate::guest_mounts::MountRpc::ExitReconciled { outcome } = &**rpc
+        {
+            self.guest_mounts
+                .lock()
+                .unwrap()
+                .exit_reconciled(outcome.clone());
+            return (
+                None,
+                R::GuestMounts(Box::new(crate::guest_mounts::MountReply::Seeded)),
+            );
         }
         // The signal state the guest's first image started with, a declared
         // input (`crate::Detcore::declare_initial_signals`): like the
@@ -9703,8 +9729,9 @@ pub enum SignalScope {
 /// each PID namespace (`Guest::namespace_pids`). 87 adds
 /// `EnterPidNamespaceForChildren`, the record of a setns into a PID namespace,
 /// and `ProcessNamespaceLinks`, the namespaces a setns through a pidfd enters.
-/// 87 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 87;
+/// 88 adds `MountRpc::ExitReconciled`, the outcome of the first process's exit
+/// reconcile. 88 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 88;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
