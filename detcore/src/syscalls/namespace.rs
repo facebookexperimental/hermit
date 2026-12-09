@@ -34,6 +34,7 @@ use reverie::syscalls::Syscall;
 
 use super::deterministic_stdio_inode;
 use super::deterministic_stdio_inode_for_resource;
+use crate::detlog;
 use crate::record_or_replay::RecordOrReplay;
 use crate::tool_global::determinize_inode;
 use crate::tool_local::Detcore;
@@ -1077,6 +1078,195 @@ impl<T: RecordOrReplay> Detcore<T> {
         self.refuse_unserviceable_operation_because(
             guest,
             reverie::syscalls::Sysno::readlink,
+            Errno::EOPNOTSUPP,
+            &reason,
+        )
+        .await
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-nslinks): NS_GET_PARENT and
+    // NS_GET_USERNS answered from the record.
+    /// `ioctl(fd, NS_GET_PARENT)` (`parent`) or `ioctl(fd, NS_GET_USERNS)` on
+    /// `fd`, an nsfs file (`ns_ioctl`, fs/nsfs.c). The record decides which
+    /// namespace the call names, or Linux's `EINVAL` or `EPERM`, for the
+    /// namespace the file's namespace link named at its open
+    /// (`DetFd::nsfs_target`; `ThreadTree::nsfs_related`). A namespace the
+    /// call names gets a new descriptor (`open_related_ns`: read-only,
+    /// close-on-exec) whose inode, link and fdinfo show the record's number
+    /// for it, as its own namespace link would (`DetFd::nsfs_inode`), never
+    /// the host's: the kernel's own call makes it, as the kernel holds every
+    /// such namespace, a user namespace or a PID namespace, beneath the
+    /// backend (an error it gives is Linux's answer for it, as for the
+    /// container's network namespace of a `--network=host` run). A UTS
+    /// namespace is Detcore's alone, so the kernel's file behind it is the
+    /// container's: the call is the kernel's only where the record's answer
+    /// is the container's user namespace, which owns that file too, and
+    /// where it is the caller's own user namespace, the caller's own link to
+    /// it is opened. Refused by name: a file the guest did not open by a
+    /// namespace link (Detcore keeps no number for its namespace), a
+    /// namespace whose relative the record does not keep, and the owner of a
+    /// UTS namespace below the caller's own user namespace, of which no file
+    /// is at hand.
+    pub(crate) async fn handle_nsfs_related_ioctl<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Ioctl,
+        fd: i32,
+        parent: bool,
+    ) -> Result<i64, Error> {
+        use crate::scheduler::other_namespaces::NamespaceKind;
+        use crate::scheduler::other_namespaces::NsfsRelated;
+        use crate::scheduler::other_namespaces::NsfsRelation;
+        use crate::scheduler::other_namespaces::NsfsTarget;
+        let name = if parent {
+            "NS_GET_PARENT"
+        } else {
+            "NS_GET_USERNS"
+        };
+        let what = if parent {
+            "its namespace's parent"
+        } else {
+            "the user namespace that owns its namespace"
+        };
+        let dettid = guest.thread_state().dettid;
+        let target = guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.nsfs_target())
+            .ok()
+            .flatten();
+        let Some(target) = target else {
+            return self
+                .refuse_nsfs_related_ioctl(
+                    guest,
+                    format!(
+                        "ioctl({name}) on fd {fd}, a namespace file (nsfs) the guest did not open \
+                         by a namespace link: a new descriptor for {what}, whose number Detcore \
+                         cannot tell"
+                    ),
+                )
+                .await;
+        };
+        let initial_mount =
+            super::files::nsfs_descriptor_inode(guest, fd) == Some(INITIAL_MOUNT_NAMESPACE_INODE);
+        let relation = if parent {
+            NsfsRelation::Parent
+        } else {
+            NsfsRelation::Owner
+        };
+        let related =
+            match crate::tool_global::nsfs_related(guest, target, initial_mount, relation).await {
+                NsfsRelated::Namespace(related) => related,
+                NsfsRelated::Errno(errno) => {
+                    let errno = Errno::new(errno);
+                    detlog!("[dtid {}] ioctl({}) on fd {}: {}", dettid, name, fd, errno);
+                    return Err(errno.into());
+                }
+                NsfsRelated::Unknown(reason) => {
+                    return self
+                        .refuse_nsfs_related_ioctl(
+                            guest,
+                            format!(
+                                "ioctl({name}) on fd {fd}, a namespace file (nsfs): a new \
+                                 descriptor for {what}: {reason}"
+                            ),
+                        )
+                        .await;
+                }
+            };
+        let NsfsTarget::Recorded(kind, id) = related else {
+            unreachable!("NS_GET_PARENT and NS_GET_USERNS name a user or PID namespace");
+        };
+        let container_user = NsfsTarget::Recorded(NamespaceKind::User, 0);
+        let made = if !matches!(target, NsfsTarget::Recorded(NamespaceKind::Uts, _))
+            || related == container_user
+        {
+            guest.inject(call).await
+        } else if crate::tool_global::process_namespace_links(
+            guest,
+            guest.thread_state().detpid.unwrap_or(dettid),
+        )
+        .await
+        .is_some_and(|own| NsfsTarget::Recorded(NamespaceKind::User, own.user) == related)
+        {
+            Self::inject_openat(
+                guest,
+                libc::AT_FDCWD,
+                b"/proc/thread-self/ns/user",
+                nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_CLOEXEC,
+            )
+            .await
+            .map(i64::from)
+        } else {
+            return self
+                .refuse_nsfs_related_ioctl(
+                    guest,
+                    format!(
+                        "ioctl({name}) on fd {fd}, a UTS namespace's file: the user namespace \
+                         that owns it is below the caller's own, and the kernel's file behind \
+                         the UTS namespace Detcore keeps is the container's, so no file of that \
+                         user namespace is at hand"
+                    ),
+                )
+                .await;
+        };
+        let made = match made {
+            Ok(made) => made as i32,
+            Err(errno) => {
+                detlog!(
+                    "[dtid {}] ioctl({}) on fd {}: the kernel answers {}",
+                    dettid,
+                    name,
+                    fd,
+                    errno
+                );
+                return Err(errno.into());
+            }
+        };
+        // The guest holds the descriptor whatever happens here.
+        if self
+            .track_held_fd(
+                guest,
+                made,
+                nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_CLOEXEC,
+                crate::fd::FdType::Regular,
+            )
+            .await
+            .is_ok()
+        {
+            let _ = guest.thread_state().with_detfd(made, |detfd| {
+                detfd.set_nsfs_target(Some(related));
+                detfd.set_nsfs_inode(Some(kind.inode(id)));
+            });
+        }
+        detlog!(
+            "[dtid {}] ioctl({}) on fd {}: fd {} names {}:[{}]",
+            dettid,
+            name,
+            fd,
+            made,
+            kind.link_name(),
+            kind.inode(id)
+        );
+        Ok(i64::from(made))
+    }
+
+    async fn refuse_nsfs_related_ioctl<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        reason: String,
+    ) -> Result<i64, Error> {
+        let reason = format!(
+            "{reason} (named refusal; with --allow-unsupported-syscalls the guest receives \
+             EOPNOTSUPP)"
+        );
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!("[dtid {}] {reason}", guest.thread_state().dettid),
+        );
+        self.refuse_unserviceable_operation_because(
+            guest,
+            reverie::syscalls::Sysno::ioctl,
             Errno::EOPNOTSUPP,
             &reason,
         )

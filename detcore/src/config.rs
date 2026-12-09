@@ -680,6 +680,12 @@ mod tests {
         // 93 and this one refuse each other. after(93); digest computed at the
         // merge head.
         (94, "3a385b79fcf79abf", "5281b09240644c36"),
+        // 95: NsfsRelated and its response, the namespace an NS_GET_PARENT or
+        // NS_GET_USERNS ioctl names, as the record decides it
+        // (`ThreadTree::nsfs_related`; KVM-B, 92 on its own base 46cfe01d,
+        // renumbered to 95 at its merge onto KVM-P's 94). A build at 94 and this
+        // one refuse each other. after(94); digest computed at the merge head.
+        (95, "ad958b62e1624421", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

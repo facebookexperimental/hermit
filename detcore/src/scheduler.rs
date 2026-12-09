@@ -4201,6 +4201,114 @@ impl ThreadTree {
         )
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-nslinks): NS_GET_PARENT and
+    // NS_GET_USERNS answered from the record.
+    /// The namespace `ioctl(fd, NS_GET_PARENT)` (`Parent`) or
+    /// `ioctl(fd, NS_GET_USERNS)` (`Owner`) by `caller` names, where `fd` is
+    /// an nsfs file of `target` (`initial_mount`: a mount namespace that is
+    /// the container's), by Linux's rules (`ns_ioctl`, fs/nsfs.c): only a PID
+    /// or user namespace has a parent (`EINVAL` for the others); the related
+    /// namespace must be the caller's own or below it, its user namespace
+    /// for an owner (`ns_get_owner`, kernel/user_namespace.c), its active PID
+    /// namespace for a PID namespace's parent (`pidns_get_parent`,
+    /// kernel/pid_namespace.c), else `EPERM`. The container's own user and
+    /// PID namespaces' parents, and the initial user namespace, are outside
+    /// every guest's.
+    pub fn nsfs_related(
+        &self,
+        caller: DetTid,
+        target: other_namespaces::NsfsTarget,
+        initial_mount: bool,
+        relation: other_namespaces::NsfsRelation,
+    ) -> other_namespaces::NsfsRelated {
+        use other_namespaces::NamespaceKind;
+        use other_namespaces::NsfsRelated;
+        use other_namespaces::NsfsRelation;
+        use other_namespaces::NsfsTarget;
+        let process = self.process_of(caller).unwrap_or(caller);
+        let own = self.user_namespaces.chain_of(process);
+        // A user namespace by its chain (`None`: the initial one), seen from
+        // the caller's (`ns_get_owner`'s walk up from it).
+        let user = |chain: Option<Vec<u64>>| match chain {
+            Some(chain) if chain.starts_with(&own) => NsfsRelated::Namespace(NsfsTarget::Recorded(
+                NamespaceKind::User,
+                self.other_namespaces
+                    .user_namespace_id(chain.last().copied()),
+            )),
+            _ => NsfsRelated::Errno(libc::EPERM),
+        };
+        match (relation, target) {
+            (_, NsfsTarget::Recorded(NamespaceKind::User, 0)) => NsfsRelated::Errno(libc::EPERM),
+            (_, NsfsTarget::Recorded(NamespaceKind::User, id)) => {
+                let chain = self
+                    .other_namespaces
+                    .user_namespace_named(id)
+                    .and_then(|named| self.user_namespaces.chain_of_namespace(named));
+                match chain {
+                    Some(mut chain) => {
+                        chain.pop();
+                        user(Some(chain))
+                    }
+                    None => NsfsRelated::Unknown(format!(
+                        "the parent of user namespace {id}, which Detcore did not record"
+                    )),
+                }
+            }
+            (NsfsRelation::Parent, NsfsTarget::Recorded(NamespaceKind::Pid, id)) => {
+                self.pid_namespace_parent(caller, id)
+            }
+            (NsfsRelation::Parent, _) => NsfsRelated::Errno(libc::EINVAL),
+            (NsfsRelation::Owner, target) => {
+                match self.other_namespaces.owner_of(target, initial_mount) {
+                    Ok(chain) => user(chain),
+                    Err(reason) => NsfsRelated::Unknown(reason),
+                }
+            }
+        }
+    }
+
+    /// The parent of the PID namespace numbered `id`, which `caller` may see
+    /// only from its active namespace or one above it (`pidns_get_parent`
+    /// walks up from the parent to the caller's active namespace): the
+    /// container's is the top of every guest's.
+    fn pid_namespace_parent(&self, caller: DetTid, id: u32) -> other_namespaces::NsfsRelated {
+        use other_namespaces::NamespaceKind;
+        use other_namespaces::NsfsRelated;
+        use other_namespaces::NsfsTarget;
+        let unknown = || {
+            NsfsRelated::Unknown(format!(
+                "the parent of PID namespace {id}, which Detcore did not record"
+            ))
+        };
+        let init = match self.other_namespaces.pid_namespace_init(id) {
+            None => return unknown(),
+            // The container's: its parent is the host's.
+            Some(None) => return NsfsRelated::Errno(libc::EPERM),
+            Some(Some(init)) => init,
+        };
+        let Some(parent) = self.pid_namespaces.parent_of(init) else {
+            return unknown();
+        };
+        let active = self.pid_namespaces.namespace_of(caller);
+        let mut at = parent;
+        loop {
+            if at == active {
+                return NsfsRelated::Namespace(NsfsTarget::Recorded(
+                    NamespaceKind::Pid,
+                    self.other_namespaces.pid_namespace_id(parent),
+                ));
+            }
+            match at {
+                None => return NsfsRelated::Errno(libc::EPERM),
+                Some(init) => match self.pid_namespaces.parent_of(init) {
+                    Some(up) => at = up,
+                    None => return unknown(),
+                },
+            }
+        }
+    }
+
     /// `pid_ns_depth` of `pid`.
     pub fn pid_ns_depth(&self, pid: DetPid) -> u32 {
         self.pid_ns_depth.get(&pid).copied().unwrap_or(0)

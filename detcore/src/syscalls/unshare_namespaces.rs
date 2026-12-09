@@ -888,9 +888,10 @@ impl<T: RecordOrReplay> Detcore<T> {
     ///   (`userns_install`); **its own time namespace**: the guest's call is
     ///   performed ([`Self::setns_time_namespace`]).
     /// - **Refused by name**: another user or time namespace, and an nsfs
-    ///   file Detcore did not see opened by a namespace link (one reached by
-    ///   a bind mount of a namespace link, an `NS_GET_*` ioctl, or received
-    ///   over `SCM_RIGHTS`).
+    ///   file Detcore did not see opened by a namespace link or made by an
+    ///   `NS_GET_PARENT` or `NS_GET_USERNS` ioctl
+    ///   (`Detcore::handle_nsfs_related_ioctl`), such as one reached by a
+    ///   bind mount of a namespace link or received over `SCM_RIGHTS`.
     ///
     /// Every change is a detlog INFO event.
     // AUTONOMOUS-BOT-IMPLEMENTED

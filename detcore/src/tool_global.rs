@@ -6743,12 +6743,15 @@ impl GlobalState {
                             .bind_user_namespace(named, *id);
                     }
                 }
-                // A new UTS namespace is owned by the sender's user namespace,
-                // the new one if the call made one too.
-                if let Some((_, id)) = made.iter().find(|(kind, _)| *kind == NamespaceKind::Uts) {
-                    let process = sched.thread_tree.process_of(dtid).unwrap_or(dtid);
-                    let owner = sched.thread_tree.user_namespaces.chain_of(process);
-                    sched.thread_tree.other_namespaces.own_uts(*id, owner);
+                // Each new namespace of another kind is owned by the sender's
+                // user namespace, the new one if the call made one too.
+                let process = sched.thread_tree.process_of(dtid).unwrap_or(dtid);
+                let owner = sched.thread_tree.user_namespaces.chain_of(process);
+                for (kind, id) in &made {
+                    sched
+                        .thread_tree
+                        .other_namespaces
+                        .own(*kind, *id, owner.clone());
                 }
                 R::UnshareNamespaces(made)
             }
@@ -6775,6 +6778,15 @@ impl GlobalState {
                         .unwrap()
                         .mount_namespace_inode(task),
                 )
+            }
+            GlobalRequest::NsfsRelated(target, initial_mount, relation) => {
+                let sched = self.lock_rpc_scheduler(false).await;
+                R::NsfsRelated(sched.thread_tree.nsfs_related(
+                    dtid,
+                    target,
+                    initial_mount,
+                    relation,
+                ))
             }
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(nested-containers-X1c): PID-scoped procfs
@@ -7960,16 +7972,19 @@ impl GlobalState {
                             .bind_user_namespace(named, *id);
                     }
                 }
-                // A new UTS namespace is owned by the child's user namespace,
-                // the new one if its clone made one too.
-                if let Some((_, id)) = made.iter().find(|(kind, _)| *kind == NamespaceKind::Uts) {
-                    let process = if is_group_leader {
-                        child_dettid
-                    } else {
-                        parent_detpid
-                    };
-                    let owner = sched.thread_tree.user_namespaces.chain_of(process);
-                    sched.thread_tree.other_namespaces.own_uts(*id, owner);
+                // Each new namespace of another kind is owned by the child's
+                // user namespace, the new one if its clone made one too.
+                let process = if is_group_leader {
+                    child_dettid
+                } else {
+                    parent_detpid
+                };
+                let owner = sched.thread_tree.user_namespaces.chain_of(process);
+                for (kind, id) in &made {
+                    sched
+                        .thread_tree
+                        .other_namespaces
+                        .own(*kind, *id, owner.clone());
                 }
                 // A nested task's pid in each namespace is fixed now, in its
                 // creator's turn, before either runs again
@@ -9774,8 +9789,10 @@ pub enum SignalScope {
 /// producer's signals for the one process its owner names, and drops
 /// `OutsideFedSignals`, the query for every process, which no build sends any
 /// more. 94 makes `ProcfsInstanceView` carry each member's pids from the
-/// instance's namespace inward. 94 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 94;
+/// instance's namespace inward. 95 adds `NsfsRelated`, the namespace an
+/// `NS_GET_PARENT` or `NS_GET_USERNS` ioctl names, as the record decides it.
+/// 95 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 95;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10971,6 +10988,15 @@ pub enum GlobalRequest {
     /// post to this thread's process (`Scheduler::outside_fed_signals_of`),
     /// answered as `GlobalResponse::HostTimedSignals`. Appended last.
     OutsideFedSignalsOf(DetTid),
+    /// The namespace an `NS_GET_PARENT` or `NS_GET_USERNS` ioctl by the
+    /// sender names, on an nsfs file of this namespace, with whether a mount
+    /// namespace is the container's (`ThreadTree::nsfs_related`). Appended
+    /// last.
+    NsfsRelated(
+        crate::scheduler::other_namespaces::NsfsTarget,
+        bool,
+        crate::scheduler::other_namespaces::NsfsRelation,
+    ),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -11485,6 +11511,8 @@ pub enum GlobalResponse {
     /// The answer to `GlobalRequest::ProcfsInstanceView`: `None` for an
     /// instance never recorded. Appended last.
     ProcfsInstanceView(Option<crate::scheduler::pid_namespaces::ProcfsInstanceView>),
+    /// The answer to `GlobalRequest::NsfsRelated`. Appended last.
+    NsfsRelated(crate::scheduler::other_namespaces::NsfsRelated),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -12632,6 +12660,37 @@ where
         GlobalResponse::MountNamespaceInode(inode) => inode,
         GlobalResponse::ThreadExited => None,
         other => panic!("unexpected response to MountNamespaceInode: {other:?}"),
+    }
+}
+
+/// The namespace an `NS_GET_PARENT` (`relation` `Parent`) or `NS_GET_USERNS`
+/// ioctl by the sender names, on an nsfs file of `target` (`initial_mount`:
+/// a mount namespace that is the container's), as the record decides it
+/// (`ThreadTree::nsfs_related`). A sender the scheduler no longer knows gets
+/// `Unknown`.
+pub(crate) async fn nsfs_related<G, T>(
+    guest: &mut G,
+    target: crate::scheduler::other_namespaces::NsfsTarget,
+    initial_mount: bool,
+    relation: crate::scheduler::other_namespaces::NsfsRelation,
+) -> crate::scheduler::other_namespaces::NsfsRelated
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    use crate::scheduler::other_namespaces::NsfsRelated;
+    match send_and_update_time(
+        guest,
+        GlobalRequest::NsfsRelated(target, initial_mount, relation),
+    )
+    .await
+    .1
+    {
+        GlobalResponse::NsfsRelated(related) => related,
+        GlobalResponse::ThreadExited => {
+            NsfsRelated::Unknown("the sender is no longer known to the scheduler".to_owned())
+        }
+        other => panic!("unexpected response to NsfsRelated: {other:?}"),
     }
 }
 

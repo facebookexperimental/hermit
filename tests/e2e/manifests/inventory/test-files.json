@@ -1813,6 +1813,12 @@
       "why": "tests/c/no_new_privs_refusal.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/nsfs_related.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/nsfs_related.c is owned by hermit-cli/tests/cli.rs: run_kvm_nsfs_related_namespaces_read_as_natively asks NS_GET_PARENT and NS_GET_USERNS of the caller's own namespace files and of those of children in a new PID or user namespace, and requires the text natively in a container (unshare -Urmuipnf --mount-proc) and under Hermit on ptrace at L2 to be equal: each returned descriptor shows the same inode and link as the caller's own link to that namespace, and each error is Linux's; KVM refuses the guest's open of a namespace link by name. It stays a fixture because a generic manifest cannot compare with a native run."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/numa_node_identity.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
