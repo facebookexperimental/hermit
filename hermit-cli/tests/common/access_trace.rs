@@ -435,11 +435,12 @@ fn syscalls(trace: &AccessTrace) -> impl Iterator<Item = &SyscallRecord> {
 /// the first read dropped the rest of the first packet. A successful fcntl
 /// F_SETFL notes the open file of the end it changed. A write through a
 /// reopen of a pipe end by /proc/self/fd names a pipe channel without a
-/// pair identity, on a description other than the pipe's own; a forked
-/// child holding no end that reopens the parent's end through
-/// /proc/<parent>/fd writes to a FIFO channel, and so does a thread with a
-/// descriptor table of its own that reopens it through
-/// /proc/<pid>/task/<tid>/fd. A write larger than
+/// pair identity, on a description other than the pipe's own, and so does a
+/// write through a reopen by a thread with a descriptor table of its own,
+/// through /proc/<pid>/task/<tid>/fd: that table is a copy of the main
+/// thread's, so the thread holds the pipe's ends too. A forked child holding
+/// no end that reopens the parent's end through /proc/<parent>/fd writes to
+/// a FIFO channel. A write larger than
 /// the pipe, which a child drains while it blocks, is one record with its
 /// whole length and result, though it went in in parts; it waited, so its
 /// return is not the event after its entry, while each small write's is.
@@ -544,7 +545,14 @@ fn the_trace_shows_what_leaves_a_pipes_data_edges_out() {
     );
     // A thread with a descriptor table of its own (CLONE_THREAD without
     // CLONE_FILES) reopens the main thread's end through
-    // /proc/<pid>/task/<tid>/fd: a FIFO too, though under the same process.
+    // /proc/<pid>/task/<tid>/fd. Its table is a copy of the main thread's,
+    // made after the pipe2, so it holds both ends itself: the reopen is of a
+    // scheduler-managed pipe its caller holds, which Detcore recognizes by
+    // the new descriptor's fstat identity (`reopens_scheduler_managed_pipe`),
+    // as it recognizes the reopen through /proc/self/fd, and the write names
+    // no channel either. (Before 4a600a44 the recognition compared the
+    // process leader's descriptor links, /proc/<pid>/fd, which list nothing
+    // the thread's own table opened, and took the reopen for a FIFO.)
     assert!(
         stdout.contains("reopened by a thread with its own descriptor table, first read: TTTT"),
         "{stdout}"
@@ -562,7 +570,8 @@ fn the_trace_shows_what_leaves_a_pipes_data_edges_out() {
         thread_write.accesses.iter().any(|access| matches!(
             access,
             Access::Channel {
-                channel: ChannelKind::Fifo,
+                id: None,
+                channel: ChannelKind::Pipe,
                 ..
             }
         )),
