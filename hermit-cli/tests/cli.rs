@@ -9524,9 +9524,8 @@ fn detcore_omits_the_procfs_names_outside_the_level_on(test: &str, among: &[&str
         "/proc/sys/kernel/random/poolsize",
         "/proc/sys/fs/binfmt_misc",
         "/proc/sys/user",
-        "/proc/self/limits",
+        "/proc/self/personality",
         "/proc/self/attr",
-        "/proc/self/oom_score_adj",
         "/proc/self/loginuid",
         "/proc/thread-self/wchan",
     ];
@@ -9543,12 +9542,24 @@ fn detcore_omits_the_procfs_names_outside_the_level_on(test: &str, among: &[&str
         "/proc/sys/vm/overcommit_memory",
         "/proc/self/status",
         "/proc/self/task",
+        // In the minimal level since 387401dc and 74ae693a: rendered from the
+        // guest's virtual resource limits and oom_score_adj.
+        "/proc/self/limits",
+        "/proc/self/oom_score_adj",
     ];
     // KVM's own /proc refuses these level names: its directories (design
     // note, slices B3 and B4), but the caller's own task directories, which
-    // Detcore serves (package K slice K10). A process's `io` is Detcore's on
+    // Detcore serves (package K slice K10); and a process's `limits` and
+    // `oom_score_adj`, which Detcore serves over the kernel's file
+    // (387401dc, 74ae693a) and does not yet render without it, as every
+    // per-process file it renders needs a tag its inode numbers have no
+    // room for (`procfs_inode::TAG_BITS`). A process's `io` is Detcore's on
     // every backend (slice N3 of the kvm lane's verify-100 plan).
-    let kvm_refuses = ["/proc/sys/fs"];
+    let kvm_refuses = [
+        "/proc/sys/fs",
+        "/proc/self/limits",
+        "/proc/self/oom_score_adj",
+    ];
     // What KVM's own /proc (until slice B4 of
     // https://github.com/rrnewton/hermit/issues/4266 removes it) and its
     // missing inotify leave unchecked, which the guest names in its output.
