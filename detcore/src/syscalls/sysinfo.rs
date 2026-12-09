@@ -508,6 +508,19 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// identifies the guest process on backends where it names a host process; always returns a
     /// positive value so guests can rely on a nonzero maximum RSS even if the read fails.
     fn guest_peak_rss_kb<G: Guest<Self>>(&self, guest: &G) -> u64 {
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-hostprocfs): no host procfs read
+        // where the guest's pid names no host process of it.
+        // Where the guest's IDs are not host tasks (KVM, DBT), `/proc/<pid>`
+        // names one of Hermit's own threads or nothing: Hermit's peak RSS,
+        // which changes from run to run, would reach the guest. Report the
+        // value a failed read reports.
+        if !crate::procfs_inode::guest_tids_name_host_tasks(
+            &guest.config().backend,
+            guest.thread_state().physical_tid,
+        ) {
+            return 1;
+        }
         Process::new(guest.pid().as_raw())
             .and_then(|process| process.status())
             .ok()

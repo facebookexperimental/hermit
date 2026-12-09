@@ -165,6 +165,7 @@ const DETERMINISM_LOSS_REFUSAL_LINE: &str =
 static PIPE_READER_REPLAY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static FIRST_SLICE_REPLAY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static DBT_MMAP_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static GETRUSAGE_PEAK_RSS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static ANON_MAPPING_WRITE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static DBT_EXEC_FAILURE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static DBT_EXECVEAT_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -18263,6 +18264,39 @@ fn run_ptrace_an_nsfs_descriptor_stats_as_its_link_shows() {
         "mnt same\nipc same\nnew-mnt same\nkept same\nfd-link same\nkept-fd-link same\n\
          fd-path same\ndev-fd-path same\nfdinfo same\npid-for-children-fd-link same\n"
     );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-hostprocfs): ru_maxrss on KVM.
+/// getrusage's ru_maxrss, for RUSAGE_SELF and RUSAGE_THREAD, is positive and
+/// the same in both runs of one `--verify`, on ptrace and KVM, each at L2
+/// (tests/c/getrusage_peak_rss.c). On KVM it was Hermit's own peak RSS, read
+/// from the host's /proc/<guest pid>/status, which names one of Hermit's
+/// threads there: 106536 in one run and 108712 in the other. Where the
+/// guest's pid names no host process of it, Detcore reports the value a
+/// failed read reports.
+#[test]
+fn run_kvm_getrusage_peak_rss_is_the_guests_own_as_on_ptrace() {
+    let guest = compiled_c_guest(&GETRUSAGE_PEAK_RSS_GUEST, "getrusage_peak_rss")
+        .to_str()
+        .expect("guest path should be UTF-8")
+        .to_owned();
+    let _guard = hermit_run_guard();
+    for backend in ["--backend=ptrace", "--backend=kvm"] {
+        if backend == "--backend=kvm"
+            && kvm_unavailable("run_kvm_getrusage_peak_rss_is_the_guests_own_as_on_ptrace")
+        {
+            eprintln!("skipping the KVM half of the getrusage peak RSS: /dev/kvm is unavailable");
+            return;
+        }
+        let output = run_l2_shell_script(backend, &guest);
+        assert!(
+            output.lines().next().is_some_and(
+                |line| line.starts_with("self maxrss ") && line.ends_with(" positive 1")
+            ),
+            "{backend}: {output}"
+        );
+    }
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
