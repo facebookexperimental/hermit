@@ -34608,6 +34608,242 @@ fn run_kvm_a_guest_recursive_bind_of_root_answers_as_linux() {
     a_guest_recursive_bind_of_root_answers_as_linux("kvm");
 }
 
+/// What [`host_change_while_unshare_is_held`] reports: the fixture's last
+/// line, the guest's output, Hermit's stderr, the fixture's directory, and
+/// the verify report (empty without one).
+struct HeldUnshare {
+    fixture: String,
+    out: String,
+    err: String,
+    dir: String,
+    verify: String,
+}
+
+/// A host change planted while Hermit holds the guest's `unshare --mount`
+/// (`HERMIT_TEST_MOUNT_HOLD`, a test-only hook Hermit reads from its own
+/// environment): after the model admitted the call on the reading taken
+/// before it, and before the call copies the namespace. That is the window
+/// no FIFO of the guest's can reach: every mount-family call first reads
+/// the caller's namespace and applies what the host detached by then. An
+/// `unshare -Urm` namespace plays the host, with a tmpfs at `d` and another
+/// at `d/x`. At each of `runs` holds it plants `plant` and releases the
+/// call:
+/// - `detach`: unmounts `d/x` and removes its mount point, which detaches
+///   its copies in every namespace (`__detach_mounts`). Before releasing
+///   the first run of a verify pair it mounts a fresh `d/x` for the second
+///   (private, so the first run's namespaces never see it).
+/// - `rename`: unmounts the fixture's own `d/x` and renames its mount point
+///   to `d/z`. The copies of `d/x` in Hermit's namespaces stay mounted, now
+///   at `d/z` (a mount point another namespace holds can be renamed), so
+///   the copy holds a row the model places nowhere. (Hermit's namespace is
+///   recursively private, so a new host mount never reaches it.)
+///
+/// The guest prints `guest-ok` from its new namespace. `{dir}` in `flags`
+/// is the fixture's directory.
+fn host_change_while_unshare_is_held(plant: &str, flags: &[&str], runs: u32) -> HeldUnshare {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path().to_str().unwrap().to_owned();
+    let fixture = r#"
+hermit=$1; dir=$2; plant=$3; runs=$4; shift 4; d=$dir/d
+mkdir -p "$d" "$dir/hold" && mount -t tmpfs none "$d" && mkdir "$d/x" \
+    && mount -t tmpfs none "$d/x" && mkfifo "$dir/hold/held" "$dir/hold/release" \
+    || { echo setup-failed; exit 0; }
+HERMIT_TEST_MOUNT_HOLD=$dir/hold timeout -k 10 600 "$hermit" run --strict \
+    --epoch=2026-01-01T00:00:00Z --base-env=minimal "$@" \
+    -- /bin/sh -c 'unshare --mount /bin/sh -c "echo guest-ok"' > "$dir/out" 2> "$dir/err" &
+run=$!
+held=0
+while [ "$held" -lt "$runs" ]; do
+    if ! timeout 120 cat "$dir/hold/held" > /dev/null; then
+        kill "$run"; wait "$run"; echo "never-held exit=$?"; exit 0
+    fi
+    held=$((held + 1))
+    case $plant in
+        detach) umount "$d/x" && rmdir "$d/x" ;;
+        rename) umount "$d/x" && mv "$d/x" "$d/z" ;;
+    esac || { echo plant-failed; exit 0; }
+    if [ "$held" -lt "$runs" ]; then
+        mkdir "$d/x" && mount -t tmpfs none "$d/x" || { echo replant-failed; exit 0; }
+    fi
+    timeout 120 sh -c 'echo released > "$1"' sh "$dir/hold/release" || echo release-timed-out
+done
+wait "$run"
+echo "exit=$?"
+"#;
+    let output = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--",
+            "/bin/sh",
+            "-c",
+        ])
+        .arg(fixture)
+        .arg("fixture")
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .arg(&dir)
+        .arg(plant)
+        .arg(runs.to_string())
+        .args(flags.iter().map(|flag| flag.replace("{dir}", &dir)))
+        .output()
+        .expect("run the held-unshare fixture");
+    let read = |name: &str| fs::read_to_string(directory.path().join(name)).unwrap_or_default();
+    HeldUnshare {
+        fixture: stdout(&output),
+        out: read("out"),
+        err: read("err"),
+        verify: read("verify.json"),
+        dir,
+    }
+}
+
+/// The lines of Hermit's stderr that log, for audit, a host detach of
+/// `point` applied below a locked cover.
+fn audited_below_a_locked_cover(err: &str, point: &str) -> usize {
+    err.lines()
+        .filter(|line| {
+            line.starts_with("HERMIT_HOST_MOUNT_BELOW_LOCKED_COVER count=1 ")
+                && line.contains(&format!(":{point}]"))
+        })
+        .count()
+}
+
+/// A host detach below Hermit's locked cover is applied wherever the model
+/// binds to the kernel's table, not only at the reconcile: here at the
+/// binding of an unshare's new namespace. The host removes `d/x`, below
+/// Hermit's cover of `d`, after the reading before the guest's
+/// `unshare --mount` and before the copy, so the copy holds no `d/x` and
+/// the model, which predicted one, finds it missing. The rule the reconcile
+/// applies decides (`why_a_detach_stops`): below a locked cover from the
+/// launch namespace, no route of the guest's reaches it, so the detach is
+/// applied without being followed and logged for audit, and the call is
+/// admitted and committed again on the namespace without it. Each run of
+/// the verify pair meets the same plant and agrees at L2: verdict
+/// `matched`, bitwise parity, equal nonzero compared INFO counts, nothing
+/// followed as host input. Before, the binding stopped the run: exit 122,
+/// "unshare: guest-mount model divergence (commit): model mount at <dir>/d/x
+/// has no counterpart in the kernel table", as podman's 065-cp 007 did on
+/// this host when a validation slot's EdenFS mount went.
+#[test]
+fn a_host_detach_below_hermits_cover_during_an_unshare_is_applied_at_l2() {
+    let held = host_change_while_unshare_is_held(
+        "detach",
+        &[
+            "--mount",
+            "type=tmpfs,target=/run",
+            "--mount",
+            "type=tmpfs,target={dir}/d",
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            "{dir}/verify.json",
+        ],
+        2,
+    );
+    let err = &held.err;
+    assert_eq!(held.fixture, "exit=0\n", "hermit stderr:\n{err}");
+    assert_eq!(held.out, "guest-ok\n", "hermit stderr:\n{err}");
+    // Each run applied the detach once, at its unshare's binding.
+    assert_eq!(
+        audited_below_a_locked_cover(err, &format!("{}/d/x", held.dir)),
+        2,
+        "hermit stderr:\n{err}"
+    );
+    assert!(
+        !err.contains("HERMIT_HOST_MOUNT_FOLLOWED"),
+        "hermit stderr:\n{err}"
+    );
+    let verify: serde_json::Value = serde_json::from_str(&held.verify)
+        .unwrap_or_else(|error| panic!("the verify report is not JSON ({error}):\n{err}"));
+    assert_eq!(verify["verdict"], "matched", "{verify}");
+    assert_eq!(verify["bitwise_parity"], true, "{verify}");
+    let compared = &verify["compared_log_messages"];
+    let left = compared["left"].as_u64().unwrap_or(0);
+    assert!(left > 0, "{verify}");
+    assert_eq!(compared["right"].as_u64(), Some(left), "{verify}");
+    for run in ["run1", "run2"] {
+        let stats = &verify["runtime"][run];
+        assert!(stats.is_object(), "{verify}");
+        assert!(
+            stats["host_mounts_followed"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
+            "{verify}"
+        );
+    }
+}
+
+/// The negative control of the test above: the same plant without
+/// Hermit's cover of `d`. A guest lookup reaches `d/x`, so the rule stops
+/// at the detach, and the binding's stop stands, as before: exit 122 with
+/// the same words, and nothing logged as applied below a cover.
+#[test]
+fn a_host_detach_that_no_cover_hides_during_an_unshare_still_stops_the_run() {
+    let held =
+        host_change_while_unshare_is_held("detach", &["--mount", "type=tmpfs,target=/run"], 1);
+    let err = &held.err;
+    assert_eq!(
+        held.fixture,
+        format!("exit={HERMIT_POLICY_REFUSAL_EXIT}\n"),
+        "hermit stderr:\n{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "unshare: guest-mount model divergence (commit): model mount at {}/d/x has no \
+             counterpart in the kernel table",
+            held.dir
+        )),
+        "hermit stderr:\n{err}"
+    );
+    assert_eq!(
+        audited_below_a_locked_cover(err, &format!("{}/d/x", held.dir)),
+        0,
+        "hermit stderr:\n{err}"
+    );
+}
+
+/// The second negative control: below Hermit's cover of `d`, a host change
+/// at the same point that is no missing copy. The host renames the mount
+/// point of `d/x` to `d/z`, so the guest's copy holds the copy of `d/x` at
+/// `d/z`, a row the model accounts for nowhere, and none at `d/x`. A missing
+/// copy is applied only when every row of the copy binds to a predicted
+/// mount, so the binding's stop stands, as before: exit 122 with the same
+/// words, and nothing logged as applied below a cover.
+#[test]
+fn a_host_rename_below_hermits_cover_during_an_unshare_still_stops_the_run() {
+    let held = host_change_while_unshare_is_held(
+        "rename",
+        &[
+            "--mount",
+            "type=tmpfs,target=/run",
+            "--mount",
+            "type=tmpfs,target={dir}/d",
+        ],
+        1,
+    );
+    let err = &held.err;
+    assert_eq!(
+        held.fixture,
+        format!("exit={HERMIT_POLICY_REFUSAL_EXIT}\n"),
+        "hermit stderr:\n{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "unshare: guest-mount model divergence (commit): model mount at {}/d/x has no \
+             counterpart in the kernel table",
+            held.dir
+        )),
+        "hermit stderr:\n{err}"
+    );
+    assert_eq!(
+        audited_below_a_locked_cover(err, &format!("{}/d/x", held.dir)),
+        0,
+        "hermit stderr:\n{err}"
+    );
+}
+
 /// A host detach of a hidden mount the guest's lookups reach stops the run
 /// by name (ruling (B) as milestone seat A restated it, finding A-M1), even
 /// though no guest call named it: a lookup through `d/x` answers
