@@ -90832,7 +90832,10 @@ fn the_callers_own_proc_directories_answer_as_linux() {
 /// refused by name), answers at L2 as natively. Each process and thread
 /// directory lists `status` too, which Linux lists after `auxv`, and, since
 /// slice 2b-3 serves `environ` from Detcore's record of the exec strings,
-/// `environ`, which Linux lists before `auxv`.
+/// `environ`, which Linux lists before `auxv`. Since Detcore renders
+/// `limits`, `oom_adj` and `oom_score_adj` on every backend (ec58e5fd), each
+/// directory lists them where Linux does; `oom_score`, which Linux lists
+/// too, is left out, as Detcore refuses its every read by name.
 #[test]
 fn run_kvm_the_callers_own_proc_directories_answer_as_linux() {
     let test = "run_kvm_the_callers_own_proc_directories_answer_as_linux";
@@ -90847,6 +90850,7 @@ fn run_kvm_the_callers_own_proc_directories_answer_as_linux() {
         "environ/r",
         "auxv/r",
         "status/r",
+        "limits/r",
         "comm/r",
         "cmdline/r",
         "stat/r",
@@ -90856,6 +90860,8 @@ fn run_kvm_the_callers_own_proc_directories_answer_as_linux() {
         "smaps/r",
         "smaps_rollup/r",
         "cgroup/r",
+        "oom_adj/r",
+        "oom_score_adj/r",
         "io/r",
         "arch_status/r",
     ];
