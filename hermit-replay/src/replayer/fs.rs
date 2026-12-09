@@ -287,8 +287,8 @@ fn write_replay_output_once(
 async fn emit_replay_output_with<W>(
     output_fd: RawFd,
     bytes: &[u8],
-    file_offset: Option<i64>,
-    advances_output_offset: bool,
+    mut file_offset: Option<i64>,
+    mut advances_output_offset: bool,
     write_once: &mut W,
 ) -> std::io::Result<()>
 where
@@ -296,6 +296,18 @@ where
 {
     if bytes.is_empty() {
         return Ok(());
+    }
+
+    // A replay pipe or socket receives the recorded bytes in write order.
+    // The recorded position only applies to a sink that supports seeking.
+    // SAFETY: output_fd is open and SEEK_CUR with zero leaves its offset unchanged.
+    if file_offset.is_some() && unsafe { libc::lseek(output_fd, 0, libc::SEEK_CUR) } == -1 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESPIPE) {
+            return Err(error);
+        }
+        file_offset = None;
+        advances_output_offset = false;
     }
 
     let mut offset = 0;

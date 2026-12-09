@@ -2241,6 +2241,43 @@ fn record_strict_direct_cli_records_and_replays_echo() {
     );
 }
 
+#[test]
+fn replay_echo_from_file_stdout_into_a_pipe() {
+    let _guard = hermit_record_lock();
+    let label = "record echo with seekable stdout";
+    // A skid retry can occur after the guest has already written to stdout.
+    let (record_output, (data_dir, stdout_file)) = hermit_test::hermit_output_with(label, || {
+        let data_dir = tempfile::tempdir().expect("create recording directory");
+        let stdout_file = tempfile::NamedTempFile::new().expect("create recording stdout file");
+        let mut record = Command::new(env!("CARGO_BIN_EXE_hermit"));
+        record
+            .args(["--log=off", "record", "--strict", "--data-dir"])
+            .arg(data_dir.path())
+            .args(["--", "/bin/echo", "hello"])
+            .stdout(stdout_file.reopen().expect("open recording stdout file"));
+        hermit_test::pin_canonical_epoch(&mut record);
+        let output = record.output().expect("start recording");
+        hermit_test::abort_on_host_fact_v3_refusal(label, &record, &output);
+        (output, (data_dir, stdout_file))
+    });
+    assert!(
+        record_output.status.success(),
+        "{label} failed: {}\n{}",
+        record_output.status,
+        String::from_utf8_lossy(&record_output.stderr),
+    );
+    let recorded = fs::read(stdout_file.path()).expect("read recording stdout file");
+    assert_eq!(recorded, b"hello\n");
+
+    let mut replay = Command::new(env!("CARGO_BIN_EXE_hermit"));
+    replay
+        .args(["--log=off", "replay", "--autopilot", "--data-dir"])
+        .arg(data_dir.path())
+        .stdout(Stdio::piped());
+    let replayed = command_output(replay, "replay echo into a pipe");
+    assert_eq!(replayed.stdout, recorded);
+}
+
 /// The recording stores its network choice, and an autopilot replay of either
 /// choice reproduces the recording.
 #[test]
