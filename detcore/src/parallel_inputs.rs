@@ -160,7 +160,7 @@ where
             .map_err(|_| refuse("filesystem-unavailable"))?;
         let stat: libc::statfs = guest
             .memory()
-            .read_value(page.into())
+            .read_value(page)
             .map_err(|_| refuse("filesystem-readback"))?;
         Ok(stat.f_type as u64)
     }
