@@ -67699,6 +67699,231 @@ fn a_sigio_delivered_from_outside_the_guest_ends_the_run_by_name() {
     );
 }
 
+/// `command` with descriptor 0 the slave of a fresh pty that is the
+/// controlling terminal of a session `command` leads, so `command`'s process
+/// group is the terminal's foreground group, as a shell's foreground job's
+/// is. Reads stdout's first line, types "x\n" on the terminal when that line
+/// says the guest armed, and returns the exit code, stdout and stderr. The
+/// master stays open until the run ends: closing it would hang the terminal
+/// up and send the session SIGHUP.
+fn drive_on_a_terminal(mut command: Command) -> (Option<i32>, String, String) {
+    use std::io::BufRead as _;
+    use std::io::Read as _;
+    use std::io::Write as _;
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    let (mut master, slave) = {
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty writes two descriptors into the locals.
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
+        // SAFETY: the master was just opened and is owned here.
+        (unsafe { fs::File::from_raw_fd(master) }, slave)
+    };
+    // SAFETY: setsid, ioctl, dup2 and close are async-signal-safe and touch
+    // only the child's own session and descriptors.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0
+                || libc::ioctl(slave, libc::TIOCSCTTY, 0) < 0
+                || libc::dup2(slave, 0) < 0
+                || (slave > 2 && libc::close(slave) < 0)
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to start a run on a terminal");
+    // SAFETY: the parent's copy of the slave is no longer needed.
+    unsafe { libc::close(slave) };
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut stderr = child.stderr.take().unwrap();
+    let errors = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let mut first = String::new();
+    let _ = stdout.read_line(&mut first);
+    if first.contains("armed") {
+        master
+            .write_all(b"x\n")
+            .expect("type on the guest's terminal");
+    }
+    let mut rest = String::new();
+    let _ = stdout.read_to_string(&mut rest);
+    let status = child.wait().expect("wait for the run on a terminal");
+    drop(master);
+    (status.code(), first + &rest, errors.join().unwrap())
+}
+
+/// A terminal makes the owner of its SIGIO itself when a program turns
+/// `O_ASYNC` on for it (`__tty_fasync`, drivers/tty/tty_io.c, at v6.12): its
+/// foreground process group, here hermit's, which the guest starts in. Its
+/// input then signals hermit as well as the guest, at a moment host timing
+/// decided. SIGIO's default action ended hermit by the signal (exit 157, no
+/// name) even after Detcore had named the guest's copy; hermit's own handler
+/// (`host_io_signal`) ends the run by name too, so the run fails closed by
+/// name with the policy-refusal status, whichever copy comes first. Natively
+/// the program's handler takes it (milestone seat A, item D1).
+#[test]
+fn a_sigio_a_terminal_sends_hermits_process_group_ends_the_run_by_name() {
+    let guest = signalfd_wake_sources_guest();
+    let mut native = Command::new(guest);
+    native.arg("tty-async");
+    let (code, out, _) = drive_on_a_terminal(native);
+    assert_eq!(code, Some(0), "native: {out}");
+    assert_eq!(out, "tty-async: armed\ntty-async: SIGIO\n", "native");
+    let (code, out, log) = drive_on_a_terminal(hermit_command(&[
+        "run",
+        "--strict",
+        "--timeout",
+        "120",
+        "--",
+        guest.to_str().unwrap(),
+        "tty-async",
+    ]));
+    assert_eq!(
+        code,
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "stdout:\n{out}\nstderr:\n{log}"
+    );
+    assert_eq!(out, "tty-async: armed\n", "stderr:\n{log}");
+    assert!(
+        log.lines().any(|line| line
+            .starts_with("HERMIT_HOST_TIMED_SIGNAL_REFUSED signum=29 (SIGIO)")
+            && line.contains("determinism lost")),
+        "the run did not end by name for the terminal's SIGIO:\n{log}"
+    );
+}
+
+/// On KVM the guest's descriptors are host descriptors of hermit's own
+/// process, so a terminal the guest turns `O_ASYNC` on for would make the
+/// owner of its SIGIO hermit's own thread or process group, and its input
+/// would end hermit by SIGIO's default action with no name (exit 157).
+/// Detcore refuses that arming by name through the unsupported-operation
+/// policy (`Detcore::refuse_host_timed_producer`), before any input: the
+/// policy-refusal status, and `ENOSYS` for the guest where the run allows
+/// unsupported operations (milestone seat A, item D1).
+#[test]
+fn run_kvm_o_async_on_a_terminal_fed_from_outside_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_o_async_on_a_terminal_fed_from_outside_is_refused_by_name") {
+        eprintln!("skipping the KVM terminal O_ASYNC case: /dev/kvm is unavailable");
+        return;
+    }
+    let guest = signalfd_wake_sources_guest().to_str().unwrap();
+    // No --timeout: KVM refuses one it cannot enforce.
+    let (code, out, log) = drive_on_a_terminal(hermit_command(&[
+        "--backend=kvm",
+        "run",
+        "--strict",
+        "--",
+        guest,
+        "tty-async",
+    ]));
+    assert_eq!(
+        code,
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "stdout:\n{out}\nstderr:\n{log}"
+    );
+    assert_eq!(out, "", "the guest ran past its refused arming:\n{log}");
+    assert!(
+        log.contains("fcntl(F_SETFL) turning O_ASYNC on for descriptor 0, a terminal fed from outside the guest")
+            && log.contains("HERMIT_POLICY_REFUSAL"),
+        "the arming was not refused by name:\n{log}"
+    );
+    let (code, out, log) = drive_on_a_terminal(hermit_command(&[
+        "--backend=kvm",
+        "run",
+        "--allow-unsupported-syscalls",
+        "--",
+        guest,
+        "tty-async",
+    ]));
+    assert_eq!(code, Some(1), "stdout:\n{out}\nstderr:\n{log}");
+    assert_eq!(out, "tty-async: setfl failed: ENOSYS\n", "stderr:\n{log}");
+}
+
+/// SIGIO's bit in a signal set (`SigIgn`, `SigCgt`).
+const SIGIO_BIT: u64 = 1 << (libc::SIGIO - 1);
+
+/// Hermit's SIGIO handler (`host_io_signal`) never reaches the guest: run
+/// under a launcher that leaves SIGIO at its default and under one that
+/// ignores it, the guest starts with SIGIO caught by nothing, and ignored
+/// exactly when the launcher ignored it, as a program started without
+/// Hermit would.
+#[test]
+fn hermits_sigio_handler_leaves_the_guests_starting_signal_state() {
+    let _guard = hermit_run_guard();
+    for ignore in [false, true] {
+        let args = [
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--",
+            "/bin/sh",
+            "-c",
+            "grep -E '^Sig(Ign|Cgt):' /proc/self/status",
+        ];
+        let mut command = hermit_command(&args);
+        let handler = if ignore { libc::SIG_IGN } else { libc::SIG_DFL };
+        // SAFETY: the callback makes one rt_sigaction system call with a
+        // value on its own stack; it allocates nothing and is
+        // async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                // The kernel's sigaction: handler, flags, restorer and mask.
+                let action: [u64; 4] = [handler as u64, 0, 0, 0];
+                if libc::syscall(
+                    libc::SYS_rt_sigaction,
+                    libc::SIGIO,
+                    action.as_ptr(),
+                    std::ptr::null_mut::<u64>(),
+                    8,
+                ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = hermit_test::hermit_output(
+            &format!("hermit {args:?} with SIGIO ignored: {ignore}"),
+            &mut command,
+        );
+        assert_success(&output, &args);
+        let printed = stdout(&output);
+        let caught = printed
+            .lines()
+            .find_map(|line| line.strip_prefix("SigCgt:"))
+            .map(|mask| u64::from_str_radix(mask.trim(), 16).expect("SigCgt is hexadecimal"))
+            .unwrap_or_else(|| panic!("the guest printed no SigCgt line:\n{printed}"));
+        assert_eq!(
+            printed_sigign(&printed) & SIGIO_BIT != 0,
+            ignore,
+            "the guest's SIGIO is not ignored exactly when its launcher ignored it:\n{printed}"
+        );
+        assert_eq!(
+            caught & SIGIO_BIT,
+            0,
+            "the guest started with hermit's SIGIO handler:\n{printed}"
+        );
+    }
+}
+
 /// `command` started from a shell that first runs `ulimit {limit}`, as the
 /// validation envelope bounds each run by CPU time
 /// (`(ulimit -t {SMOKE_CPU_S}; timeout ... hermit run --strict --verify ...)`,

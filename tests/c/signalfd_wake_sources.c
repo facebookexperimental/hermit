@@ -33,6 +33,12 @@
  *               calls, so a pending signal is taken at the next one. Whoever
  *               runs it writes to fd 0 after the "armed" line. With no SIGIO,
  *               main prints "sigio-ext-wait: no SIGIO" and exits 1.
+ *   tty-async   O_ASYNC alone on fd 0, with the same handler printing
+ *               "tty-async: SIGIO". Run with fd 0 a terminal: Linux's
+ *               terminal makes the owner itself (its foreground process group,
+ *               or the caller), so its input sends SIGIO with no F_SETOWN.
+ *               Main prints "tty-async: armed" and waits as sigio-ext-wait
+ *               does; a failed F_SETFL prints "tty-async: setfl failed: E".
  *   ip-setown   Main sets itself as the owner of a new TCP socket, then
  *               O_ASYNC on it, and prints both results: no data ever arrives,
  *               so no signal does.
@@ -120,6 +126,15 @@ static void on_sigio(int signal) {
   _exit(0);
 }
 
+static void on_tty_sigio(int signal) {
+  (void)signal;
+  static const char line[] = "tty-async: SIGIO\n";
+  if (write(1, line, sizeof(line) - 1) < 0) {
+    _exit(2);
+  }
+  _exit(0);
+}
+
 static const char *result(int rc, int error) {
   static char text[64];
   if (rc == -1) {
@@ -195,6 +210,19 @@ int main(int argc, char **argv) {
       getppid();
     }
     printf("sigio-ext-wait: no SIGIO\n");
+    return 1;
+  } else if (!strcmp(mode, "tty-async")) {
+    signal(SIGIO, on_tty_sigio);
+    if (fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_ASYNC) != 0) {
+      printf("tty-async: setfl failed: %s\n", strerrorname_np(errno));
+      return 1;
+    }
+    printf("tty-async: armed\n");
+    fflush(stdout);
+    for (int i = 0; i < 2000000; i++) {
+      getppid();
+    }
+    printf("tty-async: no SIGIO\n");
     return 1;
   } else if (!strcmp(mode, "ip-setown")) {
     int socket_fd = socket(AF_INET, SOCK_STREAM, 0);
