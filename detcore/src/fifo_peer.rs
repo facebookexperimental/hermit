@@ -620,9 +620,15 @@ fn same_table(a: i32, b: i32) -> bool {
 /// taken to be the same, so the descriptor is not counted as a peer and the
 /// FIFO keeps blocking as before.
 fn same_description(pid1: i32, fd1: i32, pid2: i32, fd2: i32) -> bool {
+    !(1..=3).contains(&kcmp_file(pid1, fd1, pid2, fd2))
+}
+
+/// `kcmp(KCMP_FILE)` of `fd1` of task `pid1` and `fd2` of task `pid2`: 0 for
+/// one open file description, 1 to 3 for two, -1 where the kernel cannot say.
+fn kcmp_file(pid1: i32, fd1: i32, pid2: i32, fd2: i32) -> libc::c_long {
     const KCMP_FILE: libc::c_int = 0;
     // SAFETY: kcmp reads no memory; it compares two tasks' descriptors.
-    let order = unsafe {
+    unsafe {
         libc::syscall(
             libc::SYS_kcmp,
             pid1 as libc::pid_t,
@@ -631,8 +637,71 @@ fn same_description(pid1: i32, fd1: i32, pid2: i32, fd2: i32) -> bool {
             fd1 as libc::c_ulong,
             fd2 as libc::c_ulong,
         )
+    }
+}
+
+/// Whether another guest task can read or write through the open file
+/// description behind thread `tid`'s `fd`: a thread that shares `tid`'s
+/// descriptor table (`kcmp(KCMP_FILES)`), or a task of another table that
+/// holds the same description (`kcmp(KCMP_FILE)`: a child that inherited it,
+/// or a task it was sent to). An `O_RDWR` description is its own reader and
+/// writer to the kernel (`fifo_open` counts it in both `r_counter` and
+/// `w_counter`, fs/pipe.c), so such a task is the guest peer a blocking call
+/// through it waits for
+/// (<https://github.com/facebookexperimental/hermit/issues/585>). Where only
+/// the caller holds it, whatever comes is from the FIFO's other holders,
+/// which may be host processes only (`exec 3<>fifo`,
+/// <https://github.com/rrnewton/hermit/issues/4426>), so the caller is no
+/// peer of itself. Where the kernel cannot say, the answer is no, and the
+/// FIFO keeps blocking as before. Another process's tables are searched only
+/// where the scan covers guests alone (the tracer is the init of Hermit's
+/// private PID namespace), as for [`guest_holds_peer`].
+pub(crate) fn guest_shares_description(tid: i32, fd: i32) -> bool {
+    let threads = Path::new("/proc").join(tid.to_string()).join("task");
+    let shares_table = crate::host_fs::find_in_directory(&threads, |name| {
+        let task = name.to_str()?.parse::<i32>().ok()?;
+        (task != tid && same_table(task, tid)).then_some(())
+    })
+    .is_ok_and(|found| found.is_some());
+    if shares_table {
+        return true;
+    }
+    let Some(fifo) = fifo_behind(tid, fd) else {
+        return false;
     };
-    !(1..=3).contains(&order)
+    let tracer = std::process::id();
+    if tracer != 1 {
+        return false;
+    }
+    let proc_root = Path::new("/proc");
+    let tracer = tracer.to_string();
+    crate::host_fs::find_in_directory(proc_root, |name| {
+        let name = name.to_str()?;
+        (name.bytes().all(|b| b.is_ascii_digit())
+            && name != tracer
+            && descriptor_tables(&proc_root.join(name))
+                .iter()
+                .any(|(table, task)| {
+                    !same_table(*task, tid) && holds_description(table, *task, fifo, (tid, fd))
+                }))
+        .then_some(())
+    })
+    .is_ok_and(|found| found.is_some())
+}
+
+/// Whether the descriptor table at `table` (a task's `/proc` directory, of
+/// task `task`) holds the open file description of `own`, a `(tid, fd)` pair
+/// on the FIFO `(dev, ino)`.
+fn holds_description(table: &Path, task: i32, (dev, ino): (u64, u64), own: (i32, i32)) -> bool {
+    let descriptors = table.join("fd");
+    crate::host_fs::find_in_directory(&descriptors, |name| {
+        let fd = name.to_str()?.parse::<i32>().ok()?;
+        (crate::host_fs::metadata(descriptors.join(name))
+            .is_ok_and(|meta| meta.file_type().is_fifo() && meta.dev() == dev && meta.ino() == ino)
+            && kcmp_file(own.0, own.1, task, fd) == 0)
+            .then_some(())
+    })
+    .is_ok_and(|found| found.is_some())
 }
 
 /// An address at which a FIFO open can map its staging page in thread

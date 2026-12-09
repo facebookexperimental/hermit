@@ -6369,10 +6369,17 @@ impl<T: RecordOrReplay> Detcore<T> {
             Some(true) => true,
             // An O_RDWR description is itself a reader and a writer of the
             // FIFO (`fifo_open` counts it in both `r_counter` and
-            // `w_counter`, fs/pipe.c), so another thread reading or writing
-            // through it is the guest peer a blocking call waits for
+            // `w_counter`, fs/pipe.c), so another guest task reading or
+            // writing through it is the guest peer a blocking call waits for
             // (https://github.com/facebookexperimental/hermit/issues/585).
-            Some(false) => reads_and_writes || crate::fifo_peer::guest_holds_peer(tid, fd, peer),
+            // Held by the caller alone, it is no peer of itself: whatever
+            // comes is from the FIFO's other holders, which may be host
+            // processes only (`exec 3<>fifo`,
+            // https://github.com/rrnewton/hermit/issues/4426).
+            Some(false) => {
+                (reads_and_writes && crate::fifo_peer::guest_shares_description(tid, fd))
+                    || crate::fifo_peer::guest_holds_peer(tid, fd, peer)
+            }
             None => false,
         };
         if !joins {
