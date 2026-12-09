@@ -31904,26 +31904,98 @@ fn sysv_semaphore_waiters_are_released_in_one_order_every_run() {
     assert_eq!(sorted, ["1", "2", "3"], "{}", runs[0]);
 }
 
+static SYSV_SHM_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// What `tests/c/sysv_shm.c` prints on Linux in its modes that Hermit
+/// serves.
+const SYSV_SHM_LINES: [(&str, &str); 2] = [
+    (
+        "share",
+        "attached: nattch 1, ctime and atime are the clock's: yes, dtime 0\n\
+         after the fork: nattch 2, the view shows child, atime is the fork's: yes\n\
+         after the child's exit: nattch 1, dtime is the exit's: yes\n\
+         after shmdt: nattch 0, dtime is the detach's: yes\n",
+    ),
+    (
+        "removed",
+        "removed while attached: nattch 1, marked for destruction: yes\n\
+         shmget by its key: ENOENT\nIPC_STAT after the last detach: EINVAL\n",
+    ),
+];
+
+/// System V shared memory answers as on Linux, natively and at L2 on ptrace
+/// (tests/c/sysv_shm.c): a segment attached before a fork is the child's
+/// too (shm_nattch 2), the child's write shows in the parent's view, its
+/// exit detaches it, and the segment's times are the guest's clock: atime at
+/// the attach and at the fork, dtime at the child's exit and at the
+/// parent's shmdt; a segment removed while attached stays until its last
+/// detach, under a private key. Before, every call failed with ENOSYS.
+#[test]
+fn sysv_shared_memory_answers_as_linux() {
+    let guest = SYSV_SHM_GUEST.get_or_init(|| compile_c_guest("sysv_shm"));
+    for (mode, expected) in SYSV_SHM_LINES {
+        let native = Command::new(guest)
+            .arg(mode)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the System V shared memory guest natively");
+        assert!(native.status.success(), "native {mode}: {native:?}");
+        assert_eq!(stdout(&native), expected, "native {mode}");
+        assert_eq!(
+            guest_transcript_at_l2("ptrace", guest, &[mode]),
+            expected,
+            "ptrace {mode}"
+        );
+    }
+}
+
 /// System V IPC is refused by name where Hermit does not serve it: under
 /// `--no-namespace`, where the guest shares its launcher's IPC namespace and
-/// would see the host's objects, and on KVM, whose guest tasks are no host
-/// tasks. Each run stops with the policy's exit and its reason on stderr.
+/// would see the host's objects; on KVM, whose guest tasks are no host
+/// tasks; and for a huge-page segment and SHM_LOCK, which the host's pools
+/// and accounting decide. Each run stops with the policy's exit and its
+/// reason on stderr.
 #[test]
 fn sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it() {
     let guest = SYSV_MSG_GUEST.get_or_init(|| compile_c_guest("sysv_msg"));
     let guest = guest.to_str().expect("guest path is UTF-8");
-    let mut cases = vec![(
+    let shm = SYSV_SHM_GUEST.get_or_init(|| compile_c_guest("sysv_shm"));
+    let shm = shm.to_str().expect("guest path is UTF-8");
+    let strict = |mode| {
         vec![
             "run",
-            "--no-namespace",
+            "--strict",
+            "--epoch=2026-01-01T00:00:00Z",
             "--base-env=minimal",
             "--",
-            guest,
-            "nowait",
-        ],
-        "msgget: System V IPC is not served here: the guest runs in its launcher's IPC \
-         namespace (--no-namespace), whose System V IPC objects the host shares",
-    )];
+            shm,
+            mode,
+        ]
+    };
+    let mut cases = vec![
+        (
+            vec![
+                "run",
+                "--no-namespace",
+                "--base-env=minimal",
+                "--",
+                guest,
+                "nowait",
+            ],
+            "msgget: System V IPC is not served here: the guest runs in its launcher's IPC \
+             namespace (--no-namespace), whose System V IPC objects the host shares",
+        ),
+        (
+            strict("hugetlb"),
+            "shmget: a huge-page segment (SHM_HUGETLB) is not served: whether one can be made \
+             is the host's huge-page pool and accounting",
+        ),
+        (
+            strict("lock"),
+            "shmctl: SHM_LOCK and SHM_UNLOCK are not served: whether a segment may be locked in \
+             memory is the host's locked-memory accounting (RLIMIT_MEMLOCK, CAP_IPC_LOCK)",
+        ),
+    ];
     if !kvm_unavailable("sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it") {
         cases.push((
             vec![

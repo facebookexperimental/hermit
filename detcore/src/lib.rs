@@ -7031,6 +7031,13 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     exec_robust_commit: None,
                 };
                 child.register_file_table();
+                // A fork child holds its parent's shared memory attachments.
+                if !clone_flags.contains(CloneFlags::CLONE_VM) {
+                    child.sysv_ipc.fork_attachments(
+                        pts.1.detpid.unwrap_or(pts.1.dettid),
+                        DetPid::from_raw(dettid.as_raw()),
+                    );
+                }
                 child
             }
         }
@@ -8652,9 +8659,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // asynchronous and message-passing I/O and IPC interfaces Detcore
                 // does not model: Linux native AIO (io_setup/io_destroy/io_submit/
                 // io_cancel/io_getevents/io_pgetevents), POSIX message queues
-                // (mq_*), and System V shared memory (shm*); System V message
-                // queues and semaphores are served below (handle_msg*,
-                // handle_sem*). AIO completion is
+                // (mq_*); System V message queues, semaphores and shared
+                // memory are served below (handle_msg*, handle_sem*,
+                // handle_shm*). AIO completion is
                 // kernel-driven and lives outside logical time; the message-queue
                 // families operate on global, key/name-addressed kernel objects
                 // shared with the whole host. A fixed -ENOSYS is the errno a kernel
@@ -9397,6 +9404,12 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     Syscall::Semop(s) => self.handle_semop(guest, s).await,
                     Syscall::Semtimedop(s) => self.handle_semtimedop(guest, s).await,
                     Syscall::Semctl(s) => self.handle_semctl(guest, s).await,
+                    // AUTONOMOUS-BOT-IMPLEMENTED
+                    // System V shared memory, likewise.
+                    Syscall::Shmget(s) => self.handle_shmget(guest, s).await,
+                    Syscall::Shmat(s) => self.handle_shmat(guest, s).await,
+                    Syscall::Shmdt(s) => self.handle_shmdt(guest, s).await,
+                    Syscall::Shmctl(s) => self.handle_shmctl(guest, s).await,
 
                     // TODO-HUMAN-REVIEW(PR-1064): recvfrom/read/readv/recvmmsg reach
                     // a NETLINK_SOCK_DIAG dump exactly as recvmsg does. Until they

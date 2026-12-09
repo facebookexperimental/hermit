@@ -10,7 +10,8 @@
 //! makes for every run, and made deterministic by Detcore (design note
 //! `ai_docs/plans/2026-12-08-deterministic-sysv-ipc.md` in dev-hermit, approved
 //! by the lead as b36b6dd8). Message queues (`msgget`, `msgsnd`, `msgrcv`,
-//! `msgctl`) and semaphores (`semget`, `semop`, `semtimedop`, `semctl`).
+//! `msgctl`), semaphores (`semget`, `semop`, `semtimedop`, `semctl`) and
+//! shared memory (`shmget`, `shmat`, `shmdt`, `shmctl`).
 //!
 //! The container's IPC namespace is empty at the start of every run
 //! (`GUEST_NAMESPACES`, hermit-cli/src/bin/hermit/container.rs), and only
@@ -89,6 +90,24 @@
 //!   `IPC_NOWAIT` and waiting ones, since which of them blocks first decides
 //!   between `EAGAIN` and a wait, and an attempt's `EAGAIN` cannot tell.
 //!
+//! Shared memory, besides:
+//!
+//! - **Attachments** are the kernel's: `shmat` places a segment as an `mmap`
+//!   is placed, in the address space the schedule made, and the guests'
+//!   writes to it happen in their turns.
+//! - **Times.** Detcore keeps each segment's `shm_atime` (a `shmat`, and a
+//!   fork, which attaches the parent's segments again: `shm_open`),
+//!   `shm_dtime` (a `shmdt`, and the `exit_group` of a process that holds
+//!   it: `shm_close`) and `shm_ctime` (creation, `IPC_SET`), in virtual time,
+//!   and writes them over the kernel's in `IPC_STAT`, `SHM_STAT` and
+//!   `SHM_STAT_ANY`. It knows what each process holds by the address
+//!   `shmat` gave ([`SysvIpcRecord::attachments`]).
+//! - **`shm_nattch`** is the kernel's, read after the host's teardown of the
+//!   granted exits, as for semaphores, so that the detaches of those exits
+//!   are counted (and a removed segment destroyed at its last).
+//! - **Refused by name:** `SHM_HUGETLB`, and `shmctl` `SHM_LOCK` and
+//!   `SHM_UNLOCK`, which the host's pools and accounting decide.
+//!
 //! A waiter whose object is removed while it waits fails with `EIDRM`, as
 //! Linux's waiters do (`freeque`, `freeary`); its attempts find the id gone
 //! (`EINVAL`), which a call that has waited reports as `EIDRM`.
@@ -99,6 +118,9 @@
 //! operation within the call that makes it possible (`update_queue`), so no
 //! third task sees the value between; here the waiter's attempt applies it at
 //! its next turn, and a task that runs before it can read the value between.
+//! A segment's `shm_dtime` at a detach by `exec`, by a death from a signal,
+//! or by an `munmap` of the attachment: Detcore sees none of these as a
+//! detach, so the time stays that of the detach before.
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(nested-containers-sysv-ipc): kernel-backed System V IPC in
 // the container's own IPC namespace, determinized by Detcore (waits in turns,
@@ -126,6 +148,7 @@ use crate::resources::ResourceID;
 use crate::resources::Resources;
 use crate::syscalls::helpers::NonblockableSyscall;
 use crate::syscalls::helpers::TimeoutableSyscall;
+use crate::types::DetPid;
 use crate::types::DetTid;
 use crate::types::LogicalTime;
 
@@ -148,6 +171,12 @@ const SETVAL: i32 = 16;
 const SETALL: i32 = 17;
 const SEM_STAT: i32 = 18;
 const SEM_STAT_ANY: i32 = 20;
+/// `shmget`'s huge-page flag, and `shmctl` commands (include/uapi/linux/shm.h).
+const SHM_HUGETLB: i32 = 0o4000;
+const SHM_LOCK: i32 = 11;
+const SHM_UNLOCK: i32 = 12;
+const SHM_STAT: i32 = 13;
+const SHM_STAT_ANY: i32 = 15;
 /// The most operations one `semop` takes (`SEMOPM`, the fresh namespace's
 /// `sc_semopm`), and the largest semaphore value (`SEMVMX`).
 const SEMOPM: usize = 500;
@@ -162,6 +191,7 @@ const UNDO_LIVELOCK: std::time::Duration = std::time::Duration::from_secs(120);
 pub(crate) enum IpcKind {
     Msg,
     Sem,
+    Shm,
 }
 
 /// The virtual times Linux keeps for one object, in whole seconds since the
@@ -169,9 +199,10 @@ pub(crate) enum IpcKind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ObjectTimes {
     /// `msg_stime`: the last successful `msgsnd`; a set's `sem_otime`, its
-    /// last successful `semop`.
+    /// last successful `semop`; a segment's `shm_atime`, its last `shmat`.
     pub(crate) sent: i64,
-    /// `msg_rtime`: the last successful `msgrcv`.
+    /// `msg_rtime`: the last successful `msgrcv`; a segment's `shm_dtime`,
+    /// its last `shmdt`.
     pub(crate) received: i64,
     /// `msg_ctime` or `sem_ctime`: the object's creation, or the last
     /// `IPC_SET` (and for a set, `SETVAL` and `SETALL`).
@@ -197,6 +228,11 @@ pub(crate) struct SysvIpcRecord {
     /// what each waits to do: `GETNCNT` and `GETZCNT` count them, where the
     /// kernel, in which no task ever sleeps, would count none.
     sem_waiters: Mutex<BTreeMap<DetTid, SemWaiter>>,
+    /// Each process's shared memory attachments, by the address `shmat`
+    /// gave, with the segment's IPC namespace and id: a `shmdt`, which names
+    /// only the address, sets that segment's `shm_dtime`. A fork child holds
+    /// its parent's (`SysvIpcRecord::fork_attachments`).
+    attachments: Mutex<BTreeMap<(DetPid, usize), (u32, i32)>>,
 }
 
 /// A task's semaphore operation that waits ([`SysvIpcRecord::sem_waiters`]).
@@ -282,6 +318,52 @@ impl SysvIpcRecord {
         self.sem_waiters
             .lock()
             .expect("System V semaphore waiters poisoned")
+    }
+
+    fn attached(&self) -> std::sync::MutexGuard<'_, BTreeMap<(DetPid, usize), (u32, i32)>> {
+        self.attachments
+            .lock()
+            .expect("System V shared memory attachments poisoned")
+    }
+
+    /// Process `process` attached segment `shmid` of `namespace` at `address`.
+    pub(crate) fn attach(&self, process: DetPid, address: usize, namespace: u32, shmid: i32) {
+        self.attached()
+            .insert((process, address), (namespace, shmid));
+    }
+
+    /// Process `process` detached what it had at `address`: which segment.
+    pub(crate) fn detach(&self, process: DetPid, address: usize) -> Option<(u32, i32)> {
+        self.attached().remove(&(process, address))
+    }
+
+    /// The segments process `process` has attached, each once.
+    pub(crate) fn segments_of(&self, process: DetPid) -> Vec<(u32, i32)> {
+        let mut segments: Vec<(u32, i32)> = self
+            .attached()
+            .range((process, 0)..=(process, usize::MAX))
+            .map(|(_, segment)| *segment)
+            .collect();
+        segments.sort_unstable();
+        segments.dedup();
+        segments
+    }
+
+    /// Process `process` let every attachment go (its exit).
+    pub(crate) fn drop_attachments(&self, process: DetPid) {
+        self.attached().retain(|(holder, _), _| *holder != process);
+    }
+
+    /// A fork child holds its parent's attachments (`dup_mmap`).
+    pub(crate) fn fork_attachments(&self, parent: DetPid, child: DetPid) {
+        let mut attached = self.attached();
+        let inherited: Vec<_> = attached
+            .range((parent, 0)..=(parent, usize::MAX))
+            .map(|((_, address), segment)| (*address, *segment))
+            .collect();
+        for (address, segment) in inherited {
+            attached.insert((child, address), segment);
+        }
     }
 
     /// Task `tid` waits in a semaphore operation.
@@ -510,14 +592,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         reason: &str,
     ) -> Result<i64, Error> {
         let dettid = guest.thread_state().dettid;
-        let reason = format!("System V IPC is not served here: {reason}");
         // On stderr where the run ends (`--log=off` does not hide it), and in
         // the log where it goes on with ENOSYS.
         crate::syscalls::helpers::report_refusal_reason(
             self.cfg.panic_on_unsupported_syscalls,
             &format!("[dtid {dettid}] {sysno}: {reason}"),
         );
-        self.refuse_unserviceable_operation_because(guest, sysno, Errno::ENOSYS, &reason)
+        self.refuse_unserviceable_operation_because(guest, sysno, Errno::ENOSYS, reason)
             .await
     }
 
@@ -535,8 +616,11 @@ impl<T: RecordOrReplay> Detcore<T> {
         if self.cfg.recordreplay_modes {
             return Some(Err(Errno::ENOSYS.into()));
         }
-        let reason = self.sysv_ipc_refusal()?;
-        Some(self.refuse_sysv_ipc(guest, sysno, reason).await)
+        let reason = format!(
+            "System V IPC is not served here: {}",
+            self.sysv_ipc_refusal()?
+        );
+        Some(self.refuse_sysv_ipc(guest, sysno, &reason).await)
     }
 
     /// Detcore's number for the caller's IPC namespace and the virtual time
@@ -776,8 +860,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .await
                 .map_err(Error::from)
         } else if nowait > 0 {
-            let reason = "its operations mix IPC_NOWAIT and waiting ones, and Detcore cannot \
-                          tell from an attempt which of them would block first";
+            let reason = "a semaphore operation whose operations mix IPC_NOWAIT and waiting \
+                          ones is not served: Detcore cannot tell from an attempt which of them \
+                          would block first";
             return self.refuse_sysv_ipc(guest, sysno, reason).await;
         } else {
             let (attempt, guard) = call.into_nonblocking(guest).await;
@@ -895,6 +980,156 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             // GETPID, GETVAL, GETALL, IPC_INFO, SEM_INFO: the kernel's, read
             // after the granted exits' adjustments.
+            _ => {}
+        }
+        Ok(value)
+    }
+
+    /// `shmget(2)`: the kernel's, in the container's IPC namespace, but for
+    /// a huge-page segment, refused by name: whether one can be made, and how
+    /// large it is, are the host's pool and accounting.
+    pub async fn handle_shmget<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Shmget,
+    ) -> Result<i64, Error> {
+        if let Some(answer) = self.sysv_ipc_unserved(guest, Sysno::shmget).await {
+            return answer;
+        }
+        if call.shmflg() & SHM_HUGETLB != 0 {
+            let reason = "a huge-page segment (SHM_HUGETLB) is not served: whether one can be \
+                          made is the host's huge-page pool and accounting";
+            return self.refuse_sysv_ipc(guest, Sysno::shmget, reason).await;
+        }
+        let id = self.record_or_replay(guest, call).await?;
+        if let Some((namespace, now)) = self.sysv_ipc_now(guest).await {
+            let record = std::sync::Arc::clone(&guest.thread_state().sysv_ipc);
+            record.note_got(namespace, IpcKind::Shm, id as i32, now);
+        }
+        Ok(id)
+    }
+
+    /// `shmat(2)`: the kernel's, which places the segment as it places an
+    /// `mmap` (deterministically, in the address space the schedule made);
+    /// Detcore notes the attachment for `shm_atime` and a later `shmdt`.
+    pub async fn handle_shmat<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Shmat,
+    ) -> Result<i64, Error> {
+        if let Some(answer) = self.sysv_ipc_unserved(guest, Sysno::shmat).await {
+            return answer;
+        }
+        let address = self.record_or_replay(guest, call).await?;
+        if let Some((namespace, now)) = self.sysv_ipc_now(guest).await {
+            let record = std::sync::Arc::clone(&guest.thread_state().sysv_ipc);
+            let process = self.own_detpid(guest);
+            record.attach(process, address as usize, namespace, call.shmid());
+            record.note(namespace, IpcKind::Shm, call.shmid(), ObjectTime::Sent, now);
+        }
+        Ok(address)
+    }
+
+    /// `shmdt(2)`: the kernel's; the segment Detcore noted at the address
+    /// gets its `shm_dtime`.
+    pub async fn handle_shmdt<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Shmdt,
+    ) -> Result<i64, Error> {
+        if let Some(answer) = self.sysv_ipc_unserved(guest, Sysno::shmdt).await {
+            return answer;
+        }
+        let value = self.record_or_replay(guest, call).await?;
+        if let Some((_, now)) = self.sysv_ipc_now(guest).await {
+            let record = std::sync::Arc::clone(&guest.thread_state().sysv_ipc);
+            let process = self.own_detpid(guest);
+            let address = call.shmaddr().map_or(0, |address| address.as_raw());
+            if let Some((namespace, shmid)) = record.detach(process, address) {
+                record.note(namespace, IpcKind::Shm, shmid, ObjectTime::Received, now);
+            }
+        }
+        Ok(value)
+    }
+
+    /// After a fork that copied the caller's address space: Linux counts
+    /// each of its segments attached again (`shm_open` from `dup_mmap`:
+    /// `shm_atime`, `shm_nattch`), at the fork's time.
+    pub(crate) async fn sysv_shm_forked<G: Guest<Self>>(&self, guest: &mut G) {
+        let record = std::sync::Arc::clone(&guest.thread_state().sysv_ipc);
+        let segments = record.segments_of(self.own_detpid(guest));
+        if segments.is_empty() {
+            return;
+        }
+        if let Some((_, now)) = self.sysv_ipc_now(guest).await {
+            for (namespace, shmid) in segments {
+                record.note(namespace, IpcKind::Shm, shmid, ObjectTime::Sent, now);
+            }
+        }
+    }
+
+    /// At the caller's `exit_group`: Linux detaches each of its segments in
+    /// the exit (`shm_close` from `exit_mm`: `shm_dtime`), at the exit's
+    /// time, the grant's.
+    pub(crate) async fn sysv_shm_process_exits<G: Guest<Self>>(&self, guest: &mut G) {
+        let record = std::sync::Arc::clone(&guest.thread_state().sysv_ipc);
+        let process = self.own_detpid(guest);
+        let segments = record.segments_of(process);
+        if segments.is_empty() {
+            return;
+        }
+        if let Some((_, now)) = self.sysv_ipc_now(guest).await {
+            for (namespace, shmid) in segments {
+                record.note(namespace, IpcKind::Shm, shmid, ObjectTime::Received, now);
+            }
+        }
+        record.drop_attachments(process);
+    }
+
+    /// `shmctl(2)`: the kernel's, after the host's teardown of the granted
+    /// exits, whose detaches change `shm_nattch` (and destroy a removed
+    /// segment at the last), with Detcore's virtual times written over the
+    /// kernel's in a status answer; `SHM_LOCK` and `SHM_UNLOCK` refused by
+    /// name, as the host's locked-memory accounting decides them.
+    pub async fn handle_shmctl<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Shmctl,
+    ) -> Result<i64, Error> {
+        if let Some(answer) = self.sysv_ipc_unserved(guest, Sysno::shmctl).await {
+            return answer;
+        }
+        let cmd = call.cmd() & !IPC_64;
+        if cmd == SHM_LOCK || cmd == SHM_UNLOCK {
+            let reason = "SHM_LOCK and SHM_UNLOCK are not served: whether a segment may be \
+                          locked in memory is the host's locked-memory accounting \
+                          (RLIMIT_MEMLOCK, CAP_IPC_LOCK)";
+            return self.refuse_sysv_ipc(guest, Sysno::shmctl, reason).await;
+        }
+        await_undo_of_granted_exits(guest).await;
+        let value = self.record_or_replay(guest, call).await?;
+        let Some((namespace, now)) = self.sysv_ipc_now(guest).await else {
+            return Ok(value);
+        };
+        let record = std::sync::Arc::clone(&guest.thread_state().sysv_ipc);
+        let shmid = call.shmid();
+        match cmd {
+            IPC_RMID => record.forget(namespace, IpcKind::Shm, shmid),
+            IPC_SET => record.note(namespace, IpcKind::Shm, shmid, ObjectTime::Changed, now),
+            IPC_STAT | SHM_STAT | SHM_STAT_ANY => {
+                let id = if cmd == IPC_STAT { shmid } else { value as i32 };
+                let times = record
+                    .times(namespace, IpcKind::Shm, id)
+                    .unwrap_or_default();
+                if let Some(buf) = call.buf() {
+                    let mut status: libc::shmid_ds = guest.memory().read_value(buf)?;
+                    status.shm_atime = times.sent;
+                    status.shm_dtime = times.received;
+                    status.shm_ctime = times.changed;
+                    guest.memory().write_value(buf, &status)?;
+                }
+            }
+            // IPC_INFO, SHM_INFO: the kernel's.
             _ => {}
         }
         Ok(value)

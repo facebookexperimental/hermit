@@ -3836,6 +3836,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/sysv_shm.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/sysv_shm.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration tests sysv_shared_memory_answers_as_linux and sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it compile this guest, which shares a System V segment across a fork (shm_nattch, the child's write, atime at attach and fork, dtime at exit and shmdt), removes a segment while attached, and asks for SHM_HUGETLB and SHM_LOCK; the first requires the native transcript natively and at L2 on ptrace, the second the named refusals."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/sysv_shm_enosys.c",
       "runner": "hermit-cli/tests/sysv_legacy_fallbacks.rs",
       "why": "tests/c/sysv_shm_enosys.c is owned by hermit-cli/tests/sysv_legacy_fallbacks.rs: the test compiles it with -Werror and requires a ptrace run --strict --verify --panic-on-unsupported-syscalls to report Determinism verified, so a raw shmget must return ENOSYS. Its former manifest row was deleted by the 2026-10-17 test audit because c-programs/sysv-ipc-refusal asserts the semget, shmget and msgget refusals on the same six backends."

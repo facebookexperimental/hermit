@@ -1302,8 +1302,8 @@ pub(crate) const fn is_ownership_change_noop_syscall(sysno: Sysno) -> bool {
 // TODO-HUMAN-REVIEW(#731): Deterministic ENOSYS refusal set.
 /// Asynchronous and message-passing I/O and IPC interfaces Detcore does not
 /// model: Linux native AIO (`io_setup`/`io_destroy`/`io_submit`/`io_cancel`/
-/// `io_getevents`/`io_pgetevents`), POSIX message queues (`mq_*`), and System V
-/// shared memory (`shm*`); System V message queues and semaphores are served
+/// `io_getevents`/`io_pgetevents`) and POSIX message queues (`mq_*`); System V
+/// message queues, semaphores and shared memory are served
 /// (`syscalls::sysv_ipc`). AIO completion is
 /// kernel-driven and lives outside the guest's logical time, and the IPC
 /// families operate on global, key-addressed kernel objects that persist across
@@ -1333,14 +1333,6 @@ pub(crate) const fn is_unsupported_async_ipc_syscall(sysno: Sysno) -> bool {
             | Sysno::mq_timedreceive
             | Sysno::mq_notify
             | Sysno::mq_getsetattr
-            // AUTONOMOUS-BOT-IMPLEMENTED
-            | Sysno::shmat
-            // AUTONOMOUS-BOT-IMPLEMENTED
-            | Sysno::shmctl
-            // AUTONOMOUS-BOT-IMPLEMENTED
-            | Sysno::shmdt
-            // AUTONOMOUS-BOT-IMPLEMENTED
-            | Sysno::shmget
     )
 }
 
@@ -2586,7 +2578,7 @@ mod tests {
         }
         // Batch 7: asynchronous and message-passing I/O and IPC interfaces
         // Detcore does not model are refused with a deterministic ENOSYS (Linux
-        // native AIO, POSIX message queues, and System V shared memory); see
+        // native AIO and POSIX message queues); see
         // is_unsupported_async_ipc_syscall.
         for sysno in [
             Sysno::io_setup,
@@ -2601,16 +2593,13 @@ mod tests {
             Sysno::mq_timedreceive,
             Sysno::mq_notify,
             Sysno::mq_getsetattr,
-            Sysno::shmat,
-            Sysno::shmctl,
-            Sysno::shmdt,
-            Sysno::shmget,
         ] {
             assert_eq!(classify_syscall(sysno), SyscallClassification::Determinized);
             assert!(is_unsupported_async_ipc_syscall(sysno));
         }
-        // System V message queues and semaphores are served in the
-        // container's own IPC namespace (`syscalls::sysv_ipc`), not refused.
+        // System V message queues, semaphores and shared memory are served
+        // in the container's own IPC namespace (`syscalls::sysv_ipc`), not
+        // refused.
         for sysno in [
             Sysno::msgget,
             Sysno::msgsnd,
@@ -2620,6 +2609,10 @@ mod tests {
             Sysno::semop,
             Sysno::semtimedop,
             Sysno::semctl,
+            Sysno::shmget,
+            Sysno::shmat,
+            Sysno::shmdt,
+            Sysno::shmctl,
         ] {
             assert_eq!(classify_syscall(sysno), SyscallClassification::Determinized);
             assert!(!is_unsupported_async_ipc_syscall(sysno), "{sysno:?}");

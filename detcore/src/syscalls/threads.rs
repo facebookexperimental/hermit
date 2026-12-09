@@ -2953,6 +2953,11 @@ impl<T: RecordOrReplay> Detcore<T> {
             );
         }
 
+        // A fork child holds its parent's System V shared memory, attached
+        // again at the fork (`syscalls::sysv_ipc`).
+        if !flags.contains(CloneFlags::CLONE_VM) {
+            self.sysv_shm_forked(guest).await;
+        }
         // A nested creator sees its child's pid in its own PID namespace, as
         // the kernel returned it; Reverie reports the container's
         // (https://github.com/rrnewton/hermit/issues/4090).
@@ -3787,6 +3792,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: syscalls::ExitGroup,
     ) -> Result<i64, Error> {
         crate::reserved_input::before_exit_group(guest)?;
+        // The process's System V shared memory is detached in its exit
+        // (`syscalls::sysv_ipc`).
+        self.sysv_shm_process_exits(guest).await;
         // One of the last points where this process's unsent warnings can
         // still be reported (`crate::guest_log`).
         crate::guest_log::flush_unsent();
