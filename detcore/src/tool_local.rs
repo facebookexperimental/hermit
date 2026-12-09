@@ -2228,6 +2228,14 @@ impl FileMetadata {
             // Linux's random devices by device number, as an open classifies
             // them (`Detcore::handle_openat`).
             FdType::Rng
+        } else if status_flags & libc::O_PATH == 0
+            && crate::fd::is_pty_device(raw_stat.st_mode, raw_stat.st_rdev)
+        {
+            // A pty end by device number, as an open classifies it: its
+            // transfers take the streaming route, never the regular-file
+            // fill loop. Provenance is unknown here, so it is not marked
+            // guest-held and its observed blocking mode stands.
+            FdType::Pty
         } else {
             FdType::Regular
         };
@@ -4104,12 +4112,15 @@ mod file_metadata_tests {
         for (index, fd) in fds.into_iter().enumerate() {
             let detfd = &metadata.file_handles[&fd];
             assert_eq!(detfd.inherited_external_read().is_some(), index == 0);
+            // The terminal slave is a pty end by its device number
+            // (dh-s0wj1y); the character devices /dev/zero and
+            // /dev/null stay Regular, as does the tempfile.
             assert_eq!(
                 detfd.ty(),
-                if index == 4 {
-                    FdType::Pipe
-                } else {
-                    FdType::Regular
+                match index {
+                    0 => FdType::Pty,
+                    4 => FdType::Pipe,
+                    _ => FdType::Regular,
                 }
             );
             assert_eq!(
@@ -6522,6 +6533,13 @@ pub struct ThreadState<T> {
     /// or a migration.
     #[serde(skip)]
     pub(crate) call_parts: Option<crate::syscalls::helpers::CallParts>,
+    /// The logically blocking pseudoterminal read this thread is running
+    /// (`crate::syscalls::helpers::PtyRead`): `Some` around its polling
+    /// loop, whose attempts `pty_read_attempt` makes, with the bytes
+    /// taken so far and whether it holds the terminal's reader lock.
+    /// Never carried across a fork or a migration.
+    #[serde(skip)]
+    pub(crate) pty_read: Option<crate::syscalls::helpers::PtyRead>,
     /// The syscall in progress, while the run records an access trace: the
     /// descriptors it named and the slot changes it made
     /// (`crate::access_trace`). Never carried across a fork or a migration.
@@ -8146,6 +8164,7 @@ impl<T> ThreadState<T> {
             send_inspection: None,
             inotify_queue: None,
             call_parts: None,
+            pty_read: None,
             traced_call: Default::default(),
             watch: Default::default(),
             mm_id: MmId::initial(pid),

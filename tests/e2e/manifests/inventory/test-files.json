@@ -2335,6 +2335,12 @@
       "why": "tests/c/ptrace_traceme_eperm.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/pty_blocking_read.c",
+      "runner": "hermit-cli/tests/pty_blocking_read.rs",
+      "why": "tests/c/pty_blocking_read.c is owned by hermit-cli/tests/pty_blocking_read.rs: The Rust CLI integration test compiles this one-process probe, which opens a pseudoterminal pair, writes a line to the master, and reads the slave with and without O_NONBLOCK, and requires both forms to return the buffered line under --strict on ptrace and the blocking form to verify at bitwise parity (dh-s0wj1y: the slave classified as a regular file took the deterministic fill-the-buffer read loop and waited in the kernel holding the scheduler turn); it remains a guest fixture because a generic manifest cannot run the guest's two argument forms against a native control."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/pty_nr_count.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",

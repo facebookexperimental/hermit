@@ -612,9 +612,15 @@ impl<T: RecordOrReplay> Detcore<T> {
             FdType::Userfaultfd => {
                 return Err("a userfaultfd, whose lines Detcore does not model".to_owned());
             }
-            FdType::Socket | FdType::Regular | FdType::Pipe | FdType::Memfd | FdType::Rng => {
-                file_kind(model.ty, stat, status)?
-            }
+            // A pty end renders as its stat decides, as before it was
+            // typed: the master (5:2) refuses by name for its tty-index
+            // line; a slave prints only the common lines.
+            FdType::Socket
+            | FdType::Regular
+            | FdType::Pipe
+            | FdType::Memfd
+            | FdType::Rng
+            | FdType::Pty => file_kind(model.ty, stat, status)?,
         })
     }
 }

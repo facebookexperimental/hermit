@@ -140,6 +140,7 @@ impl StructuredResultProducerKind {
 }
 
 pub(super) const NEXTEST_RESULT_PRODUCERS: &[&str] = &[
+    "test.pty_blocking_read",
     "test.inherited_terminal_read",
     "test.isolated_dbt_workdir",
     "test.isolated_detcore_workdir",
@@ -3398,6 +3399,39 @@ const STATIC_STEPS: &[StaticStepSpec] = &[
         timeout: 600,
         cpu_timeout: 2400,
         // Keep inherited-terminal tests serial without appending a second -j.
+        jobs_flag: Some(r########""########),
+        jobs_env: Some(r########"CARGO_BUILD_JOBS"########),
+    },
+    StaticStepSpec {
+        group: r########"test"########,
+        job: r########"pty_blocking_read"########,
+        desc: r########"PTY slave read completion under ptrace runs its blocking line"########,
+        description: r########"Runs hermit-cli/tests/pty_blocking_read.rs in the pinned root: the guest opens a pseudoterminal pair and completes buffered-line, noncanonical VMIN/VTIME, validation-before-wait, signal-partial, accepted-flag, two-reader and EXTPROC cases natively and under strict ptrace, with the declared forms also compared under --verify --verify-strict at the canonical epoch. Its resource envelope is unmeasured and copies test.inherited_terminal_read (eight preferred CPUs and lanes, a 16 GiB baseline and hard cap, and 2,400 CPU-second / 600 wall-second node timeouts), so it requires remeasurement at the first full validation. It opens /dev/ptmx, arms grantpt and reads back through a pty slave by path; a slave classified as a regular file deterministically fills and blocks, while one with physical O_NONBLOCK synthesis must preserve VMIN/VTIME deterministically. It is serial by jobs_flag and -j 1. KVM is not declared: the guest-side posix_openpt/grantpt path is refused on that executor today, so no KVM outcome is claimed here."########,
+        labels: &[r########"full"########],
+        cmd: r########"export PATH="$PWD/ci/rust-script-bin:$PATH"; export HERMIT_RUST_SCRIPT_ARTIFACT_ROOT="$PWD/target/ci/rust-scripts"; export HERMIT_PREBUILT_RUST_SCRIPTS_REQUIRED=1; ./ci/run-with-core-build.sh ./ci/run-nextest-counted.sh ${CI:+--profile ci} -p hermit-run --features liteinst --test pty_blocking_read -j 1 -E 'binary(=pty_blocking_read)'"########,
+        cmdtype: CmdType::Unknown,
+        manifest: None,
+        integration_test_binaries: Some(&[r########"pty_blocking_read"########]),
+        deps: &[
+            r########"build.e2e_artifact"########,
+            r########"setup.nextest"########,
+        ],
+        env: &[],
+        hint: HintSpec {
+            resources: &[],
+            est_duration_s: 0.0,
+            rss_baseline_bytes: Some(17179869184),
+            hard_mem_max_bytes: Some(17179869184),
+            classification: StepClass::LatencyBound,
+            preferred_inner_jobs: Some(8),
+            measured_effective_cores: None,
+            measured_cpu_utilization: None,
+        },
+        networkonly: false,
+        engine_only: false,
+        timeout: 600,
+        cpu_timeout: 2400,
+        // Keep pty tests serial without appending a second -j.
         jobs_flag: Some(r########""########),
         jobs_env: Some(r########"CARGO_BUILD_JOBS"########),
     },

@@ -190,7 +190,11 @@ struct RandomVectoredRead {
 }
 
 /// Apply Linux's checks after complete iovec import, before touching output.
-fn validate_random_vector_read(offset: Option<u64>, total: usize, flags: i32) -> Result<(), Errno> {
+pub(crate) fn validate_random_vector_read(
+    offset: Option<u64>,
+    total: usize,
+    flags: i32,
+) -> Result<(), Errno> {
     if total == 0 {
         return Ok(());
     }
@@ -324,7 +328,7 @@ fn copy_procfs_output<M: MemoryAccess>(
 /// Whether a descriptor with status flags `status` can read: not `O_PATH`,
 /// and opened for reading (`O_RDONLY` or `O_RDWR`; not `O_WRONLY`, nor access
 /// mode 3, which grants neither).
-fn can_read(status: i32) -> bool {
+pub(crate) fn can_read(status: i32) -> bool {
     status & libc::O_PATH == 0 && matches!(status & libc::O_ACCMODE, libc::O_RDONLY | libc::O_RDWR)
 }
 
@@ -8523,17 +8527,47 @@ impl<T: RecordOrReplay> Detcore<T> {
                 // the recorded device, not by its placeholder's. If that
                 // `fstat` fails, the open fails with its error: a descriptor
                 // Detcore could not classify must not read the host.
+                // A pseudoterminal end is named by its device number the
+                // same way (dh-s0wj1y): left `Regular`, its blocking read
+                // would take the deterministic fill-the-buffer loop and
+                // wait in the kernel holding the scheduler turn. Typed
+                // `Pty` it takes the streaming route a pipe takes.
                 let fd_type = if fd_type == FdType::Regular && !call.flags().contains(OFlag::O_PATH)
                 {
-                    match self
-                        .opened_random_device(guest, fd, host_stat.as_ref())
-                        .await
-                    {
-                        Ok(true) => {
+                    match self.opened_device_kind(guest, fd, host_stat.as_ref()).await {
+                        Ok(FdType::Rng) => {
                             guest.thread_state().classify_random_device(fd)?;
                             FdType::Rng
                         }
-                        Ok(false) => fd_type,
+                        Ok(FdType::Pty) => {
+                            guest
+                                .thread_state()
+                                .with_detfd(fd, |detfd| detfd.set_type(FdType::Pty))?;
+                            // Made physically nonblocking under the same
+                            // gate as a pipe's ends. No guest-held mark:
+                            // an opened master's fstat reports 5:2, so
+                            // no device-number pairing with its slave
+                            // exists to key one on soundly (a real index
+                            // pairing needs TIOCGPTN plus a devpts-
+                            // instance key); a pty pair therefore polls
+                            // as an external-but-physically-nonblocking
+                            // stream, which still yields the turn.
+                            if self.cfg.use_nonblocking_sockets()
+                                && !self.cfg.recordreplay_modes
+                                && !call.flags().contains(OFlag::O_NONBLOCK)
+                            {
+                                match self.inject_physical_nonblocking(guest, fd).await {
+                                    Ok(()) => self.maybe_set_nonblocking_fd(guest, fd),
+                                    Err(errno) => tracing::warn!(
+                                        "[detcore] pty fd {fd}: making it physically \
+                                         nonblocking failed ({errno}); its blocking \
+                                         transfers run outside the turn instead"
+                                    ),
+                                }
+                            }
+                            FdType::Pty
+                        }
+                        Ok(_) => fd_type,
                         // Under record and replay, a buffer the guest's
                         // address space could not provide was never
                         // recorded; continuing would consume a different
@@ -10591,23 +10625,44 @@ impl<T: RecordOrReplay> Detcore<T> {
         ))
     }
 
-    /// Whether the descriptor `fd` an open just returned is one of Linux's
-    /// random devices (`crate::fd::is_random_device`), by the host `fstat`
-    /// the open already took (`stat`, when metadata is virtualized) or by one
-    /// `fstat` through the recording ([`Self::recorded_fstat`]). Under record
-    /// and replay the latter is always used: replay's descriptor is a
-    /// placeholder, so only the recorded result names the device.
+    /// The device kind an open of `fd` reached, when it is a specific
+    /// device Detcore models rather than forwards as a file: a random
+    /// device or one end of a pseudoterminal pair. The classification
+    /// takes the host `fstat` the open already took (`stat`, when
+    /// metadata is virtualized) or one `fstat` through the recording
+    /// ([`Self::recorded_fstat`]): under record and replay the latter
+    /// is always used, so replay classifies by the recorded device,
+    /// not by its placeholder's. One `fstat` answers for every kind.
+    async fn opened_device_kind<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+        stat: Option<&libc::stat>,
+    ) -> Result<FdType, StatFailure> {
+        let stat = match stat {
+            Some(stat) if !self.cfg.recordreplay_modes => *stat,
+            _ => self.recorded_fstat(guest, fd).await?,
+        };
+        Ok(if crate::fd::is_random_device(stat.st_mode, stat.st_rdev) {
+            FdType::Rng
+        } else if crate::fd::is_pty_device(stat.st_mode, stat.st_rdev) {
+            FdType::Pty
+        } else {
+            FdType::Regular
+        })
+    }
+
+    /// Whether the descriptor `fd` an open just returned is one of
+    /// Linux's random devices: [`Self::opened_device_kind`] narrowed
+    /// to that one answer, kept for its classification tests.
+    #[cfg(test)]
     async fn opened_random_device<G: Guest<Self>>(
         &self,
         guest: &mut G,
         fd: RawFd,
         stat: Option<&libc::stat>,
     ) -> Result<bool, StatFailure> {
-        let stat = match stat {
-            Some(stat) if !self.cfg.recordreplay_modes => *stat,
-            _ => self.recorded_fstat(guest, fd).await?,
-        };
-        Ok(crate::fd::is_random_device(stat.st_mode, stat.st_rdev))
+        Ok(self.opened_device_kind(guest, fd, stat).await? == FdType::Rng)
     }
 
     /// [`Self::recorded_fstat`] of a descriptor an `SCM_RIGHTS` receive
@@ -12529,7 +12584,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                     })
                     .map(|n| n as i64)
             }
-            FdType::Regular | FdType::Pipe if descriptor.inherited_external_read().is_some() => {
+            FdType::Regular | FdType::Pipe | FdType::Pty
+                if descriptor.inherited_external_read().is_some() =>
+            {
                 // An authenticated controller input or terminal can block
                 // after this Device grant.
                 // Announce one external kernel read even when our cached flags
@@ -12593,7 +12650,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 Ok(self.record_or_replay(guest, call).await?)
             }
 
-            FdType::Socket | FdType::Pipe => {
+            FdType::Socket | FdType::Pipe | FdType::Pty => {
                 trace!(
                     "Possibly blocking read call on {:?} fd {}",
                     fd_type,
@@ -13672,8 +13729,18 @@ impl<T: RecordOrReplay> Detcore<T> {
         let res = if physically_nonblocking && fd_type == FdType::Pipe && !logically_nonblocking {
             self.execute_blocking_pipe_write(guest, call, open_file_id)
                 .await
+        } else if fd_type == FdType::Pty {
+            // As scalar read: the nonblockable route itself resolves a
+            // physically blocking pty end (record/replay, a discovered
+            // end, a failed open-time conversion) to the outside-turn
+            // blocking path, so no pty write waits in the kernel
+            // holding the turn or takes the fill loop below.
+            self.execute_nonblockable_fd_syscall(guest, call).await
         } else if physically_nonblocking
-            && matches!(fd_type, FdType::Socket | FdType::Pipe | FdType::Eventfd)
+            && matches!(
+                fd_type,
+                FdType::Socket | FdType::Pipe | FdType::Eventfd | FdType::Pty
+            )
         {
             self.execute_nonblockable_fd_syscall(guest, call).await
         } else if guest.config().deterministic_io {
@@ -13894,8 +13961,14 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             self.execute_blocking_pipe_writev(guest, call, open_file_id)
                 .await
+        } else if fd_type == FdType::Pty {
+            // As scalar write: never a direct in-turn kernel wait.
+            self.execute_nonblockable_fd_syscall(guest, call).await
         } else if physically_nonblocking
-            && matches!(fd_type, FdType::Socket | FdType::Pipe | FdType::Eventfd)
+            && matches!(
+                fd_type,
+                FdType::Socket | FdType::Pipe | FdType::Eventfd | FdType::Pty
+            )
         {
             self.execute_nonblockable_fd_syscall(guest, call).await
         } else {
@@ -14328,7 +14401,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             let result = self.execute_nonblockable_fd_syscall(guest, call).await;
             crate::syscalls::timerfd::finish_readv(guest, call.fd(), call.iov(), call.len(), result)
         } else if physically_nonblocking
-            && matches!(fd_type, FdType::Socket | FdType::Pipe | FdType::Eventfd)
+            && matches!(
+                fd_type,
+                FdType::Socket | FdType::Pipe | FdType::Eventfd | FdType::Pty
+            )
         {
             self.execute_nonblockable_fd_syscall(guest, call).await
         } else if fd_type == FdType::Signalfd
@@ -14351,6 +14427,9 @@ impl<T: RecordOrReplay> Detcore<T> {
             // (https://github.com/rrnewton/hermit/issues/4768), and it reads
             // on into its later iovecs as Linux's does.
             self.readv_inotify(guest, call).await
+        } else if fd_type == FdType::Pty {
+            // As scalar read: never a direct in-turn kernel wait.
+            self.execute_nonblockable_fd_syscall(guest, call).await
         } else {
             self.record_or_replay_preserving_tool_errors(guest, call)
                 .await
@@ -14530,7 +14609,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             .unwrap_or(false);
         if offset == -1
             && ((inotify && call.flags() & !libc::RWF_HIPRI == 0)
-                || (call.flags() == 0 && self.waits_in_turns(guest, call.fd())))
+                || (call.flags() == 0 && self.awaits_in_turns(guest, call.fd())))
         {
             let readv = syscalls::Readv::new()
                 .with_fd(call.fd())
@@ -14606,6 +14685,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                 result,
             )
             .await
+        } else if detfd.ty() == FdType::Pty {
+            // A flagged current-offset form the delegation above did
+            // not take: run the original call, flags intact, through
+            // the nonblockable route, which resolves a physically
+            // blocking end outside the turn; positioned forms get
+            // ESPIPE from that attempt without waiting.
+            self.execute_nonblockable_fd_syscall(guest, call).await
         } else {
             self.record_or_replay_preserving_tool_errors(guest, call)
                 .await
@@ -14676,6 +14762,21 @@ impl<T: RecordOrReplay> Detcore<T> {
         result
     }
 
+    /// Whether a blocking transfer on `fd` must be run as its `readv`
+    /// or `writev` form rather than as one direct kernel attempt: it
+    /// waits in Detcore's turns ([`Self::waits_in_turns`]), or it is a
+    /// pty end, whose handlers route every state — physically
+    /// nonblocking or not — through the nonblockable path, so the
+    /// current-offset `preadv2`/`pwritev2` forms delegate to them
+    /// instead of waiting in the kernel holding the turn.
+    fn awaits_in_turns<G: Guest<Self>>(&self, guest: &G, fd: RawFd) -> bool {
+        self.waits_in_turns(guest, fd)
+            || guest
+                .thread_state()
+                .with_detfd(fd, |detfd| detfd.ty() == FdType::Pty)
+                .unwrap_or(false)
+    }
+
     /// Whether a blocking transfer on `fd` waits in Detcore's turns, or may
     /// once the `readv` and `writev` handlers look at it: an internal pipe,
     /// socket or eventfd Detcore made physically nonblocking, whose `readv`
@@ -14689,7 +14790,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             .thread_state()
             .with_detfd(fd, |detfd| {
                 (detfd.physically_nonblocking()
-                    && matches!(detfd.ty(), FdType::Socket | FdType::Pipe | FdType::Eventfd))
+                    && matches!(
+                        detfd.ty(),
+                        FdType::Socket | FdType::Pipe | FdType::Eventfd | FdType::Pty
+                    ))
                     || (detfd.fifo_awaiting_guest_peer() && !detfd.is_nonblocking())
                     || (detfd.ty() == FdType::Timerfd && crate::syscalls::timerfd::enabled(guest))
             })
@@ -14728,7 +14832,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // (https://github.com/rrnewton/hermit/issues/4822).
         if vectored_offset(call.pos_l(), call.pos_h()) == -1
             && call.flags() == 0
-            && self.waits_in_turns(guest, call.fd())
+            && self.awaits_in_turns(guest, call.fd())
         {
             let writev = syscalls::Writev::new()
                 .with_fd(call.fd())
@@ -14737,8 +14841,12 @@ impl<T: RecordOrReplay> Detcore<T> {
             return self.handle_writev(guest, writev).await;
         }
 
-        let (resource, raw_ino) = guest.thread_state().with_detfd(call.fd(), |detfd| {
-            (detfd.resource(), detfd.stat().map(|stat| stat.raw_inode()))
+        let (resource, raw_ino, fd_type) = guest.thread_state().with_detfd(call.fd(), |detfd| {
+            (
+                detfd.resource(),
+                detfd.stat().map(|stat| stat.raw_inode()),
+                detfd.ty(),
+            )
         })?;
         // The fd's cached `DetStat` carries the HOST inode (`DetStat` is built
         // straight from `fstat`/`statx`), so it must be determinized before it
@@ -14759,9 +14867,15 @@ impl<T: RecordOrReplay> Detcore<T> {
             resource_request(guest, request).await;
         }
 
-        let result = self
-            .record_or_replay_preserving_tool_errors(guest, call)
-            .await;
+        // As preadv2: a flagged current-offset pty write runs its
+        // original call through the nonblockable route, never a
+        // direct in-turn kernel wait.
+        let result = if fd_type == FdType::Pty {
+            self.execute_nonblockable_fd_syscall(guest, call).await
+        } else {
+            self.record_or_replay_preserving_tool_errors(guest, call)
+                .await
+        };
 
         if guest.config().virtualize_metadata && matches!(&result, Ok(written) if *written > 0) {
             let inode = raw_ino.expect("virtualized metadata requires stat data for tracked fds");
@@ -15825,6 +15939,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 FdType::Socket if internal_socket => {
                     !self.cfg.recordreplay_modes || physically_nonblocking
                 }
+                // A pty end Detcore made physically nonblocking at its
+                // open stays so, as a pipe does: clearing it would let a
+                // blocking transfer wait in the kernel holding the turn.
+                FdType::Pty => !self.cfg.recordreplay_modes || physically_nonblocking,
                 FdType::Socket | FdType::Eventfd | FdType::Inotify => !self.cfg.recordreplay_modes,
                 _ => false,
             }

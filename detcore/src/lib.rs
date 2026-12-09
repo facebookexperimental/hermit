@@ -6373,6 +6373,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     send_inspection: None,
                     inotify_queue: None,
                     call_parts: None,
+                    pty_read: None,
                     traced_call: Default::default(),
                     // Debug registers are not inherited.
                     watch: Default::default(),

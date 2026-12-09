@@ -1363,6 +1363,11 @@ pub struct GlobalState {
     /// so that `/proc/locks` keeps exactly the guest's own rows
     /// (`procfs::locks::LockLedger`). Locked after `sched`, never before it.
     lock_ledger: Mutex<crate::procfs::locks::LockLedger>,
+    /// Each pseudoterminal reader lock held, by the thread that holds it
+    /// (`GlobalRequest::PtyReader`). A holder that is no longer live loses it
+    /// at the next request for it, and a deregistered thread loses its locks
+    /// at once.
+    pty_readers: Mutex<std::collections::BTreeMap<PtyReaderKey, DetTid>>,
     /// The descriptor table each guest thread holds, as the thread last named
     /// it (`GlobalRequest::HoldTable`, `Detcore::name_table_for_death`): at its
     /// start, and after an exec gave it a new one; forgotten when the thread
@@ -2099,6 +2104,7 @@ impl GlobalState {
             exec_images: process_exit_cleanup.exec_images,
             process_auxv: process_exit_cleanup.process_auxv,
             lock_ledger: Mutex::new(Default::default()),
+            pty_readers: Mutex::new(Default::default()),
             held_tables: Mutex::new(BTreeMap::new()),
             root_dettid: OnceLock::new(),
             root_image_marked: AtomicBool::new(false),
@@ -5428,6 +5434,13 @@ impl GlobalState {
                     .lock()
                     .unwrap()
                     .remove(&deregistration.dettid);
+                // ... and no pseudoterminal reader lock: a reader that exits
+                // or is killed mid-read frees its terminal, as the kernel's
+                // `atomic_read_lock` is never held past its reader's return.
+                self.pty_readers
+                    .lock()
+                    .unwrap()
+                    .retain(|_, holder| *holder != deregistration.dettid);
                 R::DeregisterThread(self.recv_deregister_thread(from, deregistration).await)
             }
             GlobalRequest::PublishedGuestSigmask(thread) => {
@@ -6232,6 +6245,25 @@ impl GlobalState {
                     .unwrap()
                     .note_lease(process, open_file, lease, slots);
                 R::DescriptionLease(())
+            }
+            GlobalRequest::PtyReader(control) => {
+                let sched = self.lock_rpc_scheduler(false).await;
+                let mut readers = self.pty_readers.lock().unwrap();
+                R::PtyReader(match control {
+                    PtyReaderControl::Acquire(key) => match readers.get(&key) {
+                        Some(holder) if *holder != dtid && sched.thread_is_live(*holder) => false,
+                        _ => {
+                            readers.insert(key, dtid);
+                            true
+                        }
+                    },
+                    PtyReaderControl::Release(key) => {
+                        if readers.get(&key) == Some(&dtid) {
+                            readers.remove(&key);
+                        }
+                        true
+                    }
+                })
             }
             GlobalRequest::LedgerLockRows => {
                 let sched = self.lock_rpc_scheduler(false).await;
@@ -8815,8 +8847,48 @@ pub enum SignalScope {
 /// refuse each other. 65 adds `pipe_identity` to the shared open-file
 /// model's open file description: with metadata virtualization off, a
 /// scheduler-managed pipe end keeps its host identity for the reopen check.
-/// 65 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 65;
+/// 66 adds `PtyReader` and its response, a pseudoterminal's reader lock
+/// (`PtyReaderKey`, `PtyReaderControl`), which a logically blocking pty read
+/// holds across turns as `n_tty_read` holds `atomic_read_lock` (dh-gxmvo
+/// reserves row 80 for it in landing order; it renumbers mechanically to its
+/// parent's revision plus one at each rebase). 66 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 66;
+
+/// A pseudoterminal's reader lock, `GlobalRequest::PtyReader`'s key: the
+/// terminal every reader of it shares, as `n_tty_read`'s
+/// `atomic_read_lock` belongs to the terminal (drivers/tty/n_tty.c:2207-2213
+/// in Linux v6.12).
+#[derive(
+    PartialEq,
+    Debug,
+    Eq,
+    Clone,
+    Copy,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize
+)]
+pub enum PtyReaderKey {
+    /// A slave: its devpts instance and its device number, which every open
+    /// of that terminal shares.
+    Slave { dev: u64, rdev: u64 },
+    /// A master: its open file description, which only its own descriptors
+    /// name (every ptmx master stats as the same device).
+    Master(OpenFileId),
+}
+
+/// `GlobalRequest::PtyReader`: take or give back a pseudoterminal's reader
+/// lock for the calling thread (`crate::syscalls::helpers::PtyRead`).
+#[derive(PartialEq, Debug, Eq, Clone, Copy, Serialize, Deserialize)]
+pub enum PtyReaderControl {
+    /// Take the lock if it is free, already the caller's, or held by a
+    /// thread that is no longer live (one that exited or was killed while
+    /// it read); answers whether the caller now holds it.
+    Acquire(PtyReaderKey),
+    /// Give the caller's lock back; answers `true`.
+    Release(PtyReaderKey),
+}
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -9886,6 +9958,9 @@ pub enum GlobalRequest {
     /// line spells), or none, and how many slots of the caller's table name
     /// it (`procfs::locks::LockLedger::note_lease`). Appended last.
     DescriptionLease(OpenFileId, Option<String>, u32),
+    /// Take or give back a pseudoterminal's reader lock for the calling
+    /// thread (`crate::syscalls::helpers::PtyRead`). Appended last.
+    PtyReader(PtyReaderControl),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10340,6 +10415,9 @@ pub enum GlobalResponse {
     FdinfoLockOwners(Result<Vec<i64>, String>),
     /// The ledger noted the description's lease. Appended last.
     DescriptionLease(()),
+    /// The answer to `GlobalRequest::PtyReader`: whether the caller holds the
+    /// lock it asked for (always `true` for a release). Appended last.
+    PtyReader(bool),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -14785,6 +14863,23 @@ pub(crate) async fn note_description_lease<G, T>(
     .1
     {
         GlobalResponse::DescriptionLease(()) => {}
+        _ => unreachable!(),
+    }
+}
+
+/// Take or give back a pseudoterminal's reader lock for the calling thread
+/// (`GlobalRequest::PtyReader`); answers whether it now holds the lock it
+/// asked for, and `true` for a release.
+pub(crate) async fn pty_reader<G, T>(guest: &mut G, control: PtyReaderControl) -> bool
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::PtyReader(control))
+        .await
+        .1
+    {
+        GlobalResponse::PtyReader(holds) => holds,
         _ => unreachable!(),
     }
 }

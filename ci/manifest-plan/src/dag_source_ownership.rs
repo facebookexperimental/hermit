@@ -242,6 +242,21 @@ pub const POST_SPLIT_CORE_NODES: &[ExtensionNode] = &[
         ],
         populations: &[],
     },
+    // The ptrace pty slave completion cases in their own full node: one
+    // guest program exercising native/strict/verify forms serially.
+    ExtensionNode {
+        tag: "test.pty_blocking_read",
+        labels: &["full"],
+        deps: &[
+            "build.e2e_artifact_in_pinned_root",
+            "build.rust_scripts_in_pinned_root",
+            "build.workspace_in_pinned_root",
+            "gate.manifest",
+            "pre.reverie_pin",
+            "setup.pinned_root_fetch",
+        ],
+        populations: &[],
+    },
     // ci/verify-submodules.sh's self-test, moved out of pre.submodules (the
     // root of every lane's critical path) into its own tool self-test leaf,
     // with its generated quick/super twin.
