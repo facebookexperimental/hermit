@@ -566,6 +566,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/determinism_loss_then.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/determinism_loss_then.c is owned by hermit-cli/tests/cli.rs and hermit-cli/tests/common/verify_run.rs: it records one determinism loss (a stat of a procfs path whose result buffer holds the path, which Detcore cannot name once the result overwrote it) and then exits, spins or waits on a futex forever, and a_plain_strict_run_that_records_a_determinism_loss_is_refused_by_name, a_timed_out_run_keeps_its_status_and_names_its_determinism_loss, a_deadlocked_run_keeps_its_status_and_names_its_determinism_loss and paired_verify_runs_refuse_a_lossy_deadlock_under_verify_allow_both require how Hermit reports such a run under --strict on ptrace (refused by name with exit 122; the timeout's or the deadlock's status kept, with the loss named; never compared). It stays a fixture because a generic manifest cannot assert Hermit's exit status, class lines and loss lines."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/dir_mtime_entries.c",
       "runner": "hermit-cli/tests/utimensat_mtime.rs",
       "why": "tests/c/dir_mtime_entries.c is owned by hermit-cli/tests/utimensat_mtime.rs: Guest that creates, links, removes and renames names (open with O_CREAT, creat, rename within and across directories, over a name and between two links of one file, RENAME_EXCHANGE, link, unlink, mkdir, rmdir, symlink, mknod, the *at forms, O_TMPFILE and its linkat, each call also made raw through syscall(2)) and checks with lstat that each directory whose entries changed, and each new object, reads an mtime between clock reads taken around the call, while the other test directory, the working directory, a renamed object, a write to an existing name, a rename or exchange between two links of one file, an O_TMPFILE open and failed calls keep their mtime (https://github.com/facebookexperimental/hermit/issues/433). It passes natively, and the Rust integration test runs it natively, under hermit run --strict --verify --verify-strict, requiring bitwise parity with compared INFO messages, and under hermit record start --verify. Driven only by its own integration test, so it is a test-owned guest fixture rather than a manifest-discovered CI program."
@@ -2369,6 +2375,12 @@
       "path": "tests/c/procfs_dotdot_spellings.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/procfs_dotdot_spellings.c is owned by hermit-cli/tests/cli.rs: the_dotdot_spellings_of_proc_locks_and_fdinfo_answer_as_linux runs it on ptrace and run_kvm_the_dotdot_spellings_of_proc_locks_and_fdinfo_answer_as_linux on KVM, each under run --strict --verify --verify-strict at bitwise parity at --proc=standard and --proc=minimal, and requires its transcript of spellings with .. of /proc/locks and of a descriptor's fdinfo (whether each reads the plain spelling's bytes, its errno, and what a stat reports) to equal the same guest's native run, with every /proc/locks spelling ENOENT at --proc=minimal (package K slice K8-d). A generic manifest cannot compare a backend's transcript with a native run or vary the --proc level."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/procfs_fd_across_namespace.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/procfs_fd_across_namespace.c is owned by hermit-cli/tests/cli.rs: run_ptrace_a_kept_descriptor_for_the_runs_proc_is_named_after_a_pivot compiles this guest, which opens /proc with O_PATH, pivots as crun does into a new root with a new procfs mounted at its proc (the run's /proc leaving its mount table), and reads self/status through the old descriptor and the new /proc; the test requires the native output under unshare -Urpf --mount-proc, natively and at bitwise parity under hermit run --strict --verify --verify-strict on ptrace. It remains a guest fixture because a generic manifest cannot assert this exact output."
     },
     {
       "disposition": "manifest-test",

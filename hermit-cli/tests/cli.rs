@@ -267,6 +267,7 @@ static OVERLAY_LAYERS_TWO_FS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SETNS_PID_NAMESPACE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SETNS_PIDFD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PID_NAMESPACE_INIT_KILL_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static PROCFS_FD_ACROSS_NAMESPACE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static FUSE_SERVE_STDIN_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static LAST_BAND_BACKGROUND_CALL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_POLLER_BESIDE_SLEEPERS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -306,6 +307,7 @@ static NESTED_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static VFORK_CHILD_WAITS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GET_MEMPOLICY_ONE_NODE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PID_NAMESPACE_NESTED_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static DETERMINISM_LOSS_THEN_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RENDERED_PROCFS_FILES_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RENDERED_PROCESS_FILES_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RENDERED_PROCESS_AUXV_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -3495,6 +3497,13 @@ fn pid_namespace_nested_guest() -> &'static Path {
         );
         guest
     })
+}
+
+/// tests/c/determinism_loss_then.c: records one determinism loss (a stat of a
+/// procfs path whose result overwrites the path), then exits, spins or waits
+/// on a futex forever, as its one argument says.
+fn determinism_loss_then_guest() -> &'static Path {
+    futex_c_guest(&DETERMINISM_LOSS_THEN_GUEST, "determinism_loss_then")
 }
 
 fn sigchld_bookkeeping_guest() -> &'static Path {
@@ -13093,13 +13102,12 @@ fn namespace_only_mounts_no_placeholder_directory() {
 /// descriptor's own link (`chroot("/proc/self/fd/<it>")`, which follows the
 /// link) gets the directory as its root (`/self`, `/0` there). On ptrace as
 /// natively, as root in new user, mount and PID namespaces with a procfs of
-/// its own. Relaxation: not under `--verify`, which refuses the run, because
-/// Detcore names no procfs inode for a process whose root is not the
-/// container's (a determinism loss). The plain `--strict` run claims
-/// determinism, so it is refused for that loss too (exit 122, "procfs inode
-/// numbers: a procfs file outside the guest's procfs mounts",
-/// https://github.com/rrnewton/hermit/issues/5459), after the guest's output,
-/// which is still checked. KVM is named as not checked: its
+/// its own. On ptrace at L2: the files the chrooted child reaches through
+/// what it kept are on the run's procfs instance, which its mount table no
+/// longer lists, and Detcore names them in the tool's mount table, where
+/// that instance is `/proc` (before, an unnamed inode, a determinism loss
+/// that refused the run with exit 122, "procfs inode numbers: a procfs file
+/// outside the guest's procfs mounts"). KVM is named as not checked: its
 /// executor refuses `chroot` (ENOSYS).
 #[test]
 fn kept_procfs_directories_are_served_after_a_chroot() {
@@ -13127,6 +13135,9 @@ fn kept_procfs_directories_are_served_after_a_chroot() {
         .expect("run proc-fd-directory natively");
     assert!(native.status.success(), "native: {native:?}");
     assert_eq!(stdout(&native), expected, "natively");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
     let args = [
         "--backend",
         "ptrace",
@@ -13134,16 +13145,17 @@ fn kept_procfs_directories_are_served_after_a_chroot() {
         "--strict",
         "--epoch=2026-01-01T00:00:00Z",
         "--base-env=minimal",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
         "--",
         guest.to_str().expect("guest path is UTF-8"),
         "--chroot-only",
     ];
     let output = hermit(&args);
-    assert_determinism_loss_refusal(
-        &output,
-        &args,
-        "procfs inode numbers: a procfs file outside the guest's procfs mounts",
-    );
+    assert_success(&output, &args);
+    assert_bitwise_parity(report_arg, test);
     assert_eq!(stdout(&output), expected, "ptrace");
     eprintln!("{test}: kvm: NOT CHECKED: KVM's executor refuses chroot (ENOSYS)");
 }
@@ -15880,12 +15892,12 @@ fn detcore_follows_the_target_processs_root_for_its_mount_table() {
     // A chrooted CLONE_NEWPID child, whose numbers Detcore does not map,
     // reads self/mountinfo through a kept /proc descriptor: the kernel's view
     // (its own, none), never the launch table. Natively first; then on
-    // ptrace, unverified: a chrooted task's open of a procfs file has no
-    // procfs mount below its root to name the file's inode by, which Detcore
-    // records as a determinism loss that --verify-strict refuses. The plain
-    // --strict run claims determinism, so it is refused too (exit 122,
-    // https://github.com/rrnewton/hermit/issues/5459), after the guest's
-    // output, which is still Linux's.
+    // ptrace at L2: the file is on the run's procfs instance, which the
+    // chrooted task's mount table no longer lists, and Detcore names its
+    // inode in the tool's mount table, where that instance is `/proc`
+    // (before, an unnamed inode, a determinism loss that refused the run
+    // with exit 122, "procfs inode numbers: a procfs file outside the guest's
+    // procfs mounts").
     let nested_expected = "nested pid: a chrooted CLONE_NEWPID child reading self/mountinfo \
                            through a kept /proc descriptor sees its own view (0 rows)\n";
     let native = Command::new("unshare")
@@ -15896,6 +15908,9 @@ fn detcore_follows_the_target_processs_root_for_its_mount_table() {
         .expect("run rendered-mount-table --nested-pid natively");
     assert!(native.status.success(), "native: {native:?}");
     assert_eq!(String::from_utf8_lossy(&native.stdout), nested_expected);
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
     let args = [
         "--backend",
         "ptrace",
@@ -15903,16 +15918,17 @@ fn detcore_follows_the_target_processs_root_for_its_mount_table() {
         "--strict",
         "--epoch=2026-01-01T00:00:00Z",
         "--base-env=minimal",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
         "--",
         guest.to_str().expect("guest path is UTF-8"),
         "--nested-pid",
     ];
     let output = hermit(&args);
-    assert_determinism_loss_refusal(
-        &output,
-        &args,
-        "procfs inode numbers: a procfs file outside the guest's procfs mounts",
-    );
+    assert_success(&output, &args);
+    assert_bitwise_parity(report_arg, "ptrace --nested-pid");
     assert_eq!(stdout(&output), nested_expected, "ptrace --nested-pid");
 }
 
@@ -31857,6 +31873,74 @@ fn run_ptrace_an_overlay_spanning_file_systems_without_xino_stops_by_name() {
         "{}",
         stderr(&output)
     );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-procfs-fd)
+/// tests/c/procfs_fd_across_namespace.c: a descriptor for the run's `/proc`,
+/// kept across crun's pivot into a mount namespace whose `/proc` is another
+/// procfs instance, still reaches the run's instance, which the process's
+/// mount table no longer lists: Detcore names the file in the tool's mount
+/// table, where that instance is `/proc`, and the run keeps its exactness.
+/// crun's exec keeps such a descriptor across its setns, which left 19 of
+/// podman's cp and exec system tests refused for a determinism loss
+/// ("procfs inode numbers: a procfs file outside the guest's procfs
+/// mounts"). At L2 (ptrace backend), with the native output.
+#[test]
+fn run_ptrace_a_kept_descriptor_for_the_runs_proc_is_named_after_a_pivot() {
+    let _guard = hermit_run_guard();
+    let guest = futex_c_guest(
+        &PROCFS_FD_ACROSS_NAMESPACE_GUEST,
+        "procfs_fd_across_namespace",
+    )
+    .to_str()
+    .expect("guest path should be UTF-8");
+    let name = std::path::Path::new(guest)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("guest name");
+    // `Name:` shows the command's first 15 bytes.
+    let shown: String = name.chars().take(15).collect();
+    let expected = format!(
+        "through the old /proc: Name:\t{shown}\nthrough the new /proc: Name:\t{shown}\none file: no\n"
+    );
+    let native_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "--",
+        ])
+        .arg(guest)
+        .arg(native_dir.path().join("fdns"))
+        .output()
+        .expect("run procfs_fd_across_namespace natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), expected, "natively");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+        "/tmp/fdns",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_bitwise_parity(report_arg, "kept /proc descriptor");
+    assert_eq!(stdout(&output), expected, "{}", stderr(&output));
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
@@ -75217,58 +75301,65 @@ fn run_kvm_a_nested_pid_namespace_names_its_own_pids_as_on_ptrace() {
 }
 
 /// A nested PID namespace's init that exits while a live process is left in
-/// its namespace ends the namespace: Linux kills that process
-/// (`zap_pid_namespace`) at a moment the host chooses, which Hermit cannot
-/// order, so a strict verified run stops on a determinism loss that names the
-/// init and the live process (https://github.com/rrnewton/hermit/issues/4155),
-/// refused with exit 122 and the determinism-loss class line
-/// (https://github.com/rrnewton/hermit/issues/5459; before, 125 and
-/// `class=cli-error`).
+/// its namespace ends the namespace: Linux kills that process before the
+/// init's exit completes (kernel/pid_namespace.c zap_pid_ns_processes, from
+/// the init's exit_notify in kernel/exit.c), and Detcore orders that kill at
+/// a committed turn (https://github.com/rrnewton/hermit/issues/3994; before,
+/// a determinism loss naming the init and the live process,
+/// https://github.com/rrnewton/hermit/issues/4155, which refused the run with
+/// exit 122). The guest's output is what it prints natively, as root in new
+/// user and PID namespaces with a procfs of their own, and on ptrace at L2.
 #[test]
-fn a_nested_namespace_init_exiting_beside_a_live_process_is_a_named_determinism_loss() {
+fn a_nested_namespace_init_exiting_beside_a_live_process_ends_its_namespace_as_on_linux() {
     let guest = pid_namespace_nested_guest().to_str().unwrap().to_owned();
-    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let (status, log) = run_with_deadline(
-        hermit_command(&[
-            "--log=info",
-            "run",
-            "--strict",
-            "--verify",
-            "--verify-strict",
-            "--timeout",
-            "60",
+    let expected = "init_dies child=2\ninit exit=0\n";
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--pid",
+            "--fork",
+            "--mount-proc",
             "--",
-            guest.as_str(),
-            "init_dies",
-        ]),
-        directory.path(),
-        Duration::from_secs(180),
-        false,
-    );
-    assert_eq!(
-        status.and_then(|status| status.code()),
-        Some(HERMIT_POLICY_REFUSAL_EXIT),
-        "{log}"
-    );
-    assert!(
-        log.contains("determinism loss recorded: PID namespace init")
-            && log.contains("exited while its namespace still held live processes"),
-        "{log}"
-    );
-    assert!(
-        log.lines()
-            .any(|line| line == DETERMINISM_LOSS_REFUSAL_LINE),
-        "{log}"
-    );
+        ])
+        .arg(&guest)
+        .arg("init_dies")
+        .output()
+        .expect("run pid_namespace_nested init_dies natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), expected, "natively");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--timeout",
+        "60",
+        "--",
+        guest.as_str(),
+        "init_dies",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_bitwise_parity(report_arg, "init_dies");
+    assert_eq!(stdout(&output), expected, "{}", stderr(&output));
 }
 
-/// Runs `pid_namespace_nested <mode>` under ptrace with `--strict` and the
+/// Runs `determinism_loss_then <mode>` under ptrace with `--strict` and the
 /// extra run options, and returns its status, stdout and stderr.
-fn run_pid_namespace_nested(
+fn run_determinism_loss_then(
     mode: &str,
     extra: &[&str],
 ) -> (Option<std::process::ExitStatus>, String, String) {
-    let guest = pid_namespace_nested_guest().to_str().unwrap().to_owned();
+    let guest = determinism_loss_then_guest().to_str().unwrap().to_owned();
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let mut args = vec!["run", "--strict"];
     args.extend_from_slice(extra);
@@ -75284,37 +75375,44 @@ fn run_pid_namespace_nested(
     (status, stdout, log)
 }
 
-/// The determinism-loss line `init_dies` names: the namespace init and the
-/// process it left.
-fn names_the_namespace_init_loss(stderr: &str) -> bool {
-    stderr.lines().any(|line| {
-        line.starts_with("determinism loss recorded: PID namespace init")
-            && line.contains("exited while its namespace still held live processes")
-    })
+/// The determinism-loss line tests/c/determinism_loss_then.c's run records.
+const OVERWRITTEN_PATH_LOSS_LINE: &str = "determinism loss recorded: procfs inode numbers: the \
+                                          call's result overwrote the guest's path";
+
+/// Whether `stderr` has [`OVERWRITTEN_PATH_LOSS_LINE`].
+fn names_the_overwritten_path_loss(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .any(|line| line == OVERWRITTEN_PATH_LOSS_LINE)
 }
 
-/// A plain `--strict` run, which claims determinism, of a namespace init that
-/// exits beside a live process runs to completion with the guest's output and
-/// is then refused: exit 122, the loss line naming the init, and the
+/// A plain `--strict` run, which claims determinism, of a guest that records
+/// a determinism loss runs to completion with the guest's output, which is
+/// Linux's, and is then refused: exit 122, the loss line, and the
 /// determinism-loss class line after it. Before
-/// https://github.com/rrnewton/hermit/issues/5459 it exited 0 and said nothing.
+/// https://github.com/rrnewton/hermit/issues/5459 it exited 0 and said
+/// nothing. (The guest was a namespace init exiting beside a live process
+/// until Detcore ordered that exit; tests/c/determinism_loss_then.c records a
+/// loss Detcore still has.)
 #[test]
 fn a_plain_strict_run_that_records_a_determinism_loss_is_refused_by_name() {
-    let (status, stdout, log) = run_pid_namespace_nested("init_dies", &["--timeout", "60"]);
+    let native = Command::new(determinism_loss_then_guest())
+        .arg("exit")
+        .output()
+        .expect("run determinism_loss_then natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), "stat=0 regular=1\n", "natively");
+    let (status, stdout, log) = run_determinism_loss_then("exit", &["--timeout", "60"]);
     assert_eq!(
         status.and_then(|status| status.code()),
         Some(HERMIT_POLICY_REFUSAL_EXIT),
         "{log}"
     );
-    assert!(stdout.starts_with("init_dies child="), "{stdout}\n{log}");
-    assert!(stdout.ends_with("init exit=0\n"), "{stdout}\n{log}");
+    assert_eq!(stdout, "stat=0 regular=1\n", "{log}");
     let loss = log
         .lines()
-        .position(|line| {
-            line.starts_with("determinism loss recorded: PID namespace init")
-                && line.contains("exited while its namespace still held live processes")
-        })
-        .unwrap_or_else(|| panic!("no loss line naming the init:\n{log}"));
+        .position(|line| line == OVERWRITTEN_PATH_LOSS_LINE)
+        .unwrap_or_else(|| panic!("no loss line:\n{log}"));
     let class = log
         .lines()
         .position(|line| line == DETERMINISM_LOSS_REFUSAL_LINE)
@@ -75362,7 +75460,7 @@ fn a_relaxed_run_keeps_its_status_and_names_its_determinism_loss() {
 /// It adds the loss line, and is not refused as a loss.
 #[test]
 fn a_timed_out_run_keeps_its_status_and_names_its_determinism_loss() {
-    let (status, _, log) = run_pid_namespace_nested("init_dies_then_spin", &["--timeout", "5"]);
+    let (status, _, log) = run_determinism_loss_then("spin", &["--timeout", "5"]);
     assert_eq!(
         status.and_then(|status| status.code()),
         Some(hermit::HERMIT_DEADLINE_EXIT),
@@ -75373,7 +75471,7 @@ fn a_timed_out_run_keeps_its_status_and_names_its_determinism_loss() {
             .any(|line| line == "HERMIT_RUN_TIMEOUT class=run-timeout"),
         "{log}"
     );
-    assert!(names_the_namespace_init_loss(&log), "{log}");
+    assert!(names_the_overwritten_path_loss(&log), "{log}");
     assert!(!log.contains(DETERMINISM_LOSS_REFUSAL_LINE), "{log}");
 }
 
@@ -75381,7 +75479,7 @@ fn a_timed_out_run_keeps_its_status_and_names_its_determinism_loss() {
 /// model keeps the deadlock's status and class line, and adds the loss line.
 #[test]
 fn a_deadlocked_run_keeps_its_status_and_names_its_determinism_loss() {
-    let (status, _, log) = run_pid_namespace_nested("init_dies_then_wait", &["--timeout", "60"]);
+    let (status, _, log) = run_determinism_loss_then("wait", &["--timeout", "60"]);
     assert_eq!(
         status.and_then(|status| status.code()),
         Some(detcore_model::HERMIT_GUEST_DEADLOCK_EXIT),
@@ -75392,7 +75490,7 @@ fn a_deadlocked_run_keeps_its_status_and_names_its_determinism_loss() {
             .any(|line| line == detcore_model::HERMIT_MODEL_DEADLOCK_LINE),
         "{log}"
     );
-    assert!(names_the_namespace_init_loss(&log), "{log}");
+    assert!(names_the_overwritten_path_loss(&log), "{log}");
     assert!(!log.contains(DETERMINISM_LOSS_REFUSAL_LINE), "{log}");
 }
 

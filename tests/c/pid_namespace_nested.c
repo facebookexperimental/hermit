@@ -68,12 +68,8 @@
  *   sched_setattr: the init sets SCHED_OTHER on its thread by the thread's
  *                 nested tid.
  *   init_dies:    the init forks a child that waits forever, and exits; Linux
- *                 kills the child (zap_pid_namespace) at a moment the host
- *                 chooses, which Hermit reports as a determinism loss.
- *   init_dies_then_spin: init_dies, then the outer process spins forever,
- *                 so only a bound such as --timeout ends the run.
- *   init_dies_then_wait: init_dies, then the outer process waits on a futex
- *                 nobody wakes: a deadlock under Hermit's model.
+ *                 kills the child (zap_pid_ns_processes) before the init's
+ *                 exit completes, which Detcore orders at a committed turn.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -419,7 +415,7 @@ static int init_main(const char *mode) {
     memset(&info, 0, sizeof info);
     waitid(P_PID, c, &info, WEXITED | WNOWAIT);
     printf("init_leaves_zombie child=%d\n", c);
-  } else if (!strncmp(mode, "init_dies", 9)) {
+  } else if (!strcmp(mode, "init_dies")) {
     pid_t c = fork();
     if (c == 0) {
       for (;;) pause();
@@ -503,13 +499,5 @@ int main(int argc, char **argv) {
   if (outer_zombie_pid > 0) waitpid(outer_zombie_pid, NULL, 0);
   printf("init exit=%d\n", WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
   fflush(stdout);
-  if (!strcmp(mode, "init_dies_then_spin")) {
-    for (volatile unsigned long n = 0;; n++) {
-    }
-  }
-  if (!strcmp(mode, "init_dies_then_wait")) {
-    static int never;
-    for (;;) syscall(SYS_futex, &never, FUTEX_WAIT, 0, NULL, NULL, 0);
-  }
   return 0;
 }
