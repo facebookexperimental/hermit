@@ -14,6 +14,7 @@
 
 use reverie::Error;
 use reverie::Guest;
+use reverie::syscalls::Addr;
 use reverie::syscalls::AddrMut;
 use reverie::syscalls::Close;
 use reverie::syscalls::Errno;
@@ -151,16 +152,21 @@ where
         .map_err(|_| refuse("filesystem-scratch"))?;
     let page = usize::try_from(mapped)
         .ok()
-        .and_then(AddrMut::<libc::statfs>::from_raw)
+        .filter(|address| *address != 0)
         .ok_or_else(|| refuse("filesystem-scratch-address"))?;
     let result: Result<u64, Error> = async {
+        // Keep the address value across this block, not a shared reference to
+        // AddrMut (which is deliberately not Sync). The typed capability is
+        // owned by this future while the injection is pending.
+        let address = AddrMut::<libc::statfs>::from_raw(page)
+            .ok_or_else(|| refuse("filesystem-scratch-address"))?;
         guest
-            .inject(Fstatfs::new().with_fd(fd).with_buf(Some(page)))
+            .inject(Fstatfs::new().with_fd(fd).with_buf(Some(address)))
             .await
             .map_err(|_| refuse("filesystem-unavailable"))?;
         let stat: libc::statfs = guest
             .memory()
-            .read_value(page)
+            .read_value(address)
             .map_err(|_| refuse("filesystem-readback"))?;
         Ok(stat.f_type as u64)
     }
@@ -168,7 +174,7 @@ where
     let cleanup = guest
         .inject(
             Munmap::new()
-                .with_addr(Some(page.cast::<libc::c_void>().into()))
+                .with_addr(Addr::<libc::c_void>::from_raw(page))
                 .with_len(len),
         )
         .await;
