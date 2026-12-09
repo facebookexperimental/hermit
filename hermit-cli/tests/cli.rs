@@ -17692,6 +17692,75 @@ fn run_ptrace_a_proc_handle_in_a_new_pid_namespace_reads_as_on_linux() {
     run_proc_handle_in_a_new_pid_namespace("--backend=ptrace");
 }
 
+/// Mount calls whose path is the caller's own descriptor link
+/// (`/proc/self/fd/N`), which Linux follows to the descriptor's file
+/// (`proc_fd_link`): crun walks up from its rootfs with
+/// `mount(NULL, "/proc/self/fd/N", NULL, MS_PRIVATE)` until a mount point
+/// takes it, and the same spelling reaches `umount2` and `pivot_root`. On KVM
+/// the Linux provider passed the name to its host thread literally, where it
+/// named the supervisor's own descriptor N: the walk's EINVALs below the
+/// mount point matched Linux by chance, and at the mount point the call
+/// failed where the guest-mount model, rightly, predicted success, a
+/// divergence refused by name (S2's podman run). The provider now resolves
+/// the task's own descriptor link (reverie-linuxemu `mount_ns`
+/// `own_descriptor_link_object`). Linux's lines on each backend, at L2. The
+/// system's `/usr/bin/python3`, as in [`run_guest_bind_of_procfs`].
+fn run_mount_calls_through_a_descriptor_link(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        mkdir -p /tmp/mp /tmp/um /tmp/nr
+        unshare -m /usr/bin/python3 -c '
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+MS_PRIVATE, MS_REC, MNT_DETACH = 1 << 18, 1 << 14, 2
+def answer(r):
+    return 0 if r == 0 else os.strerror(ctypes.get_errno())
+def link(fd):
+    return b"/proc/self/fd/%d" % fd
+def opath(name):
+    return os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+print("private /:", answer(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None)))
+for d in (b"/tmp/mp", b"/tmp/um", b"/tmp/nr"):
+    print(d.decode(), "tmpfs:", answer(libc.mount(b"none", d, b"tmpfs", 0, None)))
+os.mkdir("/tmp/mp/sub")
+for name in ("/tmp/mp/sub", "/tmp/mp"):
+    fd = opath(name)
+    print("mount private", name, "through its link:", answer(libc.mount(None, link(fd), None, MS_PRIVATE, None)))
+    os.close(fd)
+fd = opath("/tmp/um")
+print("umount2 /tmp/um through its link:", answer(libc.umount2(link(fd), MNT_DETACH)))
+os.close(fd)
+print("/tmp/um still a mount:", os.path.ismount("/tmp/um"))
+fd = opath("/tmp/nr")
+print("pivot_root /tmp/nr through its link:", answer(libc.syscall(155, link(fd), link(fd))))
+print("root is the new tmpfs:", sorted(os.listdir("/")) == [])
+'
+        echo "rc=$?"
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        "private /: 0\n/tmp/mp tmpfs: 0\n/tmp/um tmpfs: 0\n/tmp/nr tmpfs: 0\n\
+         mount private /tmp/mp/sub through its link: Invalid argument\n\
+         mount private /tmp/mp through its link: 0\n\
+         umount2 /tmp/um through its link: 0\n/tmp/um still a mount: False\n\
+         pivot_root /tmp/nr through its link: 0\nroot is the new tmpfs: True\nrc=0\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_mount_calls_through_a_descriptor_link_reach_its_file() {
+    if kvm_unavailable("run_kvm_mount_calls_through_a_descriptor_link_reach_its_file") {
+        return;
+    }
+    run_mount_calls_through_a_descriptor_link("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_mount_calls_through_a_descriptor_link_reach_its_file() {
+    run_mount_calls_through_a_descriptor_link("--backend=ptrace");
+}
+
 /// A bind of a procfs instance the guest mounted (`mount -t proc proc DIR`,
 /// then `mount --bind DIR DIR2`) on KVM is refused by name: the mount model
 /// identifies an operand on the run's own procfs only, and the new instance
