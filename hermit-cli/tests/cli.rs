@@ -52904,6 +52904,210 @@ fn ptrace_keep_logs_retains_only_the_golden_log_after_a_match() {
     );
 }
 
+/// The PID-namespace init deepest below `root` among its descendants: the
+/// process that runs Hermit's container closure, the tracer. `NSpid` lists a
+/// process's PID in every namespace from this test's inward, so a namespace
+/// init's ends in 1, and the deepest has the most entries.
+fn deepest_namespace_init_below(root: i32) -> Option<i32> {
+    let children_of = |pid: i32| -> Vec<i32> {
+        fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|child| {
+                fs::read_to_string(format!("/proc/{child}/stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        stat.rsplit_once(')')?
+                            .1
+                            .split_whitespace()
+                            .nth(1)?
+                            .parse::<i32>()
+                            .ok()
+                    })
+                    == Some(pid)
+            })
+            .collect()
+    };
+    let mut found = Vec::new();
+    let mut frontier = children_of(root);
+    while let Some(next) = frontier.pop() {
+        found.push(next);
+        frontier.extend(children_of(next));
+    }
+    found
+        .into_iter()
+        .filter_map(|pid| {
+            let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            let pids: Vec<String> = status
+                .lines()
+                .find_map(|line| line.strip_prefix("NSpid:"))?
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            (pids.len() >= 2 && pids.last().map(String::as_str) == Some("1"))
+                .then_some((pids.len(), pid))
+        })
+        .max()
+        .map(|(_, pid)| pid)
+}
+
+/// A Hermit process killed by a signal is Hermit's own failure, reported by
+/// name (`HERMIT_INTERNAL_FAILURE class=container-child-exit`, exit 125), and
+/// a guest killed by a signal ends Hermit by the same signal, as it ends the
+/// guest's process natively (a shell reports 128 plus its number for either),
+/// with no failure of Hermit's (delta review 2, seat cl F1). Three deaths
+/// of the process that runs Hermit's container closure, the tracer: a memory
+/// fault and an abort (`inject_test_fault`), and a SIGKILL from outside, as
+/// the kernel's OOM killer sends it, while the hook holds the tracer. glibc's
+/// `abort` in a PID namespace's init ends it by the trap it raises once the
+/// kernel discards its SIGABRT, so for that one the class, not the signal, is
+/// asserted. Where the container's first process was PID 1 of a PID namespace
+/// of its own, it could not end itself by the tracer's signal and relayed each
+/// of these deaths as exit 128 + N, which reads as the guest's signal death
+/// ("not a hermit failure").
+#[test]
+fn a_hermit_process_killed_by_a_signal_is_hermits_failure_and_a_guests_is_relayed() {
+    use std::os::unix::process::ExitStatusExt;
+    let _guard = hermit_run_guard();
+    for (fault, signal) in [("segv", Some("SIGSEGV")), ("abort", None)] {
+        let output = hermit_test::hermit_output(
+            "hermit run",
+            hermit_command(&["run", "--strict", "--", "/bin/true"])
+                .env("HERMIT_TEST_CONTAINER_CHILD_FAULT", fault),
+        );
+        let stderr = stderr(&output);
+        // EXIT-CLASS: hermit
+        assert_eq!(output.status.code(), Some(125), "{fault}: {stderr}");
+        assert!(
+            stderr.contains("HERMIT_INTERNAL_FAILURE class=container-child-exit"),
+            "{fault}: {stderr}"
+        );
+        assert!(stderr.contains("Signaled("), "{fault}: {stderr}");
+        if let Some(signal) = signal {
+            assert!(stderr.contains(signal), "{fault}: {stderr}");
+        }
+        assert!(
+            !stderr.contains("not a hermit failure"),
+            "{fault}: {stderr}"
+        );
+    }
+
+    // SIGKILL from outside, while the hook holds the tracer.
+    let mut child = hermit_command(&["run", "--strict", "--", "/bin/true"])
+        .env("HERMIT_TEST_CONTAINER_CHILD_FAULT", "block")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .expect("failed to spawn the blocked run");
+    let mut lines = BufReader::new(child.stderr.take().expect("piped stderr"));
+    let mut seen = String::new();
+    loop {
+        let mut line = String::new();
+        let read = lines.read_line(&mut line).expect("read hermit's stderr");
+        assert_ne!(read, 0, "hermit ended before its tracer blocked: {seen}");
+        seen.push_str(&line);
+        if line.contains("test fault: container child blocked at site") {
+            break;
+        }
+    }
+    let tracer = deepest_namespace_init_below(child.id() as i32)
+        .unwrap_or_else(|| panic!("no PID namespace init below hermit: {seen}"));
+    // SAFETY: `kill` on a process of this test's own run, found just above.
+    assert_eq!(unsafe { libc::kill(tracer, libc::SIGKILL) }, 0);
+    let mut rest = String::new();
+    lines
+        .read_to_string(&mut rest)
+        .expect("read hermit's stderr");
+    let status = child.wait().expect("wait for hermit");
+    let killed = seen + &rest;
+    // EXIT-CLASS: hermit
+    assert_eq!(status.code(), Some(125), "{killed}");
+    assert!(
+        killed.contains("HERMIT_INTERNAL_FAILURE class=container-child-exit"),
+        "{killed}"
+    );
+    assert!(killed.contains("Signaled(SIGKILL"), "{killed}");
+    assert!(!killed.contains("not a hermit failure"), "{killed}");
+
+    // The guest's own death by a signal: Hermit ends by the same signal, as the
+    // guest's process does natively (a shell reports 128 + N for either).
+    let native = Command::new("/bin/sh")
+        .args(["-c", "kill -SEGV $$"])
+        .output()
+        .expect("run the native leg");
+    assert_eq!(
+        native.status.signal(),
+        Some(libc::SIGSEGV),
+        "native: {native:?}"
+    );
+    let guest = hermit(&["run", "--strict", "--", "/bin/sh", "-c", "kill -SEGV $$"]);
+    // EXIT-CLASS: guest
+    assert_eq!(
+        guest.status.signal(),
+        Some(libc::SIGSEGV),
+        "{:?}: {}",
+        guest.status,
+        stderr(&guest)
+    );
+    assert!(
+        !stderr(&guest).contains("HERMIT_INTERNAL_FAILURE"),
+        "{}",
+        stderr(&guest)
+    );
+}
+
+/// The guest's PID namespace is one level below the host's, as in a rootless
+/// container: a guest that nests `clone(CLONE_NEWPID)` until Linux refuses
+/// (ENOSPC past `MAX_PID_NS_LEVEL`, 32) makes as many levels under Hermit as
+/// natively in `unshare -Urmuipnf` (31, from level 1), which LTP's pidns32
+/// needs. Before, the container's first process had a PID namespace of its own
+/// above the guest's, and the guest made one fewer (30), so pidns32 failed with
+/// ENOSPC (delta review 2).
+#[test]
+fn a_guests_pid_namespaces_nest_as_deep_as_in_a_rootless_container() {
+    let _guard = hermit_run_guard();
+    let guest = r#"
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+depth = 0
+while True:
+    pid = libc.syscall(56, 0x20000000 | 17, 0, 0, 0, 0)
+    if pid < 0:
+        print(depth, ctypes.get_errno(), flush=True)
+        os._exit(0)
+    if pid > 0:
+        os.waitpid(pid, 0)
+        os._exit(0)
+    depth += 1
+"#;
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--uts",
+            "--ipc",
+            "--pid",
+            "--net",
+            "--fork",
+            "--",
+            "/usr/bin/python3",
+            "-c",
+            guest,
+        ])
+        .output()
+        .expect("run the native leg");
+    let expected = format!("31 {}\n", libc::ENOSPC);
+    assert_eq!(stdout(&native), expected, "native: {native:?}");
+    let output = hermit(&["run", "--strict", "--", "/usr/bin/python3", "-c", guest]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), expected, "{}", stderr(&output));
+}
+
 /// A container child that exits with a status IT DID NOT CHOOSE must be
 /// distinguishable from an ordinary CLI error, and neither may be confused with
 /// the guest's own exit.
@@ -54772,28 +54976,38 @@ fn sigint_instakill_reports_a_signal_death_not_a_policy_refusal() {
         .expect("failed to spawn the sigint-instakill run");
     let stdin = child.stdin.take().expect("piped stdin");
 
-    // hermit -> container init -> guest. Poll: the two forks and the guest's
-    // exec must all have happened before there is a guest to signal. Between
-    // the fork and the exec the grandchild still runs Hermit's image, with comm
-    // "hermit"; signalling it then would test a pre-exec Hermit process, not
-    // the guest.
+    // hermit -> the container's first process -> its keeper -> the container's
+    // init -> guest, where the container nests its user namespace
+    // (`reverie::process::Container::lock_mounts`); before that layout the
+    // guest was hermit's grandchild (hermit -> container init -> guest). The
+    // walk takes the guest at whatever depth it is. Poll: the forks and the
+    // guest's exec must all have happened before there is a guest to signal.
+    // Between the fork and the exec the guest's process still runs Hermit's
+    // image, with comm "hermit"; signalling it then would test a pre-exec
+    // Hermit process, not the guest.
     let comm_of = |pid: i32| {
         std::fs::read_to_string(format!("/proc/{pid}/comm"))
             .unwrap_or_default()
             .trim()
             .to_string()
     };
+    let descendants_of = |pid: i32| {
+        let mut found = Vec::new();
+        let mut frontier = children_of(pid);
+        while let Some(next) = frontier.pop() {
+            found.push(next);
+            frontier.extend(children_of(next));
+        }
+        found
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut last_seen = None;
     let guest = loop {
-        let grandchildren: Vec<i32> = children_of(child.id() as i32)
-            .into_iter()
-            .flat_map(children_of)
-            .collect();
-        if let Some(&pid) = grandchildren.iter().find(|&&pid| comm_of(pid) == "cat") {
+        let descendants = descendants_of(child.id() as i32);
+        if let Some(&pid) = descendants.iter().find(|&&pid| comm_of(pid) == "cat") {
             break Some(pid);
         }
-        if let Some(&pid) = grandchildren.first() {
+        if let Some(&pid) = descendants.last() {
             last_seen = Some((pid, comm_of(pid)));
         }
         if std::time::Instant::now() >= deadline {
@@ -54804,7 +55018,7 @@ fn sigint_instakill_reports_a_signal_death_not_a_policy_refusal() {
     let guest = guest.unwrap_or_else(|| match last_seen {
         None => panic!("the guest never appeared under the container within 30s"),
         Some((pid, comm)) => panic!(
-            "walked to the wrong process: no grandchild became cat within 30s; last seen pid {pid} comm {comm:?}"
+            "walked to the wrong process: no descendant became cat within 30s; last seen pid {pid} comm {comm:?}"
         ),
     });
 
