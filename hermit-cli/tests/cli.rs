@@ -81902,6 +81902,139 @@ fn a_pty_read_beside_its_writer_returns_its_bytes() {
     }
 }
 
+static PTY_READ_VMIN_VTIME_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static PTY_INPUT_PROCESSING_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// A blocking read of a pseudo-terminal in non-canonical mode follows VMIN and
+/// VTIME as Linux's does (`n_tty_read`, drivers/tty/n_tty.c), natively and at
+/// L2 on ptrace, while a child writes the other end (tests/c/pty_read_vmin_vtime.c):
+/// - VMIN 4, VTIME 0: the read waits for 4 bytes, arriving 2 and 2;
+/// - VMIN 0, VTIME 2: its 200 ms timer from the read's start ends it with
+///   nothing, before the child writes at 1 s;
+/// - VMIN 4, VTIME 10: the second pair arrives inside the inter-byte timer;
+/// - VMIN 4, VTIME 2: the 200 ms inter-byte timer after the first pair ends
+///   the read with 2 bytes, not earlier;
+/// - VMIN 0, VTIME 0: nothing written, the read returns 0 at once;
+/// - canonical mode: the read waits for the line;
+/// - the master, whose own settings are VMIN 1 and VTIME 0 whatever the
+///   slave's: it waits for the slave's bytes past the slave's VTIME.
+///
+/// Before the fix, Detcore polled every terminal read as a pipe's, so the
+/// first three returned as soon as one byte was there, the VMIN 0 read waited
+/// for the child's bytes instead of its timer, and the inter-byte read
+/// returned before its timer. Timers run on virtual time.
+#[test]
+fn a_pty_read_follows_vmin_and_vtime_as_on_linux() {
+    let guest = PTY_READ_VMIN_VTIME_GUEST.get_or_init(|| compile_c_guest("pty_read_vmin_vtime"));
+    for (mode, expected) in [
+        ("vmin", "vmin read 4 abcd\n"),
+        ("vtime", "vtime read 0 after the timer\n"),
+        ("inter", "inter read 4 abcd\n"),
+        ("inter-expire", "inter-expire read 2 ab after the timer\n"),
+        ("none", "none read 0\n"),
+        ("canon", "canon read 5\n"),
+        ("master", "master read 2 xy\n"),
+    ] {
+        let native = Command::new(guest)
+            .arg(mode)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the pty VMIN/VTIME guest natively");
+        assert!(native.status.success(), "native {mode}: {native:?}");
+        assert_eq!(stdout(&native), expected, "native {mode}");
+        assert_eq!(
+            guest_transcript_at_l2("ptrace", guest, &[mode]),
+            expected,
+            "ptrace {mode}"
+        );
+    }
+}
+
+/// Input written to a pseudo-terminal master that the slave's line
+/// discipline acts on through its kernel worker, at a moment the host
+/// decides, is refused by name; input it only queues is served, at L2
+/// (tests/c/pty_input_processing.c). Natively: with ECHO the bytes come back
+/// on the master; with ISIG, ^C sends SIGINT to the slave's foreground
+/// process group; with IXON, ^S stops the slave's output and ^Q restarts it
+/// (`echo_char`, `isig`, `stop_tty` and `start_tty`, n_tty.c). Under Hermit
+/// each of those writes ends the run with the policy's exit and its reason.
+/// Bytes with no special character for the slave's settings are read as
+/// written, and two writes before one read give the read both: Detcore
+/// collects what the worker has not processed yet in the read's turn. Linux
+/// can give that read only the first byte, when the worker has processed one
+/// write and not the other, so the native run of that mode is checked for
+/// its first byte alone.
+#[test]
+fn pty_input_the_slave_acts_on_is_refused_by_name() {
+    let guest = PTY_INPUT_PROCESSING_GUEST.get_or_init(|| compile_c_guest("pty_input_processing"));
+    let native = |mode: &str| {
+        let output = Command::new(guest)
+            .arg(mode)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the pty input guest natively");
+        assert!(output.status.success(), "native {mode}: {output:?}");
+        stdout(&output)
+    };
+    for (mode, native_line, reason) in [
+        (
+            "echo",
+            "echo read hi\n",
+            "the slave has ECHO, so its line discipline's worker echoes the bytes",
+        ),
+        (
+            "isig",
+            "isig child got SIGINT\n",
+            "the slave has ISIG, and the bytes hold its INTR, QUIT or SUSP character",
+        ),
+        (
+            "ixon",
+            "ixon stopped EAGAIN restarted 1\n",
+            "the slave has IXON, and the bytes hold its START or STOP character",
+        ),
+    ] {
+        assert_eq!(native(mode), native_line, "native {mode}");
+        let args = [
+            "run",
+            "--strict",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--base-env=minimal",
+            "--",
+            guest.to_str().expect("guest path is UTF-8"),
+            mode,
+        ];
+        let output = hermit(&args);
+        let stderr = stderr(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{mode}: {stderr}"
+        );
+        assert!(
+            stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal")
+                && stderr.contains(&format!(
+                    "write: a write to a pseudo-terminal master: {reason}"
+                )),
+            "{mode}: {stderr}"
+        );
+    }
+    assert_eq!(native("plain"), "plain read abc\n", "native plain");
+    assert_eq!(
+        guest_transcript_at_l2("ptrace", guest, &["plain"]),
+        "plain read abc\n",
+        "ptrace plain"
+    );
+    assert!(
+        native("two-writes").starts_with("two-writes read a"),
+        "native two-writes"
+    );
+    assert_eq!(
+        guest_transcript_at_l2("ptrace", guest, &["two-writes"]),
+        "two-writes read ab\n",
+        "ptrace two-writes"
+    );
+}
+
 /// A thread's blocking read of a FIFO its process opened `O_RDWR` returns the
 /// four bytes another thread writes 100 ms later, natively and under
 /// `hermit run --strict` (https://github.com/facebookexperimental/hermit/issues/585).

@@ -13473,7 +13473,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 Ok(self.record_or_replay(guest, call).await?)
             }
 
-            FdType::Socket | FdType::Pipe | FdType::Tty => {
+            // A terminal follows its line discipline (VMIN, VTIME and the
+            // input the worker has not processed yet: `syscalls::pty_io`).
+            FdType::Tty => self.execute_tty_read(guest, call).await,
+            FdType::Socket | FdType::Pipe => {
                 trace!(
                     "Possibly blocking read call on {:?} fd {}",
                     fd_type,
@@ -14812,6 +14815,20 @@ impl<T: RecordOrReplay> Detcore<T> {
                 detfd.stat().map(|x| x.raw_inode()),
             )
         })?;
+        // Input a pseudo-terminal's slave would act on through its worker
+        // (echo, a signal, flow control): refused by name (`syscalls::pty_io`).
+        if fd_type == FdType::Tty
+            && let Some(refusal) = self
+                .pty_input_refusal(
+                    guest,
+                    Sysno::write,
+                    call.fd(),
+                    &[(call.buf().map_or(0, |buf| buf.as_raw()), call.len())],
+                )
+                .await
+        {
+            return refusal;
+        }
         // It doesn't matter much where the linearization point for this mtime bump falls:
         if guest.config().virtualize_metadata {
             let r =
@@ -15096,6 +15113,20 @@ impl<T: RecordOrReplay> Detcore<T> {
                 detfd.stat().map(|x| x.raw_inode()),
             )
         })?;
+        // As for `write` (`syscalls::pty_io`).
+        if fd_type == FdType::Tty {
+            let segments = Self::read_iov_segments(
+                guest,
+                call.iov().map(|iov| iov.as_raw()).unwrap_or(0),
+                call.len(),
+            )?;
+            if let Some(refusal) = self
+                .pty_input_refusal(guest, Sysno::writev, call.fd(), &segments)
+                .await
+            {
+                return refusal;
+            }
+        }
 
         if let Some(resource) = resource {
             let request = guest.thread_state().mk_request(resource, Permission::W);
@@ -15577,6 +15608,13 @@ impl<T: RecordOrReplay> Detcore<T> {
             crate::syscalls::timerfd::publish_expired(guest).await;
             let result = self.execute_nonblockable_fd_syscall(guest, call).await;
             crate::syscalls::timerfd::finish_readv(guest, call.fd(), call.iov(), call.len(), result)
+        } else if physically_nonblocking
+            && fd_type == FdType::Tty
+            && let Some(refusal) = self.pty_readv_refusal(guest, Sysno::readv, call.fd()).await
+        {
+            // A non-canonical terminal read is served in parts for `read`
+            // alone (`syscalls::pty_io`).
+            refusal
         } else if physically_nonblocking
             && matches!(
                 fd_type,
