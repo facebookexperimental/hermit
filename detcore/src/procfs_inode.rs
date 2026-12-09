@@ -630,6 +630,24 @@ pub(crate) fn procfs_mounts(
     procfs_mounts_at(Path::new(&format!("/proc/{tid}")), device, reread)
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-procfs-fd): the run's procfs instance
+// through the tool's own mount table.
+/// The procfs mounts on `device` in the tool's own mount table
+/// ([`procfs_mounts`] for the tool's task): where `device` is the run's
+/// procfs instance ([`run_procfs_device`]), the tool's `/proc`, a file on it
+/// is named there even when the guest task that reached it has moved to a
+/// mount namespace that no longer lists the instance (a descriptor kept
+/// across `setns` or a pivot, as crun's exec keeps one to `/proc`). Only
+/// where the tool runs in its own process; elsewhere `/proc/self` is the
+/// guest's.
+pub(crate) fn tool_procfs_mounts(
+    device: u64,
+    reread: bool,
+) -> io::Result<Option<Arc<[ProcfsMount]>>> {
+    procfs_mounts_at(Path::new("/proc/self"), device, reread)
+}
+
 /// How many changes to the guests' mount tables this process has seen
 /// ([`note_mount_change`]), part of the key of the procfs mount cache.
 static MOUNT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1158,25 +1176,46 @@ pub(crate) fn path_within(
     reread: impl FnOnce() -> io::Result<Option<Arc<[ProcfsMount]>>>,
     mount_root: impl Fn(&Path) -> io::Result<Option<u64>>,
 ) -> Result<PathBuf, String> {
-    if let Ok(within) = within_table(mounts, mount_id, canonical, &mount_root) {
+    path_within_table(
+        "the guest's mount table",
+        mounts,
+        mount_id,
+        canonical,
+        reread,
+        mount_root,
+    )
+}
+
+/// [`path_within`] in the mount table `table` names (as "the guest's mount
+/// table"), which `mounts` and `reread` read, for its reasons.
+pub(crate) fn path_within_table(
+    table: &str,
+    mounts: &[ProcfsMount],
+    mount_id: u64,
+    canonical: &Path,
+    reread: impl FnOnce() -> io::Result<Option<Arc<[ProcfsMount]>>>,
+    mount_root: impl Fn(&Path) -> io::Result<Option<u64>>,
+) -> Result<PathBuf, String> {
+    if let Ok(within) = within_table(table, mounts, mount_id, canonical, &mount_root) {
         return Ok(within);
     }
     match reread() {
-        Ok(Some(mounts)) => within_table(&mounts, mount_id, canonical, &mount_root),
+        Ok(Some(mounts)) => within_table(table, &mounts, mount_id, canonical, &mount_root),
         Ok(None) => Err(format!(
-            "{} was reached through mount {mount_id}, and the guest's mount table, read again, lists no procfs mount of its device",
+            "{} was reached through mount {mount_id}, and {table}, read again, lists no procfs mount of its device",
             canonical.display()
         )),
         Err(error) => Err(format!(
-            "{} was reached through mount {mount_id}, and the guest's mount table cannot be read again: {}",
+            "{} was reached through mount {mount_id}, and {table} cannot be read again: {}",
             canonical.display(),
             describe_io_error(&error)
         )),
     }
 }
 
-/// [`path_within`] with the mounts of one table.
+/// [`path_within_table`] with the mounts of one table.
 fn within_table(
+    table: &str,
     mounts: &[ProcfsMount],
     mount_id: u64,
     canonical: &Path,
@@ -1189,28 +1228,26 @@ fn within_table(
     let mount = mounts
         .iter()
         .find(|mount| mount.id == mount_id)
-        .ok_or_else(|| {
-            format!("{reached}, which the guest's mount table does not list as a procfs mount")
-        })?;
+        .ok_or_else(|| format!("{reached}, which {table} does not list as a procfs mount"))?;
     let point = mount.mount_point.display();
-    let rest = canonical.strip_prefix(&mount.mount_point).map_err(|_| {
-        format!("{reached}, which the guest's mount table lists at {point}, not above it")
-    })?;
+    let rest = canonical
+        .strip_prefix(&mount.mount_point)
+        .map_err(|_| format!("{reached}, which {table} lists at {point}, not above it"))?;
     match mount_root(&mount.mount_point) {
         Ok(Some(found)) if found == mount_id => {}
         Ok(Some(found)) => {
             return Err(format!(
-                "{reached}, and {point}, where the guest's mount table lists it, is the root of mount {found}"
+                "{reached}, and {point}, where {table} lists it, is the root of mount {found}"
             ));
         }
         Ok(None) => {
             return Err(format!(
-                "{reached}, and {point}, where the guest's mount table lists it, is the root of no mount"
+                "{reached}, and {point}, where {table} lists it, is the root of no mount"
             ));
         }
         Err(error) => {
             return Err(format!(
-                "{reached}, and cannot tell whether {point}, where the guest's mount table lists it, holds it: {}",
+                "{reached}, and cannot tell whether {point}, where {table} lists it, holds it: {}",
                 describe_io_error(&error)
             ));
         }
@@ -2532,6 +2569,43 @@ mod tests {
         assert_eq!(
             path_within(&remembered, 30, stat, || Err(io::Error::other("gone")), found),
             Err("/a/proc/moved/proc/1/stat was reached through mount 30, and the guest's mount table cannot be read again: gone".into())
+        );
+        // The tool's table, for the run's own instance, names the entry the
+        // same way, and its reasons name the table they read.
+        assert_eq!(
+            path_within_table(
+                "the tool's mount table",
+                &remembered,
+                30,
+                stat,
+                || Ok(Some(moved.clone())),
+                found
+            ),
+            named
+        );
+        assert_eq!(
+            path_within_table(
+                "the tool's mount table",
+                &remembered,
+                30,
+                stat,
+                || Ok(None),
+                found
+            ),
+            Err("/a/proc/moved/proc/1/stat was reached through mount 30, and the tool's mount table, read again, lists no procfs mount of its device".into())
+        );
+        assert_eq!(
+            path_within_table(
+                "the tool's mount table",
+                &remembered,
+                30,
+                stat,
+                || Ok(Some(remembered.clone())),
+                found
+            ),
+            Err(format!(
+                "{reached}, where the tool's mount table lists it, is the root of no mount"
+            ))
         );
     }
 

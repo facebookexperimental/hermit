@@ -15630,6 +15630,17 @@ impl<T: RecordOrReplay> Detcore<T> {
             // inherited from Hermit's own `/proc`, or received through
             // SCM_RIGHTS. It has no path within the guest's procfs, so it goes
             // unnamed. Its filesystem type tells.
+            // A file of the run's own procfs instance, which the guest
+            // reached through a descriptor it kept from a namespace that
+            // listed it (crun's exec keeps one to `/proc` across its
+            // setns): named in the tool's mount table, where that instance
+            // is `/proc` (`procfs_inode::tool_procfs_mounts`).
+            Ok(None)
+                if Some(stat.dev) == procfs_inode::run_procfs_device()
+                    && !guest.config().backend.tool_shares_guest_descriptor_table =>
+            {
+                return Self::name_run_procfs_entry(guest, stat, target).await;
+            }
             Ok(None) => {
                 let on_procfs = Self::with_object_link(guest, target, |link| {
                     procfs_inode::is_on_procfs(link, stat.dev, stat.inode)
@@ -15686,6 +15697,69 @@ impl<T: RecordOrReplay> Detcore<T> {
             // table, read again, does not list at a mount point where Detcore
             // finds the mount: one outside the guest's root, or one whose
             // mount point reads in another frame than the file's path.
+            Err(reason) => {
+                Self::record_procfs_loss(guest, reason).await;
+                ProcfsEntry::Unnamed
+            }
+        }
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-procfs-fd): a file of the run's
+    // procfs instance outside the guest's mount table.
+    /// [`Self::name_procfs_entry`] for a file of the run's own procfs
+    /// instance that the guest's mount table no longer lists: the file is
+    /// named in the tool's mount table, where the instance is `/proc`. Its
+    /// canonical path and mount come from the same magic link as for any
+    /// procfs file, read by the tool from its own root, and the instance
+    /// numbers its tasks as the run's `/proc` does. An entry Detcore still
+    /// cannot place is a determinism loss, named.
+    async fn name_run_procfs_entry<G: Guest<Self>>(
+        guest: &mut G,
+        stat: &DetStat,
+        target: StatTarget<'_>,
+    ) -> ProcfsEntry {
+        let mounts = match procfs_inode::tool_procfs_mounts(stat.dev, false) {
+            Ok(Some(mounts)) => mounts,
+            Ok(None) => {
+                Self::record_procfs_loss(
+                    guest,
+                    "a procfs file of the run's own instance, which the tool's mount table does not list either"
+                        .into(),
+                )
+                .await;
+                return ProcfsEntry::Unnamed;
+            }
+            Err(error) => {
+                Self::record_procfs_loss(
+                    guest,
+                    format!(
+                        "cannot read the tool's mount table: {}",
+                        crate::util::describe_io_error(&error)
+                    ),
+                )
+                .await;
+                return ProcfsEntry::Unknown;
+            }
+        };
+        let (canonical, mount_id) = match Self::procfs_canonical_path(guest, stat, target).await {
+            Ok(found) => found,
+            Err(reason) => {
+                Self::record_procfs_loss(guest, reason).await;
+                return ProcfsEntry::Unnamed;
+            }
+        };
+        let reread = || procfs_inode::tool_procfs_mounts(stat.dev, true);
+        let task = std::path::PathBuf::from("/proc/self");
+        match procfs_inode::path_within_table(
+            "the tool's mount table",
+            &mounts,
+            mount_id,
+            &canonical,
+            reread,
+            |point| procfs_inode::mount_root_in(&task, point),
+        ) {
+            Ok(within) => ProcfsEntry::At(within),
             Err(reason) => {
                 Self::record_procfs_loss(guest, reason).await;
                 ProcfsEntry::Unnamed

@@ -267,6 +267,7 @@ static OVERLAY_LAYERS_TWO_FS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SETNS_PID_NAMESPACE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SETNS_PIDFD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PID_NAMESPACE_INIT_KILL_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static PROCFS_FD_ACROSS_NAMESPACE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static FUSE_SERVE_STDIN_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static LAST_BAND_BACKGROUND_CALL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CHAOS_POLLER_BESIDE_SLEEPERS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -13074,13 +13075,12 @@ fn namespace_only_mounts_no_placeholder_directory() {
 /// descriptor's own link (`chroot("/proc/self/fd/<it>")`, which follows the
 /// link) gets the directory as its root (`/self`, `/0` there). On ptrace as
 /// natively, as root in new user, mount and PID namespaces with a procfs of
-/// its own. Relaxation: not under `--verify`, which refuses the run, because
-/// Detcore names no procfs inode for a process whose root is not the
-/// container's (a determinism loss). The plain `--strict` run claims
-/// determinism, so it is refused for that loss too (exit 122, "procfs inode
-/// numbers: a procfs file outside the guest's procfs mounts",
-/// https://github.com/rrnewton/hermit/issues/5459), after the guest's output,
-/// which is still checked. KVM is named as not checked: its
+/// its own. On ptrace at L2: the files the chrooted child reaches through
+/// what it kept are on the run's procfs instance, which its mount table no
+/// longer lists, and Detcore names them in the tool's mount table, where
+/// that instance is `/proc` (before, an unnamed inode, a determinism loss
+/// that refused the run with exit 122, "procfs inode numbers: a procfs file
+/// outside the guest's procfs mounts"). KVM is named as not checked: its
 /// executor refuses `chroot` (ENOSYS).
 #[test]
 fn kept_procfs_directories_are_served_after_a_chroot() {
@@ -13108,6 +13108,9 @@ fn kept_procfs_directories_are_served_after_a_chroot() {
         .expect("run proc-fd-directory natively");
     assert!(native.status.success(), "native: {native:?}");
     assert_eq!(stdout(&native), expected, "natively");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
     let args = [
         "--backend",
         "ptrace",
@@ -13115,16 +13118,17 @@ fn kept_procfs_directories_are_served_after_a_chroot() {
         "--strict",
         "--epoch=2026-01-01T00:00:00Z",
         "--base-env=minimal",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
         "--",
         guest.to_str().expect("guest path is UTF-8"),
         "--chroot-only",
     ];
     let output = hermit(&args);
-    assert_determinism_loss_refusal(
-        &output,
-        &args,
-        "procfs inode numbers: a procfs file outside the guest's procfs mounts",
-    );
+    assert_success(&output, &args);
+    assert_bitwise_parity(report_arg, test);
     assert_eq!(stdout(&output), expected, "ptrace");
     eprintln!("{test}: kvm: NOT CHECKED: KVM's executor refuses chroot (ENOSYS)");
 }
@@ -15861,12 +15865,12 @@ fn detcore_follows_the_target_processs_root_for_its_mount_table() {
     // A chrooted CLONE_NEWPID child, whose numbers Detcore does not map,
     // reads self/mountinfo through a kept /proc descriptor: the kernel's view
     // (its own, none), never the launch table. Natively first; then on
-    // ptrace, unverified: a chrooted task's open of a procfs file has no
-    // procfs mount below its root to name the file's inode by, which Detcore
-    // records as a determinism loss that --verify-strict refuses. The plain
-    // --strict run claims determinism, so it is refused too (exit 122,
-    // https://github.com/rrnewton/hermit/issues/5459), after the guest's
-    // output, which is still Linux's.
+    // ptrace at L2: the file is on the run's procfs instance, which the
+    // chrooted task's mount table no longer lists, and Detcore names its
+    // inode in the tool's mount table, where that instance is `/proc`
+    // (before, an unnamed inode, a determinism loss that refused the run
+    // with exit 122, "procfs inode numbers: a procfs file outside the guest's
+    // procfs mounts").
     let nested_expected = "nested pid: a chrooted CLONE_NEWPID child reading self/mountinfo \
                            through a kept /proc descriptor sees its own view (0 rows)\n";
     let native = Command::new("unshare")
@@ -15877,6 +15881,9 @@ fn detcore_follows_the_target_processs_root_for_its_mount_table() {
         .expect("run rendered-mount-table --nested-pid natively");
     assert!(native.status.success(), "native: {native:?}");
     assert_eq!(String::from_utf8_lossy(&native.stdout), nested_expected);
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
     let args = [
         "--backend",
         "ptrace",
@@ -15884,16 +15891,17 @@ fn detcore_follows_the_target_processs_root_for_its_mount_table() {
         "--strict",
         "--epoch=2026-01-01T00:00:00Z",
         "--base-env=minimal",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
         "--",
         guest.to_str().expect("guest path is UTF-8"),
         "--nested-pid",
     ];
     let output = hermit(&args);
-    assert_determinism_loss_refusal(
-        &output,
-        &args,
-        "procfs inode numbers: a procfs file outside the guest's procfs mounts",
-    );
+    assert_success(&output, &args);
+    assert_bitwise_parity(report_arg, "ptrace --nested-pid");
     assert_eq!(stdout(&output), nested_expected, "ptrace --nested-pid");
 }
 
@@ -31604,6 +31612,74 @@ fn run_ptrace_an_overlay_spanning_file_systems_without_xino_stops_by_name() {
         "{}",
         stderr(&output)
     );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-procfs-fd)
+/// tests/c/procfs_fd_across_namespace.c: a descriptor for the run's `/proc`,
+/// kept across crun's pivot into a mount namespace whose `/proc` is another
+/// procfs instance, still reaches the run's instance, which the process's
+/// mount table no longer lists: Detcore names the file in the tool's mount
+/// table, where that instance is `/proc`, and the run keeps its exactness.
+/// crun's exec keeps such a descriptor across its setns, which left 19 of
+/// podman's cp and exec system tests refused for a determinism loss
+/// ("procfs inode numbers: a procfs file outside the guest's procfs
+/// mounts"). At L2 (ptrace backend), with the native output.
+#[test]
+fn run_ptrace_a_kept_descriptor_for_the_runs_proc_is_named_after_a_pivot() {
+    let _guard = hermit_run_guard();
+    let guest = futex_c_guest(
+        &PROCFS_FD_ACROSS_NAMESPACE_GUEST,
+        "procfs_fd_across_namespace",
+    )
+    .to_str()
+    .expect("guest path should be UTF-8");
+    let name = std::path::Path::new(guest)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("guest name");
+    // `Name:` shows the command's first 15 bytes.
+    let shown: String = name.chars().take(15).collect();
+    let expected = format!(
+        "through the old /proc: Name:\t{shown}\nthrough the new /proc: Name:\t{shown}\none file: no\n"
+    );
+    let native_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "--",
+        ])
+        .arg(guest)
+        .arg(native_dir.path().join("fdns"))
+        .output()
+        .expect("run procfs_fd_across_namespace natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), expected, "natively");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+        "/tmp/fdns",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_bitwise_parity(report_arg, "kept /proc descriptor");
+    assert_eq!(stdout(&output), expected, "{}", stderr(&output));
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
