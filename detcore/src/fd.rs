@@ -75,6 +75,24 @@ pub enum FdType {
     Userfaultfd,
     /// Random-number generator device
     Rng,
+    /// A pseudo-terminal end, the master (`/dev/ptmx`) or a slave
+    /// (`/dev/pts/N`) ([`is_pty`]): Detcore makes it physically nonblocking
+    /// and polls its blocking reads and writes in turns, as a pipe's
+    /// (`Detcore::poll_pty_in_turns`), so a read waiting for another guest
+    /// task's write never holds the turn.
+    Tty,
+}
+
+/// Whether a file of mode `mode` and device number `rdev` is a pseudo-terminal
+/// end, whatever path reached it: the master multiplexer, character device
+/// 5:2 (`TTYAUX_MAJOR`, `/dev/ptmx` and devpts' own `ptmx`), or a slave,
+/// majors 136 to 143 (`UNIX98_PTY_SLAVE_MAJOR` and the
+/// `UNIX98_PTY_MAJOR_COUNT` majors from it, include/uapi/linux/major.h).
+pub(crate) fn is_pty(mode: u32, rdev: u64) -> bool {
+    mode & libc::S_IFMT == libc::S_IFCHR && {
+        let (major, minor) = (libc::major(rdev), libc::minor(rdev));
+        (major == 5 && minor == 2) || (136..=143).contains(&major)
+    }
 }
 
 /// Whether a file of mode `mode` and device number `rdev` is one of Linux's

@@ -784,7 +784,7 @@
       "disposition": "guest-fixture",
       "path": "tests/c/fifo_rdwr_read.c",
       "runner": "hermit-cli/tests/cli.rs",
-      "why": "tests/c/fifo_rdwr_read.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration test a_fifo_read_beside_its_writer_thread_returns_its_bytes compiles this guest, whose thread reads a FIFO its process opened O_RDWR while another thread writes it 100 ms later, and requires the native line \"read 4\" natively and under hermit run --strict; it is ignored until https://github.com/facebookexperimental/hermit/issues/585 is fixed."
+      "why": "tests/c/fifo_rdwr_read.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration test a_fifo_read_beside_its_writer_thread_returns_its_bytes compiles this guest, whose thread reads a FIFO its process opened O_RDWR while another thread writes it 100 ms later, and requires the native line \"read 4\" natively and under hermit run --strict (https://github.com/facebookexperimental/hermit/issues/585)."
     },
     {
       "disposition": "manifest-test",
@@ -2465,6 +2465,12 @@
       "path": "tests/c/pty_nr_count.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
       "why": "tests/c/pty_nr_count.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/pty_read_beside_writer.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/pty_read_beside_writer.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration test a_pty_read_beside_its_writer_returns_its_bytes compiles this guest, which reads a pseudo-terminal master (opened, and received through SCM_RIGHTS) while a child writes the slave 100 ms later, and requires the native line \"<mode> master read 7 bytes\" natively and under hermit run --strict. It stays a fixture because its slave name comes from the host's devpts in a plain run, so a verify comparison would depend on the host's pty numbering."
     },
     {
       "disposition": "guest-fixture",

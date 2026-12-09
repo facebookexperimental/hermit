@@ -78860,19 +78860,93 @@ fn fifo_rdwr_read_guest() -> &'static Path {
     })
 }
 
+static PTY_READ_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+fn pty_read_guest() -> &'static Path {
+    PTY_READ_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("pty-read-beside-writer");
+        fs::create_dir_all(&build_root).expect("failed to create pty-read directory");
+        let guest = build_root.join("pty_read_beside_writer");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/pty_read_beside_writer.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile pty-read guest");
+        assert!(
+            output.status.success(),
+            "pty-read guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+/// A blocking read of a pseudo-terminal master returns the bytes a child
+/// writes to the slave 100 ms later, natively and under `hermit run
+/// --strict`, both for the master its process opened and for a copy received
+/// through SCM_RIGHTS, as conmon receives crun's console master. Before the
+/// fix Hermit ran the read in the kernel, holding the turn, so the writer
+/// never ran and the run hung until a wall bound ended it (podman's
+/// 075-exec.bats "leak check"); now Detcore polls a pseudo-terminal end in
+/// turns, as a pipe. The Hermit run has a CPU-time budget for its work and a
+/// wall backstop only for a hang that burns no CPU.
+#[test]
+fn a_pty_read_beside_its_writer_returns_its_bytes() {
+    let guest = pty_read_guest();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    for mode in ["direct", "received"] {
+        let expected = format!("{mode} master read 7 bytes\n");
+        let native = Command::new(guest)
+            .arg(mode)
+            .stdin(Stdio::null())
+            .output()
+            .expect("failed to run the pty-read guest natively");
+        assert!(native.status.success(), "native {mode}: {native:?}");
+        assert_eq!(stdout(&native), expected, "native");
+        let mut command = hermit_command(&[
+            "run",
+            "--strict",
+            "--",
+            guest.to_str().expect("guest path is UTF-8"),
+            mode,
+        ]);
+        let evidence = directory.path().join(format!("hermit-{mode}"));
+        let status = kvm_cancellation::bounded_command_with_budgets(
+            &mut command,
+            &evidence,
+            Duration::from_secs(30),
+            Duration::from_secs(120),
+            "pty-read CPU budget",
+        );
+        let out = fs::read_to_string(evidence.join("stdout")).unwrap_or_default();
+        let err = fs::read_to_string(evidence.join("stderr")).unwrap_or_default();
+        assert!(
+            status.success(),
+            "{mode}: {status:?}\nstdout:\n{out}\nstderr:\n{err}"
+        );
+        assert_eq!(out, expected, "stderr:\n{err}");
+    }
+}
+
 /// A thread's blocking read of a FIFO its process opened `O_RDWR` returns the
 /// four bytes another thread writes 100 ms later, natively and under
 /// `hermit run --strict` (https://github.com/facebookexperimental/hermit/issues/585).
 /// On Linux an `O_RDWR` open of a FIFO never waits for a peer (fs/pipe.c
 /// `fifo_open`), and the read waits on the pipe until the write fills it
-/// (`pipe_read`, `pipe_write`). Under Hermit the reader enters `read` while the
-/// writer is still stopped in `clone3`, which never runs again: the run makes
-/// no progress until a wall bound ends it. The FIFO is made in a directory
-/// private to this test. The Hermit run has a CPU-time budget for its work and
-/// a wall backstop only for a hang that burns no CPU. Ignored until #585 is
-/// fixed; the fix removes the ignore in the same change.
+/// (`pipe_read`, `pipe_write`). Before the fix, Hermit ran the reader's `read`
+/// in the kernel while the writer was still stopped in `clone3`, which never
+/// ran again, and the run made no progress until a wall bound ended it; now
+/// Detcore polls such a FIFO in turns, as a pipe, since an `O_RDWR`
+/// description is its own peer. The FIFO is made in a directory private to
+/// this test. The Hermit run has a CPU-time budget for its work and a wall
+/// backstop only for a hang that burns no CPU.
 #[test]
-#[ignore = "hermit#585: a thread's blocking read of a FIFO its process opened O_RDWR holds the turn, so the writer thread never runs and the run hangs until the wall backstop (https://github.com/facebookexperimental/hermit/issues/585)"]
 fn a_fifo_read_beside_its_writer_thread_returns_its_bytes() {
     let guest = fifo_rdwr_read_guest();
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
