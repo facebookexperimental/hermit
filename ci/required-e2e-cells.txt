@@ -772,6 +772,7 @@ c-programs/o-tmpfile-anon verify in-guest-trap
 c-programs/o-tmpfile-anon verify kvm
 c-programs/o-tmpfile-anon verify liteinst
 c-programs/o-tmpfile-anon verify ptrace
+c-programs/oom-score-adj-virtual verify ptrace
 c-programs/openat-flags replay ptrace
 c-programs/openat-flags verify dbt
 c-programs/openat-flags verify in-guest-trap
@@ -1223,12 +1224,14 @@ c-programs/scm-rights-received-descriptors verify in-guest-trap
 c-programs/scm-rights-received-descriptors verify kvm
 c-programs/scm-rights-received-descriptors verify liteinst
 c-programs/scm-rights-received-descriptors verify ptrace
+c-programs/seccomp-filter-emulation verify ptrace
 c-programs/seccomp-refusal replay ptrace
 c-programs/seccomp-refusal verify dbt
 c-programs/seccomp-refusal verify in-guest-trap
 c-programs/seccomp-refusal verify kvm
 c-programs/seccomp-refusal verify liteinst
 c-programs/seccomp-refusal verify ptrace
+c-programs/seccomp-tsync-pidns verify ptrace
 c-programs/sendfile-copy replay ptrace
 c-programs/sendfile-copy verify dbt
 c-programs/sendfile-copy verify in-guest-trap

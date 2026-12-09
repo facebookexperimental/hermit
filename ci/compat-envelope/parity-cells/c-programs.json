@@ -8,59 +8,59 @@
   "population_rule": "Every manifest test whose ptrace verify cell full validation selects (Population::Required), crossed with every candidate backend (dbt, in-guest-trap, kvm, liteinst, sabre). A candidate whose verify cell is disabled, enabled but not selected, red, refused or missing is in the population and scores 0. A cell whose ptrace reference left no usable golden log is outside it and is counted apart.",
   "counts": {
     "all": {
-      "cells": 1530,
+      "cells": 1545,
       "applicable": 1257,
       "selectable": 1017,
-      "population": 1520,
+      "population": 1535,
       "population_candidate_selected": 1017,
       "population_candidate_not_selected": 240,
-      "population_candidate_disabled": 263
+      "population_candidate_disabled": 278
     },
     "by_backend": {
       "dbt": {
-        "cells": 306,
+        "cells": 309,
         "applicable": 267,
         "selectable": 266,
-        "population": 304,
+        "population": 307,
         "population_candidate_selected": 266,
         "population_candidate_not_selected": 1,
-        "population_candidate_disabled": 37
+        "population_candidate_disabled": 40
       },
       "in-guest-trap": {
-        "cells": 306,
+        "cells": 309,
         "applicable": 227,
         "selectable": 227,
-        "population": 304,
+        "population": 307,
         "population_candidate_selected": 227,
         "population_candidate_not_selected": 0,
-        "population_candidate_disabled": 77
+        "population_candidate_disabled": 80
       },
       "kvm": {
-        "cells": 306,
+        "cells": 309,
         "applicable": 298,
         "selectable": 298,
-        "population": 304,
+        "population": 307,
         "population_candidate_selected": 298,
         "population_candidate_not_selected": 0,
-        "population_candidate_disabled": 6
+        "population_candidate_disabled": 9
       },
       "liteinst": {
-        "cells": 306,
+        "cells": 309,
         "applicable": 226,
         "selectable": 226,
-        "population": 304,
+        "population": 307,
         "population_candidate_selected": 226,
         "population_candidate_not_selected": 0,
-        "population_candidate_disabled": 78
+        "population_candidate_disabled": 81
       },
       "sabre": {
-        "cells": 306,
+        "cells": 309,
         "applicable": 239,
         "selectable": 0,
-        "population": 304,
+        "population": 307,
         "population_candidate_selected": 0,
         "population_candidate_not_selected": 239,
-        "population_candidate_disabled": 65
+        "population_candidate_disabled": 68
       }
     }
   },
@@ -755,6 +755,11 @@
     {"test_id":"c-programs/o-tmpfile-anon","backend":"kvm","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/o-tmpfile-anon","backend":"liteinst","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/o-tmpfile-anon","backend":"sabre","category":"c-programs","applicable":true,"selectable":false,"selected":true,"reason":"in the population, scored 0 unless run: sabre verify is not selected by full validation: Only the archived-nightly run type selects this cell, by its manifest label; full validation does not."},
+    {"test_id":"c-programs/oom-score-adj-virtual","backend":"dbt","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: dbt verify is disabled: The virtual oom_score_adj is measured on ptrace only so far"},
+    {"test_id":"c-programs/oom-score-adj-virtual","backend":"in-guest-trap","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: in-guest-trap verify is disabled: The virtual oom_score_adj is measured on ptrace only so far"},
+    {"test_id":"c-programs/oom-score-adj-virtual","backend":"kvm","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: kvm verify is disabled: The virtual oom_score_adj is measured on ptrace only so far"},
+    {"test_id":"c-programs/oom-score-adj-virtual","backend":"liteinst","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: liteinst verify is disabled: The virtual oom_score_adj is measured on ptrace only so far"},
+    {"test_id":"c-programs/oom-score-adj-virtual","backend":"sabre","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: sabre verify is disabled: The virtual oom_score_adj is measured on ptrace only so far"},
     {"test_id":"c-programs/openat-flags","backend":"dbt","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/openat-flags","backend":"in-guest-trap","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/openat-flags","backend":"kvm","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
@@ -1185,11 +1190,21 @@
     {"test_id":"c-programs/scm-rights-received-descriptors","backend":"kvm","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/scm-rights-received-descriptors","backend":"liteinst","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/scm-rights-received-descriptors","backend":"sabre","category":"c-programs","applicable":true,"selectable":false,"selected":true,"reason":"in the population, scored 0 unless run: sabre verify is not selected by full validation: Only the archived-nightly run type selects this cell, by its manifest label; full validation does not."},
+    {"test_id":"c-programs/seccomp-filter-emulation","backend":"dbt","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: dbt verify is disabled: Guest seccomp filters are measured on ptrace only so far; a run that cannot keep them refuses installation by name"},
+    {"test_id":"c-programs/seccomp-filter-emulation","backend":"in-guest-trap","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: in-guest-trap verify is disabled: Guest seccomp filters are measured on ptrace only so far; a run that cannot keep them refuses installation by name"},
+    {"test_id":"c-programs/seccomp-filter-emulation","backend":"kvm","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: kvm verify is disabled: Guest seccomp filters are measured on ptrace only so far; a run that cannot keep them refuses installation by name"},
+    {"test_id":"c-programs/seccomp-filter-emulation","backend":"liteinst","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: liteinst verify is disabled: Guest seccomp filters are measured on ptrace only so far; a run that cannot keep them refuses installation by name"},
+    {"test_id":"c-programs/seccomp-filter-emulation","backend":"sabre","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: sabre verify is disabled: Guest seccomp filters are measured on ptrace only so far; a run that cannot keep them refuses installation by name"},
     {"test_id":"c-programs/seccomp-refusal","backend":"dbt","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/seccomp-refusal","backend":"in-guest-trap","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/seccomp-refusal","backend":"kvm","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/seccomp-refusal","backend":"liteinst","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/seccomp-refusal","backend":"sabre","category":"c-programs","applicable":true,"selectable":false,"selected":true,"reason":"in the population, scored 0 unless run: sabre verify is not selected by full validation: Only the archived-nightly run type selects this cell, by its manifest label; full validation does not."},
+    {"test_id":"c-programs/seccomp-tsync-pidns","backend":"dbt","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: dbt verify is disabled: Guest seccomp filters are measured on ptrace only so far; a run that cannot keep them refuses installation by name"},
+    {"test_id":"c-programs/seccomp-tsync-pidns","backend":"in-guest-trap","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: in-guest-trap verify is disabled: Guest seccomp filters are measured on ptrace only so far; a run that cannot keep them refuses installation by name"},
+    {"test_id":"c-programs/seccomp-tsync-pidns","backend":"kvm","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: kvm verify is disabled: Guest seccomp filters are measured on ptrace only so far; a run that cannot keep them refuses installation by name"},
+    {"test_id":"c-programs/seccomp-tsync-pidns","backend":"liteinst","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: liteinst verify is disabled: Guest seccomp filters are measured on ptrace only so far; a run that cannot keep them refuses installation by name"},
+    {"test_id":"c-programs/seccomp-tsync-pidns","backend":"sabre","category":"c-programs","applicable":false,"selectable":false,"selected":true,"reason":"in the population, scored 0: sabre verify is disabled: Guest seccomp filters are measured on ptrace only so far; a run that cannot keep them refuses installation by name"},
     {"test_id":"c-programs/sendfile-copy","backend":"dbt","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/sendfile-copy","backend":"in-guest-trap","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},
     {"test_id":"c-programs/sendfile-copy","backend":"kvm","category":"c-programs","applicable":true,"selectable":true,"selected":true,"reason":"in the population: both verify cells are selected by full validation"},

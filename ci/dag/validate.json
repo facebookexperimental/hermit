@@ -5714,6 +5714,13 @@
         {
           "lane": "portable",
           "category": "c-programs",
+          "test": "c-programs/oom-score-adj-virtual",
+          "mode": "verify",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
           "test": "c-programs/openat-flags",
           "mode": "replay",
           "backend": "ptrace"
@@ -8339,6 +8346,13 @@
         {
           "lane": "portable",
           "category": "c-programs",
+          "test": "c-programs/seccomp-filter-emulation",
+          "mode": "verify",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
           "test": "c-programs/seccomp-refusal",
           "mode": "replay",
           "backend": "ptrace"
@@ -8368,6 +8382,13 @@
           "lane": "portable",
           "category": "c-programs",
           "test": "c-programs/seccomp-refusal",
+          "mode": "verify",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/seccomp-tsync-pidns",
           "mode": "verify",
           "backend": "ptrace"
         },
@@ -29546,6 +29567,13 @@
         {
           "lane": "portable",
           "category": "c-programs",
+          "test": "c-programs/oom-score-adj-virtual",
+          "mode": "verify",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
           "test": "c-programs/openat-flags",
           "mode": "verify",
           "backend": "ptrace"
@@ -30148,7 +30176,21 @@
         {
           "lane": "portable",
           "category": "c-programs",
+          "test": "c-programs/seccomp-filter-emulation",
+          "mode": "verify",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
           "test": "c-programs/seccomp-refusal",
+          "mode": "verify",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/seccomp-tsync-pidns",
           "mode": "verify",
           "backend": "ptrace"
         },
@@ -35840,6 +35882,13 @@
         {
           "lane": "portable",
           "category": "c-programs",
+          "test": "c-programs/oom-score-adj-virtual",
+          "mode": "verify",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
           "test": "c-programs/openat-flags",
           "mode": "replay",
           "backend": "ptrace"
@@ -36974,6 +37023,13 @@
         {
           "lane": "portable",
           "category": "c-programs",
+          "test": "c-programs/seccomp-filter-emulation",
+          "mode": "verify",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
           "test": "c-programs/seccomp-refusal",
           "mode": "replay",
           "backend": "ptrace"
@@ -36982,6 +37038,13 @@
           "lane": "portable",
           "category": "c-programs",
           "test": "c-programs/seccomp-refusal",
+          "mode": "verify",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/seccomp-tsync-pidns",
           "mode": "verify",
           "backend": "ptrace"
         },
@@ -49758,6 +49821,13 @@
         {
           "lane": "portable",
           "category": "c-programs",
+          "test": "c-programs/oom-score-adj-virtual",
+          "mode": "verify",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
           "test": "c-programs/openat-flags",
           "mode": "replay",
           "backend": "ptrace"
@@ -52383,6 +52453,13 @@
         {
           "lane": "portable",
           "category": "c-programs",
+          "test": "c-programs/seccomp-filter-emulation",
+          "mode": "verify",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
           "test": "c-programs/seccomp-refusal",
           "mode": "replay",
           "backend": "ptrace"
@@ -52412,6 +52489,13 @@
           "lane": "portable",
           "category": "c-programs",
           "test": "c-programs/seccomp-refusal",
+          "mode": "verify",
+          "backend": "ptrace"
+        },
+        {
+          "lane": "portable",
+          "category": "c-programs",
+          "test": "c-programs/seccomp-tsync-pidns",
           "mode": "verify",
           "backend": "ptrace"
         },
