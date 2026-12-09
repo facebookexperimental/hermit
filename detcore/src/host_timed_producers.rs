@@ -74,6 +74,10 @@ pub const F_GETOWN_EX: libc::c_int = 16;
 /// (include/uapi/asm-generic/fcntl.h at v6.12).
 pub(crate) const F_GETSIG: libc::c_int = 11;
 
+/// The kernel's first realtime signal (`SIGRTMIN` in include/uapi/asm-generic/signal.h);
+/// glibc's `SIGRTMIN` is higher, as it reserves two for itself.
+pub(crate) const KERNEL_SIGRTMIN: libc::c_int = 32;
+
 /// Whether `F_GETOWN_EX`'s answer, owner type `kind` and pid `pid`, names an
 /// owner the guest could receive a signal from.
 ///

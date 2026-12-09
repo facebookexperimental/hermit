@@ -68556,6 +68556,82 @@ fn a_sigio_delivered_from_outside_the_guest_ends_the_run_by_name() {
     );
 }
 
+/// A realtime `F_SETSIG` signal that the kernel cannot queue falls back to a
+/// plain SIGIO: `send_sigio_to_task` sends SIGIO when the queued signal fails
+/// (fs/fcntl.c, at v6.12), and `__send_signal_locked` fails a realtime signal
+/// with `-EAGAIN` past the target's `RLIMIT_SIGPENDING` (kernel/signal.c).
+/// Under a soft `RLIMIT_SIGPENDING` of 0, inherited from the launcher (Hermit
+/// keeps a guest's own limit changes virtual), an outside write to a pipe
+/// whose owner chose signal 40 sends that SIGIO. Natively the guest's handler
+/// takes it; under Hermit the run ends there by name, with the policy-refusal
+/// status, and no SIGIO reaches the guest unnamed. Before, Detcore recorded
+/// only signal 40 for the producer, and the fallback SIGIO reached the guest's
+/// handler (delta-2 review seat cx).
+#[test]
+fn a_realtime_fasync_signals_sigio_fallback_from_outside_ends_the_run_by_name() {
+    use std::io::BufRead as _;
+    use std::io::Read as _;
+    use std::io::Write as _;
+    let guest = signalfd_wake_sources_guest();
+    let drive = |command: Command| -> (Option<i32>, String, String) {
+        let mut command = under_ulimit(&command, "-S -i 0");
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to start the sigio-rt-fallback run");
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut stderr = child.stderr.take().unwrap();
+        let errors = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+        let mut first = String::new();
+        let _ = stdout.read_line(&mut first);
+        let mut stdin = child.stdin.take().unwrap();
+        if first.contains("armed") {
+            stdin.write_all(b"x").expect("write to the guest's stdin");
+            stdin.flush().expect("flush the guest's stdin");
+        }
+        let mut rest = String::new();
+        let _ = stdout.read_to_string(&mut rest);
+        drop(stdin);
+        let status = child.wait().expect("wait for the sigio-rt-fallback run");
+        (status.code(), first + &rest, errors.join().unwrap())
+    };
+    let mut native = Command::new(guest);
+    native.arg("sigio-rt-fallback");
+    let (code, out, _) = drive(native);
+    assert_eq!(code, Some(0), "native: {out}");
+    assert_eq!(
+        out, "sigio-rt-fallback: armed\nsigio-rt-fallback: SIGIO\n",
+        "native: the kernel did not fall back to SIGIO"
+    );
+    let (code, out, log) = drive(hermit_command(&[
+        "run",
+        "--strict",
+        "--timeout",
+        "120",
+        "--",
+        guest.to_str().unwrap(),
+        "sigio-rt-fallback",
+    ]));
+    assert_eq!(
+        code,
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "stdout:\n{out}\nstderr:\n{log}"
+    );
+    assert_eq!(out, "sigio-rt-fallback: armed\n", "stderr:\n{log}");
+    assert!(
+        log.contains("HERMIT_HOST_TIMED_SIGNAL_REFUSED signum=29 (SIGIO) dtid=")
+            && log.contains("si_code 128")
+            && log.contains("determinism lost"),
+        "the run did not end by name for the fallback SIGIO:\n{log}"
+    );
+}
+
 /// `command` with descriptor 0 the slave of a fresh pty that is the
 /// controlling terminal of a session `command` leads, so `command`'s process
 /// group is the terminal's foreground group, as a shell's foreground job's
