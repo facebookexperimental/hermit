@@ -6777,6 +6777,9 @@ impl GlobalState {
                     sched.thread_tree.enter_pid_namespace_for_children(dtid, id),
                 )
             }
+            GlobalRequest::OutsideFedSignals => {
+                R::HostTimedSignals(self.lock_rpc_scheduler(false).await.outside_fed_signals())
+            }
             GlobalRequest::ProcessNamespaceLinks(process) => {
                 let sched = self.lock_rpc_scheduler(false).await;
                 R::ProcessNamespaceLinks(
@@ -9696,8 +9699,10 @@ pub enum SignalScope {
 /// each PID namespace (`Guest::namespace_pids`). 87 adds
 /// `EnterPidNamespaceForChildren`, the record of a setns into a PID namespace,
 /// and `ProcessNamespaceLinks`, the namespaces a setns through a pidfd enters.
-/// 87 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 87;
+/// 88 adds `HostTimedSignalScope::OutsideFed` and `OutsideFedSignals`, the
+/// record and the query of the signals a descriptor the outside feeds can
+/// post. 88 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 88;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10875,6 +10880,10 @@ pub enum GlobalRequest {
     /// through a pidfd for it enters (`ThreadTree::namespace_links`).
     /// Appended last.
     ProcessNamespaceLinks(DetPid),
+    /// The signals a host-timed source on a descriptor the outside feeds can
+    /// post to a guest process (`Scheduler::outside_fed_signals`), answered as
+    /// `GlobalResponse::HostTimedSignals`. Appended last.
+    OutsideFedSignals,
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -15165,6 +15174,22 @@ where
     match response.1 {
         GlobalResponse::HostTimedSignals(signals) => signals,
         _ => unreachable!(),
+    }
+}
+
+/// The signals (a kernel sigset) a host-timed source on a descriptor the
+/// outside feeds can post to a guest process (`Scheduler::outside_fed_signals`):
+/// a kernel-sent copy of one ends the run by name
+/// (`Detcore::host_timed_signal_refusal`).
+pub(crate) async fn outside_fed_signals<G, T>(guest: &mut G) -> u64
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let response = send_and_update_time(guest, GlobalRequest::OutsideFedSignals).await;
+    match response.1 {
+        GlobalResponse::HostTimedSignals(signals) => signals,
+        other => panic!("unexpected response to OutsideFedSignals: {other:?}"),
     }
 }
 

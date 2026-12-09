@@ -19,15 +19,18 @@
 //! one operation that completes such a producer, and Hermit refuses a launch
 //! whose guest would inherit one already complete.
 //!
-//! On every other backend the guest's descriptors are host descriptors, and
-//! a SIGIO or SIGURG producer signals at a moment host timing decides only on
-//! a descriptor the outside feeds: a pipe, a socket, a terminal or another
-//! device whose other end the outside may hold (one that is not guest-held,
-//! `DetFd::is_guest_held`). There, in a run that sequentializes threads,
-//! Detcore refuses the owner or `O_ASYNC` that would complete one (milestone
-//! seat A, item D1; `outside_may_feed` in `syscalls/files.rs`). A guest-held
-//! descriptor signals in the guest call that makes it ready, in that caller's
-//! turn, and is left to the kernel.
+//! On the ptrace backend the guest's descriptors are host descriptors, and
+//! arming answers as Linux does. A SIGIO or SIGURG producer signals at a
+//! moment host timing decides only on a descriptor the outside feeds: a pipe,
+//! a socket, a terminal or another device whose other end the outside may
+//! hold (one that is not guest-held, `DetFd::is_guest_held`). Once such a
+//! producer is complete, Detcore records its signal
+//! (`HostTimedSignalScope::OutsideFed`, `Detcore::note_outside_fed_producer`),
+//! and when the kernel actually sends a guest that signal, the run ends there,
+//! by name, with determinism lost ([`outside_fed_signal_refusal`]), in a run
+//! that sequentializes threads (milestone seat A, item D1). A producer that
+//! never fires costs nothing. A guest-held descriptor signals in the guest
+//! call that makes it ready, in that caller's turn, and is left to the kernel.
 //!
 //! A descriptor's SIGIO and SIGURG producers (Linux v6.12):
 //! - SIGIO reaches a descriptor's owner only through the descriptor's fasync
@@ -66,6 +69,10 @@ pub const F_OWNER_PGRP: libc::c_int = 2;
 /// `fcntl`'s command that reads a descriptor's owner and its type (Linux's
 /// `include/uapi/asm-generic/fcntl.h`; the pinned libc lacks it).
 pub const F_GETOWN_EX: libc::c_int = 16;
+/// `F_GETSIG`, the signal an `fcntl(F_SETSIG)` chose for a descriptor's owner
+/// (0 for SIGIO), which the libc crate does not name
+/// (include/uapi/asm-generic/fcntl.h at v6.12).
+pub(crate) const F_GETSIG: libc::c_int = 11;
 
 /// Whether `F_GETOWN_EX`'s answer, owner type `kind` and pid `pid`, names an
 /// owner the guest could receive a signal from.
@@ -253,23 +260,48 @@ pub(crate) fn producer_refused_warning(
     )
 }
 
-/// The WARN for an operation that would complete a SIGIO or SIGURG producer
-/// on descriptor `fd`, one the outside feeds, which Detcore refused with EPERM
-/// on a backend whose guest descriptors are host descriptors (ptrace, KVM).
-pub(crate) fn outside_fed_producer_refused_warning(
-    arming: ProducerArming,
-    state: ProducerState,
-    fd: RawFd,
-    caller: i32,
-) -> String {
+/// Whether a delivered `signal` with `si_code` `code` is one a descriptor's
+/// owner gets from the kernel (`send_sigio_to_task` and `send_sigurg_to_task`,
+/// fs/fcntl.c:847-901 and :934-939 at v6.12): a plain SIGIO or SIGURG with
+/// `SI_KERNEL`, or the signal `F_SETSIG` chose with a `POLL_*` reason, or with
+/// `SI_SIGIO` for a signal whose own codes would make the reason ambiguous.
+/// A process's send can carry none of these to another process.
+pub(crate) fn sent_by_a_descriptor_owner(signal: i32, code: i32) -> bool {
+    const SI_KERNEL: i32 = 0x80;
+    const SI_SIGIO: i32 = -5;
+    // `sig_specific_sicodes` (kernel/signal.c): these signals' positive
+    // codes are their own, and `F_SETSIG` gives them `SI_SIGIO` instead.
+    let specific = matches!(
+        signal,
+        libc::SIGILL
+            | libc::SIGFPE
+            | libc::SIGSEGV
+            | libc::SIGBUS
+            | libc::SIGTRAP
+            | libc::SIGCHLD
+            | libc::SIGSYS
+    );
+    match code {
+        SI_KERNEL => signal == libc::SIGIO || signal == libc::SIGURG,
+        SI_SIGIO => true,
+        1..=6 => !specific,
+        _ => false,
+    }
+}
+
+/// The refusal that ends a run whose guest the kernel sent `signal` (with
+/// `si_code` `code`, when known) while a descriptor the outside feeds is armed
+/// to send it (`Scheduler::outside_fed_signals`): it came when outside data
+/// arrived, at a moment host timing decided (milestone seat A, item D1).
+pub(crate) fn outside_fed_signal_refusal(signal: i32, dettid: i32, code: Option<i32>) -> String {
+    let name = crate::refused_signal_controls::signal_name(signal);
+    let code = code.map_or_else(|| "unknown".to_owned(), |code| code.to_string());
     format!(
-        "HERMIT_HOST_TIMED_PRODUCER_REFUSED call={} fd={fd} caller={caller}: received EPERM and \
-         nothing was armed: {}, and the descriptor is fed from outside the guest, so that would \
-         happen at a moment host timing decides and end any wait for the signal at a turn the \
-         timing chose. A named refusal, not Linux's behaviour (host-timed producers, \
-         https://github.com/rrnewton/hermit/issues/4485).",
-        arming.call(),
-        arming.producer(state),
+        "HERMIT_HOST_TIMED_SIGNAL_REFUSED signum={signal} ({name}) dtid={dettid}: the kernel \
+         sent the guest {name} (si_code {code}), which a descriptor fed from outside the guest is \
+         armed to send when outside data arrives (an owner set with F_SETOWN, F_SETOWN_EX, \
+         FIOSETOWN or SIOCSPGRP, with O_ASYNC or FIOASYNC for SIGIO), at a moment host timing \
+         decided. The run ends here, with determinism lost."
     )
 }
 
@@ -297,21 +329,23 @@ pub(crate) fn rlimit_cpu_refused_warning(call: &str, caller: i32) -> String {
     )
 }
 
-/// Whether `siginfo`, the bytes of a delivered signal's `siginfo_t`, says the
-/// kernel sent it (`si_code` `SI_KERNEL`): as it sends SIGXCPU for a
-/// CPU-time limit (`check_rlimit`, kernel/time/posix-cpu-timers.c:841-852 at
-/// v6.12, with `SEND_SIG_PRIV`). A send by a process, inside the guest or
-/// outside it, carries `SI_USER`, `SI_TKILL` or `SI_QUEUE`.
-pub(crate) fn sent_by_the_kernel(siginfo: &[u8]) -> bool {
-    const SI_KERNEL: i32 = 0x80;
+/// The `si_code` of `siginfo`, the bytes of a delivered signal's `siginfo_t`
+/// or of a `signalfd_siginfo` record (both keep it at bytes 8 to 12), or
+/// `None` for a record too short to hold one. The kernel sends with
+/// `SI_KERNEL` the SIGXCPU of a CPU-time limit (`check_rlimit`,
+/// kernel/time/posix-cpu-timers.c:841-852 at v6.12, with `SEND_SIG_PRIV`) and
+/// a plain SIGIO or SIGURG ([`sent_by_a_descriptor_owner`]); a send by a
+/// process, inside the guest or outside it, carries `SI_USER`, `SI_TKILL` or
+/// `SI_QUEUE`.
+pub(crate) fn siginfo_code(siginfo: &[u8]) -> Option<i32> {
     siginfo
         .get(8..12)
         .and_then(|code| code.try_into().ok())
-        .is_some_and(|code| i32::from_ne_bytes(code) == SI_KERNEL)
+        .map(i32::from_ne_bytes)
 }
 
 /// The refusal that ends a run whose guest the kernel sent SIGXCPU
-/// ([`sent_by_the_kernel`]): its CPU time reached a CPU-time limit inherited
+/// (`SI_KERNEL`, [`siginfo_code`]): its CPU time reached a CPU-time limit inherited
 /// from whatever launched hermit ([`inherited_cpu_limits`]), at a moment host
 /// CPU time decided (milestone seat A, item D1).
 pub(crate) fn guest_sigxcpu_refusal(dettid: i32) -> String {
@@ -582,11 +616,32 @@ mod tests {
     fn only_si_kernel_is_a_send_by_the_kernel() {
         let mut info = [0u8; 128];
         info[0..4].copy_from_slice(&libc::SIGXCPU.to_ne_bytes());
-        for (code, kernel) in [(0x80_i32, true), (0, false), (-6, false), (-1, false)] {
+        for code in [0x80_i32, 0, -6, -1] {
             info[8..12].copy_from_slice(&code.to_ne_bytes());
-            assert_eq!(sent_by_the_kernel(&info), kernel, "si_code {code}");
+            assert_eq!(siginfo_code(&info), Some(code));
         }
-        assert!(!sent_by_the_kernel(&info[..10]));
+        assert_eq!(siginfo_code(&info[..10]), None);
+        // A descriptor's owner: plain SIGIO and SIGURG with SI_KERNEL, an
+        // F_SETSIG signal with a POLL_* reason, or with SI_SIGIO where the
+        // signal's own codes would make the reason ambiguous.
+        assert!(sent_by_a_descriptor_owner(libc::SIGIO, 0x80));
+        assert!(sent_by_a_descriptor_owner(libc::SIGURG, 0x80));
+        assert!(!sent_by_a_descriptor_owner(libc::SIGUSR1, 0x80));
+        assert!(sent_by_a_descriptor_owner(libc::SIGIO, 1));
+        assert!(sent_by_a_descriptor_owner(libc::SIGUSR1, 6));
+        assert!(sent_by_a_descriptor_owner(40, 1));
+        assert!(!sent_by_a_descriptor_owner(libc::SIGCHLD, 1));
+        assert!(sent_by_a_descriptor_owner(libc::SIGCHLD, -5));
+        for code in [0, -1, -6, 7] {
+            assert!(!sent_by_a_descriptor_owner(libc::SIGIO, code), "{code}");
+        }
+        let outside = outside_fed_signal_refusal(libc::SIGIO, 3, Some(0x80));
+        assert!(
+            outside.starts_with("HERMIT_HOST_TIMED_SIGNAL_REFUSED signum=29 (SIGIO) dtid=3:")
+                && outside.contains("si_code 128")
+                && outside.contains("determinism lost"),
+            "{outside}"
+        );
         let refusal = guest_sigxcpu_refusal(3);
         assert!(
             refusal.starts_with("HERMIT_HOST_TIMED_SIGNAL_REFUSED signum=24 (SIGXCPU) dtid=3:")
@@ -659,28 +714,7 @@ mod tests {
             ),
             "{cpu}"
         );
-        let owned = ProducerState {
-            owner: true,
-            ..ProducerState::default()
-        };
-        let outside = outside_fed_producer_refused_warning(
-            ProducerArming::SetAsync("fcntl(F_SETFL)"),
-            owned,
-            0,
-            3,
-        );
-        assert!(
-            outside.starts_with(
-                "HERMIT_HOST_TIMED_PRODUCER_REFUSED call=fcntl(F_SETFL) fd=0 caller=3: received \
-                 EPERM"
-            ),
-            "{outside}"
-        );
-        assert!(
-            outside.contains("SIGIO") && outside.contains("fed from outside the guest"),
-            "{outside}"
-        );
-        for text in [&text, &lease, &notify, &pdeath, &cpu, &outside] {
+        for text in [&text, &lease, &notify, &pdeath, &cpu] {
             assert!(
                 text.contains("https://github.com/rrnewton/hermit/issues/4485"),
                 "{text}"

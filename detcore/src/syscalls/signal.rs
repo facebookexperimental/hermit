@@ -2331,19 +2331,22 @@ impl<T: RecordOrReplay> Detcore<T> {
         }) {
             crate::tool_global::reconcile_alarm(guest).await;
         }
-        // A SIGXCPU the kernel sent for a CPU-time limit the guest inherited
-        // ends the run by name (`Self::end_run_for_kernel_sigxcpu`). Without a
-        // siginfo buffer the sender cannot be told, and under an inherited
-        // limit it is taken to be the kernel.
-        if matches!(&result, Ok(signal) if *signal == libc::SIGXCPU as i64) {
-            let kernel = match call.info() {
-                Some(info) => AddrMut::<GuestSiginfo>::from_raw(info.as_raw())
+        // A signal whose moment host timing decided ends the run by name
+        // (`Self::host_timed_signal_refusal`); without a siginfo buffer the
+        // sender cannot be told.
+        if let Ok(&signal) = result.as_ref()
+            && (1..=64).contains(&signal)
+        {
+            let code = call.info().and_then(|info| {
+                AddrMut::<GuestSiginfo>::from_raw(info.as_raw())
                     .and_then(|at| read_siginfo(guest, at.cast()))
-                    .is_some_and(|bytes| crate::host_timed_producers::sent_by_the_kernel(&bytes)),
-                None => crate::host_timed_producers::inherited_cpu_limits().is_some(),
-            };
-            if kernel {
-                self.end_run_for_kernel_sigxcpu(guest).await;
+                    .and_then(|bytes| crate::host_timed_producers::siginfo_code(&bytes))
+            });
+            if let Some(refusal) = self
+                .host_timed_signal_refusal(guest, signal as i32, code)
+                .await
+            {
+                self.end_run_for_host_timed_signal(guest, &refusal).await
             }
         }
         result
@@ -2455,13 +2458,14 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             bytes.extend_from_slice(&piece);
         }
-        // A SIGXCPU the kernel sent for a CPU-time limit the guest inherited
-        // ends the run by name (`Self::end_run_for_kernel_sigxcpu`).
-        if bytes.chunks_exact(SIGNALFD_RECORD).any(|record| {
-            signalfd_field(record, 0) == libc::SIGXCPU as u32
-                && crate::host_timed_producers::sent_by_the_kernel(record)
-        }) {
-            self.end_run_for_kernel_sigxcpu(guest).await;
+        // A record of a signal whose moment host timing decided ends the run
+        // by name (`Self::host_timed_signal_refusal`).
+        for record in bytes.chunks_exact(SIGNALFD_RECORD) {
+            let signal = signalfd_field(record, 0) as i32;
+            let code = crate::host_timed_producers::siginfo_code(record);
+            if let Some(refusal) = self.host_timed_signal_refusal(guest, signal, code).await {
+                self.end_run_for_host_timed_signal(guest, &refusal).await
+            }
         }
         let controls = signalfd_record_controls(&bytes, std::process::id());
         let mut answers = Vec::with_capacity(controls.len());

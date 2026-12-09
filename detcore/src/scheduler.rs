@@ -409,6 +409,11 @@ pub enum HostTimedSignalScope {
     /// Any process of the container: the receiver can be another process, a
     /// process group, or a process Hermit does not track.
     Container,
+    /// As `Container`, from a descriptor the outside feeds: its signal comes
+    /// when outside data arrives, so when the kernel sends one, the run ends
+    /// by name (`Scheduler::outside_fed_signals`). Appended last, so that
+    /// adding it left the earlier variants' encoded tags unchanged.
+    OutsideFed,
 }
 
 /// The state of one other thread of a process, as a process-directed signal
@@ -1911,6 +1916,12 @@ pub struct Scheduler {
     /// from the start, a terminal the guest may have inherited
     /// (`startup_host_timed_signals`). Never removed.
     host_timed_signals_everywhere: u64,
+    /// The signals a host-timed source on a descriptor the outside feeds can
+    /// post to any guest process (`HostTimedSignalScope::OutsideFed`), as a
+    /// kernel sigset: the signal the kernel sends when data arrives on it from
+    /// outside the guest, at a moment host timing decides. Never cleared, as
+    /// `host_timed_signals` is not (milestone seat A, item D1).
+    outside_fed_signals: u64,
 
     /// Kernel signal states that tests install for parked futex waiters, in
     /// place of reading `/proc`.
@@ -6687,6 +6698,7 @@ impl Scheduler {
             in_guest_reserved_signals: cfg.in_guest_reserved_signals,
             host_timed_signals: Default::default(),
             host_timed_signals_everywhere: startup_host_timed_signals(cfg),
+            outside_fed_signals: 0,
             #[cfg(test)]
             test_kernel_signal_states: Default::default(),
             #[cfg(test)]
@@ -17610,6 +17622,11 @@ impl Scheduler {
                 self.host_timed_signals_everywhere |= signals;
                 self.processes_with_timer_entries()
             }
+            HostTimedSignalScope::OutsideFed => {
+                self.host_timed_signals_everywhere |= signals;
+                self.outside_fed_signals |= signals;
+                self.processes_with_timer_entries()
+            }
         };
         // A host-timed source of a signal ends its pairs' observability,
         // decided in this turn, before the source can post (4262 design
@@ -17659,6 +17676,14 @@ impl Scheduler {
                 != 0
             || self.terminal_deadlock.is_some()
             || self.terminal_virtual_timeout.is_some()
+    }
+
+    /// The signals a host-timed source on a descriptor the outside feeds can
+    /// post to a guest process (`HostTimedSignalScope::OutsideFed`): when the
+    /// kernel sends one, the run ends by name
+    /// (`Detcore::host_timed_signal_refusal`).
+    pub fn outside_fed_signals(&self) -> u64 {
+        self.outside_fed_signals
     }
 
     /// `thread`'s host-timed signals (`host_timed_signals`) and the `SIGCHLD`

@@ -67582,17 +67582,13 @@ fn a_signalfd_read_wakes_for_sigio_from_a_guest_pipe_as_on_linux() {
     assert_signalfd_wake_matches_linux_at_parity("sigio-int", "sigio-int: signal 29 code 128\n");
 }
 
-/// Arming SIGIO on a descriptor that the outside feeds is refused by name on
-/// the ptrace backend: Linux would send the owner SIGIO when data arrives, at
-/// a moment host timing decides (`kill_fasync`, fs/fcntl.c), and a signalfd
-/// read waiting in Detcore's turns, or any other wait for SIGIO, would end at
-/// a turn that timing chose (milestone seat A, item D1). Here fd 0 is a pipe
-/// whose writer, this test, stays open. Natively both calls succeed
-/// (`sigio-ext: setown 0, setfl 0`); under Hermit the one that would complete
-/// the producer, `F_SETFL` with `O_ASYNC` once main is the owner, fails with
-/// EPERM and a WARN that names it, and nothing is armed.
+/// Arming SIGIO on a descriptor that the outside feeds answers as Linux does
+/// (`setfl`, fs/fcntl.c:40-87 at v6.12): fd 0 is a pipe whose writer, this
+/// test, stays open and never writes, so no signal comes, and nothing ends
+/// the run (milestone seat A, item D1; the review's N2 and R4 of 362ef991,
+/// which refused the arming with an invented EPERM).
 #[test]
-fn arming_sigio_on_a_descriptor_the_outside_feeds_is_refused_by_name() {
+fn arming_sigio_on_an_outside_fed_descriptor_answers_as_linux() {
     let guest = signalfd_wake_sources_guest();
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let (status, log) = run_with_deadline(
@@ -67616,13 +67612,90 @@ fn arming_sigio_on_a_descriptor_the_outside_feeds_is_refused_by_name() {
         Some(0),
         "stdout:\n{out}\nstderr:\n{log}"
     );
-    assert_eq!(
-        out, "sigio-ext: setown 0, setfl -1 EPERM\n",
-        "stderr:\n{log}"
-    );
+    assert_eq!(out, "sigio-ext: setown 0, setfl 0\n", "stderr:\n{log}");
     assert!(
-        log.contains("HERMIT_HOST_TIMED_PRODUCER_REFUSED call=fcntl(F_SETFL) fd=0"),
-        "the refusal is not named:\n{log}"
+        !log.contains("HERMIT_HOST_TIMED_"),
+        "the arming of a producer that never fired was named:\n{log}"
+    );
+}
+
+/// An owner and `O_ASYNC` on a TCP socket that no data ever reaches, as many
+/// servers set one for SIGURG, answer as Linux does, at bitwise parity with
+/// nonzero compared INFO messages: a producer that never fires changes
+/// nothing (milestone seat A, item D1; 362ef991 refused the owner with EPERM).
+#[test]
+fn an_ip_sockets_owner_without_outside_data_holds_bitwise_parity() {
+    assert_signalfd_wake_matches_linux_at_parity("ip-setown", "ip-setown: setown 0, setfl 0\n");
+}
+
+/// A SIGIO the kernel sends because data arrived from outside the guest, on
+/// a pipe whose writer is this test (`pipe_write` calls `kill_fasync`,
+/// fs/pipe.c:428 and :578 at v6.12), came at a moment host timing decided: the
+/// run ends there, by name, with determinism lost, and the policy-refusal
+/// status. Natively the guest's handler takes it ("sigio-ext-wait: SIGIO").
+/// The test writes one byte after the guest says it armed fd 0 (milestone
+/// seat A, item D1).
+#[test]
+fn a_sigio_delivered_from_outside_the_guest_ends_the_run_by_name() {
+    use std::io::BufRead as _;
+    use std::io::Read as _;
+    use std::io::Write as _;
+    let guest = signalfd_wake_sources_guest();
+    let drive = |mut command: Command| -> (Option<i32>, String, String) {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to start the sigio-ext-wait run");
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut stderr = child.stderr.take().unwrap();
+        let errors = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+        let mut first = String::new();
+        let _ = stdout.read_line(&mut first);
+        let mut stdin = child.stdin.take().unwrap();
+        if first.contains("armed") {
+            stdin.write_all(b"x").expect("write to the guest's stdin");
+            stdin.flush().expect("flush the guest's stdin");
+        }
+        let mut rest = String::new();
+        let _ = stdout.read_to_string(&mut rest);
+        drop(stdin);
+        let status = child.wait().expect("wait for the sigio-ext-wait run");
+        (status.code(), first + &rest, errors.join().unwrap())
+    };
+    let mut native = Command::new(guest);
+    native.arg("sigio-ext-wait");
+    let (code, out, _) = drive(native);
+    assert_eq!(code, Some(0), "native: {out}");
+    assert_eq!(
+        out, "sigio-ext-wait: armed\nsigio-ext-wait: SIGIO\n",
+        "native"
+    );
+    let (code, out, log) = drive(hermit_command(&[
+        "run",
+        "--strict",
+        "--timeout",
+        "120",
+        "--",
+        guest.to_str().unwrap(),
+        "sigio-ext-wait",
+    ]));
+    assert_eq!(
+        code,
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "stdout:\n{out}\nstderr:\n{log}"
+    );
+    assert_eq!(out, "sigio-ext-wait: armed\n", "stderr:\n{log}");
+    assert!(
+        log.contains("HERMIT_HOST_TIMED_SIGNAL_REFUSED signum=29 (SIGIO) dtid=")
+            && log.contains("si_code 128")
+            && log.contains("determinism lost"),
+        "the run did not end by name for the outside SIGIO:\n{log}"
     );
 }
 

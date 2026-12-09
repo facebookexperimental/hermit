@@ -627,6 +627,11 @@ mod tests {
         // through a pidfd enters. A build at 86 and this one refuse each
         // other. after(86); digest computed at this head.
         (87, "86c2f2896a1023b8", "5281b09240644c36"),
+        // 88: HostTimedSignalScope::OutsideFed and OutsideFedSignals, the
+        // record and the query of the signals a descriptor the outside feeds
+        // can post (milestone seat A, item D1). A build at 87 and this one
+        // refuse each other. after(87); digest computed at this head.
+        (88, "b0ffd54ebce12bf6", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
