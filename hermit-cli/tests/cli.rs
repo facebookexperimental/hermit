@@ -17964,10 +17964,13 @@ fn run_ptrace_a_procfs_instance_root_is_named_by_its_mount() {
 /// A bind of a procfs instance the guest mounted (`mount -t proc proc DIR`,
 /// then `mount --bind DIR DIR2`) on KVM is refused by name: the mount model
 /// identifies an operand on the run's own procfs only, and the new instance
-/// has a device of its own. The provider's EACCES for a lookup of DIR (the
-/// first is mount(8)'s own canonicalization of it) is named by Detcore and
-/// never handed to the guest as Linux's answer. On ptrace, the reference,
-/// the bind succeeds, as on Linux.
+/// (mounted in the container's PID namespace, so no instance Detcore
+/// records) has a device of its own. The provider's EACCES for the mount's
+/// lookup of DIR (the statx that identifies the bind's source) is named by
+/// Detcore and never handed to the guest as Linux's answer. mount(8)'s own
+/// canonicalization of DIR before that passes: a `readlink` of a procfs
+/// object that is no link answers EINVAL, as on Linux (Reverie ebdb2bc). On
+/// ptrace, the reference, the bind succeeds, as on Linux.
 #[test]
 fn run_kvm_a_bind_of_another_procfs_instance_is_refused_by_name() {
     if kvm_unavailable("run_kvm_a_bind_of_another_procfs_instance_is_refused_by_name") {
@@ -18005,13 +18008,14 @@ fn run_kvm_a_bind_of_another_procfs_instance_is_refused_by_name() {
         "{args:?}: {}",
         stderr(&output)
     );
-    // Named at the first lookup that reaches the instance: mount(8)'s own
-    // canonicalization of DIR, before its mount call.
+    // Named at the mount's identification of its source, the first lookup
+    // that reaches the instance that does not answer as Linux does.
     assert!(
         stderr(&output).contains(
-            "refused by the backend: KVM: a lookup that reaches procfs is refused with EACCES: \
-             the guest's /proc is synthesized, and this provider exposes no procfs file system \
-             to identify, bind or mount from"
+            "mount(source=\"/tmp/np\", target=\"/tmp/pb\", fstype=\"none\", flags=MS_BIND, \
+             data=NULL): the Linux provider declines statx: KVM: a lookup that reaches procfs is \
+             refused with EACCES: the guest's /proc is synthesized, and this provider exposes no \
+             procfs file system to identify, bind or mount from"
         ),
         "{}",
         stderr(&output)
