@@ -22,12 +22,15 @@
 //! container's own (the run's initial namespace of that kind), and for each
 //! namespace a guest makes, the next number of one run-wide sequence, in
 //! creation order, never reused. A namespace link shows it as Linux shows a
-//! namespace's inode (`ns_get_name`, fs/nsfs.c): the container's keep the
-//! fixed names Detcore always showed, and a guest-made one gets
-//! [`NAMESPACE_INODE_BASE`] plus its number, the numbers a kernel that had
-//! made no other namespace would hand out (`proc_alloc_inum` counts from
-//! `PROC_DYNAMIC_FIRST`, 0xF0000000, whose first two numbers the container's
-//! network and mount namespaces show). No host inode number reaches the
+//! namespace's inode (`ns_get_name`, fs/nsfs.c), as the numbers a kernel that
+//! had made no other namespace would hand out (`proc_alloc_inum` counts from
+//! `PROC_DYNAMIC_FIRST`, 0xF0000000): the container's network and mount
+//! namespaces show its first two, the user, UTS, IPC and PID namespaces
+//! Hermit's container makes the next four, in the order its setup makes them
+//! ([`NamespaceKind::initial_inode`]), and a guest-made one gets
+//! [`NAMESPACE_INODE_BASE`] plus its number. A namespace the container shares
+//! with the initial ones (cgroup, and time, `syscalls::namespace`) keeps the
+//! initial one's fixed `PROC_*_INIT_INO`. No host inode number reaches the
 //! guest.
 //!
 //! **PID namespaces.** A nested PID namespace is named by its init's DetPid,
@@ -66,9 +69,10 @@ use crate::types::DetPid;
 use crate::types::DetTid;
 
 /// The inode number a guest-made namespace numbered `n` shows is this plus
-/// `n` (module documentation): 4026531841 is the container's mount
-/// namespace's, the last fixed one Detcore shows.
-pub const NAMESPACE_INODE_BASE: u64 = 4_026_531_841;
+/// `n` (module documentation): 4026531845 is the container's PID
+/// namespace's, the last of the numbers the container's own namespaces show
+/// ([`NamespaceKind::initial_inode`]).
+pub const NAMESPACE_INODE_BASE: u64 = 4_026_531_845;
 
 /// A namespace kind this record tracks, in the order Linux makes them in one
 /// call: the user namespace first (`unshare_userns`, `copy_creds`), then
@@ -128,16 +132,31 @@ impl NamespaceKind {
         }
     }
 
-    /// The inode number the container's own namespace of this kind shows,
-    /// the fixed `PROC_*_INIT_INO` (include/linux/proc_ns.h), or for the
-    /// network namespace, which has none, the first dynamic number
-    /// (`PROC_DYNAMIC_FIRST`), the one Detcore always showed for it.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-nsnumbers): the container's
+    // namespaces show dynamic numbers.
+    /// The inode number the container's own namespace of this kind shows. A
+    /// namespace Hermit's container makes (its user, UTS, IPC and PID ones,
+    /// `GUEST_NAMESPACES` and the setup's user and UTS namespaces in
+    /// hermit-cli) shows a number from Linux's dynamic range: the one a
+    /// kernel that had made only the initial namespaces would hand it as the
+    /// container's setup makes them, the user namespace first
+    /// (`unshare_userns`), then UTS, IPC and PID (`create_new_namespaces`),
+    /// after the network and mount namespaces' 4026531840 and 4026531841.
+    /// Never a fixed `PROC_*_INIT_INO` (include/linux/proc_ns.h): Linux shows
+    /// those only in the initial namespaces, and a program that compares one
+    /// takes the guest for a task of them (crun 1.29.1 stats
+    /// `/proc/self/ns/user` and compares `st_ino` with `PROC_USER_INIT_INO`,
+    /// 0xEFFFFFFD, to decide whether it may make device nodes). The cgroup
+    /// namespace, which the container does not make, keeps the initial one's
+    /// fixed number, and the network namespace the first dynamic number
+    /// Detcore always showed for it.
     pub fn initial_inode(self) -> u64 {
         match self {
-            NamespaceKind::User => 4_026_531_837,
-            NamespaceKind::Uts => 4_026_531_838,
-            NamespaceKind::Ipc => 4_026_531_839,
-            NamespaceKind::Pid => 4_026_531_836,
+            NamespaceKind::User => 4_026_531_842,
+            NamespaceKind::Uts => 4_026_531_843,
+            NamespaceKind::Ipc => 4_026_531_844,
+            NamespaceKind::Pid => 4_026_531_845,
             NamespaceKind::Cgroup => 4_026_531_835,
             NamespaceKind::Net => 4_026_531_840,
         }
@@ -942,6 +961,39 @@ mod tests {
         assert_eq!(record.pending_cgroup_root(t(4)), None);
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-nsnumbers): the container's
+    // namespaces show dynamic numbers.
+    /// The user, UTS, IPC and PID namespaces Hermit's container makes show
+    /// numbers from Linux's dynamic range (`PROC_DYNAMIC_FIRST`, 0xF0000000),
+    /// never a fixed `PROC_*_INIT_INO`, which Linux shows only in the initial
+    /// namespaces and crun compares with; the cgroup namespace, which the
+    /// container shares with the initial one, keeps its fixed number; and no
+    /// guest-made namespace's number is one of the container's.
+    #[test]
+    fn the_containers_own_namespaces_show_dynamic_numbers() {
+        const PROC_DYNAMIC_FIRST: u64 = 0xF000_0000;
+        let made = [
+            NamespaceKind::User,
+            NamespaceKind::Uts,
+            NamespaceKind::Ipc,
+            NamespaceKind::Pid,
+            NamespaceKind::Net,
+        ];
+        for kind in made {
+            assert!(kind.inode(0) >= PROC_DYNAMIC_FIRST, "{kind:?}");
+        }
+        assert_eq!(NamespaceKind::Cgroup.inode(0), 0xEFFF_FFFB);
+        let mut numbers: Vec<u64> = made.iter().map(|kind| kind.inode(0)).collect();
+        numbers.push(4_026_531_841);
+        numbers.sort();
+        numbers.dedup();
+        assert_eq!(numbers.len(), made.len() + 1, "one number per namespace");
+        for kind in made {
+            assert!(numbers.iter().all(|container| kind.inode(1) > *container));
+        }
+    }
+
     #[test]
     fn a_task_that_makes_no_namespace_shows_the_containers() {
         let mut record = OtherNamespaces::default();
@@ -950,11 +1002,11 @@ mod tests {
         assert!(record.links(t(4), None, None).all_initial());
         assert_eq!(
             record.links(t(4), None, None).target("uts"),
-            Some(Some(b"uts:[4026531838]".to_vec()))
+            Some(Some(b"uts:[4026531843]".to_vec()))
         );
         assert_eq!(
             record.links(t(4), None, None).target("pid_for_children"),
-            Some(Some(b"pid:[4026531836]".to_vec()))
+            Some(Some(b"pid:[4026531845]".to_vec()))
         );
         assert_eq!(record.links(t(4), None, None).target("mnt"), None);
         assert_eq!(record.children_of(t(4)), ChildPidNamespace::Creators);
@@ -976,15 +1028,15 @@ mod tests {
         let links = record.links(t(3), None, None);
         assert_eq!(
             links.target("uts"),
-            Some(Some(b"uts:[4026531842]".to_vec()))
+            Some(Some(b"uts:[4026531846]".to_vec()))
         );
         assert_eq!(
             links.target("ipc"),
-            Some(Some(b"ipc:[4026531843]".to_vec()))
+            Some(Some(b"ipc:[4026531847]".to_vec()))
         );
         assert_eq!(
             links.target("cgroup"),
-            Some(Some(b"cgroup:[4026531844]".to_vec()))
+            Some(Some(b"cgroup:[4026531848]".to_vec()))
         );
         // A fork and a thread share them; a clone with CLONE_NEWUTS makes
         // the next one.
@@ -1045,7 +1097,7 @@ mod tests {
         assert_eq!(record.children_of(t(3)), ChildPidNamespace::Joins(t(4)));
         assert_eq!(
             record.links(t(3), None, None).target("pid_for_children"),
-            Some(Some(b"pid:[4026531842]".to_vec()))
+            Some(Some(b"pid:[4026531846]".to_vec()))
         );
         // The init's own children namespace is its own.
         assert_eq!(record.children_of(t(4)), ChildPidNamespace::Creators);
@@ -1110,7 +1162,7 @@ mod tests {
         );
         assert_eq!(
             record.links(t(3), None, None).target("net"),
-            Some(Some(b"net:[4026531843]".to_vec()))
+            Some(Some(b"net:[4026531847]".to_vec()))
         );
         // A fork and a thread share it; a clone with CLONE_NEWNET, even a
         // thread's, makes the next one, numbered after a UTS namespace the

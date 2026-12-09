@@ -67,16 +67,22 @@ const TIME_NAMESPACE_INODE: u64 = 4_026_531_834;
 
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(#877)
+/// The link a task in the container's own namespaces shows for `name`: the
+/// numbers `NamespaceKind::initial_inode` gives the kinds the record numbers,
+/// dynamic for every namespace Hermit's container makes, the initial ones'
+/// fixed numbers for cgroup and time, which it shares with them
+/// (`tests::a_namespace_files_inode_is_the_number_its_link_shows` holds the
+/// two together).
 fn canonical_namespace_name(name: &OsStr) -> Option<&'static [u8]> {
     match name.to_str()? {
         "cgroup" => Some(b"cgroup:[4026531835]"),
-        "ipc" => Some(b"ipc:[4026531839]"),
+        "ipc" => Some(b"ipc:[4026531844]"),
         "mnt" => Some(b"mnt:[4026531841]"),
         "net" => Some(b"net:[4026531840]"),
-        "pid" | "pid_for_children" => Some(b"pid:[4026531836]"),
+        "pid" | "pid_for_children" => Some(b"pid:[4026531845]"),
         "time" | "time_for_children" => Some(b"time:[4026531834]"),
-        "user" => Some(b"user:[4026531837]"),
-        "uts" => Some(b"uts:[4026531838]"),
+        "user" => Some(b"user:[4026531842]"),
+        "uts" => Some(b"uts:[4026531843]"),
         _ => None,
     }
 }
@@ -3270,11 +3276,11 @@ mod tests {
         assert_eq!(decided("/proc/thread-self"), target(b"3/task/5"));
         assert_eq!(decided("/proc/mounts"), target(b"self/mounts"));
         assert_eq!(decided("/proc/net"), target(b"self/net"));
-        assert_eq!(decided("/proc/self/ns/pid"), target(b"pid:[4026531836]"));
+        assert_eq!(decided("/proc/self/ns/pid"), target(b"pid:[4026531845]"));
         assert_eq!(decided("/proc/3/ns/mnt"), target(b"mnt:[4026531841]"));
         assert_eq!(
             decided("/proc/thread-self/ns/user"),
-            target(b"user:[4026531837]")
+            target(b"user:[4026531842]")
         );
         assert_eq!(
             decided("/proc/3/task/5/ns/net"),
@@ -3359,11 +3365,11 @@ mod tests {
         );
         assert_eq!(
             canonical_namespace_target(Path::new("/proc/123/task/456/ns/user")),
-            Some(b"user:[4026531837]".as_slice())
+            Some(b"user:[4026531842]".as_slice())
         );
         assert_eq!(
             canonical_namespace_target(Path::new("/proc/thread-self/ns/pid_for_children")),
-            Some(b"pid:[4026531836]".as_slice())
+            Some(b"pid:[4026531845]".as_slice())
         );
     }
 
