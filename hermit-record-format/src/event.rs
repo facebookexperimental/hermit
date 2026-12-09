@@ -393,6 +393,13 @@ pub struct MmapEvent {
     pub addr: usize,
     /// The contents of the memory map. Note that this may be less than the
     /// requested `length`.
+    ///
+    /// Encoded as a byte string. bincode writes a byte string exactly as it
+    /// writes a byte sequence (a u64 length, then the bytes), so recordings are
+    /// unchanged, but it reads a byte string with one read for the whole
+    /// buffer, where serde's sequence form reads one byte per call: the verify
+    /// replay of a run spent most of its decoding time there.
+    #[serde(with = "serde_bytes")]
     pub buf: Vec<u8>,
     /// For a `MAP_SHARED` mapping, the file it maps and where, so that replay
     /// makes the mappings of one file share memory as they did here.

@@ -14,6 +14,7 @@ goblin = { version = "0.10.7", features = ["elf32", "elf64", "endian_fd"] }
 libc = "0.2.186"
 reverie-core = { workspace = true }
 serde = { version = "1.0.219", features = ["derive", "rc"] }
+serde_bytes = "0.11.19"
 tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
 
 [dev-dependencies]
