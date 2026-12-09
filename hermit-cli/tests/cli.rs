@@ -17642,6 +17642,126 @@ fn run_kvm_an_open_through_a_procfs_magic_link_is_refused_by_name() {
     );
 }
 
+/// crun's container process, a child of `clone(CLONE_NEWPID)`, opens `/proc`
+/// as an `O_PATH` directory and names files relative to it before it mounts
+/// the container's procfs. Its `/proc` is still the run's procfs, which
+/// numbers it in the run's PID namespace (`proc_self_get_link`), as Detcore
+/// does, so Detcore serves that directory and the names below it as at the
+/// run's root (`Detcore::proc_is_run_procfs`). Before, Detcore served no
+/// `/proc` directory in a nested PID namespace, and on KVM the open reached
+/// the Linux provider's procfs backstop: EACCES, which crun reported as
+/// "open `/proc`: Permission denied" (podman run, S2), and here python's
+/// PermissionError (rc=1). Linux's lines on each backend, at L2. The system's
+/// `/usr/bin/python3`, as in [`run_guest_bind_of_procfs`].
+fn run_proc_handle_in_a_new_pid_namespace(backend: &str) {
+    let host =
+        fs::read_to_string("/proc/sys/kernel/cap_last_cap").expect("read the host's cap_last_cap");
+    let _guard = hermit_run_guard();
+    let script = r#"
+        unshare --pid --fork /usr/bin/python3 -c '
+import os
+d = os.open("/proc", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+for name in ("self/setgroups", "self/status", "sys/kernel/cap_last_cap"):
+    f = os.open(name, os.O_RDONLY | os.O_CLOEXEC, dir_fd=d)
+    print(name, os.read(f, 64).split(b"\n")[0].decode())
+    os.close(f)
+print("getpid", os.getpid())
+'
+        echo "rc=$?"
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        format!(
+            "self/setgroups deny\nself/status Name:\tpython3\nsys/kernel/cap_last_cap {}\n\
+             getpid 1\nrc=0\n",
+            host.trim_end()
+        ),
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_a_proc_handle_in_a_new_pid_namespace_reads_as_on_linux() {
+    if kvm_unavailable("run_kvm_a_proc_handle_in_a_new_pid_namespace_reads_as_on_linux") {
+        return;
+    }
+    run_proc_handle_in_a_new_pid_namespace("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_a_proc_handle_in_a_new_pid_namespace_reads_as_on_linux() {
+    run_proc_handle_in_a_new_pid_namespace("--backend=ptrace");
+}
+
+/// Mount calls whose path is the caller's own descriptor link
+/// (`/proc/self/fd/N`), which Linux follows to the descriptor's file
+/// (`proc_fd_link`): crun walks up from its rootfs with
+/// `mount(NULL, "/proc/self/fd/N", NULL, MS_PRIVATE)` until a mount point
+/// takes it, and the same spelling reaches `umount2` and `pivot_root`. On KVM
+/// the Linux provider passed the name to its host thread literally, where it
+/// named the supervisor's own descriptor N: the walk's EINVALs below the
+/// mount point matched Linux by chance, and at the mount point the call
+/// failed where the guest-mount model, rightly, predicted success, a
+/// divergence refused by name (S2's podman run). The provider now resolves
+/// the task's own descriptor link (reverie-linuxemu `mount_ns`
+/// `own_descriptor_link_object`). Linux's lines on each backend, at L2. The
+/// system's `/usr/bin/python3`, as in [`run_guest_bind_of_procfs`].
+fn run_mount_calls_through_a_descriptor_link(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        mkdir -p /tmp/mp /tmp/um /tmp/nr
+        unshare -m /usr/bin/python3 -c '
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+MS_PRIVATE, MS_REC, MNT_DETACH = 1 << 18, 1 << 14, 2
+def answer(r):
+    return 0 if r == 0 else os.strerror(ctypes.get_errno())
+def link(fd):
+    return b"/proc/self/fd/%d" % fd
+def opath(name):
+    return os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+print("private /:", answer(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None)))
+for d in (b"/tmp/mp", b"/tmp/um", b"/tmp/nr"):
+    print(d.decode(), "tmpfs:", answer(libc.mount(b"none", d, b"tmpfs", 0, None)))
+os.mkdir("/tmp/mp/sub")
+for name in ("/tmp/mp/sub", "/tmp/mp"):
+    fd = opath(name)
+    print("mount private", name, "through its link:", answer(libc.mount(None, link(fd), None, MS_PRIVATE, None)))
+    os.close(fd)
+fd = opath("/tmp/um")
+print("umount2 /tmp/um through its link:", answer(libc.umount2(link(fd), MNT_DETACH)))
+os.close(fd)
+print("/tmp/um still a mount:", os.path.ismount("/tmp/um"))
+fd = opath("/tmp/nr")
+print("pivot_root /tmp/nr through its link:", answer(libc.syscall(155, link(fd), link(fd))))
+print("root is the new tmpfs:", sorted(os.listdir("/")) == [])
+'
+        echo "rc=$?"
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        "private /: 0\n/tmp/mp tmpfs: 0\n/tmp/um tmpfs: 0\n/tmp/nr tmpfs: 0\n\
+         mount private /tmp/mp/sub through its link: Invalid argument\n\
+         mount private /tmp/mp through its link: 0\n\
+         umount2 /tmp/um through its link: 0\n/tmp/um still a mount: False\n\
+         pivot_root /tmp/nr through its link: 0\nroot is the new tmpfs: True\nrc=0\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_mount_calls_through_a_descriptor_link_reach_its_file() {
+    if kvm_unavailable("run_kvm_mount_calls_through_a_descriptor_link_reach_its_file") {
+        return;
+    }
+    run_mount_calls_through_a_descriptor_link("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_mount_calls_through_a_descriptor_link_reach_its_file() {
+    run_mount_calls_through_a_descriptor_link("--backend=ptrace");
+}
+
 /// A bind of a procfs instance the guest mounted (`mount -t proc proc DIR`,
 /// then `mount --bind DIR DIR2`) on KVM is refused by name: the mount model
 /// identifies an operand on the run's own procfs only, and the new instance
