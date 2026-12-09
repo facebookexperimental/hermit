@@ -25,7 +25,7 @@ fn refusal(call: Sysno, reason: &str) -> reverie::Error {
     anyhow::anyhow!("logical-frontier-effect-unsupported: {call}: {reason}").into()
 }
 
-fn default_child_signal<T>(state: &crate::ThreadState<T>) -> bool {
+pub(crate) fn default_child_signal<T>(state: &crate::ThreadState<T>) -> bool {
     let Some(shadow) = &state.signal_shadow else {
         return false;
     };

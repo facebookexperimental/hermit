@@ -699,17 +699,29 @@ impl Scheduler {
         }
     }
 
-    /// The Tool already ran the ordinary dequeue/duplicate ledger. This
-    /// query authenticates its original kernel siginfo before suppressing a
-    /// default-ignored copy without creating an InboundSignal scheduler turn.
-    pub(crate) fn logical_discard_child_signal(
-        &mut self,
+    /// Authenticate a committed, published, default-ignored notification.
+    /// This is read-only: failed proofs never consume a witness or dequeue.
+    fn logical_ignored_child_witness(
+        &self,
         thread: DetTid,
         code: i32,
         child: i32,
         status: i32,
-    ) -> Result<(), String> {
-        self.logical_effect_is_exclusive(thread)?;
+    ) -> Result<DetPid, String> {
+        let runtime = self
+            .parallel_runtime
+            .as_ref()
+            .ok_or("logical-child-signal-controller-unavailable")?;
+        if let Some(reason) = &runtime.failed {
+            return Err(reason.clone());
+        }
+        if !runtime
+            .logical
+            .as_ref()
+            .is_some_and(|logical| logical.is_computing(thread))
+        {
+            self.logical_effect_is_exclusive(thread)?;
+        }
         let parent = self
             .registered_process(thread)
             .ok_or("logical-frontier-sigchld-parent-unregistered")?;
@@ -731,7 +743,6 @@ impl Scheduler {
         {
             return Err("logical-frontier-sigchld-disposition-unproven".into());
         }
-        let runtime = self.parallel_runtime.as_ref().unwrap();
         let notice = runtime
             .logical_ignored_children
             .get(&(parent, child))
@@ -748,6 +759,29 @@ impl Scheduler {
         if notice.consumed {
             return Err("logical-frontier-sigchld-witness-already-consumed".into());
         }
+        Ok(parent)
+    }
+
+    /// Consume a proved notification after the ordinary dequeue ledger.
+    /// Running compute retains its entire controller state; an ordinary
+    /// non-compute signal callback must still hold exclusive effect custody.
+    pub(crate) fn logical_discard_child_signal(
+        &mut self,
+        thread: DetTid,
+        code: i32,
+        child: i32,
+        status: i32,
+    ) -> Result<(), String> {
+        let parent = self.logical_ignored_child_witness(thread, code, child, status)?;
+        self.logical_consume_child_signal(thread, parent, child)
+    }
+
+    fn logical_consume_child_signal(
+        &mut self,
+        thread: DetTid,
+        parent: DetPid,
+        child: i32,
+    ) -> Result<(), String> {
         if !self.child_exit_sigchld.attributed.contains(&thread) {
             return Err("logical-frontier-sigchld-dequeue-not-attributed".into());
         }
@@ -762,6 +796,37 @@ impl Scheduler {
         self.blocked.sigchld_fenced.remove(&parent);
         self.blocked.sigchld_ready.remove(&thread);
         Ok(())
+    }
+
+    /// An ignored kernel notification is transport, not an ordered effect.
+    /// The caller holds the scheduler lock for validation, dequeue and witness
+    /// consumption. Do not route through ordinary RPC/time publication or
+    /// signal admission: either would expose the host-timed delivery counter.
+    pub(crate) fn logical_discard_child_signal_transport(
+        &mut self,
+        thread: DetTid,
+        mm: MmId,
+        region: u64,
+        code: i32,
+        child: i32,
+        status: i32,
+    ) -> Result<(), String> {
+        self.parallel_runtime
+            .as_ref()
+            .and_then(|runtime| runtime.logical.as_ref())
+            .ok_or("logical-child-signal-controller-unavailable")?
+            .check_compute_transport(thread, mm, region)?;
+        let parent = self.logical_ignored_child_witness(thread, code, child, status)?;
+        self.child_exit_sigchld_control_for_receiver(
+            thread,
+            child_exit_sigchld::ChildExitSigchldControl::Taken {
+                code,
+                pid: child,
+                value: 0,
+                admits: true,
+            },
+        );
+        self.logical_consume_child_signal(thread, parent, child)
     }
 
     /// Authenticate an effect prehook against the controller's actual custody.
@@ -1633,6 +1698,199 @@ mod tests {
             scheduler.logical_effect_has_sole_task(parent),
             Ok(false),
             "an incompletely registered sibling cannot make a process single-threaded"
+        );
+    }
+
+    #[test]
+    fn ignored_child_notification_preserves_running_compute_frontier() {
+        let (mut scheduler, parent, child, ready) = logical_child_exit_fixture();
+        scheduler
+            .logical_child_exit_admission(child, child)
+            .unwrap();
+        scheduler
+            .logical_remember_discarded_child(parent, child)
+            .unwrap();
+        scheduler.child_exit_publications_pending.insert(child);
+        assert!(scheduler.complete_child_exit_publication(child));
+        let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+        runtime.serial_owner = None;
+        runtime
+            .logical
+            .as_mut()
+            .unwrap()
+            .step(LogicalTime::ZERO, &BTreeSet::new())
+            .unwrap();
+        let grant = ready.try_read().unwrap().unwrap();
+        let before = format!("{:?}", runtime.logical);
+        // The real delivery stop occurs after Ready/a retained poll released
+        // the parent. No Arrived event or counter settlement has occurred.
+        assert!(scheduler.logical_effect_is_exclusive(parent).is_err());
+        assert_eq!(
+            scheduler.child_exit_sigchld_control_for_receiver(
+                parent,
+                child_exit_sigchld::ChildExitSigchldControl::Taken {
+                    code: libc::CLD_EXITED,
+                    pid: child.as_raw(),
+                    value: 0,
+                    admits: true,
+                },
+            ),
+            child_exit_sigchld::ChildExitSigchldAnswer::Claimed(false)
+        );
+        assert_eq!(
+            scheduler.logical_discard_child_signal(parent, libc::CLD_EXITED, child.as_raw(), 17),
+            Ok(()),
+            "a proved ignored child notification must not end a compute region"
+        );
+        assert_eq!(
+            format!("{:?}", scheduler.parallel_runtime.as_ref().unwrap().logical),
+            before
+        );
+        // The same region still accepts its eventual syscall endpoint.
+        scheduler
+            .parallel_runtime
+            .as_mut()
+            .unwrap()
+            .logical_arrived(parent, MmId::initial(parent), grant.region, 19)
+            .unwrap();
+    }
+
+    #[test]
+    fn ignored_child_transport_authenticates_before_dequeue_and_preserves_region() {
+        let (mut scheduler, parent, child, ready) = logical_child_exit_fixture();
+        scheduler
+            .logical_remember_discarded_child(parent, child)
+            .unwrap();
+        scheduler.child_exit_publications_pending.insert(child);
+        let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+        runtime.serial_owner = None;
+        runtime
+            .logical
+            .as_mut()
+            .unwrap()
+            .step(LogicalTime::ZERO, &BTreeSet::new())
+            .unwrap();
+        let grant = ready.try_read().unwrap().unwrap();
+        let before = format!("{:?}", runtime.logical);
+        for (mm, region, code, pid, status, expected) in [
+            (
+                MmId::initial(child),
+                grant.region,
+                libc::CLD_EXITED,
+                child.as_raw(),
+                17,
+                "logical-signal-transport-stale-region",
+            ),
+            (
+                MmId::initial(parent),
+                grant.region + 1,
+                libc::CLD_EXITED,
+                child.as_raw(),
+                17,
+                "logical-signal-transport-stale-region",
+            ),
+            (
+                MmId::initial(parent),
+                grant.region,
+                libc::SI_USER,
+                child.as_raw(),
+                17,
+                "logical-frontier-sigchld-siginfo-mismatch",
+            ),
+            (
+                MmId::initial(parent),
+                grant.region,
+                libc::CLD_EXITED,
+                child.as_raw(),
+                18,
+                "logical-frontier-sigchld-siginfo-mismatch",
+            ),
+            (
+                MmId::initial(parent),
+                grant.region,
+                libc::CLD_EXITED,
+                99,
+                17,
+                "logical-frontier-sigchld-without-committed-exit",
+            ),
+            (
+                MmId::initial(parent),
+                grant.region,
+                libc::CLD_EXITED,
+                child.as_raw(),
+                17,
+                "logical-frontier-sigchld-before-publication",
+            ),
+        ] {
+            assert_eq!(
+                scheduler
+                    .logical_discard_child_signal_transport(parent, mm, region, code, pid, status)
+                    .unwrap_err(),
+                expected
+            );
+            assert!(scheduler.child_exit_sigchld.attributed.is_empty());
+            assert!(
+                !scheduler
+                    .parallel_runtime
+                    .as_ref()
+                    .unwrap()
+                    .logical_ignored_children[&(parent, child.as_raw())]
+                    .consumed
+            );
+            assert_eq!(
+                format!("{:?}", scheduler.parallel_runtime.as_ref().unwrap().logical),
+                before
+            );
+        }
+        assert!(scheduler.complete_child_exit_publication(child));
+        scheduler
+            .logical_discard_child_signal_transport(
+                parent,
+                MmId::initial(parent),
+                grant.region,
+                libc::CLD_EXITED,
+                child.as_raw(),
+                17,
+            )
+            .unwrap();
+        assert!(scheduler.child_exit_sigchld.attributed.is_empty());
+        assert!(scheduler.blocked.sigchld_ready.is_empty());
+        assert!(scheduler.blocked.sigchld_fenced.is_empty());
+        assert_eq!(
+            format!("{:?}", scheduler.parallel_runtime.as_ref().unwrap().logical),
+            before
+        );
+        assert_eq!(
+            scheduler
+                .logical_discard_child_signal_transport(
+                    parent,
+                    MmId::initial(parent),
+                    grant.region,
+                    libc::CLD_EXITED,
+                    child.as_raw(),
+                    17
+                )
+                .unwrap_err(),
+            "logical-frontier-sigchld-witness-already-consumed"
+        );
+        scheduler
+            .parallel_runtime
+            .as_mut()
+            .unwrap()
+            .logical_arrived(parent, MmId::initial(parent), grant.region, 19)
+            .unwrap();
+        assert_eq!(
+            scheduler
+                .logical_discard_child_signal_transport(
+                    parent,
+                    MmId::initial(parent),
+                    grant.region,
+                    libc::CLD_EXITED,
+                    child.as_raw(),
+                    17
+                )
+                .unwrap_err(),
+            "logical-signal-transport-stale-region"
         );
     }
 

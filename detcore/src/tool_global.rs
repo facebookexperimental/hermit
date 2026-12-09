@@ -3613,7 +3613,30 @@ impl GlobalTool for GlobalState {
                 let result = if sched.backend_failed() || !sched.rpc_incarnation_matches(tid, mm) {
                     Err("logical-child-signal-stale-incarnation".to_owned())
                 } else {
-                    sched.logical_discard_child_signal(tid, code, child, status)
+                    sched
+                        .logical_effect_is_exclusive(tid)
+                        .and_then(|()| sched.logical_discard_child_signal(tid, code, child, status))
+                };
+                return (None, GlobalResponse::LogicalDiscardChildSignal(result));
+            }
+            (
+                _,
+                mm,
+                GlobalRequest::LogicalDiscardChildSignalTransport {
+                    region,
+                    code,
+                    child,
+                    status,
+                },
+            ) => {
+                let mut sched = self.sched.lock().unwrap();
+                let tid = DetTid::from_raw(from.as_raw());
+                let result = if sched.backend_failed() || !sched.rpc_incarnation_matches(tid, mm) {
+                    Err("logical-child-signal-stale-incarnation".to_owned())
+                } else {
+                    sched.logical_discard_child_signal_transport(
+                        tid, mm, region, code, child, status,
+                    )
                 };
                 return (None, GlobalResponse::LogicalDiscardChildSignal(result));
             }
@@ -4934,7 +4957,8 @@ impl GlobalState {
             | GlobalRequest::LogicalComputeProgress { .. }
             | GlobalRequest::LogicalComputeArrived { .. }
             | GlobalRequest::LogicalEffectCheck
-            | GlobalRequest::LogicalDiscardChildSignal { .. } => {
+            | GlobalRequest::LogicalDiscardChildSignal { .. }
+            | GlobalRequest::LogicalDiscardChildSignalTransport { .. } => {
                 unreachable!("compute controls handled before ordinary publication")
             }
             GlobalRequest::PrepareNativeExec(_)
@@ -9147,8 +9171,10 @@ pub enum SignalScope {
 /// scheduler-managed pipe end keeps its host identity for the reopen check.
 /// 66 adds logical-frontiers compute/effect request and response variants,
 /// with their settlement, grant, continuous-clock and timeslice payloads
-/// covered by the wire digest. 66 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 66;
+/// covered by the wire digest. 67 adds the region-bound ignored-child signal
+/// transport request, which never publishes a clock or ends compute.
+/// 67 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 67;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10269,6 +10295,18 @@ pub enum GlobalRequest {
         /// Authentic backend siginfo's child PID.
         child: i32,
         /// Authentic backend siginfo's exit status.
+        status: i32,
+    },
+    /// Dequeue a proved ignored child notification inside retained compute.
+    /// Appended last; no ordinary clock or CPU publication accompanies it.
+    LogicalDiscardChildSignalTransport {
+        /// Persistent compute permission; validated against the live owner.
+        region: u64,
+        /// Authentic kernel child-exit siginfo code.
+        code: i32,
+        /// Authentic kernel child PID, in the receiver's namespace.
+        child: i32,
+        /// Authentic kernel child exit status.
         status: i32,
     },
 }
@@ -12547,6 +12585,46 @@ where
             },
         ))
         .await;
+    match response.1 {
+        GlobalResponse::LogicalDiscardChildSignal(result) => {
+            result.map_err(|error| anyhow::anyhow!(error).into())
+        }
+        other => Err(anyhow::anyhow!("logical-child-signal-wrong-response: {other:?}").into()),
+    }
+}
+
+/// A pre-Arrived notification has no guest-visible effect. Authenticate and
+/// consume its committed witness without sampling or publishing a local
+/// clock, CPU envelope, scheduler turn, floor or compute endpoint.
+pub(crate) async fn logical_discard_child_signal_transport<G, T>(
+    guest: &mut G,
+    info: &[u8; reverie::SIGNAL_INFO_SIZE],
+) -> Result<(), reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let (code, child) = crate::scheduler::child_exit_sigchld::siginfo_code_and_pid(info);
+    let status = i32::from_ne_bytes(info[24..28].try_into().expect("siginfo status field"));
+    let state = guest.thread_state();
+    let region = state
+        .parallel_compute_wave
+        .ok_or_else(|| anyhow::anyhow!("logical-child-signal-without-compute-region"))?;
+    let response = guest
+        .send_rpc((
+            state.thread_logical_time.clone(),
+            state.mm_id,
+            GlobalRequest::LogicalDiscardChildSignalTransport {
+                region,
+                code,
+                child,
+                status,
+            },
+        ))
+        .await;
+    if response.0.is_some() {
+        return Err(anyhow::anyhow!("logical-child-signal-transport-published-clock").into());
+    }
     match response.1 {
         GlobalResponse::LogicalDiscardChildSignal(result) => {
             result.map_err(|error| anyhow::anyhow!(error).into())

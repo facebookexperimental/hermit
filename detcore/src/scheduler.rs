@@ -10634,6 +10634,9 @@ impl Scheduler {
         // Undecided, with the synthetic SIGCHLD path as before. The new
         // logical policy's physically held parent is the one extra covered
         // state; its controller, not the caller, proves that stop custody.
+        // This proves stable signal state, not a deterministic clock point:
+        // an ignored notification inside retained compute must be consumed
+        // before Arrived, without exposing the physical poll counter.
         let covered = !self.blocked.rt_sigsuspend_blockers.contains_key(&receiving)
             && (self.logical_parent_held_for_child_exit(receiving, child)
                 || self

@@ -5256,6 +5256,26 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         Box::pin(tool_global::parallel_compute_progress(guest, progress)).await
     }
 
+    async fn handle_compute_region_signal<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        stop: reverie::ComputeRegionSignal,
+    ) -> Result<reverie::ComputeRegionSignalAction, Error> {
+        if !self.cfg.logical_parallel_frontiers() || stop.signal() != libc::SIGCHLD {
+            return Ok(reverie::ComputeRegionSignalAction::Observable);
+        }
+        if !parallel_profile::default_child_signal(guest.thread_state()) {
+            return Err(anyhow::anyhow!("logical-frontier-sigchld-disposition-unproven").into());
+        }
+        Box::pin(tool_global::logical_discard_child_signal_transport(
+            guest,
+            stop.info(),
+        ))
+        .await?;
+        guest.thread_state_mut().claimed_sigchld = false;
+        Ok(reverie::ComputeRegionSignalAction::SuppressTransport)
+    }
+
     async fn handle_compute_region_ready<G: Guest<Self>>(
         &self,
         guest: &mut G,

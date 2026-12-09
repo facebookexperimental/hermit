@@ -590,6 +590,30 @@ impl LogicalProgress {
         self.owners.get(&tid).is_some_and(Owner::held)
     }
 
+    pub(super) fn is_computing(&self, tid: DetTid) -> bool {
+        self.owners
+            .get(&tid)
+            .is_some_and(|owner| matches!(owner.stage, Stage::Computing))
+    }
+
+    /// A physical signal-delivery stop inside an existing region is not a
+    /// progress report. Authenticate its permission without sampling, settling
+    /// or changing any counter, round, checkpoint or effect sequence.
+    pub(super) fn check_compute_transport(
+        &self,
+        tid: DetTid,
+        mm: MmId,
+        region: u64,
+    ) -> Result<(), String> {
+        if self.owners.get(&tid).is_some_and(|owner| {
+            owner.mm == mm && owner.region == region && matches!(owner.stage, Stage::Computing)
+        }) {
+            Ok(())
+        } else {
+            Err("logical-signal-transport-stale-region".into())
+        }
+    }
+
     pub(super) fn computing(&self) -> bool {
         self.owners
             .values()

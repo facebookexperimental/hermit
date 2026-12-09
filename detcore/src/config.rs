@@ -487,6 +487,10 @@ mod tests {
         // their settlement/grant payloads, including the continuous clock
         // and timeslice counters they carry. Digests measured at this head.
         (66, "20598ef90c44b17c", "878bf500cb907b38"),
+        // Region-bound ignored-child transport is distinct from an ordinary
+        // effect callback and carries no clock publication. Measured by the
+        // wire-definition control; all prior tuples remain unchanged.
+        (67, "2933e5344c88902e", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

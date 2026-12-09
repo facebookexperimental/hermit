@@ -528,10 +528,43 @@ Default-ignored SIGCHLD needs separate treatment from a guest signal handler.
 The implementation retains an exit witness while the child holds ordered
 effect custody, waits for actual kernel exit publication before any resume,
 and authenticates the resulting notification through the existing dequeue and
-duplicate ledger. Suppressing that proved ignored notification creates no
-additional scheduler turn. A missing witness, caught/blocked signal, unknown
-mask or unresolved publication must refuse. A held computing parent's mask is
+duplicate ledger. At a delivery stop inside retained computation, this happens
+**before Arrived**: a clock-neutral request binds the sender's current memory
+incarnation and region, checks the committed witness and original kernel
+siginfo, and consumes the dequeue ledger under one scheduler lock. Reverie then
+resumes the same region and preserves its timer request. There is no endpoint,
+counter settlement, floor update, new logical round or ordinary signal callback.
+The parent may already have passed a logical quantum physically; that does not
+make the ignored notification an observable clock synchronization.
+
+Previously the ordinary signal callback discarded SIGCHLD only after Arrived
+had settled the parent's physical poll count. That let host-dependent skid
+change later clock reads and ordering. Requiring a particular kind of physical
+hold instead would make admission depend on where a poll happened to stop.
+The transport path therefore proves that the notification has no guest effect,
+rather than treating its physical position as a deterministic boundary.
+
+A missing witness, caught/blocked signal, unknown mask or unresolved publication
+must refuse. Coalesced notifications need not all arrive: unused witnesses
+create neither a synthetic signal nor a missing-delivery obligation. A held computing parent's mask is
 usable only when the controller proves its physical custody and fresh signal
-state; a caller declaration does not establish this fact. These lifecycle
-paths remain under runtime validation; the failed first probe supplies no
-evidence for them.
+state; a caller declaration does not establish this fact. The retained timer
+policy requires overflow records so a disregarded signal stop cannot cancel
+its polling backstop. That capability is checked before retained continuations,
+independently of whether a physical child notification happens to arrive.
+
+The regression control is `tests/c/parallel_ignored_child_clock.c`: the child
+exits immediately, while its parent performs fixed arithmetic across many
+quanta, reads monotonic and realtime clocks, waits, and writes the results
+after joining. Compile it with GCC using
+`-O2 -g0 -static -nostdlib -no-pie -fno-pie -ffreestanding -fno-builtin
+-fno-stack-protector -mno-red-zone -fno-asynchronous-unwind-tables
+-fno-unwind-tables -Wl,--build-id=none -Wl,-e,_start`. Run it with argument
+`run`, a fixed strict epoch, `--experimental-parallel-policy=logical-frontiers`,
+`--experimental-parallel-processes=1` and `2`, and `--max-timeslice=1000000`.
+The current profile also requires `--panic-on-rcb-overshoot`. Compare the entire
+canonical INFO stream, output clock values and final per-owner clocks across
+repeats and widths; a successful exit alone is insufficient. Physical poll
+counters should be retained separately to demonstrate that the control varied
+the physical stop. The automated cross-width gate remains a separate
+before-port requirement.
