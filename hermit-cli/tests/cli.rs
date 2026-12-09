@@ -48477,26 +48477,156 @@ const HERMIT_REQUIRE_DAP_GDB: &str = "HERMIT_REQUIRE_DAP_GDB";
 /// refusal there fails instead.
 const DAP_GDB_REFUSAL: &str = "managed replay does not support this GDB";
 
-/// How long one DAP exchange may take before the test fails rather than hangs.
-/// A reverse request restarts the replay and runs it forward, so it gets more.
-/// Every wait is also cut off at the end of [`DAP_SESSION_BUDGET`].
-const DAP_TIMEOUT: Duration = Duration::from_secs(120);
-const DAP_REVERSE_TIMEOUT: Duration = Duration::from_secs(240);
+/// How much CPU one DAP exchange may use before the test fails rather than
+/// spins: a CPU timeout, counted over hermit-dap and every process it starts
+/// ([`DapSession`]), so that host load, which stretches wall time, cannot
+/// break it (lead-449's CPU-primary rule). A reverse request restarts the
+/// replay and runs it forward, so it gets more. Every wait is also bounded by
+/// the session's [`DAP_SESSION_CPU_BUDGET`] and [`DAP_SESSION_WALL_BACKSTOP`].
+const DAP_TIMEOUT: Duration = Duration::from_secs(10);
+const DAP_REVERSE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long a whole DAP session may run, from spawning hermit-dap, before
-/// scaling by [`dap_wall_timeout_multiplier`].
+/// How much CPU a whole DAP session may use, from spawning hermit-dap,
+/// counted as [`DAP_TIMEOUT`] is. It sits below validate's per-test CPU kill,
+/// 22 CPU-seconds counted over the test's cgroup
+/// (`DEFAULT_TEST_CPU_TIMEOUT_SECONDS` in `ci/manifest-plan/src/timeouts.rs`),
+/// which reports only that the test was stopped, so that a session that spins
+/// fails here, naming the request it waited for, with the DAP transcript. The
+/// 2 CPU-seconds left cover the test's set-up before the session starts. The
+/// heaviest test,
+/// [`hermit_dap_replay_continue_through_deep_recursion_is_fast_and_lands_exactly`],
+/// used 10.3 and 10.5 CPU-seconds in all, set-up included, each run alone in
+/// its own cgroup on devbig449 at load averages of 60 to 76, and 18.8 in one
+/// run at a load average of 80 (the user and system time of the test and the
+/// children it reaped); every other replay test used 2.9 to 6.4 in its
+/// cgroup.
+const DAP_SESSION_CPU_BUDGET: Duration = Duration::from_secs(20);
+
+/// The wall-clock backstop of a DAP session, from spawning hermit-dap, before
+/// scaling by [`dap_wall_timeout_multiplier`]: the bound for an adapter that
+/// hangs without using CPU, which no CPU bound sees. It is generous, since it
+/// is the only wall bound a session has and load stretches wall time.
 ///
-/// Nextest kills a test at 57 s (`.config/nextest.toml`, scaled by the same
+/// Nextest kills a test at 180 s (`.config/nextest.toml`, scaled by the same
 /// multiplier) and reports only `(test timed out)`, so a wait longer than that
 /// can never fail on its own: the hosted runs
 /// <https://github.com/rrnewton/hermit/actions/runs/37134916002> and
 /// <https://github.com/rrnewton/hermit/actions/runs/37126714210> lost which
 /// request hung (<https://github.com/rrnewton/hermit/issues/3651>). Ending the
-/// session 7 s before that kill makes a hang fail with the request it waited
-/// for and the DAP transcript. The 7 s cover what a test does before the
+/// session 30 s before that kill makes a hang fail with the request it waited
+/// for and the DAP transcript. The 30 s cover what a test does before the
 /// session starts: compiling the guest and starting the gdbserver or recording
-/// the guest. The whole attach test, setup included, takes under 1 s locally.
-const DAP_SESSION_BUDGET: Duration = Duration::from_secs(50);
+/// the guest.
+const DAP_SESSION_WALL_BACKSTOP: Duration = Duration::from_secs(150);
+
+/// [`DAP_SESSION_WALL_BACKSTOP`], scaled by [`dap_wall_timeout_multiplier`]:
+/// also the backstop of a test's own waits for a gdbserver it started.
+fn dap_wall_backstop() -> Duration {
+    DAP_SESSION_WALL_BACKSTOP.mul_f64(dap_wall_timeout_multiplier())
+}
+
+/// The bounds of one DAP session: the CPU that hermit-dap and every process
+/// it starts may use, read from their own cgroup where one can be made and
+/// from their process tree otherwise (`kvm_cancellation::CpuMeter`), per
+/// exchange ([`DAP_TIMEOUT`]) and in all ([`DAP_SESSION_CPU_BUDGET`]), and a
+/// wall-clock backstop ([`dap_wall_backstop`]) for an adapter that hangs
+/// without using CPU.
+struct DapSession {
+    meter: kvm_cancellation::CpuMeter,
+    started: Instant,
+    wall_backstop: Duration,
+    /// When the bounds were last checked, so that a run of messages does not
+    /// read the CPU more often than the meter's interval.
+    checked: Instant,
+}
+
+impl DapSession {
+    /// Readies `command`, the adapter, to run in a cgroup of its own; the
+    /// result goes to [`Self::of`] once it is spawned.
+    fn prepare(command: &mut Command) -> Option<kvm_cancellation::BudgetCgroup> {
+        kvm_cancellation::CpuMeter::prepare(command)
+    }
+
+    /// The session of `adapter`, spawned from a command [`Self::prepare`]
+    /// readied with `cgroup`, starting now, with `wall_backstop`.
+    fn of(
+        cgroup: Option<kvm_cancellation::BudgetCgroup>,
+        adapter: &std::process::Child,
+        wall_backstop: Duration,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            meter: kvm_cancellation::CpuMeter::of(cgroup, adapter.id()),
+            started: now,
+            wall_backstop,
+            checked: now,
+        }
+    }
+
+    /// The CPU the session has used so far.
+    fn cpu(&self) -> Duration {
+        self.meter.read()
+    }
+
+    /// How long to wait for the adapter before checking the bounds again.
+    fn check_interval(&self) -> Duration {
+        self.meter.sample_interval().min(
+            self.wall_backstop
+                .saturating_sub(self.started.elapsed())
+                .max(Duration::from_millis(1)),
+        )
+    }
+
+    /// Why a wait for `what`, which began when the session had used
+    /// `exchange_start` of CPU, must stop now, or `None`: the exchange used
+    /// more than its `allowance` of CPU, the session more than
+    /// [`DAP_SESSION_CPU_BUDGET`], or the wall backstop has passed. Checked
+    /// at most once per meter interval.
+    fn exceeded(
+        &mut self,
+        what: &str,
+        exchange_start: Duration,
+        allowance: Duration,
+    ) -> Option<String> {
+        let wall = self.started.elapsed();
+        if self.checked.elapsed() < self.meter.sample_interval() && wall < self.wall_backstop {
+            return None;
+        }
+        self.checked = Instant::now();
+        let cpu = self.meter.read();
+        let source = self.meter.source_name();
+        let exchange = cpu.saturating_sub(exchange_start);
+        if exchange >= allowance {
+            Some(format!(
+                "{what} took {:.2}s of the DAP session's CPU, past its {:.1}s CPU timeout \
+                 ({:.2}s CPU in all over {:.1}s wall, read from the {source})",
+                exchange.as_secs_f64(),
+                allowance.as_secs_f64(),
+                cpu.as_secs_f64(),
+                wall.as_secs_f64()
+            ))
+        } else if cpu >= DAP_SESSION_CPU_BUDGET {
+            Some(format!(
+                "the DAP session used {:.2}s CPU, past its {:.1}s CPU budget, while waiting \
+                 for {what} ({:.1}s wall, read from the {source})",
+                cpu.as_secs_f64(),
+                DAP_SESSION_CPU_BUDGET.as_secs_f64(),
+                wall.as_secs_f64()
+            ))
+        } else if wall >= self.wall_backstop {
+            Some(format!(
+                "timed out after {:.1}s waiting for {what}: the DAP session's {:.0}s wall \
+                 backstop, for an adapter that hangs without using CPU ({:.2}s CPU, read from \
+                 the {source}), which is set below nextest's per-test wall kill",
+                wall.as_secs_f64(),
+                self.wall_backstop.as_secs_f64(),
+                cpu.as_secs_f64()
+            ))
+        } else {
+            None
+        }
+    }
+}
 
 /// The line of `square`'s body in [`DAP_GUEST_SOURCE`], where the tests break.
 const DAP_GUEST_BREAK_LINE: u64 = 4;
@@ -48813,15 +48943,26 @@ struct DapClient {
     /// Every `breakpoint` event received, in full: an editor draws each one.
     breakpoint_events: Vec<serde_json::Value>,
     stderr_path: PathBuf,
-    /// The scaled [`DAP_SESSION_BUDGET`] and the instant it runs out.
-    session_budget: Duration,
-    session_deadline: Instant,
+    /// The session's CPU and wall bounds. Dropped after `adapter`, which is
+    /// killed and reaped first; dropping it then kills whatever the adapter
+    /// left in its cgroup.
+    session: DapSession,
 }
 
 impl DapClient {
-    fn spawn(mut command: Command, stderr_path: PathBuf) -> Self {
-        let session_budget = DAP_SESSION_BUDGET.mul_f64(dap_wall_timeout_multiplier());
-        let session_deadline = Instant::now() + session_budget;
+    fn spawn(command: Command, stderr_path: PathBuf) -> Self {
+        Self::spawn_with_backstop(command, stderr_path, dap_wall_backstop())
+    }
+
+    /// [`Self::spawn`], with `wall_backstop` in place of
+    /// [`dap_wall_backstop`]: only the tests of the session's bounds shorten
+    /// it.
+    fn spawn_with_backstop(
+        mut command: Command,
+        stderr_path: PathBuf,
+        wall_backstop: Duration,
+    ) -> Self {
+        let cgroup = DapSession::prepare(&mut command);
         let stderr =
             fs::File::create(&stderr_path).expect("failed to create the hermit-dap stderr file");
         let mut adapter = command
@@ -48830,6 +48971,7 @@ impl DapClient {
             .stderr(stderr)
             .spawn()
             .expect("failed to spawn hermit-dap");
+        let session = DapSession::of(cgroup, &adapter, wall_backstop);
         let stdin = adapter
             .stdin
             .take()
@@ -48843,8 +48985,7 @@ impl DapClient {
             Box::new(stdin),
             stdout,
             stderr_path,
-            session_budget,
-            session_deadline,
+            session,
         )
     }
 
@@ -48852,8 +48993,7 @@ impl DapClient {
     /// --listen`, or `hermit replay --dap-listen`), and connects to it once
     /// its stderr names the address, as an editor attaching to it would.
     fn connect(mut command: Command, stderr_path: PathBuf) -> Self {
-        let session_budget = DAP_SESSION_BUDGET.mul_f64(dap_wall_timeout_multiplier());
-        let session_deadline = Instant::now() + session_budget;
+        let cgroup = DapSession::prepare(&mut command);
         let stderr =
             fs::File::create(&stderr_path).expect("failed to create the hermit-dap stderr file");
         let mut adapter = KillOnDrop(
@@ -48864,20 +49004,22 @@ impl DapClient {
                 .spawn()
                 .expect("failed to spawn the listening DAP adapter"),
         );
+        let mut session = DapSession::of(cgroup, &adapter.0, dap_wall_backstop());
         let address = loop {
             let text = fs::read_to_string(&stderr_path).unwrap_or_default();
             if let Some(address) = dap_listen_address(&text) {
                 break address;
             }
-            let exited = adapter.0.try_wait().ok().flatten();
-            assert!(
-                exited.is_none() && Instant::now() < session_deadline,
-                "the DAP adapter never said where it listens ({}):\n{text}",
-                exited.map_or_else(
-                    || format!("not within {session_budget:?}"),
-                    |s| s.to_string()
-                )
-            );
+            if let Some(status) = adapter.0.try_wait().ok().flatten() {
+                panic!("the DAP adapter never said where it listens ({status}):\n{text}");
+            }
+            if let Some(problem) = session.exceeded(
+                "the adapter's listening address",
+                Duration::ZERO,
+                DAP_TIMEOUT,
+            ) {
+                panic!("the DAP adapter never said where it listens: {problem}:\n{text}");
+            }
             thread::sleep(Duration::from_millis(20));
         };
         let stream = std::net::TcpStream::connect(&address).unwrap_or_else(|error| {
@@ -48886,14 +49028,7 @@ impl DapClient {
         let reader = stream
             .try_clone()
             .expect("failed to clone the hermit-dap connection");
-        Self::over(
-            adapter,
-            Box::new(stream),
-            reader,
-            stderr_path,
-            session_budget,
-            session_deadline,
-        )
+        Self::over(adapter, Box::new(stream), reader, stderr_path, session)
     }
 
     /// A client that writes requests to `to_adapter` and reads DAP messages
@@ -48903,8 +49038,7 @@ impl DapClient {
         to_adapter: Box<dyn Write + Send>,
         from_adapter: impl std::io::Read + Send + 'static,
         stderr_path: PathBuf,
-        session_budget: Duration,
-        session_deadline: Instant,
+        session: DapSession,
     ) -> Self {
         let (sender, messages) = std::sync::mpsc::channel();
         thread::spawn(move || {
@@ -48962,27 +49096,13 @@ impl DapClient {
             transcript: Vec::new(),
             breakpoint_events: Vec::new(),
             stderr_path,
-            session_budget,
-            session_deadline,
+            session,
         }
     }
 
-    /// `timeout`, cut off at the end of the session budget, and what to add
-    /// to the failure when the cut-off is what runs out.
-    fn session_bound(&self, timeout: Duration) -> (Duration, String) {
-        let left = self
-            .session_deadline
-            .saturating_duration_since(Instant::now());
-        if left < timeout {
-            let note = format!(
-                " (the end of the DAP session's {:?} budget, which is set below \
-                 nextest's per-test wall kill)",
-                self.session_budget
-            );
-            (left, note)
-        } else {
-            (timeout, String::new())
-        }
+    /// The CPU the session has used so far ([`DapSession`]).
+    fn session_cpu(&self) -> Duration {
+        self.session.cpu()
     }
 
     fn adapter_stderr(&self) -> String {
@@ -49038,11 +49158,9 @@ impl DapClient {
         matches: impl Fn(&serde_json::Value) -> bool,
         mut skipped: impl FnMut(serde_json::Value),
     ) -> serde_json::Value {
-        let (bound, cut_off) = self.session_bound(timeout);
-        let deadline = Instant::now() + bound;
+        let exchange_start = self.session.cpu();
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match self.messages.recv_timeout(remaining) {
+            match self.messages.recv_timeout(self.session.check_interval()) {
                 Ok(Ok(message)) => {
                     let text = message.to_string();
                     self.transcript
@@ -49056,12 +49174,13 @@ impl DapClient {
                     skipped(message);
                 }
                 Ok(Err(problem)) => self.fail(&format!("waiting for {what}: {problem}")),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => self.fail(&format!(
-                    "timed out after {bound:?} waiting for {what}{cut_off}"
-                )),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => self.fail(&format!(
                     "hermit-dap closed its output while waiting for {what}"
                 )),
+            }
+            if let Some(problem) = self.session.exceeded(what, exchange_start, timeout) {
+                self.fail(&problem);
             }
         }
     }
@@ -49131,38 +49250,51 @@ impl DapClient {
     }
 
     /// Whether the adapter closes its side of the connection (end of stream)
-    /// within `timeout`; messages that arrive first are only logged. A
-    /// message that cannot be decoded, or a failed read, is not an end of
-    /// stream: it fails the test.
+    /// before the wait passes a bound of the session, with `timeout` as its
+    /// CPU timeout ([`DapSession::exceeded`], whose reason the transcript
+    /// keeps); messages that arrive first are only logged. A message that
+    /// cannot be decoded, or a failed read, is not an end of stream: it fails
+    /// the test.
     fn closed_within(&mut self, timeout: Duration) -> bool {
-        let (bound, _) = self.session_bound(timeout);
-        let deadline = Instant::now() + bound;
+        let exchange_start = self.session.cpu();
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match self.messages.recv_timeout(remaining) {
+            match self.messages.recv_timeout(self.session.check_interval()) {
                 Ok(Ok(message)) => self.transcript.push(format!("<- {message}")),
                 Ok(Err(problem)) => {
                     self.fail(&format!("waiting for the adapter to close: {problem}"))
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return true,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return false,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if let Some(problem) =
+                self.session
+                    .exceeded("the adapter's end of stream", exchange_start, timeout)
+            {
+                self.transcript
+                    .push(format!("(stopped waiting: {problem})"));
+                return false;
             }
         }
     }
 
-    /// Waits up to `timeout` for the adapter to exit and returns its status.
+    /// Waits for the adapter to exit and returns its status; the wait fails
+    /// the test once it passes a bound of the session, with `timeout` as its
+    /// CPU timeout ([`DapSession::exceeded`]).
     fn exit_status(&mut self, timeout: Duration) -> std::process::ExitStatus {
-        let (bound, cut_off) = self.session_bound(timeout);
-        let deadline = Instant::now() + bound;
+        let exchange_start = self.session.cpu();
         loop {
             match self.adapter.0.try_wait() {
                 Ok(Some(status)) => return status,
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
-                Ok(None) => self.fail(&format!(
-                    "hermit-dap did not exit within {bound:?}{cut_off}"
-                )),
+                Ok(None) => {}
                 Err(error) => self.fail(&format!("failed to poll hermit-dap: {error}")),
             }
+            if let Some(problem) =
+                self.session
+                    .exceeded("hermit-dap's exit", exchange_start, timeout)
+            {
+                self.fail(&problem);
+            }
+            thread::sleep(self.session.check_interval());
         }
     }
 
@@ -49338,6 +49470,82 @@ impl DapClient {
     }
 }
 
+/// The text of a panic caught with `catch_unwind`.
+fn caught_panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// A DAP session whose adapter hangs, answering nothing and using no CPU,
+/// fails by name at its wall backstop, naming the request it waited for,
+/// rather than at nextest's kill, which names nothing: the wall bound is the
+/// backstop for exactly this case, which no CPU bound sees (lead-449's
+/// CPU-primary rule). The adapter is `sleep`, and the backstop is shortened
+/// to 2 s.
+#[test]
+fn a_dap_session_whose_adapter_hangs_fails_by_name_at_its_wall_backstop() {
+    let work = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mut hung = Command::new("sleep");
+    hung.arg("600");
+    let started = Instant::now();
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut dap = DapClient::spawn_with_backstop(
+            hung,
+            work.path().join("hung.stderr"),
+            Duration::from_secs(2),
+        );
+        dap.initialize_response();
+    }))
+    .expect_err("a session whose adapter never answers must fail");
+    let message = caught_panic_text(failure.as_ref());
+    assert!(
+        message.starts_with("timed out after")
+            && message.contains(
+                "waiting for the initialize response: the DAP session's 2s wall backstop"
+            ),
+        "{message}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(60), "{message}");
+}
+
+/// A DAP session whose adapter spins without answering fails by name at the
+/// exchange's CPU timeout, read from the adapter's own cgroup, before any wall
+/// bound: the adapter is a shell that loops forever, and the exchange gets
+/// 0.5 CPU-seconds.
+#[test]
+fn a_dap_session_whose_adapter_spins_fails_by_name_at_its_cpu_timeout() {
+    let work = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mut spinning = Command::new("sh");
+    spinning.args(["-c", "while :; do :; done"]);
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut dap = DapClient::spawn_with_backstop(
+            spinning,
+            work.path().join("spinning.stderr"),
+            Duration::from_secs(120),
+        );
+        dap.wait_for(
+            "an answer that never comes",
+            Duration::from_millis(500),
+            |_| false,
+        );
+    }))
+    .expect_err("a session whose adapter spins must fail");
+    let message = caught_panic_text(failure.as_ref());
+    assert!(
+        message.starts_with("an answer that never comes took")
+            && message.contains("past its 0.5s CPU timeout")
+            && !message.contains("wall backstop"),
+        "{message}"
+    );
+}
+
 /// Attaching hermit-dap to `hermit run --gdbserver` must keep the stopped
 /// thread usable across `continue`, `threads` and `stackTrace`.
 ///
@@ -49383,7 +49591,7 @@ fn hermit_dap_attach_keeps_the_thread_across_continue_and_stack_trace() {
             .expect("failed to spawn hermit run --gdbserver"),
     );
 
-    let deadline = Instant::now() + DAP_TIMEOUT;
+    let deadline = Instant::now() + dap_wall_backstop();
     while !tcp_port_is_listening(port) {
         let exited = run.0.try_wait().expect("failed to poll hermit run");
         assert!(
@@ -49448,7 +49656,7 @@ fn hermit_dap_attach_keeps_the_thread_across_continue_and_stack_trace() {
     });
     drop(dap);
 
-    let deadline = Instant::now() + DAP_TIMEOUT;
+    let deadline = Instant::now() + dap_wall_backstop();
     let status = loop {
         if let Some(status) = run.0.try_wait().expect("failed to poll hermit run") {
             break status;
@@ -52049,9 +52257,9 @@ int main(void) {{
 /// recurses.
 const DAP_DEEP_DEPTH: u32 = 1000;
 
-/// The bound on that test's `continue` before scaling by
-/// [`dap_wall_timeout_multiplier`]; see the test's documentation.
-const DAP_DEEP_CONTINUE_BOUND: Duration = Duration::from_secs(20);
+/// The bound on the CPU that test's `continue` may use, counted over the DAP
+/// session ([`DapSession`]); see the test's documentation.
+const DAP_DEEP_CONTINUE_BOUND: Duration = Duration::from_secs(12);
 
 /// The runner's wall-clock timeout multiplier, which also scales its 57 s
 /// per-test wall kill (`.config/nextest.toml`), read the way
@@ -52124,8 +52332,9 @@ fn dap_assert_newest_frames(
 }
 
 /// Runs the deep-recursion guest, `depth` calls deep, to its breakpoint in
-/// `bottom` with one `continue` that must take less than `bound`, then steps
-/// back twice, landing exactly. Returns how long the `continue` took.
+/// `bottom` with one `continue` that must use less than `bound` of the
+/// session's CPU, then steps back twice, landing exactly. Returns the CPU the
+/// `continue` used.
 fn dap_deep_recursion_session(test: &str, depth: u32, bound: Duration) -> Option<Duration> {
     let text = dap_deep_source(depth);
     let expected = format!("d={}", depth + 1);
@@ -52134,13 +52343,15 @@ fn dap_deep_recursion_session(test: &str, depth: u32, bound: Duration) -> Option
     let thread = dap.attach_and_break(&program, &format!("127.0.0.1:{port}"), &source, 4);
 
     let what = "the stop in bottom";
-    let start = Instant::now();
+    let start = dap.session_cpu();
     dap.call("continue", serde_json::json!({"threadId": thread}), bound);
-    let stop = dap.stopped(what, bound.saturating_sub(start.elapsed()));
-    let elapsed = start.elapsed();
-    if elapsed >= bound {
+    let used = dap.session_cpu().saturating_sub(start);
+    let stop = dap.stopped(what, bound.saturating_sub(used));
+    let used = dap.session_cpu().saturating_sub(start);
+    if used >= bound {
         dap.fail(&format!(
-            "the continue through {depth} recursive calls took {elapsed:?}, not under {bound:?}"
+            "the continue through {depth} recursive calls used {used:?} of CPU, not under \
+             {bound:?}"
         ));
     }
     dap_assert_newest_frames(
@@ -52181,7 +52392,7 @@ fn dap_deep_recursion_session(test: &str, depth: u32, bound: Duration) -> Option
         serde_json::json!({"terminateDebuggee": true}),
         DAP_TIMEOUT,
     );
-    Some(elapsed)
+    Some(used)
 }
 
 /// A forward `continue` through deep recursion must stay fast, and stepBack
@@ -52194,19 +52405,26 @@ fn dap_deep_recursion_session(test: &str, depth: u32, bound: Duration) -> Option
 /// arrivals at stack depths up to 1000. Measured on the host recorded in
 /// docs/TESTING_ENVIRONMENTS.md under "Named measurement hosts" with GDB 17.2
 /// and Reverie 4f125805, it took 2.51 s to 2.66 s in eight runs with 8
-/// frames, and 63.45 s with every frame. The bound, 20 s (times
-/// `HERMIT_TEST_WALL_TIMEOUT_MULTIPLIER` when set), is 7.5 times the slowest
-/// capped run and 3.2 times under the uncapped one.
+/// frames, and 63.45 s with every frame.
 ///
-/// The validation runner kills a test at 57 s of wall time
-/// (`.config/nextest.toml`, also times the wall multiplier) and at 22
-/// CPU-seconds counted over the test's cgroup, GDB and Hermit included
+/// The bound, [`DAP_DEEP_CONTINUE_BOUND`], is on the CPU the `continue` and
+/// its stop use, counted over the DAP session's cgroup (hermit-dap, GDB and
+/// the replay), so that host load, which stretches wall time, cannot break it.
+/// On devbig449 at load averages of 65 to 74, with GDB 17.2 and Reverie
+/// b0bfaf0a, the capped `continue` used 4.40 to 5.05 CPU-seconds in five
+/// runs, so the bound, 12, is 2.4 times the most it used. With the cap removed
+/// from hermit-dap-reverse.py in a temporary build, the test failed by name at
+/// the bound ("the stop in bottom took 12.01s of the DAP session's CPU, past
+/// its 12.0s CPU timeout"), after 12.9 s of wall time.
+///
+/// The validation runner kills a test at 180 s of wall time
+/// (`.config/nextest.toml`, times the wall multiplier) and at 22 CPU-seconds
+/// counted over the test's cgroup, GDB and Hermit included
 /// (`DEFAULT_TEST_CPU_TIMEOUT_SECONDS` in `ci/manifest-plan/src/timeouts.rs`).
-/// The whole test took 6.11 s to 6.29 s of wall time and 4.69 s to 4.75 s of
-/// cgroup CPU in three runs in a systemd unit: 4.6 times under the CPU kill
-/// and 9 times under the wall kill. With every frame, the test failed at its
-/// bound after 20.97 s and 20.3 CPU-seconds in two runs, just under the CPU
-/// kill; in the runner, whichever fires first fails the test.
+/// The whole test used 10.3 and 10.5 CPU-seconds, alone in its own cgroup at
+/// the loads above, and 18.8 (the user and system time of the test and the
+/// children it reaped) in one run at a load average of 80: 1.2 to 2.1 times
+/// under the CPU kill.
 ///
 /// Then stepBack must land exactly at the previous two line arrivals: line 8
 /// of `depth(0)` and line 9 of `depth(1)`, more than 1000 frames deep, where
@@ -52214,14 +52432,15 @@ fn dap_deep_recursion_session(test: &str, depth: u32, bound: Duration) -> Option
 /// stack pointers.
 #[test]
 fn hermit_dap_replay_continue_through_deep_recursion_is_fast_and_lands_exactly() {
-    let bound = DAP_DEEP_CONTINUE_BOUND.mul_f64(dap_wall_timeout_multiplier());
-    if let Some(elapsed) = dap_deep_recursion_session(
+    let bound = DAP_DEEP_CONTINUE_BOUND;
+    if let Some(used) = dap_deep_recursion_session(
         "hermit_dap_replay_continue_through_deep_recursion_is_fast_and_lands_exactly",
         DAP_DEEP_DEPTH,
         bound,
     ) {
         eprintln!(
-            "the continue through {DAP_DEEP_DEPTH} recursive calls took {elapsed:?} (bound {bound:?})"
+            "the continue through {DAP_DEEP_DEPTH} recursive calls used {used:?} of CPU (bound \
+             {bound:?})"
         );
     }
 }
