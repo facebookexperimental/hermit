@@ -554,6 +554,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/determinism_loss_then.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/determinism_loss_then.c is owned by hermit-cli/tests/cli.rs and hermit-cli/tests/common/verify_run.rs: it records one determinism loss (a stat of a procfs path whose result buffer holds the path, which Detcore cannot name once the result overwrote it) and then exits, spins or waits on a futex forever, and a_plain_strict_run_that_records_a_determinism_loss_is_refused_by_name, a_timed_out_run_keeps_its_status_and_names_its_determinism_loss, a_deadlocked_run_keeps_its_status_and_names_its_determinism_loss and paired_verify_runs_refuse_a_lossy_deadlock_under_verify_allow_both require how Hermit reports such a run under --strict on ptrace (refused by name with exit 122; the timeout's or the deadlock's status kept, with the loss named; never compared). It stays a fixture because a generic manifest cannot assert Hermit's exit status, class lines and loss lines."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/dir_mtime_entries.c",
       "runner": "hermit-cli/tests/utimensat_mtime.rs",
       "why": "tests/c/dir_mtime_entries.c is owned by hermit-cli/tests/utimensat_mtime.rs: Guest that creates, links, removes and renames names (open with O_CREAT, creat, rename within and across directories, over a name and between two links of one file, RENAME_EXCHANGE, link, unlink, mkdir, rmdir, symlink, mknod, the *at forms, O_TMPFILE and its linkat, each call also made raw through syscall(2)) and checks with lstat that each directory whose entries changed, and each new object, reads an mtime between clock reads taken around the call, while the other test directory, the working directory, a renamed object, a write to an existing name, a rename or exchange between two links of one file, an O_TMPFILE open and failed calls keep their mtime (https://github.com/facebookexperimental/hermit/issues/433). It passes natively, and the Rust integration test runs it natively, under hermit run --strict --verify --verify-strict, requiring bitwise parity with compared INFO messages, and under hermit record start --verify. Driven only by its own integration test, so it is a test-owned guest fixture rather than a manifest-discovered CI program."

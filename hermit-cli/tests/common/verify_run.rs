@@ -414,8 +414,8 @@ fn paired_verify_runs_refuse_a_lossy_deadlock_under_verify_allow_both() {
     assert_eq!(matched["verdict"], "matched", "{matched}");
     assert_eq!(matched["verified"], true, "{matched}");
 
-    let lossy = super::pid_namespace_nested_guest().to_str().unwrap();
-    let guest = [lossy, "init_dies_then_wait"];
+    let lossy = super::determinism_loss_then_guest().to_str().unwrap();
+    let guest = [lossy, "wait"];
     let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let directories = [root.path().join("run1"), root.path().join("run2")];
     for directory in &directories {
@@ -433,7 +433,7 @@ fn paired_verify_runs_refuse_a_lossy_deadlock_under_verify_allow_both() {
                 .any(|line| line == detcore_model::HERMIT_MODEL_DEADLOCK_LINE),
             "{log}"
         );
-        assert!(super::names_the_namespace_init_loss(&log), "{log}");
+        assert!(super::names_the_overwritten_path_loss(&log), "{log}");
         assert!(!log.contains(super::DETERMINISM_LOSS_REFUSAL_LINE), "{log}");
         let record = report(&directory.join("verify-run.json"));
         assert_eq!(record["outcome"]["kind"], "run_failed", "{record}");
