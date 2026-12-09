@@ -17844,6 +17844,47 @@ fn run_ptrace_mount_calls_through_a_descriptor_link_reach_its_file() {
     run_mount_calls_through_a_descriptor_link("--backend=ptrace");
 }
 
+/// crun mounts its container's procfs through a descriptor link
+/// (`mount("proc", "/proc/self/fd/9", "proc", ...)`) in a child of
+/// `clone(CLONE_NEWPID)`. The new instance numbers tasks in that namespace
+/// (`proc_pid_lookup`, `proc_fill_super`'s `task_active_pid_ns`), which the
+/// mount model records with the instance's device
+/// (`PidNamespaces::record_procfs_instance`). It read that device from the
+/// call's target as the guest spelled it, which a descriptor link names as
+/// the directory the new mount covers (a jump through a magic link does not
+/// cross the mount on it), so the instance went unrecorded and numbered tasks
+/// as the container's: the instance's pid 1 named the container's first
+/// process, not the caller. The device now comes from the mount table read
+/// back after the call. Here the instance is mounted over `/proc` itself, so
+/// that it is the caller's `/proc`; its pid 1 is the caller, the namespace's
+/// init, whose `ns/pid` link is the caller's own. Linux's lines, at L2, on
+/// ptrace. (On KVM a nested task's readlink of its own namespace links fails
+/// before the mount, a separate gap.) The system's `/usr/bin/python3`, as in
+/// [`run_guest_bind_of_procfs`].
+#[test]
+fn run_ptrace_a_procfs_mounted_through_a_descriptor_link_numbers_its_namespace() {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        unshare -m -p -f /usr/bin/python3 -c '
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+MS_PRIVATE, MS_REC = 1 << 18, 1 << 14
+def answer(r):
+    return 0 if r == 0 else os.strerror(ctypes.get_errno())
+print("private /:", answer(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None)))
+own = os.readlink("/proc/self/ns/pid")
+fd = os.open("/proc", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+print("proc over /proc through a descriptor link:", answer(libc.mount(b"proc", b"/proc/self/fd/%d" % fd, b"proc", 0, None)))
+print("pid 1 is the caller:", os.readlink("/proc/1/ns/pid") == own)
+'
+        echo "rc=$?"
+    "#;
+    assert_eq!(
+        run_l2_shell_script("--backend=ptrace", script),
+        "private /: 0\nproc over /proc through a descriptor link: 0\npid 1 is the caller: True\nrc=0\n"
+    );
+}
+
 /// A bind of a procfs instance the guest mounted (`mount -t proc proc DIR`,
 /// then `mount --bind DIR DIR2`) on KVM is refused by name: the mount model
 /// identifies an operand on the run's own procfs only, and the new instance

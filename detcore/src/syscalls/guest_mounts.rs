@@ -371,6 +371,20 @@ fn is_new_procfs(op: &MountOp) -> bool {
                 == 0)
 }
 
+/// The raw device of the procfs instance a successful new `proc` mount made,
+/// from the table read back after it: the procfs mount with the highest
+/// unique mount ID, as the kernel hands those out in increasing order
+/// (`mnt_alloc_id`'s cyclic unique ID, `listmount(2)`'s order). `None` when
+/// the table shows no procfs mount.
+fn new_procfs_device(table: &crate::guest_mounts::KernelTable) -> Option<u64> {
+    table
+        .mounts
+        .iter()
+        .filter(|mount| mount.fs_type.as_slice() == b"proc")
+        .max_by_key(|mount| mount.unique_id)
+        .map(|mount| libc::makedev(mount.dev_major, mount.dev_minor))
+}
+
 fn le_u64(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
 }
@@ -1858,6 +1872,11 @@ impl<T: RecordOrReplay> Detcore<T> {
             Ok(table) => table,
             Err(failure) => return failure.after_perform("read-back"),
         };
+        // The device of a procfs instance this call made: the newest procfs
+        // mount in the table read back after it (`new_procfs_device`).
+        let new_procfs = (result.is_ok() && is_new_procfs(op))
+            .then(|| new_procfs_device(&table))
+            .flatten();
         let now = self.mount_clock(guest);
         let reply = crate::tool_global::guest_mounts(
             guest,
@@ -1906,7 +1925,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
                 if result.is_ok() && is_new_procfs(op) && guest.thread_state().nested_pid_namespace
                 {
-                    self.record_procfs_instance(guest, scratch, call).await;
+                    self.record_procfs_instance(guest, new_procfs).await;
                 }
                 Transition::Guest(result.map_err(|errno| Errno::new(errno).into()))
             }
@@ -2567,47 +2586,25 @@ impl<T: RecordOrReplay> Detcore<T> {
     // TODO-HUMAN-REVIEW(nested-containers-X1c): a procfs instance a task in a
     // nested PID namespace mounted, recorded with that namespace.
     /// The calling thread, in a nested PID namespace, has just mounted a new
-    /// procfs instance with `call`: record the instance's raw device number
-    /// with the thread's namespace, in which the instance numbers every task
-    /// (`PidNamespaces::record_procfs_instance`). The device is read from
-    /// the mount's root, the call's own target as the guest spelled it,
-    /// which the new mount now covers. A target that cannot be read leaves
-    /// the instance unrecorded, numbered as the container's, and says so.
-    async fn record_procfs_instance<G: Guest<Self>>(
-        &self,
-        guest: &mut G,
-        scratch: &Scratch,
-        call: Syscall,
-    ) {
-        let (_, args) = call.into_parts();
-        let read = guest
-            .inject_with_retry(raw(
-                Sysno::statx,
-                [
-                    libc::AT_FDCWD as usize,
-                    args.arg1,
-                    0,
-                    STATX_TYPE as usize,
-                    scratch.at(STATX_OFFSET),
-                    0,
-                ],
-            ))
-            .await;
-        let mut stx = [0_u8; 256];
-        let read = read.and_then(|_| {
-            guest
-                .memory()
-                .read_exact(scratch.addr(STATX_OFFSET), &mut stx)
-                .map_err(|_| Errno::EFAULT)
-        });
-        match read {
-            Ok(()) => {
-                let device = libc::makedev(le_u32(&stx, 136), le_u32(&stx, 140));
-                crate::tool_global::record_procfs_instance(guest, device).await;
-            }
-            Err(errno) => tracing::warn!(
-                "[mounts] the root of a procfs instance mounted in a nested PID namespace \
-                 could not be read ({errno}): it numbers tasks as the container's /proc does"
+    /// procfs instance, on raw device `device` (`new_procfs_device`): record
+    /// the instance with the thread's namespace, in which the instance
+    /// numbers every task (`PidNamespaces::record_procfs_instance`). An
+    /// instance whose device the table read back does not show is left
+    /// unrecorded, numbered as the container's, and says so.
+    ///
+    /// The device comes from the mount table, not from a lookup of the call's
+    /// target as the guest spelled it: a target spelled as a descriptor link
+    /// (crun's `mount("proc", "/proc/self/fd/9", "proc", ...)`) still names
+    /// the directory the new mount covers, as Linux's jump through a magic
+    /// link does not cross the mount on it, so its device is the covered file
+    /// system's, not the instance's.
+    async fn record_procfs_instance<G: Guest<Self>>(&self, guest: &mut G, device: Option<u64>) {
+        match device {
+            Some(device) => crate::tool_global::record_procfs_instance(guest, device).await,
+            None => tracing::warn!(
+                "[mounts] the mount table read back after a procfs instance mounted in a nested \
+                 PID namespace shows no new procfs mount: it numbers tasks as the container's \
+                 /proc does"
             ),
         }
     }
