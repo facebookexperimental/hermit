@@ -9589,17 +9589,10 @@ fn detcore_omits_the_procfs_names_outside_the_level_on(test: &str, among: &[&str
     ];
     // KVM's own /proc refuses these level names: its directories (design
     // note, slices B3 and B4), but the caller's own task directories, which
-    // Detcore serves (package K slice K10); and a process's `limits` and
-    // `oom_score_adj`, which Detcore serves over the kernel's file
-    // (387401dc, 74ae693a) and does not yet render without it, as every
-    // per-process file it renders needs a tag its inode numbers have no
-    // room for (`procfs_inode::TAG_BITS`). A process's `io` is Detcore's on
-    // every backend (slice N3 of the kvm lane's verify-100 plan).
-    let kvm_refuses = [
-        "/proc/sys/fs",
-        "/proc/self/limits",
-        "/proc/self/oom_score_adj",
-    ];
+    // Detcore serves (package K slice K10). A process's `io` is Detcore's on
+    // every backend (slice N3 of the kvm lane's verify-100 plan), and so are
+    // its `limits` and `oom_score_adj` (dh-hdqssa).
+    let kvm_refuses = ["/proc/sys/fs"];
     // What KVM's own /proc (until slice B4 of
     // https://github.com/rrnewton/hermit/issues/4266 removes it) and its
     // missing inotify leave unchecked, which the guest names in its output.
@@ -80468,11 +80461,11 @@ read /proc/self/oom_score_adj: 550
 /// and lowering it below the target's minimum without `CAP_SYS_RESOURCE` is
 /// `EACCES` (`__set_oom_adj`); a write through a descriptor of a process
 /// reaped since is `ESRCH`; and a reopen through a descriptor's link names
-/// the same file. Checked against Linux's output, natively, and
-/// at L2 on ptrace. KVM's own /proc refuses these files until Detcore renders
-/// them on every backend.
+/// the same file. Checked against Linux's output, natively, and at L2 on
+/// ptrace and on KVM, where Detcore renders these files (dh-hdqssa).
 #[test]
 fn a_process_reaches_its_own_oom_score_adj_and_limits_by_every_spelling() {
+    let test = "a_process_reaches_its_own_oom_score_adj_and_limits_by_every_spelling";
     let guest = procfs_own_process_guest();
     let native = Command::new(guest)
         .stdin(Stdio::null())
@@ -80481,43 +80474,54 @@ fn a_process_reaches_its_own_oom_score_adj_and_limits_by_every_spelling() {
     assert!(native.status.success(), "native: {native:?}");
     assert_eq!(stdout(&native), PROCFS_OWN_PROCESS_OUTPUT, "native");
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let report = directory.path().join("verify.json");
-    let report_arg = report.to_str().expect("report path is UTF-8");
-    let mut command = hermit_command(&[
-        "run",
-        "--strict",
-        "--verify",
-        "--verify-strict",
-        "--verify-json",
-        report_arg,
-        "--base-env=minimal",
-        "--",
-        guest.to_str().expect("guest path is UTF-8"),
-    ]);
-    let evidence = directory.path().join("hermit");
-    let status = kvm_cancellation::bounded_command_with_budgets(
-        &mut command,
-        &evidence,
-        Duration::from_secs(60),
-        Duration::from_secs(240),
-        "procfs-own-process CPU budget",
-    );
-    let out = fs::read_to_string(evidence.join("stdout")).unwrap_or_default();
-    let err = fs::read_to_string(evidence.join("stderr")).unwrap_or_default();
+    let mut compared = Vec::new();
+    for backend in procfs_backends_among(test, &["ptrace", "kvm"]) {
+        let report = directory.path().join(format!("{backend}.json"));
+        let report_arg = report.to_str().expect("report path is UTF-8");
+        let mut command = hermit_command(&[
+            "--backend",
+            backend,
+            "run",
+            "--strict",
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            report_arg,
+            "--base-env=minimal",
+            "--",
+            guest.to_str().expect("guest path is UTF-8"),
+        ]);
+        let evidence = directory.path().join(backend);
+        let status = kvm_cancellation::bounded_command_with_budgets(
+            &mut command,
+            &evidence,
+            Duration::from_secs(60),
+            Duration::from_secs(240),
+            "procfs-own-process CPU budget",
+        );
+        let out = fs::read_to_string(evidence.join("stdout")).unwrap_or_default();
+        let err = fs::read_to_string(evidence.join("stderr")).unwrap_or_default();
+        assert!(
+            status.success(),
+            "{backend}: {status:?}\nstdout:\n{out}\nstderr:\n{err}"
+        );
+        assert_eq!(out, PROCFS_OWN_PROCESS_OUTPUT, "{backend}: stderr:\n{err}");
+        let verdict: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report).expect("read the verification report"))
+                .expect("parse the verification report");
+        assert_eq!(verdict["bitwise_parity"], true, "{backend}: {verdict}");
+        let messages = &verdict["compared_log_messages"];
+        assert!(
+            messages["left"].as_u64().is_some_and(|count| count > 0)
+                && messages["left"] == messages["right"],
+            "{backend} compared no INFO messages: {verdict}"
+        );
+        compared.push(backend);
+    }
+    eprintln!("{test} compared {compared:?}");
     assert!(
-        status.success(),
-        "{status:?}\nstdout:\n{out}\nstderr:\n{err}"
-    );
-    assert_eq!(out, PROCFS_OWN_PROCESS_OUTPUT, "stderr:\n{err}");
-    let verdict: serde_json::Value =
-        serde_json::from_slice(&fs::read(&report).expect("read the verification report"))
-            .expect("parse the verification report");
-    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
-    let compared = &verdict["compared_log_messages"];
-    assert!(
-        compared["left"].as_u64().is_some_and(|count| count > 0)
-            && compared["left"] == compared["right"],
-        "compared no INFO messages: {verdict}"
+        compared.contains(&"ptrace"),
+        "{test}: ptrace was not compared"
     );
 }
 

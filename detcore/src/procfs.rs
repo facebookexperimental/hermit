@@ -2417,9 +2417,39 @@ impl ProcfsFile {
         };
         Self::PER_PROCESS_KINDS
             .iter()
+            .chain(Self::RECORD_PER_PROCESS_KINDS.iter())
             .find(|(candidate, _)| candidate == kind)
             .map(|(_, name)| *name)
     }
+
+    /// The per-process files Detcore answers from its own per-process
+    /// records, and their names: a process's `limits` (its virtual resource
+    /// limits) and its `oom_score_adj` files (Detcore's record of the value;
+    /// `oom_score`'s reads are refused by name). Rendered on every backend
+    /// like the files of [`Self::PER_PROCESS_KINDS`], they are numbered
+    /// otherwise: those files' tags fill the inode layout, so these take
+    /// hashed numbers under the fdinfo tag
+    /// (`procfs_inode::per_process_inode`), and every other per-process
+    /// file keeps its number.
+    const RECORD_PER_PROCESS_KINDS: [(ProcfsKind, &'static str); 4] = [
+        (ProcfsKind::Limits, "limits"),
+        (
+            ProcfsKind::Oom(crate::oom_score_adj::OomFile::ScoreAdj),
+            "oom_score_adj",
+        ),
+        (
+            ProcfsKind::Oom(crate::oom_score_adj::OomFile::Adj),
+            "oom_adj",
+        ),
+        (
+            ProcfsKind::Oom(crate::oom_score_adj::OomFile::Score),
+            "oom_score",
+        ),
+    ];
+
+    /// The names of [`Self::RECORD_PER_PROCESS_KINDS`].
+    pub(crate) const RECORD_PER_PROCESS_NAMES: [&'static str; 4] =
+        ["limits", "oom_score_adj", "oom_adj", "oom_score"];
 
     /// The per-process files Detcore renders, and their names. `mountinfo`
     /// and `mounts` only in a session with a container mount table
@@ -3073,6 +3103,11 @@ impl ProcfsFile {
             // The rows are the lock ledger's as the first read finds it
             // (`Detcore::ledger_locks_text`).
             ProcfsKind::Locks => b"",
+            // The bytes are the reader's own virtual resource limits, and the
+            // value in Detcore's record of the process the open bound, which
+            // each read supplies (`ProcfsSnapshotContext::guest_limits`,
+            // `guest_oom`).
+            ProcfsKind::Limits | ProcfsKind::Oom(_) => b"",
             // The text is the address space's mappings as the backend's
             // memory map lists them at the first read
             // (`Detcore::render_address_space_file`).

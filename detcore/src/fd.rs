@@ -2888,6 +2888,12 @@ impl DetFd {
         self.with_description(|d| d.procfs.as_ref().and_then(ProcfsFile::oom_file))
     }
 
+    /// The process a `limits` or `oom_score_adj` file's open bound it to
+    /// (`ProcfsFile::owner_process`); `None` for any other file.
+    pub(crate) fn procfs_owner_process(&self) -> Option<crate::types::DetPid> {
+        self.with_description(|d| d.procfs.as_ref().and_then(ProcfsFile::owner_process))
+    }
+
     /// For a process's `limits`, the process its open bound it to
     /// (`ProcfsFile::owner_process`); `None` for any other file.
     pub(crate) fn procfs_limits_owner(&self) -> Option<Option<crate::types::DetPid>> {

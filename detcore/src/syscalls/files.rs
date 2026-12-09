@@ -5485,6 +5485,12 @@ impl<T: RecordOrReplay> Detcore<T> {
     async fn capable_sys_resource<G: Guest<Self>>(&self, guest: &mut G) -> Result<bool, Error> {
         const PROC_USER_INIT_INO: u64 = 0xEFFF_FFFD;
         const CAP_SYS_RESOURCE: u32 = 24;
+        // Where guest threads are no host tasks (KVM), the guest runs in the
+        // user namespace of Hermit's container, never the initial one, so no
+        // task of it has the capability there; no host link names it.
+        if !crate::procfs_inode::tool_can_name_guest_descriptors(&self.cfg.backend) {
+            return Ok(false);
+        }
         let tid = guest.tid().as_raw();
         let link = crate::host_fs::read_link(format!("/proc/{tid}/ns/user"));
         match link {
