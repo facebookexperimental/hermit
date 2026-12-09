@@ -50,6 +50,21 @@ fn is_proc_id(component: &OsStr) -> bool {
         })
 }
 
+/// The number the run's first mount namespace shows, as its nsfs file's
+/// inode and its `ns/mnt` link's `mnt:[N]` (`canonical_namespace_name`).
+pub(crate) const INITIAL_MOUNT_NAMESPACE_INODE: u64 = 4_026_531_841;
+
+/// The number a mount namespace the guest made shows is this plus its number
+/// in the guest-mount model (`GuestMountState::mount_namespace_inode`), apart
+/// from the numbers the record of namespaces gives the other kinds
+/// (`NamespaceKind::inode`).
+pub(crate) const GUEST_MOUNT_NAMESPACE_INODE_BASE: u64 =
+    INITIAL_MOUNT_NAMESPACE_INODE + 0x0080_0000;
+
+/// The number every time namespace link shows: the run's own, the only one,
+/// since a new time namespace is refused (`namespace_refusal`).
+const TIME_NAMESPACE_INODE: u64 = 4_026_531_834;
+
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(#877)
 fn canonical_namespace_name(name: &OsStr) -> Option<&'static [u8]> {
@@ -98,6 +113,12 @@ fn canonical_namespace_target(path: &Path) -> Option<&'static [u8]> {
         _ => return None,
     };
     canonical_namespace_name(namespace)
+}
+
+/// Whether `path` spells a mount namespace link (`/proc/<pid>/ns/mnt`, and
+/// the other spellings [`is_namespace_link_spelling`] takes).
+fn names_mount_namespace_link(path: &Path) -> bool {
+    namespace_link_subject(path).is_some_and(|(_, name)| name == "mnt")
 }
 
 /// Whether `path` spells a namespace link (`/proc/<pid>/ns/<name>`,
@@ -1079,6 +1100,14 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
             }
         };
+        // A mount namespace's number is the guest-mount model's, which the
+        // nsfs file's inode shows too (`Self::namespace_link_inode`).
+        if name == "mnt" {
+            let inode = crate::tool_global::mount_namespace_inode(guest, task)
+                .await
+                .unwrap_or(INITIAL_MOUNT_NAMESPACE_INODE);
+            return Some(Ok(format!("mnt:[{inode}]").into_bytes()));
+        }
         // The calling thread's own links can differ from the container's
         // only once it, or a task it descends from, made or entered a
         // namespace; another task's are asked of the record.
@@ -1092,6 +1121,50 @@ impl<T: RecordOrReplay> Detcore<T> {
             Some(Some(target)) => Some(Ok(target)),
             Some(None) => Some(Err(Errno::ENOENT)),
             None => Some(Ok(fixed.to_vec())),
+        }
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-nslinks): the inode number of a
+    // namespace link's nsfs file.
+    /// The number of the namespace the link spelled `path` names, which its
+    /// nsfs file shows as `st_ino` and the link as `kind:[N]` (one number on
+    /// Linux: `ns_get_name` prints `ns->inum`, which `nsfs_init_inode` makes
+    /// the inode's number): the record's (`NamespaceKind::inode`), by the
+    /// same subject task and record as [`Self::namespace_link_target`]; for a
+    /// mount namespace the guest-mount model's
+    /// (`GuestMountState::mount_namespace_inode`), and for a time namespace
+    /// the run's own. Never the host's number, which the kernel hands out
+    /// host-wide and gives again once a namespace dies, so that one run could
+    /// see a dead namespace's number on a new one and the next run not.
+    /// `None` for a spelling that names no namespace link, a task the procfs
+    /// instance does not show, and a `pid_for_children` link with no target.
+    pub(crate) async fn namespace_link_inode<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        path: &Path,
+    ) -> Option<u64> {
+        use crate::scheduler::other_namespaces::NsfsTarget;
+        let (subject, name) = namespace_link_subject(path)?;
+        if name == "mnt" {
+            let task = match subject {
+                NamespaceLinkSubject::OwnProcess => self.own_detpid(guest),
+                NamespaceLinkSubject::OwnThread => guest.thread_state().dettid,
+                NamespaceLinkSubject::Task(number) => {
+                    self.namespace_link_task(guest, path, number).await?
+                }
+            };
+            return Some(
+                crate::tool_global::mount_namespace_inode(guest, task)
+                    .await
+                    .unwrap_or(INITIAL_MOUNT_NAMESPACE_INODE),
+            );
+        }
+        match self.nsfs_target_of(guest, path).await? {
+            NsfsTarget::Recorded(kind, id) => Some(kind.inode(id)),
+            NsfsTarget::Time => Some(TIME_NAMESPACE_INODE),
+            // Answered above, by the mount model.
+            NsfsTarget::Mount => None,
         }
     }
 
@@ -2377,8 +2450,11 @@ impl<T: RecordOrReplay> Detcore<T> {
         // A namespace link of a task whose links may differ from the
         // container's: the record's target (`Detcore::namespace_link_target`),
         // answered here as every decided link is, so that no backend's `/proc`
-        // is asked for it (KVM's refuses the namespace links).
-        if guest.thread_state().namespaces_differ
+        // is asked for it (KVM's refuses the namespace links). A mount
+        // namespace link always: the guest-mount model numbers mount
+        // namespaces, which the record, and so `namespaces_differ`, leaves
+        // out, and its nsfs file shows the same number (`namespace_link_inode`).
+        if (guest.thread_state().namespaces_differ || names_mount_namespace_link(path))
             && let Some(target) = self.namespace_link_target(guest, path).await
         {
             let size = readlink_size(buffer_len)?;
@@ -3008,6 +3084,47 @@ mod tests {
     }
 
     use super::*;
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-nslinks): one number per namespace.
+    /// The number a namespace's nsfs file shows as its inode is the one its
+    /// link shows as `kind:[N]`, as on Linux (`ns_get_name`,
+    /// `nsfs_init_inode`): for each of the container's namespaces the fixed
+    /// name Detcore always showed, and for the time namespace the only one.
+    /// A mount namespace a guest made is numbered apart from the record's
+    /// numbers for the other kinds, and inside the 32 bits Linux's
+    /// `ns->inum` has.
+    #[test]
+    fn a_namespace_files_inode_is_the_number_its_link_shows() {
+        use crate::scheduler::other_namespaces::NAMESPACE_INODE_BASE;
+        use crate::scheduler::other_namespaces::NamespaceKind;
+        let shown = |name: &str| canonical_namespace_name(OsStr::new(name)).map(<[u8]>::to_vec);
+        assert_eq!(
+            shown("mnt"),
+            Some(format!("mnt:[{INITIAL_MOUNT_NAMESPACE_INODE}]").into_bytes())
+        );
+        for name in ["time", "time_for_children"] {
+            assert_eq!(
+                shown(name),
+                Some(format!("time:[{TIME_NAMESPACE_INODE}]").into_bytes())
+            );
+        }
+        for kind in [
+            NamespaceKind::User,
+            NamespaceKind::Uts,
+            NamespaceKind::Ipc,
+            NamespaceKind::Pid,
+            NamespaceKind::Cgroup,
+            NamespaceKind::Net,
+        ] {
+            assert_eq!(
+                shown(kind.link_name()),
+                Some(format!("{}:[{}]", kind.link_name(), kind.inode(0)).into_bytes())
+            );
+        }
+        assert!(GUEST_MOUNT_NAMESPACE_INODE_BASE > NAMESPACE_INODE_BASE + u64::from(u16::MAX));
+        assert!(GUEST_MOUNT_NAMESPACE_INODE_BASE + u64::from(u16::MAX) < u64::from(u32::MAX));
+    }
 
     /// The devices read once are the pipe and socket filesystems' own: a
     /// fresh pipe and socket show the same ones, and the two differ.

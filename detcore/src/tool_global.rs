@@ -6739,6 +6739,17 @@ impl GlobalState {
                 let sched = self.lock_rpc_scheduler(false).await;
                 R::NamespaceLinks(sched.thread_tree.namespace_links(task))
             }
+            GlobalRequest::MountNamespaceInode(task) => {
+                // Taken under the scheduler lock, as the model's other
+                // readers order themselves against its changes.
+                let _sched = self.lock_rpc_scheduler(false).await;
+                R::MountNamespaceInode(
+                    self.guest_mounts
+                        .lock()
+                        .unwrap()
+                        .mount_namespace_inode(task),
+                )
+            }
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(nested-containers-X1c): PID-scoped procfs
             // instances.
@@ -9696,8 +9707,10 @@ pub enum SignalScope {
 /// each PID namespace (`Guest::namespace_pids`). 87 adds
 /// `EnterPidNamespaceForChildren`, the record of a setns into a PID namespace,
 /// and `ProcessNamespaceLinks`, the namespaces a setns through a pidfd enters.
-/// 87 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 87;
+/// 88 adds `MountNamespaceInode`, the number a task's `ns/mnt` link and its nsfs
+/// file show, and `OpenFileDescription::nsfs_inode`, the number an nsfs file
+/// opened by a namespace link shows. 88 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 88;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10875,6 +10888,9 @@ pub enum GlobalRequest {
     /// through a pidfd for it enters (`ThreadTree::namespace_links`).
     /// Appended last.
     ProcessNamespaceLinks(DetPid),
+    /// The number this task's mount namespace shows as its `ns/mnt` link's
+    /// nsfs inode (`GuestMountState::mount_namespace_inode`). Appended last.
+    MountNamespaceInode(DetTid),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -11383,6 +11399,9 @@ pub enum GlobalResponse {
     /// The answer to `GlobalRequest::ProcessNamespaceLinks`: `None` for a
     /// process the scheduler does not know. Appended last.
     ProcessNamespaceLinks(Option<crate::scheduler::other_namespaces::NamespaceLinks>),
+    /// The answer to `GlobalRequest::MountNamespaceInode`: `None` while the
+    /// guest-mount model knows no namespace. Appended last.
+    MountNamespaceInode(Option<u64>),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -12492,6 +12511,24 @@ where
         GlobalResponse::NamespaceLinks(links) => Some(links),
         GlobalResponse::ThreadExited => None,
         other => panic!("unexpected response to NamespaceLinks: {other:?}"),
+    }
+}
+
+/// The number `task`'s mount namespace shows as its `ns/mnt` link's nsfs
+/// inode (`GlobalRequest::MountNamespaceInode`), or `None` while the
+/// guest-mount model knows no namespace.
+pub(crate) async fn mount_namespace_inode<G, T>(guest: &mut G, task: DetTid) -> Option<u64>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::MountNamespaceInode(task))
+        .await
+        .1
+    {
+        GlobalResponse::MountNamespaceInode(inode) => inode,
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to MountNamespaceInode: {other:?}"),
     }
 }
 

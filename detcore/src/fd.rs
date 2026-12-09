@@ -1230,6 +1230,17 @@ struct OpenFileDescription {
     #[serde(default)]
     nsfs_target: Option<crate::scheduler::other_namespaces::NsfsTarget>,
     // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-nslinks): the inode number an nsfs
+    // file shows.
+    /// The number this nsfs file shows as its inode (`st_ino`), the `N` its
+    /// namespace link showed as `kind:[N]` when the guest opened it by that
+    /// link (`Detcore::namespace_link_inode`); `None` for every other file.
+    /// Fixed at the open, as the namespace a Linux nsfs file names is, so a
+    /// later `setns` or `unshare` by the opener does not change it. See
+    /// `nsfs_inode`.
+    #[serde(default)]
+    nsfs_inode: Option<u64>,
+    // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(#2373)
     /// The `flock(2)` mode this open file description currently holds, as the
     /// bare `LOCK_SH`/`LOCK_EX` constant, or `None` when it holds no lock.
@@ -1492,6 +1503,7 @@ impl std::fmt::Debug for OpenFileDescription {
         debug.field("socket_family", &self.socket_family);
         debug.field("net_namespace", &self.net_namespace);
         debug.field("nsfs_target", &self.nsfs_target);
+        debug.field("nsfs_inode", &self.nsfs_inode);
         debug.field("flock_mode", &self.flock_mode);
         debug.field("flock_mode_known", &self.flock_mode_known);
         debug.field("flock_mode_ever_known", &self.flock_mode_ever_known);
@@ -1887,6 +1899,7 @@ impl DetFd {
                 socket_family: 0,
                 net_namespace: None,
                 nsfs_target: None,
+                nsfs_inode: None,
                 flock_mode: None,
                 flock_mode_known: true,
                 flock_mode_ever_known: true,
@@ -4230,6 +4243,18 @@ impl DetFd {
     /// namespace link; `None` otherwise.
     pub(crate) fn nsfs_target(&self) -> Option<crate::scheduler::other_namespaces::NsfsTarget> {
         self.with_description(|d| d.nsfs_target)
+    }
+
+    /// Record the number this nsfs file shows as its inode, which its
+    /// namespace link showed as the guest opened it by that link.
+    pub(crate) fn set_nsfs_inode(&self, inode: Option<u64>) {
+        self.with_description(|d| d.nsfs_inode = inode);
+    }
+
+    /// The number this nsfs file shows as its inode, where the guest opened
+    /// it by a namespace link; `None` otherwise.
+    pub(crate) fn nsfs_inode(&self) -> Option<u64> {
+        self.with_description(|d| d.nsfs_inode)
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED

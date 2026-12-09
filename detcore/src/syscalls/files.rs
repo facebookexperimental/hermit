@@ -8789,6 +8789,15 @@ impl<T: RecordOrReplay> Detcore<T> {
                             .thread_state()
                             .with_detfd(fd, |detfd| detfd.set_nsfs_target(target));
                     }
+                    // AUTONOMOUS-BOT-IMPLEMENTED
+                    // TODO-HUMAN-REVIEW(nested-containers-nslinks): the file's
+                    // inode, as its link shows it now (`nsfs_stat_inode`).
+                    let inode = Box::pin(self.namespace_link_inode(guest, &procfs_spelling)).await;
+                    if inode.is_some() {
+                        let _ = guest
+                            .thread_state()
+                            .with_detfd(fd, |detfd| detfd.set_nsfs_inode(inode));
+                    }
                 }
                 // A file in the property area the snapshot does not hold,
                 // which this open reached live: one made after the snapshot.
@@ -16605,6 +16614,45 @@ impl<T: RecordOrReplay> Detcore<T> {
         stat
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-nslinks): an nsfs file's inode from
+    // Detcore's record of namespaces.
+    /// The number a stat of `target` shows as the inode if the call reaches a
+    /// namespace's nsfs file, found before the call: by a path that spells a
+    /// namespace link, followed ([`Self::namespace_link_inode`]), or by a
+    /// descriptor the guest opened by one (`DetFd::nsfs_inode`). The file's
+    /// host number is no use: the kernel hands namespaces their numbers
+    /// host-wide (`proc_alloc_inum`) and gives a dead namespace's number to
+    /// the next one made anywhere on the host, and the pool of inode numbers
+    /// keys on the host number, so a new namespace's file was shown a dead
+    /// one's number in one run and a fresh number in the next. `None` for
+    /// every other target.
+    async fn nsfs_stat_inode<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        target: StatTarget<'_>,
+    ) -> Option<u64> {
+        match target {
+            StatTarget::Descriptor(fd) => guest
+                .thread_state()
+                .with_detfd(fd, |detfd| detfd.nsfs_inode())
+                .ok()
+                .flatten(),
+            StatTarget::Path {
+                path: Some(path),
+                follow: true,
+                ..
+            } => {
+                let path: PathBuf = path.read(&guest.memory()).ok()?;
+                if !crate::syscalls::namespace::is_namespace_link_spelling(&path) {
+                    return None;
+                }
+                Box::pin(self.namespace_link_inode(guest, &path)).await
+            }
+            StatTarget::Cwd | StatTarget::Path { .. } | StatTarget::Overwritten => None,
+        }
+    }
+
     /// Handles all stat syscalls.
     pub async fn handle_stat_family<G: Guest<Self>>(
         &self,
@@ -16630,6 +16678,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 guest.memory().write_value(statptr.0, &stat.into())?;
                 return Ok(0);
             }
+            let nsfs_inode = self.nsfs_stat_inode(guest, target).await;
             let target = match call.stat() {
                 Some(result) => target.unless_overwritten(
                     &guest.memory(),
@@ -16667,6 +16716,12 @@ impl<T: RecordOrReplay> Detcore<T> {
                     guest.memory().read_value(statptr.0)?
                 }
             };
+            // A namespace's nsfs file shows the number its link shows.
+            let inode_override = inode_override.or_else(|| {
+                nsfs_inode
+                    .filter(|_| stat.st_mode & libc::S_IFMT == libc::S_IFREG)
+                    .map(DetInode::mint)
+            });
             let mut memory = guest.memory();
             // A placeholder another process made, or an earlier image of this
             // one, becomes known by its identity (`determinize_stat`).
@@ -16749,6 +16804,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             } else if let Some(stat) = self.rendered_procfs_stat(guest, target).await? {
                 return self.write_rendered_statx(guest, call, stat).await;
             }
+            let nsfs_inode = self.nsfs_stat_inode(guest, target).await;
             let target = match call.statx() {
                 Some(result) => target.unless_overwritten(
                     &guest.memory(),
@@ -16797,6 +16853,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                     guest.memory().read_value(statptr.0)?
                 }
             };
+            // A namespace's nsfs file shows the number its link shows
+            // (`handle_stat_family`).
+            let inode_override = inode_override.or_else(|| {
+                nsfs_inode
+                    .filter(|_| u32::from(stat.stx_mode) & libc::S_IFMT == libc::S_IFREG)
+                    .map(DetInode::mint)
+            });
             let mut memory = guest.memory();
             // A placeholder another process made, or an earlier image of this
             // one, becomes known by its identity (`determinize_stat`).

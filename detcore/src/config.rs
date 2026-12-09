@@ -627,6 +627,15 @@ mod tests {
         // through a pidfd enters. A build at 86 and this one refuse each
         // other. after(86); digest computed at this head.
         (87, "86c2f2896a1023b8", "5281b09240644c36"),
+        // 88: MountNamespaceInode, the number a task's `ns/mnt` link and its
+        // nsfs file show, from the guest-mount model, and the open file
+        // description's `nsfs_inode` (`OPEN_FILE_MODEL_WIRE`), the number an
+        // nsfs file opened by a namespace link shows. Another change in
+        // flight may record 88 on its own base; whichever merges second is
+        // renumbered at the merge, its digest recomputed at the merge head,
+        // as row 78 was. A build at 87 and this one refuse each other.
+        // after(87); digest computed at this head.
+        (88, "f6d22ff0603d580e", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
