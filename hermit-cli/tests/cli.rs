@@ -58384,6 +58384,24 @@ fn a_nested_namespace_only_run_is_refused_without_its_kill_filter() {
 /// own). `TIOCSIG` on the guest's terminal, a slave, sends no signal. Hermit
 /// runs in a session of its own whose controlling terminal is a fresh pty, so
 /// nothing here reaches the test runner.
+///
+/// Hermit starts with Linux's default signal dispositions
+/// ([`with_default_signal_dispositions`]). A runner that ignores SIGINT, as a
+/// non-interactive shell does for a job it starts with `&`, would otherwise
+/// pass the ignore on to Hermit and the guest, and Ctrl-C would not end the
+/// run.
+///
+/// The test's waits are idle (terminal I/O and signal delivery), so only a
+/// wall deadline can stop a hang in them. One wall backstop, 150 s from the
+/// test's start (so it includes compiling the guest), covers all four. It is
+/// generous on a loaded host, and below the runner's 180 s per-test wall kill
+/// (`.config/nextest.toml`), whose clock starts no later, so a hang fails here
+/// as HUNG, naming the wait and showing the kernel's view of the run's
+/// process tree. Hermit's own `--timeout` (wall clock) is above the backstop,
+/// so it cannot end a stalled run first with exit 124. The CPU-primary bound
+/// is the runner's per-test CPU cap on the test's cgroup (22 s by default,
+/// `DEFAULT_TEST_CPU_TIMEOUT_SECONDS` in `ci/manifest-plan/src/timeouts.rs`),
+/// which counts Hermit and the guest together; the test does not repeat it.
 #[test]
 fn a_namespace_only_run_on_a_terminal_keeps_its_terminal_behaviour() {
     use std::io::Read;
@@ -58392,6 +58410,24 @@ fn a_namespace_only_run_on_a_terminal_keeps_its_terminal_behaviour() {
     use std::os::fd::FromRawFd;
     use std::os::unix::process::CommandExt;
     use std::os::unix::process::ExitStatusExt;
+    // Wall clock, from the test's start: the one backstop for every wait
+    // below.
+    const INTERACTION_BACKSTOP_SECONDS: u64 = 150;
+    // Hermit's `--timeout`, also wall clock, stays above the backstop.
+    const HERMIT_TIMEOUT_SECONDS: u64 = 170;
+    const _: () = assert!(HERMIT_TIMEOUT_SECONDS > INTERACTION_BACKSTOP_SECONDS);
+    let deadline = Instant::now() + Duration::from_secs(INTERACTION_BACKSTOP_SECONDS);
+    // A wait that reached the backstop: record where the run's threads
+    // waited, then stop the run and fail by name.
+    fn hung(child: &mut std::process::Child, wait: &str, transcript: &str) -> ! {
+        let tree = process_tree_snapshot(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "HUNG {wait}: the {INTERACTION_BACKSTOP_SECONDS} s wall backstop passed\n\
+             process tree:\n{tree}transcript:\n{transcript}"
+        );
+    }
     let guest = kill_process_group_guest().to_str().unwrap().to_owned();
     let (mut master, slave) = {
         let (mut master, mut slave) = (-1, -1);
@@ -58409,15 +58445,17 @@ fn a_namespace_only_run_on_a_terminal_keeps_its_terminal_behaviour() {
         // SAFETY: the master was just opened and is owned here.
         (unsafe { fs::File::from_raw_fd(master) }, slave)
     };
+    let timeout = HERMIT_TIMEOUT_SECONDS.to_string();
     let mut command = hermit_command(&[
         "run",
         "--namespace-only",
         "--timeout",
-        "60",
+        &timeout,
         "--",
         &guest,
         "tty",
     ]);
+    with_default_signal_dispositions(&mut command);
     // SAFETY: setsid, ioctl and dup2 are async-signal-safe and touch only
     // the child's descriptors.
     unsafe {
@@ -58437,18 +58475,18 @@ fn a_namespace_only_run_on_a_terminal_keeps_its_terminal_behaviour() {
     // SAFETY: the parent's copy of the slave is no longer needed.
     unsafe { libc::close(slave) };
     let mut transcript = String::new();
-    // Polls before each read, so a line that never comes fails at the deadline
+    // Polls before each read, so a line that never comes fails at the backstop
     // instead of blocking, and stops the run before failing.
     let read_until = |master: &mut fs::File,
                       child: &mut std::process::Child,
                       transcript: &mut String,
                       needle: &str| {
-        // Well inside nextest's per-test timeout, so a regression fails here,
-        // with its transcript.
-        let deadline = Instant::now() + Duration::from_secs(20);
         let mut buffer = [0u8; 4096];
         while !transcript.contains(needle) {
             let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                hung(child, &format!("waiting for {needle:?}"), transcript);
+            }
             let mut ready = libc::pollfd {
                 fd: master.as_raw_fd(),
                 events: libc::POLLIN,
@@ -58456,7 +58494,11 @@ fn a_namespace_only_run_on_a_terminal_keeps_its_terminal_behaviour() {
             };
             // SAFETY: one pollfd that lives across the call.
             let polled = unsafe { libc::poll(&mut ready, 1, left.as_millis() as i32) };
-            if polled <= 0 {
+            if polled == 0 {
+                // Nothing yet: the loop checks the backstop again.
+                continue;
+            }
+            if polled < 0 {
                 break;
             }
             match master.read(&mut buffer) {
@@ -58487,15 +58529,12 @@ fn a_namespace_only_run_on_a_terminal_keeps_its_terminal_behaviour() {
     );
     // Ctrl-C: the terminal's foreground group is Hermit's, guest included.
     master.write_all(&[0x03]).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("Ctrl-C did not end the run:\n{transcript}");
+            hung(&mut child, "waiting for Ctrl-C to end the run", &transcript);
         }
         thread::sleep(Duration::from_millis(50));
     };
