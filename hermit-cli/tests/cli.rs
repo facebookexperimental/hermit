@@ -17904,8 +17904,15 @@ fn run_kvm_a_bind_of_another_procfs_instance_is_refused_by_name() {
 }
 
 /// A fork after a pivot_root into a root without `/dev`, and an exec of a
-/// program reached through bind mounts of `/usr` and `/lib64`: Linux prints
-/// the program's line. The subshell must fork for `printf`, which is not its
+/// program reached through bind mounts of the top directories the program,
+/// its symbolic links and the libraries `ldd` lists live in: `/usr` and
+/// `/lib64` on a usual distribution; `/usr`, `/bin` and `/nix` in the pinned
+/// validation root, whose `/usr/bin/printf` links to `/bin/printf`, a
+/// program in `/nix/store`. Linux prints the program's line. mount(8) keeps
+/// its utab in the run's private `/tmp` (`LIBMOUNT_UTAB`): libmount 2.42,
+/// the pinned root's, creates `/run/mount` for it, and the run's `/run` is
+/// the host's, so the first run of a verify pair would leave the directory
+/// the second finds. The subshell must fork for `printf`, which is not its
 /// last command. On KVM a forked process needs a new VM, and the backend
 /// opened `/dev/kvm` by absolute path from the forking task's own host
 /// thread, whose root the pivot had moved: the fork ended the run as an
@@ -17918,13 +17925,18 @@ fn run_guest_fork_after_a_pivot(backend: &str) {
     let script = r#"
         set -e
         mkdir -p /tmp/fp/new/old /tmp/fp/new/usr /tmp/fp/new/lib64
+        export LIBMOUNT_UTAB=/tmp/fp/utab
         cd /
         unshare -m sh -c '
             cd /
             mount --make-rprivate /
             mount --rbind /tmp/fp/new /tmp/fp/new
-            mount --rbind /usr /tmp/fp/new/usr
-            mount --rbind /lib64 /tmp/fp/new/lib64
+            dirs=
+            add() { case $1 in /*) d=${1#/}; d=${d%%/*}; case " $dirs " in *" $d "*) ;; *) dirs="$dirs $d" ;; esac ;; esac; }
+            p=/usr/bin/printf
+            while :; do add $p; [ -L $p ] || break; t=$(readlink $p); case $t in /*) p=$t ;; *) p=${p%/*}/$t ;; esac; done
+            for f in $(ldd /usr/bin/printf); do add $f; done
+            for d in $dirs; do mkdir -p /tmp/fp/new/$d && mount --rbind /$d /tmp/fp/new/$d; done
             (cd /tmp/fp/new && pivot_root . old && /usr/bin/printf "forked: %s\n" ok && echo "subshell: done")
             echo "inner: done"
         '

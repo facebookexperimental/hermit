@@ -17,10 +17,13 @@
  *
  * Usage: pivot_root_without_proc DIR
  *
- * Builds DIR/new as a small root holding this program and the two libraries
- * it loads, makes it the root with unshare(CLONE_NEWNS), a private tree, a
- * bind of DIR/new onto itself and pivot_root(".", "old"), and prints one
- * line per step. Run it as a child of a shell: a backend may refuse the
+ * Builds DIR/new as a small root holding this program and every shared
+ * object it loaded, its dynamic loader among them, each at the path it was
+ * loaded from (dl_iterate_phdr), wherever the system keeps them: /lib64 on
+ * a usual distribution, /nix/store in the pinned validation root. It makes
+ * DIR/new the root with unshare(CLONE_NEWNS), a private tree, a bind of
+ * DIR/new onto itself and pivot_root(".", "old"), and prints one line per
+ * step. Run it as a child of a shell: a backend may refuse the
  * run's first process its own mount namespace. Linux prints:
  *   proc: absent
  *   cwd: /
@@ -36,6 +39,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,6 +90,44 @@ static void path(char* out, size_t size, const char* dir, const char* name) {
   }
 }
 
+/* Create every directory above `file`, as mkdir -p of its parent. */
+static void make_parents(const char* file) {
+  char directory[1024];
+  if (snprintf(directory, sizeof(directory), "%s", file) >= (int)sizeof(directory)) {
+    errno = ENAMETOOLONG;
+    fail(file);
+  }
+  for (char* at = directory + 1; *at != '\0'; at++) {
+    if (*at != '/') {
+      continue;
+    }
+    *at = '\0';
+    if (mkdir(directory, 0755) != 0 && errno != EEXIST) {
+      fail("mkdir");
+    }
+    *at = '/';
+  }
+}
+
+/* dl_iterate_phdr's callback: copy one loaded shared object below the new
+ * root (`data`) at the path it was loaded from. The program itself (no
+ * name) and the vDSO (no path) are not files to copy. */
+static int copy_loaded(struct dl_phdr_info* info, size_t size, void* data) {
+  (void)size;
+  const char* name = info->dlpi_name;
+  if (name == NULL || name[0] != '/') {
+    return 0;
+  }
+  char to[1024];
+  if (snprintf(to, sizeof(to), "%s%s", (const char*)data, name) >= (int)sizeof(to)) {
+    errno = ENAMETOOLONG;
+    fail(name);
+  }
+  make_parents(to);
+  copy(name, to, 0755);
+  return 0;
+}
+
 int main(int argc, char** argv) {
   char buffer[4096];
   if (argc == 2 && strcmp(argv[1], "after-exec") == 0) {
@@ -102,7 +144,7 @@ int main(int argc, char** argv) {
   char new_root[512];
   char name[600];
   path(new_root, sizeof(new_root), argv[1], "new");
-  const char* directories[] = {"", "/old", "/sub", "/lib64"};
+  const char* directories[] = {"", "/old", "/sub"};
   if (mkdir(argv[1], 0755) != 0 && errno != EEXIST) {
     fail("mkdir");
   }
@@ -124,10 +166,7 @@ int main(int argc, char** argv) {
   }
   path(name, sizeof(name), new_root, "prog");
   copy("/proc/self/exe", name, 0755);
-  path(name, sizeof(name), new_root, "lib64/ld-linux-x86-64.so.2");
-  copy("/lib64/ld-linux-x86-64.so.2", name, 0755);
-  path(name, sizeof(name), new_root, "lib64/libc.so.6");
-  copy("/lib64/libc.so.6", name, 0755);
+  dl_iterate_phdr(copy_loaded, new_root);
 
   if (unshare(CLONE_NEWNS) != 0) {
     fail("unshare");
