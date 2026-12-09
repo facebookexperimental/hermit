@@ -27,6 +27,15 @@
  *               prints both results without waiting. Run with fd 0 a pipe
  *               whose writer is outside the guest, Linux arms SIGIO for data
  *               that arrives when the outside decides.
+ *   sigio-ext-wait  The same arming, with a SIGIO handler that prints
+ *               "sigio-ext-wait: SIGIO" and exits 0; main prints
+ *               "sigio-ext-wait: armed" and makes up to two million getppid
+ *               calls, so a pending signal is taken at the next one. Whoever
+ *               runs it writes to fd 0 after the "armed" line. With no SIGIO,
+ *               main prints "sigio-ext-wait: no SIGIO" and exits 1.
+ *   ip-setown   Main sets itself as the owner of a new TCP socket, then
+ *               O_ASYNC on it, and prints both results: no data ever arrives,
+ *               so no signal does.
  *   xcpu        SIGXCPU is blocked and taken from a blocking signalfd read.
  *               Run under a soft RLIMIT_CPU (ulimit -S -t N), main spins
  *               until the kernel has queued the SIGXCPU it sends when the
@@ -47,11 +56,13 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -98,6 +109,15 @@ static int spin_until_sigxcpu_pending(void) {
     }
   }
   return 0;
+}
+
+static void on_sigio(int signal) {
+  (void)signal;
+  static const char line[] = "sigio-ext-wait: SIGIO\n";
+  if (write(1, line, sizeof(line) - 1) < 0) {
+    _exit(2);
+  }
+  _exit(0);
 }
 
 static const char *result(int rc, int error) {
@@ -161,6 +181,31 @@ int main(int argc, char **argv) {
     int async = fcntl(0, F_SETFL, flags | O_ASYNC);
     int async_error = errno;
     printf("sigio-ext: setown %s,", result(owner, owner_error));
+    printf(" setfl %s\n", result(async, async_error));
+  } else if (!strcmp(mode, "sigio-ext-wait")) {
+    signal(SIGIO, on_sigio);
+    if (fcntl(0, F_SETOWN, getpid()) != 0 ||
+        fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_ASYNC) != 0) {
+      printf("sigio-ext-wait: arming failed: %s\n", strerrorname_np(errno));
+      return 1;
+    }
+    printf("sigio-ext-wait: armed\n");
+    fflush(stdout);
+    for (int i = 0; i < 2000000; i++) {
+      getppid();
+    }
+    printf("sigio-ext-wait: no SIGIO\n");
+    return 1;
+  } else if (!strcmp(mode, "ip-setown")) {
+    int socket_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (socket_fd < 0) {
+      return 2;
+    }
+    int owner = fcntl(socket_fd, F_SETOWN, getpid());
+    int owner_error = errno;
+    int async = fcntl(socket_fd, F_SETFL, fcntl(socket_fd, F_GETFL) | O_ASYNC);
+    int async_error = errno;
+    printf("ip-setown: setown %s,", result(owner, owner_error));
     printf(" setfl %s\n", result(async, async_error));
   } else if (!strcmp(mode, "xcpu")) {
     int fd = signalfd_for(SIGXCPU);

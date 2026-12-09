@@ -6788,6 +6788,9 @@ impl GlobalState {
                     sched.thread_tree.enter_pid_namespace_for_children(dtid, id),
                 )
             }
+            GlobalRequest::OutsideFedSignals => {
+                R::HostTimedSignals(self.lock_rpc_scheduler(false).await.outside_fed_signals())
+            }
             GlobalRequest::ProcessNamespaceLinks(process) => {
                 let sched = self.lock_rpc_scheduler(false).await;
                 R::ProcessNamespaceLinks(
@@ -9711,8 +9714,11 @@ pub enum SignalScope {
 /// `oom_score_adj` file's open bound it to, and retypes `ProcfsKind::Limits`
 /// and `ProcfsKind::Oom`. 89 adds `MountNamespaceInode`, the number a task's
 /// `ns/mnt` link and its nsfs file show, and `OpenFileDescription::nsfs_inode`,
-/// the number an nsfs file opened by a namespace link shows. 89 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 89;
+/// the number an nsfs file opened by a namespace link shows. 90 adds
+/// `HostTimedSignalScope::OutsideFed` and `OutsideFedSignals`, the record and
+/// the query of the signals a descriptor the outside feeds can post. 90 is
+/// current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 90;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10893,6 +10899,10 @@ pub enum GlobalRequest {
     /// The number this task's mount namespace shows as its `ns/mnt` link's
     /// nsfs inode (`GuestMountState::mount_namespace_inode`). Appended last.
     MountNamespaceInode(DetTid),
+    /// The signals a host-timed source on a descriptor the outside feeds can
+    /// post to a guest process (`Scheduler::outside_fed_signals`), answered as
+    /// `GlobalResponse::HostTimedSignals`. Appended last.
+    OutsideFedSignals,
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -15228,6 +15238,22 @@ where
     match response.1 {
         GlobalResponse::HostTimedSignals(signals) => signals,
         _ => unreachable!(),
+    }
+}
+
+/// The signals (a kernel sigset) a host-timed source on a descriptor the
+/// outside feeds can post to a guest process (`Scheduler::outside_fed_signals`):
+/// a kernel-sent copy of one ends the run by name
+/// (`Detcore::host_timed_signal_refusal`).
+pub(crate) async fn outside_fed_signals<G, T>(guest: &mut G) -> u64
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let response = send_and_update_time(guest, GlobalRequest::OutsideFedSignals).await;
+    match response.1 {
+        GlobalResponse::HostTimedSignals(signals) => signals,
+        other => panic!("unexpected response to OutsideFedSignals: {other:?}"),
     }
 }
 

@@ -2055,33 +2055,80 @@ impl<T: RecordOrReplay> Detcore<T> {
             .await {}
     }
 
-    /// Ends the run with the named refusal `refusal` of a woken wait's return
-    /// (`settle_woken_wait_at_return`, `check_woken_wait_delivery`), printed
-    /// as it is, with the policy refusal's status, as `Detcore::network_refuse`
-    /// ends one.
-    /// Ends the run, by name and with determinism lost, for a SIGXCPU the
-    /// kernel sent the calling guest thread's process (`si_code` `SI_KERNEL`):
-    /// its CPU time reached a CPU-time limit inherited from whatever launched
-    /// hermit (`Self::declare_inherited_cpu_limits`), at a moment host CPU
-    /// time decided, so the run cannot reproduce (milestone seat A, item D1).
-    /// Called where the guest would take the signal: its delivery
-    /// (`Tool::handle_signal_event`), a signalfd read
-    /// (`Self::reconcile_signalfd_extents`), and `rt_sigtimedwait`. Hermit ends
-    /// the run the same way for its own SIGXCPU (`host_cpu_limit`). Returns,
-    /// and the guest takes the signal as on Linux, only in a run that does not
-    /// sequentialize threads, which claims no determinism.
-    pub(crate) async fn end_run_for_kernel_sigxcpu<G: Guest<Self>>(&self, guest: &mut G) {
+    /// The refusal that ends the run for `signal`, which the guest is about to
+    /// take (`si_code` `code`, `None` where unknown), when host timing decided
+    /// its moment (milestone seat A, item D1): a SIGXCPU the kernel sent for a
+    /// CPU-time limit the guest inherited (`SI_KERNEL`;
+    /// `host_timed_producers::guest_sigxcpu_refusal`), or a signal a
+    /// descriptor's owner gets from the kernel
+    /// (`host_timed_producers::sent_by_a_descriptor_owner`) while a descriptor
+    /// the outside feeds is armed to send it (`Scheduler::outside_fed_signals`;
+    /// `host_timed_producers::outside_fed_signal_refusal`). With no code (an
+    /// `rt_sigtimedwait` given no siginfo buffer), the kernel is assumed where
+    /// such a source exists. `None` in a run that does not sequentialize
+    /// threads, which claims no determinism: its guest gets the signal as on
+    /// Linux. Called where the guest would take the signal: its delivery
+    /// (`Tool::handle_signal_event`, `Tool::handle_raw_signal_event`), a
+    /// signalfd read (`Self::reconcile_signalfd_extents`), and
+    /// `rt_sigtimedwait`. Hermit ends the run the same way for its own
+    /// SIGXCPU (`host_cpu_limit`).
+    pub(crate) async fn host_timed_signal_refusal<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        signal: i32,
+        code: Option<i32>,
+    ) -> Option<String> {
+        const SI_KERNEL: i32 = 0x80;
         if !self.cfg.sequentialize_threads {
-            return;
+            return None;
         }
-        let dettid = guest.thread_state().dettid;
-        let refusal = crate::host_timed_producers::guest_sigxcpu_refusal(dettid.as_raw());
-        crate::detlog::record_determinism_loss(&refusal);
-        tracing::error!("[dtid {dettid}] {refusal}");
+        let dettid = guest.thread_state().dettid.as_raw();
+        if signal == libc::SIGXCPU
+            && code.map_or_else(
+                || crate::host_timed_producers::inherited_cpu_limits().is_some(),
+                |code| code == SI_KERNEL,
+            )
+        {
+            return Some(crate::host_timed_producers::guest_sigxcpu_refusal(dettid));
+        }
+        let from_an_owner = code.map_or(
+            signal == libc::SIGIO || signal == libc::SIGURG || signal >= 32,
+            |code| crate::host_timed_producers::sent_by_a_descriptor_owner(signal, code),
+        );
+        if from_an_owner
+            && guest.config().backend.host_timed_signals_are_physical
+            && (1..=64).contains(&signal)
+            && tool_global::outside_fed_signals(guest).await
+                & crate::scheduler::kernel_signal_bit(signal)
+                != 0
+        {
+            return Some(crate::host_timed_producers::outside_fed_signal_refusal(
+                signal, dettid, code,
+            ));
+        }
+        None
+    }
+
+    /// Ends the run, by name and with determinism lost, with `refusal`, the
+    /// refusal [`Self::host_timed_signal_refusal`] gave for a signal host
+    /// timing decided: recorded as a determinism loss, logged as an error,
+    /// written to stderr, and ended with the policy refusal's status, so the
+    /// run is never compared.
+    pub(crate) async fn end_run_for_host_timed_signal<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        refusal: &str,
+    ) -> ! {
+        crate::detlog::record_determinism_loss(refusal);
+        tracing::error!("[dtid {}] {refusal}", guest.thread_state().dettid);
         eprintln!("{refusal}");
         unrecoverable_shutdown(guest, detcore_model::HERMIT_POLICY_REFUSAL_EXIT).await
     }
 
+    /// Ends the run with the named refusal `refusal` of a woken wait's return
+    /// (`settle_woken_wait_at_return`, `check_woken_wait_delivery`), printed
+    /// as it is, with the policy refusal's status, as `Detcore::network_refuse`
+    /// ends one.
     async fn refuse_at_woken_return<G: Guest<Self>>(guest: &mut G, refusal: &str) -> ! {
         tracing::error!("[dtid {}] {}", guest.thread_state().dettid, refusal);
         eprintln!("{refusal}");
@@ -6061,16 +6108,18 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         guest: &mut G,
         signal: Signal,
     ) -> Result<Option<Signal>, Errno> {
-        // A SIGXCPU the kernel sent for a CPU-time limit the guest inherited,
-        // delivered to a handler, to its default action, or ignored (a traced
-        // process still reports an ignored signal), ends the run by name
-        // (`Self::end_run_for_kernel_sigxcpu`).
-        if signal == Signal::SIGXCPU
-            && guest
-                .signal_info()
-                .is_some_and(|info| crate::host_timed_producers::sent_by_the_kernel(&info))
+        // A signal whose moment host timing decided, delivered to a handler,
+        // to its default action, or ignored (a traced process still reports an
+        // ignored signal), ends the run by name
+        // (`Self::host_timed_signal_refusal`).
+        let code = guest
+            .signal_info()
+            .and_then(|info| crate::host_timed_producers::siginfo_code(&info));
+        if let Some(refusal) = self
+            .host_timed_signal_refusal(guest, signal as i32, code)
+            .await
         {
-            self.end_run_for_kernel_sigxcpu(guest).await;
+            self.end_run_for_host_timed_signal(guest, &refusal).await
         }
         self.catch_up_lone_slice_ends(guest).await;
         let delivered = self
@@ -6113,6 +6162,14 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         guest: &mut G,
         signal: i32,
     ) -> Result<Option<i32>, Errno> {
+        // A realtime signal `F_SETSIG` chose for a descriptor the outside
+        // feeds, as for the standard signals (`handle_signal_event`).
+        let code = guest
+            .signal_info()
+            .and_then(|info| crate::host_timed_producers::siginfo_code(&info));
+        if let Some(refusal) = self.host_timed_signal_refusal(guest, signal, code).await {
+            self.end_run_for_host_timed_signal(guest, &refusal).await
+        }
         self.catch_up_lone_slice_ends(guest).await;
         let delivered = self
             .handle_inbound_signal(guest, SigWrapper(signal))

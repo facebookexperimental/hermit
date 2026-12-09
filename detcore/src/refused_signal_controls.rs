@@ -599,7 +599,7 @@ pub(crate) fn stop_signal_send_refused_warning(
 /// `signum`'s name: `SIGUSR1`, or, for a realtime signal, its kernel number
 /// (C libraries reserve different numbers of them, so `SIGRTMIN+n` would
 /// depend on the guest's).
-fn signal_name(signum: i32) -> String {
+pub(crate) fn signal_name(signum: i32) -> String {
     match nix::sys::signal::Signal::try_from(signum) {
         Ok(signal) => signal.as_str().to_string(),
         Err(_) => format!("realtime signal {signum}"),

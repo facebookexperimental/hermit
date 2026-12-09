@@ -643,6 +643,12 @@ mod tests {
         // this one refuse each other. after(88); digest computed at the merge
         // head.
         (89, "528c7376e2cb1751", "5281b09240644c36"),
+        // 90: `HostTimedSignalScope::OutsideFed` and `OutsideFedSignals`, the
+        // record and the query of the signals a descriptor the outside feeds can
+        // post (TRI, 0e9ea40f; 88 on its own base, renumbered to 90 at its merge
+        // onto 89). A build at 89 and this one refuse each other. after(89);
+        // digest computed at the merge head.
+        (90, "039dba97247dfadd", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
