@@ -96,17 +96,18 @@ enum ProcfsKind {
     TimerSlack(Option<i32>),
     /// A process's `limits` (`proc_pid_limits`, fs/proc/base.c): rendered
     /// from the guest's virtual resource limits, which `getrlimit` and
-    /// `prlimit64` answer, never the host's. `true` for the reader's own
-    /// process (`/proc/self/limits`, `/proc/thread-self/limits`); another
-    /// spelling names a process whose limits this rendering does not read
-    /// yet, which is refused by name.
-    Limits(bool),
+    /// `prlimit64` answer, never the host's. The process is the one its
+    /// spelling names, bound at the open ([`ProcfsFile::owner_process`]);
+    /// only the reader's own process's limits are rendered, as Detcore keeps
+    /// a process's limits in that process's own state, and another's are
+    /// refused by name.
+    Limits,
     /// A process's `oom_score_adj`, `oom_adj` or `oom_score`: the first two
     /// rendered from, and written to, Detcore's record of the guest's value
-    /// (`oom_score_adj`), never the kernel's; `oom_score` refused by name.
-    /// `true` for the reader's own process (the `self` and `thread-self`
-    /// spellings); another process's file is refused by name.
-    Oom(crate::oom_score_adj::OomFile, bool),
+    /// (`oom_score_adj`), never the kernel's, for the process its spelling
+    /// names, bound at the open ([`ProcfsFile::owner_process`]); `oom_score`
+    /// refused by name.
+    Oom(crate::oom_score_adj::OomFile),
     SystemStat,
     Cpuinfo,
     /// `/proc/diskstats`: the block devices the host's kernel lists, which
@@ -1532,6 +1533,11 @@ pub(crate) struct ProcfsFile {
     /// opened ([`ProcfsFile::bind_schedstat_thread`]); `None` where none was.
     #[serde(default)]
     schedstat_thread: Option<DetTid>,
+    /// For a process's `limits` or one of its `oom_score_adj` files, the
+    /// process its spelling named at the open
+    /// ([`ProcfsFile::bind_owner_process`]); `None` where none was.
+    #[serde(default)]
+    owner_process: Option<crate::types::DetPid>,
     #[serde(default)]
     timer_slack_identity: Option<(u64, u64)>,
     /// For a per-process file opened by a spelling of its task directory, the
@@ -2045,15 +2051,16 @@ pub(crate) struct ProcfsSnapshotContext {
     /// `no_new_privs` it sets. Built by the caller; `None` keeps the
     /// kernel's lines.
     pub(crate) guest_seccomp_status: Option<crate::guest_seccomp::StatusView>,
-    /// For a `limits` snapshot of the reader's own process, its virtual
-    /// resource limits, `(current, maximum)` by resource number in the
-    /// `prlimit64` ABI's units (`tool_local::ResourceLimits`). Built by the
+    /// For a `limits` snapshot, the virtual resource limits of the process
+    /// it names, `(current, maximum)` by resource number in the `prlimit64`
+    /// ABI's units (`tool_local::ResourceLimits`), which only the reader's
+    /// own process has here, or the named reason it shows none. Built by the
     /// caller.
-    pub(crate) guest_limits: Option<Vec<(u64, u64)>>,
-    /// For an `oom_score_adj` or `oom_adj` snapshot of the reader's own
-    /// process, its value in Detcore's record (`oom_score_adj`). Built by the
-    /// caller.
-    pub(crate) guest_oom: Option<i16>,
+    pub(crate) guest_limits: Option<Result<Vec<(u64, u64)>, String>>,
+    /// For an `oom_score_adj` or `oom_adj` snapshot, the value of the
+    /// process it names in Detcore's record (`oom_score_adj`), or the named
+    /// reason it shows none. Built by the caller.
+    pub(crate) guest_oom: Option<Result<i16, String>>,
 }
 
 /// What the `lock:` lines of a descriptor's fdinfo the kernel printed show
@@ -2131,9 +2138,8 @@ impl ProcfsFile {
             other if let Some(target) = parse_timer_slack_target(other) => {
                 ProcfsKind::TimerSlack(target)
             }
-            "/proc/self/limits" | "/proc/thread-self/limits" => ProcfsKind::Limits(true),
-            other if let Some((file, own)) = oom_file(other) => ProcfsKind::Oom(file, own),
-            other if is_process_file_path(other, "limits") => ProcfsKind::Limits(false),
+            other if let Some(file) = oom_file(other) => ProcfsKind::Oom(file),
+            other if is_process_file_path(other, "limits") => ProcfsKind::Limits,
             "/proc/cpuinfo" => ProcfsKind::Cpuinfo,
             // AUTONOMOUS-BOT-IMPLEMENTED
             // TODO-HUMAN-REVIEW(PR-861): Review deterministic kernel I/O accounting.
@@ -2298,6 +2304,7 @@ impl ProcfsFile {
             fdinfo_table: None,
             bound_thread_identity: None,
             schedstat_thread: None,
+            owner_process: None,
             timer_slack_identity: None,
             link_name: None,
             exec_image: None,
@@ -2942,7 +2949,7 @@ impl ProcfsFile {
             ProcfsKind::Statm
             | ProcfsKind::ProcessIo
             | ProcfsKind::ArchStatus
-            | ProcfsKind::Limits(_) => false,
+            | ProcfsKind::Limits => false,
             // `oom_score_adj` and `oom_adj` have `.read` and no `.read_iter`
             // (fs/proc/base.c), and `oom_score` is a `ONE()` entry.
             ProcfsKind::Oom(..) => false,
@@ -3606,21 +3613,24 @@ impl ProcfsFile {
             ProcfsKind::TimerSlack(_) => {
                 unreachable!("timer-slack procfs content is generated from ThreadState")
             }
-            ProcfsKind::Limits(own) => checked_or_refusal(
-                render_limits(*own, guest_limits.as_deref()),
+            // The caller decides whose limits and value a snapshot shows,
+            // and why it shows none (`Detcore::procfs_owner_process`).
+            ProcfsKind::Limits => checked_or_refusal(
+                match guest_limits {
+                    Some(Ok(limits)) => render_limits(&limits),
+                    Some(Err(reason)) => Err(reason.clone()),
+                    None => Err("limits: the snapshot was given no resource limits".to_owned()),
+                },
                 &mut sanitize_refusal,
             ),
-            ProcfsKind::Oom(file, own) => checked_or_refusal(
-                match (own, guest_oom) {
-                    (true, Some(adj)) => crate::oom_score_adj::render(*file, adj),
+            ProcfsKind::Oom(file) => checked_or_refusal(
+                match guest_oom {
                     _ if *file == crate::oom_score_adj::OomFile::Score => {
                         crate::oom_score_adj::render(*file, 0)
                     }
-                    _ => Err(format!(
-                        "{file:?}: Detcore serves the oom_score_adj files from its record for the \
-                         reader's own process (/proc/self, /proc/thread-self) only; another \
-                         process's are not read yet"
-                    )),
+                    Some(Ok(adj)) => crate::oom_score_adj::render(*file, adj),
+                    Some(Err(reason)) => Err(reason.clone()),
+                    None => Err(format!("{file:?}: the snapshot was given no value")),
                 },
                 &mut sanitize_refusal,
             ),
@@ -3800,13 +3810,49 @@ impl ProcfsFile {
         self.read_pos = Some(self.offset);
     }
 
-    /// The `oom_score_adj`-family file this is, and whether it is the
-    /// reader's own process's.
-    pub(crate) fn oom_file(&self) -> Option<(crate::oom_score_adj::OomFile, bool)> {
+    /// The `oom_score_adj`-family file this is, and the process its open
+    /// bound it to ([`Self::owner_process`]).
+    pub(crate) fn oom_file(
+        &self,
+    ) -> Option<(crate::oom_score_adj::OomFile, Option<crate::types::DetPid>)> {
         match self.kind {
-            ProcfsKind::Oom(file, own) => Some((file, own)),
+            ProcfsKind::Oom(file) => Some((file, self.owner_process)),
             _ => None,
         }
+    }
+
+    /// Whether this is a process's `limits`.
+    pub(crate) fn is_limits(&self) -> bool {
+        self.kind == ProcfsKind::Limits
+    }
+
+    /// For a per-process file Detcore answers from its own per-process
+    /// records (`limits`, and the `oom_score_adj` files), its name in a task
+    /// directory, which [`process_named_at`] parses the spelling for.
+    pub(crate) fn owner_process_name(&self) -> Option<&'static str> {
+        match self.kind {
+            ProcfsKind::Limits => Some("limits"),
+            ProcfsKind::Oom(file) => Some(file.name()),
+            _ => None,
+        }
+    }
+
+    /// Bind such a file to the process its spelling named at the open
+    /// (`Detcore::procfs_owner_process`), as Linux binds a `/proc/<pid>`
+    /// inode to its task at lookup: a descriptor opened as `/proc/self/...`
+    /// stays the opener's after a fork or a transfer. `None` where the
+    /// spelling named no process Detcore knows.
+    pub(crate) fn bind_owner_process(&mut self, process: Option<crate::types::DetPid>) {
+        assert!(
+            self.owner_process_name().is_some(),
+            "only limits and the oom_score_adj files bind a process"
+        );
+        self.owner_process = process;
+    }
+
+    /// The process [`Self::bind_owner_process`] bound.
+    pub(crate) fn owner_process(&self) -> Option<crate::types::DetPid> {
+        self.owner_process
     }
 
     /// Whether this is a timer-slack procfs file, including the `self` alias
@@ -4140,19 +4186,52 @@ fn proc_net_alias(path: &str) -> Option<String> {
         .then(|| format!("/proc/net/{}", rest.join("/")))
 }
 
-/// The `oom_score_adj`-family file `path` names, and whether it is the
-/// reader's own process's (`self`, `thread-self`).
-fn oom_file(path: &str) -> Option<(crate::oom_score_adj::OomFile, bool)> {
+/// The `oom_score_adj`-family file `path` names.
+fn oom_file(path: &str) -> Option<crate::oom_score_adj::OomFile> {
     use crate::oom_score_adj::OomFile;
-    let (file, name) = [
-        (OomFile::ScoreAdj, "oom_score_adj"),
-        (OomFile::Adj, "oom_adj"),
-        (OomFile::Score, "oom_score"),
-    ]
-    .into_iter()
-    .find(|(_, name)| is_process_file_path(path, name))?;
-    let own = path == format!("/proc/self/{name}") || path == format!("/proc/thread-self/{name}");
-    Some((file, own))
+    [OomFile::ScoreAdj, OomFile::Adj, OomFile::Score]
+        .into_iter()
+        .find(|file| is_process_file_path(path, file.name()))
+}
+
+/// The process whose per-process file `filename` the procfs spelling `path`
+/// names, by the number Detcore gives it, where the caller is thread `tid`
+/// of process `pid`: the one rule for whose `limits` and `oom_score_adj` a
+/// spelling reaches, and so for whether it is the caller's own (the result
+/// is `pid`).
+///
+/// `self`, `thread-self` and `self/task/<tid>` name the caller's process. A
+/// number names the process of the task holding it, in the PID namespace of
+/// the guest's procfs as the guest sees it: the caller's own `pid`, its own
+/// `tid` (Linux's top-level lookup finds a thread by its ID although readdir
+/// lists only processes, `proc_pid_lookup`, fs/proc/base.c), or another task
+/// of the run, whose process `process_of` gives. Below `task/`, the process
+/// is the directory's: the kernel's lookup admits only a thread of that
+/// process there (`proc_task_lookup`), and every file this rule serves is a
+/// process's, the same in each of its threads' directories. Numbers count
+/// only where they are Detcore's (`numbered`, false in a nested PID
+/// namespace, whose numbers are its own: `Detcore::procfs_caller_ids`).
+/// `None` for a spelling that names no such file or no task the run holds.
+pub(crate) fn process_named_at(
+    path: &Path,
+    filename: &str,
+    (pid, tid): (i32, i32),
+    numbered: bool,
+    process_of: impl Fn(i32) -> Option<i32>,
+) -> Option<i32> {
+    let normalized = normalize_observed_path(path)?;
+    let task = ProcfsTask::parse(normalized.to_str()?, filename)?;
+    match task.process {
+        TaskName::Caller => Some(pid),
+        TaskName::Number(number) if numbered => {
+            if number == pid || number == tid {
+                Some(pid)
+            } else {
+                process_of(number)
+            }
+        }
+        TaskName::Number(_) | TaskName::Nothing => None,
+    }
 }
 
 fn is_process_file_path(path: &str, filename: &str) -> bool {
@@ -5045,21 +5124,16 @@ const LIMIT_NAMES: [(&str, Option<&str>); 16] = [
 
 /// A process's `limits` as `proc_pid_limits` prints it (fs/proc/base.c,
 /// v6.12 #n632), from `limits`, the guest's virtual `(current,
-/// maximum)` pairs; `RLIM_INFINITY` prints `unlimited`. `own` is false for a
-/// spelling that names another process, which is refused by name: its
-/// limits are in that process's state, which this rendering does not read.
-fn render_limits(own: bool, limits: Option<&[(u64, u64)]>) -> Result<Vec<u8>, String> {
-    let limits = match limits {
-        Some(limits) if own && limits.len() >= LIMIT_NAMES.len() => limits,
-        _ => {
-            return Err(
-                "limits: Detcore renders /proc/<pid>/limits from the guest's virtual resource \
-                 limits for the reader's own process (/proc/self/limits, \
-                 /proc/thread-self/limits) only; another process's limits are not read yet"
-                    .to_owned(),
-            );
-        }
-    };
+/// maximum)` pairs; `RLIM_INFINITY` prints `unlimited`. Whose limits they
+/// are, and why a snapshot has none, the caller decides.
+fn render_limits(limits: &[(u64, u64)]) -> Result<Vec<u8>, String> {
+    if limits.len() < LIMIT_NAMES.len() {
+        return Err(format!(
+            "limits: the snapshot was given {} resource limits of {}",
+            limits.len(),
+            LIMIT_NAMES.len()
+        ));
+    }
     let value = |limit: u64| {
         if limit == libc::RLIM64_INFINITY {
             "unlimited".to_owned()
@@ -8175,7 +8249,7 @@ mod tests {
         let mut limits = vec![(libc::RLIM64_INFINITY, libc::RLIM64_INFINITY); 16];
         limits[7] = (101, 102);
         limits[13] = (0, 0);
-        let text = String::from_utf8(render_limits(true, Some(&limits)).unwrap()).unwrap();
+        let text = String::from_utf8(render_limits(&limits).unwrap()).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 17);
         assert_eq!(
@@ -8199,21 +8273,59 @@ mod tests {
             "Max realtime timeout      unlimited            unlimited            us        "
         );
         assert!(text.ends_with('\n'));
-        // Another process's limits are refused by name, as is a missing set.
-        assert!(render_limits(false, Some(&limits)).is_err());
-        assert!(render_limits(true, None).is_err());
+        // A short set is refused by name.
+        assert!(render_limits(&limits[..15]).is_err());
         assert_eq!(
             ProcfsFile::from_path(Path::new("/proc/self/limits"))
                 .unwrap()
                 .kind,
-            ProcfsKind::Limits(true)
+            ProcfsKind::Limits
         );
         assert_eq!(
             ProcfsFile::from_path(Path::new("/proc/42/limits"))
                 .unwrap()
                 .kind,
-            ProcfsKind::Limits(false)
+            ProcfsKind::Limits
         );
+    }
+
+    #[test]
+    fn one_rule_names_the_process_of_a_limits_or_oom_spelling() {
+        // The caller is thread 12 of process 10; thread 11 is its sibling,
+        // and task 20 leads another process.
+        let process_of = |task: i32| match task {
+            11 => Some(10),
+            20 | 21 => Some(20),
+            _ => None,
+        };
+        let named = |path: &str, filename: &str, numbered: bool| {
+            process_named_at(Path::new(path), filename, (10, 12), numbered, process_of)
+        };
+        for path in [
+            "/proc/self/oom_score_adj",
+            "/proc/thread-self/oom_score_adj",
+            "/proc/10/oom_score_adj",
+            "/proc/12/oom_score_adj",
+            "/proc/11/oom_score_adj",
+            "/proc/10/task/12/oom_score_adj",
+            "/proc/self/task/12/oom_score_adj",
+            "/proc/12/task/12/oom_score_adj",
+            "/proc/10/task/11/oom_score_adj",
+            "/proc/self/../10/oom_score_adj",
+        ] {
+            assert_eq!(named(path, "oom_score_adj", true), Some(10), "{path}");
+        }
+        assert_eq!(named("/proc/10/limits", "limits", true), Some(10));
+        assert_eq!(named("/proc/12/limits", "limits", true), Some(10));
+        assert_eq!(named("/proc/21/oom_adj", "oom_adj", true), Some(20));
+        assert_eq!(named("/proc/20/task/21/limits", "limits", true), Some(20));
+        // A number no task of the run holds, and the wrong file.
+        assert_eq!(named("/proc/30/oom_score_adj", "oom_score_adj", true), None);
+        assert_eq!(named("/proc/10/limits", "oom_score_adj", true), None);
+        assert_eq!(named("/proc/10/task/12", "limits", true), None);
+        // In a nested PID namespace only the caller's selectors count.
+        assert_eq!(named("/proc/self/limits", "limits", false), Some(10));
+        assert_eq!(named("/proc/10/limits", "limits", false), None);
     }
 
     #[test]

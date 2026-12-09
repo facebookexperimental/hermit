@@ -1500,6 +1500,36 @@ impl<T: RecordOrReplay> Detcore<T> {
             .then(|| (self.own_detpid(guest).as_raw(), state.dettid.as_raw()))
     }
 
+    /// The process whose `limits` or `oom_score_adj` file (`filename`) the
+    /// procfs spelling `spelling` names (`procfs::process_named_at`, the one
+    /// rule for both): the caller's own process by `self`, `thread-self`,
+    /// its pid, its tid, or `task/<tid>` of its own process; another process
+    /// of the run by the number of any of its tasks
+    /// (`LiveTasks::process_of`). Numbers are the guest's, as
+    /// [`Self::procfs_caller_ids`] gives the caller's, so never in a nested
+    /// PID namespace. `None` for a spelling that names no process the run
+    /// holds.
+    pub(crate) fn procfs_owner_process<G: Guest<Self>>(
+        &self,
+        guest: &G,
+        spelling: &std::path::Path,
+        filename: &str,
+    ) -> Option<crate::types::DetPid> {
+        let own = self.own_detpid(guest);
+        let ids = self.procfs_caller_ids(guest);
+        let caller = ids.unwrap_or((own.as_raw(), guest.thread_state().dettid.as_raw()));
+        let live = guest
+            .thread_state()
+            .live_tasks
+            .lock()
+            .expect("live tasks mutex poisoned");
+        crate::procfs::process_named_at(spelling, filename, caller, ids.is_some(), |task| {
+            live.process_of(crate::types::DetTid::from_raw(task))
+                .map(|process| process.as_raw())
+        })
+        .map(crate::types::DetPid::from_raw)
+    }
+
     /// The calling thread's procfs directory as the tool reaches it
     /// ([`guest_task_procfs`]).
     pub(crate) fn guest_task_directory<G: Guest<Self>>(&self, guest: &G) -> Option<PathBuf> {
