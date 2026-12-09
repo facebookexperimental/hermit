@@ -18430,6 +18430,56 @@ fn run_kvm_a_namespace_link_stats_as_on_ptrace() {
     assert_eq!(run_namespace_link_stat("--backend=kvm"), ptrace, "kvm");
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-nslinks): namespace links in a nested
+// PID namespace.
+/// A task in a nested PID namespace reads its namespace links as one at the
+/// run's depth does, from Detcore's record, the same on KVM as on ptrace,
+/// each at L2: its own pid link names the new namespace, the rest the ones it
+/// shares. Before, KVM's executor answered such a readlink with EACCES, as
+/// the decided-link path left every procfs link of a nested PID namespace to
+/// the backend.
+#[test]
+fn run_kvm_a_nested_pid_namespace_reads_its_namespace_links_as_on_ptrace() {
+    let script = r#"
+        for n in pid pid_for_children user mnt net ipc uts; do
+            echo "outer $n $(readlink /proc/self/ns/$n)"
+        done
+        unshare --pid --fork sh -c 'for n in pid pid_for_children user mnt net ipc uts; do echo "nested $n $(readlink /proc/self/ns/$n)"; done'
+    "#;
+    let _guard = hermit_run_guard();
+    let ptrace = run_l2_shell_script("--backend=ptrace", script);
+    let line = |depth: &str, name: &str| {
+        ptrace
+            .lines()
+            .find(|line| line.starts_with(&format!("{depth} {name} ")))
+            .unwrap_or_else(|| panic!("no {depth} {name} line: {ptrace}"))
+            .to_owned()
+    };
+    assert_eq!(ptrace.lines().count(), 14, "{ptrace}");
+    assert!(
+        ptrace.lines().all(|line| line.ends_with(']')),
+        "every link reads: {ptrace}"
+    );
+    assert_ne!(
+        line("outer", "pid").replace("outer", ""),
+        line("nested", "pid").replace("nested", ""),
+        "the nested task's pid link names the new namespace"
+    );
+    for name in ["user", "mnt", "net", "ipc", "uts"] {
+        assert_eq!(
+            line("outer", name).replace("outer", ""),
+            line("nested", name).replace("nested", ""),
+            "{name} is shared"
+        );
+    }
+    if kvm_unavailable("run_kvm_a_nested_pid_namespace_reads_its_namespace_links_as_on_ptrace") {
+        eprintln!("skipping the KVM half of the nested namespace links: /dev/kvm is unavailable");
+        return;
+    }
+    assert_eq!(run_l2_shell_script("--backend=kvm", script), ptrace, "kvm");
+}
+
 /// What each of the five namespaces a rootless container makes for itself
 /// (user, PID, IPC, UTS, network) shows a task in it: whether its nsfs
 /// file's `st_ino` is its link's number, and whether that number is one of

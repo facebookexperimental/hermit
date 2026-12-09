@@ -2612,8 +2612,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         buffer_len: usize,
     ) -> Result<Option<i64>, Error> {
         let state = guest.thread_state();
-        if state.nested_pid_namespace
-            || state.changed_root.load(std::sync::atomic::Ordering::SeqCst)
+        if state.changed_root.load(std::sync::atomic::Ordering::SeqCst)
             || spelled.as_os_str().len() >= libc::PATH_MAX as usize
         {
             return Ok(None);
@@ -2625,6 +2624,14 @@ impl<T: RecordOrReplay> Detcore<T> {
         // namespace link always: the guest-mount model numbers mount
         // namespaces, which the record, and so `namespaces_differ`, leaves
         // out, and its nsfs file shows the same number (`namespace_link_inode`).
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-nslinks): namespace links in a
+        // nested PID namespace.
+        // Also in a nested PID namespace, whose other procfs links are left
+        // to the kernel below: `self` and `thread-self` name the caller in any
+        // procfs instance, and a numbered spelling is read through the procfs
+        // instance that holds it (`namespace_link_task`). Without this, KVM's
+        // executor answered the link with EACCES there.
         if (guest.thread_state().namespaces_differ || names_mount_namespace_link(path))
             && let Some(target) = self.namespace_link_target(guest, path).await
         {
@@ -2637,6 +2644,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .write_exact(address.cast::<u8>(), &target[..copied])
                 .map_err(|_| Errno::EFAULT)?;
             return Ok(Some(copied as i64));
+        }
+        if guest.thread_state().nested_pid_namespace {
+            return Ok(None);
         }
         let tid = guest.thread_state().dettid.as_raw();
         // Where Detcore serves the caller's own task directories (KVM, where
