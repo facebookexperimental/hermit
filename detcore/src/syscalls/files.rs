@@ -17266,15 +17266,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         self.cfg.use_nonblocking_sockets()
             && !inherited_external_read
             && match fd_type {
-                FdType::Pipe | FdType::Tty => {
+                FdType::Pipe | FdType::Tty | FdType::Signalfd => {
                     !self.cfg.recordreplay_modes || physically_nonblocking
                 }
                 FdType::Socket if internal_socket => {
                     !self.cfg.recordreplay_modes || physically_nonblocking
                 }
-                FdType::Socket | FdType::Eventfd | FdType::Inotify | FdType::Signalfd => {
-                    !self.cfg.recordreplay_modes
-                }
+                FdType::Socket | FdType::Eventfd | FdType::Inotify => !self.cfg.recordreplay_modes,
                 _ => false,
             }
     }
@@ -23371,16 +23369,19 @@ impl<T: RecordOrReplay> Detcore<T> {
         // physical exit, on the host's timing) decided at which turn the
         // reader came back: conmon's SIGCHLD signalfd read rejoined the
         // schedule one turn later in some runs of an identical invocation. A
-        // call on an existing signalfd (`ufd` not -1) changes only its mask,
-        // and record/replay keeps its blocking descriptors, as for an eventfd.
+        // call on an existing signalfd (`ufd` not -1) changes only its mask.
+        // So under record and replay too, as for a `pipe2` pipe: every
+        // attempt is a recorded call, which replay answers in the same order,
+        // so two recordings of one guest agree and its replay follows them
+        // (before, a recording ran the blocking read in the kernel outside
+        // the schedule, and its wake turn was the host's).
         // The waiting attempts see a pending set the schedule fixes only on a
         // backend that orders a child's SIGCHLD before the next turn
         // (`scheduler::signalfd_wait_order`: ptrace and e9patch by the
         // exit-publication hold, LiteInst's in-guest runtime, KVM); elsewhere
         // (DBT, SaBRe) a read that would wait is refused by name
         // (`signalfd_read_attempt`).
-        let internally_nonblocking =
-            call.fd() == -1 && self.cfg.use_nonblocking_sockets() && !self.cfg.recordreplay_modes;
+        let internally_nonblocking = call.fd() == -1 && self.cfg.use_nonblocking_sockets();
         let injected = if internally_nonblocking {
             call.with_flags(call.flags() | syscalls::SfdFlags::SFD_NONBLOCK)
         } else {
@@ -27314,11 +27315,13 @@ mod test {
     }
 
     /// A signalfd stays physically nonblocking through the guest's F_SETFL and
-    /// FIONBIO wherever `handle_signalfd4` made it so at creation, as an
-    /// eventfd or an inotify instance does: with sequentialized threads,
-    /// outside record and replay. A guest that clears O_NONBLOCK on it then
-    /// still reads it in Detcore's turns rather than in the kernel outside the
-    /// schedule. Elsewhere the guest's request reaches the kernel.
+    /// FIONBIO wherever `handle_signalfd4` made it so at creation: with
+    /// sequentialized threads, in a run and, as a `pipe2` pipe, under record
+    /// and replay for one Detcore made physically nonblocking (Seat B F8:
+    /// before, record and replay kept no signalfd so). A guest that clears
+    /// O_NONBLOCK on it then still reads it in Detcore's turns rather than in
+    /// the kernel outside the schedule. Elsewhere the guest's request reaches
+    /// the kernel.
     #[test]
     fn signalfds_stay_physically_nonblocking_where_detcore_waits() {
         for sequentialize_threads in [false, true] {
@@ -27340,7 +27343,7 @@ mod test {
                             physically_nonblocking,
                             false
                         ),
-                        sequentialize_threads && !recordreplay_modes,
+                        sequentialize_threads && (!recordreplay_modes || physically_nonblocking),
                         "sequentialize_threads {sequentialize_threads}, record/replay \
                          {recordreplay_modes}, physically nonblocking {physically_nonblocking}"
                     );

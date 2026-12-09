@@ -1084,6 +1084,11 @@ impl RecordVersion {
 // wrote one of those files, replays a different stream. It is refused
 // here. (ec58e5fd, which renders those files on every backend, changes
 // nothing under record and replay, where no procfs file is rendered.)
+// 0x1b9 also covers, before any 0x1b9 recording shipped: a new signalfd is
+// physically nonblocking under record and replay too, so its `signalfd4`
+// is recorded with SFD_NONBLOCK and a blocking read of it as the
+// nonblocking attempts it makes in Detcore's turns, where a recording made
+// before holds one blocking read.
 pub(crate) const RECORD_VERSION: RecordVersion = RecordVersion(0x1b9);
 
 /// The last recording version whose `x86-64-v2` (named or absent)

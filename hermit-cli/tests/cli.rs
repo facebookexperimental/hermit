@@ -31581,6 +31581,78 @@ fn run_ptrace_setns_enters_namespaces_by_their_nsfs_files() {
     );
 }
 
+/// Under record and replay a blocking signalfd read waits in Detcore's turns,
+/// as in a run: the signalfd is physically nonblocking there too, and each
+/// attempt is a recorded nonblocking read that replay answers in order. With
+/// `--log info` the reader's polling shows in the log file as InternalIOPolling
+/// requests for its `read` that SIGCHLD wakes (`signal_wake_mask: 0x10000`). Before
+/// (Seat B F8), a recording ran the read in the kernel outside the schedule,
+/// which polled nothing, and its wake turn was the host's. A recording still
+/// reads the host clock (record's own configuration), so its times are not
+/// compared; the replay must match the recording, and every child must be
+/// reaped once, in exit order.
+#[test]
+fn run_ptrace_a_recorded_blocking_signalfd_read_waits_in_turns() {
+    let _guard = hermit_run_guard();
+    let guest = sigchld_signalfd_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let data = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let directory = data.path().to_str().expect("data path should be UTF-8");
+    let log = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let log_path = log.path().join("record.log");
+    let log_arg = log_path.to_str().expect("log path should be UTF-8");
+    let args = [
+        "--log",
+        "info",
+        "--log-file",
+        log_arg,
+        "record",
+        "--verify",
+        "--data-dir",
+        directory,
+        "--",
+        guest,
+        "3",
+        "0",
+        "5000",
+        "read",
+        "main",
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    let printed = stdout(&output);
+    assert!(
+        stderr(&output).contains("Success: replay matched recording."),
+        "the replay did not match the recording:\n{}",
+        stderr(&output)
+    );
+    let logged = fs::read_to_string(&log_path).expect("read the recording's log");
+    let polls = logged
+        .lines()
+        .filter(|line| {
+            line.contains("InternalIOPolling")
+                && line.contains("fyi: \"read\"")
+                && line.contains("signal_wake_mask: 0x10000")
+        })
+        .count();
+    assert!(
+        polls > 0,
+        "the recorded blocking signalfd read did not poll in Detcore's turns:\n{printed}"
+    );
+    for child in 1..=3 {
+        assert!(
+            printed
+                .lines()
+                .filter(|line| line.contains(&format!(" reaped: {child}(exit ")))
+                .count()
+                == 1,
+            "child {child} was not reaped exactly once:\n{printed}"
+        );
+    }
+    assert!(printed.lines().any(|line| line == "done"), "{printed}");
+}
+
 /// tests/nested-containers/repro/sigchld_signalfd.c: a parent that blocks
 /// SIGCHLD waits on a blocking SIGCHLD signalfd, as conmon does, while its
 /// children exit 5 ms apart; each child records the virtual time at which it
