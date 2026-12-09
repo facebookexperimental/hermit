@@ -49,23 +49,49 @@ done
 trap 'rc=$?; set +e; [[ -z $work ]] || rm -rf -- "$work"; exit $rc' EXIT
 work=$(mktemp -d "${TMPDIR:-/tmp}/test-cargo-proxy.XXXXXX") || exit 1
 
+# Every case's answer must come from the Cargo config files it plants, never
+# from one ABOVE $work: Cargo, and so cargo_config_proxy_file, reads every
+# parent directory's .cargo/config(.toml), and a host whose home sets
+# http.proxy otherwise fails every "no Cargo setting" case. Each child
+# therefore runs under lib/isolate-cargo-ancestry.sh, which hides the files
+# above its root (it starts in that root), or refuses by name, with status
+# 125, when it cannot.
+ISOLATE=$HERE/lib/isolate-cargo-ancestry.sh
+if ! (cd "$work" && "$ISOLATE" "$work" -- true); then
+    echo "test-cargo-proxy: refusing to run: the Cargo config files above $work cannot be hidden (see above)" >&2
+    exit 2
+fi
+isolation_root=$work
+
 # decide DIR ENV...: run cargo_proxy_default for DIR in a clean child started
 # in DIR (when it exists) with only ENV (plus PATH and HOME=$work/homedir), as
 # host_fetch runs it, recording its status, stderr and the CARGO_HTTP_PROXY it
-# leaves ("unset" when it leaves none).
+# leaves ("unset" when it leaves none). The child runs with the Cargo config
+# files above $isolation_root hidden; an empty isolation_root runs it as it is.
+# A child that did not run (the isolation refused) leaves no result, and the
+# case then fails as "no result", never on a previous case's answer.
 decide() {
     local dir=$1
+    local -a isolate=()
     shift
+    [[ -z $isolation_root ]] || isolate=("$ISOLATE" "$isolation_root" --)
+    rm -f -- "$work/result" "$work/stderr" "$work/isolate-stderr"
     # shellcheck disable=SC2016 # expanded by the child shell
-    env -i PATH="$PATH" HOME="$work/homedir" "$@" bash -c '
+    (cd "${isolation_root:-$work}" && "${isolate[@]}" env -i PATH="$PATH" HOME="$work/homedir" "$@" bash -c '
         source "$1"
         if [[ -d $2 ]]; then cd "$2" || exit 1; fi
         cargo_proxy_default "$2" 2>"$3/stderr"
         status=$?
         printf "%s\n%s\n" "$status" "${CARGO_HTTP_PROXY-unset}" >"$3/result"
-    ' decide "$HERE/../cargo-proxy.sh" "$dir" "$work"
-    { read -r d_status; read -r d_proxy; } <"$work/result"
-    d_stderr=$(cat "$work/stderr")
+    ' decide "$HERE/../cargo-proxy.sh" "$dir" "$work") 2>"$work/isolate-stderr"
+    if [[ -f $work/result ]]; then
+        { read -r d_status; read -r d_proxy; } <"$work/result"
+        d_stderr=$(cat "$work/stderr")
+    else
+        d_status="no result"
+        d_proxy="no result"
+        d_stderr="the child did not run: $(cat "$work/isolate-stderr")"
+    fi
 }
 
 # expect NAME STATUS PROXY STDERR-SUBSTRING
@@ -283,6 +309,120 @@ for stub in 'exit 2' 'exit 1' 'exit 0' 'echo unset; exit 2'; do
     expect "a lexer that fails ($stub) refuses" 2 unset "cannot read $q/.cargo/config.toml"
 done
 
+# --- a Cargo config above the fixture root ------------------------------------
+# A planted ancestor stands in for a host's ~/.cargo/config.toml. Unhidden, it
+# decides for the fixture below it, as Cargo reads it (the red control); hidden
+# by the harness's isolation, the fixture gets its clean-host answer.
+anc=$work/planted-ancestor
+mkdir -p "$anc/.cargo" "$anc/fixture/repo/sub" "$anc/fixture/cargo-home"
+printf '[http]\nproxy = "http://planted-ancestor.invalid"\n' >"$anc/.cargo/config.toml"
+isolation_root=
+decide "$anc/fixture/repo/sub" CARGO_HOME="$anc/fixture/cargo-home" https_proxy=$ENV_PROXY
+expect "control: an unhidden Cargo config above the fixture decides" 0 unset "$anc/.cargo/config.toml sets Cargo's http.proxy; applying nothing"
+isolation_root=$anc/fixture
+decide "$anc/fixture/repo/sub" CARGO_HOME="$anc/fixture/cargo-home" https_proxy=$ENV_PROXY
+expect "a Cargo config above the fixture root is hidden: the clean-host answer" 0 "$ENV_PROXY" "exported CARGO_HTTP_PROXY"
+isolation_root=$work
+
+# isolated NAME ROOT CWD [TOOLS-PATH] -- COMMAND...: run COMMAND through the
+# isolation for ROOT, started in CWD, recording its status and stderr in
+# i_status and i_stderr.
+isolated() {
+    local name=$1 root=$2 cwd=$3 tools=$4
+    shift 5
+    i_stderr=$(cd "$cwd" && CARGO_ANCESTRY_TOOLS_PATH=$tools "$ISOLATE" "$root" -- "$@" 2>&1 >/dev/null)
+    i_status=$?
+    : "$name"
+}
+# refused NAME FILE-NAMED REASON: the last isolated run refused by name (125),
+# naming FILE-NAMED and REASON, and did not run its command.
+refused() {
+    if ((i_status == 125)) && [[ ! -e $work/isolation/ran && $i_stderr == *"cannot hide the Cargo config files above"*"$2"*"$3"* ]]; then
+        pass "$1"
+    else
+        fail "$1: status $i_status (want 125), command ran: $([[ -e $work/isolation/ran ]] && echo yes || echo no), message: $i_stderr"
+    fi
+    rm -f -- "$work/isolation/ran"
+}
+mkdir -p "$work/isolation/no-userns" "$work/isolation/no-mount"
+# Unprivileged user namespaces unavailable: an unshare that always fails.
+printf '#!/bin/sh\necho "unshare: stub: user namespaces unavailable" >&2\nexit 1\n' >"$work/isolation/no-userns/unshare"
+chmod +x "$work/isolation/no-userns/unshare"
+isolated "no user namespaces" "$anc/fixture" "$anc/fixture" "$work/isolation/no-userns:$PATH" -- touch "$work/isolation/ran"
+refused "no user namespaces: the isolation refuses by name and runs nothing" "$anc/.cargo/config.toml" "user namespaces unavailable"
+# A missing tool: a tools PATH with everything the isolation needs but mount.
+for tool in bash unshare mktemp id dirname rm; do
+    ln -s "$(command -v "$tool")" "$work/isolation/no-mount/$tool"
+done
+isolated "no mount" "$anc/fixture" "$anc/fixture" "$work/isolation/no-mount" -- touch "$work/isolation/ran"
+refused "a missing tool (mount): the isolation refuses by name and runs nothing" "$anc/.cargo/config.toml" "mount is not on PATH"
+# A config path above the root that cannot be masked: a directory named
+# config.toml, which a bind of a regular file cannot cover.
+dirconf=$work/dir-config
+mkdir -p "$dirconf/.cargo/config.toml" "$dirconf/fixture"
+isolated "directory config" "$dirconf/fixture" "$dirconf/fixture" "$PATH" -- touch "$work/isolation/ran"
+refused "an ancestor config.toml that is a directory: refused by name, nothing run" "$dirconf/.cargo/config.toml" "mount: $dirconf/.cargo/config.toml"
+# A command that would start outside the root, whose own ancestors the
+# isolation does not cover.
+isolated "outside the root" "$anc/fixture" "$work" "$PATH" -- touch "$work/isolation/ran"
+refused "a command started outside the root: refused by name, nothing run" "$anc/.cargo/config.toml" "outside $anc/fixture"
+# The map-back is honest: the command runs as the caller's own uid, without
+# the namespace root's override of file permissions, so an unreadable file
+# stays unreadable.
+if ((EUID == 0)); then
+    skip "the isolated command keeps the caller's uid and file permissions: running as root"
+else
+    : >"$anc/fixture/unreadable"
+    chmod 000 "$anc/fixture/unreadable"
+    # shellcheck disable=SC2016 # expanded by the isolated shell
+    isolated "map-back" "$anc/fixture" "$anc/fixture" "$PATH" -- bash -c \
+        'id -u >"$1/uid"; if cat "$2" >/dev/null 2>&1; then echo readable >"$1/read"; else echo unreadable >"$1/read"; fi' \
+        map-back "$work/isolation" "$anc/fixture/unreadable"
+    if ((i_status == 0)) && [[ $(cat "$work/isolation/uid" 2>/dev/null) == "$EUID" && $(cat "$work/isolation/read" 2>/dev/null) == unreadable ]]; then
+        pass "the isolated command keeps the caller's uid and file permissions"
+    else
+        fail "the isolated command keeps the caller's uid and file permissions: status $i_status, uid $(cat "$work/isolation/uid" 2>/dev/null) (want $EUID), a mode-000 file was $(cat "$work/isolation/read" 2>/dev/null), message: $i_stderr"
+    fi
+    chmod 600 "$anc/fixture/unreadable"
+fi
+# A TERM that lands while the isolation is making its scratch directory must
+# not leave the directory behind. Stub mktemp and mkdir (on its tools PATH)
+# make it with the real tool, record its path, and send TERM to the isolation
+# before they return. The isolation must then exit 143 (128 + TERM), with the
+# directory gone and its command not run.
+win=$work/isolation/window
+mkdir -p "$win/tools" "$win/tmp"
+for tool in bash unshare mount id dirname rm; do
+    ln -s "$(command -v "$tool")" "$win/tools/$tool"
+done
+# shellcheck disable=SC2016 # written into the stubs, expanded when they run
+{
+    printf '#!%s\n' "$(command -v bash)"
+    printf 'dir=$(%q "$@") || exit 1\n' "$(command -v mktemp)"
+    printf 'printf "%%s\\n" "$dir" >%q\n' "$win/made"
+    printf 'printf "%%s\\n" "$dir"\n'
+    printf 'read -r pid <%q && kill -TERM "$pid"\n' "$win/pid"
+} >"$win/tools/mktemp"
+# shellcheck disable=SC2016 # written into the stubs, expanded when they run
+{
+    printf '#!%s\n' "$(command -v bash)"
+    printf '%q "$@" || exit 1\n' "$(command -v mkdir)"
+    printf 'printf "%%s\\n" "${!#}" >%q\n' "$win/made"
+    printf 'read -r pid <%q && kill -TERM "$pid"\n' "$win/pid"
+} >"$win/tools/mkdir"
+chmod +x "$win/tools/mktemp" "$win/tools/mkdir"
+# shellcheck disable=SC2016 # expanded by the starting shell, which becomes the isolation
+(cd "$anc/fixture" && CARGO_ANCESTRY_TOOLS_PATH=$win/tools TMPDIR=$win/tmp exec bash -c \
+    'printf "%s\n" "$$" >"$1"; shift; exec "$@"' window "$win/pid" \
+    "$ISOLATE" "$anc/fixture" -- touch "$win/ran") 2>"$win/stderr"
+w_status=$?
+w_made=$(cat "$win/made" 2>/dev/null)
+if [[ -n $w_made && ! -e $w_made && ! -e $win/ran ]] && ((w_status == 143)); then
+    pass "a TERM while the scratch directory is made: directory removed, status 143, nothing run"
+else
+    fail "a TERM while the scratch directory is made: status $w_status (want 143), made: ${w_made:-nothing}, left behind: $([[ -n $w_made && -e $w_made ]] && echo yes || echo no), command ran: $([[ -e $win/ran ]] && echo yes || echo no), message: $(cat "$win/stderr")"
+fi
+
 # --- the networked red control -------------------------------------------------
 if ((network)); then
     proxy=${https_proxy:-${HTTPS_PROXY:-}}
@@ -301,17 +441,26 @@ if ((network)); then
         # Port 9 (discard) on loopback: nothing listens, so a fetch through it
         # fails fast and never leaves the host.
         printf '[http]\n\tproxy = http://127.0.0.1:9\n' >"$work/net/homedir/.gitconfig"
-        net_fetch() { # net_fetch LABEL CARGO-HOME [prelude]
-            local label=$1 home=$2 prelude=${3:-:}
+        # net_fetch LABEL CARGO-HOME [prelude]: the fetch's status, or 125 when
+        # the isolation did not run it (no marker), never a stale answer.
+        net_fetch() {
+            local label=$1 home=$2 prelude=${3:-:} status=0
+            rm -f -- "$work/net/$label.log" "$work/net/$label.ran"
             # shellcheck disable=SC2016 # expanded by the child shell
-            env -i PATH="$PATH" HOME="$work/net/homedir" RUSTUP_HOME="$rustup_home" \
+            (cd "$work" && "$ISOLATE" "$work" -- env -i PATH="$PATH" HOME="$work/net/homedir" RUSTUP_HOME="$rustup_home" \
                 CARGO_HOME="$home" https_proxy="$proxy" \
-                bash -c 'source "$1"; cd "$2" || exit 1; '"$prelude"'; exec "$3" fetch' \
-                net "$HERE/../cargo-proxy.sh" "$crate" "$cargo_bin" \
-                >"$work/net/$label.log" 2>&1
+                bash -c ': >"$4"; source "$1"; cd "$2" || exit 1; '"$prelude"'; exec "$3" fetch' \
+                net "$HERE/../cargo-proxy.sh" "$crate" "$cargo_bin" "$work/net/$label.ran") \
+                >"$work/net/$label.log" 2>&1 || status=$?
+            [[ -e $work/net/$label.ran ]] || return 125
+            return "$status"
         }
         rm -f "$crate/Cargo.lock"
-        if net_fetch before "$work/net/cold-before"; then
+        net_fetch before "$work/net/cold-before"
+        net_status=$?
+        if ((net_status == 125)); then
+            fail "network control 1: the isolation did not run the fetch: $(tail -3 "$work/net/before.log")"
+        elif ((net_status == 0)); then
             fail "network control 1: a plain fetch with Git's http.proxy unexpectedly passed, so this host does not reproduce the failure"
         else
             pass "network control 1: a plain fetch on a cold home fails through Git's http.proxy ($(grep -m1 -o -E 'proxy|Connection refused|SSL[^,]*' "$work/net/before.log" | head -1))"
@@ -325,7 +474,11 @@ if ((network)); then
         rm -f "$crate/Cargo.lock"
         mkdir -p "$crate/.cargo"
         printf '[http]\nproxy = "http://127.0.0.1:9"\n' >"$crate/.cargo/config.toml"
-        if net_fetch respected "$work/net/cold-respected" 'cargo_proxy_default . || exit $?'; then
+        net_fetch respected "$work/net/cold-respected" 'cargo_proxy_default . || exit $?'
+        net_status=$?
+        if ((net_status == 125)); then
+            fail "network control 3: the isolation did not run the fetch: $(tail -3 "$work/net/respected.log")"
+        elif ((net_status == 0)); then
             fail "network control 3: a Cargo config proxy was overridden (the fetch passed)"
         elif grep -q "sets Cargo's http.proxy; applying nothing" "$work/net/respected.log"; then
             pass "network control 3: a Cargo config http.proxy is named and used, not overridden"

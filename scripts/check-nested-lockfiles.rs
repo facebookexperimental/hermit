@@ -349,9 +349,14 @@ mod tests {
     const ROOT_LOCK_FIXTURE: &str = "version = 4\n# committed root lockfile fixture\n";
 
     fn production_fixture(mutation: FetchMutation) -> ProductionFixture {
+        production_fixture_under(&env::temp_dir(), mutation)
+    }
+
+    /// A production fixture whose base directory is created under `parent`.
+    fn production_fixture_under(parent: &Path, mutation: FetchMutation) -> ProductionFixture {
         let source_root = source_repo_root();
         let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
-        let base = env::temp_dir().join(format!(
+        let base = parent.join(format!(
             "split-validate-generated-fetch-{}-{sequence}",
             std::process::id()
         ));
@@ -646,13 +651,43 @@ esac
         }
     }
 
+    /// The fixture's run-split-validate.sh, started so that no Cargo config
+    /// file ABOVE the fixture's base directory can decide anything for it.
+    /// Cargo, and so the proxy default under test, reads every parent
+    /// directory's .cargo/config(.toml); a fixture under a home whose
+    /// ~/.cargo/config.toml sets http.proxy otherwise fails every "no Cargo
+    /// setting" expectation. ci/hermetic/tests/lib/isolate-cargo-ancestry.sh
+    /// hides those files, or refuses by name when it cannot. It finds its own
+    /// tools on this test's PATH, because some cases run the script on a
+    /// restricted one.
     fn production_fixture_command(fixture: &ProductionFixture) -> Command {
+        let mut command = Command::new(
+            source_repo_root().join("ci/hermetic/tests/lib/isolate-cargo-ancestry.sh"),
+        );
+        command
+            .arg(&fixture.base)
+            .arg("--")
+            .arg(fixture.root.join("ci/hermetic/run-split-validate.sh"))
+            .env(
+                "CARGO_ANCESTRY_TOOLS_PATH",
+                env::var_os("PATH").expect("test PATH"),
+            );
+        production_fixture_command_on(fixture, command)
+    }
+
+    /// The same command without the isolation: the red control of
+    /// production_host_fetch_hides_a_cargo_config_above_its_fixture.
+    fn production_fixture_command_unisolated(fixture: &ProductionFixture) -> Command {
+        let command = Command::new(fixture.root.join("ci/hermetic/run-split-validate.sh"));
+        production_fixture_command_on(fixture, command)
+    }
+
+    fn production_fixture_command_on(fixture: &ProductionFixture, mut command: Command) -> Command {
         let path = env::join_paths(
             std::iter::once(fixture.fake_bin.clone())
                 .chain(env::split_paths(&env::var_os("PATH").expect("test PATH"))),
         )
         .expect("join fixture PATH");
-        let mut command = Command::new(fixture.root.join("ci/hermetic/run-split-validate.sh"));
         without_repository_location(&mut command)
             .args(["--out", "phase-output", "--shards", "unit"])
             .current_dir(&fixture.root)
@@ -1409,6 +1444,74 @@ fi
                 format!("offline:{present}:{}", explicit_proxy.unwrap_or(""))
             );
         }
+    }
+
+    #[test]
+    fn production_host_fetch_hides_a_cargo_config_above_its_fixture() {
+        // A Cargo config above the fixture, standing in for a
+        // host's ~/.cargo/config.toml, decides for every Cargo started below
+        // it, as Cargo reads it. Unhidden, it captures the proxy decision (the
+        // red control); through production_fixture_command it is hidden, and
+        // the default applies as on a clean host.
+        let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let planted = env::temp_dir().join(format!(
+            "split-validate-planted-ancestor-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(planted.join(".cargo")).unwrap();
+        fs::write(
+            planted.join(".cargo/config.toml"),
+            "[http]\nproxy = \"http://planted-ancestor.invalid\"\n",
+        )
+        .unwrap();
+        // The default names the file by its physical path.
+        let planted_config = planted.join(".cargo/config.toml").canonicalize().unwrap();
+        let fixture = production_fixture_under(&planted, FetchMutation::None);
+        for isolated in [false, true] {
+            let proxies = fixture.base.join(format!("proxy-journal-{isolated}"));
+            let mut command = if isolated {
+                production_fixture_command(&fixture)
+            } else {
+                production_fixture_command_unisolated(&fixture)
+            };
+            command
+                .env("https_proxy", "https://environment.invalid")
+                .env("FIXTURE_CARGO_VERSION", "cargo 1.97.1 (fixture)")
+                .env("FIXTURE_PROXY_JOURNAL", &proxies);
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let journal = fs::read_to_string(&proxies).unwrap();
+            let rows = journal.lines().collect::<Vec<_>>();
+            assert_eq!(rows.len(), 8, "{journal}");
+            let planted_decides = format!(
+                "{} sets Cargo's http.proxy; applying nothing",
+                planted_config.display()
+            );
+            if isolated {
+                assert!(!stderr.contains(&planted_decides), "{stderr}");
+                assert!(
+                    stderr.contains("exported CARGO_HTTP_PROXY from the environment's https proxy"),
+                    "{stderr}"
+                );
+                for row in &rows[..7] {
+                    assert!(
+                        row.ends_with(":x:https://environment.invalid::"),
+                        "{journal}"
+                    );
+                }
+            } else {
+                assert!(stderr.contains(&planted_decides), "{stderr}");
+                assert!(
+                    rows[..7]
+                        .iter()
+                        .any(|row| !row.ends_with(":x:https://environment.invalid::")),
+                    "{journal}"
+                );
+            }
+        }
+        drop(fixture);
+        let _ = fs::remove_dir_all(&planted);
     }
 
     fn check_unresolved_rustup_fetch(mismatched: bool) {
