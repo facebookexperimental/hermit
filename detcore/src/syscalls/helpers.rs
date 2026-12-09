@@ -543,6 +543,24 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: C,
     ) -> Result<i64, Error> {
+        self.execute_nonblockable_fd_syscall_until(guest, call, None)
+            .await
+    }
+
+    /// [`Self::execute_nonblockable_fd_syscall`], where a logically blocking
+    /// call that is still waiting at the virtual time `deadline.0` returns
+    /// `deadline.1` instead: a terminal read's VTIME timer
+    /// (`syscalls::pty_io`). A socket's own timeout, where it has one, takes
+    /// its place.
+    pub(crate) async fn execute_nonblockable_fd_syscall_until<
+        G: Guest<Self>,
+        C: SyscallInfo + NonblockableSyscall + Into<Syscall>,
+    >(
+        &self,
+        guest: &mut G,
+        call: C,
+        deadline: Option<(LogicalTime, Result<i64, Errno>)>,
+    ) -> Result<i64, Error> {
         let wrapped: Syscall = call.into();
 
         let action = match ioaction_based_on_fd_status(guest, call) {
@@ -695,7 +713,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 Some(ReceiveTimeout::Immediate) => {
                     Some((thread_observe_time(guest).await, Err(expiry)))
                 }
-                _ => None,
+                _ => deadline,
             };
             Ok(retry_nonblocking_syscall_helper(
                 guest,

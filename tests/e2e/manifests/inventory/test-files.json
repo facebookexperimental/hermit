@@ -2527,6 +2527,12 @@
       "why": "tests/c/ptrace_traceme_eperm.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/pty_input_processing.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/pty_input_processing.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration test pty_input_the_slave_acts_on_is_refused_by_name compiles this guest, which writes a pseudo-terminal master whose slave echoes the bytes, turns ^C into SIGINT or acts on ^S and ^Q, and requires the native line natively and the named refusal under hermit run --strict; its plain and two-writes modes are compared with native at L2. It allocates its pty from a devpts instance of its own where it may mount one, so the names a run logs do not depend on the host's other ptys."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/pty_nr_count.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
@@ -2537,6 +2543,12 @@
       "path": "tests/c/pty_read_beside_writer.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/pty_read_beside_writer.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration test a_pty_read_beside_its_writer_returns_its_bytes compiles this guest, which reads a pseudo-terminal master (opened, and received through SCM_RIGHTS) while a child writes the slave 100 ms later, and requires the native line \"<mode> master read 7 bytes\" natively and under hermit run --strict. It stays a fixture because its slave name comes from the host's devpts in a plain run, so a verify comparison would depend on the host's pty numbering."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/pty_read_vmin_vtime.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/pty_read_vmin_vtime.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration test a_pty_read_follows_vmin_and_vtime_as_on_linux compiles this guest, which reads a pseudo-terminal slave in non-canonical mode under each VMIN and VTIME case, in canonical mode, and through the master, while a child writes the other end, and requires the native line natively and at L2 on ptrace. It allocates its pty from a devpts instance of its own where it may mount one, so the names a run logs do not depend on the host's other ptys."
     },
     {
       "disposition": "guest-fixture",

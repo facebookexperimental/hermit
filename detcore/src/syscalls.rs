@@ -54,6 +54,7 @@ pub(crate) mod binder;
 pub(crate) mod guest_mounts;
 mod network_trace;
 pub(crate) mod pi_futex;
+pub(crate) mod pty_io;
 pub(crate) mod robust_list;
 pub(crate) mod scm_rights;
 /// A buffer for an injected syscall, in the stack scratch or a transient page.
