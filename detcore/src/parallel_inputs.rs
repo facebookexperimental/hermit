@@ -158,7 +158,7 @@ where
             .inject(Fstatfs::new().with_fd(fd).with_buf(Some(page)))
             .await
             .map_err(|_| refuse("filesystem-unavailable"))?;
-        let stat = guest
+        let stat: libc::statfs = guest
             .memory()
             .read_value(page.into())
             .map_err(|_| refuse("filesystem-readback"))?;
