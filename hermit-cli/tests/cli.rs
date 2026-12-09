@@ -33818,6 +33818,100 @@ print("guest-ok", flush=True)
     assert!(summary["exit_reconcile_not_taken"].is_null(), "{summary}");
 }
 
+/// A guest's recursive bind of `/` (`mount("/", dir, NULL, MS_BIND | MS_REC)`,
+/// as a build tool that roots a chroot at a copy of the whole tree makes it)
+/// answers as in a rootless container: 0. Natively, in a user and mount
+/// namespace nested in another (standing in for Hermit's container and the
+/// guest's nested user namespace), the copy of the host's tree, autofs
+/// mounts included, is made. Every mount of that copy but its top is
+/// locked, and Linux copies a locked mount unless it is also unbindable
+/// (`copy_tree`, fs/namespace.c: EPERM for a mount both unbindable and
+/// locked, whose skipping would reveal what it covers). On a host with autofs
+/// mounts outside `/proc` and `/sys`, Hermit's container made them
+/// unbindable, as Linux 6.19's autofs workaround needed (922a6f34c175), and
+/// the lock then made them locked as well, so the guest's call answered
+/// EPERM (dh-rtsuxh). On a host without such mounts this case shows nothing
+/// of autofs and still checks the bind.
+fn a_guest_recursive_bind_of_root_answers_as_linux(backend: &str) {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let autofs = fs::read_to_string("/proc/self/mountinfo")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (left, right) = line.split_once(" - ")?;
+            (right.split_whitespace().next() == Some("autofs"))
+                .then(|| left.split_whitespace().nth(4).map(str::to_owned))?
+        })
+        .filter(|point| !point.starts_with("/proc") && !point.starts_with("/sys"))
+        .count();
+    eprintln!("{backend}: host autofs mounts outside /proc and /sys: {autofs}");
+    let guest = r#"
+        mkdir -p "$1/r"
+        exec /usr/bin/python3 -c '
+import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+r = libc.mount(b"/", sys.argv[1].encode(), None, 4096 | 16384, None)
+print("rbind", 0 if r == 0 else ctypes.get_errno(), flush=True)
+' "$1/r"
+    "#;
+    let target = directory.path().to_str().unwrap();
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--",
+            "unshare",
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--",
+            "/bin/sh",
+            "-c",
+            guest,
+            "guest",
+            target,
+        ])
+        .output()
+        .expect("run the native leg");
+    assert_eq!(stdout(&native), "rbind 0\n", "native: {native:?}");
+    let mount = format!("type=tmpfs,target={target}");
+    let args = [
+        "--backend",
+        backend,
+        "run",
+        "--strict",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--base-env=minimal",
+        "--mount",
+        &mount,
+        "--",
+        "/bin/sh",
+        "-c",
+        guest,
+        "guest",
+        target,
+    ];
+    let output = hermit(&args);
+    let log = stderr(&output);
+    assert!(output.status.success(), "{backend}: {log}");
+    assert_eq!(stdout(&output), "rbind 0\n", "{backend}: {log}");
+}
+
+#[test]
+fn run_ptrace_a_guest_recursive_bind_of_root_answers_as_linux() {
+    a_guest_recursive_bind_of_root_answers_as_linux("ptrace");
+}
+
+#[test]
+fn run_kvm_a_guest_recursive_bind_of_root_answers_as_linux() {
+    if kvm_unavailable("run_kvm_a_guest_recursive_bind_of_root_answers_as_linux") {
+        return;
+    }
+    a_guest_recursive_bind_of_root_answers_as_linux("kvm");
+}
+
 /// A host detach of a hidden mount the guest's lookups reach stops the run
 /// by name (ruling (B) as milestone seat A restated it, finding A-M1), even
 /// though no guest call named it: a lookup through `d/x` answers
