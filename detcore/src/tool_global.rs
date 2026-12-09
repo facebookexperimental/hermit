@@ -4486,7 +4486,7 @@ impl GlobalState {
             GlobalRequest::DeregisterOwnedTask(id, owner) => {
                 if !self.cfg.parallel_owned_files() {
                     crate::scheduler::exit_on_scheduler_refusal(
-                        "logical-owned-file-deregistration-without-profile",
+                        &"logical-owned-file-deregistration-without-profile",
                     );
                 }
                 (GlobalRequest::DeregisterThread(owner), Some(id))
@@ -5825,7 +5825,7 @@ impl GlobalState {
                         let response = if self.cfg.parallel_owned_files() {
                             if from.as_raw() != dettid.as_raw() {
                                 crate::scheduler::exit_on_scheduler_refusal(
-                                    "logical-owned-file-start-wrong-sender",
+                                    &"logical-owned-file-start-wrong-sender",
                                 );
                             }
                             let identity = sched
@@ -13131,7 +13131,7 @@ where
                 let state = guest.thread_state_mut();
                 if !cfg.parallel_owned_files() || state.parallel_owned_task.is_some() {
                     crate::scheduler::exit_on_scheduler_refusal(
-                        "logical-owned-file-invalid-start-identity",
+                        &"logical-owned-file-invalid-start-identity",
                     );
                 }
                 state.parallel_owned_task = Some(identity);
@@ -13150,7 +13150,7 @@ where
         };
         if cfg.parallel_owned_files() && guest.thread_state().parallel_owned_task.is_none() {
             crate::scheduler::exit_on_scheduler_refusal(
-                "logical-owned-file-start-without-identity",
+                &"logical-owned-file-start-without-identity",
             );
         }
         if let Some(offset) = first_slice_offset {
