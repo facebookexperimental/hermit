@@ -465,7 +465,7 @@ pub(crate) fn proc_fd_target_with_leading_zeros(path: &Path) -> Option<(Option<u
 /// A `/proc` link whose target Detcore decides itself
 /// ([`decided_procfs_link`]).
 #[derive(Debug, PartialEq, Eq)]
-enum DecidedLink {
+pub(crate) enum DecidedLink {
     /// The link's target.
     Target(Vec<u8>),
     /// The caller's own descriptor link, by a spelling the backend may not
@@ -499,7 +499,7 @@ pub(crate) fn readlink_size(buffer_len: usize) -> Result<usize, Errno> {
 /// EINVAL by any of these spellings. `None` for any other path, for a
 /// spelling with `..`, and for a followed descriptor link, which the kernel
 /// resolves.
-fn decided_procfs_link(path: &[u8], pid: i32, tid: i32) -> Option<DecidedLink> {
+pub(crate) fn decided_procfs_link(path: &[u8], pid: i32, tid: i32) -> Option<DecidedLink> {
     let rest = path.strip_prefix(b"/proc/")?;
     let mut parts = Vec::new();
     let mut follows = false;
@@ -2757,6 +2757,20 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             return refused;
         }
+        // A link below a procfs instance of a nested PID namespace, with that
+        // namespace's numbers (`syscalls::files::procfs_instance`).
+        if let Some(answer) = Box::pin(self.answer_instance_link(
+            guest,
+            reverie::syscalls::Sysno::readlink,
+            libc::AT_FDCWD,
+            &path,
+            call.buf(),
+            call.bufsize(),
+        ))
+        .await
+        {
+            return answer;
+        }
         if let Some(answer) = Box::pin(self.answer_placeholder_link_at(
             guest,
             libc::AT_FDCWD,
@@ -2930,6 +2944,18 @@ impl<T: RecordOrReplay> Detcore<T> {
         .await
         {
             return refused;
+        }
+        if let Some(answer) = Box::pin(self.answer_instance_link(
+            guest,
+            reverie::syscalls::Sysno::readlinkat,
+            call.dirfd(),
+            &path,
+            call.buf(),
+            call.buf_len(),
+        ))
+        .await
+        {
+            return answer;
         }
         if let Some(answer) = Box::pin(self.answer_placeholder_link_at(
             guest,

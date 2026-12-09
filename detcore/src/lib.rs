@@ -6784,6 +6784,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                             pts.1.changed_root.load(std::sync::atomic::Ordering::SeqCst),
                         ))
                     },
+                    procfs_instance_call: Default::default(),
                     // A thread shares its leader's filesystem information
                     // where it and every thread before it in its line were
                     // created with CLONE_FS; a new process leads its own.
@@ -7655,6 +7656,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         guest: &mut G,
         call: Syscall,
     ) -> Result<i64, Error> {
+        // A new call serves no name below a procfs instance yet
+        // (`procfs_inode::InstanceCall`).
+        guest.thread_state().procfs_instance_call.clear();
         // Before anything this callback changes: the slice ends a lone thread
         // ran past came first (`catch_up_lone_slice_ends`).
         self.catch_up_lone_slice_ends(guest).await;

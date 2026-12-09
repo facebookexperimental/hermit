@@ -17961,6 +17961,129 @@ fn run_ptrace_a_procfs_instance_root_is_named_by_its_mount() {
     run_procfs_instance_root_identity("--backend=ptrace");
 }
 
+/// A procfs mounted by the init of a new PID namespace shows that
+/// namespace's numbers, whoever reads it: `self` is the reader's pid there
+/// (`proc_self_get_link`), a task's `status` shows its numbers there
+/// (`Pid`, `PPid` 0 for a parent outside it, `NSpid`), the root lists that
+/// namespace's tasks only (`proc_pid_readdir`), and a `<pid>` name is looked
+/// up there (`proc_pid_lookup`). Detcore serves the instance with those
+/// numbers: on KVM each name is the same name below the run's `/proc` with
+/// the task named by its DetTid, answered with the instance's numbers; on
+/// ptrace the kernel's instance numbers its tasks itself, and a file read
+/// through it is named by that run spelling. Before, a read below the
+/// instance was refused by name on both (ptrace: a procfs file reached
+/// outside /proc; KVM: the provider's procfs refusal). Linux's lines on each
+/// backend, at L2. The system's `/usr/bin/python3`, as in
+/// [`run_guest_bind_of_procfs`].
+fn run_procfs_instance_numbers(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        mkdir -p /tmp/pp
+        unshare -m -p -f /usr/bin/python3 -c '
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+MS_PRIVATE, MS_REC = 1 << 18, 1 << 14
+def answer(r):
+    return 0 if r == 0 else os.strerror(ctypes.get_errno())
+print("private /:", answer(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None)))
+print("mount proc:", answer(libc.mount(b"proc", b"/tmp/pp", b"proc", 0, None)))
+print("self:", os.readlink("/tmp/pp/self"))
+with open("/tmp/pp/self/status") as f:
+    print(" ".join(l.split()[0] + l.split()[1] for l in f if l.split()[0] in ("Pid:", "PPid:", "NSpid:")))
+print("listing:", sorted(int(n) for n in os.listdir("/tmp/pp") if n.isdigit()))
+print("comm of 1:", open("/tmp/pp/1/comm").read().strip())
+'
+        echo "rc=$?"
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        "private /: 0\nmount proc: 0\nself: 1\nPid:1 PPid:0 NSpid:1\nlisting: [1]\n\
+         comm of 1: python3\nrc=0\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_a_procfs_instance_shows_its_namespaces_numbers() {
+    if kvm_unavailable("run_kvm_a_procfs_instance_shows_its_namespaces_numbers") {
+        return;
+    }
+    run_procfs_instance_numbers("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_a_procfs_instance_shows_its_namespaces_numbers() {
+    run_procfs_instance_numbers("--backend=ptrace");
+}
+
+/// crun's sequence for its container's procfs (crun 1.29.1 `do_mount`,
+/// `open_mount_target`, `do_pivot`): in a new mount and PID namespace, mount
+/// proc on `ROOTFS/proc` through a descriptor link, take an `O_PATH` handle
+/// on it and read below it through its descriptor link, then `pivot_root`
+/// into `ROOTFS`, lazily unmount the old root, and read `/proc`, which is now
+/// the instance. Each read shows the namespace's numbers. On KVM the reads
+/// after the pivot need Detcore's placeholders there, whose object, the
+/// directory the KVM provider reserves for Detcore, its exact path reaches
+/// from the reservation's handle (Reverie 14e9785) though the old root is
+/// gone. Linux's lines on each backend, at L2.
+fn run_procfs_instance_through_a_pivot(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        mkdir -p /tmp/cr/proc /tmp/cr/old
+        unshare -m -p -f /usr/bin/python3 -c '
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_BIND, MS_REC, MS_PRIVATE = 2, 4, 8, 4096, 1 << 14, 1 << 18
+def answer(r):
+    return 0 if r == 0 else os.strerror(ctypes.get_errno())
+def status(path):
+    with open(path) as f:
+        return " ".join(l.split()[0] + l.split()[1] for l in f if l.split()[0] in ("Pid:", "PPid:", "NSpid:"))
+print("private /:", answer(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None)))
+print("bind rootfs:", answer(libc.mount(b"/tmp/cr", b"/tmp/cr", None, MS_BIND | MS_REC, None)))
+root = os.open("/tmp/cr", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+covered = os.open("proc", os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root)
+print("mount proc:", answer(libc.mount(b"proc", b"/proc/self/fd/%d" % covered, b"proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, None)))
+os.close(covered)
+fd = os.open("proc", os.O_PATH | os.O_CLOEXEC, dir_fd=root)
+print("fd link:", os.readlink("/proc/self/fd/%d" % fd))
+print("self:", os.readlink("self", dir_fd=fd))
+print("status:", status("/proc/self/fd/%d/self/status" % fd))
+print("listing:", sorted(int(n) for n in os.listdir("/proc/self/fd/%d" % fd) if n.isdigit()))
+os.chdir("/tmp/cr")
+print("pivot:", answer(libc.syscall(155, b".", b"old")))
+print("umount old:", answer(libc.umount2(b"old", 2)))
+os.chdir("/")
+print("pivoted self:", os.readlink("/proc/self"))
+print("pivoted status:", status("/proc/self/status"))
+print("pivoted listing:", sorted(int(n) for n in os.listdir("/proc") if n.isdigit()))
+print("pivoted comm of 1:", open("/proc/1/comm").read().strip())
+'
+        echo "rc=$?"
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        "private /: 0\nbind rootfs: 0\nmount proc: 0\nfd link: /tmp/cr/proc\nself: 1\n\
+         status: Pid:1 PPid:0 NSpid:1\nlisting: [1]\npivot: 0\numount old: 0\n\
+         pivoted self: 1\npivoted status: Pid:1 PPid:0 NSpid:1\npivoted listing: [1]\n\
+         pivoted comm of 1: python3\nrc=0\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_a_procfs_instance_serves_through_a_pivot() {
+    if kvm_unavailable("run_kvm_a_procfs_instance_serves_through_a_pivot") {
+        return;
+    }
+    run_procfs_instance_through_a_pivot("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_a_procfs_instance_serves_through_a_pivot() {
+    run_procfs_instance_through_a_pivot("--backend=ptrace");
+}
+
 /// A bind of a procfs instance the guest mounted (`mount -t proc proc DIR`,
 /// then `mount --bind DIR DIR2`) on KVM is refused by name: the mount model
 /// identifies an operand on the run's own procfs only, and the new instance
@@ -33112,14 +33235,17 @@ fn procfs_alias_run(script: &str, allow: bool) -> (Output, PathBuf, tempfile::Te
 /// read through it would pass from the kernel as the host has them: before
 /// this, `--verify-strict` diverged at the first read of `DIR/self/status`
 /// (the status's length differed between the two runs). Such a read is
-/// refused by name, for a new instance and for a bind, in a nested PID
-/// namespace too, and through a task's `root` link (`/proc/self/root/DIR/...`):
-/// exit 122 with the reason, which names the file within procfs and the
-/// mount, and the guest gets `EACCES` under `--allow-unsupported-syscalls`. What Detcore decides by the object reads
-/// through the other mount at bitwise parity, as through `/proc`: a listing,
-/// `stat`, the `self` link and the host name; `/proc` and `/dev/fd` read as
-/// before; and a procfs a nested PID namespace mounts at its `/proc`, or one
-/// that `chroot` makes the reader's `/proc`, reads as `/proc`.
+/// refused by name, for a new instance and for a bind, and through a task's
+/// `root` link (`/proc/self/root/DIR/...`): exit 122 with the reason, which
+/// names the file within procfs and the mount, and the guest gets `EACCES`
+/// under `--allow-unsupported-syscalls`. What Detcore decides by the object
+/// reads through the other mount at bitwise parity, as through `/proc`: a
+/// listing, `stat`, the `self` link and the host name; `/proc` and `/dev/fd`
+/// read as before; a procfs a nested PID namespace mounts at its `/proc`, or
+/// one that `chroot` makes the reader's `/proc`, reads as `/proc`; and so does
+/// a task's `status` read through a procfs a nested PID namespace mounted
+/// elsewhere, which Detcore records with that namespace and names by the
+/// same file below `/proc` (`procfs_instance`).
 #[test]
 fn run_ptrace_a_procfs_mounted_outside_proc_is_refused_by_name() {
     let _guard = hermit_run_guard();
@@ -33164,14 +33290,6 @@ fn run_ptrace_a_procfs_mounted_outside_proc_is_refused_by_name() {
              link reached outside /proc yet: it is /",
             "/fd/1 of the procfs mounted at /tmp/np",
         ),
-        (
-            "mkdir -p /tmp/np; unshare -p -f -m sh -c 'mount --make-rprivate / && \
-             mount -t proc proc /tmp/np && head -1 /tmp/np/self/status'"
-                .to_owned(),
-            "openat(\"/tmp/np/self/status\"): Hermit does not present a procfs file reached \
-             outside /proc yet: it is /1/status",
-            " of the procfs mounted at /tmp/np",
-        ),
     ];
     for (script, prefix, suffix) in &refused {
         let (output, _report, _directory) = procfs_alias_run(script, false);
@@ -33214,6 +33332,12 @@ fn run_ptrace_a_procfs_mounted_outside_proc_is_refused_by_name() {
         (
             "mkdir -p /tmp/r; unshare -m sh -c 'mount --make-rprivate / && \
              mount --rbind / /tmp/r && chroot /tmp/r sh -c \"head -1 /proc/self/status\"'"
+                .to_owned(),
+            "Name:\thead\n",
+        ),
+        (
+            "mkdir -p /tmp/np; unshare -p -f -m sh -c 'mount --make-rprivate / && \
+             mount -t proc proc /tmp/np && head -1 /tmp/np/self/status'"
                 .to_owned(),
             "Name:\thead\n",
         ),

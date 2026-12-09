@@ -1013,6 +1013,17 @@ impl<T: RecordOrReplay> Detcore<T> {
             && !config.recordreplay_modes
     }
 
+    /// Whether Detcore decides the names below a recorded procfs instance for
+    /// this thread itself (`syscalls::files::procfs_instance`): where it
+    /// serves placeholders ([`Self::serves_placeholders`]) and the guest's
+    /// procfs is not the kernel's ([`PlaceholderObject::Placeholder`]: KVM,
+    /// whose provider exposes no procfs object). Where it is (ptrace), the
+    /// kernel's instance answers, numbered in its own namespace.
+    pub(crate) fn decides_instance_names<G: Guest<Self>>(guest: &G) -> bool {
+        Self::serves_placeholders(guest)
+            && Self::placeholder_object(guest) == PlaceholderObject::Placeholder
+    }
+
     /// The caller's pid and tid as the run's procfs numbers them, where
     /// Detcore serves a new placeholder directory to the caller now
     /// ([`Self::serves_placeholders`]), and classifies the caller's spellings
@@ -3185,6 +3196,86 @@ impl<T: RecordOrReplay> Detcore<T> {
         Ok(copied.map(|length| length as i64)?)
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-procfs-instance): a procfs
+    // instance's root lists its namespace's tasks by their pids there.
+    /// The entries of the root of a procfs instance of a nested PID namespace
+    /// (`instance`), as Detcore's procfs model lists `/proc`'s where the
+    /// guest's procfs is not the kernel's ([`Self::root_placeholder_snapshot`]:
+    /// the `--proc` level's names, `self`, `thread-self`), with the instance's
+    /// tasks: the processes its namespace shows, by their pids there
+    /// (`proc_pid_readdir`, `next_tgid` with the superblock's namespace,
+    /// fs/proc/base.c), its init among them while it is listed, and inode
+    /// numbers keyed by the instance's raw device. `Err` names why Detcore
+    /// cannot list them, which it refuses by name: the registry no longer
+    /// holds the instance, or some task's pids could not be recorded
+    /// (`ProcfsInstanceView::untranslatable`), so the namespace may show a
+    /// task the listing would leave out.
+    async fn instance_root_snapshot<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        instance: &InstancePlaceholder,
+    ) -> Result<(Vec<DirEntry>, DirectoryInodes, DirectoryOrder), String> {
+        use crate::procfs::listing;
+        use crate::procfs::listing::ModeledDirectory;
+        let path = instance.path.path();
+        let view = match crate::tool_global::procfs_instance_view(guest, instance.device).await {
+            Some(view) if !view.untranslatable => view,
+            Some(_) => {
+                return Err(format!(
+                    "a listing of {}, the root of a procfs instance of a nested PID namespace: \
+                     some task's pids in nested namespaces could not be recorded, so Detcore \
+                     cannot tell every task that namespace shows",
+                    path.display()
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "a listing of {}, the root of a procfs instance this run's records no \
+                     longer hold",
+                    path.display()
+                ));
+            }
+        };
+        let run = crate::tool_global::procfs_listing(guest, None).await;
+        let processes = run
+            .processes
+            .iter()
+            .filter_map(|process| view.localize(crate::types::DetTid::from_raw(*process)))
+            .collect::<Vec<_>>();
+        let listed = listing::ListingFacts {
+            processes,
+            threads: Vec::new(),
+        };
+        let directory = ModeledDirectory::System(Vec::new());
+        let mut names =
+            listing::entries(&directory, self.cfg.proc_level, &listed).unwrap_or_default();
+        // The model lists the run's init (Hermit's own process) at 1 always;
+        // an instance's 1 is its namespace's init, listed while it is.
+        if !listed.processes.contains(&1) {
+            names.retain(|(name, _)| name.as_slice() != b"1");
+        }
+        let within = listing::within(&directory);
+        let entries = names
+            .into_iter()
+            .map(|(name, ty)| {
+                let entry = match name.as_slice() {
+                    b"." => within.clone(),
+                    b".." => within.parent().unwrap_or(&within).to_path_buf(),
+                    name => within.join(OsStr::from_bytes(name)),
+                };
+                DirEntry {
+                    ino: procfs_inode::path_inode(instance.device, &entry).ino,
+                    off: 0,
+                    ty,
+                    name,
+                }
+            })
+            .collect();
+        let inodes = DirectoryInodes::new(instance.device, Some(ProcfsDirectory::new(within)));
+        Ok((entries, inodes, DirectoryOrder::ProcfsIds))
+    }
+
     /// The entries of `/proc` as Detcore's procfs model lists them
     /// (`procfs::listing`, for the run's `--proc` level and the processes the
     /// scheduler lists), and how to key their inode numbers, for a `/proc`
@@ -3518,22 +3609,17 @@ impl<T: RecordOrReplay> Detcore<T> {
                     system: Some(directory),
                     ..
                 }) => self.system_snapshot_keyed(guest, directory, *device)?,
-                PlaceholderDirectory::Instance(InstancePlaceholder { system: None, .. }) => {
-                    drop(_serving);
-                    return self
-                        .refuse_placeholder_call(
-                            guest,
-                            call.number(),
-                            Errno::EACCES,
-                            &format!(
-                                "a listing of {}, the root of a procfs instance a task in a \
-                                 nested PID namespace mounted, which lists that namespace's \
-                                 tasks by their pids there: Detcore does not number them yet",
-                                state.directory.canonical().display()
-                            ),
-                        )
-                        .await;
-                }
+                PlaceholderDirectory::Instance(
+                    instance @ InstancePlaceholder { system: None, .. },
+                ) => match self.instance_root_snapshot(guest, instance).await {
+                    Ok(snapshot) => snapshot,
+                    Err(reason) => {
+                        drop(_serving);
+                        return self
+                            .refuse_placeholder_call(guest, call.number(), Errno::EACCES, &reason)
+                            .await;
+                    }
+                },
                 _ => self.root_placeholder_snapshot(guest, fd).await?,
             };
             let mut entries = Some(entries);
@@ -4278,6 +4364,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     PlaceholderDirectory::Root
                         | PlaceholderDirectory::Task(_)
                         | PlaceholderDirectory::System(_)
+                        | PlaceholderDirectory::Instance(_)
                 ) =>
             {
                 self.serve_root_placeholder(guest, call, fd, state).await
@@ -4290,6 +4377,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     PlaceholderDirectory::Root
                         | PlaceholderDirectory::Task(_)
                         | PlaceholderDirectory::System(_)
+                        | PlaceholderDirectory::Instance(_)
                 ) =>
             {
                 self.serve_root_placeholder(guest, call, fd, state).await

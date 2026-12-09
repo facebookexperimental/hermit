@@ -664,6 +664,14 @@ mod tests {
         // on its own base, renumbered at merge). A build at 91 and this one
         // refuse each other. after(91); digest computed at this head.
         (92, "ae15e67d4b5b2ae7", "5281b09240644c36"),
+        // 93: ProcfsInstanceView's members carry each member's pids from the
+        // instance's namespace inward (its `NSpid` there), and the digest
+        // covers the PID-namespace types the RPC carries (domain 18,
+        // `PID_NAMESPACES_WIRE`: `GuestPidAnswer`, `ProcfsInstanceView`),
+        // which it did not see before (KVM-P, stage 2 step (b); the number on
+        // its own base, renumbered at merge). A build at 92 and this one
+        // refuse each other. after(92); digest computed at this head.
+        (93, "4cad37e8d9f810ed", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
@@ -821,6 +829,14 @@ mod tests {
         "pub enum Verdict {",
     ];
 
+    /// The types scheduler/pid_namespaces.rs defines that the global RPC
+    /// carries (`GlobalResponse::GuestPid`, `GlobalResponse::ProcfsInstanceView`),
+    /// whose fields and variants decide those messages' positional layout.
+    const PID_NAMESPACES_WIRE: [&str; 2] = [
+        "pub enum GuestPidAnswer {",
+        "pub struct ProcfsInstanceView {",
+    ];
+
     /// The lines of code of the item `source` declares, unindented, on the
     /// line `header`: the attributes just above it (its derives and serde
     /// attributes decide its encoding), the header, and its body through
@@ -909,6 +925,10 @@ mod tests {
         let file_owner = wire_items(include_str!("file_owner.rs"), &FILE_OWNER_WIRE);
         let record_lock_waits =
             wire_items(include_str!("record_lock_waits.rs"), &RECORD_LOCK_WAIT_WIRE);
+        let pid_namespaces = wire_items(
+            include_str!("scheduler/pid_namespaces.rs"),
+            &PID_NAMESPACES_WIRE,
+        );
         fnv_domains(&[
             (0, request.as_bytes()),
             (1, response.as_bytes()),
@@ -925,6 +945,7 @@ mod tests {
             (15, guest_mounts.as_bytes()),
             (16, file_owner.as_bytes()),
             (17, record_lock_waits.as_bytes()),
+            (18, pid_namespaces.as_bytes()),
         ])
     }
 

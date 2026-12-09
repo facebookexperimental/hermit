@@ -6857,6 +6857,11 @@ pub struct ThreadState<T> {
     #[serde(default)]
     pub(crate) changed_root: Arc<std::sync::atomic::AtomicBool>,
 
+    /// The current call serves a name below a recorded procfs instance as
+    /// the same name below the run's `/proc` (`procfs_inode::InstanceCall`).
+    #[serde(skip)]
+    pub(crate) procfs_instance_call: crate::procfs_inode::InstanceCall,
+
     /// This thread's working and root directories may not be its
     /// thread-group leader's: it, or the thread it was created by, was
     /// created as a thread without `CLONE_FS`, so it holds filesystem
@@ -8442,6 +8447,7 @@ impl<T> ThreadState<T> {
             in_guest_user_namespace: false,
             net_namespace: Default::default(),
             changed_root: Default::default(),
+            procfs_instance_call: Default::default(),
             fs_apart_from_leader: false,
             exe: None,
             exec_effective_ids: None,

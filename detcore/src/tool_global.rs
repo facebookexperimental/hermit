@@ -9762,8 +9762,9 @@ pub enum SignalScope {
 /// `MountRpc::ExitReconciled`, the outcome of the first process's exit
 /// reconcile. 92 adds `ProcfsInstanceView`, how a recorded procfs instance
 /// numbers its tasks, and `PlaceholderDirectory::Instance`, a directory of one
-/// that Detcore serves. 92 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 92;
+/// that Detcore serves. 93 makes `ProcfsInstanceView` carry each member's pids
+/// from the instance's namespace inward. 93 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 93;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a

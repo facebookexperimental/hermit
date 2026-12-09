@@ -1569,6 +1569,16 @@ pub(crate) struct ProcfsFile {
     /// descriptor state to the global state in memory.
     #[serde(skip)]
     exec_image: Option<u64>,
+    /// For a per-process file Detcore opened as rendered by a name below a
+    /// procfs instance of a nested PID namespace, that instance's raw device
+    /// ([`ProcfsFile::bind_instance`]): its reads show the task's numbers in
+    /// the instance's namespace (`syscalls::files::procfs_instance`). Never
+    /// serialized, for the reason [`Self::link_name`] is not: only a backend
+    /// whose procfs is not the kernel's renders a file of an instance, and
+    /// its global RPC hands an exec's descriptor state to the global state
+    /// in memory.
+    #[serde(skip)]
+    instance: Option<u64>,
     /// Detcore renders this file without the backend opening it: the guest's
     /// descriptor is a placeholder and no kernel bytes exist to capture (see
     /// [`ProcfsFile::rendered_path`]).
@@ -2308,6 +2318,7 @@ impl ProcfsFile {
             timer_slack_identity: None,
             link_name: None,
             exec_image: None,
+            instance: None,
             rendered: false,
             guest_numbers: None,
             mount_view_kernel: None,
@@ -3366,6 +3377,18 @@ impl ProcfsFile {
         self.link_name.as_deref()
     }
 
+    /// Bind this rendered file to the procfs instance on raw device `device`
+    /// it was opened through (`ProcfsFile::instance`).
+    pub(crate) fn bind_instance(&mut self, device: u64) {
+        self.instance = Some(device);
+    }
+
+    /// The procfs instance this rendered file was opened through, if any
+    /// ([`Self::bind_instance`]).
+    pub(crate) fn instance(&self) -> Option<u64> {
+        self.instance
+    }
+
     /// Pin the image a process's `environ` reads, the one the process held
     /// at the open (`ProcfsFile::exec_image`).
     pub(crate) fn pin_exec_image(&mut self, image: u64) {
@@ -3420,6 +3443,27 @@ impl ProcfsFile {
     /// them through another procfs mount was not classified, and read the
     /// kernel's names rather than Detcore's record (cold review of
     /// 98cefe1d, item 4 finding 4).
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-procfs-instance): the kinds a file
+    // read through a procfs instance of a nested PID namespace is served as.
+    /// Whether a file of this kind that the kernel opened through a procfs
+    /// instance of a nested PID namespace reads as its kernel bytes
+    /// sanitized, with no task bound to a number its spelling names: a
+    /// task's `status` and `stat`, whose numbers the kernel's instance shows
+    /// in its namespace already (`proc_pid_status`, `do_task_stat`), its
+    /// `statm`, `cgroup` and `arch_status`. Any other kind reached through
+    /// such an instance stays refused by name (`syscalls::files::procfs_alias`).
+    pub(crate) fn sanitized_through_an_instance(&self) -> bool {
+        matches!(
+            self.kind,
+            ProcfsKind::ProcessStatus
+                | ProcfsKind::ProcessStat
+                | ProcfsKind::Statm
+                | ProcfsKind::ProcessCgroup
+                | ProcfsKind::ArchStatus
+        )
+    }
+
     pub(crate) fn may_be_named_by_provenance(&self) -> bool {
         matches!(
             self.kind,

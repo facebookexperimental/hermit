@@ -2335,6 +2335,12 @@ impl DetFd {
         })
     }
 
+    /// The procfs instance a rendered file was opened through
+    /// (`ProcfsFile::instance`), if any.
+    pub(crate) fn procfs_instance(&self) -> Option<u64> {
+        self.with_description(|d| d.procfs.as_ref().and_then(ProcfsFile::instance))
+    }
+
     /// The procfs path of a file Detcore opened with no kernel object behind
     /// it (`ProcfsFile::is_rendered`): this descriptor is a placeholder.
     pub(crate) fn procfs_rendered_path(&self) -> Option<&'static Path> {
