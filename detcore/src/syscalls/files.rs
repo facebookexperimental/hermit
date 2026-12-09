@@ -8101,6 +8101,16 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Result<i64, Error> {
         let path = call.path().ok_or(Errno::EFAULT)?;
         let path: PathBuf = path.read(&guest.memory())?;
+        // Owned mode alone: classify the actual target without running its
+        // ordinary open hook. Unknown/device/FIFO targets do not acquire input
+        // authority merely because their requested access is read-only.
+        let mut parallel_input = if self.cfg.parallel_owned_files()
+            && crate::parallel_inputs::open_flags(call.flags().bits())
+        {
+            Some(Box::pin(crate::parallel_inputs::probe_open(self, guest, call)).await?)
+        } else {
+            None
+        };
         // A relative spelling is not the object. `chdir("/sys/module/kvm");
         // open("refcnt")` and an absolute open name the SAME kernel object, so
         // classifying the unresolved lexical pathname lets one spelling bypass
@@ -8381,6 +8391,17 @@ impl<T: RecordOrReplay> Detcore<T> {
                         property_unknown = Some(name);
                     }
                     let first = self.record_or_replay(guest, Syscall::Openat(call)).await;
+                    if let Some(opening) = parallel_input.as_deref_mut()
+                        && let Ok(fd) = first.as_ref()
+                    {
+                        Box::pin(crate::parallel_inputs::original_open(
+                            self,
+                            guest,
+                            opening,
+                            *fd as RawFd,
+                        ))
+                        .await?;
+                    }
                     if self.cfg.parallel_owned_files()
                         && !self.cfg.recordreplay_modes
                         && crate::parallel_files::fresh_create_flags(call.flags().bits())
@@ -8483,6 +8504,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                 // and every step below follows the type decided there.
                 let (fd_type, host_stat) =
                     self.add_opened_fd(guest, fd, call.flags(), fd_type).await?;
+                if let Some(opening) = parallel_input.as_deref_mut() {
+                    crate::parallel_inputs::installed(guest.thread_state(), opening, fd)?;
+                }
                 // A file in the property area the snapshot does not hold,
                 // which this open reached live: one made after the snapshot.
                 let live_read = match property_unknown.take() {
@@ -9546,6 +9570,12 @@ impl<T: RecordOrReplay> Detcore<T> {
                 })?;
                 // The install noted the open before its path was set.
                 guest.thread_state().note_opened_path(fd);
+                if let Some(opening) = parallel_input.take() {
+                    Box::pin(crate::parallel_inputs::finish_open(
+                        self, guest, *opening, fd,
+                    ))
+                    .await?;
+                }
                 if self.cfg.parallel_owned_files()
                     && crate::parallel_files::fresh_create_flags(call.flags().bits())
                 {
@@ -9633,6 +9663,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         let fd_was_released = !matches!(res, Err(Errno::EBADF) | Err(Errno::ERESTARTSYS));
         if fd_was_released {
+            if self.cfg.parallel_owned_files() {
+                guest
+                    .thread_state_mut()
+                    .parallel_input_descriptors
+                    .remove(&fd);
+            }
             if let Some(open_file_id) = guest.thread_state_mut().remove_fd(fd) {
                 self.release_port_for_open_file(guest, open_file_id).await;
             }

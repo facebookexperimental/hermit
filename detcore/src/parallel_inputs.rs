@@ -1,0 +1,555 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Licensed under the BSD-style license found in the root LICENSE file.
+ */
+
+//! Ordered inputs for the fresh-output-only logical profile.
+//!
+//! These are descriptor proofs, not permanent file seals. Their caller keeps
+//! every input operation globally ordered, refuses observers while any output
+//! lease remains, and permits mutation only of genuinely new O_EXCL objects.
+//! Reopen/truncate/unlink or concurrent readers of unjoined outputs would need
+//! a run-wide object seal before that policy could be relaxed. External file
+//! contents and the namespace must remain stable, as for ordinary Hermit run.
+
+use reverie::Error;
+use reverie::Guest;
+use reverie::syscalls::AddrMut;
+use reverie::syscalls::Close;
+use reverie::syscalls::Errno;
+use reverie::syscalls::Fcntl;
+use reverie::syscalls::FcntlCmd::F_GETFL;
+use reverie::syscalls::Fstatfs;
+use reverie::syscalls::MapFlags;
+use reverie::syscalls::MemoryAccess;
+use reverie::syscalls::Mmap;
+use reverie::syscalls::Munmap;
+use reverie::syscalls::OFlag;
+use reverie::syscalls::Openat;
+use reverie::syscalls::ProtFlags;
+
+use crate::Detcore;
+use crate::ThreadState;
+use crate::fd::FdType;
+use crate::parallel_files::LeaseOwner;
+use crate::record_or_replay::RecordOrReplay;
+use crate::stat::DetStat;
+use crate::types::FdSlot;
+use crate::types::OpenFileId;
+use crate::types::RawInode;
+
+fn refuse(reason: &str) -> Error {
+    anyhow::anyhow!("logical-owned-input-{reason}").into()
+}
+
+/// Only the existing profile's read-only open shape; no creation or flag edits.
+pub(crate) fn open_flags(flags: i32) -> bool {
+    flags & !(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_LARGEFILE) == libc::O_RDONLY
+}
+
+fn readable_flags(flags: i32) -> bool {
+    flags & libc::O_ACCMODE == libc::O_RDONLY
+        && flags
+            & (libc::O_PATH | libc::O_APPEND | libc::O_NONBLOCK | libc::O_DIRECT | libc::O_ASYNC)
+            == 0
+}
+
+/// Ordinary local regular-file operations, not proc/sysfs records, device
+/// hooks, FUSE daemons or remote/custom file operations. Values: linux/magic.h.
+/// This is not an immutable-bit test: the closed mutation policy above and
+/// stable external filesystem are still necessary.
+fn ordinary_filesystem(kind: u64) -> bool {
+    matches!(
+        kind,
+        0xef53 | 0x5846_5342 | 0x9123_683e | 0x0102_1994 | 0x7371_7368 | 0xe0f5_e1e2
+    )
+}
+
+fn regular(stat: DetStat) -> Result<RawInode, Error> {
+    if stat.mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(refuse("nonregular-object"));
+    }
+    Ok(stat.raw_inode())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Binding {
+    owner: LeaseOwner,
+    slot: FdSlot,
+    open_file: OpenFileId,
+    inode: RawInode,
+}
+
+impl Binding {
+    fn read<T>(state: &ThreadState<T>, fd: i32) -> Result<Self, Error> {
+        let owner = LeaseOwner::from_thread_state(state)?;
+        let tracked = state
+            .tracked_open_file_id(fd)
+            .ok_or_else(|| refuse("untracked-fd"))?;
+        let (open_file, kind, stat, flags) = state.with_detfd(fd, |entry| {
+            (
+                entry.open_file_id(),
+                entry.ty(),
+                entry.stat(),
+                entry.status_flags(),
+            )
+        })?;
+        if tracked != open_file || open_file.is_socket() || kind != FdType::Regular {
+            return Err(refuse("descriptor-identity"));
+        }
+        if !readable_flags(flags) {
+            return Err(refuse("descriptor-not-read-only"));
+        }
+        Ok(Self {
+            owner,
+            slot: FdSlot {
+                files: owner.files,
+                fd,
+            },
+            open_file,
+            inode: regular(stat.ok_or_else(|| refuse("stat-unavailable"))?)?,
+        })
+    }
+}
+
+/// Created only at the normal real-open seam; absent for inherited synthetic
+/// Regular descriptors. Fork starts empty; exec clears it. A stale numeric fd
+/// cannot use it because the full task/mm/table/OFD binding is checked again.
+#[derive(Clone, Debug)]
+pub(crate) struct InputProof {
+    binding: Binding,
+}
+
+/// The pre-open probe, actual original result and first installed OFD. Kept
+/// boxed in the open handler so the OFF future does not carry this record.
+#[derive(Debug)]
+pub(crate) struct Opening {
+    owner: LeaseOwner,
+    inode: RawInode,
+    original_fd: Option<i32>,
+    installed: Option<Binding>,
+}
+
+async fn filesystem<G, T>(guest: &mut G, fd: i32) -> Result<u64, Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    // A temporary private page avoids overwriting an arbitrary guest open
+    // pathname or later read destination in borrowed stack bytes. It is
+    // unmapped before the real open. Failure never resumes the guest.
+    let len = std::mem::size_of::<libc::statfs>();
+    let mapped = guest
+        .inject(
+            Mmap::new()
+                .with_len(len)
+                .with_prot(ProtFlags::PROT_READ | ProtFlags::PROT_WRITE)
+                .with_flags(MapFlags::MAP_PRIVATE | MapFlags::MAP_ANONYMOUS)
+                .with_fd(-1),
+        )
+        .await
+        .map_err(|_| refuse("filesystem-scratch"))?;
+    let page = usize::try_from(mapped)
+        .ok()
+        .and_then(AddrMut::<libc::statfs>::from_raw)
+        .ok_or_else(|| refuse("filesystem-scratch-address"))?;
+    let result: Result<u64, Error> = async {
+        guest
+            .inject(Fstatfs::new().with_fd(fd).with_buf(Some(page)))
+            .await
+            .map_err(|_| refuse("filesystem-unavailable"))?;
+        let stat = guest
+            .memory()
+            .read_value(page.into())
+            .map_err(|_| refuse("filesystem-readback"))?;
+        Ok(stat.f_type as u64)
+    }
+    .await;
+    let cleanup = guest
+        .inject(
+            Munmap::new()
+                .with_addr(Some(page.cast::<libc::c_void>().into()))
+                .with_len(len),
+        )
+        .await;
+    match result {
+        Err(error) => Err(error),
+        Ok(_) if cleanup.is_err() => Err(refuse("filesystem-scratch-cleanup")),
+        Ok(kind) => Ok(kind),
+    }
+}
+
+/// Probe without executing a device/FIFO/virtual-file open hook. O_PATH
+/// follows ordinary symlinks just as the requested open does; NOFOLLOW keeps
+/// its Linux ELOOP result. Closing before the real open preserves its fd
+/// allocation. No guest runs between the probe and open; external namespace
+/// changes remain excluded. O_PATH metadata/path lookup itself is not claimed
+/// free of filesystem activity (e.g. automount); unknown backing refuses.
+pub(crate) async fn probe_open<G, T>(
+    tool: &Detcore<T>,
+    guest: &mut G,
+    call: Openat,
+) -> Result<Box<Opening>, Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    if !open_flags(call.flags().bits()) || guest.config().recordreplay_modes {
+        return Err(refuse("open-shape"));
+    }
+    let owner = LeaseOwner::from_thread_state(guest.thread_state())?;
+    let probe =
+        call.with_flags(OFlag::O_PATH | OFlag::O_CLOEXEC | (call.flags() & OFlag::O_NOFOLLOW));
+    let opened = match guest.inject(probe).await {
+        Ok(fd) => fd,
+        Err(Errno::EINTR | Errno::ERESTARTSYS) => return Err(refuse("probe-interrupted")),
+        Err(errno) => return Err(errno.into()),
+    };
+    let fd = i32::try_from(opened).map_err(|_| refuse("probe-fd"))?;
+    let result: Result<RawInode, Error> = async {
+        let stat = DetStat::from(
+            tool.inject_fstat(guest, fd)
+                .await
+                .map_err(|_| refuse("probe-fstat-unavailable"))?,
+        );
+        if call.flags().contains(OFlag::O_NOFOLLOW) && stat.mode & libc::S_IFMT == libc::S_IFLNK {
+            return Err(Errno::ELOOP.into());
+        }
+        let inode = regular(stat)?;
+        let kind = filesystem(guest, fd).await?;
+        if !ordinary_filesystem(kind) {
+            return Err(refuse(&format!("filesystem-unsupported-{kind:#x}")));
+        }
+        Ok(inode)
+    }
+    .await;
+    let cleanup = guest.inject(Close::new().with_fd(fd)).await;
+    if let Err(errno) = cleanup {
+        return Err(refuse(&format!(
+            "probe-close: {errno}; original={result:?}"
+        )));
+    }
+    let inode = result?;
+    if LeaseOwner::from_thread_state(guest.thread_state())? != owner {
+        return Err(refuse("owner-changed-during-open"));
+    }
+    Ok(Box::new(Opening {
+        owner,
+        inode,
+        original_fd: None,
+        installed: None,
+    }))
+}
+
+async fn actual<G, T>(tool: &Detcore<T>, guest: &mut G, fd: i32) -> Result<RawInode, Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let inode = regular(DetStat::from(
+        tool.inject_fstat(guest, fd)
+            .await
+            .map_err(|_| refuse("fstat-unavailable"))?,
+    ))?;
+    let flags = guest
+        .inject(Fcntl::new().with_fd(fd).with_cmd(F_GETFL))
+        .await
+        .map_err(|_| refuse("flags-unavailable"))?;
+    if !readable_flags(i32::try_from(flags).map_err(|_| refuse("flags-out-of-range"))?) {
+        return Err(refuse("actual-fd-not-read-only"));
+    }
+    Ok(inode)
+}
+
+/// Called only for success of the original normal kernel open, before any
+/// success-path replacement or classification. Alternate opens cannot mint.
+pub(crate) async fn original_open<G, T>(
+    tool: &Detcore<T>,
+    guest: &mut G,
+    opening: &mut Opening,
+    fd: i32,
+) -> Result<(), Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    if opening.original_fd.is_some()
+        || actual(tool, guest, fd).await? != opening.inode
+        || LeaseOwner::from_thread_state(guest.thread_state())? != opening.owner
+    {
+        return Err(refuse("original-open-object-changed"));
+    }
+    opening.original_fd = Some(fd);
+    Ok(())
+}
+
+/// Bind the first installed description before later open success helpers.
+pub(crate) fn installed<T>(
+    state: &ThreadState<T>,
+    opening: &mut Opening,
+    fd: i32,
+) -> Result<(), Error> {
+    let binding = Binding::read(state, fd)?;
+    if opening.original_fd != Some(fd)
+        || opening.installed.is_some()
+        || binding.owner != opening.owner
+        || binding.inode != opening.inode
+    {
+        return Err(refuse("not-original-installed-open"));
+    }
+    opening.installed = Some(binding);
+    Ok(())
+}
+
+fn validate(
+    proof: Option<&InputProof>,
+    binding: Binding,
+    actual_inode: RawInode,
+) -> Result<(), Error> {
+    let proof = proof.ok_or_else(|| refuse("no-authenticated-open"))?;
+    if proof.binding != binding || binding.inode != actual_inode {
+        return Err(refuse("descriptor-replaced"));
+    }
+    Ok(())
+}
+
+/// Mint after all normal-open helpers, rechecking the actual kernel object
+/// and every retained identity. The proof never comes from a guest assertion.
+pub(crate) async fn finish_open<G, T>(
+    tool: &Detcore<T>,
+    guest: &mut G,
+    opening: Opening,
+    fd: i32,
+) -> Result<(), Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let proof = InputProof {
+        binding: opening
+            .installed
+            .ok_or_else(|| refuse("not-original-open"))?,
+    };
+    let before = Binding::read(guest.thread_state(), fd)?;
+    let inode = actual(tool, guest, fd).await?;
+    validate(Some(&proof), before, inode)?;
+    if Binding::read(guest.thread_state(), fd)? != before {
+        return Err(refuse("descriptor-changed-during-proof"));
+    }
+    guest
+        .thread_state_mut()
+        .parallel_input_descriptors
+        .insert(fd, proof);
+    Ok(())
+}
+
+/// Reauthenticate before an ordered read/pread/private file mmap. The profile
+/// must first hold its global effect turn and reject outstanding output leases.
+pub(crate) async fn check<G, T>(tool: &Detcore<T>, guest: &mut G, fd: i32) -> Result<(), Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let proof = guest
+        .thread_state()
+        .parallel_input_descriptors
+        .get(&fd)
+        .cloned();
+    if proof.is_none() {
+        return Err(refuse("no-authenticated-open"));
+    }
+    let before = Binding::read(guest.thread_state(), fd)?;
+    validate(proof.as_ref(), before, actual(tool, guest, fd).await?)?;
+    if Binding::read(guest.thread_state(), fd)? != before {
+        return Err(refuse("descriptor-changed-during-proof"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parallel_files::TaskRegistrations;
+    use crate::types::DetTid;
+    use crate::types::FilesId;
+    use crate::types::MmId;
+
+    fn binding() -> Binding {
+        let tid = DetTid::from_raw(3);
+        let owner = LeaseOwner {
+            thread: tid,
+            process: tid,
+            mm: MmId::initial(tid),
+            files: FilesId::initial(tid),
+            lifetime: TaskRegistrations::default().register(tid, tid).unwrap(),
+        };
+        Binding {
+            owner,
+            slot: FdSlot {
+                files: owner.files,
+                fd: 3,
+            },
+            open_file: OpenFileId::new(tid, 1),
+            inode: RawInode::new(8, 27),
+        }
+    }
+
+    #[test]
+    fn inherited_synthetic_regular_has_no_input_proof() {
+        let b = binding();
+        assert!(
+            validate(None, b, b.inode)
+                .unwrap_err()
+                .to_string()
+                .contains("no-authenticated-open")
+        );
+        assert!(validate(Some(&InputProof { binding: b }), b, b.inode).is_ok());
+    }
+
+    #[test]
+    fn installed_description_requires_original_open_and_rejects_fd_reuse() {
+        let b = binding();
+        let mut state = ThreadState::new(b.owner.thread, &crate::Config::default(), ());
+        state.detpid = Some(b.owner.process);
+        state.parallel_owned_task = Some(b.owner.lifetime);
+        // A model descriptor, deliberately not a real native-open witness.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        stat.st_mode = libc::S_IFREG;
+        stat.st_dev = b.inode.dev;
+        stat.st_ino = b.inode.ino;
+        state
+            .add_fd(
+                3,
+                OFlag::O_RDONLY,
+                FdType::Regular,
+                Some(DetStat::from(stat)),
+            )
+            .unwrap();
+        let owner = LeaseOwner::from_thread_state(&state).unwrap();
+        let mut opening = Opening {
+            owner,
+            inode: b.inode,
+            original_fd: None,
+            installed: None,
+        };
+        assert!(
+            installed(&state, &mut opening, 3)
+                .unwrap_err()
+                .to_string()
+                .contains("not-original-installed-open")
+        );
+        opening.original_fd = Some(3);
+        installed(&state, &mut opening, 3).unwrap();
+        let proof = InputProof {
+            binding: opening.installed.unwrap(),
+        };
+        assert!(validate(Some(&proof), Binding::read(&state, 3).unwrap(), b.inode).is_ok());
+        assert!(
+            installed(&state, &mut opening, 3).is_err(),
+            "one install only"
+        );
+        state.remove_fd(3);
+        state
+            .add_fd(
+                3,
+                OFlag::O_RDONLY,
+                FdType::Regular,
+                Some(DetStat::from(stat)),
+            )
+            .unwrap();
+        assert!(
+            validate(Some(&proof), Binding::read(&state, 3).unwrap(), b.inode).is_err(),
+            "same numeric fd and inode are not the original OFD"
+        );
+    }
+
+    #[test]
+    fn changed_slot_ofd_table_mm_task_and_physical_object_refuse() {
+        let b = binding();
+        let proof = InputProof { binding: b };
+        let mut changed = [b; 7];
+        changed[0].slot.fd += 1;
+        changed[1].open_file = OpenFileId::new(b.owner.thread, 2);
+        changed[2].slot.files = FilesId::initial(DetTid::from_raw(5));
+        changed[3].owner.files = FilesId::initial(DetTid::from_raw(5));
+        changed[4].owner.mm = MmId::initial(DetTid::from_raw(5));
+        changed[5].owner.thread = DetTid::from_raw(5);
+        let mut ids = TaskRegistrations::default();
+        ids.register(b.owner.thread, b.owner.process).unwrap();
+        changed[6].owner.lifetime = ids
+            .register(DetTid::from_raw(5), DetTid::from_raw(5))
+            .unwrap();
+        for candidate in changed {
+            assert!(
+                validate(Some(&proof), candidate, b.inode).is_err(),
+                "{candidate:?}"
+            );
+        }
+        assert!(validate(Some(&proof), b, RawInode::new(9, b.inode.ino)).is_err());
+        assert!(validate(Some(&proof), b, RawInode::new(b.inode.dev, 28)).is_err());
+        assert!(validate(Some(&proof), b, b.inode).is_ok());
+    }
+
+    #[test]
+    fn nonregular_and_virtual_filesystems_refuse() {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        for kind in [
+            libc::S_IFIFO,
+            libc::S_IFCHR,
+            libc::S_IFBLK,
+            libc::S_IFSOCK,
+            libc::S_IFDIR,
+            libc::S_IFLNK,
+        ] {
+            stat.st_mode = kind;
+            assert!(regular(DetStat::from(stat)).is_err());
+        }
+        stat.st_mode = libc::S_IFREG;
+        assert!(regular(DetStat::from(stat)).is_ok());
+        for kind in [0x9fa0, 0x6265_6572, 0x6573_5546, 0x6969, 0, u64::MAX] {
+            assert!(!ordinary_filesystem(kind), "{kind:#x}");
+        }
+        for kind in [
+            0xef53,
+            0x5846_5342,
+            0x9123_683e,
+            0x0102_1994,
+            0x7371_7368,
+            0xe0f5_e1e2,
+        ] {
+            assert!(ordinary_filesystem(kind));
+        }
+    }
+
+    #[test]
+    fn only_plain_read_only_open_and_actual_status_qualify() {
+        assert!(open_flags(
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW
+        ));
+        assert!(readable_flags(libc::O_RDONLY | libc::O_LARGEFILE));
+        for flag in [
+            libc::O_WRONLY,
+            libc::O_RDWR,
+            libc::O_PATH,
+            libc::O_CREAT,
+            libc::O_TRUNC,
+            libc::O_APPEND,
+            libc::O_NONBLOCK,
+            libc::O_DIRECT,
+            libc::O_ASYNC,
+        ] {
+            assert!(!open_flags(flag), "{flag:#x}");
+        }
+        for flag in [
+            libc::O_WRONLY,
+            libc::O_RDWR,
+            libc::O_PATH,
+            libc::O_APPEND,
+            libc::O_NONBLOCK,
+            libc::O_DIRECT,
+            libc::O_ASYNC,
+        ] {
+            assert!(!readable_flags(flag), "{flag:#x}");
+        }
+    }
+}

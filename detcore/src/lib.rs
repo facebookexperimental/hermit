@@ -83,6 +83,7 @@ pub mod netlink_route;
 pub mod nonwaiting_write;
 mod page;
 mod parallel_files;
+mod parallel_inputs;
 mod parallel_owned;
 mod parallel_profile;
 
@@ -6464,6 +6465,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     parallel_local_write: None,
                     parallel_owned_task: None,
                     parallel_owned_descriptors: Default::default(),
+                    parallel_input_descriptors: Default::default(),
                     parallel_owned_file_owner: None,
                     vfork_origin: if clone_flags.contains(CloneFlags::CLONE_VFORK) {
                         pts.1.pending_vfork.as_ref().map(|pending| pending.op)
@@ -6894,6 +6896,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
     }
 
     async fn handle_post_exec<G: Guest<Self>>(&self, guest: &mut G) -> Result<(), Errno> {
+        if self.cfg.parallel_owned_files() {
+            // An inherited descriptor is not a normal open by the new mm.
+            guest.thread_state_mut().parallel_input_descriptors.clear();
+        }
         // The exec's own entry processed the ends the old image ran past; the
         // new image's first slice is installed fresh, by the exec continuation.
         guest.thread_state_mut().lone_slice_end = None;
@@ -7368,7 +7374,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 let capture = local.capture.clone();
                 return Box::pin(capture.scope(self.handle_syscall_event(guest, call))).await;
             }
-            Box::pin(parallel_profile::syscall(guest, &call)).await?;
+            Box::pin(parallel_profile::syscall(self, guest, &call)).await?;
         }
         // Before anything this callback changes: the slice ends a lone thread
         // ran past came first (`catch_up_lone_slice_ends`).

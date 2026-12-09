@@ -494,6 +494,25 @@ operations refuse before their effects while leases remain outstanding.
 Creation, close, exit and successful parent join remain ordered. This is a
 prototype for independent files, not general filesystem concurrency.
 
+The ordered-input bridge authenticates a normal `O_RDONLY` open with an
+`O_PATH` probe, actual `fstat`/`fstatfs`, its original kernel result and its
+final task/MM/table/descriptor/OFD/object binding. It admits only ordinary
+local regular-file backing; devices, FIFOs, virtual filesystems and unknown
+backing refuse before the normal open hook. The filesystem probe uses a
+temporary private scratch mapping, removed before the real open, and the
+probe descriptor is closed first so it does not change the visible fd
+allocation. Reads, preads and private file mappings stay ordered and repeat
+the descriptor and actual `fstat`/`F_GETFL` checks. Synthetic inherited Regular
+entries confer no authority; fork starts with no input proofs and exec clears
+them. External namespace and content stability remain required, including
+between probe and real open; an `O_PATH` lookup itself can perform filesystem
+activity. The fresh-`O_EXCL` mutation policy and outstanding-lease observer
+fence remain intact. Permanent run-wide input seals are required **before**
+admitting writable reopen/truncate or relaxing that fence: `MAP_PRIVATE` is
+not a backing-file snapshot. This bridge does not establish full compiler
+support. Feature-off retains an empty per-task map and configuration/Option
+checks, but performs none of these probes; its host code is not byte-identical.
+
 The successful scheduler startup grant issues a checked, nonreused task
 incarnation. Every lease request is checked against that live registration;
 consuming deregistration carries the same identity so delayed cleanup cannot

@@ -25,6 +25,19 @@ fn refusal(call: Sysno, reason: &str) -> reverie::Error {
     anyhow::anyhow!("logical-frontier-effect-unsupported: {call}: {reason}").into()
 }
 
+// The extra command is the old x86 CET-status probe. The existing
+// handle_arch_prctl Other arm returns EINVAL without injection or memory writes.
+// This admits that fixed result, not host CET controls or arbitrary commands.
+fn startup_arch_prctl(command: usize) -> Result<(), reverie::Error> {
+    match command {
+        0x1001..=0x1004 | 0x3001 => Ok(()),
+        _ => Err(refusal(
+            Sysno::arch_prctl,
+            &format!("unsupported opcode=0x{command:x}"),
+        )),
+    }
+}
+
 pub(crate) fn default_child_signal<T>(state: &crate::ThreadState<T>) -> bool {
     let Some(shadow) = &state.signal_shadow else {
         return false;
@@ -85,7 +98,11 @@ fn output_after_join<T>(
     joined_output(resource, &tasks, state.dettid, sole_scheduler_owner)
 }
 
-pub(crate) async fn syscall<G, T>(guest: &mut G, call: &Syscall) -> Result<(), reverie::Error>
+pub(crate) async fn syscall<G, T>(
+    tool: &Detcore<T>,
+    guest: &mut G,
+    call: &Syscall,
+) -> Result<(), reverie::Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
@@ -118,6 +135,12 @@ where
             .with_detfd(args.arg0 as i32, |fd| fd.ty() == FdType::Regular)
             .unwrap_or(false);
         let decision = match number {
+            // Startup-only ordered permission lookup. Preserve the ordinary
+            // procfs/name guards and Linux result under the run's existing
+            // stable-filesystem/credential assumptions. Any retained output
+            // keeps the observer fence; this does not grant local access.
+            #[cfg(target_arch = "x86_64")]
+            Sysno::access => Some(!outstanding),
             Sysno::openat => Some(
                 crate::parallel_files::fresh_create_flags(args.arg2 as i32)
                     || (!outstanding
@@ -125,9 +148,27 @@ where
                             & !(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_LARGEFILE)
                             == libc::O_RDONLY),
             ),
-            Sysno::read => Some(
-                pipe(guest.thread_state(), args.arg0 as i32, true) || (!outstanding && regular),
-            ),
+            Sysno::read if pipe(guest.thread_state(), args.arg0 as i32, true) => Some(true),
+            Sysno::read | Sysno::pread64 => {
+                if outstanding {
+                    Some(false)
+                } else {
+                    crate::parallel_inputs::check(tool, guest, args.arg0 as i32).await?;
+                    Some(true)
+                }
+            }
+            Sysno::mmap if args.arg3 as i32 & libc::MAP_ANONYMOUS == 0 => {
+                let flags = args.arg3 as i32;
+                if outstanding || flags & libc::MAP_PRIVATE == 0 || flags & libc::MAP_SHARED != 0 {
+                    Some(false)
+                } else {
+                    // MAP_PRIVATE is not a content snapshot. The proof binds
+                    // an actual read-only regular input, while the retained
+                    // output fence forbids admitting an output as input.
+                    crate::parallel_inputs::check(tool, guest, args.arg4 as i32).await?;
+                    Some(true)
+                }
+            }
             Sysno::close => Some(
                 leased
                     || (!outstanding && regular)
@@ -185,7 +226,7 @@ where
         Sysno::mmap => {
             args.arg3 as i32 & libc::MAP_SHARED == 0 && args.arg3 as i32 & libc::MAP_ANONYMOUS != 0
         }
-        Sysno::arch_prctl => matches!(args.arg0, 0x1001..=0x1004),
+        Sysno::arch_prctl => return startup_arch_prctl(args.arg0),
         Sysno::prlimit64 => args.arg2 == 0,
         Sysno::rseq => guest.config().panic_on_unsupported_syscalls,
         Sysno::clock_gettime => matches!(
@@ -245,6 +286,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_arch_prctl_keeps_other_commands_named_and_refused() {
+        for command in [0x1001, 0x1002, 0x1003, 0x1004, 0x3001] {
+            startup_arch_prctl(command).unwrap();
+        }
+        for command in [0x1012, 0x3002, usize::MAX] {
+            assert_eq!(
+                startup_arch_prctl(command).unwrap_err().to_string(),
+                format!(
+                    "logical-frontier-effect-unsupported: arch_prctl: unsupported opcode=0x{command:x}"
+                )
+            );
+        }
+    }
 
     #[test]
     fn inherited_output_requires_ordered_join_and_complete_task_inventory() {
