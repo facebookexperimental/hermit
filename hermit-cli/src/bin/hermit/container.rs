@@ -248,8 +248,16 @@ enum Backing {
 /// replaces a directory holding a symbolic link the target crossed).
 #[derive(Debug, Default)]
 struct InstallTimeTree {
-    /// The plan's mounts so far: where each was mounted, and what it shows.
-    layers: Vec<(PathBuf, Backing)>,
+    /// What the plan's mounts so far show, by mountpoint: the latest mount at
+    /// each one (a later mount at the same path covers an earlier one). Keyed
+    /// by path, so that a lookup probes only the ancestors of the path it
+    /// resolves, never every mount installed before it: a plan holds one
+    /// mount per entry of the staged `/etc`, hundreds on a typical host.
+    layers: std::collections::HashMap<PathBuf, Backing>,
+    /// How many mountpoints [`Self::backing_of`] has compared against the
+    /// paths it looked up: the work a test bounds.
+    #[cfg(test)]
+    probes: std::cell::Cell<usize>,
 }
 
 impl InstallTimeTree {
@@ -257,27 +265,25 @@ impl InstallTimeTree {
     const MAX_LINKS: usize = 40;
 
     /// Where the contents at the resolved guest path `path` come from: the
-    /// latest of the plan's mounts at `path` or above it, or the host.
+    /// latest of the plan's mounts at the deepest of its mountpoints at or
+    /// above `path`, or the host. A mountpoint is at or above `path` exactly
+    /// when it is one of `path`'s ancestors (`path` itself included), so the
+    /// lookup visits those, deepest first, and nothing else.
     fn backing_of(&self, path: &Path) -> Backing {
-        let layer = self
-            .layers
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (mountpoint, backing))| {
-                let rest = path.strip_prefix(mountpoint).ok()?;
-                Some((mountpoint.components().count(), index, rest, backing))
-            })
-            .max_by_key(|(depth, index, _, _)| (*depth, *index));
+        let layer = path.ancestors().find_map(|mountpoint| {
+            #[cfg(test)]
+            self.probes.set(self.probes.get() + 1);
+            let backing = self.layers.get(mountpoint)?;
+            Some((path.strip_prefix(mountpoint).ok()?, backing))
+        });
         match layer {
             None => Backing::Host(path.to_path_buf()),
-            Some((_, _, rest, Backing::Host(source))) => {
-                Backing::Host(if rest.as_os_str().is_empty() {
-                    source.clone()
-                } else {
-                    source.join(rest)
-                })
-            }
-            Some((_, _, _, Backing::Fresh)) => Backing::Fresh,
+            Some((rest, Backing::Host(source))) => Backing::Host(if rest.as_os_str().is_empty() {
+                source.clone()
+            } else {
+                source.join(rest)
+            }),
+            Some((_, Backing::Fresh)) => Backing::Fresh,
         }
     }
 
@@ -343,7 +349,7 @@ impl InstallTimeTree {
             }
             None => (Backing::Fresh, None),
         };
-        self.layers.push((mountpoint.clone(), backing));
+        self.layers.insert(mountpoint.clone(), backing);
         (Some(mountpoint), source)
     }
 }
@@ -6460,6 +6466,142 @@ mod tests {
                 .collect::<Vec<_>>(),
             [30, 10]
         );
+    }
+
+    /// Installing one mount of a plan compares a number of mountpoints set by
+    /// the paths it resolves (their ancestors), never by how many mounts the
+    /// plan installed before it. A plan holds one bind per entry of the
+    /// staged `/etc` (hundreds on a typical host), so a lookup that compared
+    /// every earlier mount made a launch quadratic in the plan's length. A
+    /// count of comparisons, not time: the last of many sibling binds, shaped
+    /// exactly like the first, may cost no more probes than the first did.
+    #[test]
+    fn installing_a_mount_costs_no_more_however_many_mounts_precede_it() {
+        const SIBLINGS: usize = 256;
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let mut tree = InstallTimeTree::default();
+        tree.install(&container_proc_mount());
+        let probes = (0..SIBLINGS)
+            .map(|index| {
+                let name = format!("entry{index:04}");
+                let before = tree.probes.get();
+                tree.install(&Mount::bind(
+                    root.join("host").join(&name),
+                    root.join("stage").join(&name),
+                ));
+                tree.probes.get() - before
+            })
+            .collect::<Vec<_>>();
+        let (first, last) = (probes[0], probes[SIBLINGS - 1]);
+        assert!(first > 0, "the count observed no lookup: {probes:?}");
+        assert!(
+            last <= first,
+            "installing bind {SIBLINGS} of {SIBLINGS} compared {last} mountpoints, \
+             the first only {first}: a lookup's cost grows with the plan"
+        );
+    }
+
+    /// [`InstallTimeTree`] resolves what a scan of every layer resolved (the
+    /// lookup it replaced, kept here as the reference): for every path, the
+    /// latest mount at the deepest mountpoint at or above it, or the host
+    /// where there is none. Checked after each install of every order of a
+    /// plan that exercises each rule: one mountpoint mounted three times,
+    /// once spelled with a trailing slash (the latest wins), nested
+    /// mountpoints installed in either order (the deeper wins even when
+    /// installed first), `/` itself, a fresh filesystem over a host bind and
+    /// under one, a bind whose source an earlier mount may cover, and paths
+    /// that no mount, or only `/`, covers.
+    #[test]
+    fn install_time_tree_resolves_what_a_scan_of_every_layer_resolves() {
+        fn scan(layers: &[(PathBuf, Backing)], path: &Path) -> Backing {
+            let layer = layers
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (mountpoint, backing))| {
+                    let rest = path.strip_prefix(mountpoint).ok()?;
+                    Some((mountpoint.components().count(), index, rest, backing))
+                })
+                .max_by_key(|(depth, index, _, _)| (*depth, *index));
+            match layer {
+                None => Backing::Host(path.to_path_buf()),
+                Some((_, _, rest, Backing::Host(source))) => {
+                    Backing::Host(if rest.as_os_str().is_empty() {
+                        source.clone()
+                    } else {
+                        source.join(rest)
+                    })
+                }
+                Some((_, _, _, Backing::Fresh)) => Backing::Fresh,
+            }
+        }
+        fn orders(items: &[usize]) -> Vec<Vec<usize>> {
+            if items.is_empty() {
+                return vec![Vec::new()];
+            }
+            (0..items.len())
+                .flat_map(|position| {
+                    let mut rest = items.to_vec();
+                    let first = rest.remove(position);
+                    orders(&rest).into_iter().map(move |mut order| {
+                        order.insert(0, first);
+                        order
+                    })
+                })
+                .collect()
+        }
+        // Nothing exists below `root`: no path the tree resolves crosses a
+        // symbolic link, so each mount's mountpoint is its target as spelled.
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let at = |rest: &str| root.join(rest);
+        let plan = [
+            Mount::bind(at("one"), at("a")),
+            Mount::tmpfs(at("a/b")),
+            Mount::bind(at("two"), at("a/")),
+            Mount::bind(at("over-root"), "/"),
+            Mount::bind(at("a/three"), at("a/b/c")),
+            Mount::bind(at("four"), at("a")),
+        ];
+        let paths = [
+            PathBuf::from("/"),
+            PathBuf::from("/x"),
+            at("a"),
+            at("a/"),
+            at("a/b"),
+            at("a/b/c"),
+            at("a/b/c/d"),
+            at("a/bc"),
+            at("ab"),
+            at("a/x/y"),
+            at("one/z"),
+        ];
+        let mut compared = 0;
+        for order in orders(&(0..plan.len()).collect::<Vec<_>>()) {
+            let mut tree = InstallTimeTree::default();
+            let mut layers = Vec::new();
+            for index in std::iter::once(None).chain(order.into_iter().map(Some)) {
+                if let Some(index) = index {
+                    let mount = &plan[index];
+                    let mountpoint = mount.get_target().components().collect::<PathBuf>();
+                    let backing = match mount.get_source().filter(|_| is_bind_mount(mount)) {
+                        Some(source) => scan(&layers, source),
+                        None => Backing::Fresh,
+                    };
+                    assert_eq!(tree.install(mount).0, Some(mountpoint.clone()));
+                    layers.push((mountpoint, backing));
+                }
+                for path in &paths {
+                    assert_eq!(
+                        tree.backing_of(path),
+                        scan(&layers, path),
+                        "{path:?} over {layers:?}"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        assert_eq!(compared, 720 * 7 * paths.len());
     }
 
     /// Each installation's mountpoint is the one its target resolved to when
