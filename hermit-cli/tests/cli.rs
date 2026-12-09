@@ -19175,9 +19175,12 @@ fn no_namespace_gives_a_new_pid_namespace_child_its_chosen_id() {
 /// the last as made and reports their host IDs. Such a child's own
 /// `set_tid`, two levels short of Hermit's namespace, is refused in both
 /// kinds of run by the refusal of `set_tid` in a nested namespace (#4155). A
-/// guest cannot reach the seccomp class, nor make a PID namespace for its
-/// children other than with `CLONE_NEWPID`: Detcore refuses seccomp with
-/// ENOSYS, and unshare and setns with EPERM. A clone3 whose struct
+/// guest cannot reach the seccomp class: its seccomp filters are Detcore's,
+/// applied to the guest's own call at its entry and never installed in the
+/// kernel, so a fork after an allow-all filter takes its chosen ID as Linux
+/// gives its child the next. Nor can it make a PID namespace for its
+/// children other than with `CLONE_NEWPID`: Detcore refuses unshare and
+/// setns with EPERM. A clone3 whose struct
 /// clone_args itself Detcore cannot read is refused by name in every kind of
 /// run, since it could carry a `set_tid` Detcore cannot check (#4370).
 #[test]
@@ -19347,17 +19350,18 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
             stderr(&output)
         );
     }
+    // Since 0afab627 Detcore keeps the filter and Linux's answer is the
+    // guest's: before, Detcore refused seccomp with ENOSYS and the guest
+    // exited 1 ("seccomp: Function not implemented").
+    let native = native_chosen_ids_fixture(own_pid_namespace(), &["seccomp"]);
+    assert_success(&native, &["native", "seccomp"]);
+    assert_eq!(stdout(&native), "fork after seccomp: child +1\n");
     let output =
         no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], &["seccomp"]);
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "seccomp: {}",
-        stderr(&output)
-    );
+    assert_success(&output, &["seccomp"]);
     assert_eq!(
         stdout(&output),
-        "seccomp: Function not implemented\n",
+        stdout(&native),
         "seccomp: {}",
         stderr(&output)
     );
