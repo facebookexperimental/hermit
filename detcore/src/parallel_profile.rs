@@ -361,6 +361,16 @@ where
             owns,
             leased,
         );
+        // A proof outcome is not a generic observer exemption. The actual
+        // accounted handler repeats this read-only registry query; unknown
+        // paths still hit a named refusal before any native access.
+        if crate::parallel_access::is_query(number)
+            && Box::pin(crate::parallel_access::answer(guest, call))
+                .await?
+                .is_some()
+        {
+            return Ok(());
+        }
         match classify_owned_effect(number, &args, access) {
             OwnedEffect::Allow => return Ok(()),
             OwnedEffect::Refuse => return Err(owned_effect_refusal(number)),
@@ -1118,5 +1128,62 @@ mod tests {
         tasks.exit_reported(child);
         assert!(allowed(&tasks));
         assert!(!allowed(&LiveTasks::unknown().lock().unwrap()));
+    }
+    #[test]
+    fn permission_context_mutations_stay_outside_the_closed_profile() {
+        let (config, state) = profile_state();
+        let args = effect_args([0; 6]);
+        for number in [
+            Sysno::setuid,
+            Sysno::setgid,
+            Sysno::setreuid,
+            Sysno::setregid,
+            Sysno::setresuid,
+            Sysno::setresgid,
+            Sysno::setfsuid,
+            Sysno::setfsgid,
+            Sysno::setgroups,
+            Sysno::capset,
+            Sysno::prctl,
+            Sysno::unshare,
+            Sysno::setns,
+            Sysno::mount,
+            Sysno::umount2,
+            Sysno::pivot_root,
+            Sysno::chdir,
+            Sysno::fchdir,
+            Sysno::chroot,
+            Sysno::chmod,
+            Sysno::fchmod,
+            Sysno::fchmodat,
+            Sysno::chown,
+            Sysno::fchown,
+            Sysno::fchownat,
+            Sysno::lchown,
+            Sysno::setxattr,
+            Sysno::lsetxattr,
+            Sysno::fsetxattr,
+            Sysno::removexattr,
+            Sysno::lremovexattr,
+            Sysno::fremovexattr,
+            Sysno::umask,
+            Sysno::link,
+            Sysno::linkat,
+            Sysno::unlink,
+            Sysno::unlinkat,
+            Sysno::rename,
+            Sysno::renameat,
+            Sysno::renameat2,
+            Sysno::symlink,
+            Sysno::symlinkat,
+        ] {
+            assert!(
+                base_profile(&state, &config, number, &args, false).is_err(),
+                "{number}"
+            );
+        }
+        let clone_fs = effect_args([(libc::CLONE_FS | libc::SIGCHLD) as usize, 0, 0, 0, 0, 0]);
+        assert!(base_profile(&state, &config, Sysno::clone, &clone_fs, false).is_err());
+        assert_owned_refused(Sysno::execve, &args, owned_access(true));
     }
 }

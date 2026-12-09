@@ -40,6 +40,7 @@ pub enum Request {
         proof: FreshFileProof,
     },
     Status(Option<OpenFileId>),
+    Access(crate::parallel_access::Query),
     Begin {
         region: u64,
         boundary: u64,
@@ -62,6 +63,7 @@ pub enum Request {
 #[allow(missing_docs)]
 pub enum Response {
     Done,
+    Access(crate::parallel_access::Decision),
     Status {
         outstanding: bool,
         owns: bool,

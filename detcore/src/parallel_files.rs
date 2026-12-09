@@ -253,6 +253,7 @@ impl DescriptorBinding {
 pub struct FreshFileProof {
     binding: DescriptorBinding,
     inode: DetInode,
+    permission: Option<Box<crate::parallel_access::PermissionWitness>>,
 }
 
 impl FreshFileProof {
@@ -321,7 +322,18 @@ where
     if DescriptorBinding::from_thread_state(guest.thread_state(), fd)? != binding {
         return Err(OwnedFileError::WrongDescriptor.into());
     }
-    Ok(FreshFileProof { binding, inode })
+    let permission = Box::pin(crate::parallel_access::capture(
+        tool, guest, call, binding, stat,
+    ))
+    .await?;
+    if DescriptorBinding::from_thread_state(guest.thread_state(), fd)? != binding {
+        return Err(OwnedFileError::WrongDescriptor.into());
+    }
+    Ok(FreshFileProof {
+        binding,
+        inode,
+        permission: Some(Box::new(permission)),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -381,6 +393,43 @@ impl OwnedFileRegistry {
 
     pub(crate) fn contains_open_file(&self, open_file: OpenFileId) -> bool {
         self.leases.contains_key(&open_file)
+    }
+
+    /// This is a permission fact, never an input/read or aliasing lease. The
+    /// scheduler authenticates query.owner against its current sender first.
+    pub(crate) fn access(
+        &self,
+        query: &crate::parallel_access::Query,
+    ) -> crate::parallel_access::Decision {
+        use crate::parallel_access::Decision;
+        if let Some(errno) = query.call.args_error() {
+            return Decision::Answer(errno);
+        }
+        for lease in self.leases.values() {
+            if lease.proof.binding.owner != query.owner {
+                continue;
+            }
+            if matches!(lease.life, Life::Revoked | Life::Exited) {
+                continue;
+            }
+            let Some(permission) = &lease.proof.permission else {
+                continue;
+            };
+            let live_descriptor =
+                lease.life == Life::Open && query.descriptor == Some(lease.proof.binding);
+            if let Some(answer) = permission.answer(query, live_descriptor) {
+                return answer;
+            }
+        }
+        if self.has_outstanding() {
+            Decision::Refuse(if query.path.is_empty() {
+                "descriptor-unproven".to_owned()
+            } else {
+                "outside-logical-set".to_owned()
+            })
+        } else {
+            Decision::CurrentPath
+        }
     }
 
     /// Apply to every unclassified observer/aliasing operation before effects.
@@ -630,6 +679,7 @@ mod tests {
                 inode: RawInode::new(8, ino),
             },
             inode: DetInode::mint(ino),
+            permission: None,
         }
     }
 
@@ -1166,6 +1216,78 @@ mod tests {
         assert_eq!(
             check_created_stat(binding, DetStat { dev: 9, ..stat }),
             Err(OwnedFileError::WrongDescriptor)
+        );
+    }
+    #[test]
+    fn permission_answers_require_the_creator_incarnation() {
+        use crate::parallel_access::AccessBase;
+        use crate::parallel_access::AccessCall;
+        use crate::parallel_access::Decision;
+        use crate::parallel_access::Query;
+        let mut registry = OwnedFileRegistry::default();
+        let mut proof = proof(2, 1, 10);
+        proof.permission = Some(Box::new(crate::parallel_access::registry_test_witness()));
+        let binding = proof.binding;
+        registry.mint(proof, parent()).unwrap();
+        let mut q = Query {
+            owner: binding.owner,
+            call: AccessCall {
+                dirfd: -100,
+                path_address: 1,
+                mode: 4,
+                flags: 0,
+            },
+            path: b"/created".to_vec(),
+            base: Some(AccessBase::Absolute),
+            descriptor: None,
+        };
+        assert_eq!(registry.access(&q), Decision::Answer(0));
+        q.owner.mm = MmId::initial(DetPid::from_raw(99));
+        assert_eq!(
+            registry.access(&q),
+            Decision::Refuse("outside-logical-set".into())
+        );
+        q.owner = binding.owner;
+        q.path = b"/untracked".to_vec();
+        assert_eq!(
+            registry.access(&q),
+            Decision::Refuse("outside-logical-set".into())
+        );
+    }
+
+    #[test]
+    fn closed_or_reused_descriptor_does_not_authenticate_empty_path() {
+        use crate::parallel_access::AccessCall;
+        use crate::parallel_access::Decision;
+        use crate::parallel_access::Query;
+        let mut registry = OwnedFileRegistry::default();
+        let mut proof = proof(2, 1, 10);
+        proof.permission = Some(Box::new(crate::parallel_access::registry_test_witness()));
+        let binding = proof.binding;
+        registry.mint(proof, parent()).unwrap();
+        let q = Query {
+            owner: binding.owner,
+            call: AccessCall {
+                dirfd: binding.slot.fd,
+                path_address: 1,
+                mode: 0,
+                flags: libc::AT_EMPTY_PATH as u32,
+            },
+            path: vec![],
+            base: None,
+            descriptor: Some(binding),
+        };
+        assert_eq!(registry.access(&q), Decision::Answer(0));
+        registry.close(binding).unwrap();
+        assert_eq!(
+            registry.access(&q),
+            Decision::Refuse("descriptor-unproven".into())
+        );
+        let mut q = q;
+        q.descriptor.as_mut().unwrap().open_file = OpenFileId::new(binding.owner.thread, 999);
+        assert_eq!(
+            registry.access(&q),
+            Decision::Refuse("descriptor-unproven".into())
         );
     }
 }

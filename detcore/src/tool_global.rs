@@ -16,6 +16,7 @@ pub(crate) mod mapping_capture;
 pub mod native_exec;
 mod owned_file;
 mod parked;
+pub(crate) use owned_file::owned_file_access;
 pub(crate) use owned_file::owned_file_close;
 pub(crate) use owned_file::owned_file_mint;
 pub(crate) use owned_file::owned_file_prepare_create;

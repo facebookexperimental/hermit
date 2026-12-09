@@ -1162,6 +1162,10 @@ impl Scheduler {
                     .map_err(|e| e.to_string())?;
                 Ok(Response::Done)
             }
+            Request::Access(query) => {
+                owner_matches(query.owner)?;
+                Ok(Response::Access(runtime.owned_files.access(&query)))
+            }
             Request::Status(open_file) => Ok(Response::Status {
                 outstanding: runtime.owned_files.guard_observer().is_err(),
                 owns: runtime.owned_files.owns_process(process),

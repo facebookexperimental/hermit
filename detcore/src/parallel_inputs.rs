@@ -59,7 +59,7 @@ fn readable_flags(flags: i32) -> bool {
 /// hooks, FUSE daemons or remote/custom file operations. Values: linux/magic.h.
 /// This is not an immutable-bit test: the closed mutation policy above and
 /// stable external filesystem are still necessary.
-fn ordinary_filesystem(kind: u64) -> bool {
+pub(crate) fn ordinary_filesystem(kind: u64) -> bool {
     matches!(
         kind,
         0xef53 | 0x5846_5342 | 0x9123_683e | 0x0102_1994 | 0x7371_7368 | 0xe0f5_e1e2
@@ -223,7 +223,7 @@ pub(crate) struct Opening {
     installed: Option<Binding>,
 }
 
-async fn filesystem<G, T>(guest: &mut G, fd: i32) -> Result<u64, Error>
+pub(crate) async fn filesystem<G, T>(guest: &mut G, fd: i32) -> Result<u64, Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,

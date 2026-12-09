@@ -82,6 +82,7 @@ pub mod netlink_audit;
 pub mod netlink_route;
 pub mod nonwaiting_write;
 mod page;
+mod parallel_access;
 mod parallel_files;
 mod parallel_inputs;
 mod parallel_owned;
@@ -9100,6 +9101,19 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     match call {
                         Syscall::SetRobustList(s) => self.handle_set_robust_list(guest, s).await,
                         _ => self.passthrough(guest, call).await,
+                    }
+                }
+                // AUTONOMOUS-BOT-IMPLEMENTED
+                // TODO-HUMAN-REVIEW(parallel-hermit): permission facts remain
+                // creator-bound; the ordinary syscall accounting/logging below
+                // still runs. OFF keeps its original pass-through.
+                SyscallClassification::PassThrough
+                    if self.cfg.parallel_owned_files()
+                        && crate::parallel_access::is_query(call.number()) =>
+                {
+                    match Box::pin(crate::parallel_access::answer(guest, &call)).await? {
+                        Some(result) => result.map_err(Error::Errno),
+                        None => self.passthrough(guest, call).await,
                     }
                 }
                 // faccessat2 and fchmodat2 are untyped in the pinned Reverie revision; the

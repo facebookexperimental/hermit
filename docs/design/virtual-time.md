@@ -514,6 +514,43 @@ exclusive-create proof used here. Other flag exclusions remain unchanged.
 If the named path already exists, the actual ordered open returns Linux's
 `EEXIST`; a failed open produces no creation proof or lease and changes no bytes.
 
+The access-query extension is **unqualified work in progress**. It adds one
+query decision for `access`, raw `faccessat`, and `faccessat2`: an authenticated
+logical answer, the already-permitted native path, or a named refusal. It does
+not widen the set of external paths. Unsupported paths include the decoded
+pathname in the pre-effect diagnostic. Invalid modes or flags produce Linux's
+`EINVAL` before pathname lookup; raw `faccessat` ignores the fourth register.
+
+A successful exclusive create captures 32 kernel permission results while
+holding exclusive effect custody: modes 0 through 7, real/effective credentials,
+and pathname/empty-descriptor lookup. It retains actual kernel uid/gid values,
+the requested creation mode, and the resulting `fstat` mode and owner, including
+the kernel's umask/default-ACL decision. It does not substitute a task ID for a
+uid, infer an umask from the result, or approximate ACLs/capabilities/noexec with
+mode bits. `openat2` with no symlink traversal authenticates the original lookup
+against the created inode, on the existing ordinary-filesystem allowlist.
+Only stable success, `EACCES`, or `EROFS` permission outcomes are retained;
+unsupported or transient probes refuse rather than becoming cached answers.
+
+Queries require that exact spelling and lookup base, or the exact still-open
+fd binding for `AT_EMPTY_PATH`. `AT_EACCESS` selects the independently captured
+effective-credential result. `AT_SYMLINK_NOFOLLOW` is equivalent only for the
+proved unchanged no-symlink lookup; unknown aliases, symlinks, closed/reused fds,
+and unmodelled paths refuse. A known regular-file prefix can prove `ENOTDIR`
+only with a successful ancestor-search witness. Unknown missing-path and loop
+cases receive named refusals, not invented `ENOENT` or `ELOOP` results. Descriptor
+access mode remains independent of permission checks; content reads stay refused.
+
+External namespace and permission stability remain the ordinary Hermit
+assumption. The closed profile rejects credential, cwd/root, namespace, mount,
+mode, ACL, umask and alias changes; exec remains refused with an outstanding
+lease. The query RPC authenticates owner incarnation and exclusive effect
+custody and publishes no new clock. This changes no time algorithm. The extra
+native probes' cost is unmeasured. Authentic differing-real/effective-credential
+runtime coverage remains **UNVALIDATED**; distinct unit-table rows are not that
+proof. The native fixture in `tests/c/parallel_owned_access.c` is an oracle;
+this candidate has no completed unit build, ON/OFF cohort, or compiler result.
+
 Before a fresh create can change the namespace, the scheduler checks the live
 task incarnation, exclusive effect custody, private MM, single-threaded process,
 absence of children and live parent. The frontend checks the actual descriptor

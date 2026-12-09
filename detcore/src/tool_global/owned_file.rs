@@ -228,6 +228,29 @@ where
     }
 }
 
+pub(crate) async fn owned_file_access<G, T>(
+    guest: &mut G,
+    query: crate::parallel_access::Query,
+) -> Result<crate::parallel_access::Decision, reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    require_policy(guest)?;
+    let owner = LeaseOwner::from_thread_state(guest.thread_state())?;
+    if query.owner != owner {
+        return Err(anyhow::anyhow!("logical-owned-file-access-wrong-sender").into());
+    }
+    let response = request(guest, Request::Access(query)).await?;
+    if LeaseOwner::from_thread_state(guest.thread_state())? != owner {
+        return Err(anyhow::anyhow!("logical-owned-file-access-owner-changed").into());
+    }
+    match response {
+        Response::Access(answer) => Ok(answer),
+        other => Err(anyhow::anyhow!("logical-owned-file-access-wrong-response: {other:?}").into()),
+    }
+}
+
 /// A noncandidate uses the ordinary ordered path. Once the original fd names
 /// a minted lease, malformed arguments or stale identity refuse; they never
 /// fall back to a less constrained native write.
