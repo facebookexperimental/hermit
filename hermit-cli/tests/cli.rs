@@ -17864,13 +17864,133 @@ fn run_ptrace_mount_calls_through_a_descriptor_link_reach_its_file() {
     run_mount_calls_through_a_descriptor_link("--backend=ptrace");
 }
 
+/// crun mounts its container's procfs through a descriptor link
+/// (`mount("proc", "/proc/self/fd/9", "proc", ...)`) in a child of
+/// `clone(CLONE_NEWPID)`. The new instance numbers tasks in that namespace
+/// (`proc_pid_lookup`, `proc_fill_super`'s `task_active_pid_ns`), which the
+/// mount model records with the instance's device
+/// (`PidNamespaces::record_procfs_instance`). It read that device from the
+/// call's target as the guest spelled it, which a descriptor link names as
+/// the directory the new mount covers (a jump through a magic link does not
+/// cross the mount on it), so the instance went unrecorded and numbered tasks
+/// as the container's: the instance's pid 1 named the container's first
+/// process, not the caller. The device now comes from the mount table read
+/// back after the call. Here the instance is mounted over `/proc` itself, so
+/// that it is the caller's `/proc`; its pid 1 is the caller, the namespace's
+/// init, whose `ns/pid` link is the caller's own. Linux's lines, at L2, on
+/// ptrace. (On KVM a nested task's readlink of its own namespace links fails
+/// before the mount, a separate gap.) The system's `/usr/bin/python3`, as in
+/// [`run_guest_bind_of_procfs`].
+#[test]
+fn run_ptrace_a_procfs_mounted_through_a_descriptor_link_numbers_its_namespace() {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        unshare -m -p -f /usr/bin/python3 -c '
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+MS_PRIVATE, MS_REC = 1 << 18, 1 << 14
+def answer(r):
+    return 0 if r == 0 else os.strerror(ctypes.get_errno())
+print("private /:", answer(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None)))
+own = os.readlink("/proc/self/ns/pid")
+fd = os.open("/proc", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+print("proc over /proc through a descriptor link:", answer(libc.mount(b"proc", b"/proc/self/fd/%d" % fd, b"proc", 0, None)))
+print("pid 1 is the caller:", os.readlink("/proc/1/ns/pid") == own)
+'
+        echo "rc=$?"
+    "#;
+    assert_eq!(
+        run_l2_shell_script("--backend=ptrace", script),
+        "private /: 0\nproc over /proc through a descriptor link: 0\npid 1 is the caller: True\nrc=0\n"
+    );
+}
+
+/// crun's container process mounts the container's procfs on `ROOTFS/proc`
+/// through a descriptor link, then takes an `O_PATH` handle on it
+/// (`open_mount_target`) and checks that the handle's descriptor link names
+/// a path below `ROOTFS` (`check_fd_under_path`); podman's read-only paths
+/// take handles on system directories below it the same way. Detcore serves
+/// such an instance's root and its system directories on placeholders, as it
+/// serves the run's `/proc`: the descriptor link names where the instance's
+/// mount puts the directory (`d_path`), `fstatfs` and `statfs` show
+/// `PROC_SUPER_MAGIC`, and `fstat` agrees with `stat`. Before, on KVM the
+/// `O_PATH` open reached the Linux provider's procfs refusal and was refused
+/// by name (podman run's stop at crun's dtid 125 #110). Linux's lines on each
+/// backend, at L2. The system's `/usr/bin/python3`, as in
+/// [`run_guest_bind_of_procfs`].
+fn run_procfs_instance_root_identity(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        mkdir -p /tmp/ci/proc
+        unshare -m -p -f /usr/bin/python3 -c '
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REC, MS_PRIVATE = 2, 4, 8, 1 << 14, 1 << 18
+def answer(r):
+    return 0 if r == 0 else os.strerror(ctypes.get_errno())
+class StatFs(ctypes.Structure):
+    _fields_ = [("f_type", ctypes.c_long), ("rest", ctypes.c_long * 15)]
+def magic(call, operand):
+    s = StatFs()
+    return hex(s.f_type) if call(operand, ctypes.byref(s)) == 0 else os.strerror(ctypes.get_errno())
+def step(name, f):
+    try:
+        print(name, f())
+    except OSError as e:
+        print(name, "error", e.strerror)
+print("private /:", answer(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None)))
+root = os.open("/tmp/ci", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+covered = os.open("proc", os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root)
+print("mount proc:", answer(libc.mount(b"proc", b"/proc/self/fd/%d" % covered, b"proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, None)))
+os.close(covered)
+step("readlink rootfs/proc:", lambda: os.readlink("/tmp/ci/proc"))
+fd = os.open("proc", os.O_PATH | os.O_CLOEXEC, dir_fd=root)
+step("fd link:", lambda: os.readlink("/proc/self/fd/%d" % fd))
+step("fstatfs:", lambda: magic(libc.fstatfs, fd))
+step("statfs path:", lambda: magic(libc.statfs, b"/tmp/ci/proc"))
+step("fstat mode:", lambda: oct(os.fstat(fd).st_mode))
+step("fstat is stat:", lambda: os.fstat(fd).st_ino == os.stat("/tmp/ci/proc").st_ino)
+again = os.open("/proc/self/fd/%d" % fd, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+step("reopened link:", lambda: os.readlink("/proc/self/fd/%d" % again))
+sys = os.open("sys", os.O_PATH | os.O_CLOEXEC, dir_fd=fd)
+step("sys link:", lambda: os.readlink("/proc/self/fd/%d" % sys))
+step("sys fstatfs:", lambda: magic(libc.fstatfs, sys))
+'
+        echo "rc=$?"
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        "private /: 0\nmount proc: 0\nreadlink rootfs/proc: error Invalid argument\n\
+         fd link: /tmp/ci/proc\nfstatfs: 0x9fa0\nstatfs path: 0x9fa0\nfstat mode: 0o40555\n\
+         fstat is stat: True\nreopened link: /tmp/ci/proc\nsys link: /tmp/ci/proc/sys\n\
+         sys fstatfs: 0x9fa0\nrc=0\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_a_procfs_instance_root_is_named_by_its_mount() {
+    if kvm_unavailable("run_kvm_a_procfs_instance_root_is_named_by_its_mount") {
+        return;
+    }
+    run_procfs_instance_root_identity("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_a_procfs_instance_root_is_named_by_its_mount() {
+    run_procfs_instance_root_identity("--backend=ptrace");
+}
+
 /// A bind of a procfs instance the guest mounted (`mount -t proc proc DIR`,
 /// then `mount --bind DIR DIR2`) on KVM is refused by name: the mount model
 /// identifies an operand on the run's own procfs only, and the new instance
-/// has a device of its own. The provider's EACCES for a lookup of DIR (the
-/// first is mount(8)'s own canonicalization of it) is named by Detcore and
-/// never handed to the guest as Linux's answer. On ptrace, the reference,
-/// the bind succeeds, as on Linux.
+/// (mounted in the container's PID namespace, so no instance Detcore
+/// records) has a device of its own. The provider's EACCES for the mount's
+/// lookup of DIR (the statx that identifies the bind's source) is named by
+/// Detcore and never handed to the guest as Linux's answer. mount(8)'s own
+/// canonicalization of DIR before that passes: a `readlink` of a procfs
+/// object that is no link answers EINVAL, as on Linux (Reverie ebdb2bc). On
+/// ptrace, the reference, the bind succeeds, as on Linux.
 #[test]
 fn run_kvm_a_bind_of_another_procfs_instance_is_refused_by_name() {
     if kvm_unavailable("run_kvm_a_bind_of_another_procfs_instance_is_refused_by_name") {
@@ -17908,13 +18028,14 @@ fn run_kvm_a_bind_of_another_procfs_instance_is_refused_by_name() {
         "{args:?}: {}",
         stderr(&output)
     );
-    // Named at the first lookup that reaches the instance: mount(8)'s own
-    // canonicalization of DIR, before its mount call.
+    // Named at the mount's identification of its source, the first lookup
+    // that reaches the instance that does not answer as Linux does.
     assert!(
         stderr(&output).contains(
-            "refused by the backend: KVM: a lookup that reaches procfs is refused with EACCES: \
-             the guest's /proc is synthesized, and this provider exposes no procfs file system \
-             to identify, bind or mount from"
+            "mount(source=\"/tmp/np\", target=\"/tmp/pb\", fstype=\"none\", flags=MS_BIND, \
+             data=NULL): the Linux provider declines statx: KVM: a lookup that reaches procfs is \
+             refused with EACCES: the guest's /proc is synthesized, and this provider exposes no \
+             procfs file system to identify, bind or mount from"
         ),
         "{}",
         stderr(&output)

@@ -339,6 +339,36 @@ pub(crate) fn note_procfs_bind_operand() {
     PROCFS_BIND_OPERANDS.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// The raw devices of the procfs instances that guest tasks in nested PID
+/// namespaces mounted and this tool process recorded with the global
+/// registry (`syscalls::guest_mounts`,
+/// `PidNamespaces::record_procfs_instance`). Only a gate: an object on one
+/// of these devices may be one of a recorded instance, which the registry
+/// confirms with the namespace the instance numbers its tasks in
+/// (`tool_global::procfs_instance_view`); an object on any other device
+/// costs no question. A device recorded and later reused by another
+/// superblock stays here, and the registry decides for it.
+static PROCFS_INSTANCES: Mutex<std::collections::BTreeSet<u64>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// Records that this tool process recorded the procfs instance on raw device
+/// `device` ([`PROCFS_INSTANCES`]).
+pub(crate) fn note_procfs_instance(device: u64) {
+    PROCFS_INSTANCES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(device);
+}
+
+/// Whether raw device `device` is one of a procfs instance this tool process
+/// recorded ([`PROCFS_INSTANCES`]).
+pub(crate) fn noted_procfs_instance(device: u64) -> bool {
+    PROCFS_INSTANCES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&device)
+}
+
 /// The `/proc` spelling of the absolute guest path `path`, where it reaches
 /// an object on the run's own procfs ([`run_procfs_device`]) through a mount
 /// of it other than `/proc`: a bind of `/proc`, or of a directory below it,

@@ -6796,6 +6796,15 @@ impl GlobalState {
                         .resolve_in_procfs(device, pid),
                 )
             }
+            GlobalRequest::ProcfsInstanceView(device) => {
+                let sched = self.lock_rpc_scheduler(false).await;
+                R::ProcfsInstanceView(
+                    sched
+                        .thread_tree
+                        .pid_namespaces
+                        .procfs_instance_view(device),
+                )
+            }
             GlobalRequest::UtsAuthority(task) => {
                 let sched = self.lock_rpc_scheduler(false).await;
                 R::UtsAuthority(sched.thread_tree.uts_authority(task))
@@ -9751,8 +9760,10 @@ pub enum SignalScope {
 /// `HostTimedSignalScope::OutsideFed` and `OutsideFedSignals`, the record and
 /// the query of the signals a descriptor the outside feeds can post. 91 adds
 /// `MountRpc::ExitReconciled`, the outcome of the first process's exit
-/// reconcile. 91 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 91;
+/// reconcile. 92 adds `ProcfsInstanceView`, how a recorded procfs instance
+/// numbers its tasks, and `PlaceholderDirectory::Instance`, a directory of one
+/// that Detcore serves. 92 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 92;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10937,6 +10948,12 @@ pub enum GlobalRequest {
     /// post to a guest process (`Scheduler::outside_fed_signals`), answered as
     /// `GlobalResponse::HostTimedSignals`. Appended last.
     OutsideFedSignals,
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-procfs-instance): Detcore serves a
+    // recorded procfs instance with its namespace's numbers.
+    /// How the procfs instance on this raw device numbers its tasks
+    /// (`PidNamespaces::procfs_instance_view`). Appended last.
+    ProcfsInstanceView(u64),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -11448,6 +11465,9 @@ pub enum GlobalResponse {
     /// The answer to `GlobalRequest::MountNamespaceInode`: `None` while the
     /// guest-mount model knows no namespace. Appended last.
     MountNamespaceInode(Option<u64>),
+    /// The answer to `GlobalRequest::ProcfsInstanceView`: `None` for an
+    /// instance never recorded. Appended last.
+    ProcfsInstanceView(Option<crate::scheduler::pid_namespaces::ProcfsInstanceView>),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -12536,6 +12556,26 @@ where
         GlobalResponse::ProcfsInstanceTask(task) => task,
         GlobalResponse::ThreadExited => None,
         other => panic!("unexpected response to ProcfsInstanceTask: {other:?}"),
+    }
+}
+
+/// How the procfs instance on raw device `device` numbers its tasks
+/// (`GlobalRequest::ProcfsInstanceView`), or `None` for one never recorded.
+pub(crate) async fn procfs_instance_view<G, T>(
+    guest: &mut G,
+    device: u64,
+) -> Option<crate::scheduler::pid_namespaces::ProcfsInstanceView>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::ProcfsInstanceView(device))
+        .await
+        .1
+    {
+        GlobalResponse::ProcfsInstanceView(view) => view,
+        GlobalResponse::ThreadExited => None,
+        other => panic!("unexpected response to ProcfsInstanceView: {other:?}"),
     }
 }
 
