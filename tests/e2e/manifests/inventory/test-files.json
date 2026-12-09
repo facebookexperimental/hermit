@@ -1969,6 +1969,12 @@
       "why": "tests/c/pid_probe.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/pidfd_getfd_other_process.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/pidfd_getfd_other_process.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration test pidfd_getfd_of_another_process_duplicates_its_descriptor_as_on_linux compiles this guest, which duplicates a child's open file with pidfd_getfd, checks close-on-exec, the file's identity and the shared offset, then asks for a number the child does not hold (EBADF) and for the child's descriptor after the child is reaped (ESRCH); the test requires Linux's output natively and the same output at L2 on ptrace."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/pidfd_open_self.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",

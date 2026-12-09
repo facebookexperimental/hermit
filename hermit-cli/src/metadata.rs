@@ -1088,9 +1088,11 @@ impl RecordVersion {
 // physically nonblocking under record and replay too, so its `signalfd4`
 // is recorded with SFD_NONBLOCK and a blocking read of it as the
 // nonblocking attempts it makes in Detcore's turns, where a recording made
-// before holds one blocking read; and a signalfd received over SCM_RIGHTS
+// before holds one blocking read; a signalfd received over SCM_RIGHTS
 // without the open file its sender modelled is recorded as a signalfd, not
-// left unrecorded.
+// left unrecorded; and a pidfd_getfd of another process's descriptor is the
+// kernel's recorded call followed by the receipt's recorded probes, where a
+// recording made before holds Detcore's EOPNOTSUPP and no call.
 pub(crate) const RECORD_VERSION: RecordVersion = RecordVersion(0x1b9);
 
 /// The last recording version whose `x86-64-v2` (named or absent)

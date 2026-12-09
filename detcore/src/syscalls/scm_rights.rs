@@ -1696,6 +1696,9 @@ pub(crate) enum Channel {
     /// A binder transaction read with `BINDER_WRITE_READ`
     /// (`crate::syscalls::binder`).
     Binder,
+    /// A `pidfd_getfd` of another process's descriptor
+    /// (`Detcore::handle_pidfd_getfd`).
+    PidfdGetfd,
 }
 
 impl std::fmt::Display for Channel {
@@ -1703,6 +1706,7 @@ impl std::fmt::Display for Channel {
         f.write_str(match self {
             Self::ScmRights => "over SCM_RIGHTS",
             Self::Binder => "in a binder transaction",
+            Self::PidfdGetfd => "through pidfd_getfd",
         })
     }
 }

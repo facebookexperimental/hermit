@@ -3487,6 +3487,10 @@ pub(crate) enum LockCall {
     Flock,
     /// `pidfd_getfd`, which adds a slot.
     PidfdGetfd,
+    /// `pidfd_getfd` of another process's descriptor, which adds a slot to a
+    /// description another table holds, recorded from the kernel's facts as
+    /// a received one is (`Detcore::record_received_descriptors`).
+    PidfdGetfdOther,
     /// `recvmsg` with `SCM_RIGHTS`, which adds a slot.
     Recvmsg,
     /// `recvmmsg` with `SCM_RIGHTS`, which adds slots.
@@ -3507,7 +3511,7 @@ impl LockCall {
         match self {
             Self::Fcntl => "fcntl",
             Self::Flock => "flock",
-            Self::PidfdGetfd => "pidfd_getfd",
+            Self::PidfdGetfd | Self::PidfdGetfdOther => "pidfd_getfd",
             Self::Recvmsg => "recvmsg",
             Self::Recvmmsg => "recvmmsg",
             Self::BinderWriteRead => "ioctl(BINDER_WRITE_READ)",
@@ -18202,7 +18206,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             detfd.set_lock_tracked();
             if matches!(
                 call,
-                LockCall::Recvmsg | LockCall::Recvmmsg | LockCall::BinderWriteRead
+                LockCall::Recvmsg
+                    | LockCall::Recvmmsg
+                    | LockCall::BinderWriteRead
+                    | LockCall::PidfdGetfdOther
             ) {
                 detfd.set_received_for_locks();
             }
@@ -24368,12 +24375,20 @@ impl<T: RecordOrReplay> Detcore<T> {
                 DetTid::from_raw(guest.inject(syscalls::Gettid::new()).await? as i32),
             ),
         };
-        let source = guest.thread_state().capture_pidfd_getfd_source(
+        let source = match guest.thread_state().capture_pidfd_getfd_source(
             pidfd,
             targetfd,
             current_tgid,
             current_tid,
-        )?;
+        ) {
+            Ok(source) => source,
+            Err(Errno::EOPNOTSUPP) => {
+                return self
+                    .pidfd_getfd_from_another_table(guest, call, pidfd, targetfd)
+                    .await;
+            }
+            Err(errno) => return Err(errno.into()),
+        };
         let fd = match self.record_or_replay(guest, call).await {
             Ok(fd) => fd as RawFd,
             Err(error) => {
@@ -24420,6 +24435,85 @@ impl<T: RecordOrReplay> Detcore<T> {
         // This process now holds the description too, with any OFD or flock
         // lock it holds (`procfs::locks`).
         self.refresh_description_locks(guest, fd, LockCall::PidfdGetfd, None)
+            .await?;
+        Ok(fd as i64)
+    }
+
+    /// `pidfd_getfd(pidfd, targetfd, 0)` of a descriptor of another task's
+    /// table: another process, or a thread of the caller's that has a table
+    /// of its own. The kernel duplicates it into the caller's table in the
+    /// caller's turn, when no other guest task runs, so the target's table
+    /// is the one the schedule left; its errors are Linux's (`ESRCH` once the
+    /// target is reaped, `EBADF` for a number the target does not hold,
+    /// `EPERM` without ptrace access, `pidfd_getfd`, kernel/pid.c). Linux
+    /// installs the target's `struct file`, as `SCM_RIGHTS` does, so the new
+    /// descriptor is recorded from the kernel's facts as a receipt that joins
+    /// nothing is (`Detcore::record_received_descriptors`), with that path's
+    /// caveats: an anonymous inode other than an inotify instance or a
+    /// signalfd is left unrecorded and named in a warning, and the blocking
+    /// mode of a signalfd or an inotify instance Detcore made physically
+    /// nonblocking is unknown until the guest sets it. Where this run does
+    /// not record received descriptors (the in-guest backends discover
+    /// them, and a run without sequentialized threads records none), the
+    /// call is refused by name.
+    async fn pidfd_getfd_from_another_table<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+        pidfd: RawFd,
+        targetfd: RawFd,
+    ) -> Result<i64, Error> {
+        if !self.records_received_descriptors(guest) {
+            let reason = format!(
+                "pidfd_getfd(pidfd {pidfd}, targetfd {targetfd}) names another task's descriptor \
+                 table, and this run does not record a descriptor installed from another table"
+            );
+            let dettid = guest.thread_state().dettid;
+            crate::syscalls::helpers::report_refusal_reason(
+                self.cfg.panic_on_unsupported_syscalls,
+                &format!("[dtid {dettid}] pidfd_getfd: {reason}"),
+            );
+            return self
+                .refuse_unserviceable_operation_because(
+                    guest,
+                    Sysno::pidfd_getfd,
+                    Errno::EOPNOTSUPP,
+                    &reason,
+                )
+                .await;
+        }
+        let fd = self.record_or_replay(guest, call).await? as RawFd;
+        let delivered = crate::syscalls::scm_rights::Delivered {
+            fds: vec![fd],
+            messages: vec![crate::syscalls::scm_rights::DeliveredMessage {
+                count: 1,
+                truncated: false,
+                bytes: None,
+            }],
+            refused: None,
+            may_have_installed: false,
+        };
+        let recorded = self
+            .record_received_descriptors(
+                guest,
+                &delivered,
+                crate::syscalls::scm_rights::Channel::PidfdGetfd,
+                true,
+                // pidfd_getfd always installs the descriptor close-on-exec.
+                true,
+                crate::syscalls::scm_rights::ReceivedFrom {
+                    socket: pidfd,
+                    peek: false,
+                    messages: 1,
+                    call: Sysno::pidfd_getfd,
+                },
+            )
+            .await?;
+        // A pipe end it recorded is the target's description, which this
+        // process's Detcore records as its own, as a received one
+        // (`Detcore::untrack_received_pipe_status`).
+        Self::untrack_received_pipe_status(guest, &recorded).await;
+        self.refresh_received_locks(guest, &recorded, LockCall::PidfdGetfdOther)
             .await?;
         Ok(fd as i64)
     }

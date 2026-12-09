@@ -31653,6 +31653,100 @@ fn run_ptrace_a_recorded_blocking_signalfd_read_waits_in_turns() {
     assert!(printed.lines().any(|line| line == "done"), "{printed}");
 }
 
+static PIDFD_GETFD_OTHER_PROCESS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+fn pidfd_getfd_other_process_guest() -> &'static Path {
+    PIDFD_GETFD_OTHER_PROCESS_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("pidfd-getfd-other-process");
+        fs::create_dir_all(&build_root)
+            .expect("failed to create pidfd-getfd-other-process directory");
+        let guest = build_root.join("pidfd_getfd_other_process");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/pidfd_getfd_other_process.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile pidfd-getfd-other-process guest");
+        assert!(
+            output.status.success(),
+            "pidfd-getfd-other-process guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+/// What `tests/c/pidfd_getfd_other_process.c` prints on Linux.
+const PIDFD_GETFD_OTHER_PROCESS_OUTPUT: &str = "\
+pidfd_getfd of the child's file: ok, close-on-exec
+names the same file: yes
+read through it, after the child's 7 bytes: other process
+pidfd_getfd of a number the child does not hold: Bad file descriptor
+pidfd_getfd after the child is reaped: No such process
+";
+
+/// `pidfd_getfd(2)` of another process's descriptor duplicates its open file
+/// description into the caller, as on Linux: close-on-exec, the same file,
+/// the shared offset; EBADF for a number the target does not hold, ESRCH
+/// once the target is reaped. Detcore lets the kernel make the call in the
+/// caller's turn and records the new descriptor from the kernel's facts, as
+/// a receipt that joins nothing (LTP's pidfd_getfd01 and pidfd_getfd02).
+/// Before, every target but the caller's own table got EOPNOTSUPP. Checked
+/// against Linux's output natively and at L2 on ptrace.
+#[test]
+fn pidfd_getfd_of_another_process_duplicates_its_descriptor_as_on_linux() {
+    let guest = pidfd_getfd_other_process_guest();
+    let native_directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let native = Command::new(guest)
+        .stdin(Stdio::null())
+        .current_dir(native_directory.path())
+        .output()
+        .expect("failed to run the pidfd-getfd-other-process guest natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), PIDFD_GETFD_OTHER_PROCESS_OUTPUT, "native");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path is UTF-8");
+    let workdir = directory.path().to_str().expect("directory path is UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--workdir",
+        workdir,
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest.to_str().expect("guest path is UTF-8"),
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_eq!(
+        stdout(&output),
+        PIDFD_GETFD_OTHER_PROCESS_OUTPUT,
+        "{}",
+        stderr(&output)
+    );
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("read the verification report"))
+            .expect("parse the verification report");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    let compared = &verdict["compared_log_messages"];
+    assert!(
+        compared["left"].as_u64().is_some_and(|count| count > 0)
+            && compared["left"] == compared["right"],
+        "compared no INFO messages: {verdict}"
+    );
+}
+
 static SIGNALFD_RECEIVED_FLAGS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 
 fn signalfd_received_flags_guest() -> &'static Path {
