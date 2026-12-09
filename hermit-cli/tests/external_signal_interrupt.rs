@@ -189,6 +189,7 @@ const CELL_CPU_BOUND: Duration = Duration::from_secs(40);
 ///   time): median 2.9 s, max 4.31 s among passing cells, and 22 of the 96
 ///   copies stopped by the former 4 s result bound at 4.00-4.05 s, so the worst
 ///   under that load is above 4 s and was cut off there, not measured.
+///
 /// A full validation runs at a higher load than that (about 110), where the
 /// inflation is larger still. 20 s is about 4.6x the truncated worst and
 /// leaves room for that load; it stays a livelock backstop because a
