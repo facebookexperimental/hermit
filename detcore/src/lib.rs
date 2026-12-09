@@ -6861,6 +6861,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                         }
                         Arc::clone(&pts.1.oom)
                     },
+                    // One record for the run: System V objects belong to
+                    // an IPC namespace, not to a task.
+                    sysv_ipc: Arc::clone(&pts.1.sysv_ipc),
                     parent_process_cpu_time: if clone_flags.contains(CloneFlags::CLONE_THREAD) {
                         pts.1.parent_process_cpu_time.clone()
                     } else {
@@ -7030,6 +7033,13 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     exec_robust_commit: None,
                 };
                 child.register_file_table();
+                // A fork child holds its parent's shared memory attachments.
+                if !clone_flags.contains(CloneFlags::CLONE_VM) {
+                    child.sysv_ipc.fork_attachments(
+                        pts.1.detpid.unwrap_or(pts.1.dettid),
+                        DetPid::from_raw(dettid.as_raw()),
+                    );
+                }
                 child
             }
         }
@@ -8653,8 +8663,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // TODO-HUMAN-REVIEW(#731): Deterministic ENOSYS for the
                 // asynchronous and message-passing I/O and IPC interfaces Detcore
                 // does not model: Linux native AIO (io_setup/io_destroy/io_submit/
-                // io_cancel/io_getevents/io_pgetevents), POSIX message queues
-                // (mq_*), and System V message queues (msg*). AIO completion is
+                // io_cancel/io_getevents/io_pgetevents); System V IPC and POSIX
+                // message queues are served below (handle_msg*, handle_sem*,
+                // handle_shm*, handle_mq_*). AIO completion is
                 // kernel-driven and lives outside logical time; the message-queue
                 // families operate on global, key/name-addressed kernel objects
                 // shared with the whole host. A fixed -ENOSYS is the errno a kernel
@@ -9383,6 +9394,34 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     // AUTONOMOUS-BOT-IMPLEMENTED
                     // TODO-HUMAN-REVIEW(#2373)
                     Syscall::Flock(s) => self.handle_flock(guest, s).await,
+                    // AUTONOMOUS-BOT-IMPLEMENTED
+                    // System V message queues, served by the kernel in the
+                    // container's own IPC namespace and determinized by
+                    // Detcore (`syscalls::sysv_ipc`).
+                    Syscall::Msgget(s) => self.handle_msgget(guest, s).await,
+                    Syscall::Msgsnd(s) => self.handle_msgsnd(guest, s).await,
+                    Syscall::Msgrcv(s) => self.handle_msgrcv(guest, s).await,
+                    Syscall::Msgctl(s) => self.handle_msgctl(guest, s).await,
+                    // AUTONOMOUS-BOT-IMPLEMENTED
+                    // System V semaphores, likewise.
+                    Syscall::Semget(s) => self.handle_semget(guest, s).await,
+                    Syscall::Semop(s) => self.handle_semop(guest, s).await,
+                    Syscall::Semtimedop(s) => self.handle_semtimedop(guest, s).await,
+                    Syscall::Semctl(s) => self.handle_semctl(guest, s).await,
+                    // AUTONOMOUS-BOT-IMPLEMENTED
+                    // System V shared memory, likewise.
+                    Syscall::Shmget(s) => self.handle_shmget(guest, s).await,
+                    Syscall::Shmat(s) => self.handle_shmat(guest, s).await,
+                    Syscall::Shmdt(s) => self.handle_shmdt(guest, s).await,
+                    Syscall::Shmctl(s) => self.handle_shmctl(guest, s).await,
+                    // AUTONOMOUS-BOT-IMPLEMENTED
+                    // POSIX message queues, likewise (`syscalls::sysv_ipc`).
+                    Syscall::MqOpen(s) => self.handle_mq_open(guest, s).await,
+                    Syscall::MqUnlink(s) => self.handle_mq_unlink(guest, s).await,
+                    Syscall::MqTimedsend(s) => self.handle_mq_timedsend(guest, s).await,
+                    Syscall::MqTimedreceive(s) => self.handle_mq_timedreceive(guest, s).await,
+                    Syscall::MqNotify(s) => self.handle_mq_notify(guest, s).await,
+                    Syscall::MqGetsetattr(s) => self.handle_mq_getsetattr(guest, s).await,
 
                     // TODO-HUMAN-REVIEW(PR-1064): recvfrom/read/readv/recvmmsg reach
                     // a NETLINK_SOCK_DIAG dump exactly as recvmsg does. Until they

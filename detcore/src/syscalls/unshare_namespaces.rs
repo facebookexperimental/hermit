@@ -53,9 +53,11 @@
 //! does not move the caller: its next child is the init, pid 1, of a new PID
 //! namespace, and its later children join that namespace, recorded at every
 //! level as a `clone(CLONE_NEWPID)` child is (`scheduler::pid_namespaces`).
-//! What Detcore renders needs nothing else from these kinds: it refuses System
-//! V IPC and POSIX message queues (`is_unsupported_async_ipc_syscall`), so it
-//! keeps no IPC state to key by namespace, and it renders every
+//! What Detcore renders needs nothing else from these kinds: the System V
+//! message queues it serves are the kernel's, and it keys its record of their
+//! times by the record's IPC namespace number (`syscalls::sysv_ipc`), while it
+//! refuses the other System V families and POSIX message queues
+//! (`is_unsupported_async_ipc_syscall`), and it renders every
 //! `/proc/<pid>/cgroup` relative to the root (`0::/`), which a new cgroup
 //! namespace's root is. A new network namespace is performed by the kernel
 //! (it gives it its own loopback interface, down, which the guest's own
@@ -165,9 +167,11 @@ pub(crate) const NAMESPACE_MAKING_FLAGS: u64 =
 /// - `CLONE_NEWUTS`: Detcore's alone (this module's documentation): the
 ///   kernel's UTS namespace is never changed, and Detcore makes Linux's
 ///   capability check itself from `capget`.
-/// - `CLONE_NEWIPC`: Detcore refuses System V IPC and POSIX message queues
-///   (`syscall_classification::is_unsupported_async_ipc_syscall`), so it keeps
-///   no IPC state to key by namespace.
+/// - `CLONE_NEWIPC`: the kernel holds the System V message queues Detcore
+///   serves, and Detcore keys its record of their times by the record's IPC
+///   namespace number (`syscalls::sysv_ipc`); it refuses the other System V
+///   families and POSIX message queues
+///   (`syscall_classification::is_unsupported_async_ipc_syscall`).
 /// - `CLONE_NEWCGROUP`: every `/proc/<pid>/cgroup` renders relative to the
 ///   root, `0::/` (`procfs::sanitize_process_cgroup`), which a new cgroup
 ///   namespace's root is.

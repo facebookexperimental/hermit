@@ -6160,6 +6160,12 @@ where
                 Err(error) => break Err(error),
             }
         }
+        // A semaphore operation's attempt finds the SEM_UNDO adjustments of
+        // every exit the schedule granted, and of no later one
+        // (`syscalls::sysv_ipc::await_undo_of_granted_exits`).
+        if matches!(call.into(), Syscall::Semtimedop(_)) {
+            crate::syscalls::sysv_ipc::await_undo_of_granted_exits(guest).await;
+        }
         let first = std::mem::take(&mut first_turn);
         // Never `inject_with_retry`: see `KernelSignalWait`.
         let injected = if first {

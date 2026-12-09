@@ -32240,6 +32240,364 @@ fn pidfd_getfd_of_another_process_duplicates_its_descriptor_as_on_linux() {
     );
 }
 
+static SYSV_MSG_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// What `tests/c/sysv_msg.c` prints on Linux in each mode.
+const SYSV_MSG_LINES: [(&str, &str); 4] = [
+    (
+        "exchange",
+        "child received 6 bytes: hello (type 7)\nqueue holds 0 messages\n\
+         last sender is the parent: yes\nlast receiver is the child: yes\n\
+         times are the clock's: yes\nIPC_RMID: 0\nIPC_STAT after IPC_RMID: EINVAL\n",
+    ),
+    (
+        "eintr",
+        "msgrcv: EINTR despite SA_RESTART\nmsgsnd: EINTR despite SA_RESTART\n",
+    ),
+    (
+        "nowait",
+        "msgrcv on an empty queue: ENOMSG\nmsgsnd on a full queue: EAGAIN\n",
+    ),
+    (
+        "removed",
+        "msgrcv when the queue is removed: EIDRM\nmsgrcv on an id no queue has: EINVAL\n",
+    ),
+];
+
+/// System V message queues answer as on Linux, natively and at L2 on
+/// ptrace, in the IPC namespace of Hermit's container: a child's blocking
+/// msgrcv waits in Detcore's turns for its parent's msgsnd; IPC_STAT names
+/// them as the last sender and receiver, and its times are the guest's clock,
+/// which is virtual, where the kernel's are the host's; a blocking msgrcv and
+/// a blocking msgsnd interrupted by a handler with SA_RESTART fail with EINTR,
+/// as signal(7) says they are never restarted (`-ERESTARTNOHAND`, ipc/msg.c);
+/// IPC_NOWAIT gives ENOMSG and EAGAIN; a waiter whose queue is removed
+/// fails with EIDRM, and a call on an id no queue has with EINVAL. Before,
+/// every call failed with ENOSYS (tests/c/sysv_msg.c).
+#[test]
+fn sysv_message_queues_answer_as_linux() {
+    let guest = SYSV_MSG_GUEST.get_or_init(|| compile_c_guest("sysv_msg"));
+    for (mode, expected) in SYSV_MSG_LINES {
+        let native = Command::new(guest)
+            .arg(mode)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the System V message guest natively");
+        assert!(native.status.success(), "native {mode}: {native:?}");
+        assert_eq!(stdout(&native), expected, "native {mode}");
+        assert_eq!(
+            guest_transcript_at_l2("ptrace", guest, &[mode]),
+            expected,
+            "ptrace {mode}"
+        );
+    }
+}
+
+static SYSV_SEM_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// What `tests/c/sysv_sem.c` prints on Linux in each mode whose output Linux
+/// fixes.
+const SYSV_SEM_LINES: [(&str, &str); 6] = [
+    (
+        "undo-ab",
+        "holders took 2, value 0, waiting 1\n\
+         after A's exit: the waiter took 1, value 0, waiting 1\n\
+         after B's exit: the waiter took 2, value 0, waiting 0\n",
+    ),
+    (
+        "undo-ba",
+        "holders took 2, value 0, waiting 1\n\
+         after B's exit: the waiter took 1, value 0, waiting 1\n\
+         after A's exit: the waiter took 2, value 0, waiting 0\n",
+    ),
+    (
+        "zero",
+        "waiting for zero 1, for a decrease 0\nthe waiter went on: yes, waiting for zero 0\n",
+    ),
+    (
+        "eintr",
+        "semop: EINTR despite SA_RESTART\nsemtimedop: EINTR despite SA_RESTART\n\
+         semtimedop of 200 ms: EAGAIN after it\n",
+    ),
+    (
+        "removed",
+        "semop when the set is removed: EIDRM\nsemop on an id no set has: EINVAL\n",
+    ),
+    (
+        "times",
+        "new set: ctime is the clock's yes, otime 0\n\
+         after a semop: otime is the clock's yes, ctime unchanged yes\n",
+    ),
+];
+
+/// System V semaphores answer as on Linux, natively and at L2 on ptrace
+/// (tests/c/sysv_sem.c):
+/// - SEM_UNDO at exit, two holders in each order: each holder's exit gives
+///   its adjustment back at the exit the schedule granted, and the waiter
+///   takes it, GETNCNT counting the waiter Detcore holds;
+/// - GETZCNT counts a task waiting for zero;
+/// - a blocking semop and semtimedop interrupted by a handler with SA_RESTART
+///   fail with EINTR, never restarted (signal(7)); a semtimedop times out on
+///   virtual time with EAGAIN;
+/// - a waiter whose set is removed fails with EIDRM, a call on an id no set
+///   has with EINVAL;
+/// - sem_ctime and sem_otime are the guest's clock, which is virtual.
+///
+/// Before, every call failed with ENOSYS.
+#[test]
+fn sysv_semaphores_answer_as_linux() {
+    let guest = SYSV_SEM_GUEST.get_or_init(|| compile_c_guest("sysv_sem"));
+    for (mode, expected) in SYSV_SEM_LINES {
+        let native = Command::new(guest)
+            .arg(mode)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the System V semaphore guest natively");
+        assert!(native.status.success(), "native {mode}: {native:?}");
+        assert_eq!(stdout(&native), expected, "native {mode}");
+        assert_eq!(
+            guest_transcript_at_l2("ptrace", guest, &[mode]),
+            expected,
+            "ptrace {mode}"
+        );
+    }
+}
+
+/// Three tasks wait to take from one semaphore, and three gives release them
+/// one at a time: Detcore's turn order decides which waiter each give
+/// releases, not the kernel's queue, which never holds a sleeper here.
+/// Linux allows that: semop(2) promises no order among waiters. So the order
+/// must be the same in every run (three runs, each at L2) and a permutation
+/// of the three, and the native run, whose order the kernel's queue decides,
+/// is checked for its counts alone (tests/c/sysv_sem.c, waiters mode).
+#[test]
+fn sysv_semaphore_waiters_are_released_in_one_order_every_run() {
+    let guest = SYSV_SEM_GUEST.get_or_init(|| compile_c_guest("sysv_sem"));
+    let native = Command::new(guest)
+        .arg("waiters")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the System V semaphore guest natively");
+    assert!(native.status.success(), "native: {native:?}");
+    let native = stdout(&native);
+    assert!(
+        native.starts_with("waiting 3\norder: ") && native.ends_with("\nwaiting 0\n"),
+        "native: {native}"
+    );
+    let runs: Vec<String> = (0..3)
+        .map(|_| guest_transcript_at_l2("ptrace", guest, &["waiters"]))
+        .collect();
+    assert!(runs.iter().all(|run| *run == runs[0]), "{runs:?}");
+    let order = runs[0]
+        .lines()
+        .find_map(|line| line.strip_prefix("order: "))
+        .expect("an order line");
+    let mut sorted: Vec<&str> = order.split(' ').collect();
+    sorted.sort_unstable();
+    assert_eq!(sorted, ["1", "2", "3"], "{}", runs[0]);
+}
+
+static SYSV_SHM_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// What `tests/c/sysv_shm.c` prints on Linux in its modes that Hermit
+/// serves.
+const SYSV_SHM_LINES: [(&str, &str); 2] = [
+    (
+        "share",
+        "attached: nattch 1, ctime and atime are the clock's: yes, dtime 0\n\
+         after the fork: nattch 2, the view shows child, atime is the fork's: yes\n\
+         after the child's exit: nattch 1, dtime is the exit's: yes\n\
+         after shmdt: nattch 0, dtime is the detach's: yes\n",
+    ),
+    (
+        "removed",
+        "removed while attached: nattch 1, marked for destruction: yes\n\
+         shmget by its key: ENOENT\nIPC_STAT after the last detach: EINVAL\n",
+    ),
+];
+
+/// System V shared memory answers as on Linux, natively and at L2 on ptrace
+/// (tests/c/sysv_shm.c): a segment attached before a fork is the child's
+/// too (shm_nattch 2), the child's write shows in the parent's view, its
+/// exit detaches it, and the segment's times are the guest's clock: atime at
+/// the attach and at the fork, dtime at the child's exit and at the
+/// parent's shmdt; a segment removed while attached stays until its last
+/// detach, under a private key. Before, every call failed with ENOSYS.
+#[test]
+fn sysv_shared_memory_answers_as_linux() {
+    let guest = SYSV_SHM_GUEST.get_or_init(|| compile_c_guest("sysv_shm"));
+    for (mode, expected) in SYSV_SHM_LINES {
+        let native = Command::new(guest)
+            .arg(mode)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the System V shared memory guest natively");
+        assert!(native.status.success(), "native {mode}: {native:?}");
+        assert_eq!(stdout(&native), expected, "native {mode}");
+        assert_eq!(
+            guest_transcript_at_l2("ptrace", guest, &[mode]),
+            expected,
+            "ptrace {mode}"
+        );
+    }
+}
+
+static POSIX_MQ_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// What `tests/c/posix_mq.c` prints on Linux in its modes that Hermit serves.
+const POSIX_MQ_LINES: [(&str, &str); 4] = [
+    (
+        "exchange",
+        "child received 6 bytes: hello (priority 3)\nqueue holds 0 messages\n",
+    ),
+    (
+        "restart",
+        "SA_RESTART: mq_receive restarted and got after\nno SA_RESTART: mq_receive EINTR\n",
+    ),
+    ("timeout", "mq_timedreceive of 200 ms: ETIMEDOUT after it\n"),
+    (
+        "notify",
+        "notified: si_code is SI_MESGQ: yes, si_pid is the sender's: yes\n",
+    ),
+];
+
+/// POSIX message queues answer as on Linux, natively and at L2 on ptrace
+/// (tests/c/posix_mq.c): a child's blocking mq_receive waits in Detcore's
+/// turns for its parent's mq_send; one interrupted by a handler with
+/// SA_RESTART is restarted (-ERESTARTSYS, ipc/mqueue.c; signal(7)) and gets
+/// the message sent after, one without SA_RESTART fails with EINTR; an
+/// mq_timedreceive times out on virtual time with ETIMEDOUT; a SIGEV_SIGNAL
+/// notification reaches the child with si_code SI_MESGQ and the sender's pid.
+/// Before, every call failed with ENOSYS.
+#[test]
+fn posix_message_queues_answer_as_linux() {
+    let guest = POSIX_MQ_GUEST.get_or_init(|| compile_c_guest("posix_mq"));
+    for (mode, expected) in POSIX_MQ_LINES {
+        let native = Command::new(guest)
+            .arg(mode)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the POSIX message queue guest natively");
+        assert!(native.status.success(), "native {mode}: {native:?}");
+        assert_eq!(stdout(&native), expected, "native {mode}");
+        assert_eq!(
+            guest_transcript_at_l2("ptrace", guest, &[mode]),
+            expected,
+            "ptrace {mode}"
+        );
+    }
+}
+
+/// System V IPC is refused by name where Hermit does not serve it: under
+/// `--no-namespace`, where the guest shares its launcher's IPC namespace and
+/// would see the host's objects; on KVM, whose guest tasks are no host
+/// tasks; for a huge-page segment and SHM_LOCK, which the host's pools and
+/// accounting decide; and for an mq_notify with SIGEV_THREAD, whose netlink
+/// socket Detcore does not model. Each run stops with the policy's exit and
+/// its reason on stderr.
+#[test]
+fn sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it() {
+    let guest = SYSV_MSG_GUEST.get_or_init(|| compile_c_guest("sysv_msg"));
+    let guest = guest.to_str().expect("guest path is UTF-8");
+    let shm = SYSV_SHM_GUEST.get_or_init(|| compile_c_guest("sysv_shm"));
+    let shm = shm.to_str().expect("guest path is UTF-8");
+    let mq = POSIX_MQ_GUEST.get_or_init(|| compile_c_guest("posix_mq"));
+    let mq = mq.to_str().expect("guest path is UTF-8");
+    let strict = |mode| {
+        vec![
+            "run",
+            "--strict",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--base-env=minimal",
+            "--",
+            shm,
+            mode,
+        ]
+    };
+    let mut cases = vec![
+        (
+            vec![
+                "run",
+                "--no-namespace",
+                "--base-env=minimal",
+                "--",
+                guest,
+                "nowait",
+            ],
+            "msgget: System V IPC is not served here: the guest runs in its launcher's IPC \
+             namespace (--no-namespace), whose IPC objects the host shares",
+        ),
+        (
+            strict("hugetlb"),
+            "shmget: a huge-page segment (SHM_HUGETLB) is not served: whether one can be made \
+             is the host's huge-page pool and accounting",
+        ),
+        (
+            strict("lock"),
+            "shmctl: SHM_LOCK and SHM_UNLOCK are not served: whether a segment may be locked in \
+             memory is the host's locked-memory accounting (RLIMIT_MEMLOCK, CAP_IPC_LOCK)",
+        ),
+        (
+            vec![
+                "run",
+                "--strict",
+                "--epoch=2026-01-01T00:00:00Z",
+                "--base-env=minimal",
+                "--",
+                mq,
+                "thread",
+            ],
+            "mq_notify: a SIGEV_THREAD notification is not served: the C library's helper \
+             thread waits for it on a netlink socket, which Detcore does not model",
+        ),
+        (
+            vec![
+                "run",
+                "--no-namespace",
+                "--base-env=minimal",
+                "--",
+                mq,
+                "exchange",
+            ],
+            // The guest's first call of the family: it unlinks a stale queue
+            // before it opens its own.
+            "mq_unlink: POSIX message queues are not served here: the guest runs in its \
+             launcher's IPC namespace (--no-namespace), whose IPC objects the host shares",
+        ),
+    ];
+    if !kvm_unavailable("sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it") {
+        cases.push((
+            vec![
+                "--backend",
+                "kvm",
+                "run",
+                "--strict",
+                "--epoch=2026-01-01T00:00:00Z",
+                "--base-env=minimal",
+                "--",
+                guest,
+                "nowait",
+            ],
+            "msgget: System V IPC is not served here: the backend's guest tasks are no host \
+             tasks, so no host kernel holds their IPC objects (KVM)",
+        ));
+    }
+    for (args, reason) in cases {
+        let output = hermit(&args);
+        let stderr = stderr(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal")
+                && stderr.contains(reason),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
 static KCMP_FILE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 
 /// What `tests/c/kcmp_file.c` prints on Linux.

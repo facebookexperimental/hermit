@@ -18282,41 +18282,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         livelock: std::time::Duration,
     ) -> Result<(), String> {
-        let backend = &self.cfg.backend;
-        let reported = crate::scheduler::child_exit_publication(backend).is_ok()
-            || backend.process_exits_complete_asynchronously;
-        if !reported {
-            return Ok(());
-        }
-        let in_guest = backend.tool_shares_guest_descriptor_table
-            || backend.runs_guest_code_between_injections;
-        let started = std::time::Instant::now();
-        let mut polls: u64 = 0;
-        while crate::tool_global::exit_teardowns_pending(guest).await {
-            if started.elapsed() >= livelock {
-                return Err(format!(
-                    "the backend did not report the host teardown of an exit the schedule \
-                     granted within {livelock:?} ({polls} poll(s)): a livelock"
-                ));
-            }
-            polls += 1;
-            // As `await_granted_exit_teardowns` waits: the ptrace tracer serves
-            // every guest task from one Tokio thread.
-            if !in_guest && tokio::runtime::Handle::try_current().is_ok() {
-                tokio::time::sleep(flock_model::TEARDOWN_POLL).await;
-            } else {
-                std::thread::sleep(flock_model::TEARDOWN_POLL);
-            }
-        }
-        if polls > 0 {
-            // Host time, at debug level only: no INFO record may carry it.
-            tracing::debug!(
-                "[detcore] a wait for the host teardown of granted exits took {:?} ({polls} \
-                 poll(s))",
-                started.elapsed()
-            );
-        }
-        Ok(())
+        await_granted_exit_teardowns_within(guest, livelock).await
     }
 
     /// The guest's own `F_SETLEASE` through `fd` succeeded, leaving its open
@@ -34361,4 +34327,55 @@ mod nofile_tests {
             }
         })
     }
+}
+
+/// [`Detcore::await_granted_exit_teardowns_or_livelock`], for a caller that
+/// holds the guest but not the tool: the wait of a semaphore operation's
+/// every attempt, so that the `SEM_UNDO` adjustments the kernel applies in
+/// the exits the schedule granted (`exit_sem`) are in the values it finds
+/// (`syscalls::sysv_ipc`).
+pub(crate) async fn await_granted_exit_teardowns_within<T, G>(
+    guest: &mut G,
+    livelock: std::time::Duration,
+) -> Result<(), String>
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    let backend = guest.config().backend;
+    let backend = &backend;
+    let reported = crate::scheduler::child_exit_publication(backend).is_ok()
+        || backend.process_exits_complete_asynchronously;
+    if !reported {
+        return Ok(());
+    }
+    let in_guest =
+        backend.tool_shares_guest_descriptor_table || backend.runs_guest_code_between_injections;
+    let started = std::time::Instant::now();
+    let mut polls: u64 = 0;
+    while crate::tool_global::exit_teardowns_pending(guest).await {
+        if started.elapsed() >= livelock {
+            return Err(format!(
+                "the backend did not report the host teardown of an exit the schedule \
+                 granted within {livelock:?} ({polls} poll(s)): a livelock"
+            ));
+        }
+        polls += 1;
+        // As `await_granted_exit_teardowns` waits: the ptrace tracer serves
+        // every guest task from one Tokio thread.
+        if !in_guest && tokio::runtime::Handle::try_current().is_ok() {
+            tokio::time::sleep(flock_model::TEARDOWN_POLL).await;
+        } else {
+            std::thread::sleep(flock_model::TEARDOWN_POLL);
+        }
+    }
+    if polls > 0 {
+        // Host time, at debug level only: no INFO record may carry it.
+        tracing::debug!(
+            "[detcore] a wait for the host teardown of granted exits took {:?} ({polls} \
+             poll(s))",
+            started.elapsed()
+        );
+    }
+    Ok(())
 }

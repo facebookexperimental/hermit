@@ -2132,6 +2132,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/posix_mq.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/posix_mq.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration tests posix_message_queues_answer_as_linux and sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it compile this guest, which exchanges POSIX messages between a process and its child (a blocking mq_receive, its restart under SA_RESTART and EINTR without, an mq_timedreceive timeout, a SIGEV_SIGNAL notification) and asks for SIGEV_THREAD; the first requires the native transcript natively and at L2 on ptrace, the second the named refusals."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/post_crash_worker_exec.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/post_crash_worker_exec.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration test a_thread_that_execs_from_its_crash_handler_takes_the_post_crash_switch compiles this guest, whose worker or leader thread catches SIGABRT and execs /bin/true from its handler, and requires the exec survivor to take the post-crash switch under the leader's identity in both cases (PR #4867); it remains a guest fixture because its CLI test checks the exact post-crash behaviour of strict runs."
@@ -3836,9 +3842,27 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/sysv_msg.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/sysv_msg.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration tests sysv_message_queues_answer_as_linux and sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it compile this guest, which exchanges System V messages between a process and its child (a blocking msgrcv, IPC_STAT's pids and times, IPC_RMID), interrupts a blocking msgrcv and msgsnd with an SA_RESTART handler, and checks IPC_NOWAIT; the first requires the native transcript natively and at L2 on ptrace, the second the named refusal under --no-namespace and on KVM."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/sysv_sem.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/sysv_sem.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration tests sysv_semaphores_answer_as_linux and sysv_semaphore_waiters_are_released_in_one_order_every_run compile this guest, which exercises System V semaphores between a process and its children (SEM_UNDO at exit with two holders in each order, GETNCNT and GETZCNT, EINTR for semop and semtimedop under SA_RESTART, a semtimedop timeout, EIDRM for a removed set, virtual sem_ctime and sem_otime, and three contended waiters); the first requires the native transcript natively and at L2 on ptrace, the second the same order in three L2 runs."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/sysv_sem_enosys.c",
       "runner": "hermit-cli/tests/sysv_legacy_fallbacks.rs",
       "why": "tests/c/sysv_sem_enosys.c is owned by hermit-cli/tests/sysv_legacy_fallbacks.rs: the test compiles it with -Werror and requires a ptrace run --strict --verify --panic-on-unsupported-syscalls to report Determinism verified, so a raw semget must return ENOSYS. Its former manifest row was deleted by the 2026-10-17 test audit because c-programs/sysv-ipc-refusal asserts the semget, shmget and msgget refusals on the same six backends."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/sysv_shm.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/sysv_shm.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration tests sysv_shared_memory_answers_as_linux and sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it compile this guest, which shares a System V segment across a fork (shm_nattch, the child's write, atime at attach and fork, dtime at exit and shmdt), removes a segment while attached, and asks for SHM_HUGETLB and SHM_LOCK; the first requires the native transcript natively and at L2 on ptrace, the second the named refusals."
     },
     {
       "disposition": "guest-fixture",

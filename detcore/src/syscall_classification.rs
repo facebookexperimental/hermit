@@ -1302,8 +1302,8 @@ pub(crate) const fn is_ownership_change_noop_syscall(sysno: Sysno) -> bool {
 // TODO-HUMAN-REVIEW(#731): Deterministic ENOSYS refusal set.
 /// Asynchronous and message-passing I/O and IPC interfaces Detcore does not
 /// model: Linux native AIO (`io_setup`/`io_destroy`/`io_submit`/`io_cancel`/
-/// `io_getevents`/`io_pgetevents`), POSIX message queues (`mq_*`), and all three
-/// System V IPC families (`msg*`, `sem*`, and `shm*`). AIO completion is
+/// `io_getevents`/`io_pgetevents`); System V IPC and POSIX message queues are
+/// served (`syscalls::sysv_ipc`). AIO completion is
 /// kernel-driven and lives outside the guest's logical time, and the IPC
 /// families operate on global, key-addressed kernel objects that persist across
 /// runs and are shared with the whole host. Forwarding them (the legacy
@@ -1326,32 +1326,6 @@ pub(crate) const fn is_unsupported_async_ipc_syscall(sysno: Sysno) -> bool {
             | Sysno::io_cancel
             | Sysno::io_getevents
             | Sysno::io_pgetevents
-            | Sysno::mq_open
-            | Sysno::mq_unlink
-            | Sysno::mq_timedsend
-            | Sysno::mq_timedreceive
-            | Sysno::mq_notify
-            | Sysno::mq_getsetattr
-            | Sysno::msgget
-            | Sysno::msgsnd
-            | Sysno::msgrcv
-            | Sysno::msgctl
-            // AUTONOMOUS-BOT-IMPLEMENTED
-            | Sysno::semctl
-            // AUTONOMOUS-BOT-IMPLEMENTED
-            | Sysno::semget
-            // AUTONOMOUS-BOT-IMPLEMENTED
-            | Sysno::semop
-            // AUTONOMOUS-BOT-IMPLEMENTED
-            | Sysno::semtimedop
-            // AUTONOMOUS-BOT-IMPLEMENTED
-            | Sysno::shmat
-            // AUTONOMOUS-BOT-IMPLEMENTED
-            | Sysno::shmctl
-            // AUTONOMOUS-BOT-IMPLEMENTED
-            | Sysno::shmdt
-            // AUTONOMOUS-BOT-IMPLEMENTED
-            | Sysno::shmget
     )
 }
 
@@ -2597,8 +2571,7 @@ mod tests {
         }
         // Batch 7: asynchronous and message-passing I/O and IPC interfaces
         // Detcore does not model are refused with a deterministic ENOSYS (Linux
-        // native AIO, POSIX message queues, and all System V IPC families); see
-        // is_unsupported_async_ipc_syscall.
+        // native AIO); see is_unsupported_async_ipc_syscall.
         for sysno in [
             Sysno::io_setup,
             Sysno::io_destroy,
@@ -2606,27 +2579,35 @@ mod tests {
             Sysno::io_cancel,
             Sysno::io_getevents,
             Sysno::io_pgetevents,
+        ] {
+            assert_eq!(classify_syscall(sysno), SyscallClassification::Determinized);
+            assert!(is_unsupported_async_ipc_syscall(sysno));
+        }
+        // System V IPC and POSIX message queues are served in the
+        // container's own IPC namespace (`syscalls::sysv_ipc`), not refused.
+        for sysno in [
+            Sysno::msgget,
+            Sysno::msgsnd,
+            Sysno::msgrcv,
+            Sysno::msgctl,
+            Sysno::semget,
+            Sysno::semop,
+            Sysno::semtimedop,
+            Sysno::semctl,
+            Sysno::shmget,
+            Sysno::shmat,
+            Sysno::shmdt,
+            Sysno::shmctl,
             Sysno::mq_open,
             Sysno::mq_unlink,
             Sysno::mq_timedsend,
             Sysno::mq_timedreceive,
             Sysno::mq_notify,
             Sysno::mq_getsetattr,
-            Sysno::msgget,
-            Sysno::msgsnd,
-            Sysno::msgrcv,
-            Sysno::msgctl,
-            Sysno::semctl,
-            Sysno::semget,
-            Sysno::semop,
-            Sysno::semtimedop,
-            Sysno::shmat,
-            Sysno::shmctl,
-            Sysno::shmdt,
-            Sysno::shmget,
         ] {
             assert_eq!(classify_syscall(sysno), SyscallClassification::Determinized);
-            assert!(is_unsupported_async_ipc_syscall(sysno));
+            assert!(!is_unsupported_async_ipc_syscall(sysno), "{sysno:?}");
+            assert!(!is_deterministically_refused_syscall(sysno), "{sysno:?}");
         }
     }
 

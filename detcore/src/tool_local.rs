@@ -7049,6 +7049,12 @@ pub struct ThreadState<T> {
     #[serde(skip)]
     pub(crate) oom: Arc<crate::oom_score_adj::OomRecord>,
 
+    /// Detcore's record of the virtual times of the run's System V IPC
+    /// objects (`syscalls::sysv_ipc`), shared by every task of the run.
+    /// Never serialized: a thread state read back knows none.
+    #[serde(skip)]
+    pub(crate) sysv_ipc: Arc<crate::syscalls::sysv_ipc::SysvIpcRecord>,
+
     /// Parent process accounting notified when this process leader exits.
     pub(crate) parent_process_cpu_time: Option<Arc<Mutex<ProcessCpuTime>>>,
 
@@ -8536,6 +8542,7 @@ impl<T> ThreadState<T> {
             guest_seccomp: crate::guest_seccomp::GuestSeccomp::of_first_task(pid, pid),
             guest_seccomp_cache: Default::default(),
             oom: crate::oom_score_adj::OomRecord::of_first_process(pid, MmId::initial(pid)),
+            sysv_ipc: Default::default(),
             parent_process_cpu_time: None,
             child_cpu_owners: Default::default(),
             parent_cpu_publication: None,
