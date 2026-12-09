@@ -6814,9 +6814,16 @@ impl GlobalState {
                     sched.thread_tree.enter_pid_namespace_for_children(dtid, id),
                 )
             }
-            GlobalRequest::OutsideFedSignals => {
-                R::HostTimedSignals(self.lock_rpc_scheduler(false).await.outside_fed_signals())
-            }
+            GlobalRequest::RecordOutsideFedOwner(dtid, owner, signals) => R::HostTimedSignals(
+                self.lock_rpc_scheduler(false)
+                    .await
+                    .record_outside_fed_owner(dtid, owner, signals),
+            ),
+            GlobalRequest::OutsideFedSignalsOf(thread) => R::HostTimedSignals(
+                self.lock_rpc_scheduler(false)
+                    .await
+                    .outside_fed_signals_of(thread),
+            ),
             GlobalRequest::ProcessNamespaceLinks(process) => {
                 let sched = self.lock_rpc_scheduler(false).await;
                 R::ProcessNamespaceLinks(
@@ -9751,8 +9758,11 @@ pub enum SignalScope {
 /// `HostTimedSignalScope::OutsideFed` and `OutsideFedSignals`, the record and
 /// the query of the signals a descriptor the outside feeds can post. 91 adds
 /// `MountRpc::ExitReconciled`, the outcome of the first process's exit
-/// reconcile. 91 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 91;
+/// reconcile. 92 adds `RecordOutsideFedOwner` and `OutsideFedSignalsOf`, the
+/// record and the query of an outside-fed producer's signals for the one
+/// process its owner names, and drops `OutsideFedSignals`, the query for every
+/// process, which no build sends any more. 92 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 92;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10933,10 +10943,15 @@ pub enum GlobalRequest {
     /// The number this task's mount namespace shows as its `ns/mnt` link's
     /// nsfs inode (`GuestMountState::mount_namespace_inode`). Appended last.
     MountNamespaceInode(DetTid),
-    /// The signals a host-timed source on a descriptor the outside feeds can
-    /// post to a guest process (`Scheduler::outside_fed_signals`), answered as
+    /// This thread is about to arm a descriptor the outside feeds to send these
+    /// signals to the guest thread or process the second id names
+    /// (`Scheduler::record_outside_fed_owner`), answered as
     /// `GlobalResponse::HostTimedSignals`. Appended last.
-    OutsideFedSignals,
+    RecordOutsideFedOwner(DetTid, DetTid, u64),
+    /// The signals a host-timed source on a descriptor the outside feeds can
+    /// post to this thread's process (`Scheduler::outside_fed_signals_of`),
+    /// answered as `GlobalResponse::HostTimedSignals`. Appended last.
+    OutsideFedSignalsOf(DetTid),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -15275,19 +15290,46 @@ where
     }
 }
 
-/// The signals (a kernel sigset) a host-timed source on a descriptor the
-/// outside feeds can post to a guest process (`Scheduler::outside_fed_signals`):
-/// a kernel-sent copy of one ends the run by name
-/// (`Detcore::host_timed_signal_refusal`).
-pub(crate) async fn outside_fed_signals<G, T>(guest: &mut G) -> u64
+/// Records, in the calling thread's turn and before the arming call reaches
+/// the kernel, that it arms a descriptor the outside feeds to send `signals`
+/// (a kernel sigset) to the guest thread or process `owner`
+/// (`Scheduler::record_outside_fed_owner`). Returns the signals the caller's
+/// gated waits now hold.
+pub(crate) async fn record_outside_fed_owner<G, T>(
+    guest: &mut G,
+    owner: DetTid,
+    signals: u64,
+) -> u64
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
 {
-    let response = send_and_update_time(guest, GlobalRequest::OutsideFedSignals).await;
+    let dettid = guest.thread_state().dettid;
+    let response = send_and_update_time(
+        guest,
+        GlobalRequest::RecordOutsideFedOwner(dettid, owner, signals),
+    )
+    .await;
     match response.1 {
         GlobalResponse::HostTimedSignals(signals) => signals,
-        other => panic!("unexpected response to OutsideFedSignals: {other:?}"),
+        other => panic!("unexpected response to RecordOutsideFedOwner: {other:?}"),
+    }
+}
+
+/// The signals (a kernel sigset) a host-timed source on a descriptor the
+/// outside feeds can post to the calling thread's process
+/// (`Scheduler::outside_fed_signals_of`): a kernel-sent copy of one ends the
+/// run by name (`Detcore::host_timed_signal_refusal`).
+pub(crate) async fn outside_fed_signals_of<G, T>(guest: &mut G) -> u64
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let dettid = guest.thread_state().dettid;
+    let response = send_and_update_time(guest, GlobalRequest::OutsideFedSignalsOf(dettid)).await;
+    match response.1 {
+        GlobalResponse::HostTimedSignals(signals) => signals,
+        other => panic!("unexpected response to OutsideFedSignalsOf: {other:?}"),
     }
 }
 

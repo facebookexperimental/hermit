@@ -656,6 +656,12 @@ mod tests {
         // to 91 at its merge onto 90). A build at 90 and this one refuse each
         // other. after(90); digest computed at the merge head.
         (91, "14e1cb5b1d2b6d21", "5281b09240644c36"),
+        // 92: `RecordOutsideFedOwner` and `OutsideFedSignalsOf`, the record and
+        // the query of an outside-fed producer's signals for the one process
+        // its owner names, and `OutsideFedSignals` dropped (TRI, delta-2 seat
+        // cl, F6 and F7). A build at 91 and this one refuse each other.
+        // after(91); renumber at the merge.
+        (92, "975784c1de056eb7", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

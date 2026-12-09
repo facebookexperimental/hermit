@@ -68476,6 +68476,71 @@ fn arming_sigio_on_an_outside_fed_descriptor_answers_as_linux() {
     );
 }
 
+/// A descriptor the outside feeds ends the run by name for a kernel-sent copy
+/// of its signal only in the process its owner names (`send_sigio` signals
+/// that owner and no other process, fs/fcntl.c at v6.12;
+/// `Scheduler::record_outside_fed_owner`). fd 0 is a pipe whose writer, this
+/// test, stays open and never writes. A child sets itself as fd 0's owner and
+/// turns O_ASYNC on; main then takes SIGIO from a pipe of its own, which a
+/// thread writes, through a blocking signalfd read, as `sigio-int` does. That
+/// copy (si_code 128) came from a guest's write, in its writer's turn, and
+/// goes to main, which no outside-fed descriptor signals: the native line,
+/// under `--strict`, and nothing named. Before, the child's arming named SIGIO
+/// for every process, so main's copy ended the run by name with the
+/// policy-refusal status (`HERMIT_HOST_TIMED_SIGNAL_REFUSED`; delta-2 seat cl,
+/// F6). Not under `--verify`, which buffers a pipe on fd 0 to its end of file
+/// so that both runs read the same input, and this pipe never ends (as
+/// [`arming_sigio_on_an_outside_fed_descriptor_answers_as_linux`]).
+#[test]
+fn a_guest_pipes_sigio_beside_another_processs_outside_fed_producer_reads_as_on_linux() {
+    const NATIVE: &str = "sigio-int-beside: signal 29 code 128, child exit 0\n";
+    let guest = signalfd_wake_sources_guest();
+    let mut native = Command::new(guest)
+        .arg("sigio-int-beside")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run the signalfd-wake-sources guest natively");
+    // Held open until the guest has exited: closing the writer would itself
+    // send the owner SIGIO (`pipe_release` calls `kill_fasync`, fs/pipe.c at
+    // v6.12).
+    let writer = native.stdin.take();
+    let native = native
+        .wait_with_output()
+        .expect("failed to wait for the signalfd-wake-sources guest");
+    drop(writer);
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), NATIVE, "native");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (status, log) = run_with_deadline(
+        hermit_command(&[
+            "run",
+            "--strict",
+            "--timeout",
+            "60",
+            "--",
+            guest.to_str().unwrap(),
+            "sigio-int-beside",
+        ]),
+        directory.path(),
+        Duration::from_secs(180),
+        true,
+    );
+    let out = fs::read_to_string(directory.path().join("deadline-run.stdout"))
+        .expect("failed to read the guest's stdout");
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(0),
+        "stdout:\n{out}\nstderr:\n{log}"
+    );
+    assert_eq!(out, NATIVE, "stderr:\n{log}");
+    assert!(
+        !log.contains("HERMIT_HOST_TIMED_"),
+        "a copy from a guest pipe was named as host-timed:\n{log}"
+    );
+}
+
 /// An owner and `O_ASYNC` on a TCP socket that no data ever reaches, as many
 /// servers set one for SIGURG, answer as Linux does, at bitwise parity with
 /// nonzero compared INFO messages: a producer that never fires changes

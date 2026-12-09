@@ -49,6 +49,12 @@
  *               and exit 0; whoever runs it writes to fd 0 after the "armed"
  *               line. With neither, main prints "sigio-rt-fallback: no
  *               signal" and exits 1.
+ *   sigio-int-beside  As sigio-int, after a child has set itself as fd 0's
+ *               owner and turned O_ASYNC on; the child then waits for main to
+ *               finish. Run with fd 0 a pipe whose writer is outside the guest
+ *               and stays open, never writing: armed, it can send SIGIO to the
+ *               child alone. Main prints its read and the child's exit:
+ *               "sigio-int-beside: signal 29 code 128, child exit 0".
  *   ip-setown   Main sets itself as the owner of a new TCP socket, then
  *               O_ASYNC on it, and prints both results: no data ever arrives,
  *               so no signal does.
@@ -257,6 +263,43 @@ int main(int argc, char **argv) {
     }
     printf("sigio-rt-fallback: no signal\n");
     return 1;
+  } else if (!strcmp(mode, "sigio-int-beside")) {
+    int ready[2];
+    int done[2];
+    if (pipe(ready) != 0 || pipe(done) != 0) {
+      return 2;
+    }
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      char byte;
+      if (fcntl(0, F_SETOWN, getpid()) != 0 ||
+          fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_ASYNC) != 0 ||
+          write(ready[1], "r", 1) != 1) {
+        _exit(3);
+      }
+      _exit(read(done[0], &byte, 1) == 1 ? 0 : 4);
+    }
+    char byte;
+    if (read(ready[0], &byte, 1) != 1) {
+      return 4;
+    }
+    int fd = signalfd_for(SIGIO);
+    if (pipe(pipe_ends) != 0) {
+      return 2;
+    }
+    fcntl(pipe_ends[0], F_SETOWN, getpid());
+    fcntl(pipe_ends[0], F_SETFL, fcntl(pipe_ends[0], F_GETFL) | O_ASYNC);
+    pthread_t thread;
+    pthread_create(&thread, NULL, late_writer, NULL);
+    struct signalfd_siginfo info = take(fd);
+    pthread_join(thread, NULL);
+    int status = 0;
+    if (write(done[1], "d", 1) != 1 || waitpid(child, &status, 0) != child) {
+      return 5;
+    }
+    printf("sigio-int-beside: signal %u code %d, child exit %d\n", info.ssi_signo,
+           info.ssi_code, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
   } else if (!strcmp(mode, "ip-setown")) {
     int socket_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (socket_fd < 0) {

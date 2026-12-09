@@ -295,7 +295,7 @@ pub(crate) fn sent_by_a_descriptor_owner(signal: i32, code: i32) -> bool {
 
 /// The refusal that ends a run whose guest the kernel sent `signal` (with
 /// `si_code` `code`, when known) while a descriptor the outside feeds is armed
-/// to send it (`Scheduler::outside_fed_signals`): it came when outside data
+/// to send it (`Scheduler::outside_fed_signals_of`): it came when outside data
 /// arrived, at a moment host timing decided (milestone seat A, item D1).
 pub(crate) fn outside_fed_signal_refusal(signal: i32, dettid: i32, code: Option<i32>) -> String {
     let name = crate::refused_signal_controls::signal_name(signal);
