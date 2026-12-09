@@ -18089,6 +18089,83 @@ fn run_kvm_a_namespace_link_stats_as_on_ptrace() {
     assert_eq!(run_namespace_link_stat("--backend=kvm"), ptrace, "kvm");
 }
 
+/// What each of the five namespaces a rootless container makes for itself
+/// (user, PID, IPC, UTS, network) shows a task in it: whether its nsfs
+/// file's `st_ino` is its link's number, and whether that number is one of
+/// Linux's fixed `PROC_*_INIT_INO` (0xEFFFFFFA to 0xEFFFFFFF), which only the
+/// initial namespaces show, or a dynamic one.
+const CONTAINER_NAMESPACE_NUMBERS: &str = r#"
+    for n in user pid ipc uts net; do
+        i=$(stat -L -c %i /proc/self/ns/$n)
+        l=$(readlink /proc/self/ns/$n | tr -dc 0-9)
+        if [ "$i" = "$l" ]; then a=agrees; else a=disagrees; fi
+        if [ "$l" -ge 4026531834 ] && [ "$l" -le 4026531839 ]; then k=initial; else k=dynamic; fi
+        echo "$n $a $k"
+    done
+"#;
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-nsnumbers): the container's namespaces
+// are not the initial ones.
+/// A guest in Hermit's container is in neither the initial user, PID, IPC
+/// and UTS namespaces nor (with the default `--network local`) the initial
+/// network one, and its namespace links and nsfs files say so as Linux's do
+/// natively under `unshare -Urmuipnf`, where all five are new: each shows a
+/// dynamic number, never a fixed `PROC_*_INIT_INO`, and the nsfs file's
+/// `st_ino` is the link's number. Before, the container's user namespace
+/// showed `user:[4026531837]` (`PROC_USER_INIT_INO`), and once the nsfs
+/// file's `st_ino` agreed with it (c1e8ab25), crun 1.29.1, which stats
+/// `/proc/self/ns/user` and compares with that number, took the guest for a
+/// task of the initial user namespace and made device nodes, which the
+/// kernel refused in the guest's real nested one (S2: `mknodat /dev/null`
+/// EPERM). Each backend at L2.
+#[test]
+fn run_kvm_the_containers_namespaces_are_not_the_initial_ones_as_natively() {
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--uts",
+            "--ipc",
+            "--pid",
+            "--net",
+            "--fork",
+            "--mount-proc",
+            "--",
+            "/bin/sh",
+            "-c",
+            CONTAINER_NAMESPACE_NUMBERS,
+        ])
+        .output()
+        .expect("run the namespace numbers natively");
+    assert!(native.status.success(), "native: {native:?}");
+    let native = String::from_utf8(native.stdout).expect("native output is UTF-8");
+    assert_eq!(
+        native,
+        "user agrees dynamic\npid agrees dynamic\nipc agrees dynamic\nuts agrees dynamic\n\
+         net agrees dynamic\n",
+        "native"
+    );
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        run_l2_shell_script("--backend=ptrace", CONTAINER_NAMESPACE_NUMBERS),
+        native,
+        "ptrace"
+    );
+    if kvm_unavailable("run_kvm_the_containers_namespaces_are_not_the_initial_ones_as_natively") {
+        eprintln!(
+            "skipping the KVM half of the container namespace numbers: /dev/kvm is unavailable"
+        );
+        return;
+    }
+    assert_eq!(
+        run_l2_shell_script("--backend=kvm", CONTAINER_NAMESPACE_NUMBERS),
+        native,
+        "kvm"
+    );
+}
+
 #[cfg(feature = "liteinst")]
 #[test]
 fn run_in_guest_a_nested_pid_namespace_child_is_refused_by_name() {

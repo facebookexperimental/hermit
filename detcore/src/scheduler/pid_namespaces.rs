@@ -48,7 +48,11 @@ pub enum PidNamespaceRecordError {
         highest: i32,
     },
     /// The task's `NSpid` does not have one entry per level of its namespace
-    /// chain, or its first entry is not its DetTid.
+    /// chain, or its first entry is not its DetTid. The first entry is the
+    /// backend's pid for the task in the outermost namespace it runs the guest
+    /// in, read by the task's backend tid (`tool_global::reported_child_nspid`),
+    /// and Detcore numbers every thread by that tid (`Detcore::init_thread_state`):
+    /// a backend that numbered the task otherwise is caught here.
     Mismatch(String),
 }
 
@@ -137,7 +141,9 @@ impl PidNamespaces {
     ) -> Result<(), PidNamespaceRecordError> {
         if nspid.len() != chain.len() + 1 || nspid.first() != Some(&task.as_raw()) {
             return Err(PidNamespaceRecordError::Mismatch(format!(
-                "task {} has NSpid {:?} for namespace chain {:?}",
+                "task {} has NSpid {:?} for namespace chain {:?} (one pid per level, its \
+                 backend's pid for it in the outermost namespace first, which must be its \
+                 DetTid)",
                 task, nspid, chain
             )));
         }
@@ -380,6 +386,11 @@ mod tests {
         assert!(ns.record(t(8), &[t(4)], &[8, 5]).is_ok());
     }
 
+    /// An `NSpid` with a pid too few for the chain is refused, and so is one
+    /// whose first entry, the backend's pid for the task in its outermost
+    /// namespace, is not the task's DetTid: a backend that numbers tasks
+    /// otherwise than Detcore does is caught here, not recorded under
+    /// another task (delta review seat A, N1).
     #[test]
     fn an_nspid_that_does_not_fit_the_chain_is_refused() {
         let mut ns = PidNamespaces::default();

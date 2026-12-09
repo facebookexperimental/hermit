@@ -2929,7 +2929,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
 
         if !is_vfork {
-            create_child_thread(guest, child_dettid, ctid, Some(flags), exit_signal, None).await;
+            create_child_thread(guest, child_tid, ctid, Some(flags), exit_signal, None).await;
             // The clone made the namespace: note its owner, in the turn that
             // registered the child (a vfork child notes its own at its
             // registration, `Detcore::handle_thread_start`).
