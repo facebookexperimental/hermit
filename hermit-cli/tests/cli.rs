@@ -261,6 +261,7 @@ static FUSE_DIRECTORY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static UTS_NAME_PROCFS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCFS_ALIAS_OPATH_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static NAMESPACE_KIND_CALLS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static MOUNT_CALL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CREDENTIAL_SETTER_IDS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static TMPFS_REMOUNT_IDENTITY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OVERLAY_LAYERS_TWO_FS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -30915,11 +30916,14 @@ fn run_no_namespace_clone_and_unshare_agree_on_every_namespace_kind() {
 /// container's user and mount namespaces, must not take a guest mount: the
 /// call keeps the named refusal and never reaches the launcher's mount
 /// table. Under the default fail-closed policy the run stops by name; with
-/// `--allow-unsupported-syscalls` the guest gets EPERM, which mount(8) reports
-/// as permission denied (exit 32). Before, the model took the call, the
-/// kernel's EPERM was then a model divergence that stopped the run even with
-/// the opt-out, and a mount run as root would have changed the host's mount
-/// table. (`--strict` cannot be combined with `--no-namespace`.)
+/// `--allow-unsupported-syscalls` the guest gets EPERM. Before, the model
+/// took the call, the kernel's EPERM was then a model divergence that stopped
+/// the run even with the opt-out, and a mount run as root would have changed
+/// the host's mount table. (`--strict` cannot be combined with
+/// `--no-namespace`.) The guest, tests/c/mount_call.c, makes the mount(2)
+/// itself: mount(8) is not on every host at /usr/bin, and a util-linux built
+/// with the new mount API (the pinned validation root's) makes no mount(2)
+/// at all, but fsopen(2) and fsmount(2).
 #[test]
 fn run_no_namespace_mount_is_refused_by_name_and_changes_nothing() {
     let _guard = hermit_run_guard();
@@ -30932,6 +30936,9 @@ fn run_no_namespace_mount_is_refused_by_name_and_changes_nothing() {
     };
     let before = mounts_on_mnt();
     let reason = r#"mount(source="none", target="/mnt", fstype="tmpfs", flags=0, data=NULL): Hermit does not model this mount operation yet"#;
+    let guest = futex_c_guest(&MOUNT_CALL_GUEST, "mount_call")
+        .to_str()
+        .expect("guest path should be UTF-8");
 
     let args = [
         "--backend=ptrace",
@@ -30939,11 +30946,10 @@ fn run_no_namespace_mount_is_refused_by_name_and_changes_nothing() {
         "--no-namespace",
         "--epoch=2026-01-01T00:00:00Z",
         "--",
-        "/usr/bin/mount",
-        "-t",
-        "tmpfs",
+        guest,
         "none",
         "/mnt",
+        "tmpfs",
     ];
     let output = hermit(&args);
     let text = stderr(&output);
@@ -30962,17 +30968,17 @@ fn run_no_namespace_mount_is_refused_by_name_and_changes_nothing() {
         "--allow-unsupported-syscalls",
         "--epoch=2026-01-01T00:00:00Z",
         "--",
-        "/usr/bin/mount",
-        "-t",
-        "tmpfs",
+        guest,
         "none",
         "/mnt",
+        "tmpfs",
     ];
     let output = hermit(&args);
     let text = stderr(&output);
-    assert_eq!(output.status.code(), Some(32), "{args:?}:\n{text}");
-    assert!(
-        text.contains("mount: /mnt: permission denied."),
+    assert_success(&output, &args);
+    assert_eq!(
+        stdout(&output),
+        "mount: Operation not permitted\n",
         "{args:?}: the guest did not get EPERM:\n{text}"
     );
     assert!(text.contains(reason), "{args:?}: no named refusal:\n{text}");
