@@ -3,7 +3,8 @@
 # One guest under Hermit through safehermit, twice in parallel: a
 # `run --strict --verify --verify-strict --verify-json` run (OUTDIR/verify.{json,out})
 # and a `--log info` run (OUTDIR/info.out), each with a fresh work tmpfs at the
-# guest's /tmp/w. Prints the guest's output and the verify verdict.
+# guest's /tmp/w. Prints the guest's output and the verify verdict, then the L2 decision
+# (l2-decide.sh --guest), whose exit status this script exits with.
 set -u
 BIN=$1; OUT=$2; shift 2
 # Absolute paths, so every run can start from / (the guest inherits Hermit's working directory: a declared input).
@@ -32,4 +33,4 @@ print("verify.json: verified=%s bitwise_parity=%s verdict=%s comparator=%s compa
     d.get('verified'), d.get('bitwise_parity'), d.get('verdict'), c.get('display_name'),
     d.get('compared_log_messages')))
 PY
-[ -s "$OUT/verify.json" ] && "$(dirname "$0")/l2-claim.sh" "$OUT/verify.json"
+"$(dirname "$0")/l2-decide.sh" --guest "$OUT"

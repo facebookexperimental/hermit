@@ -5822,15 +5822,27 @@
     },
     {
       "disposition": "special-driver",
+      "path": "tests/nested-containers/scripts/h12-pipeline.sh",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/scripts/h12-pipeline.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It runs S1 (h1-podman-build.sh) and then S2 (h2-podman-run.sh) of the image S1 just built inside one guest, the same-head pipeline that accept.sh's pipeline mode runs; orchestration, not a guest."
+    },
+    {
+      "disposition": "special-driver",
       "path": "tests/nested-containers/scripts/h2-podman-run.sh",
       "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
       "why": "tests/nested-containers/scripts/h2-podman-run.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): The S2 guest: podman run through conmon and crun of a pinned image; a multi-program podman workload rather than one manifest guest."
     },
     {
       "disposition": "special-driver",
-      "path": "tests/nested-containers/scripts/l2-claim.sh",
+      "path": "tests/nested-containers/scripts/l2-decide-selftest.sh",
       "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
-      "why": "tests/nested-containers/scripts/l2-claim.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It decides from one --verify-json report whether the run supports an L2 claim (bitwise parity, nonzero compared counts, and no host mount followed in either run) and prints that decision; accept.sh and guest-l2.sh call it, and hermit-cli/tests/cli.rs runs it on a verify pair in which the host remounts a covered mount; orchestration, not a guest."
+      "why": "tests/nested-containers/scripts/l2-decide-selftest.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It writes planted receipt and guest folders, one per term of l2-decide.sh's conjunction plus two clean ones, runs l2-decide.sh on each, and checks the exit status and that the printed line names the planted term; orchestration, not a guest."
+    },
+    {
+      "disposition": "special-driver",
+      "path": "tests/nested-containers/scripts/l2-decide.sh",
+      "runner": "tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness)",
+      "why": "tests/nested-containers/scripts/l2-decide.sh is owned by tests/nested-containers/README.md (the nested-containers prototype's manual acceptance harness): It decides from an accept.sh receipt folder (or, with --guest, a guest-l2.sh folder) whether the run supports an L2 claim, as one conjunction of Hermit's typed verification report (matched verdict, bitwise parity, nonzero equal compared counts, virtual time, monitored startup, guest exit 0, no host mount followed and no exit reconcile left untaken), the runs' exit statuses, provenance, each run's output (no unobserved-receive warning and no host-input marker) and RESULT digest agreement; it prints the decision with every failed term named and exits 1 when blocked; accept.sh and guest-l2.sh call it, and hermit-cli/tests/cli.rs runs it on a verify pair in which the host remounts a covered mount; orchestration, not a guest."
     },
     {
       "disposition": "special-driver",

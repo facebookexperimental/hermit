@@ -359,10 +359,11 @@ report's INFO view still carried the follow line, that line was the pair's
 only difference; with the lock, that detach is not followed at all.
 
 So a verification with follows can match, and `--verify` says so, but an L2
-claim needs zero follows in both runs. The nested-containers harness
-(`tests/nested-containers/scripts/l2-claim.sh`, which `accept.sh` and
-`guest-l2.sh` call) claims L2 only then, and otherwise reports the counts
-as the named relaxation `host-mounts-followed(run1=N,run2=M)`.
+claim needs zero follows in both runs. The nested-containers harness's one
+decider (`tests/nested-containers/scripts/l2-decide.sh`, which `accept.sh` and
+`guest-l2.sh` call) claims L2 only then. Otherwise it blocks the claim and
+names each run's count (`run2 host_mounts_followed=1`) and any
+`HERMIT_HOST_MOUNT_FOLLOWED` line, among the other terms it checks.
 
 ### Between separate runs
 

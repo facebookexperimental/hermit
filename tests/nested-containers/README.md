@@ -26,12 +26,21 @@ isolation report. It is prototype evidence, not a CI suite.
   cgroup2 at /sys/fs/cgroup itself (crun requires a cgroup2 there). Storage
   driver from `NC_STORAGE_DRIVER` (overlay or vfs). Prints
   `s2: RESULT output_sha256=...`.
-- `scripts/accept.sh BIN s1|s2 OUTDIR [BACKEND]`: one
+- `scripts/h12-pipeline.sh WORKDIR`: S1, then S2 of the image S1 just built,
+  in one guest (the same-head pipeline). Prints both scripts' RESULT lines.
+- `scripts/accept.sh BIN s1|s2|pipeline OUTDIR [BACKEND]`: one
   `run --strict --verify --verify-strict --verify-json` run plus two fresh
   `run --strict` runs, each with a fresh private `/run` and a fresh work tmpfs
-  under the guest's `/tmp`, `--base-env=minimal`, and NSS pinned by a
-  files-only `inputs/nss/nsswitch.conf` bound into Hermit's private `/etc`.
-  `S2_IMAGE` passes an image archive to `h2`.
+  under the guest's `/tmp`, `--base-env=minimal`, `--workdir` from
+  `NC_WORKDIR` (default `/`), and NSS pinned by a files-only
+  `inputs/nss/nsswitch.conf` bound into Hermit's private `/etc`. `S2_IMAGE`
+  passes an image archive to `h2`; `NC_HOST_COVERS` names a host-covers file
+  for the receipt. The receipt's `meta.txt` records the binary's own stamped
+  commit (`hermit version --json`; build with `HERMIT_STAMP_GIT_SHA=1`),
+  resolved in the repository (`NC_REPO`, default this checkout), as
+  `provenance=ok` or the reason it is not; `OUTDIR/harness` archives the
+  exact scripts the run used. It ends with `l2-decide.sh OUTDIR`, whose line
+  and exit status are its own.
 - `scripts/fresh-tally.sh BIN s1|s2 OUTDIR N`: N more fresh runs, tallied.
 - `probes/probe-ns.sh`, `probes/run-probe.sh BIN ptrace|kvm OUTDIR`: one
   namespace/mount operation per Hermit run (so one named refusal does not hide
@@ -46,13 +55,31 @@ isolation report. It is prototype evidence, not a CI suite.
   schedule at a host-timed turn.
 - `scripts/guest-l2.sh BIN OUTDIR GUEST [ARGS...]`: one guest, as one
   `run --strict --verify --verify-strict --verify-json` run and one
-  `--log info` run, each with a fresh work tmpfs at the guest's `/tmp/w`.
-- `scripts/l2-claim.sh VERIFY_JSON`: whether one `--verify-json` report
-  supports an L2 claim, printed as one line: bitwise parity with nonzero
-  compared counts, and no host mount followed as host input in either run;
-  otherwise the reasons, with follows named as the relaxation
-  `host-mounts-followed(run1=N,run2=M)`. `accept.sh` and `guest-l2.sh` call
-  it.
+  `--log info` run, each with a fresh work tmpfs at the guest's `/tmp/w`. It
+  ends with `l2-decide.sh --guest OUTDIR`.
+- `scripts/l2-decide.sh RUN_DIR` or `--guest DIR`: the one L2 decision for an
+  `accept.sh` receipt or a `guest-l2.sh` folder. It prints one line,
+  `L2: claimed: ...` (exit 0) or `L2 CLAIM BLOCKED: ...` naming every failed
+  term (exit 1). A claim needs every term of one conjunction:
+  - Hermit's typed verification report: verdict `matched` (any other verdict,
+    or none, blocks by name), `verified`, `bitwise_parity`, nonzero and equal
+    compared counts, virtual time, startup observed from the first
+    instruction, and guest exit 0. Both runs' runtime must be on one recorded
+    backend, with no host mount followed and no exit reconcile left untaken.
+  - The invocations: rc 0. A receipt also needs `provenance=ok` and must not
+    be an experiment run.
+  - Each run's output: no unobserved-receive warning (Hermit's warning is
+    parsed for its counts, and any other line naming unobserved buffers also
+    blocks), and no `HERMIT_HOST_TIMED_*`, `HERMIT_HOST_MOUNT_FOLLOWED` or
+    `HERMIT_EXIT_RECONCILE_NOT_TAKEN` line.
+  - For a receipt, the same nonempty set of RESULT lines (the digests) in all
+    three runs.
+  A missing or unreadable fact blocks by name.
+- `scripts/l2-decide-selftest.sh`: planted cases for `l2-decide.sh`. A clean
+  receipt and a clean guest folder must be claimed. Every planted violation
+  must be blocked, naming its term; the planted cases include a copy of a
+  `no_result` receipt's shape (verify rc 122, run2 refused by policy).
+  It prints a count, and exits 1 if any case is unexpected.
 - `scripts/unshare-mutants.sh [--list] [NAME...]`: the mutants of Detcore's
   descriptor-table unshare, close_range(CLOSE_RANGE_UNSHARE), the holders an
   exit leaves, a vfork's shared address space and the unshare checks, each

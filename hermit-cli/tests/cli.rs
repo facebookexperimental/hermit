@@ -16249,8 +16249,9 @@ fn a_host_detach_under_a_locked_hidden_mount_answers_as_linux() {
 /// on Hermit's stderr, both JSON reports count it (`runtime.run2` of
 /// `--verify-json`, and `--summary-json`, which holds run 2's summary),
 /// verify's report states each run's count, and the nested-containers
-/// harness makes no L2 claim (tests/nested-containers/scripts/l2-claim.sh).
-/// Before, the INFO run report carried the follow line, so this pair diverged.
+/// harness's decider blocks the L2 claim, naming the follow
+/// (tests/nested-containers/scripts/l2-decide.sh --guest). Before, the INFO
+/// run report carried the follow line, so this pair diverged.
 #[test]
 fn a_host_remount_of_a_covered_mount_during_a_verify_pair_is_followed_outside_the_comparison() {
     let _guard = hermit_run_guard();
@@ -16261,7 +16262,7 @@ fn a_host_remount_of_a_covered_mount_during_a_verify_pair_is_followed_outside_th
     let claim = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("hermit-cli should be inside the repository")
-        .join("tests/nested-containers/scripts/l2-claim.sh");
+        .join("tests/nested-containers/scripts/l2-decide.sh");
     let host = r#"
         set -eu
         D=$1; HERMIT=$2; CLAIM=$3
@@ -16294,7 +16295,13 @@ fn a_host_remount_of_a_covered_mount_during_a_verify_pair_is_followed_outside_th
         status=0
         wait "$holder" || status=$?
         echo "exit $status" >> "$D/hermit.out"
-        "$CLAIM" "$D/verify.json" > "$D/claim.out"
+        # The harness's guest-folder layout (guest-l2.sh): the verify run's
+        # exit status and output beside its report.
+        echo "verify rc=$status" > "$D/rc-verify.txt"
+        cat "$D/hermit.out" "$D/hermit.err" > "$D/verify.out"
+        claim=0
+        "$CLAIM" --guest "$D" > "$D/claim.out" || claim=$?
+        echo "claim exit $claim" >> "$D/claim.out"
         umount "$D/p/d/c"
         umount "$D/p"
     "#;
@@ -16369,10 +16376,21 @@ fn a_host_remount_of_a_covered_mount_during_a_verify_pair_is_followed_outside_th
         ),
         "hermit stderr:\n{hermit_err}"
     );
-    // And the harness makes no L2 claim, naming the relaxation.
+    // And the harness's decider blocks the L2 claim by name: run 2's count in
+    // the typed report, and each line of the run's output that names the
+    // follow. Nothing else blocks it.
+    let verify_out = read("verify.out");
+    let marker_lines = verify_out
+        .lines()
+        .filter(|line| line.contains("HERMIT_HOST_MOUNT_FOLLOWED"))
+        .count();
+    assert!(marker_lines >= 1, "{verify_out}");
     assert_eq!(
         read("claim.out"),
-        "L2: not claimed: relaxations=host-mounts-followed(run1=0,run2=1)\n"
+        format!(
+            "L2 CLAIM BLOCKED: run2 host_mounts_followed=1; verify: {marker_lines} host-input \
+             line(s) (HERMIT_HOST_MOUNT_FOLLOWED)\nclaim exit 1\n"
+        )
     );
 }
 
