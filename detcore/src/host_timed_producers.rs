@@ -305,6 +305,23 @@ pub(crate) fn outside_fed_signal_refusal(signal: i32, dettid: i32, code: Option<
     )
 }
 
+/// Why `arming`, turning `O_ASYNC` on for descriptor `fd`, a terminal fed
+/// from outside the guest, is refused where host-timed signals are not
+/// physical (`Detcore::refuse_host_timed_producer`): the terminal makes the
+/// owner of its SIGIO itself (`__tty_fasync`, drivers/tty/tty_io.c, at
+/// v6.12), its foreground process group or the calling task, and there the
+/// calling task is a thread of Hermit's own process.
+pub(crate) fn terminal_async_refusal(arming: ProducerArming, fd: i32) -> String {
+    format!(
+        "{} turning O_ASYNC on for descriptor {fd}, a terminal fed from outside the guest, is \
+         refused on a backend whose guest receives no signal the kernel sends: the terminal makes \
+         the owner of its SIGIO itself (its foreground process group, or the calling task, here \
+         a thread of Hermit's own process), so its input would signal Hermit's process instead \
+         of the guest, at a moment host timing decides",
+        arming.call()
+    )
+}
+
 /// The WARN for a parent-death signal Detcore cannot hold, which it refused
 /// with EPERM: a stop signal, SIGALRM or a realtime signal.
 pub(crate) fn parent_death_signal_refused_warning(signum: i32, caller: i32) -> String {

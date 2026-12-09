@@ -17339,7 +17339,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // sequentialized, so the caller holds the turn for the whole call (a
         // run without sequentialization claims no determinism).
         if let Some((arming, owner)) = self.fcntl_producer_arming(guest, call) {
-            self.refuse_host_timed_producer(guest, fd, arming, owner)
+            self.refuse_host_timed_producer(guest, Sysno::fcntl, fd, arming, owner)
                 .await?;
         }
         // Before anything else, so a refused call has no other effect.
@@ -19104,15 +19104,46 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// on every other backend arming answers as Linux does, and a producer on
     /// a descriptor the outside feeds is noted after the call
     /// (`Self::note_outside_fed_producer`).
+    ///
+    /// One exception: where host-timed signals are not physical (KVM, whose
+    /// guest descriptors are host descriptors of Hermit's own process, and
+    /// whose guest receives no signal the kernel sends), a call (`sysno`)
+    /// that turns `O_ASYNC` on for a terminal the outside feeds is refused by
+    /// name through the unsupported-operation policy
+    /// ([`Self::refuse_unserviceable_operation_because`]; `ENOSYS` where the
+    /// run allows unsupported operations). Linux's terminal makes the owner of
+    /// its SIGIO itself (`__tty_fasync`, drivers/tty/tty_io.c, at v6.12): its
+    /// foreground process group, or the calling task, there a thread of
+    /// Hermit's own process, so its input would signal Hermit instead of the
+    /// guest, at a moment host timing decides. A pipe or a socket gets no
+    /// owner from `O_ASYNC` alone, and such a backend sets none the guest
+    /// asks for.
     async fn refuse_host_timed_producer<G: Guest<Self>>(
         &self,
         guest: &mut G,
+        sysno: Sysno,
         fd: RawFd,
         arming: crate::host_timed_producers::ProducerArming,
         owner: Option<crate::host_timed_producers::OwnerLookup>,
     ) -> Result<(), Error> {
         use crate::host_timed_producers::ProducerArming;
         if !guest.config().in_guest_refuses_host_timed_producers {
+            if matches!(arming, ProducerArming::SetAsync(_))
+                && !guest.config().backend.host_timed_signals_are_physical
+                && outside_may_feed(guest, fd)
+                && self.turns_async_on_for_a_terminal(guest, fd).await?
+            {
+                let reason = crate::host_timed_producers::terminal_async_refusal(arming, fd);
+                let dettid = guest.thread_state().dettid;
+                crate::syscalls::helpers::report_refusal_reason(
+                    self.cfg.panic_on_unsupported_syscalls,
+                    &format!("[dtid {dettid}] {sysno}: {reason}"),
+                );
+                return self
+                    .refuse_unserviceable_operation_because(guest, sysno, Errno::ENOSYS, &reason)
+                    .await
+                    .map(drop);
+            }
             return Ok(());
         }
         let (state, file_type) = self.descriptor_producer_state(guest, fd).await?;
@@ -19286,6 +19317,57 @@ impl<T: RecordOrReplay> Detcore<T> {
         let (targets, exited) =
             crate::tool_global::resolve_kill_targets_and_exit(guest, DetPid::from_raw(who)).await;
         Ok(!targets.is_empty() || exited.is_none())
+    }
+
+    /// Whether turning `O_ASYNC` on for descriptor `fd` would have a terminal
+    /// make the owner of its SIGIO: `fd` answers `TCGETS`, as `isatty` asks,
+    /// and its `O_ASYNC` is not set yet (`setfl` calls `->fasync` only when
+    /// the flag changes, `fs/fcntl.c:40-87`, at v6.12). Read in the caller's
+    /// turn through `record_or_replay`, as [`Self::descriptor_producer_state`]
+    /// reads. A descriptor the caller does not hold is EBADF from the first
+    /// read; an `O_PATH` one, on which the call fails with EBADF itself
+    /// (`check_fcntl_cmd`, `fs/fcntl.c:556-568`), and a descriptor that
+    /// answers `TCGETS` with any errno (`ENOTTY` for every file that is not a
+    /// terminal) are not.
+    async fn turns_async_on_for_a_terminal<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+    ) -> Result<bool, Error> {
+        let flags = self
+            .record_or_replay(
+                guest,
+                Syscall::from_raw(
+                    Sysno::fcntl,
+                    procfs_levels::raw_args([fd as usize, libc::F_GETFL as usize, 0, 0, 0, 0]),
+                ),
+            )
+            .await? as libc::c_int;
+        if flags & (libc::O_ASYNC | libc::O_PATH) != 0 {
+            return Ok(false);
+        }
+        let mut stack = guest.stack().await;
+        // The kernel's `struct termios` (36 bytes on x86-64), with room.
+        let termios = stack.reserve::<[u8; 64]>();
+        let guard = stack.commit()?;
+        let answer = self
+            .record_or_replay(
+                guest,
+                Syscall::from_raw(
+                    Sysno::ioctl,
+                    procfs_levels::raw_args([
+                        fd as usize,
+                        libc::TCGETS as usize,
+                        termios.as_raw(),
+                        0,
+                        0,
+                        0,
+                    ]),
+                ),
+            )
+            .await;
+        drop(guard);
+        Ok(answer.is_ok())
     }
 
     /// What descriptor `fd` already arms toward a host-timed signal producer,
@@ -19962,7 +20044,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // host-timed signal producer, on an in-guest run's default route,
         // before the owner screen takes its copy on the scratch stack.
         if let Some((arming, owner)) = self.ioctl_producer_arming(guest, call) {
-            self.refuse_host_timed_producer(guest, fd, arming, owner)
+            self.refuse_host_timed_producer(guest, Sysno::ioctl, fd, arming, owner)
                 .await?;
         }
         // AUTONOMOUS-BOT-IMPLEMENTED

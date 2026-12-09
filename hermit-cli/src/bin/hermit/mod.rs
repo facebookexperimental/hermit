@@ -39,6 +39,7 @@ mod global_opts;
 mod guest_ids;
 mod host_capabilities;
 mod host_cpu_limit;
+mod host_io_signal;
 mod host_seccomp;
 mod image;
 mod image_source;
@@ -861,6 +862,7 @@ impl Subcommand {
         if self.starts_guest() {
             admit_host(global.unsafe_ignore_host_seccomp)?;
             host_cpu_limit::prepare(global.backend.unwrap_or_default())?;
+            host_io_signal::prepare()?;
         }
         match self {
             Subcommand::HostCapabilities(x) => x.main(),
