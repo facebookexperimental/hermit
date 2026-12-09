@@ -854,7 +854,9 @@ pub struct Config {
     /// Experimental ptrace process-compute width: 0 disables the prototype,
     /// 1 runs its closed waves serially, and 2 through 8 allow that many independent
     /// processes to compute concurrently. System-call effects remain ordered. Requires
-    /// precise PMU timers with --panic-on-rcb-overshoot. Each process is pinned
+    /// PMU-backed RCB time and --panic-on-rcb-overshoot. The latter rejects late
+    /// precise boundaries; logical-frontiers instead retains physical lower-bound
+    /// polls and does not apply that exact-boundary test to them. Each process is pinned
     /// to a fixed allowed CPU; shared writable or uncertain mappings stay serialized.
     #[serde(default)]
     #[clap(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=8))]

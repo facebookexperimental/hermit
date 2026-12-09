@@ -546,9 +546,16 @@ rather than treating its physical position as a deterministic boundary.
 
 A missing witness, caught/blocked signal, unknown mask or unresolved publication
 must refuse. Coalesced notifications need not all arrive: unused witnesses
-create neither a synthetic signal nor a missing-delivery obligation. A held computing parent's mask is
-usable only when the controller proves its physical custody and fresh signal
-state; a caller declaration does not establish this fact. The retained timer
+create neither a synthetic signal nor a missing-delivery obligation. This is
+specific to the current profile, which prohibits installing handlers, changing
+the mask or explicitly waiting for signals. Wait/reap decisions use the ordered
+child-exit record, not the notification count. An unused private witness may
+therefore differ between physical deliveries without changing an admitted
+observation. Ordinary signal callbacks still require exclusive effect custody;
+only the authenticated transport may consume a witness inside computation, and
+it requires exactly `Claimed(false)` from the existing dequeue ledger. The
+mask reads use procfs under the scheduler lock; that pre-existing lock cost
+remains an open performance concern. The retained timer
 policy requires overflow records so a disregarded signal stop cannot cancel
 its polling backstop. That capability is checked before retained continuations,
 independently of whether a physical child notification happens to arrive.
@@ -562,9 +569,50 @@ after joining. Compile it with GCC using
 -fno-unwind-tables -Wl,--build-id=none -Wl,-e,_start`. Run it with argument
 `run`, a fixed strict epoch, `--experimental-parallel-policy=logical-frontiers`,
 `--experimental-parallel-processes=1` and `2`, and `--max-timeslice=1000000`.
-The current profile also requires `--panic-on-rcb-overshoot`. Compare the entire
+The CLI currently also requires `--panic-on-rcb-overshoot`. That flag governs
+precise timers; it does not impose an exact physical boundary on retained
+lower-bound polls. Their correctness instead depends on fixed logical cuts
+and full endpoint counts. Compare the entire
 canonical INFO stream, output clock values and final per-owner clocks across
 repeats and widths; a successful exit alone is insufficient. Physical poll
 counters should be retained separately to demonstrate that the control varied
-the physical stop. The automated cross-width gate remains a separate
-before-port requirement.
+the physical stop. `tests/parallel-ignored-child-clock.rs` automates native
+validation, three literal strict pairs per width, full cross-width comparisons
+and mandatory perturbed-log/output controls. It must run inside a bounded
+harness and refuses existing output paths or zero pairs; its help lists the
+required repository, compiler, CLI, guest and new output paths.
+
+The separate `tests/c/parallel_coalesced_child_clocks.c` control has two children
+with different fixed arithmetic lengths and exit statuses. Its parent samples
+both clocks repeatedly and reaps both children. Small-quantum runs must retain
+the physical poll and ignored-notification DEBUG records as coverage evidence,
+while comparing the unchanged full INFO stream and complete output. Different
+quanta have different logical histories and are separate comparison groups.
+Absence of the intended coalescing or late-poll shape is missing coverage, not
+a passing demonstration of that shape.
+
+Retained physical polls use a real PMU overflow even when the requested
+distance is only one through five branches. An artificial notification can
+otherwise stop the task before any instruction executes and rearm itself
+forever. The hardware sampling period is at least six branches; the event's
+requested minimum stays exact, and the reported counter includes all actual
+progress and skid. This is a lower-bound notification contract, not a larger
+logical quantum. Ordinary imprecise timers and precise stepping keep their
+existing transports.
+
+An observable retained endpoint carries the counter that Reverie sampled
+after forcing the stopped task off the CPU. Detcore consumes that value
+directly; a missing endpoint refuses before the arrival request, and it does
+not fall back to a second clock read. This makes the counter's origin explicit
+without changing the precise policy's existing read path.
+
+For physical-timing tests, `REVERIE_RETAINED_POLL_SEED=<decimal u64>` splits
+each newly requested retained poll into a shorter physical request. Zero is
+an enabled seed; an absent variable leaves the distances unchanged. The
+per-task sequence uses no PID, wall time or shared random state. Its draw
+ordinal survives exec in the same task; internal spurious rearms keep their
+selected request. Invalid values refuse before retained computation begins.
+The controller retains its original target and receives the full actual
+counter. DEBUG records expose both the requested and selected distances;
+coverage requires different actual stop-counter vectors, not merely different
+programmed minima. Full INFO, output and clock comparisons remain unchanged.

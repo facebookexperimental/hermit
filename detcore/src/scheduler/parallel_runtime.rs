@@ -823,7 +823,22 @@ impl Scheduler {
         if answer != child_exit_sigchld::ChildExitSigchldAnswer::Claimed(false) {
             return Err("logical-frontier-sigchld-unexpected-ledger-answer".into());
         }
-        self.logical_consume_child_signal(thread, parent, child)
+        self.logical_consume_child_signal(thread, parent, child)?;
+        debug!(
+            "Logical ignored child transport parent={} child={} status={} region={} round={}",
+            thread,
+            child,
+            status,
+            region,
+            self.parallel_runtime
+                .as_ref()
+                .unwrap()
+                .logical
+                .as_ref()
+                .unwrap()
+                .round_sequence(),
+        );
+        Ok(())
     }
 
     /// Authenticate an effect prehook against the controller's actual custody.

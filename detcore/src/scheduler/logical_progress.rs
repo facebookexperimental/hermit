@@ -388,6 +388,11 @@ pub(super) struct LogicalProgress {
 }
 
 impl LogicalProgress {
+    /// Diagnostic identity only: physical transport must not advance rounds.
+    pub(super) fn round_sequence(&self) -> u64 {
+        self.round_sequence
+    }
+
     pub(super) fn new(cfg: &Config) -> Self {
         Self {
             width: usize::from(cfg.experimental_parallel_processes).max(1),

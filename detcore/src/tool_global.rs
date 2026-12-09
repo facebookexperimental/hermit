@@ -12695,9 +12695,12 @@ where
     }
 }
 
-/// Report a physical first stop without publishing its potentially imprecise
-/// PMU count. Normal precise handling/accounting starts only after this await.
-pub(crate) async fn parallel_compute_arrived<G, T>(guest: &mut G) -> Result<(), reverie::Error>
+/// Report a physical first stop. Retained regions carry the endpoint sampled
+/// by the backend after switch-out; precise handling keeps its existing read.
+pub(crate) async fn parallel_compute_arrived<G, T>(
+    guest: &mut G,
+    endpoint: Option<reverie::ComputeRegionEndpoint>,
+) -> Result<(), reverie::Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
@@ -12708,7 +12711,9 @@ where
         return Ok(());
     };
     if guest.config().logical_parallel_frontiers() {
-        return logical_compute_arrived(guest, wave).await;
+        let endpoint =
+            endpoint.ok_or_else(|| anyhow::anyhow!("logical-arrived-missing-stopped-endpoint"))?;
+        return logical_compute_arrived(guest, wave, endpoint).await;
     }
     let backend_clock = guest.read_clock().map_err(anyhow::Error::new)?;
     let state = guest.thread_state();
@@ -12865,12 +12870,16 @@ where
     Ok(reverie::ComputeRegionResume::AfterRcbs(amount))
 }
 
-async fn logical_compute_arrived<G, T>(guest: &mut G, region: u64) -> Result<(), reverie::Error>
+async fn logical_compute_arrived<G, T>(
+    guest: &mut G,
+    region: u64,
+    endpoint: reverie::ComputeRegionEndpoint,
+) -> Result<(), reverie::Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
 {
-    let actual_counter = guest.read_clock().map_err(anyhow::Error::new)?;
+    let actual_counter = endpoint.clock();
     let state = guest.thread_state();
     let response = guest
         .send_rpc((
@@ -24518,6 +24527,56 @@ mod tests {
         fn read_clock(&mut self) -> Result<u64, reverie::Error> {
             panic!("a canned answer must not read a host clock")
         }
+    }
+
+    #[tokio::test]
+    async fn logical_arrival_uses_the_backend_endpoint_without_rereading() {
+        let config = Config {
+            experimental_parallel_processes: 2,
+            experimental_parallel_policy:
+                detcore_model::config::ExperimentalParallelPolicy::LogicalFrontiers,
+            ..Config::default()
+        };
+        let mut thread = crate::ThreadState::new(DetTid::from_raw(3), &config, ());
+        thread.parallel_compute_wave = Some(19);
+        thread.committed_clock_value = 7;
+        // A boundary adapter control, not a forged backend custody proof.
+        // CannedAnswerGuest panics if the adapter tries another clock read.
+        let mut guest = CannedAnswerGuest {
+            config: &config,
+            thread,
+            answer: GlobalResponse::LogicalEffect(Err("endpoint-probe".into())),
+            requests: Mutex::new(Vec::new()),
+        };
+        let error = super::parallel_compute_arrived(
+            &mut guest,
+            Some(reverie::ComputeRegionEndpoint::from_backend(731)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "endpoint-probe");
+        let requests = guest.requests.lock().unwrap().clone();
+        assert_eq!(
+            requests,
+            vec![GlobalRequest::LogicalComputeArrived {
+                region: 19,
+                actual_counter: 731,
+            }]
+        );
+        assert_eq!(guest.thread.committed_clock_value, 7);
+        assert_eq!(guest.thread.parallel_compute_wave, Some(19));
+
+        guest.requests.lock().unwrap().clear();
+        let error = super::parallel_compute_arrived(&mut guest, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "logical-arrived-missing-stopped-endpoint"
+        );
+        assert!(guest.requests.lock().unwrap().is_empty());
+        assert_eq!(guest.thread.committed_clock_value, 7);
+        assert_eq!(guest.thread.parallel_compute_wave, Some(19));
     }
 
     /// `send_and_update_time` itself refuses a start answer that carries its

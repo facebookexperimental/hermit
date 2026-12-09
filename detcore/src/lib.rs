@@ -5286,8 +5286,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
     async fn handle_compute_region_arrived<G: Guest<Self>>(
         &self,
         guest: &mut G,
+        endpoint: Option<reverie::ComputeRegionEndpoint>,
     ) -> Result<(), Error> {
-        Box::pin(tool_global::parallel_compute_arrived(guest)).await
+        Box::pin(tool_global::parallel_compute_arrived(guest, endpoint)).await
     }
 
     /// Constructor for Detcore process-local state.
