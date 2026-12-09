@@ -15776,7 +15776,9 @@ fn test_nodes_of(cfg: &DagConfig) -> BTreeSet<String> {
 // Since 2026-10-30 privileged-test.deadline_slice_cap_kvm runs the
 // deadline_slice_cap binary on KVM beside the ptrace shards that run it; like
 // privileged-test.cli_kvm it holds no token (see below): nothing relinks the
-// prepared binary while a consumer runs it.
+// prepared binary while a consumer runs it. test.cli_known_failures runs the
+// rows of the cli suite's known-failure ledger in the cli binary test.cli runs,
+// and holds no token either, for the same reason.
 const EXPECTED_SHARED_INTEGRATION_TESTS: [(&str, &[&str]); 3] = [
     (
         "cli",
@@ -15785,6 +15787,7 @@ const EXPECTED_SHARED_INTEGRATION_TESTS: [(&str, &[&str]); 3] = [
             "privileged-test.cli_kvm",
             "privileged-test.pmu_cli_cases",
             "test.cli",
+            "test.cli_known_failures",
             "test.isolated_dbt_workdir",
         ],
     ),
@@ -15839,9 +15842,18 @@ fn expected_shared_integration_consumers(
     consumers: &[&str],
     core_only: bool,
 ) -> Result<Vec<String>, String> {
+    use hermit_manifest_plan::dag_source_ownership::is_admitted_core;
     let declared: BTreeSet<String> = consumers.iter().map(|tag| (*tag).to_string()).collect();
-    let known =
+    // A consumer is known if the frozen source contract owns it, or if it was
+    // admitted after the split (POST_SPLIT_CORE_NODES), which makes it core.
+    let mut known =
         hermit_manifest_plan::dag_source_ownership::source_partition_tags(&[], consumers, false);
+    known.extend(
+        consumers
+            .iter()
+            .filter(|tag| is_admitted_core(tag))
+            .map(|tag| (*tag).to_string()),
+    );
     if declared.len() != consumers.len() || known != declared {
         return Err(format!(
             "shared integration-test consumers have unknown or duplicate source owners: declared={consumers:?}, known={known:?}"
@@ -15849,7 +15861,7 @@ fn expected_shared_integration_consumers(
     }
     Ok(consumers
         .iter()
-        .filter(|tag| !core_only || hermit_manifest_plan::dag_source_ownership::is_core(tag))
+        .filter(|tag| !core_only || is_admitted_core(tag))
         .map(|tag| (*tag).to_string())
         .collect())
 }
@@ -40405,7 +40417,8 @@ mod shared_consumer_tests {
                 "privileged-cpuid.cpu_profile_v3",
                 "privileged-test.cli_kvm",
                 "privileged-test.pmu_cli_cases",
-                "test.cli"
+                "test.cli",
+                "test.cli_known_failures"
             ]
             .map(str::to_string)
         );

@@ -681,6 +681,7 @@ const PINNED_ROOT_EXECUTION_STEPS: &[&str] = &[
     "test.arbitrary_binaries",
     "test.record_replay",
     "test.cli",
+    "test.cli_known_failures",
     "test.liteinst_allocator",
     "test.liteinst_stacks",
     "test.isolated_dbt_workdir",
@@ -4526,9 +4527,11 @@ fn assert_structured_result_producers(cfg: &DagConfig) -> Result<(), String> {
     // cohort's counted consumer.
     // 157 with privileged-test.autofs_cases, the autofs-capable
     // privileged node for the two host-limited autofs cases (dh-b1go3k).
-    if expected.len() != 157 {
+    // 158 with test.cli_known_failures, the gap-ledger producer that runs the
+    // rows of the cli suite's known-failure ledger (dh-0scq0w).
+    if expected.len() != 158 {
         return Err(format!(
-            "structured result producer registry has {} entries, expected 157",
+            "structured result producer registry has {} entries, expected 158",
             expected.len()
         ));
     }
@@ -6980,11 +6983,16 @@ mod tests {
     /// node proves its host conditions, then runs inside the pinned root.
     const PINNED_AUTOFS_TAGS: [&str; 1] = ["privileged-test.autofs_cases"];
 
+    /// The pinned-root step the cli suite's known-failure ledger adds: it runs
+    /// the rows test.cli leaves out, on test.cli's build (dh-0scq0w).
+    const PINNED_CLI_KNOWN_FAILURES_TAGS: [&str; 1] = ["test.cli_known_failures"];
+
     fn expected_pinned_len(pinned: &[&Step]) -> usize {
         for tag in PINNED_NATIVE_EXEC_TAGS
             .iter()
             .chain(&PINNED_EXEC_STOP_LAUNCHER_TAGS)
             .chain(&PINNED_AUTOFS_TAGS)
+            .chain(&PINNED_CLI_KNOWN_FAILURES_TAGS)
         {
             assert!(
                 pinned.iter().any(|step| step.tag() == *tag),
@@ -6996,6 +7004,7 @@ mod tests {
         87 + PINNED_NATIVE_EXEC_TAGS.len()
             + PINNED_EXEC_STOP_LAUNCHER_TAGS.len()
             + PINNED_AUTOFS_TAGS.len()
+            + PINNED_CLI_KNOWN_FAILURES_TAGS.len()
     }
 
     /// The `pre` nodes that no manifest gate waits for, directly or through

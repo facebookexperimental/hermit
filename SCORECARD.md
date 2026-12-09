@@ -79,7 +79,7 @@ These tests use custom commands instead of the common modes. They run in the ful
 
 ## Known gaps
 
-These **2** tests document unresolved backend limitations in additional test suites, outside the matrix and every count above. They are either run with an expected failure or skipped, as shown below; neither status counts as a pass. A skipped test has no current result. The linked issues describe the missing behavior.
+These **4** tests document unresolved limitations in additional test suites, outside the matrix and every count above. They are either run with an expected failure or skipped, as shown below; neither status counts as a pass. A skipped test has no current result. The linked issues describe the missing behavior.
 
 ### `privileged-test.deadline_slice_cap_kvm` (`--backend=kvm`)
 
@@ -89,6 +89,15 @@ These **2** tests document unresolved backend limitations in additional test sui
 | --- | --- | --- | --- | --- |
 | `itimer_a_private_descriptor_table_consumer_re_arms` | D — threads with private file descriptor tables | https://github.com/rrnewton/hermit/issues/4485 | not run | skipped (known gap) |
 | `itimer_generation_discard_follows_the_wait_mask` | E&#43;F&#39; — interval&#45;timer expiry during waits with temporary signal masks | https://github.com/rrnewton/hermit/issues/4995 | not run | skipped (known gap) |
+
+### `test.cli_known_failures` (`--backend=ptrace`)
+
+**2** known gaps, left out by name from `test.cli` and `test.cli_on_host`, which require the rest of the suite, from `hermit-cli/tests/cli.known-failures.tsv`:
+
+| Test | Gap | Tracking issue | Must fail with | Status |
+| --- | --- | --- | --- | --- |
+| `a_claimed_sigchld_survives_another_signal_and_a_dropped_copy` | sigchld&#45;claim — a claimed SIGCHLD&#39;s bookkeeping beside another signal and a dropped copy | https://github.com/facebookexperimental/hermit/issues/586 | output showing `the hook did not force its order` | failing (known gap) |
+| `a_strict_preemption_replay_that_leaves_its_readmissions_ends_there` | strict&#45;readmission — a strict preemption replay that leaves the readmissions it recorded | https://github.com/facebookexperimental/hermit/issues/587 | output showing `no readmission recorded` | failing (known gap) |
 
 ## Methods
 

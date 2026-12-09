@@ -311,14 +311,18 @@ pub(super) const CONFORMANCE_RESULT_PRODUCERS: &[&str] = &[
     "test.isolation_matrix_dbt_in_guest",
     "privileged-test.isolation_matrix_kvm",
 ];
-/// Nodes that run a Hermit test suite on KVM through `ci/kvm-gap-ledger.rs
-/// run`, held to the suite's known-gap ledger: required tests pass, gap rows
-/// that fail as their rows say are diagnostic failures, and a gap row that
-/// passes or fails another way fails the node. Each has its ledger in
+/// Nodes that run a Hermit test suite through `ci/kvm-gap-ledger.rs run`,
+/// held to the suite's known-gap ledger: required tests pass, gap rows that
+/// fail as their rows say are diagnostic failures, and a gap row that passes
+/// or fails another way fails the node. Each has its ledger in
 /// crate::known_gaps::DECLARATIONS, which `materialize` writes into its
-/// environment.
-pub(super) const KVM_GAP_LEDGER_RESULT_PRODUCERS: &[&str] =
-    &["privileged-test.deadline_slice_cap_kvm"];
+/// environment. privileged-test.deadline_slice_cap_kvm runs its whole suite on
+/// KVM; test.cli_known_failures runs only the rows of the cli suite's
+/// known-failure ledger, which test.cli and test.cli_on_host leave out.
+pub(super) const KVM_GAP_LEDGER_RESULT_PRODUCERS: &[&str] = &[
+    "privileged-test.deadline_slice_cap_kvm",
+    "test.cli_known_failures",
+];
 
 pub(super) const PMU_MEMORY_FAILURE_FAMILY: &str = "super.Weekly PMU parallel memory diagnostic";
 pub(super) const PMU_MEMORY_FAILURE_FAMILY_MEMBERS: &[&str] = &[
@@ -510,6 +514,26 @@ impl StaticStepSpec {
         if let Some(declaration) = ledger {
             env.insert(
                 crate::known_gaps::LEDGER_ENV.into(),
+                declaration.ledger.into(),
+            );
+        }
+        // A rows-only ledger's rows are left out of the nodes that run the rest of its suite, by
+        // name, read from the ledger at run time (ci/run-nextest-counted.sh): the declaration,
+        // not the node, says which nodes those are, so the rows are named in the ledger alone.
+        assert!(
+            !env.contains_key(crate::known_gaps::EXCLUDE_LEDGER_ENV),
+            "{tag} sets {} by hand; name the node in its ledger's crate::known_gaps::Scope::RowsOnly",
+            crate::known_gaps::EXCLUDE_LEDGER_ENV
+        );
+        if let Some(declaration) = crate::known_gaps::excluded_ledger_of(&tag) {
+            assert_eq!(
+                producer,
+                Some(StructuredResultProducerKind::Nextest),
+                "{tag} leaves out the rows of {}, so it must be a counted Nextest node",
+                declaration.ledger
+            );
+            env.insert(
+                crate::known_gaps::EXCLUDE_LEDGER_ENV.into(),
                 declaration.ledger.into(),
             );
         }
@@ -3680,6 +3704,38 @@ const STATIC_STEPS: &[StaticStepSpec] = &[
         engine_only: false,
         timeout: 900,
         cpu_timeout: 7200,
+        jobs_flag: Some(""),
+        jobs_env: Some("NEXTEST_TEST_THREADS"),
+    },
+    StaticStepSpec {
+        group: r########"test"########,
+        job: r########"cli_known_failures"########,
+        desc: r########"Known failures of the CLI suite, held to its known-failure ledger"########,
+        description: r########"Runs only the rows of hermit-cli/tests/cli.known-failures.tsv, the CLI tests whose subjects no host can reach (each fails on every host validation runs it on), once each with no retry, through ci/kvm-gap-ledger.rs, held to that ledger, which this node declares as HERMIT_KNOWN_GAP_LEDGER (a rows-only ledger, ci/manifest-plan/src/known_gaps.rs Scope::RowsOnly). A row that fails exactly as it says is a non-blocking diagnostic failure (KNOWN-GAP), never a pass; a row that passes (GAP-NOW-PASSING) or fails another way (GAP-WRONG-FAILURE) fails the node by name, and the stale row is removed, not kept. test.cli and test.cli_on_host leave every row of the same file out by name at run time (HERMIT_NEXTEST_EXCLUDE_LEDGER, read by ci/run-nextest-counted.sh), so the ledger is the one place those tests are named. Same build and feature set as test.cli."########,
+        labels: &[r########"full"########, r########"portable"########],
+        cmd: r########"export PATH="$PWD/ci/rust-script-bin:$PATH"; export HERMIT_RUST_SCRIPT_ARTIFACT_ROOT="$PWD/target/ci/rust-scripts"; export HERMIT_PREBUILT_RUST_SCRIPTS_REQUIRED=1; HERMIT_LITEINST_TEST_BINARY=$PWD/target/ci/hermit ./ci/run-with-core-build.sh ./ci/kvm-gap-ledger.rs run -- ${CI:+--profile ci} -p hermit-run --features liteinst --test cli"########,
+        cmdtype: CmdType::Unknown,
+        manifest: None,
+        integration_test_binaries: Some(&[r########"cli"########]),
+        deps: &[
+            r########"build.e2e_artifact"########,
+            r########"setup.nextest"########,
+        ],
+        env: &[],
+        hint: HintSpec {
+            resources: &[],
+            est_duration_s: 60.0,
+            rss_baseline_bytes: Some(2147483648),
+            hard_mem_max_bytes: Some(4294967296),
+            classification: StepClass::LatencyBound,
+            preferred_inner_jobs: Some(2),
+            measured_effective_cores: None,
+            measured_cpu_utilization: None,
+        },
+        networkonly: false,
+        engine_only: false,
+        timeout: 600,
+        cpu_timeout: 300,
         jobs_flag: Some(""),
         jobs_env: Some("NEXTEST_TEST_THREADS"),
     },

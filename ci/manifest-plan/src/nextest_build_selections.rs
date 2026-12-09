@@ -660,6 +660,7 @@ pub(super) fn for_step(tag: &str) -> Option<&'static [&'static str]> {
         "test.cli"
         | "test.isolated_dbt_workdir"
         | "test.cli_on_host"
+        | "test.cli_known_failures"
         | "privileged-test.pmu_cli_cases"
         | "privileged-test.binder_cli_cases"
         | "privileged-cpuid.cpu_profile_v3"

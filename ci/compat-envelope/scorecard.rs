@@ -4968,14 +4968,25 @@ struct KnownGapNode {
     backend: String,
     ledger: String,
     required_tests: u64,
+    /// For a rows-only ledger, the nodes that run the rest of its suite with its rows left out;
+    /// empty for a ledger whose node runs the whole suite.
+    left_out_by: Vec<String>,
     rows: Vec<hermit_manifest_plan::known_gaps::Row>,
     descriptions: BTreeMap<String, String>,
 }
 
 /// Every declared known-gap ledger, read from `root`.
 fn known_gap_nodes(root: &Path) -> Result<Vec<KnownGapNode>, String> {
+    known_gap_nodes_of(root, hermit_manifest_plan::known_gaps::DECLARATIONS)
+}
+
+/// The known-gap ledgers of `declarations`, read from `root`.
+fn known_gap_nodes_of(
+    root: &Path,
+    declarations: &[hermit_manifest_plan::known_gaps::Declaration],
+) -> Result<Vec<KnownGapNode>, String> {
     use hermit_manifest_plan::known_gaps;
-    known_gaps::DECLARATIONS
+    declarations
         .iter()
         .map(|declaration| {
             let text = fs::read_to_string(root.join(declaration.ledger))
@@ -4986,11 +4997,12 @@ fn known_gap_nodes(root: &Path) -> Result<Vec<KnownGapNode>, String> {
                 .map_err(|e| format!("known-gap ledger {}: {e}", declaration.ledger))?;
             // Required tests are derived, never pinned: the suite's listed
             // population (from its source) less its ledger rows, exactly as
-            // known_gaps::required defines it.
+            // known_gaps::required defines it (none for a rows-only ledger,
+            // whose excluding nodes require the rest).
             let source = fs::read_to_string(root.join(declaration.suite_source)).map_err(|e| {
                 format!("cannot read suite source {}: {e}", declaration.suite_source)
             })?;
-            let tests = known_gaps::suite_tests(&source)
+            let tests = known_gaps::declared_tests(declaration, &source, &rows)
                 .map_err(|e| format!("suite source {}: {e}", declaration.suite_source))?;
             let required_tests = known_gaps::required(declaration, &rows, &tests).len() as u64;
             Ok(KnownGapNode {
@@ -4998,6 +5010,11 @@ fn known_gap_nodes(root: &Path) -> Result<Vec<KnownGapNode>, String> {
                 backend: declaration.backend.to_string(),
                 ledger: declaration.ledger.to_string(),
                 required_tests,
+                left_out_by: declaration
+                    .excluding_nodes()
+                    .iter()
+                    .map(|node| node.to_string())
+                    .collect(),
                 rows,
                 descriptions,
             })
@@ -5028,7 +5045,12 @@ mod known_gap_nodes_tests {
              #[test]\n#[ignore]\nfn ignored_one() {}\n",
         )
         .unwrap();
-        let nodes = known_gap_nodes(root).unwrap();
+        let deadline = hermit_manifest_plan::known_gaps::declaration_for_node(
+            "privileged-test.deadline_slice_cap_kvm",
+        )
+        .copied()
+        .unwrap();
+        let nodes = known_gap_nodes_of(root, &[deadline]).unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].rows.len(), 1);
         // Non-ignored suite tests {required_one, gap_one} less the ledger
@@ -5042,7 +5064,7 @@ mod known_gap_nodes_tests {
             format!("{text}# description\thermit-run::deadline_slice_cap$absent\tx\n"),
         )
         .unwrap();
-        let error = known_gap_nodes(root).unwrap_err();
+        let error = known_gap_nodes_of(root, &[deadline]).unwrap_err();
         assert!(error.contains("deadline_slice_cap.kvm-gaps.tsv"));
         assert!(error.contains("not a row in this ledger"));
     }
@@ -5062,6 +5084,7 @@ mod known_gap_nodes_tests {
             backend: "kvm".into(),
             ledger: format!("{name}.tsv"),
             required_tests: 0,
+            left_out_by: Vec::new(),
             descriptions: known_gaps::parse_descriptions(&text, &rows).unwrap(),
             rows,
         }
@@ -5115,7 +5138,7 @@ fn render_known_gaps(nodes: &[KnownGapNode]) -> String {
     let total = nodes.iter().map(|node| node.rows.len()).sum::<usize>();
     let mut out = format!(
         "\n## Known gaps\n\n\
-These **{total}** tests document unresolved backend limitations in additional test suites, \
+These **{total}** tests document unresolved limitations in additional test suites, \
 outside the matrix and every count above. They are either run with an expected failure or \
 skipped, as shown below; neither status counts as a pass. A skipped test has no current result. \
 The linked issues describe the missing behavior.\n"
@@ -5127,14 +5150,27 @@ The linked issues describe the missing behavior.\n"
         } else {
             format!(" ({skipped} skipped, not run)")
         };
+        let lead = if node.left_out_by.is_empty() {
+            format!(
+                "**{}** required tests must pass; **{}** known gaps{skipped}",
+                node.required_tests,
+                node.rows.len()
+            )
+        } else {
+            format!(
+                "**{}** known gaps{skipped}, left out by name from {}, which require the rest of the \
+suite",
+                node.rows.len(),
+                node.left_out_by
+                    .iter()
+                    .map(|node| format!("`{node}`"))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            )
+        };
         out.push_str(&format!(
-            "\n### `{}` (`--backend={}`)\n\n**{}** required tests must pass; **{}** known gaps{skipped}, \
-from `{}`:\n\n| Test | Gap | Tracking issue | Must fail with | Status |\n| --- | --- | --- | --- | --- |\n",
-            node.node,
-            node.backend,
-            node.required_tests,
-            node.rows.len(),
-            node.ledger
+            "\n### `{}` (`--backend={}`)\n\n{lead}, from `{}`:\n\n| Test | Gap | Tracking issue | Must fail with | Status |\n| --- | --- | --- | --- | --- |\n",
+            node.node, node.backend, node.ledger
         ));
         for row in &node.rows {
             let test = row
@@ -5192,6 +5228,7 @@ fn encoded_known_gaps(nodes: &[KnownGapNode]) -> Result<String, String> {
             "backend": node.backend,
             "ledger": node.ledger,
             "required_tests": node.required_tests,
+            "left_out_by": node.left_out_by,
             "known_gaps": node.rows.iter().map(|row| serde_json::json!({
                 "id": row.id,
                 "gap": row.gap,

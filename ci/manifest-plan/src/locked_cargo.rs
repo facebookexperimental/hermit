@@ -1198,8 +1198,9 @@ mod tests {
         (
             "ci/kvm-gap-ledger.rs",
             include_str!("../../kvm-gap-ledger.rs"),
-            "privileged-test.deadline_slice_cap_kvm runs it; its `cargo nextest list` runs when \
-             HERMIT_PREPARED_NEXTEST_REQUIRED is not 1",
+            "privileged-test.deadline_slice_cap_kvm and test.cli_known_failures run it, and \
+             ci/run-nextest-counted.sh runs its `filterset` for test.cli and test.cli_on_host; its \
+             `cargo nextest list` runs when HERMIT_PREPARED_NEXTEST_REQUIRED is not 1",
         ),
         (
             "ci/compat-envelope/scorecard.rs",
