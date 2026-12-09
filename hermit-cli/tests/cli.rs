@@ -263,6 +263,7 @@ static FUSE_DIRECTORY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static UTS_NAME_PROCFS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PROCFS_ALIAS_OPATH_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static NAMESPACE_KIND_CALLS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static MOUNT_CALL_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static CREDENTIAL_SETTER_IDS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static TMPFS_REMOUNT_IDENTITY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static OVERLAY_LAYERS_TWO_FS_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -18244,8 +18245,15 @@ fn run_kvm_a_bind_of_another_procfs_instance_is_refused_by_name() {
 }
 
 /// A fork after a pivot_root into a root without `/dev`, and an exec of a
-/// program reached through bind mounts of `/usr` and `/lib64`: Linux prints
-/// the program's line. The subshell must fork for `printf`, which is not its
+/// program reached through bind mounts of the top directories the program,
+/// its symbolic links and the libraries `ldd` lists live in: `/usr` and
+/// `/lib64` on a usual distribution; `/usr`, `/bin` and `/nix` in the pinned
+/// validation root, whose `/usr/bin/printf` links to `/bin/printf`, a
+/// program in `/nix/store`. Linux prints the program's line. mount(8) keeps
+/// its utab in the run's private `/tmp` (`LIBMOUNT_UTAB`): libmount 2.42,
+/// the pinned root's, creates `/run/mount` for it, and the run's `/run` is
+/// the host's, so the first run of a verify pair would leave the directory
+/// the second finds. The subshell must fork for `printf`, which is not its
 /// last command. On KVM a forked process needs a new VM, and the backend
 /// opened `/dev/kvm` by absolute path from the forking task's own host
 /// thread, whose root the pivot had moved: the fork ended the run as an
@@ -18258,13 +18266,18 @@ fn run_guest_fork_after_a_pivot(backend: &str) {
     let script = r#"
         set -e
         mkdir -p /tmp/fp/new/old /tmp/fp/new/usr /tmp/fp/new/lib64
+        export LIBMOUNT_UTAB=/tmp/fp/utab
         cd /
         unshare -m sh -c '
             cd /
             mount --make-rprivate /
             mount --rbind /tmp/fp/new /tmp/fp/new
-            mount --rbind /usr /tmp/fp/new/usr
-            mount --rbind /lib64 /tmp/fp/new/lib64
+            dirs=
+            add() { case $1 in /*) d=${1#/}; d=${d%%/*}; case " $dirs " in *" $d "*) ;; *) dirs="$dirs $d" ;; esac ;; esac; }
+            p=/usr/bin/printf
+            while :; do add $p; [ -L $p ] || break; t=$(readlink $p); case $t in /*) p=$t ;; *) p=${p%/*}/$t ;; esac; done
+            for f in $(ldd /usr/bin/printf); do add $f; done
+            for d in $dirs; do mkdir -p /tmp/fp/new/$d && mount --rbind /$d /tmp/fp/new/$d; done
             (cd /tmp/fp/new && pivot_root . old && /usr/bin/printf "forked: %s\n" ok && echo "subshell: done")
             echo "inner: done"
         '
@@ -31355,13 +31368,25 @@ fn run_ptrace_container_runtime_calls_read_as_determinized() {
 /// each, from the kernel (from Detcore's own capability check for UTS), as
 /// Linux gives an unprivileged caller, by every call; and in a user namespace
 /// of the launcher's own each is made. Natively an unprivileged caller makes
-/// only the user namespace.
+/// only the user namespace. The unprivileged launcher's answers need a
+/// launcher the kernel refuses: one that can make a PID namespace natively
+/// (the pinned validation root runs tests as root) skips them by name.
 #[test]
 fn run_no_namespace_clone_and_unshare_agree_on_every_namespace_kind() {
     let _guard = hermit_run_guard();
     let guest = futex_c_guest(&NAMESPACE_KIND_CALLS_GUEST, "namespace_kind_calls")
         .to_str()
         .expect("guest path should be UTF-8");
+    // What the kernel answers this launcher, natively.
+    let native = Command::new(guest)
+        .args(["unshare", "pid"])
+        .output()
+        .expect("run the namespace guest natively");
+    let unprivileged = match stdout(&native).as_str() {
+        "unshare pid: Operation not permitted\n" => true,
+        "unshare pid: ok\n" => false,
+        other => panic!("natively: {other:?}\n{}", stderr(&native)),
+    };
     let kinds = [
         ("user", "CLONE_NEWUSER", true),
         ("mnt", "CLONE_NEWNS", true),
@@ -31427,7 +31452,7 @@ fn run_no_namespace_clone_and_unshare_agree_on_every_namespace_kind() {
                     text.contains(&reason),
                     "{args:?}: no named refusal:\n{text}"
                 );
-            } else {
+            } else if unprivileged {
                 assert_success(&output, &args);
                 assert_eq!(stdout(&output), eperm, "{args:?}:\n{text}");
                 assert!(
@@ -31436,6 +31461,13 @@ fn run_no_namespace_clone_and_unshare_agree_on_every_namespace_kind() {
                 );
             }
         }
+    }
+    if !unprivileged {
+        record_test_skip(
+            "run_no_namespace_clone_and_unshare_agree_on_every_namespace_kind",
+            "this launcher makes a PID namespace natively (unshare pid: ok), so the EPERM an \
+             unprivileged launcher's guest gets cannot be shown; the refused kinds were checked",
+        );
     }
     // In a user namespace of the launcher's own the admitted kinds are made.
     // (A clone with CLONE_NEWUTS while Detcore chooses the task IDs, as it
@@ -31484,11 +31516,14 @@ fn run_no_namespace_clone_and_unshare_agree_on_every_namespace_kind() {
 /// container's user and mount namespaces, must not take a guest mount: the
 /// call keeps the named refusal and never reaches the launcher's mount
 /// table. Under the default fail-closed policy the run stops by name; with
-/// `--allow-unsupported-syscalls` the guest gets EPERM, which mount(8) reports
-/// as permission denied (exit 32). Before, the model took the call, the
-/// kernel's EPERM was then a model divergence that stopped the run even with
-/// the opt-out, and a mount run as root would have changed the host's mount
-/// table. (`--strict` cannot be combined with `--no-namespace`.)
+/// `--allow-unsupported-syscalls` the guest gets EPERM. Before, the model
+/// took the call, the kernel's EPERM was then a model divergence that stopped
+/// the run even with the opt-out, and a mount run as root would have changed
+/// the host's mount table. (`--strict` cannot be combined with
+/// `--no-namespace`.) The guest, tests/c/mount_call.c, makes the mount(2)
+/// itself: mount(8) is not on every host at /usr/bin, and a util-linux built
+/// with the new mount API (the pinned validation root's) makes no mount(2)
+/// at all, but fsopen(2) and fsmount(2).
 #[test]
 fn run_no_namespace_mount_is_refused_by_name_and_changes_nothing() {
     let _guard = hermit_run_guard();
@@ -31501,6 +31536,9 @@ fn run_no_namespace_mount_is_refused_by_name_and_changes_nothing() {
     };
     let before = mounts_on_mnt();
     let reason = r#"mount(source="none", target="/mnt", fstype="tmpfs", flags=0, data=NULL): Hermit does not model this mount operation yet"#;
+    let guest = futex_c_guest(&MOUNT_CALL_GUEST, "mount_call")
+        .to_str()
+        .expect("guest path should be UTF-8");
 
     let args = [
         "--backend=ptrace",
@@ -31508,11 +31546,10 @@ fn run_no_namespace_mount_is_refused_by_name_and_changes_nothing() {
         "--no-namespace",
         "--epoch=2026-01-01T00:00:00Z",
         "--",
-        "/usr/bin/mount",
-        "-t",
-        "tmpfs",
+        guest,
         "none",
         "/mnt",
+        "tmpfs",
     ];
     let output = hermit(&args);
     let text = stderr(&output);
@@ -31531,17 +31568,17 @@ fn run_no_namespace_mount_is_refused_by_name_and_changes_nothing() {
         "--allow-unsupported-syscalls",
         "--epoch=2026-01-01T00:00:00Z",
         "--",
-        "/usr/bin/mount",
-        "-t",
-        "tmpfs",
+        guest,
         "none",
         "/mnt",
+        "tmpfs",
     ];
     let output = hermit(&args);
     let text = stderr(&output);
-    assert_eq!(output.status.code(), Some(32), "{args:?}:\n{text}");
-    assert!(
-        text.contains("mount: /mnt: permission denied."),
+    assert_success(&output, &args);
+    assert_eq!(
+        stdout(&output),
+        "mount: Operation not permitted\n",
         "{args:?}: the guest did not get EPERM:\n{text}"
     );
     assert!(text.contains(reason), "{args:?}: no named refusal:\n{text}");

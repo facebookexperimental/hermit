@@ -331,6 +331,65 @@ pub(crate) fn identity_of(fd_link: &std::path::Path) -> Identity {
     )
 }
 
+/// [`identity`] of the file descriptor `fd` of the calling thread's own
+/// table refers to, read from the descriptor itself (`fstat`, `fstatfs`),
+/// where Detcore runs on the guest's thread (in-guest backends,
+/// [`runs_on_thread`]): no path is looked up and no descriptor is made. The
+/// guest's table is then Detcore's, and a guest at its descriptor limit
+/// leaves it no room: opening `/proc/<tid>/fd/<fd>` to read its file system
+/// ([`crate::host_fs::statfs`]) would fail with `EMFILE`, and a character
+/// device there could not be told from a binderfs node.
+pub(crate) fn identity_of_own_descriptor(fd: RawFd) -> Identity {
+    let fd = u64::try_from(fd).ok();
+    identity(
+        fd.and_then(raw_fstat)
+            .map(|stat| (stat.st_mode, stat.st_rdev)),
+        || fd.and_then(raw_fstatfs_type),
+        || crate::host_fs::read_to_string("/proc/misc").ok(),
+        || binder_devices_parameter(|path| crate::host_fs::read_to_string(path).ok()),
+    )
+}
+
+/// Whether the calling thread is host task `tid`: Detcore runs on the guest
+/// thread itself, as on the in-guest backends, and that thread's descriptor
+/// table is the one the calling code uses.
+pub(crate) fn runs_on_thread(tid: i32) -> bool {
+    // SAFETY: gettid takes no arguments and cannot fail.
+    let own = unsafe { crate::util::raw_syscall(libc::SYS_gettid, [0; 6]) };
+    i64::from(tid) == own
+}
+
+/// The status of the open file descriptor `fd` names, by a raw `fstat`.
+fn raw_fstat(fd: u64) -> Option<libc::stat> {
+    // SAFETY: an all-zero `stat` is a valid value, and the kernel writes at
+    // most its size.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    crate::util::raw_zero_result(unsafe {
+        crate::util::raw_syscall(
+            libc::SYS_fstat,
+            [fd, &mut stat as *mut libc::stat as u64, 0, 0, 0, 0],
+        )
+    })
+    .ok()?;
+    Some(stat)
+}
+
+/// The type of the file system the open file descriptor `fd` names is on
+/// (`statfs::f_type`), by a raw `fstatfs`.
+fn raw_fstatfs_type(fd: u64) -> Option<i64> {
+    // SAFETY: an all-zero `statfs` is a valid value, and the kernel writes at
+    // most its size.
+    let mut file_system: libc::statfs = unsafe { std::mem::zeroed() };
+    crate::util::raw_zero_result(unsafe {
+        crate::util::raw_syscall(
+            libc::SYS_fstatfs,
+            [fd, &mut file_system as *mut libc::statfs as u64, 0, 0, 0, 0],
+        )
+    })
+    .ok()?;
+    Some(file_system.f_type)
+}
+
 /// Why a `--strict` run stops at descriptor `fd`, which the guest got `how`
 /// ("opened", "received through SCM_RIGHTS", …) and whose identity is
 /// `identity`: a binder device, or one Detcore cannot tell is not. `None`
@@ -1533,6 +1592,20 @@ mod tests {
         }
         let closed = identity_of(std::path::Path::new("/proc/self/fd/-1"));
         assert!(matches!(closed, Identity::Unknown(_)), "{closed:?}");
+        // Read from the descriptors themselves, as where Detcore runs on the
+        // guest's thread: the same answers, and a descriptor that is not
+        // open is unknown.
+        for file in &open {
+            let fd = std::os::fd::AsRawFd::as_raw_fd(file);
+            assert_eq!(identity_of_own_descriptor(fd), Identity::NotBinder, "{fd}");
+        }
+        let closed = identity_of_own_descriptor(-1);
+        assert!(matches!(closed, Identity::Unknown(_)), "{closed:?}");
+        // Detcore runs on this thread, and on no other task.
+        // SAFETY: gettid and getppid take no arguments and cannot fail.
+        let (own, parent) = unsafe { (libc::gettid(), libc::getppid()) };
+        assert!(runs_on_thread(own));
+        assert!(!runs_on_thread(parent));
     }
 
     /// The binder driver's parameter is read from the built-in driver's

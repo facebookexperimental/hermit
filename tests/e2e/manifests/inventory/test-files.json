@@ -1676,6 +1676,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/mount_call.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/mount_call.c is owned by hermit-cli/tests/cli.rs: run_no_namespace_mount_is_refused_by_name_and_changes_nothing runs it on the ptrace backend under run --no-namespace, with and without --allow-unsupported-syscalls. It makes one mount(2) of SOURCE on TARGET as FSTYPE with no flags and no data and prints what the call returned, so the test can show the named refusal and, with the opt-out, the guest's EPERM, and that the launcher's mount table is unchanged. mount(8) cannot stand in for it: it is not at /usr/bin on every host, and a util-linux built with the new mount API makes no mount(2) at all. It needs the exact call and output, so it remains a guest fixture rather than a manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/mount_nscd_order.c",
       "runner": "hermit-cli/tests/procfs_determinism.rs and hermit-cli/tests/record_replay.rs",
       "why": "tests/c/mount_nscd_order.c is owned by hermit-cli/tests/procfs_determinism.rs and hermit-cli/tests/record_replay.rs: Those integration suites compile the guest and assert stable mount and nscd ordering across both procfs observation and recording-stream lifecycles."
