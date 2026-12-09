@@ -60,14 +60,23 @@
 //! where the check is wired in, reviewed like any other
 //! exception; growing it is a visible act. `--hit-symbols` prints
 //! the per-symbol counts the allowlist is maintained from.
-//! Symbols are named as a Rust-v0-aware `objdump --demangle`
-//! (binutils 2.36 or later) prints them: an older objdump prints
-//! v0 names (`_R...`) still mangled, so the script demangles those
-//! itself, and an allowlist entry matches the same symbol on every
-//! host. A v0 name it cannot decode stays as objdump printed it,
-//! and the count of such names goes to stderr. AMD
-//! XOP/3DNow! encodings are not classified; no supported
-//! toolchain emits them.
+//! Symbols are named as `objdump --demangle` prints them, so a name
+//! depends on that objdump's binutils version. C++ names are
+//! demangled by objdump alone, and binutils versions differ on some
+//! of them: 2.35.2 leaves some decltype and template-expression names
+//! mangled that 2.37 decodes, and prints some lambda-typed parameter
+//! lists differently. Rust v0 names (`_R...`), which binutils before
+//! 2.36 prints mangled, the script decodes itself. So an allowlist or
+//! residual entry matches the same symbol only under the objdump the
+//! list was made with: name it with `--objdump PATH` (the Buck scan
+//! pins fbcode's binutils 2.37); each run prints that objdump's
+//! version line to stderr, and a `--objdump` path that is not an
+//! executable file is refused by name. A v0 name the script cannot
+//! decode stays as objdump printed it; each such name goes to stderr,
+//! then the count of headers left mangled. An allowlist or residual
+//! entry that is itself a mangled v0 name is refused by name:
+//! ownership cannot be checked on a mangled name. AMD XOP/3DNow!
+//! encodings are not classified; no supported toolchain emits them.
 //!
 //! Scope (owner rulings 6488/6489, 2026-11-15): this check is
 //! NIGHTLY ONLY, never land-blocking. The zero-hit gate binds the
@@ -118,10 +127,10 @@
 //! latter catches core/alloc/std instantiations compiled into
 //! Hermit-owned callers. This is intentionally conservative.
 //!
-//! Usage: `scripts/check-no-v3.rs [--allow-symbol SYMBOL]...
-//! [--allow-symbol-file PATH] [--residual-symbol-file PATH]
-//! [--owned-prefix PREFIX]... [--fail-owned] [--baseline-count N]
-//! [--hit-symbols] BINARY...`
+//! Usage: `scripts/check-no-v3.rs [--objdump PATH]
+//! [--allow-symbol SYMBOL]... [--allow-symbol-file PATH]
+//! [--residual-symbol-file PATH] [--owned-prefix PREFIX]...
+//! [--fail-owned] [--baseline-count N] [--hit-symbols] BINARY...`
 //!
 //! Exit status:
 //! - 0: no binary has an unnamed above-v2 instruction (in a
@@ -143,7 +152,7 @@ const SHOWN: usize = 5;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: scripts/check-no-v3.rs [--allow-symbol SYMBOL]... \
+        "usage: scripts/check-no-v3.rs [--objdump PATH] [--allow-symbol SYMBOL]... \
          [--allow-symbol-file PATH] [--residual-symbol-file PATH] \
          [--owned-prefix PREFIX]... [--fail-owned] [--baseline-count N] \
          [--hit-symbols] BINARY..."
@@ -160,9 +169,17 @@ fn main() -> ExitCode {
     let mut baseline: Option<usize> = None;
     let mut fail_owned = false;
     let mut hit_symbols = false;
+    let mut objdump = String::from("objdump");
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--allow-symbol" {
+        if arg == "--objdump" {
+            match value_arg(&mut args, &arg) {
+                Some(path) => objdump = path,
+                None => return ExitCode::from(2),
+            }
+        } else if let Some(path) = arg.strip_prefix("--objdump=") {
+            objdump = path.to_string();
+        } else if arg == "--allow-symbol" {
             match value_arg(&mut args, &arg) {
                 Some(symbol) => allow.push(symbol),
                 None => return ExitCode::from(2),
@@ -251,6 +268,21 @@ fn main() -> ExitCode {
         eprintln!("check-no-v3: {message}");
         return ExitCode::from(2);
     }
+    if let Err(message) = check_named_entries(&allow, &residual) {
+        eprintln!("check-no-v3: {message}");
+        return ExitCode::from(2);
+    }
+    if let Err(message) = check_objdump(&objdump) {
+        eprintln!("check-no-v3: {message}");
+        return ExitCode::from(2);
+    }
+    match objdump_version(&objdump) {
+        Ok(version) => eprintln!("check-no-v3: objdump {objdump}: {version}"),
+        Err(message) => {
+            eprintln!("check-no-v3: COULD NOT DETERMINE -- {message}");
+            return ExitCode::from(2);
+        }
+    }
     let allow: std::collections::BTreeSet<&str> = allow.iter().map(String::as_str).collect();
     let mut residual_map: std::collections::BTreeMap<&str, usize> = Default::default();
     for (symbol, ceiling) in &residual {
@@ -263,8 +295,11 @@ fn main() -> ExitCode {
     let owned_prefixes: Vec<&str> = owned_prefixes.iter().map(String::as_str).collect();
     let mut status = 0;
     for binary in &binaries {
-        match scan(binary) {
+        match scan(binary, &objdump) {
             Ok(report) => {
+                for name in &report.undecoded_names {
+                    eprintln!("check-no-v3: {binary}: undecoded Rust v0 name: {name}");
+                }
                 if report.undecoded > 0 {
                     eprintln!(
                         "check-no-v3: {binary}: {} Rust v0 symbol names stayed mangled; \
@@ -400,6 +435,63 @@ fn check_fail_owned_baseline(
     }
 }
 
+/// Refuse an allowlist or residual entry that is a mangled Rust v0
+/// name (`_R...`), by name: ownership is classified on demangled
+/// paths, so a mangled entry could name owned code unseen.
+fn check_named_entries(allow: &[String], residual: &[(String, usize)]) -> Result<(), String> {
+    let named = allow
+        .iter()
+        .map(|symbol| ("allowlist", symbol.as_str()))
+        .chain(
+            residual
+                .iter()
+                .map(|(symbol, _)| ("residual", symbol.as_str())),
+        );
+    for (kind, symbol) in named {
+        if symbol.starts_with("_R") {
+            return Err(format!(
+                "{kind} entry `{symbol}` is a mangled Rust v0 name; \
+                 ownership cannot be checked on it"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// An `--objdump` given as a path (it holds a `/`) must be an
+/// executable regular file; it is refused by name otherwise. A bare
+/// name is looked up on PATH when the scan runs.
+fn check_objdump(objdump: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if !objdump.contains('/') {
+        return Ok(());
+    }
+    match std::fs::metadata(objdump) {
+        Ok(meta) if meta.is_file() && meta.permissions().mode() & 0o111 != 0 => Ok(()),
+        _ => Err(format!("--objdump {objdump}: not an executable file")),
+    }
+}
+
+/// The first line of `<objdump> --version`, which names its binutils.
+fn objdump_version(objdump: &str) -> Result<String, String> {
+    let output = Command::new(objdump)
+        .arg("--version")
+        .output()
+        .map_err(|error| format!("objdump {objdump} could not run: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "objdump {objdump} --version exited with {}",
+            output.status
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string())
+}
+
 /// The fail-owned verdict, stating the whole invariant in one
 /// place: no owned hits, no unnamed hits, and no hits past a
 /// per-symbol residual ceiling. (The aggregate baseline is
@@ -510,6 +602,8 @@ struct Report {
     alias: usize,
     /// Rust v0 symbol names left mangled (see `header_symbol`).
     undecoded: usize,
+    /// The distinct names of those headers, printed to stderr.
+    undecoded_names: std::collections::BTreeSet<String>,
 }
 
 /// The hits outside the allowlist, then the allowlisted ones.
@@ -604,8 +698,8 @@ fn is_owned_symbol(symbol: &str, owned_prefixes: &[&str]) -> bool {
     })
 }
 
-fn scan(binary: &str) -> Result<Report, String> {
-    let output = Command::new("objdump")
+fn scan(binary: &str, objdump: &str) -> Result<Report, String> {
+    let output = Command::new(objdump)
         .args(["-d", "--demangle", binary])
         .output()
         .map_err(|error| format!("objdump could not run: {error}"))?;
@@ -628,6 +722,7 @@ fn report_from_disassembly(text: &str) -> Report {
         hits: Vec::new(),
         alias: 0,
         undecoded: 0,
+        undecoded_names: Default::default(),
     };
     for line in text.lines() {
         if let Some(name) = symbol_header(line) {
@@ -635,6 +730,7 @@ fn report_from_disassembly(text: &str) -> Report {
                 Some(symbol) => symbol,
                 None => {
                     report.undecoded += 1;
+                    report.undecoded_names.insert(name.to_string());
                     name.to_string()
                 }
             };
@@ -1867,6 +1963,100 @@ mod tests {
             demangle_v0(&tuple_chain(&silent, 14)),
             None,
             "14 links: more than MAX_DEMANGLE_STEPS parse steps"
+        );
+    }
+
+    /// `--objdump` given as a path must be an executable file; an
+    /// absent one is refused by name. A bare name is left to PATH.
+    #[test]
+    fn objdump_path_must_be_an_executable_file() {
+        assert_eq!(
+            check_objdump("objdump"),
+            Ok(()),
+            "a bare name is left to PATH"
+        );
+        let exe = std::env::current_exe().expect("the test binary has a path");
+        let exe = exe.to_str().expect("the test binary's path is UTF-8");
+        assert_eq!(check_objdump(exe), Ok(()), "an executable file passes");
+        let missing = check_objdump("/nonexistent/check-no-v3/objdump");
+        assert_eq!(
+            missing,
+            Err("--objdump /nonexistent/check-no-v3/objdump: not an executable file".to_string()),
+            "an absent objdump is refused by name"
+        );
+        let dir = std::path::Path::new(exe)
+            .parent()
+            .and_then(|dir| dir.to_str())
+            .expect("the test binary has a UTF-8 directory");
+        assert!(check_objdump(dir).is_err(), "a directory is refused");
+        // A regular file without an execute bit (procfs reports mode 0444).
+        assert_eq!(
+            check_objdump("/proc/self/status"),
+            Err("--objdump /proc/self/status: not an executable file".to_string()),
+            "a non-executable regular file is refused by name"
+        );
+    }
+
+    /// A mangled v0 name cannot be classified for ownership, so an
+    /// allowlist or residual entry naming one is refused by name.
+    #[test]
+    fn mangled_v0_entries_are_refused_by_name() {
+        let residual =
+            parse_residual_text("1 _RNvCs1_6hermit3foo\n").expect("the line itself is well formed");
+        assert_eq!(
+            check_named_entries(&[], &residual),
+            Err(
+                "residual entry `_RNvCs1_6hermit3foo` is a mangled Rust v0 name; \
+                 ownership cannot be checked on it"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            check_named_entries(&["_RNvCs1_6hermit3foo".to_string()], &[]),
+            Err(
+                "allowlist entry `_RNvCs1_6hermit3foo` is a mangled Rust v0 name; \
+                 ownership cannot be checked on it"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            check_named_entries(
+                &[
+                    "core::core_arch::x86::avx2::_mm256_slli_epi64::<42>".to_string(),
+                    "hermit_xinuse_arm".to_string(),
+                ],
+                &[("folly::symbolizer::run".to_string(), 2)],
+            ),
+            Ok(()),
+            "demangled names and C symbols pass"
+        );
+    }
+
+    /// Every header left mangled is still counted, and each distinct
+    /// name is kept once (sorted) for stderr.
+    #[test]
+    fn undecoded_names_are_kept_once_each() {
+        let report = report_from_disassembly(
+            "\
+0000000000401000 <_RNvC>:
+  401000:\tc5 f8 77             \tvzeroupper
+0000000000401010 <_RNvCs1_6hermitu3foo>:
+  401010:\tc3                   \tret
+0000000000401020 <_RNvC>:
+  401020:\tc3                   \tret
+",
+        );
+        assert_eq!(
+            report.undecoded, 3,
+            "each header left mangled counts, as before"
+        );
+        assert_eq!(
+            report
+                .undecoded_names
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["_RNvC", "_RNvCs1_6hermitu3foo"]
         );
     }
 }
