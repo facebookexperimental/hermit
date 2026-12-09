@@ -2103,11 +2103,17 @@ pub struct RunOpts {
     #[clap(long)]
     no_deterministic_io: bool,
 
-    /// Pin all guest threads to one or more cores, so that they do not migrate
-    /// during execution. This is off by default, but it is implied by setting
-    /// `max_timeslice` which requires stable RCB counters, unless
-    /// `--no-pin-threads`. RCB counters are not maintained consistently when
-    /// Linux migrates a thread between cores.
+    /// Pin the tracer and all guest threads to one CPU, so that they do not
+    /// migrate during execution. A run with a timeslice and sequentialized
+    /// threads is pinned without this flag, and the default `--max-timeslice`
+    /// is a timeslice, so runs are pinned by default wherever the timeslice's
+    /// performance counters are available; `--no-pin-threads` turns that off.
+    /// Exact retired-branch counts do not need pinning on a CPU whose cores
+    /// all have the same PMU: Linux saves a thread's count, and its distance
+    /// to an armed overflow, at every context switch and reloads them on
+    /// whichever CPU runs the thread next, so a migration loses nothing. On a
+    /// CPU whose core types have different PMUs (such as Intel P and E cores),
+    /// a counter counts only on the cores of the PMU it was opened for.
     #[clap(long)]
     pin_threads: bool,
 
@@ -16659,9 +16665,11 @@ impl RunOpts {
             config.chaos_timeslice = Some(drawn);
         }
 
-        // Deterministic RCB counts requires thread pinning.  But this only matters if
-        // we're expecting full determinstic execution (sequentialize_threads).
-        // `--no-pin-threads` opts out, to measure whether that holds.
+        // A timesliced run with sequentialized threads is pinned by default.
+        // Linux keeps retired-branch counts exact across migrations on a CPU
+        // whose cores share one PMU type (see `pin_threads`), so pinning is
+        // not what keeps them exact there. `--no-pin-threads` opts out, to
+        // measure whether such a run stays deterministic unpinned.
         if config.max_timeslice.is_some() && config.sequentialize_threads && !self.no_pin_threads {
             self.pin_threads = true;
         }
