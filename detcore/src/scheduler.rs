@@ -24202,6 +24202,9 @@ impl Scheduler {
         preemptions_to: Option<&PathBuf>,
         end: RunEnd,
     ) -> anyhow::Result<(RunSummary, Option<String>)> {
+        if end == RunEnd::Finished && self.cfg.parallel_owned_files() {
+            self.finish_parallel_owned().map_err(anyhow::Error::msg)?;
+        }
         if end == RunEnd::Finished
             && let Some(replayer) = &self.boundary_replayer
         {

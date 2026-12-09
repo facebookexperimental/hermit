@@ -31,6 +31,10 @@ use tracing::metadata::LevelFilter;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::util::SubscriberInitExt;
 
+#[path = "parallel_info_tracing.rs"]
+mod parallel_info;
+pub(crate) use parallel_info::init_owned_file_tracing;
+
 const DEFAULT_TRACE_LEVEL: LevelFilter = LevelFilter::WARN;
 
 /// Environment override for [`DEFAULT_LOG_MAX_BYTES`]; `0` disables the bound.

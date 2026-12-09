@@ -50,6 +50,8 @@ pub enum ExperimentalParallelPolicy {
     Precise,
     /// Retained physical polls, logical checkpoints and ordered causal clocks.
     LogicalFrontiers,
+    /// Logical frontiers plus exclusive fresh-file writes and ordered INFO groups.
+    LogicalOwnedFiles,
 }
 
 const fn default_backend_capabilities() -> BackendCapabilities {
@@ -2342,6 +2344,11 @@ impl Config {
                  remove --chaos, --passthru-opt and --untrap-passthrough-syscalls",
             );
         }
+        if self.parallel_owned_files() && self.observes_schedevents() {
+            return Some(
+                "parallel-owned-file-schedule-observer-unsupported: independent file events do not yet publish shared scheduler observations",
+            );
+        }
         if self.logical_parallel_frontiers() && self.experimental_parallel_spawn_burst {
             return Some(
                 "parallel-frontier-spawn-burst-unsupported: remove --experimental-parallel-spawn-burst; retained polls need logical activation of held children",
@@ -2370,7 +2377,17 @@ impl Config {
     /// Whether physical compute polls use the new causal-clock policy.
     pub fn logical_parallel_frontiers(&self) -> bool {
         self.experimental_parallel_processes != 0
-            && self.experimental_parallel_policy == ExperimentalParallelPolicy::LogicalFrontiers
+            && matches!(
+                self.experimental_parallel_policy,
+                ExperimentalParallelPolicy::LogicalFrontiers
+                    | ExperimentalParallelPolicy::LogicalOwnedFiles
+            )
+    }
+
+    /// Whether fresh owner-only regular-file writes may retain local execution.
+    pub fn parallel_owned_files(&self) -> bool {
+        self.experimental_parallel_processes != 0
+            && self.experimental_parallel_policy == ExperimentalParallelPolicy::LogicalOwnedFiles
     }
 
     /// Check invariants that must hold at every execution boundary without mutating the config.

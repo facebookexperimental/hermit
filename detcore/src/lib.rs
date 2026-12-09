@@ -82,7 +82,12 @@ pub mod netlink_audit;
 pub mod netlink_route;
 pub mod nonwaiting_write;
 mod page;
+mod parallel_files;
+mod parallel_owned;
 mod parallel_profile;
+
+#[doc(hidden)]
+pub mod parallel_info;
 mod pidfd_self;
 #[cfg(test)]
 mod pidfd_self_tests;
@@ -6456,6 +6461,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     detpid: None, // Initialized later.
                     thread_start_entered: false,
                     parallel_compute_wave: None,
+                    parallel_local_write: None,
+                    parallel_owned_descriptors: Default::default(),
+                    parallel_owned_file_owner: None,
                     vfork_origin: if clone_flags.contains(CloneFlags::CLONE_VFORK) {
                         pts.1.pending_vfork.as_ref().map(|pending| pending.op)
                     } else {
@@ -7343,6 +7351,14 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         call: Syscall,
     ) -> Result<i64, Error> {
         if self.cfg.logical_parallel_frontiers() {
+            if self.cfg.parallel_owned_files()
+                && let Some(local) = guest.thread_state_mut().parallel_local_write.as_mut()
+                && !local.handling
+            {
+                local.handling = true;
+                let capture = local.capture.clone();
+                return Box::pin(capture.scope(self.handle_syscall_event(guest, call))).await;
+            }
             Box::pin(parallel_profile::syscall(guest, &call)).await?;
         }
         // Before anything this callback changes: the slice ends a lone thread
@@ -9556,6 +9572,31 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 .lock()
                 .expect("live tasks mutex poisoned")
                 .exit_reported(dettid);
+        }
+        if self.cfg.parallel_owned_files()
+            && let Some(owner) = thread_state.parallel_owned_file_owner
+        {
+            if thread_state.parallel_local_write.is_some() {
+                return Err(anyhow::anyhow!("logical-owned-file-exit-with-unsettled-write").into());
+            }
+            let response = global_state
+                .send_rpc((
+                    thread_state.thread_logical_time.clone(),
+                    thread_state.mm_id,
+                    tool_global::GlobalRequest::OwnedFile(parallel_owned::Request::Exit(owner)),
+                ))
+                .await;
+            match response {
+                (
+                    None,
+                    tool_global::GlobalResponse::OwnedFile(Ok(parallel_owned::Response::Done)),
+                ) => {}
+                other => {
+                    return Err(
+                        anyhow::anyhow!("logical-owned-file-exit-refused: {other:?}").into(),
+                    );
+                }
+            }
         }
         thread_state.delivery_counters.log(dettid);
         // Its kept /proc status file reads only ESRCH from now on.

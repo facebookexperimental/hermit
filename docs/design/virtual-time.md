@@ -484,6 +484,34 @@ or a retained-poll backend test alone do not establish this runtime capability.
 
 #### Initial implementation profile and changed assumptions
 
+The additional experimental policy `logical-owned-files` uses the same compute
+controller but admits one-byte native writes under retained, exclusive file
+leases. It is restricted to single-threaded, childless writers that themselves
+created a regular file with `O_CREAT|O_EXCL|O_WRONLY`. The actual successful open,
+fresh fstat, descriptor incarnation, file table, open-file description and
+device/inode identity establish each lease. Other observers and alias-producing
+operations refuse before their effects while leases remain outstanding.
+Creation, close, exit and successful parent join remain ordered. This is a
+prototype for independent files, not general filesystem concurrency.
+
+An admitted write settles only its owner's continuous progress and operation
+cost. It does not join the peer's clock or publish a global floor. Native custody
+lasts through the actual stopped Ready callback; issuing or returning from an
+RPC alone does not release it. Reverie authenticates the stopped syscall entry
+and operands again after the Arrived callback, before dispatch. Unsupported
+injection, signals or a short/failed write refuse; there is no retry policy.
+
+INFO from each local handler is retained as complete formatted records and
+published in deterministic operation-group order at subsequent ordered effect
+cuts. This preserves payloads and spans, but is **not** the proposed per-line
+streaming normalizer: lines within groups cannot interleave. Memory is bounded;
+missing completion, capacity exhaustion, formatter/writer errors and unpublished
+records at terminal retirement refuse the run. Final clock/summary publication
+also checks the selected sink. The policy does not weaken strict verification.
+`tests/c/parallel_owned_file_writes.c` exercises two fresh files, one-byte writes,
+parent joins, full-byte reads and repeated clocks; runtime qualification is
+separate from compiling this experimental policy.
+
 The opt-in `--experimental-parallel-policy=logical-frontiers` implementation
 uses the existing process-parallelism controller and leaves `precise` as the
 default policy. It is still under validation. The first strict raw-static

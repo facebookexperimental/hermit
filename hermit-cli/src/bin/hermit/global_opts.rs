@@ -392,6 +392,64 @@ impl GlobalOpts {
         guard
     }
 
+    /// A single exact-byte emitter cannot represent separately filtered ring
+    /// and public destinations. Refuse that combination in this initial profile.
+    pub(crate) fn require_owned_file_tracing(&self, backend: Backend) -> Result<(), Error> {
+        anyhow::ensure!(
+            backend == Backend::Ptrace,
+            "parallel-info-backend-unsupported"
+        );
+        anyhow::ensure!(
+            self.log_ring.is_none() && self.log_ring_handle.is_none(),
+            "parallel-info-log-ring-unsupported"
+        );
+        Ok(())
+    }
+
+    /// Opt-in counterpart of the unchanged ordinary constructor. Called only
+    /// in the execution child selected by Config::parallel_owned_files().
+    pub(crate) fn init_owned_file_tracing(&self, backend: Backend) -> Result<TracingGuard, Error> {
+        use std::io::IsTerminal;
+
+        self.require_owned_file_tracing(backend)?;
+        let guard = if let Some(handle) = &self.log_file_handle {
+            let file = handle
+                .try_clone()
+                .context("cannot duplicate the host log file descriptor")?;
+            let limit = self.file_log_limit().map_err(Error::msg)?;
+            super::tracing::init_owned_file_tracing(
+                self.log,
+                CappedWriter::file(file, limit, self.log_budget()),
+                backend,
+                false,
+            )?
+        } else if let Some(path) = &self.log_file {
+            let file = File::create(path).context("cannot open owned-file run log")?;
+            let limit = self.file_log_limit().map_err(Error::msg)?;
+            super::tracing::init_owned_file_tracing(
+                self.log,
+                CappedWriter::file(file, limit, self.log_budget()),
+                backend,
+                false,
+            )?
+        } else {
+            super::tracing::init_owned_file_tracing(
+                self.log,
+                CappedWriter::stderr(self.log_budget()),
+                backend,
+                std::io::stderr().is_terminal(),
+            )?
+        };
+        if let Some(host) = crate::app::host_seccomp::unverified() {
+            ::tracing::info!(
+                target: "hermit::host_seccomp",
+                "unverified host seccomp filter: {} (admitted by --unsafe-ignore-host-seccomp)",
+                host.describe()
+            );
+        }
+        Ok(guard)
+    }
+
     fn install_tracing_for_backend(&self, backend: Backend) -> Option<TracingGuard> {
         if let (Some(ring_file), Some(capacity)) = (&self.log_ring_handle, self.log_ring) {
             let ring = super::log_ring::LogRing::create(ring_file, capacity)

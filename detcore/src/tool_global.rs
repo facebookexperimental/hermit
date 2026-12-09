@@ -14,7 +14,12 @@ mod exec_identity;
 pub mod initial_mm_probe;
 pub(crate) mod mapping_capture;
 pub mod native_exec;
+mod owned_file;
 mod parked;
+pub(crate) use owned_file::owned_file_close;
+pub(crate) use owned_file::owned_file_mint;
+pub(crate) use owned_file::owned_file_status;
+pub(crate) use owned_file::owned_file_write;
 pub(crate) mod replay_departure;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -2671,6 +2676,8 @@ impl GlobalState {
             warn!("{}", warning);
         }
         let watch_summary = self.watch_summary.take();
+        let owned_files = self.cfg.parallel_owned_files();
+        let mut owned_summary_json = None;
         let summary_result = self
             .finalize_run_summary()
             .and_then(|(mut summary, description)| {
@@ -2685,7 +2692,13 @@ impl GlobalState {
                 // output both succeeded. Output errors retain their ordinary class.
                 if let Some(path) = print_summary_to_json_file {
                     let json = serde_json::to_string_pretty(&summary)?;
-                    fs::write(path, json + "\n")?;
+                    if owned_files {
+                        // Final clocks and summary INFO must reach the selected
+                        // sink before this mode publishes successful metadata.
+                        owned_summary_json = Some((path, json + "\n"));
+                    } else {
+                        fs::write(path, json + "\n")?;
+                    }
                 }
                 Ok((summary, description))
             });
@@ -2752,7 +2765,19 @@ impl GlobalState {
             }
             std::process::exit(detcore_model::HERMIT_POLICY_REFUSAL_EXIT);
         }
-        departure.map_or(Ok(()), |refusal| Err(refusal.into()))
+        let completion = departure.map_or(Ok(()), |refusal| Err(refusal.into()));
+        if owned_files {
+            crate::combine_finalization(
+                completion,
+                crate::parallel_info::check_sink().map_err(anyhow::Error::from),
+            )?;
+            if let Some((path, json)) = owned_summary_json {
+                fs::write(path, json)?;
+            }
+            Ok(())
+        } else {
+            completion
+        }
     }
 
     #[cfg(test)]
@@ -3599,6 +3624,64 @@ impl GlobalTool for GlobalState {
         // closes physical compute only; normal prehooks account exact progress
         // once the complete cohort has stopped and effect order is established.
         let gr = match gr {
+            (_, mm, GlobalRequest::OwnedFile(crate::parallel_owned::Request::Ready(ready))) => {
+                let wait = {
+                    let mut sched = self.sched.lock().unwrap();
+                    let tid = DetTid::from_raw(from.as_raw());
+                    if !self.cfg.parallel_owned_files()
+                        || sched.backend_failed()
+                        || !sched.rpc_incarnation_matches(tid, mm)
+                    {
+                        Err("logical-owned-file-ready-stale-incarnation".to_owned())
+                    } else {
+                        sched
+                            .parallel_runtime
+                            .as_mut()
+                            .ok_or_else(|| "logical-owned-file-controller-unavailable".to_owned())
+                            .and_then(|runtime| runtime.logical_local_ready(tid, mm, ready))
+                    }
+                };
+                let result = match wait {
+                    Ok(wait) => wait.get().await,
+                    Err(error) => Err(error),
+                };
+                return (None, GlobalResponse::LogicalCompute(result));
+            }
+            (local_time, mm, GlobalRequest::OwnedFile(request)) => {
+                let mtime = match &request {
+                    crate::parallel_owned::Request::Complete { binding, .. } => {
+                        Some((binding.inode, local_time.checked_as_nanos()))
+                    }
+                    _ => None,
+                };
+                let mut sched = self.sched.lock().unwrap();
+                let tid = DetTid::from_raw(from.as_raw());
+                let result = if !self.cfg.parallel_owned_files()
+                    || sched.backend_failed()
+                    || !sched.rpc_incarnation_matches(tid, mm)
+                {
+                    Err("logical-owned-file-stale-incarnation".to_owned())
+                } else {
+                    sched.owned_file_request(tid, mm, request)
+                };
+                if result.is_ok()
+                    && let Some((inode, time)) = mtime
+                {
+                    let Some(time) = time else {
+                        return (
+                            None,
+                            GlobalResponse::OwnedFile(Err(
+                                "logical-owned-file-clock-exhausted".into()
+                            )),
+                        );
+                    };
+                    // The exclusive file lease prevents observers until join.
+                    // Updating its version does not join another task's clock.
+                    self.set_inode_mtime(inode, time);
+                }
+                return (None, GlobalResponse::OwnedFile(result));
+            }
+
             (
                 _,
                 mm,
@@ -4955,6 +5038,7 @@ impl GlobalState {
             | GlobalRequest::LogicalComputeProgress { .. }
             | GlobalRequest::LogicalComputeArrived { .. }
             | GlobalRequest::LogicalEffectCheck
+            | GlobalRequest::OwnedFile(_)
             | GlobalRequest::LogicalDiscardChildSignal { .. }
             | GlobalRequest::LogicalDiscardChildSignalTransport { .. } => {
                 unreachable!("compute controls handled before ordinary publication")
@@ -6338,7 +6422,15 @@ impl GlobalState {
                 {
                     sched.work_span_note_reap(dtid, cpu, parent, child);
                 }
-                sched.consume_child_wait(parent, child)
+                let consumed = sched.consume_child_wait(parent, child);
+                if consumed
+                    && self.cfg.parallel_owned_files()
+                    && let Some(runtime) = sched.parallel_runtime.as_mut()
+                    && let Err(error) = runtime.owned_files.join(parent, child)
+                {
+                    crate::scheduler::exit_on_scheduler_refusal(&error.to_string());
+                }
+                consumed
             }),
             GlobalRequest::ProcessGroup(process) => R::ProcessGroup(
                 self.lock_rpc_scheduler(false)
@@ -10307,6 +10399,8 @@ pub enum GlobalRequest {
         /// Authentic kernel child exit status.
         status: i32,
     },
+    /// Clock-neutral ownership and native-completion protocol for the explicit file profile.
+    OwnedFile(crate::parallel_owned::Request),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10774,6 +10868,8 @@ pub enum GlobalResponse {
     LogicalEffectCheck(Result<bool, String>),
     /// An authenticated discarded child notification, without another turn.
     LogicalDiscardChildSignal(Result<(), String>),
+    /// Authenticated file authority; does not publish the shared clock.
+    OwnedFile(Result<crate::parallel_owned::Response, String>),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -12662,6 +12758,10 @@ where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
 {
+    if guest.config().parallel_owned_files() && guest.thread_state().parallel_local_write.is_some()
+    {
+        return owned_file::owned_file_ready(guest).await.map(|_| ());
+    }
     if guest.thread_state().parallel_compute_wave.is_some() {
         return Err(anyhow::anyhow!("parallel-compute-ready-before-arrival").into());
     }
@@ -12713,6 +12813,11 @@ where
     if guest.config().logical_parallel_frontiers() {
         let endpoint =
             endpoint.ok_or_else(|| anyhow::anyhow!("logical-arrived-missing-stopped-endpoint"))?;
+        if guest.config().parallel_owned_files()
+            && owned_file::owned_file_begin(guest, wave, endpoint).await?
+        {
+            return Ok(());
+        }
         return logical_compute_arrived(guest, wave, endpoint).await;
     }
     let backend_clock = guest.read_clock().map_err(anyhow::Error::new)?;

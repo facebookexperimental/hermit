@@ -14918,7 +14918,17 @@ impl RunOpts {
         // as tracing events, and its counter is shared across the verify runs,
         // so the cap is a total for the invocation.
         let log = verification_log(log_file, limit, global.log_budget());
-        let guard = init_sync_file_tracing(Some(level), log.clone(), self.runtime_backend());
+        let guard = if self.det_opts.det_config.parallel_owned_files() {
+            global.require_owned_file_tracing(self.runtime_backend())?;
+            super::tracing::init_owned_file_tracing(
+                Some(level),
+                log.clone(),
+                self.runtime_backend(),
+                false,
+            )?
+        } else {
+            init_sync_file_tracing(Some(level), log.clone(), self.runtime_backend())
+        };
         Ok((log, guard))
     }
 
@@ -22531,7 +22541,11 @@ impl RunOpts {
         capture_output: bool,
         identity_sources: Option<&IdentityGuard>,
     ) -> Result<(ExitStatus, Option<Output>, Option<detcore::TerminalOutcome>), Error> {
-        let _guard = global.init_tracing_for_backend(self.runtime_backend());
+        let _guard = if self.det_opts.det_config.parallel_owned_files() {
+            Some(global.init_owned_file_tracing(self.runtime_backend())?)
+        } else {
+            global.init_tracing_for_backend(self.runtime_backend())
+        };
         self.log_auto_resolution();
         hermit::proc_mount::warn_if_readonly_proc();
         // Inside the container: its mounts, the overlays among them, are in
@@ -22558,16 +22572,26 @@ impl RunOpts {
         // line; a caller that captures the output (analyze) keeps the output,
         // whose status is the outcome's, with the outcome that says the guest
         // did not exit with it.
+        let owned = self.det_opts.det_config.parallel_owned_files();
         if capture_output {
-            hermit::SchedulerEndedRun::output_of(hermit::run_with_output_backend_timeout(
+            let result = hermit::run_with_output_backend_timeout(
                 command,
                 config,
                 self.summary,
                 &summary_json,
                 backend,
                 timeout,
-            ))
-            .map(|(out, outcome)| (out.status, Some(out), outcome))
+            );
+            let result = if owned {
+                detcore::combine_finalization(
+                    result,
+                    detcore::parallel_info::check_sink().map_err(Error::from),
+                )
+            } else {
+                result
+            };
+            hermit::SchedulerEndedRun::output_of(result)
+                .map(|(out, outcome)| (out.status, Some(out), outcome))
         } else {
             // Read before the configuration moves into the run.
             let claims_determinism = config.sequentialize_threads;
@@ -22579,8 +22603,16 @@ impl RunOpts {
                 backend,
                 timeout,
             );
-            apply_determinism_loss_contract(claims_determinism, result)
-                .map(|status| (status, None, None))
+            let result = apply_determinism_loss_contract(claims_determinism, result);
+            let result = if owned {
+                detcore::combine_finalization(
+                    result,
+                    detcore::parallel_info::check_sink().map_err(Error::from),
+                )
+            } else {
+                result
+            };
+            result.map(|status| (status, None, None))
         }
     }
 
@@ -22701,6 +22733,18 @@ impl RunOpts {
         // A run that ended with a terminal outcome carries its output in
         // `hermit::SchedulerEndedRun`; one that also overshot its skid stays that
         // refusal.
+        let owned = self.det_opts.det_config.parallel_owned_files();
+        let result = if owned {
+            // Health is checked after the last writer flush, including failure
+            // paths; an execution error remains the primary error.
+            let _ = log.clone().flush();
+            detcore::combine_finalization(
+                result,
+                detcore::parallel_info::check_sink().map_err(Error::from),
+            )
+        } else {
+            result
+        };
         let (output, skid_overshoots, terminal_outcome) =
             match hermit::SchedulerEndedRun::split(result)? {
                 Ok((output, skid_overshoots)) => (output, skid_overshoots, None),
@@ -22709,8 +22753,10 @@ impl RunOpts {
                     (ended.into_output()?, 0, Some(outcome))
                 }
             };
-        // A flush error counts too.
-        let _ = log.clone().flush();
+        if !owned {
+            // Keep the ordinary successful-run flush and its failure latch.
+            let _ = log.clone().flush();
+        }
         let latches = RunLatches {
             determinism_loss: detcore::detlog::determinism_loss(),
             log_sink_failure: log.failure(),

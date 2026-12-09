@@ -8354,6 +8354,11 @@ impl<T: RecordOrReplay> Detcore<T> {
         // and the flags decide most opens at once, and it boxes the lookup an
         // `O_CREAT` open without `O_EXCL` needs.
         let creates = self.open_creates(guest, call).await;
+        // Authority for owned-file minting comes only from this exact original
+        // call's successful native result. Other arms below can manufacture or
+        // replace descriptors. Bind the physical object immediately, before
+        // any of the normal success arm's classification/replacement helpers.
+        let mut owned_original_create = None;
         let res: Result<i64, Error> = match fifo {
             Some((fifo, fifo_path)) => {
                 self.open_fifo_once_a_guest_holds_its_peer(guest, call, fifo, &fifo_path)
@@ -8376,6 +8381,26 @@ impl<T: RecordOrReplay> Detcore<T> {
                         property_unknown = Some(name);
                     }
                     let first = self.record_or_replay(guest, Syscall::Openat(call)).await;
+                    if self.cfg.parallel_owned_files()
+                        && !self.cfg.recordreplay_modes
+                        && crate::parallel_files::fresh_create_flags(call.flags().bits())
+                        && let Ok(fd) = first.as_ref()
+                    {
+                        let stat = self
+                            .inject_fstat(guest, *fd as RawFd)
+                            .await
+                            .map_err(|_| crate::parallel_files::OwnedFileError::StatUnavailable)?;
+                        if stat.st_mode & libc::S_IFMT != libc::S_IFREG
+                            || stat.st_nlink != 1
+                            || stat.st_size != 0
+                        {
+                            return Err(
+                                crate::parallel_files::OwnedFileError::NotFreshRegular.into()
+                            );
+                        }
+                        owned_original_create =
+                            Some((*fd, RawInode::new(stat.st_dev, stat.st_ino)));
+                    }
                     match first {
                         Err(Errno::EROFS) => match timer_slack_witness_open(&observed_path, call) {
                             Some(witness) => self
@@ -9521,6 +9546,23 @@ impl<T: RecordOrReplay> Detcore<T> {
                 })?;
                 // The install noted the open before its path was set.
                 guest.thread_state().note_opened_path(fd);
+                if self.cfg.parallel_owned_files()
+                    && crate::parallel_files::fresh_create_flags(call.flags().bits())
+                {
+                    let Some((original_fd, original_inode)) = owned_original_create else {
+                        return Err(Error::Tool(anyhow::anyhow!(
+                            "logical-owned-file-create-not-original"
+                        )));
+                    };
+                    let proof =
+                        crate::parallel_files::capture_created_file(self, guest, call, fd).await?;
+                    if original_fd != i64::from(fd) || original_inode != proof.binding().inode {
+                        return Err(Error::Tool(anyhow::anyhow!(
+                            "logical-owned-file-create-object-replaced"
+                        )));
+                    }
+                    crate::tool_global::owned_file_mint(guest, proof).await?;
+                }
                 resource_release_all(guest).await;
                 Ok(fd as i64)
             }
@@ -9566,7 +9608,29 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         let channel_end = self.pipe_channel_end(guest, fd);
         let lock_tracked = self.lock_tracked_descriptions(guest, fd..=fd);
+        let owned = self
+            .cfg
+            .parallel_owned_files()
+            .then(|| {
+                guest
+                    .thread_state()
+                    .parallel_owned_descriptors
+                    .get(&fd)
+                    .copied()
+            })
+            .flatten();
         let res = self.record_or_replay(guest, call).await;
+        if let Some(binding) = owned {
+            if !matches!(res, Ok(0)) {
+                // Linux can release an fd even when close returns an error.
+                // Refuse this profile rather than continue with uncertain
+                // ownership or publish the file before its parent's join.
+                return Err(Error::Tool(anyhow::anyhow!(
+                    "logical-owned-file-close-failed: {res:?}"
+                )));
+            }
+            crate::tool_global::owned_file_close(guest, binding).await?;
+        }
         let fd_was_released = !matches!(res, Err(Errno::EBADF) | Err(Errno::ERESTARTSYS));
         if fd_was_released {
             if let Some(open_file_id) = guest.thread_state_mut().remove_fd(fd) {
@@ -13589,6 +13653,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         mut call: syscalls::Write,
     ) -> Result<i64, Error> {
+        if guest.thread_state().parallel_local_write.is_some() {
+            // The ordinary syscall entry/result/buffer hooks surround this
+            // handler. Only an authenticated local grant selects this route;
+            // it rechecks the actual call and native completion, and replaces
+            // the global touch/resource join with its own continuous clock.
+            return crate::tool_global::owned_file_write(guest, call).await;
+        }
         // D41 (A5 step 3c.1c), at the handler's entry: a write can be a
         // kernel-run call (execute_nonblockable_fd_syscall's blocking branch
         // files it), and its virtual mtime bump below (touch_file) is a

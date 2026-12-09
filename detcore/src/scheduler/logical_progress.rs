@@ -21,6 +21,9 @@ use super::DetTime;
 use super::Ivar;
 use super::LogicalTime;
 use super::MmId;
+use crate::parallel_info::CanonicalJournal;
+use crate::parallel_info::InfoKey;
+use crate::parallel_info::PendingInfo;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogicalReady {
@@ -80,6 +83,41 @@ pub struct LogicalEffectGrant {
     pub join_floor: LogicalTime,
     pub settlement: LogicalSettlement,
 }
+
+/// A syscall entry admitted by the real exclusive file lease registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(missing_docs)]
+pub struct LogicalLocalGrant {
+    pub region: u64,
+    pub boundary: u64,
+    pub sequence: u64,
+    pub settlement: LogicalSettlement,
+}
+
+/// Exact stopped post-handler history, before any guest continuation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(missing_docs)]
+pub struct LogicalLocalReady {
+    pub region: u64,
+    pub boundary: u64,
+    pub sequence: u64,
+    pub time: DetTime,
+    pub accounted: u64,
+    pub actual: u64,
+    pub records: Vec<Vec<u8>>,
+}
+impl PartialEq for LogicalLocalReady {
+    fn eq(&self, other: &Self) -> bool {
+        self.region == other.region
+            && self.boundary == other.boundary
+            && self.sequence == other.sequence
+            && self.time.same_history(&other.time)
+            && self.accounted == other.accounted
+            && self.actual == other.actual
+            && self.records == other.records
+    }
+}
+impl Eq for LogicalLocalReady {}
 
 type ComputeReply = Ivar<Result<LogicalComputeGrant, String>>;
 type EffectReply = Ivar<Result<LogicalEffectGrant, String>>;
@@ -212,8 +250,16 @@ impl Phase {
 #[derive(Debug)]
 enum Stage {
     Ready(ComputeReply),
-    Waiting { reply: ComputeReply, ready: bool },
+    Waiting {
+        reply: ComputeReply,
+        ready: bool,
+    },
     Computing,
+    LocalEffect {
+        boundary: u64,
+        sequence: u64,
+        info: InfoKey,
+    },
     PollHeld(ComputeReply),
     Arrived(EffectReply),
     Effect,
@@ -235,6 +281,8 @@ struct Owner {
     pending_stats: TimesliceStats,
     pending_charge: u64,
     next_effect: u64,
+    last_local_boundary: u64,
+    next_info: u64,
     stage: Stage,
 }
 
@@ -321,6 +369,7 @@ impl Owner {
         cut: u64,
         charge: u64,
         round: u64,
+        mut journal: Option<&mut CanonicalJournal>,
     ) -> Result<(), String> {
         if cut < self.visible_counter {
             return Err("logical-frontier-visible-prefix-regressed".into());
@@ -348,15 +397,31 @@ impl Owner {
                 .ok_or("logical-checkpoint-charge-exhausted")?;
             self.phase.last_end = at;
             self.phase.settled = sequence;
-            tracing::info!(
-                "[logical-checkpoint] round={} dtid={} sequence={} rcbs={} absolute_ns={} scheduler_charge_ns={}",
-                round,
-                tid,
-                sequence,
-                boundary,
-                at.as_nanos(),
-                charge
-            );
+            if let Some(journal) = journal.as_deref_mut() {
+                let key = (at.as_nanos(), tid.as_raw(), self.next_info);
+                self.next_info = self
+                    .next_info
+                    .checked_add(1)
+                    .ok_or("parallel-info-sequence-exhausted")?;
+                let capture = PendingInfo::new().map_err(|e| e.to_string())?;
+                capture.during(|| tracing::info!(
+                    "[logical-checkpoint] dtid={} sequence={} rcbs={} absolute_ns={} scheduler_charge_ns={}",
+                    tid, sequence, boundary, at.as_nanos(), charge
+                ));
+                let records = capture.seal().map_err(|e| e.to_string())?;
+                capture.check_sealed().map_err(|e| e.to_string())?;
+                journal.completed(key, records)?;
+            } else {
+                tracing::info!(
+                    "[logical-checkpoint] round={} dtid={} sequence={} rcbs={} absolute_ns={} scheduler_charge_ns={}",
+                    round,
+                    tid,
+                    sequence,
+                    boundary,
+                    at.as_nanos(),
+                    charge
+                );
+            }
         }
         Ok(())
     }
@@ -378,6 +443,7 @@ pub(super) enum Step {
 #[derive(Debug)]
 pub(super) struct LogicalProgress {
     width: usize,
+    owned_files: bool,
     quantum_ns: u64,
     checkpoint_charge: u64,
     owners: BTreeMap<DetTid, Owner>,
@@ -385,6 +451,7 @@ pub(super) struct LogicalProgress {
     round_sequence: u64,
     round: Option<Round>,
     effect_owner: Option<DetTid>,
+    journal: CanonicalJournal,
 }
 
 impl LogicalProgress {
@@ -396,6 +463,7 @@ impl LogicalProgress {
     pub(super) fn new(cfg: &Config) -> Self {
         Self {
             width: usize::from(cfg.experimental_parallel_processes).max(1),
+            owned_files: cfg.parallel_owned_files(),
             quantum_ns: cfg
                 .max_timeslice
                 .expect("logical policy requires a quantum")
@@ -408,6 +476,7 @@ impl LogicalProgress {
             round_sequence: 0,
             round: None,
             effect_owner: None,
+            journal: CanonicalJournal::default(),
         }
     }
 
@@ -420,7 +489,7 @@ impl LogicalProgress {
                 Stage::Arrived(reply) => {
                     reply.try_put(Err(reason.to_owned()));
                 }
-                Stage::Computing | Stage::Effect | Stage::Parked => {}
+                Stage::Computing | Stage::LocalEffect { .. } | Stage::Effect | Stage::Parked => {}
             }
         }
     }
@@ -477,6 +546,8 @@ impl LogicalProgress {
             .region_sequence
             .checked_add(1)
             .ok_or("logical-region-sequence-exhausted")?;
+        let last_local_boundary = previous.map_or(0, |owner| owner.last_local_boundary);
+        let mut next_info = previous.map_or(0, |owner| owner.next_info);
         let (phase, next_effect, origin_checkpoints, pending_stats, pending_charge) =
             match self.owners.remove(&tid) {
                 Some(mut previous) => {
@@ -501,7 +572,9 @@ impl LogicalProgress {
                         input.accounted_counter,
                         self.checkpoint_charge,
                         self.round_sequence,
+                        self.owned_files.then_some(&mut self.journal),
                     )?;
+                    next_info = previous.next_info;
                     (
                         previous.phase,
                         previous.next_effect,
@@ -535,6 +608,8 @@ impl LogicalProgress {
                 pending_stats,
                 pending_charge,
                 next_effect,
+                last_local_boundary,
+                next_info,
                 stage: Stage::Ready(reply.clone()),
             },
         );
@@ -591,6 +666,125 @@ impl LogicalProgress {
         Ok(reply)
     }
 
+    /// The lease registry must authorize the exact original syscall before
+    /// calling this transition. Physical execution custody remains live until
+    /// local_ready receives the actual post-handler stop.
+    pub(super) fn local_arrived(
+        &mut self,
+        tid: DetTid,
+        mm: MmId,
+        region: u64,
+        boundary: u64,
+        actual: u64,
+    ) -> Result<LogicalLocalGrant, String> {
+        if !self.owned_files || self.effect_owner.is_some() {
+            return Err("logical-owned-file-local-policy-or-custody".into());
+        }
+        let charge = self.checkpoint_charge;
+        let round = self.round_sequence;
+        self.stopped(tid, mm, region, actual)?;
+        let owner = self.owners.get_mut(&tid).expect("stopped owner exists");
+        if boundary <= owner.last_local_boundary {
+            return Err("logical-owned-file-stale-syscall-boundary".into());
+        }
+        owner.settle_checkpoints(tid, actual, charge, round, Some(&mut self.journal))?;
+        let settlement = owner.settle(charge)?;
+        let info = (
+            clock(&settlement.time)?.as_nanos(),
+            tid.as_raw(),
+            owner.next_info,
+        );
+        owner.next_info = owner
+            .next_info
+            .checked_add(1)
+            .ok_or("parallel-info-sequence-exhausted")?;
+        self.journal.reserve(info)?;
+        let sequence = owner.next_effect;
+        owner.next_effect = sequence
+            .checked_add(1)
+            .ok_or("logical-effect-sequence-exhausted")?;
+        owner.last_local_boundary = boundary;
+        owner.stage = Stage::LocalEffect {
+            boundary,
+            sequence,
+            info,
+        };
+        Ok(LogicalLocalGrant {
+            region,
+            boundary,
+            sequence,
+            settlement,
+        })
+    }
+
+    /// A real native completion alone does not release custody: the Tool may
+    /// still be accounting its tail. Ready supplies that stopped tail, keeping
+    /// the original MM census because the admitted write cannot change maps.
+    pub(super) fn local_ready(
+        &mut self,
+        tid: DetTid,
+        mm: MmId,
+        ready: LogicalLocalReady,
+    ) -> Result<ComputeReply, String> {
+        let LogicalLocalReady {
+            region,
+            boundary,
+            sequence,
+            time,
+            accounted,
+            actual,
+            records,
+        } = ready;
+        if !self.owned_files || self.effect_owner.is_some() {
+            return Err("logical-owned-file-local-policy-or-custody".into());
+        }
+        let owner = self
+            .owners
+            .get_mut(&tid)
+            .ok_or("logical-progress-unknown-owner")?;
+        if owner.mm != mm
+            || owner.region != region
+            || !matches!(owner.stage, Stage::LocalEffect { boundary: b, sequence: s, .. } if b == boundary && s == sequence)
+        {
+            return Err("logical-owned-file-wrong-local-completion".into());
+        }
+        if actual < accounted
+            || accounted < owner.actual_counter
+            || owner.guest_rcbs(accounted)? != time.rcbs()
+            || clock(&time)? < clock(&owner.project(owner.actual_counter, self.checkpoint_charge)?)?
+        {
+            return Err("logical-owned-file-local-history-regressed".into());
+        }
+        let Stage::LocalEffect { info, .. } = owner.stage else {
+            unreachable!()
+        };
+        self.journal.complete(info, records)?;
+        let origin_checkpoints = owner.phase.settled;
+        let before =
+            owner.project_with_count(accounted, origin_checkpoints, self.checkpoint_charge)?;
+        let cost = clock(&time)?
+            .as_nanos()
+            .checked_sub(clock(&before)?.as_nanos())
+            .ok_or("logical-owned-file-effect-clock-regressed")?;
+        advance(&mut owner.origin, cost)?;
+        owner.settle_checkpoints(
+            tid,
+            accounted,
+            self.checkpoint_charge,
+            self.round_sequence,
+            Some(&mut self.journal),
+        )?;
+        owner.origin = time;
+        owner.accounted_counter = accounted;
+        owner.actual_counter = actual;
+        owner.visible_counter = accounted;
+        owner.origin_checkpoints = origin_checkpoints;
+        let reply = Ivar::new();
+        owner.stage = Stage::Ready(reply.clone());
+        self.dispatch()?;
+        Ok(reply)
+    }
+
     pub(super) fn holds_stop(&self, tid: DetTid) -> bool {
         self.owners.get(&tid).is_some_and(Owner::held)
     }
@@ -614,9 +808,12 @@ impl LogicalProgress {
     }
 
     pub(super) fn computing(&self) -> bool {
-        self.owners
-            .values()
-            .any(|owner| matches!(owner.stage, Stage::Computing | Stage::Waiting { .. }))
+        self.owners.values().any(|owner| {
+            matches!(
+                owner.stage,
+                Stage::Computing | Stage::LocalEffect { .. } | Stage::Waiting { .. }
+            )
+        })
     }
 
     pub(super) fn effect_owner(&self) -> Option<DetTid> {
@@ -655,6 +852,26 @@ impl LogicalProgress {
         }
         self.effect_owner = None;
         Ok(())
+    }
+
+    /// Called only after the scheduler has proved every task retired. The last
+    /// ordered exit may remain here because the empty-queue path returns before
+    /// another controller step. No other retained phase may silently disappear.
+    pub(super) fn finish_owned(&mut self) -> Result<(), String> {
+        if !self.owned_files {
+            return Err("logical-owned-file-policy-not-enabled".into());
+        }
+        let residual_exit = self.owners.is_empty() && self.effect_owner.is_none()
+            || self.owners.len() == 1
+                && self.effect_owner.is_some_and(|tid| {
+                    self.owners
+                        .get(&tid)
+                        .is_some_and(|owner| matches!(owner.stage, Stage::Effect))
+                });
+        if self.round.is_some() || !residual_exit {
+            return Err("logical-owned-file-unsettled-controller-at-exit".into());
+        }
+        self.journal.seal_empty()
     }
 
     /// An ordinary blocked Tool request resumes in exclusive custody. It
@@ -705,7 +922,7 @@ impl LogicalProgress {
         let mut slots = self.width.saturating_sub(
             self.owners
                 .values()
-                .filter(|owner| matches!(owner.stage, Stage::Computing))
+                .filter(|owner| matches!(owner.stage, Stage::Computing | Stage::LocalEffect { .. }))
                 .count(),
         );
         for (&tid, &target) in &round.targets {
@@ -768,8 +985,17 @@ impl LogicalProgress {
                 .owners
                 .get_mut(&tid)
                 .ok_or("logical-round-member-disappeared")?;
-            let cut = target.min(owner.actual_counter);
-            owner.settle_checkpoints(tid, cut, self.checkpoint_charge, round.sequence)?;
+            // An authenticated local effect can expose its own complete
+            // prefix beyond this round's frozen target. Never rewind it when
+            // the other participants finish the old round.
+            let cut = target.min(owner.actual_counter).max(owner.visible_counter);
+            owner.settle_checkpoints(
+                tid,
+                cut,
+                self.checkpoint_charge,
+                round.sequence,
+                self.owned_files.then_some(&mut self.journal),
+            )?;
         }
         Ok(())
     }
@@ -833,6 +1059,15 @@ impl LogicalProgress {
 
     fn grant_effect(&mut self, tid: DetTid, floor: LogicalTime) -> Result<(), String> {
         if self.is_parked(tid) {
+            if self.owned_files {
+                let owner = self.owners.get_mut(&tid).expect("parked owner exists");
+                let key = (floor.as_nanos(), tid.as_raw(), owner.next_info);
+                owner.next_info = owner
+                    .next_info
+                    .checked_add(1)
+                    .ok_or("parallel-info-sequence-exhausted")?;
+                self.journal.flush_before(key)?;
+            }
             return self.resume_parked(tid);
         }
         let owner = self
@@ -840,6 +1075,21 @@ impl LogicalProgress {
             .get_mut(&tid)
             .ok_or("logical-effect-unknown-owner")?;
         let settlement = owner.settle(self.checkpoint_charge)?;
+        if self.owned_files {
+            let key = (
+                clock(&settlement.time)?.max(floor).as_nanos(),
+                tid.as_raw(),
+                owner.next_info,
+            );
+            owner.next_info = owner
+                .next_info
+                .checked_add(1)
+                .ok_or("parallel-info-sequence-exhausted")?;
+            // Every native/compute owner is stopped, and select_effect checked
+            // all future effect bounds. Completed independent operations above
+            // this cut remain retained for a later deterministic publication.
+            self.journal.flush_before(key)?;
+        }
         let sequence = owner.next_effect;
         owner.next_effect = sequence
             .checked_add(1)
@@ -1151,5 +1401,161 @@ mod tests {
         );
         assert!(runtime.computing());
         assert_eq!(runtime.owners[&thread].actual_counter, 0);
+    }
+    fn owned_controller(width: u16) -> LogicalProgress {
+        crate::parallel_info::install_capture_for_tests();
+        LogicalProgress::new(&Config {
+            experimental_parallel_processes: width,
+            experimental_parallel_policy:
+                detcore_model::config::ExperimentalParallelPolicy::LogicalOwnedFiles,
+            max_timeslice: NonZeroU64::new(100),
+            scheduler_turn_cost: NonZeroU64::new(7),
+            ..Config::default()
+        })
+    }
+
+    #[test]
+    fn local_native_custody_prevents_shared_effect_until_the_actual_ready() {
+        let mut runtime = owned_controller(2);
+        let a = tid(3);
+        let b = tid(5);
+        let ra = runtime
+            .ready(a, input(a, DetTime::zero(), 0, 0), true)
+            .unwrap();
+        let rb = runtime
+            .ready(b, input(b, DetTime::zero(), 0, 0), true)
+            .unwrap();
+        assert_eq!(
+            runtime.step(LogicalTime::ZERO, &BTreeSet::new()).unwrap(),
+            Step::Waiting
+        );
+        let ga = ra.try_read().unwrap().unwrap();
+        let gb = rb.try_read().unwrap().unwrap();
+        let local = runtime
+            .local_arrived(a, MmId::initial(a), ga.region, 1, 4)
+            .unwrap();
+        let shared = runtime.arrived(b, MmId::initial(b), gb.region, 5).unwrap();
+        assert!(
+            runtime.computing(),
+            "a native attempt retains physical custody"
+        );
+        assert!(
+            !runtime.holds_stop(a),
+            "a native operation is not a retained compute stop"
+        );
+        assert_eq!(
+            runtime.step(LogicalTime::ZERO, &BTreeSet::new()).unwrap(),
+            Step::Waiting
+        );
+        assert!(
+            shared.try_read().is_none(),
+            "no shared effect may overlap the native write"
+        );
+        let mut time = local.settlement.time.clone();
+        time.add_syscall_with_cost(13);
+        time.add_rcbs(3);
+        let bad = LogicalLocalReady {
+            region: ga.region,
+            boundary: 2,
+            sequence: local.sequence,
+            time: time.clone(),
+            accounted: 7,
+            actual: 7,
+            records: vec![],
+        };
+        assert_eq!(
+            runtime.local_ready(a, MmId::initial(a), bad).unwrap_err(),
+            "logical-owned-file-wrong-local-completion"
+        );
+        assert!(runtime.computing());
+        let ready = runtime
+            .local_ready(
+                a,
+                MmId::initial(a),
+                LogicalLocalReady {
+                    region: ga.region,
+                    boundary: 1,
+                    sequence: local.sequence,
+                    time,
+                    accounted: 7,
+                    actual: 7,
+                    records: vec![],
+                },
+            )
+            .unwrap();
+        let resumed = ready.try_read().unwrap().unwrap();
+        assert_eq!(
+            resumed.region, ga.region,
+            "local continuation cannot allocate a host-order region identity"
+        );
+        assert_eq!(resumed.poll_after_rcbs, 3);
+        runtime
+            .progress(a, MmId::initial(a), ga.region, 12)
+            .unwrap();
+        assert_eq!(
+            runtime.step(LogicalTime::ZERO, &BTreeSet::new()).unwrap(),
+            Step::Effect(b)
+        );
+        assert!(shared.try_read().unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_local_entry_beyond_the_old_round_promotes_only_its_own_exact_history() {
+        let mut runtime = owned_controller(2);
+        let a = tid(3);
+        let b = tid(5);
+        let ra = runtime
+            .ready(a, input(a, DetTime::zero(), 0, 0), true)
+            .unwrap();
+        let rb = runtime
+            .ready(b, input(b, DetTime::zero(), 0, 0), true)
+            .unwrap();
+        runtime.step(LogicalTime::ZERO, &BTreeSet::new()).unwrap();
+        let ga = ra.try_read().unwrap().unwrap();
+        let gb = rb.try_read().unwrap().unwrap();
+        let local = runtime
+            .local_arrived(a, MmId::initial(a), ga.region, 8, 27)
+            .unwrap();
+        assert_eq!(local.settlement.time.rcbs(), 27);
+        assert_eq!(local.settlement.checkpoint_count, 2);
+        assert_eq!(local.settlement.checkpoint_charge_ns, 14);
+        assert_eq!(local.settlement.time.as_nanos().as_nanos(), 284);
+        assert_eq!(
+            runtime.owners[&b].visible_counter, 0,
+            "an unrelated local write cannot advance its peer"
+        );
+        let mut time = local.settlement.time;
+        time.add_syscall_with_cost(13);
+        let ready = runtime
+            .local_ready(
+                a,
+                MmId::initial(a),
+                LogicalLocalReady {
+                    region: ga.region,
+                    boundary: 8,
+                    sequence: local.sequence,
+                    time,
+                    accounted: 27,
+                    actual: 27,
+                    records: vec![],
+                },
+            )
+            .unwrap();
+        assert!(
+            ready.try_read().is_none(),
+            "old round must catch up before another continuation"
+        );
+        runtime
+            .progress(b, MmId::initial(b), gb.region, 29)
+            .unwrap();
+        assert_eq!(
+            runtime.step(LogicalTime::ZERO, &BTreeSet::new()).unwrap(),
+            Step::Waiting
+        );
+        assert!(runtime.owners[&a].visible_counter >= 27);
+        assert_eq!(
+            runtime.owners[&a].phase.settled, 2,
+            "checkpoint charge is never repeated at the old cut"
+        );
     }
 }

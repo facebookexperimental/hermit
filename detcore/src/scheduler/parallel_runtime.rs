@@ -29,6 +29,8 @@ mod logical_progress;
 
 pub(crate) use logical_progress::LogicalComputeGrant;
 pub(crate) use logical_progress::LogicalEffectGrant;
+pub(crate) use logical_progress::LogicalLocalGrant;
+pub(crate) use logical_progress::LogicalLocalReady;
 pub(crate) use logical_progress::LogicalReady;
 pub(crate) use logical_progress::LogicalSettlement;
 
@@ -134,6 +136,8 @@ pub(crate) struct ParallelRuntime {
     failed: Option<String>,
     logical: Option<logical_progress::LogicalProgress>,
     logical_ignored_children: BTreeMap<(DetPid, i32), LogicalIgnoredChild>,
+    pub(crate) owned_files: crate::parallel_files::OwnedFileRegistry,
+    local_native: BTreeMap<DetTid, (crate::parallel_files::FileWriteTicket, bool)>,
     pub(super) changed: Arc<ControllerWake>,
 }
 
@@ -152,6 +156,8 @@ impl ParallelRuntime {
             failed: None,
             logical: None,
             logical_ignored_children: BTreeMap::new(),
+            owned_files: crate::parallel_files::OwnedFileRegistry::default(),
+            local_native: BTreeMap::new(),
             changed: Arc::new(ControllerWake::default()),
         }
     }
@@ -225,6 +231,64 @@ impl ParallelRuntime {
             .arrived(tid, mm, region, actual_counter)?;
         self.changed.notify_one();
         Ok(result)
+    }
+
+    pub(crate) fn logical_local_begin(
+        &mut self,
+        tid: DetTid,
+        region: u64,
+        boundary: u64,
+        actual: u64,
+        binding: crate::parallel_files::DescriptorBinding,
+        length: usize,
+    ) -> Result<crate::parallel_owned::Response, String> {
+        if let Some(reason) = &self.failed {
+            return Err(reason.clone());
+        }
+        if binding.owner.thread != tid {
+            return Err("logical-owned-file-wrong-task".into());
+        }
+        if self.local_native.contains_key(&tid) {
+            return Err("logical-owned-file-native-already-pending".into());
+        }
+        let ticket = self
+            .owned_files
+            .begin_write(binding, length)
+            .map_err(|e| e.to_string())?;
+        let grant = self
+            .logical
+            .as_mut()
+            .ok_or("logical-frontier-policy-not-enabled")?
+            .local_arrived(tid, binding.owner.mm, region, boundary, actual)?;
+        self.local_native.insert(tid, (ticket, false));
+        self.changed.notify_one();
+        Ok(crate::parallel_owned::Response::Begin { grant, ticket })
+    }
+
+    pub(crate) fn logical_local_ready(
+        &mut self,
+        tid: DetTid,
+        mm: MmId,
+        ready: LogicalLocalReady,
+    ) -> Result<Ivar<Result<LogicalComputeGrant, String>>, String> {
+        if let Some(reason) = &self.failed {
+            return Err(reason.clone());
+        }
+        if !self
+            .local_native
+            .get(&tid)
+            .is_some_and(|(_, complete)| *complete)
+        {
+            return Err("logical-owned-file-ready-before-native-completion".into());
+        }
+        let reply = self
+            .logical
+            .as_mut()
+            .ok_or("logical-frontier-policy-not-enabled")?
+            .local_ready(tid, mm, ready)?;
+        self.local_native.remove(&tid);
+        self.changed.notify_one();
+        Ok(reply)
     }
 
     /// Called only for a newly registered, successful ordinary fork, from
@@ -574,6 +638,47 @@ enum Action {
 }
 
 impl Scheduler {
+    /// Normal owned-file completion requires actual scheduler retirement and
+    /// an already drained journal. Do not turn shutdown into an effect or read
+    /// a clock here: all successful publication cuts preceded the final exit.
+    pub(super) fn finish_parallel_owned(&mut self) -> Result<(), String> {
+        if self.backend_failed() || self.terminal_outcome().is_some() {
+            return Err("logical-owned-file-failed-run-at-exit".into());
+        }
+        if !self.next_turns.is_empty()
+            || !self.run_queue.is_empty()
+            || !self.blocked.is_empty()
+            || self
+                .happens_before
+                .as_ref()
+                .is_some_and(|hb| !hb.parked.is_empty())
+            || !self.pending_physical_process_exits.is_empty()
+            || !self.pending_run_queue_admissions.is_empty()
+            || !self.pending_run_queue_removals.is_empty()
+            || self.control_barrier()
+        {
+            return Err("logical-owned-file-live-scheduler-at-exit".into());
+        }
+        let runtime = self
+            .parallel_runtime
+            .as_mut()
+            .ok_or("logical-owned-file-controller-missing-at-exit")?;
+        if let Some(reason) = &runtime.failed {
+            return Err(reason.clone());
+        }
+        if !runtime.local_native.is_empty() || runtime.owned_files.has_outstanding() {
+            return Err("logical-owned-file-unsettled-lease-at-exit".into());
+        }
+        if !runtime.ready.is_empty() || runtime.wave.is_some() {
+            return Err("logical-owned-file-unsettled-wave-at-exit".into());
+        }
+        runtime
+            .logical
+            .as_mut()
+            .ok_or("logical-owned-file-policy-missing-at-exit")?
+            .finish_owned()
+    }
+
     /// Extend the stable-mask classification only to backend stops actually
     /// retained by this controller during the child's exclusive effect.
     pub(super) fn logical_parent_held_for_child_exit(&self, parent: DetTid, child: DetTid) -> bool {
@@ -844,6 +949,104 @@ impl Scheduler {
     /// Authenticate an effect prehook against the controller's actual custody.
     /// Held peer callbacks remain allowed: they cannot resume until this owner
     /// returns Ready or parks. Bootstrap uses the same exclusive serial grant.
+    pub(crate) fn owned_file_request(
+        &mut self,
+        tid: DetTid,
+        mm: MmId,
+        request: crate::parallel_owned::Request,
+    ) -> Result<crate::parallel_owned::Response, String> {
+        use crate::parallel_owned::Request;
+        use crate::parallel_owned::Response;
+        let process = self
+            .registered_process(tid)
+            .ok_or("logical-owned-file-owner-unregistered")?;
+        if process != tid || self.thread_tree.my_thread_group(&process).len() != 1 {
+            return Err("logical-owned-file-owner-not-private-process".into());
+        }
+        if !matches!(request, Request::Begin { .. } | Request::Complete { .. }) {
+            self.logical_effect_is_exclusive(tid)?;
+        }
+        let parent = self.thread_tree.parent_process(&process);
+        let childless = self.thread_tree.get_children(&tid).is_empty();
+        let runtime = self
+            .parallel_runtime
+            .as_mut()
+            .ok_or("logical-owned-file-controller-unavailable")?;
+        let owner_matches = |owner: crate::parallel_files::LeaseOwner| {
+            if owner.thread == tid && owner.process == process && owner.mm == mm {
+                Ok(())
+            } else {
+                Err("logical-owned-file-wrong-owner".to_owned())
+            }
+        };
+        match request {
+            Request::Mint(proof) => {
+                owner_matches(proof.binding().owner)?;
+                if !childless {
+                    return Err("logical-owned-file-child-notification-obligation".into());
+                }
+                runtime
+                    .owned_files
+                    .mint(proof, parent.ok_or("logical-owned-file-root-owner")?)
+                    .map_err(|e| e.to_string())?;
+                Ok(Response::Done)
+            }
+            Request::Status(open_file) => Ok(Response::Status {
+                outstanding: runtime.owned_files.has_outstanding(),
+                owns: runtime.owned_files.owns_process(process),
+                leased: open_file.is_some_and(|id| runtime.owned_files.contains_open_file(id)),
+            }),
+            Request::Begin {
+                region,
+                boundary,
+                actual,
+                binding,
+                length,
+            } => {
+                owner_matches(binding.owner)?;
+                if !childless {
+                    return Err("logical-owned-file-child-notification-obligation".into());
+                }
+                runtime.logical_local_begin(tid, region, boundary, actual, binding, length)
+            }
+            Request::Complete {
+                ticket,
+                binding,
+                result,
+            } => {
+                owner_matches(binding.owner)?;
+                // Exact matching pending ticket is retained through the actual
+                // result. Ready, not completion RPC arrival, releases custody.
+                let Some((expected, completed)) = runtime.local_native.get_mut(&tid) else {
+                    return Err("logical-owned-file-completion-without-native-custody".into());
+                };
+                if *expected != ticket || *completed {
+                    return Err("logical-owned-file-wrong-or-repeated-native-completion".into());
+                }
+                runtime
+                    .owned_files
+                    .complete_write(ticket, binding, result)
+                    .map_err(|e| e.to_string())?;
+                *completed = true;
+                Ok(Response::Done)
+            }
+            Request::Close(binding) => {
+                owner_matches(binding.owner)?;
+                runtime
+                    .owned_files
+                    .close(binding)
+                    .map_err(|e| e.to_string())?;
+                Ok(Response::Done)
+            }
+            Request::Exit(owner) => {
+                owner_matches(owner)?;
+                runtime.owned_files.exit(owner).map_err(|e| e.to_string())?;
+                Ok(Response::Done)
+            }
+            Request::Ready(_) => Err("logical-owned-file-ready-wrong-dispatch".into()),
+        }
+    }
+
     pub(crate) fn logical_effect_is_exclusive(&self, tid: DetTid) -> Result<(), String> {
         let runtime = self
             .parallel_runtime

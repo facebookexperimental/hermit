@@ -90,8 +90,74 @@ where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
 {
-    let sole_scheduler_owner = crate::tool_global::logical_effect_check(guest).await?;
     let (number, args) = (*call).into_parts();
+    if guest.config().parallel_owned_files()
+        && let Some(local) = &guest.thread_state().parallel_local_write
+    {
+        // Native operand and retained descriptor equality are checked again
+        // immediately before the actual injection. Nothing else can borrow
+        // this local effect's permission.
+        return if local.handling
+            && !local.completed
+            && number == Sysno::write
+            && args.arg0 as i32 == local.ticket.binding.slot.fd
+            && args.arg2 == 1
+        {
+            Ok(())
+        } else {
+            Err(refusal(number, "logical-owned-file-wrong-local-dispatch"))
+        };
+    }
+    let sole_scheduler_owner = crate::tool_global::logical_effect_check(guest).await?;
+    if guest.config().parallel_owned_files() {
+        let open_file = guest.thread_state().tracked_open_file_id(args.arg0 as i32);
+        let (outstanding, owns, leased) =
+            crate::tool_global::owned_file_status(guest, open_file).await?;
+        let regular = guest
+            .thread_state()
+            .with_detfd(args.arg0 as i32, |fd| fd.ty() == FdType::Regular)
+            .unwrap_or(false);
+        let decision = match number {
+            Sysno::openat => Some(
+                crate::parallel_files::fresh_create_flags(args.arg2 as i32)
+                    || (!outstanding
+                        && args.arg2 as i32
+                            & !(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_LARGEFILE)
+                            == libc::O_RDONLY),
+            ),
+            Sysno::read => Some(
+                pipe(guest.thread_state(), args.arg0 as i32, true) || (!outstanding && regular),
+            ),
+            Sysno::close => Some(
+                leased
+                    || (!outstanding && regular)
+                    || pipe(guest.thread_state(), args.arg0 as i32, false),
+            ),
+            Sysno::write if leased => Some(false), // A real backend entry grant is mandatory.
+            Sysno::execve if outstanding => Some(false),
+            Sysno::fork | Sysno::clone if owns => Some(false),
+            Sysno::readlink
+            | Sysno::readlinkat
+            | Sysno::fstat
+            | Sysno::newfstatat
+            | Sysno::statx
+                if outstanding =>
+            {
+                Some(false)
+            }
+            _ => None,
+        };
+        if let Some(allowed) = decision {
+            return if allowed {
+                Ok(())
+            } else {
+                Err(refusal(
+                    number,
+                    "logical-owned-file-observer-alias-or-ungranted-effect",
+                ))
+            };
+        }
+    }
     let allowed = match number {
         // Own private address space and read-only/emulated identity queries.
         Sysno::brk

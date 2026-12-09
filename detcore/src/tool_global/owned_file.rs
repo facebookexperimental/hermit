@@ -1,0 +1,484 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Licensed under the BSD-style license in the root LICENSE file.
+ */
+
+//! Frontend of a controller-owned, returning one-byte file write.
+//!
+//! None of these RPCs publishes a global clock or creates a ReservedInput
+//! grant. The backend's retained syscall receipt selects the local path; the
+//! registry grants the exact descriptor, and Ready releases native custody
+//! only after the real handler and its normal accounting have finished.
+
+use reverie::ComputeRegionEndpoint;
+use reverie::Guest;
+use reverie::native_syscall::NativeSyscallAbi;
+use reverie::native_syscall::NativeSyscallRequest;
+use reverie::syscalls::SyscallInfo;
+use reverie::syscalls::Sysno;
+use reverie::syscalls::Write;
+
+use super::GlobalRequest;
+use super::GlobalResponse;
+use super::settle_logical_progress;
+use crate::Detcore;
+use crate::parallel_files::DescriptorBinding;
+use crate::parallel_files::FreshFileProof;
+use crate::parallel_info::PendingInfo;
+use crate::parallel_owned::LocalWrite;
+use crate::parallel_owned::Request;
+use crate::parallel_owned::Response;
+use crate::record_or_replay::RecordOrReplay;
+use crate::scheduler::parallel_runtime::LogicalLocalReady;
+use crate::types::OpenFileId;
+
+// This first profile is x86-64 only. A raw number never proves its ABI, and
+// the x32 syscall bit is deliberately not removed before comparison.
+const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+
+fn require_policy<G, T>(guest: &G) -> Result<(), reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let config = guest.config();
+    if !config.parallel_owned_files()
+        || config.recordreplay_modes
+        || config.replaying
+        || T::stream_role() != reverie::ToolStreamRole::Plain
+        || !crate::record_or_replay::injects_only::<T>()
+    {
+        return Err(anyhow::anyhow!("logical-owned-file-native-stream-required").into());
+    }
+    Ok(())
+}
+
+async fn request<G, T>(guest: &mut G, request: Request) -> Result<Response, reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let state = guest.thread_state();
+    let response = guest
+        .send_rpc((
+            state.thread_logical_time.clone(),
+            state.mm_id,
+            GlobalRequest::OwnedFile(request),
+        ))
+        .await;
+    if response.0.is_some() {
+        return Err(anyhow::anyhow!("logical-owned-file-rpc-published-clock").into());
+    }
+    match response.1 {
+        GlobalResponse::OwnedFile(result) => result.map_err(|error| anyhow::anyhow!(error).into()),
+        other => Err(anyhow::anyhow!("logical-owned-file-wrong-response: {other:?}").into()),
+    }
+}
+
+fn require_done(response: Response) -> Result<(), reverie::Error> {
+    match response {
+        Response::Done => Ok(()),
+        other => Err(anyhow::anyhow!("logical-owned-file-expected-done: {other:?}").into()),
+    }
+}
+
+pub(crate) async fn owned_file_mint<G, T>(
+    guest: &mut G,
+    proof: FreshFileProof,
+) -> Result<(), reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    require_policy(guest)?;
+    let binding = proof.binding();
+    let state = guest.thread_state();
+    if state.parallel_local_write.is_some()
+        || state
+            .parallel_owned_descriptors
+            .contains_key(&binding.slot.fd)
+        || state
+            .parallel_owned_file_owner
+            .is_some_and(|owner| owner != binding.owner)
+        || DescriptorBinding::from_thread_state(state, binding.slot.fd)? != binding
+    {
+        return Err(anyhow::anyhow!("logical-owned-file-mint-state-mismatch").into());
+    }
+    require_done(request(guest, Request::Mint(proof)).await?)?;
+    let state = guest.thread_state_mut();
+    if DescriptorBinding::from_thread_state(state, binding.slot.fd)? != binding
+        || state
+            .parallel_owned_descriptors
+            .contains_key(&binding.slot.fd)
+    {
+        return Err(anyhow::anyhow!("logical-owned-file-mint-descriptor-changed").into());
+    }
+    state
+        .parallel_owned_descriptors
+        .insert(binding.slot.fd, binding);
+    // Close does not erase this owner: its registry tombstones survive until
+    // actual owner exit and the parent's ordered successful join.
+    state.parallel_owned_file_owner = Some(binding.owner);
+    Ok(())
+}
+
+pub(crate) async fn owned_file_close<G, T>(
+    guest: &mut G,
+    binding: DescriptorBinding,
+) -> Result<(), reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    require_policy(guest)?;
+    let state = guest.thread_state();
+    if state.parallel_local_write.is_some()
+        || state.parallel_owned_descriptors.get(&binding.slot.fd) != Some(&binding)
+        || DescriptorBinding::from_thread_state(state, binding.slot.fd)? != binding
+    {
+        return Err(anyhow::anyhow!("logical-owned-file-close-state-mismatch").into());
+    }
+    // The ordinary close handler has already observed the real result and
+    // still retains its descriptor metadata until this acknowledgement.
+    require_done(request(guest, Request::Close(binding)).await?)?;
+    if guest
+        .thread_state_mut()
+        .parallel_owned_descriptors
+        .remove(&binding.slot.fd)
+        != Some(binding)
+    {
+        return Err(anyhow::anyhow!("logical-owned-file-close-descriptor-changed").into());
+    }
+    Ok(())
+}
+
+/// Registry facts, not an execution grant. No local or global clock changes.
+pub(crate) async fn owned_file_status<G, T>(
+    guest: &mut G,
+    open_file: Option<OpenFileId>,
+) -> Result<(bool, bool, bool), reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    require_policy(guest)?;
+    match request(guest, Request::Status(open_file)).await? {
+        Response::Status {
+            outstanding,
+            owns,
+            leased,
+        } => Ok((outstanding, owns, leased)),
+        other => Err(anyhow::anyhow!("logical-owned-file-expected-status: {other:?}").into()),
+    }
+}
+
+/// A noncandidate uses the ordinary ordered path. Once the original fd names
+/// a minted lease, malformed arguments or stale identity refuse; they never
+/// fall back to a less constrained native write.
+pub(super) async fn owned_file_begin<G, T>(
+    guest: &mut G,
+    region: u64,
+    endpoint: ComputeRegionEndpoint,
+) -> Result<bool, reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    require_policy(guest)?;
+    let Some(seccomp) = endpoint.seccomp() else {
+        return Ok(false);
+    };
+    let original = seccomp.request();
+    if original.number != Sysno::write as u64 {
+        return Ok(false);
+    }
+    if original.abi
+        != (NativeSyscallAbi::Linux {
+            audit_arch: AUDIT_ARCH_X86_64,
+        })
+    {
+        return Err(anyhow::anyhow!("logical-owned-file-write-abi").into());
+    }
+    let fd = i32::try_from(original.args[0])
+        .map_err(|_| anyhow::anyhow!("logical-owned-file-write-fd-range"))?;
+    let state = guest.thread_state();
+    let Some(binding) = state.parallel_owned_descriptors.get(&fd).copied() else {
+        return Ok(false);
+    };
+    if original.args[2] != 1 {
+        return Err(anyhow::anyhow!("logical-owned-file-write-length").into());
+    }
+    if state.parallel_compute_wave != Some(region)
+        || state.parallel_local_write.is_some()
+        || seccomp.boundary() == 0
+        || DescriptorBinding::from_thread_state(state, fd)? != binding
+    {
+        return Err(anyhow::anyhow!("logical-owned-file-begin-state-mismatch").into());
+    }
+    // Refuse a missing INFO sink before acquiring a ticket, not after a
+    // successful write has become impossible to publish canonically.
+    let capture = PendingInfo::new().map_err(anyhow::Error::new)?;
+    let response = request(
+        guest,
+        Request::Begin {
+            region,
+            boundary: seccomp.boundary(),
+            actual: endpoint.clock(),
+            binding,
+            length: 1,
+        },
+    )
+    .await?;
+    let (grant, ticket) = match response {
+        Response::Begin { grant, ticket } => (grant, ticket),
+        other => {
+            return Err(anyhow::anyhow!("logical-owned-file-expected-begin: {other:?}").into());
+        }
+    };
+    if grant.region != region
+        || grant.boundary != seccomp.boundary()
+        || grant.settlement.accounted_counter != endpoint.clock()
+        || ticket.binding != binding
+        || guest.thread_state().parallel_compute_wave != Some(region)
+        || DescriptorBinding::from_thread_state(guest.thread_state(), fd)? != binding
+    {
+        return Err(anyhow::anyhow!("logical-owned-file-begin-grant-mismatch").into());
+    }
+    settle_logical_progress(guest, grant.settlement.clone())?;
+    let state = guest.thread_state_mut();
+    state.parallel_local_write = Some(LocalWrite {
+        grant,
+        ticket,
+        request: original,
+        capture,
+        handling: false,
+        attempted: false,
+        completed: false,
+    });
+    state.parallel_compute_wave = None;
+    Ok(true)
+}
+
+fn write_matches(original: NativeSyscallRequest, call: Write) -> bool {
+    let (number, args) = call.into_parts();
+    original.abi
+        == (NativeSyscallAbi::Linux {
+            audit_arch: AUDIT_ARCH_X86_64,
+        })
+        && original.number == number as u64
+        && original.args
+            == [
+                args.arg0 as u64,
+                args.arg1 as u64,
+                args.arg2 as u64,
+                args.arg3 as u64,
+                args.arg4 as u64,
+                args.arg5 as u64,
+            ]
+        && original.args[2] == 1
+}
+
+pub(crate) async fn owned_file_write<G, T>(
+    guest: &mut G,
+    call: Write,
+) -> Result<i64, reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    require_policy(guest)?;
+    let state = guest.thread_state();
+    let local = state
+        .parallel_local_write
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("logical-owned-file-write-without-grant"))?;
+    let binding = DescriptorBinding::from_thread_state(state, call.fd())?;
+    if !local.handling
+        || local.attempted
+        || local.completed
+        || state.parallel_compute_wave.is_some()
+        || !write_matches(local.request, call)
+        || local.ticket.binding != binding
+        || state.parallel_owned_descriptors.get(&call.fd()) != Some(&binding)
+    {
+        return Err(anyhow::anyhow!("logical-owned-file-write-changed-or-repeated").into());
+    }
+    let ticket = local.ticket;
+    // Preserve the ordinary write entry gate. Its restart errno is not a
+    // valid successful local completion, so this profile refuses the run.
+    if let Some(refused) = crate::syscalls::helpers::kernel_run_entry_refusal(guest)? {
+        return Err(anyhow::anyhow!("logical-owned-file-entry-refused: {refused}").into());
+    }
+    guest
+        .thread_state_mut()
+        .parallel_local_write
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("logical-owned-file-write-grant-lost"))?
+        .attempted = true;
+    // Returning injection only: no restart/retry helper, tail injection,
+    // record/replay substitution, or fabricated input authority.
+    let result = guest.inject(call).await;
+    let raw_result = match result {
+        Ok(value) => value,
+        Err(error) => -i64::from(error.into_raw()),
+    };
+    let binding_after = DescriptorBinding::from_thread_state(guest.thread_state(), call.fd())?;
+    if binding_after != binding {
+        return Err(anyhow::anyhow!("logical-owned-file-completion-descriptor-changed").into());
+    }
+    // Even a failed native result reaches the registry and revokes its lease;
+    // it never escapes as errno 512 or releases custody through Ready.
+    require_done(
+        request(
+            guest,
+            Request::Complete {
+                ticket,
+                binding: binding_after,
+                result: raw_result,
+            },
+        )
+        .await?,
+    )?;
+    if raw_result != 1 {
+        return Err(anyhow::anyhow!("logical-owned-file-native-write-failed: {raw_result}").into());
+    }
+    let local = guest
+        .thread_state_mut()
+        .parallel_local_write
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("logical-owned-file-completion-grant-lost"))?;
+    if local.ticket != ticket || !local.attempted || local.completed {
+        return Err(anyhow::anyhow!("logical-owned-file-completion-mismatch").into());
+    }
+    local.completed = true;
+    Ok(1)
+}
+
+/// Called at the backend's real post-handler stopped boundary. The capture
+/// stays retained across the controller wait; a late producer cannot turn an
+/// extracted prefix into an apparently complete operation.
+pub(super) async fn owned_file_ready<G, T>(guest: &mut G) -> Result<bool, reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    require_policy(guest)?;
+    let Some(local) = guest.thread_state().parallel_local_write.as_ref() else {
+        return Ok(false);
+    };
+    if !local.handling
+        || !local.attempted
+        || !local.completed
+        || guest.thread_state().parallel_compute_wave.is_some()
+    {
+        return Err(anyhow::anyhow!("logical-owned-file-ready-before-completion").into());
+    }
+    let grant = local.grant.clone();
+    let ticket = local.ticket;
+    let capture = local.capture.clone();
+    let actual = guest.read_clock().map_err(anyhow::Error::new)?;
+    let records = capture.seal().map_err(anyhow::Error::new)?;
+    let state = guest.thread_state();
+    let ready = LogicalLocalReady {
+        region: grant.region,
+        boundary: grant.boundary,
+        sequence: grant.sequence,
+        time: state.thread_logical_time.clone(),
+        accounted: state.committed_clock_value,
+        actual,
+        records,
+    };
+    let response = guest
+        .send_rpc((
+            state.thread_logical_time.clone(),
+            state.mm_id,
+            GlobalRequest::OwnedFile(Request::Ready(ready)),
+        ))
+        .await;
+    capture.check_sealed().map_err(anyhow::Error::new)?;
+    if response.0.is_some() {
+        return Err(anyhow::anyhow!("logical-owned-file-ready-published-clock").into());
+    }
+    let next = match response.1 {
+        GlobalResponse::LogicalCompute(result) => result.map_err(anyhow::Error::msg)?,
+        other => {
+            return Err(
+                anyhow::anyhow!("logical-owned-file-ready-wrong-response: {other:?}").into(),
+            );
+        }
+    };
+    if next.region != grant.region
+        || !guest
+            .thread_state()
+            .parallel_local_write
+            .as_ref()
+            .is_some_and(|local| {
+                local.ticket == ticket && local.handling && local.attempted && local.completed
+            })
+    {
+        return Err(anyhow::anyhow!("logical-owned-file-ready-grant-mismatch").into());
+    }
+    let amount = std::num::NonZeroU64::new(next.poll_after_rcbs)
+        .ok_or_else(|| anyhow::anyhow!("logical-owned-file-ready-zero-poll"))?;
+    let settlement = next
+        .settlement
+        .ok_or_else(|| anyhow::anyhow!("logical-owned-file-ready-missing-settlement"))?;
+    if settlement.accounted_counter != actual {
+        return Err(anyhow::anyhow!("logical-owned-file-ready-counter-mismatch").into());
+    }
+    settle_logical_progress(guest, settlement)?;
+    guest.set_timer(reverie::TimerSchedule::Rcbs(amount.get()))?;
+    let state = guest.thread_state_mut();
+    state.parallel_compute_wave = Some(next.region);
+    state.parallel_local_write = None;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use reverie::syscalls::SyscallArgs;
+
+    use super::*;
+
+    #[test]
+    fn local_write_keeps_all_original_operands_and_native_abi() {
+        let original = NativeSyscallRequest {
+            abi: NativeSyscallAbi::Linux {
+                audit_arch: AUDIT_ARCH_X86_64,
+            },
+            number: Sysno::write as u64,
+            args: [257, 0x1234_5678, 1, 19, 23, 29],
+        };
+        let call = |args: [u64; 6]| {
+            Write::from(SyscallArgs::new(
+                args[0] as usize,
+                args[1] as usize,
+                args[2] as usize,
+                args[3] as usize,
+                args[4] as usize,
+                args[5] as usize,
+            ))
+        };
+        assert!(write_matches(original, call(original.args)));
+        for index in 0..6 {
+            let mut changed = original.args;
+            changed[index] += 1;
+            assert!(!write_matches(original, call(changed)), "operand {index}");
+        }
+        let mut changed = original;
+        changed.abi = NativeSyscallAbi::Unverified;
+        assert!(!write_matches(changed, call(original.args)));
+        changed.abi = NativeSyscallAbi::Linux {
+            audit_arch: 0x4000_0003,
+        };
+        assert!(!write_matches(changed, call(original.args)));
+        changed = original;
+        changed.number |= 0x4000_0000;
+        assert!(!write_matches(changed, call(original.args)));
+        for length in [0, 2, u64::MAX] {
+            changed = original;
+            changed.args[2] = length;
+            assert!(!write_matches(changed, call(changed.args)));
+        }
+    }
+}

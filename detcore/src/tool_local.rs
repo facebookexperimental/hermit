@@ -6446,6 +6446,12 @@ pub struct ThreadState<T> {
     /// One-use runtime compute cohort; never inherited across birth or exec.
     #[serde(skip)]
     pub(crate) parallel_compute_wave: Option<u64>,
+    #[serde(skip)]
+    pub(crate) parallel_local_write: Option<crate::parallel_owned::LocalWrite>,
+    #[serde(skip)]
+    pub(crate) parallel_owned_file_owner: Option<crate::parallel_files::LeaseOwner>,
+    #[serde(skip)]
+    pub(crate) parallel_owned_descriptors: BTreeMap<i32, crate::parallel_files::DescriptorBinding>,
 
     /// The parent's `BlockingVfork` operation, if a `CLONE_VFORK` call
     /// created this thread. A vfork child that is torn down before its
@@ -8141,6 +8147,9 @@ impl<T> ThreadState<T> {
             detpid: None, // Initialized later.
             thread_start_entered: false,
             parallel_compute_wave: None,
+            parallel_local_write: None,
+            parallel_owned_file_owner: None,
+            parallel_owned_descriptors: BTreeMap::new(),
             vfork_origin: None, // The root thread.
             physical_tid: None,
             signal_task_identity: None,
