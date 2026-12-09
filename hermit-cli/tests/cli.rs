@@ -76534,6 +76534,16 @@ fn a_sigev_thread_id_expiration_beside_a_pending_copy_is_delivered_as_on_linux()
     }
 }
 
+/// What `tests/c/pid_namespace_nested.c setsid` prints natively, as root in
+/// new user and PID namespaces (`unshare -Urpf --mount-proc`): the init's
+/// setpgid errors in its namespace (ESRCH, EINVAL, EPERM), a child's setsid
+/// to session and group 2 and its second setsid's EPERM, and the init's own
+/// setsid to 1.
+const NESTED_SETSID_OUTPUT: &str = "setsid init setpgid nosuch=ESRCH negative=EINVAL nogroup=EPERM\n\
+                                    setsid child pid=2 setsid=2 sid=2 pgid=2 again=EPERM\n\
+                                    setsid init setsid=1 sid=1 pgid=1\n\
+                                    init exit=0\n";
+
 /// `tests/c/pid_namespace_nested.c`'s modes and the output Linux gives each,
 /// as the ptrace backend shows it (`a_nested_pid_namespace_names_its_own_pids_at_bitwise_parity`).
 const NESTED_PID_NAMESPACE_CASES: &[(&str, &str)] = &[
@@ -76565,6 +76575,7 @@ const NESTED_PID_NAMESPACE_CASES: &[(&str, &str)] = &[
         "setpgid",
         "child pid=2 pgid=2\nsetpgid rc=0 getpgid=2\ninit exit=0\n",
     ),
+    ("setsid", NESTED_SETSID_OUTPUT),
     ("prlimit", "prlimit pid=1 rc=0\ninit exit=0\n"),
     (
         "reap_then_kill",
@@ -76688,12 +76699,16 @@ fn a_nested_pid_namespace_names_its_own_pids_at_bitwise_parity() {
 /// `NESTED_PID_NAMESPACE_CASES` on KVM, where the Linux provider keeps the
 /// PID namespaces (reverie-linuxemu's `pid_ns`) and Detcore takes each task's
 /// pids from it (`Guest::namespace_pids`): each mode at L2, printing what
-/// ptrace prints. Not yet run here, each for a gap of KVM's that is not PID
-/// namespaces': `sibling` (a signal another process sends cannot end a thread
-/// parked in an emulated pause), `cohort_sigchld` and `cohort_signalfd` (KVM
-/// cannot yet end another process for a SIGKILL, issue #4485's stage X1 slice
-/// G), `setpgid`, `pgid_wait` and `pgid_sigkill` (KVM keeps no process groups a
-/// guest can change) and `pidfd_getfd` (KVM has no `pidfd_getfd`).
+/// ptrace prints. A nested caller's `setsid` and `setpgid` are answered from
+/// Detcore's model, in its namespace's numbers, as KVM keeps no process
+/// groups (`setsid`, `setpgid` and `pgid_wait`: before, a bare ENOSYS). Not
+/// yet run here, each for a gap of KVM's that is not PID namespaces':
+/// `sibling` (a signal another process sends cannot end a thread parked in an
+/// emulated pause), `cohort_sigchld`, `cohort_signalfd` and `pgid_sigkill`
+/// (KVM cannot yet end another process for a SIGKILL, issue #4485's stage X1
+/// slice G, and its provider resolves a SIGKILL to a process group from its
+/// own records, which keep no group a guest made: ESRCH) and `pidfd_getfd`
+/// (KVM has no `pidfd_getfd`).
 #[test]
 fn run_kvm_a_nested_pid_namespace_names_its_own_pids_as_on_ptrace() {
     if kvm_unavailable("run_kvm_a_nested_pid_namespace_names_its_own_pids_as_on_ptrace") {
@@ -76704,8 +76719,6 @@ fn run_kvm_a_nested_pid_namespace_names_its_own_pids_as_on_ptrace() {
         "sibling",
         "cohort_sigchld",
         "cohort_signalfd",
-        "setpgid",
-        "pgid_wait",
         "pgid_sigkill",
         "pidfd_getfd",
     ];
@@ -76800,6 +76813,54 @@ fn a_nested_namespace_init_exiting_beside_a_live_process_ends_its_namespace_as_o
     assert_success(&output, &args);
     assert_bitwise_parity(report_arg, "init_dies");
     assert_eq!(stdout(&output), expected, "{}", stderr(&output));
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-setsid): a nested caller's setsid and
+// setpgid from the model where the backend keeps no process groups.
+/// `setsid` and `setpgid` in a nested PID namespace (tests/c/pid_namespace_nested.c
+/// `setsid`: the init's setpgid errors, a child's setsid and its second one,
+/// the init's own setsid) print what they print natively, as root in new user
+/// and PID namespaces, on ptrace, where the kernel keeps process groups and
+/// answers, and on KVM, whose provider keeps none and refuses both calls by
+/// type, where Detcore's model answers in the namespace's numbers, each at
+/// L2. On KVM each call returned a bare ENOSYS, with no refusal and exit 0
+/// (crun's container process: "crun: setsid: Function not implemented", which
+/// stopped S2 on KVM).
+#[test]
+fn run_kvm_a_nested_callers_setsid_and_setpgid_answer_as_natively() {
+    let guest = pid_namespace_nested_guest().to_str().unwrap().to_owned();
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "--",
+        ])
+        .arg(&guest)
+        .arg("setsid")
+        .output()
+        .expect("run pid_namespace_nested setsid natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), NESTED_SETSID_OUTPUT, "natively");
+    let _guard = hermit_run_guard();
+    let script = format!("{guest} setsid");
+    assert_eq!(
+        run_l2_shell_script("--backend=ptrace", &script),
+        NESTED_SETSID_OUTPUT,
+        "ptrace"
+    );
+    if kvm_unavailable("run_kvm_a_nested_callers_setsid_and_setpgid_answer_as_natively") {
+        eprintln!("skipping the KVM half of the nested setsid: /dev/kvm is unavailable");
+        return;
+    }
+    assert_eq!(
+        run_l2_shell_script("--backend=kvm", &script),
+        NESTED_SETSID_OUTPUT,
+        "kvm"
+    );
 }
 
 /// Runs `determinism_loss_then <mode>` under ptrace with `--strict` and the

@@ -64,6 +64,12 @@
  *                 and ssi_ptr must be 0, as in Linux's child-exit record.
  *   setpgid:      the init forks a child and puts it in its own group with
  *                 setpgid(child, child); the child sees pgid 2.
+ *   setsid:       the init's setpgid of a pid its namespace does not have
+ *                 (ESRCH), to a negative group (EINVAL) and to a group its
+ *                 namespace does not have (EPERM); then a child's setsid,
+ *                 which makes it the leader of session and group 2, and its
+ *                 second one (EPERM); then the init's own setsid, which
+ *                 succeeds, as no group has the init's pid.
  *   prlimit:      the init reads its own RLIMIT_NOFILE with prlimit64(1, ...).
  *   sched_setattr: the init sets SCHED_OTHER on its thread by the thread's
  *                 nested tid.
@@ -388,6 +394,25 @@ static int init_main(const char *mode) {
     if (write(ready[1], "x", 1) != 1) _exit(100);
     waitpid(c, NULL, 0);
     printf("setpgid rc=%s getpgid=%d\n", err(rc), group);
+  } else if (!strcmp(mode, "setsid")) {
+    const char *nosuch = err(setpgid(9999, 0));
+    const char *negative = err(setpgid(0, -2));
+    const char *nogroup = err(setpgid(0, 9999));
+    printf("setsid init setpgid nosuch=%s negative=%s nogroup=%s\n", nosuch, negative,
+           nogroup);
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+      pid_t s = setsid();
+      const char *again = err(setsid() < 0 ? -1 : 0);
+      printf("setsid child pid=%d setsid=%d sid=%d pgid=%d again=%s\n", getpid(), s, getsid(0),
+             getpgid(0), again);
+      fflush(stdout);
+      _exit(0);
+    }
+    waitpid(c, NULL, 0);
+    pid_t s = setsid();
+    printf("setsid init setsid=%d sid=%d pgid=%d\n", s, getsid(0), getpgid(0));
   } else if (!strcmp(mode, "prlimit")) {
     struct rlimit old;
     int rc = (int)syscall(SYS_prlimit64, getpid(), RLIMIT_NOFILE, NULL, &old);
