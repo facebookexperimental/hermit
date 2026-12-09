@@ -1663,7 +1663,7 @@ pub fn syscall_targets_internal_fd<G: Guest<Detcore<T>>, T: RecordOrReplay>(
                 {
                     return false;
                 }
-                matches!(detfd.ty(), FdType::Pipe) || detfd.is_internal_socket()
+                matches!(detfd.ty(), FdType::Pipe | FdType::Tty) || detfd.is_internal_socket()
             })
             .unwrap_or(false),
         None => false,

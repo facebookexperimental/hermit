@@ -612,9 +612,12 @@ impl<T: RecordOrReplay> Detcore<T> {
             FdType::Userfaultfd => {
                 return Err("a userfaultfd, whose lines Detcore does not model".to_owned());
             }
-            FdType::Socket | FdType::Regular | FdType::Pipe | FdType::Memfd | FdType::Rng => {
-                file_kind(model.ty, stat, status)?
-            }
+            FdType::Socket
+            | FdType::Regular
+            | FdType::Pipe
+            | FdType::Memfd
+            | FdType::Rng
+            | FdType::Tty => file_kind(model.ty, stat, status)?,
         })
     }
 }

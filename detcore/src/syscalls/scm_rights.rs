@@ -2056,6 +2056,24 @@ impl<T: RecordOrReplay> Detcore<T> {
                 guest.thread_state().defer_released_rights(unjoined);
             }
         }
+        // A received pseudo-terminal end, such as the console master crun
+        // hands conmon, is polled in turns as a pipe
+        // (`Detcore::poll_pty_in_turns`).
+        for &fd in &recorded {
+            let pty = guest
+                .thread_state()
+                .with_detfd(fd, |detfd| {
+                    detfd
+                        .stat()
+                        .is_some_and(|stat| crate::fd::is_pty(stat.mode, stat.rdev))
+                })
+                .unwrap_or(false);
+            if pty && let Err(errno) = self.poll_pty_in_turns(guest, fd).await {
+                warn!(
+                    "[detcore] received pseudo-terminal fd {fd} stays physically blocking: {errno}"
+                );
+            }
+        }
         Ok(recorded)
     }
 

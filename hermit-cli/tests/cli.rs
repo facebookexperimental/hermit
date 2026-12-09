@@ -9564,9 +9564,8 @@ fn detcore_omits_the_procfs_names_outside_the_level_on(test: &str, among: &[&str
         "/proc/sys/kernel/random/poolsize",
         "/proc/sys/fs/binfmt_misc",
         "/proc/sys/user",
-        "/proc/self/limits",
+        "/proc/self/personality",
         "/proc/self/attr",
-        "/proc/self/oom_score_adj",
         "/proc/self/loginuid",
         "/proc/thread-self/wchan",
     ];
@@ -9583,12 +9582,24 @@ fn detcore_omits_the_procfs_names_outside_the_level_on(test: &str, among: &[&str
         "/proc/sys/vm/overcommit_memory",
         "/proc/self/status",
         "/proc/self/task",
+        // In the minimal level since 387401dc and 74ae693a: rendered from the
+        // guest's virtual resource limits and oom_score_adj.
+        "/proc/self/limits",
+        "/proc/self/oom_score_adj",
     ];
     // KVM's own /proc refuses these level names: its directories (design
     // note, slices B3 and B4), but the caller's own task directories, which
-    // Detcore serves (package K slice K10). A process's `io` is Detcore's on
+    // Detcore serves (package K slice K10); and a process's `limits` and
+    // `oom_score_adj`, which Detcore serves over the kernel's file
+    // (387401dc, 74ae693a) and does not yet render without it, as every
+    // per-process file it renders needs a tag its inode numbers have no
+    // room for (`procfs_inode::TAG_BITS`). A process's `io` is Detcore's on
     // every backend (slice N3 of the kvm lane's verify-100 plan).
-    let kvm_refuses = ["/proc/sys/fs"];
+    let kvm_refuses = [
+        "/proc/sys/fs",
+        "/proc/self/limits",
+        "/proc/self/oom_score_adj",
+    ];
     // What KVM's own /proc (until slice B4 of
     // https://github.com/rrnewton/hermit/issues/4266 removes it) and its
     // missing inotify leave unchecked, which the guest names in its output.
@@ -19443,9 +19454,12 @@ fn no_namespace_gives_a_new_pid_namespace_child_its_chosen_id() {
 /// the last as made and reports their host IDs. Such a child's own
 /// `set_tid`, two levels short of Hermit's namespace, is refused in both
 /// kinds of run by the refusal of `set_tid` in a nested namespace (#4155). A
-/// guest cannot reach the seccomp class, nor make a PID namespace for its
-/// children other than with `CLONE_NEWPID`: Detcore refuses seccomp with
-/// ENOSYS, and unshare and setns with EPERM. A clone3 whose struct
+/// guest cannot reach the seccomp class: its seccomp filters are Detcore's,
+/// applied to the guest's own call at its entry and never installed in the
+/// kernel, so a fork after an allow-all filter takes its chosen ID as Linux
+/// gives its child the next. Nor can it make a PID namespace for its
+/// children other than with `CLONE_NEWPID`: Detcore refuses unshare and
+/// setns with EPERM. A clone3 whose struct
 /// clone_args itself Detcore cannot read is refused by name in every kind of
 /// run, since it could carry a `set_tid` Detcore cannot check (#4370).
 #[test]
@@ -19615,17 +19629,18 @@ fn no_namespace_refuses_before_the_task_a_call_that_cannot_carry_a_chosen_id() {
             stderr(&output)
         );
     }
+    // Since 0afab627 Detcore keeps the filter and Linux's answer is the
+    // guest's: before, Detcore refused seccomp with ENOSYS and the guest
+    // exited 1 ("seccomp: Function not implemented").
+    let native = native_chosen_ids_fixture(own_pid_namespace(), &["seccomp"]);
+    assert_success(&native, &["native", "seccomp"]);
+    assert_eq!(stdout(&native), "fork after seccomp: child +1\n");
     let output =
         no_namespace_in_own_pid_namespace(own_pid_namespace(), &["--pid-base=5000"], &["seccomp"]);
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "seccomp: {}",
-        stderr(&output)
-    );
+    assert_success(&output, &["seccomp"]);
     assert_eq!(
         stdout(&output),
-        "seccomp: Function not implemented\n",
+        stdout(&native),
         "seccomp: {}",
         stderr(&output)
     );
@@ -80167,19 +80182,93 @@ fn fifo_rdwr_read_guest() -> &'static Path {
     })
 }
 
+static PTY_READ_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+fn pty_read_guest() -> &'static Path {
+    PTY_READ_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("pty-read-beside-writer");
+        fs::create_dir_all(&build_root).expect("failed to create pty-read directory");
+        let guest = build_root.join("pty_read_beside_writer");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/pty_read_beside_writer.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile pty-read guest");
+        assert!(
+            output.status.success(),
+            "pty-read guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+/// A blocking read of a pseudo-terminal master returns the bytes a child
+/// writes to the slave 100 ms later, natively and under `hermit run
+/// --strict`, both for the master its process opened and for a copy received
+/// through SCM_RIGHTS, as conmon receives crun's console master. Before the
+/// fix Hermit ran the read in the kernel, holding the turn, so the writer
+/// never ran and the run hung until a wall bound ended it (podman's
+/// 075-exec.bats "leak check"); now Detcore polls a pseudo-terminal end in
+/// turns, as a pipe. The Hermit run has a CPU-time budget for its work and a
+/// wall backstop only for a hang that burns no CPU.
+#[test]
+fn a_pty_read_beside_its_writer_returns_its_bytes() {
+    let guest = pty_read_guest();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    for mode in ["direct", "received"] {
+        let expected = format!("{mode} master read 7 bytes\n");
+        let native = Command::new(guest)
+            .arg(mode)
+            .stdin(Stdio::null())
+            .output()
+            .expect("failed to run the pty-read guest natively");
+        assert!(native.status.success(), "native {mode}: {native:?}");
+        assert_eq!(stdout(&native), expected, "native");
+        let mut command = hermit_command(&[
+            "run",
+            "--strict",
+            "--",
+            guest.to_str().expect("guest path is UTF-8"),
+            mode,
+        ]);
+        let evidence = directory.path().join(format!("hermit-{mode}"));
+        let status = kvm_cancellation::bounded_command_with_budgets(
+            &mut command,
+            &evidence,
+            Duration::from_secs(30),
+            Duration::from_secs(120),
+            "pty-read CPU budget",
+        );
+        let out = fs::read_to_string(evidence.join("stdout")).unwrap_or_default();
+        let err = fs::read_to_string(evidence.join("stderr")).unwrap_or_default();
+        assert!(
+            status.success(),
+            "{mode}: {status:?}\nstdout:\n{out}\nstderr:\n{err}"
+        );
+        assert_eq!(out, expected, "stderr:\n{err}");
+    }
+}
+
 /// A thread's blocking read of a FIFO its process opened `O_RDWR` returns the
 /// four bytes another thread writes 100 ms later, natively and under
 /// `hermit run --strict` (https://github.com/facebookexperimental/hermit/issues/585).
 /// On Linux an `O_RDWR` open of a FIFO never waits for a peer (fs/pipe.c
 /// `fifo_open`), and the read waits on the pipe until the write fills it
-/// (`pipe_read`, `pipe_write`). Under Hermit the reader enters `read` while the
-/// writer is still stopped in `clone3`, which never runs again: the run makes
-/// no progress until a wall bound ends it. The FIFO is made in a directory
-/// private to this test. The Hermit run has a CPU-time budget for its work and
-/// a wall backstop only for a hang that burns no CPU. Ignored until #585 is
-/// fixed; the fix removes the ignore in the same change.
+/// (`pipe_read`, `pipe_write`). Before the fix, Hermit ran the reader's `read`
+/// in the kernel while the writer was still stopped in `clone3`, which never
+/// ran again, and the run made no progress until a wall bound ended it; now
+/// Detcore polls such a FIFO in turns, as a pipe, since an `O_RDWR`
+/// description is its own peer. The FIFO is made in a directory private to
+/// this test. The Hermit run has a CPU-time budget for its work and a wall
+/// backstop only for a hang that burns no CPU.
 #[test]
-#[ignore = "hermit#585: a thread's blocking read of a FIFO its process opened O_RDWR holds the turn, so the writer thread never runs and the run hangs until the wall backstop (https://github.com/facebookexperimental/hermit/issues/585)"]
 fn a_fifo_read_beside_its_writer_thread_returns_its_bytes() {
     let guest = fifo_rdwr_read_guest();
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();

@@ -1952,6 +1952,17 @@ fn rendered_procfs_seek(
 }
 
 /// Why a stat Detcore takes for its own bookkeeping failed.
+/// Which device an open returned (`Detcore::opened_device`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenedDevice {
+    /// One of Linux's random devices (`crate::fd::is_random_device`).
+    Random,
+    /// A pseudo-terminal end (`crate::fd::is_pty`).
+    Pty,
+    /// Anything else.
+    Other,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatFailure {
     /// The stat call failed: the kernel's answer, or under record and replay
@@ -6275,9 +6286,15 @@ impl<T: RecordOrReplay> Detcore<T> {
         fd: RawFd,
         peer: FifoPeer,
     ) {
-        let Ok((awaiting, logically_nonblocking)) = guest.thread_state().with_detfd(fd, |detfd| {
-            (detfd.fifo_awaiting_guest_peer(), detfd.is_nonblocking())
-        }) else {
+        let Ok((awaiting, logically_nonblocking, reads_and_writes)) =
+            guest.thread_state().with_detfd(fd, |detfd| {
+                (
+                    detfd.fifo_awaiting_guest_peer(),
+                    detfd.is_nonblocking(),
+                    detfd.status_flags() & libc::O_ACCMODE == libc::O_RDWR,
+                )
+            })
+        else {
             return;
         };
         if !awaiting || logically_nonblocking {
@@ -6289,7 +6306,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         let kernel_nonblocking = crate::fifo_peer::kernel_nonblocking(tid, fd);
         let joins = match kernel_nonblocking {
             Some(true) => true,
-            Some(false) => crate::fifo_peer::guest_holds_peer(tid, fd, peer),
+            // An O_RDWR description is itself a reader and a writer of the
+            // FIFO (`fifo_open` counts it in both `r_counter` and
+            // `w_counter`, fs/pipe.c), so another thread reading or writing
+            // through it is the guest peer a blocking call waits for
+            // (https://github.com/facebookexperimental/hermit/issues/585).
+            Some(false) => reads_and_writes || crate::fifo_peer::guest_holds_peer(tid, fd, peer),
             None => false,
         };
         if !joins {
@@ -8835,15 +8857,25 @@ impl<T: RecordOrReplay> Detcore<T> {
                 // Detcore could not classify must not read the host.
                 let fd_type = if fd_type == FdType::Regular && !call.flags().contains(OFlag::O_PATH)
                 {
-                    match self
-                        .opened_random_device(guest, fd, host_stat.as_ref())
-                        .await
-                    {
-                        Ok(true) => {
+                    match self.opened_device(guest, fd, host_stat.as_ref()).await {
+                        Ok(OpenedDevice::Random) => {
                             guest.thread_state().classify_random_device(fd)?;
                             FdType::Rng
                         }
-                        Ok(false) => fd_type,
+                        // A pseudo-terminal end is polled in turns as a pipe
+                        // (`poll_pty_in_turns`).
+                        Ok(OpenedDevice::Pty) => match self.poll_pty_in_turns(guest, fd).await {
+                            Ok(true) => FdType::Tty,
+                            Ok(false) => fd_type,
+                            Err(errno) => {
+                                warn!(
+                                    "[detcore] pseudo-terminal fd {fd} stays physically \
+                                     blocking: {errno}"
+                                );
+                                fd_type
+                            }
+                        },
+                        Ok(OpenedDevice::Other) => fd_type,
                         // Under record and replay, a buffer the guest's
                         // address space could not provide was never
                         // recorded; continuing would consume a different
@@ -11063,17 +11095,81 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// `fstat` through the recording ([`Self::recorded_fstat`]). Under record
     /// and replay the latter is always used: replay's descriptor is a
     /// placeholder, so only the recorded result names the device.
+    #[cfg(test)]
     async fn opened_random_device<G: Guest<Self>>(
         &self,
         guest: &mut G,
         fd: RawFd,
         stat: Option<&libc::stat>,
     ) -> Result<bool, StatFailure> {
+        Ok(self.opened_device(guest, fd, stat).await? == OpenedDevice::Random)
+    }
+
+    /// Which device, if any, the descriptor `fd` an open just returned is:
+    /// one of Linux's random devices or a pseudo-terminal end, by the host
+    /// `fstat` the open already took (`stat`, when metadata is virtualized)
+    /// or by one `fstat` through the recording ([`Self::recorded_fstat`]).
+    async fn opened_device<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+        stat: Option<&libc::stat>,
+    ) -> Result<OpenedDevice, StatFailure> {
         let stat = match stat {
             Some(stat) if !self.cfg.recordreplay_modes => *stat,
             _ => self.recorded_fstat(guest, fd).await?,
         };
-        Ok(crate::fd::is_random_device(stat.st_mode, stat.st_rdev))
+        Ok(if crate::fd::is_random_device(stat.st_mode, stat.st_rdev) {
+            OpenedDevice::Random
+        } else if crate::fd::is_pty(stat.st_mode, stat.st_rdev) {
+            OpenedDevice::Pty
+        } else {
+            OpenedDevice::Other
+        })
+    }
+
+    /// Makes `fd`, a pseudo-terminal end (`crate::fd::is_pty`, which the
+    /// caller decided from its `fstat`), physically nonblocking and polled in
+    /// turns as a pipe is (`FdType::Tty`), the guest's own `O_NONBLOCK` kept
+    /// logical: a blocking read of it waits in Detcore's turns
+    /// (`execute_nonblockable_fd_syscall`) instead of in the kernel holding
+    /// the turn, so the guest task that writes the other end can run. A
+    /// `read` or `poll` of a terminal first flushes the input the other end
+    /// queued (`tty_buffer_flush_work` in `n_tty_read` and `n_tty_poll`,
+    /// drivers/tty/n_tty.c), so whether an attempt finds the bytes is decided
+    /// by the guest writes before it. Run mode only, as for a FIFO
+    /// (`fifo_polls_if_a_guest_holds_its_peer`): Replayer's descriptor is a
+    /// placeholder. A terminal the run inherited from outside the guest
+    /// (`DetFd::inherited_external_read`) keeps its external path: making it
+    /// nonblocking would change the open file the launcher's shell shares.
+    /// Whether the descriptor joined.
+    pub(crate) async fn poll_pty_in_turns<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+    ) -> Result<bool, Errno> {
+        if self.cfg.recordreplay_modes || !self.cfg.use_nonblocking_sockets() {
+            return Ok(false);
+        }
+        let (external, path_only, physical) = guest.thread_state().with_detfd(fd, |detfd| {
+            (
+                detfd.inherited_external_read().is_some(),
+                detfd.status_flags() & libc::O_PATH != 0,
+                detfd.physically_nonblocking(),
+            )
+        })?;
+        if external || path_only {
+            return Ok(false);
+        }
+        if !physical {
+            self.inject_physical_nonblocking(guest, fd).await?;
+        }
+        guest.thread_state().with_detfd(fd, |detfd| {
+            detfd.set_type(FdType::Tty);
+            detfd.set_physically_nonblocking();
+        })?;
+        info!("[detcore] fd {fd} is a pseudo-terminal end; polling it in turns as a pipe");
+        Ok(true)
     }
 
     /// [`Self::recorded_fstat`] of a descriptor an `SCM_RIGHTS` receive
@@ -13235,7 +13331,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 Ok(self.record_or_replay(guest, call).await?)
             }
 
-            FdType::Socket | FdType::Pipe => {
+            FdType::Socket | FdType::Pipe | FdType::Tty => {
                 trace!(
                     "Possibly blocking read call on {:?} fd {}",
                     fd_type,
@@ -14403,7 +14499,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             self.execute_blocking_pipe_write(guest, call, open_file_id)
                 .await
         } else if physically_nonblocking
-            && matches!(fd_type, FdType::Socket | FdType::Pipe | FdType::Eventfd)
+            && matches!(
+                fd_type,
+                FdType::Socket | FdType::Pipe | FdType::Eventfd | FdType::Tty
+            )
         {
             self.execute_nonblockable_fd_syscall(guest, call).await
         } else if guest.config().deterministic_io {
@@ -14665,7 +14764,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             self.execute_blocking_pipe_writev(guest, call, open_file_id)
                 .await
         } else if physically_nonblocking
-            && matches!(fd_type, FdType::Socket | FdType::Pipe | FdType::Eventfd)
+            && matches!(
+                fd_type,
+                FdType::Socket | FdType::Pipe | FdType::Eventfd | FdType::Tty
+            )
         {
             self.execute_nonblockable_fd_syscall(guest, call).await
         } else {
@@ -15133,7 +15235,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             let result = self.execute_nonblockable_fd_syscall(guest, call).await;
             crate::syscalls::timerfd::finish_readv(guest, call.fd(), call.iov(), call.len(), result)
         } else if physically_nonblocking
-            && matches!(fd_type, FdType::Socket | FdType::Pipe | FdType::Eventfd)
+            && matches!(
+                fd_type,
+                FdType::Socket | FdType::Pipe | FdType::Eventfd | FdType::Tty
+            )
         {
             self.execute_nonblockable_fd_syscall(guest, call).await
         } else if fd_type == FdType::Signalfd
@@ -15532,7 +15637,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             .thread_state()
             .with_detfd(fd, |detfd| {
                 (detfd.physically_nonblocking()
-                    && matches!(detfd.ty(), FdType::Socket | FdType::Pipe | FdType::Eventfd))
+                    && matches!(
+                        detfd.ty(),
+                        FdType::Socket | FdType::Pipe | FdType::Eventfd | FdType::Tty
+                    ))
                     || (detfd.fifo_awaiting_guest_peer() && !detfd.is_nonblocking())
                     || (detfd.ty() == FdType::Timerfd && crate::syscalls::timerfd::enabled(guest))
             })
@@ -16798,7 +16906,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         self.cfg.use_nonblocking_sockets()
             && !inherited_external_read
             && match fd_type {
-                FdType::Pipe => !self.cfg.recordreplay_modes || physically_nonblocking,
+                FdType::Pipe | FdType::Tty => {
+                    !self.cfg.recordreplay_modes || physically_nonblocking
+                }
                 FdType::Socket if internal_socket => {
                     !self.cfg.recordreplay_modes || physically_nonblocking
                 }

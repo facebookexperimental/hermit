@@ -104,9 +104,8 @@ static const char* const omitted[] = {
     "/proc/sys/fs/binfmt_misc",
     "/proc/sys/user",
     /* In a process's and a thread's directory. */
-    "/proc/self/limits",
+    "/proc/self/personality",
     "/proc/self/attr",
-    "/proc/self/oom_score_adj",
     "/proc/self/loginuid",
     "/proc/thread-self/wchan",
 };
@@ -127,6 +126,9 @@ static const char* const minimal[] = {
     "/proc/sys/vm/overcommit_memory",
     "/proc/self/status",
     "/proc/self/task",
+    /* Rendered from the guest's virtual resource limits and oom_score_adj. */
+    "/proc/self/limits",
+    "/proc/self/oom_score_adj",
 };
 
 /* What a call that should have failed with ENOENT did instead. */
@@ -218,10 +220,14 @@ static void check_absent(const char* path, int kvm_local_procfs) {
   unlink(link);
 }
 
-/* The level's names that KVM's own /proc refuses: its directories. A
- * process's `io` is Detcore's on every backend now. */
+/* The level's names that KVM's own /proc refuses: its directories, and a
+ * process's `limits` and `oom_score_adj`, which Detcore serves over the
+ * kernel's file but does not yet render on every backend. A process's `io`
+ * is Detcore's on every backend now. */
 static int kvm_refuses(const char* path) {
-  return strcmp(path, "/proc/sys/fs") == 0;
+  return strcmp(path, "/proc/sys/fs") == 0 ||
+         strcmp(path, "/proc/self/limits") == 0 ||
+         strcmp(path, "/proc/self/oom_score_adj") == 0;
 }
 
 /* `path` opens; returns whether it was checked. */
@@ -435,7 +441,7 @@ static int chroot_into_proc(void) {
  * thread's directory below `task`, and a descriptor on the directory. */
 static void check_process_spellings(void) {
   char path[64];
-  snprintf(path, sizeof path, "/proc/%d/limits", (int)getpid());
+  snprintf(path, sizeof path, "/proc/%d/personality", (int)getpid());
   ABSENT(open(path, O_RDONLY), "open %s", path);
   ABSENT(access(path, F_OK), "access %s", path);
   snprintf(path, sizeof path, "/proc/self/task/%ld/personality",
@@ -449,7 +455,7 @@ static void check_process_spellings(void) {
   }
   int dir = open("/proc/self", O_RDONLY | O_DIRECTORY);
   CHECK(dir >= 0, "open /proc/self: %s", strerror(errno));
-  ABSENT(openat(dir, "limits", O_RDONLY), "openat /proc/self limits");
+  ABSENT(openat(dir, "personality", O_RDONLY), "openat /proc/self personality");
   fd = openat(dir, "status", O_RDONLY);
   CHECK(fd >= 0, "openat /proc/self status: %s", strerror(errno));
   if (fd >= 0) {
