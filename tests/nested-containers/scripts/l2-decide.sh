@@ -30,8 +30,10 @@
 #       reproduced its recording; it is not a determinism result.
 #     - startup_unmonitored is false: observed from the first instruction.
 #     - The guest exited 0 with no signal.
-#     - run1 and run2 runtime are present, on one recorded backend (receipt mode: the backend
-#       meta.txt names), with no host mount followed and no exit reconcile left untaken.
+#     - run1 and run2 runtime are present, with no host mount followed and no exit reconcile left
+#       untaken. Where the runs record a dispatch backend, they record one, and in receipt mode the
+#       one meta.txt names. reverie-kvm records none by design, and there the backend rests on the
+#       invocation.
 #   Observation (each run's output):
 #     - No unobserved-receive warning. Hermit prints ":: recvmsg calls whose buffers were
 #       unobservable after the call (compared as 'unobserved' buffer-digest entries): run1=N,
@@ -157,17 +159,24 @@ if v is not None:
             why.append('%s host_mounts_followed=%d' % (run, len(stats['host_mounts_followed'])))
         if stats.get('exit_reconcile_not_taken'):
             why.append('%s exit_reconcile_not_taken: %s' % (run, str(stats['exit_reconcile_not_taken'])[:160]))
+    # The report names a run's backend only in its dispatch statistics. reverie-kvm records none
+    # (KvmBackendStats::dispatch_stats returns None by design: every syscall leaves the guest as a
+    # VM exit), so on KVM the report holds no backend at all. This term checks what the report does
+    # record: both runs on one backend, and in receipt mode the backend meta.txt asked for. Where
+    # neither run records one, the backend rests on the invocation (meta.txt's backend, which is the
+    # hermit command's --backend); the claim line says so.
     known = sorted(b for b in backends if b)
-    if None in backends:
-        why.append('dispatch backend unrecorded')
+    asked = sorted(set(re.findall(r'^backend=(.*)$', meta, re.M))) if mode == 'receipt' else []
     if len(known) > 1:
         why.append('runs dispatched on %s' % '/'.join(known))
+    elif known and None in backends:
+        why.append('one run recorded dispatch backend %s and the other none' % known[0])
     elif known:
         shown['backend'] = known[0]
-        if mode == 'receipt':
-            asked = sorted(set(re.findall(r'^backend=(.*)$', meta, re.M)))
-            if asked != known:
-                why.append('meta.txt backend=%s but the runs dispatched on %s' % ('/'.join(asked) or 'unrecorded', known[0]))
+        if mode == 'receipt' and asked != known:
+            why.append('meta.txt backend=%s but the runs dispatched on %s' % ('/'.join(asked) or 'unrecorded', known[0]))
+    elif backends:
+        shown['backend'] = '%s (from the invocation; the report records no dispatch backend)' % ('/'.join(asked) or 'unrecorded')
 
 # Observation, in each run's output.
 WARNING = re.compile(r"recvmsg calls whose buffers were unobservable after the call "
