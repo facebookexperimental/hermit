@@ -33855,10 +33855,9 @@ fn a_host_detach_after_the_last_mount_call_is_counted_at_exit() {
 /// churn.
 #[test]
 fn a_host_detach_below_a_copy_of_hermits_cover_in_a_chrooted_rbind_is_applied() {
-    // The guest binds the fixture's directory recursively (a bind of `/`
-    // meets the host's autofs mounts, unbindable and locked, which Linux
-    // refuses to copy: EPERM, `copy_tree`), then chroots into the copy and
-    // waits there on the fixture's fifos.
+    // The guest binds the fixture's directory recursively (enough for the
+    // case; a bind of `/` is a_guest_recursive_bind_of_root_answers_as_linux),
+    // then chroots into the copy and waits there on the fixture's fifos.
     let (fixture, guest_out, err, summary) = host_detach_while_guest_waits(
         r#"mkdir -p /tmp/r && mount --rbind "$1" /tmp/r && exec /usr/bin/python3 -c '
 import os
@@ -33895,6 +33894,100 @@ print("guest-ok", flush=True)
         .unwrap_or_else(|error| panic!("the run's summary is not JSON ({error}):\n{err}"));
     assert!(summary["host_mounts_followed"].is_null(), "{summary}");
     assert!(summary["exit_reconcile_not_taken"].is_null(), "{summary}");
+}
+
+/// A guest's recursive bind of `/` (`mount("/", dir, NULL, MS_BIND | MS_REC)`,
+/// as a build tool that roots a chroot at a copy of the whole tree makes it)
+/// answers as in a rootless container: 0. Natively, in a user and mount
+/// namespace nested in another (standing in for Hermit's container and the
+/// guest's nested user namespace), the copy of the host's tree, autofs
+/// mounts included, is made. Every mount of that copy but its top is
+/// locked, and Linux copies a locked mount unless it is also unbindable
+/// (`copy_tree`, fs/namespace.c: EPERM for a mount both unbindable and
+/// locked, whose skipping would reveal what it covers). On a host with autofs
+/// mounts outside `/proc` and `/sys`, Hermit's container made them
+/// unbindable, as Linux 6.19's autofs workaround needed (922a6f34c175), and
+/// the lock then made them locked as well, so the guest's call answered
+/// EPERM (dh-rtsuxh). On a host without such mounts this case shows nothing
+/// of autofs and still checks the bind.
+fn a_guest_recursive_bind_of_root_answers_as_linux(backend: &str) {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let autofs = fs::read_to_string("/proc/self/mountinfo")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (left, right) = line.split_once(" - ")?;
+            (right.split_whitespace().next() == Some("autofs"))
+                .then(|| left.split_whitespace().nth(4).map(str::to_owned))?
+        })
+        .filter(|point| !point.starts_with("/proc") && !point.starts_with("/sys"))
+        .count();
+    eprintln!("{backend}: host autofs mounts outside /proc and /sys: {autofs}");
+    let guest = r#"
+        mkdir -p "$1/r"
+        exec /usr/bin/python3 -c '
+import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+r = libc.mount(b"/", sys.argv[1].encode(), None, 4096 | 16384, None)
+print("rbind", 0 if r == 0 else ctypes.get_errno(), flush=True)
+' "$1/r"
+    "#;
+    let target = directory.path().to_str().unwrap();
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--",
+            "unshare",
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--",
+            "/bin/sh",
+            "-c",
+            guest,
+            "guest",
+            target,
+        ])
+        .output()
+        .expect("run the native leg");
+    assert_eq!(stdout(&native), "rbind 0\n", "native: {native:?}");
+    let mount = format!("type=tmpfs,target={target}");
+    let args = [
+        "--backend",
+        backend,
+        "run",
+        "--strict",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--base-env=minimal",
+        "--mount",
+        &mount,
+        "--",
+        "/bin/sh",
+        "-c",
+        guest,
+        "guest",
+        target,
+    ];
+    let output = hermit(&args);
+    let log = stderr(&output);
+    assert!(output.status.success(), "{backend}: {log}");
+    assert_eq!(stdout(&output), "rbind 0\n", "{backend}: {log}");
+}
+
+#[test]
+fn run_ptrace_a_guest_recursive_bind_of_root_answers_as_linux() {
+    a_guest_recursive_bind_of_root_answers_as_linux("ptrace");
+}
+
+#[test]
+fn run_kvm_a_guest_recursive_bind_of_root_answers_as_linux() {
+    if kvm_unavailable("run_kvm_a_guest_recursive_bind_of_root_answers_as_linux") {
+        return;
+    }
+    a_guest_recursive_bind_of_root_answers_as_linux("kvm");
 }
 
 /// A host detach of a hidden mount the guest's lookups reach stops the run
@@ -34183,9 +34276,13 @@ echo "exit=$?"
     // guest lookup reaches the place (`why_a_detach_stops`). That stop is
     // host churn, not an answer of the routes: the hermit leg is retried, at
     // most HOST_CHURN_ATTEMPTS times, only for a stop naming a mount outside
-    // this test's own directory, only after the routes it answered matched,
-    // and each retry is printed (HOST-CHURN-RETRY) so it is never silent.
-    const HOST_CHURN_ATTEMPTS: usize = 3;
+    // this test's own directory, only after the routes it answered matched.
+    // Each retry is printed (HOST-CHURN-RETRY), and a finished test that
+    // needed one appends its `RetryRecordV1` line (signature
+    // `host_input_changed`) to the run's retry record, which the ledger
+    // counts as FLAKY: never a silent or a clean pass.
+    const HOST_CHURN_ATTEMPTS: u64 = 3;
+    let name = "hermits_covers_are_locked_for_the_guest_as_in_a_rootless_container";
     let own = directory.path().to_str().unwrap();
     for attempt in 1..=HOST_CHURN_ATTEMPTS {
         let (hermit, hermit_err) = run("hermit");
@@ -34198,16 +34295,100 @@ echo "exit=$?"
         match churn {
             Some(line) if attempt < HOST_CHURN_ATTEMPTS && expected.starts_with(answered) => {
                 eprintln!(
-                    "HOST-CHURN-RETRY hermits_covers_are_locked_for_the_guest_as_in_a_rootless_container: \
-                     attempt {attempt} of at most {HOST_CHURN_ATTEMPTS} stopped on host churn: {line}"
+                    "HOST-CHURN-RETRY {name}: attempt {attempt} of at most {HOST_CHURN_ATTEMPTS} \
+                     stopped on host churn: {line}"
                 );
             }
             _ => {
+                skid_overshoot::record_infrastructure_retry(
+                    name,
+                    Some("ptrace"),
+                    attempt,
+                    skid_overshoot::HOST_INPUT_CHANGED_SIGNATURE,
+                    if hermit == expected { "PASS" } else { "FAIL" },
+                );
                 assert_eq!(hermit, expected, "hermit stderr:\n{hermit_err}");
                 return;
             }
         }
     }
+}
+
+/// The record the cover-routes test appends after a host-churn retry
+/// ([`skid_overshoot::record_infrastructure_retry`]) has the ledger's
+/// `RetryRecordV1` fields, no others (that type refuses unknown fields),
+/// and classifies each retried attempt as understood infrastructure with
+/// the `host_input_changed` signature, so the rollup counts a pass after a
+/// retry as a FLAKY pass and a failure after one as a product failure.
+#[test]
+fn host_churn_retry_record_matches_the_retry_rollup_schema() {
+    let flaky: serde_json::Value =
+        serde_json::from_str(&skid_overshoot::infrastructure_retry_record_json(
+            "routes",
+            Some("ptrace"),
+            2,
+            skid_overshoot::HOST_INPUT_CHANGED_SIGNATURE,
+            "PASS",
+        ))
+        .unwrap();
+    let mut keys: Vec<&str> = flaky
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "attempt_classes",
+            "attempt_error_kinds",
+            "attempt_outcomes",
+            "attempt_signatures",
+            "attempts",
+            "backend",
+            "final_outcome",
+            "flaky_pass",
+            "mode",
+            "retries",
+            "test",
+        ]
+    );
+    assert_eq!(flaky["test"], "routes");
+    assert_eq!(flaky["backend"], "ptrace");
+    assert_eq!(flaky["attempts"], 2);
+    assert_eq!(flaky["retries"], 1);
+    assert_eq!(
+        flaky["attempt_outcomes"],
+        serde_json::json!(["ERROR", "PASS"])
+    );
+    assert_eq!(
+        flaky["attempt_classes"],
+        serde_json::json!(["understood_infrastructure_failure", null])
+    );
+    assert_eq!(
+        flaky["attempt_error_kinds"],
+        serde_json::json!(["infrastructure", null])
+    );
+    assert_eq!(
+        flaky["attempt_signatures"],
+        serde_json::json!(["host_input_changed", null])
+    );
+    assert_eq!(flaky["final_outcome"], "PASS");
+    assert_eq!(flaky["flaky_pass"], true);
+    let failed: serde_json::Value =
+        serde_json::from_str(&skid_overshoot::infrastructure_retry_record_json(
+            "routes",
+            None,
+            3,
+            skid_overshoot::HOST_INPUT_CHANGED_SIGNATURE,
+            "FAIL",
+        ))
+        .unwrap();
+    assert_eq!(failed["retries"], 2);
+    assert_eq!(failed["flaky_pass"], false);
+    assert_eq!(failed["attempt_classes"][2], "product_failure");
+    assert_eq!(failed["attempt_signatures"][1], "host_input_changed");
 }
 
 /// The host-`/etc` fixture of the two tests below, run inside an

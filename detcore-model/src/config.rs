@@ -1358,8 +1358,9 @@ pub struct Config {
 
     /// **Internal:** Print a one-time notice on Hermit's standard error when a guest path
     /// lookup under one of [`Self::autofs_roots`] fails with `ELOOP`: hermit-cli made those
-    /// autofs mounts unbindable in the container, so a key it did not pre-trigger consults
-    /// the host daemon, mounts only in the host's namespace, and the lookup loops to
+    /// autofs mounts shared in the container (slaves of its own under the lock), cut from
+    /// the host's propagation, so a key it did not pre-trigger consults the host daemon,
+    /// mounts only in the host's namespace, and the lookup loops to
     /// `ELOOP` in the guest's. `hermit run` sets it where Detcore runs in Hermit's own
     /// process (the ptrace backend), so the notice reaches Hermit's stderr and never the
     /// guest's. Nothing the guest observes depends on it. The DBT backend's runtime reads

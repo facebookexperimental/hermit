@@ -910,10 +910,11 @@ impl IdentityGuard {
     /// ([`Self::record_plan`]), which a copy does not keep (it lists them in
     /// the tree's preorder): the record's rows and the rows each installation
     /// made are restated in the copy's IDs
-    /// (`detcore_model::container_mounts::copy_correspondence`). A copy keeps
-    /// no mount unbindable, so the host's autofs mounts that a lookup still
-    /// reaches are made unbindable again, as [`namespace_container`] made
-    /// them. Nothing where nothing asked for it.
+    /// (`detcore_model::container_mounts::copy_correspondence`). The host's
+    /// autofs mounts, which [`namespace_container`] made shared, are slaves
+    /// of the container's in the copy, which lookups and a recursive bind
+    /// both pass: nothing is made again after the copy. Nothing where nothing
+    /// asked for it.
     pub(super) fn lock_mounts_if_asked(&mut self) -> Result<(), Error> {
         if !self.lock_in_init {
             return Ok(());
@@ -948,33 +949,7 @@ impl IdentityGuard {
                     })?;
                 }
             }
-            *recorded = Some(after.clone());
-        }
-        for row in after
-            .iter()
-            .filter(|row| row.fstype.as_slice() == b"autofs")
-        {
-            let Some(point) =
-                detcore_model::container_mounts::unescape_mountinfo_path(&row.mountpoint)
-            else {
-                continue;
-            };
-            let point = Path::new(std::ffi::OsStr::from_bytes(&point));
-            // Only a mount the path still reaches: a later mount of the setup
-            // may cover it, or stand at its place.
-            let reached = open_path(point)
-                .ok()
-                .and_then(|fd| mount_id_for_fd(fd.as_raw_fd()).ok())
-                == Some(row.raw_mount_id);
-            if reached {
-                let _ = nix::mount::mount(
-                    None::<&str>,
-                    point,
-                    None::<&str>,
-                    nix::mount::MsFlags::MS_UNBINDABLE,
-                    None::<&str>,
-                );
-            }
+            *recorded = Some(after);
         }
         self.mounts_locked = true;
         Ok(())
@@ -2471,17 +2446,33 @@ pub(super) fn namespace_container(
         .mount(Mount::new("/").rprivate());
     // Since Linux 6.19 (commit 922a6f34c175), autofs refuses a lookup from
     // a mount namespace that does not own the autofs mount when the mount
-    // is strictly private, returning EPERM where native returns ENOENT or
-    // automounts (fs/autofs/root.c, autofs_d_automount). Making just the
-    // autofs mounts unbindable after the recursive-private remount keeps
-    // the propagation cut (unbindable mounts receive nothing) while
-    // letting lookups reach the daemon, so missing names answer ENOENT.
+    // is strictly private (neither shared, a slave nor unbindable),
+    // returning EPERM where native returns ENOENT or automounts
+    // (fs/autofs/root.c, autofs_d_automount). Making just the autofs
+    // mounts shared after the recursive-private remount gives each a new
+    // peer group that nothing outside the container joins, so the
+    // propagation cut holds, while lookups reach the daemon and missing
+    // names answer ENOENT. Where the container locks its mounts, the lock's
+    // copy, made for a less privileged user namespace, makes each a slave of
+    // this namespace's (`copy_mnt_ns`, `CL_SHARED_TO_SLAVE`), not strictly
+    // private either, which receives nothing: the setup mounts nothing here
+    // after the copy. A slave keeps its master only while this namespace has
+    // a member; when it ends, its slaves become private (`do_make_slave`), and
+    // a lookup that would trigger an automount answers EPERM, as in a native
+    // private namespace. The container's first process and keeper stay in
+    // it until they exit, which comes after the init's exit when the run ends
+    // by itself (each waits for the process it forked). When one of them is
+    // killed instead, the kernel kills the init only afterwards
+    // (`PR_SET_PDEATHSIG`), so the guest's last moments may see these mounts
+    // private. A recursive bind copies a shared or slave mount, locked or
+    // not; it refused the unbindable ones once the lock had locked them too
+    // (`copy_tree`: EPERM for a mount both unbindable and locked, dh-rtsuxh).
     // Keys the launcher pre-triggered are already mounted in the copied
     // tree; other real keys mount only in the host's namespace and the
     // lookup loops to ELOOP, which Detcore explains once
     // (DetConfig::notice_autofs_eloop).
     for mountpoint in host_autofs_mountpoints()? {
-        container.mount(Mount::new(mountpoint).flags(MountFlags::MS_UNBINDABLE));
+        container.mount(Mount::new(mountpoint).flags(MountFlags::MS_SHARED));
     }
 
     apply_affinity(&mut container, pin_threads, cpu_profile_source)?;

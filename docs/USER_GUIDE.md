@@ -2361,8 +2361,8 @@ slash-containing program path) and pins them for the run, so those paths
 behave natively. A name that does not exist under an autofs mount
 answers `ENOENT`, as natively. A *real* automount key outside that set —
 another user's home, a volume the program reaches only mid-run — does
-not automount in the guest: the container holds autofs mounts
-unbindable to keep its mount table fixed, so the host daemon mounts the
+not automount in the guest: the container cuts its autofs mounts from
+the host's mount propagation to keep its mount table fixed, so the host daemon mounts the
 key only in the host's namespace and the guest lookup fails with
 `ELOOP`. On the ptrace backend Hermit prints one notice per run on
 stderr naming the path and the remedy: run with the path as (or under)

@@ -310,8 +310,9 @@ fn host_autofs_root(missing_leaf: &str) -> Option<PathBuf> {
 
 /// A missing name directly under an autofs root answers ENOENT under
 /// Hermit, exactly as natively. Before the container made its copied
-/// autofs mounts unbindable, Linux 6.19's `autofs_d_automount` refused
-/// the lookup from Hermit's recursively private container with EPERM.
+/// autofs mounts other than strictly private (unbindable, then shared since
+/// dh-rtsuxh), Linux 6.19's `autofs_d_automount` refused the lookup from
+/// Hermit's recursively private container with EPERM.
 #[test]
 #[ignore = "host-limited: needs an autofs root outside /proc and /sys whose missing names answer ENOENT; run with --run-ignored only in privileged-test.autofs_cases (docs/TESTING_ENVIRONMENTS.md)"]
 fn autofs_missing_name_is_enoent_under_hermit() {

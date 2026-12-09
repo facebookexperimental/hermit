@@ -308,7 +308,7 @@ pub fn unescape_mountinfo_path(escaped: &[u8]) -> Option<Vec<u8>> {
 /// deduplicated (stacked mounts at one mountpoint appear once), ordered
 /// parents before children (ascending component count; stable within a
 /// depth). Hermit's container setup makes exactly these mounts
-/// unbindable after its recursive-private remount, so that lookups of
+/// shared after its recursive-private remount, so that lookups of
 /// missing names under them consult the automount daemon and return
 /// ENOENT instead of the EPERM Linux 6.19 returns to a non-owner
 /// namespace on a strictly private autofs mount
