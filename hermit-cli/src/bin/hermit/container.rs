@@ -2456,12 +2456,17 @@ pub(super) fn namespace_container(
     // copy, made for a less privileged user namespace, makes each a slave of
     // this namespace's (`copy_mnt_ns`, `CL_SHARED_TO_SLAVE`), not strictly
     // private either, which receives nothing: the setup mounts nothing here
-    // after the copy, and the container's first process and keeper hold this
-    // namespace until the guest is gone (a slave whose master's namespace
-    // ends becomes private). A recursive bind copies a shared or slave
-    // mount, locked or not; it refused the unbindable ones once the lock
-    // had locked them too (`copy_tree`: EPERM for a mount both unbindable
-    // and locked, dh-rtsuxh).
+    // after the copy. A slave keeps its master only while this namespace has
+    // a member; when it ends, its slaves become private (`do_make_slave`), and
+    // a lookup that would trigger an automount answers EPERM, as in a native
+    // private namespace. The container's first process and keeper stay in
+    // it until they exit, which comes after the init's exit when the run ends
+    // by itself (each waits for the process it forked). When one of them is
+    // killed instead, the kernel kills the init only afterwards
+    // (`PR_SET_PDEATHSIG`), so the guest's last moments may see these mounts
+    // private. A recursive bind copies a shared or slave mount, locked or
+    // not; it refused the unbindable ones once the lock had locked them too
+    // (`copy_tree`: EPERM for a mount both unbindable and locked, dh-rtsuxh).
     // Keys the launcher pre-triggered are already mounted in the copied
     // tree; other real keys mount only in the host's namespace and the
     // lookup loops to ELOOP, which Detcore explains once
