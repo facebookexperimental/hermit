@@ -2249,6 +2249,44 @@ impl<T: RecordOrReplay> Detcore<T> {
             .await
     }
 
+    /// Refuse, by name, a call whose lookup the backend refused on procfs for a
+    /// task Detcore renders no procfs file for (`renders_procfs` false): one
+    /// that changed its root with chroot, or a run under record and replay.
+    /// Nothing serves that lookup, so the backend's errno is not Linux's
+    /// answer (`claims_backend_refusal`). The message says why no procfs is
+    /// rendered, after the backend's own diagnostic.
+    async fn refuse_unrendered_procfs_lookup<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        refusal: reverie::UnsupportedRefusal,
+    ) -> Result<i64, Error> {
+        let dettid = guest.thread_state().dettid;
+        let why = if guest
+            .thread_state()
+            .changed_root
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            "the task changed its root with chroot, and Detcore renders no procfs file under a \
+             changed root"
+        } else {
+            "Detcore renders no procfs file under record and replay"
+        };
+        let reason = format!(
+            "{}; {why}, so nothing serves this lookup, where Linux reads the file",
+            refusal.diagnostic
+        );
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!("[dtid {dettid}] {sysno} refused by the backend: {reason}"),
+        );
+        if !self.cfg.panic_on_unsupported_syscalls {
+            crate::tool_global::report_unsupported_syscall(guest, sysno).await;
+        }
+        self.refuse_unserviceable_operation_because(guest, sysno, refusal.errno, &reason)
+            .await
+    }
+
     /// pkey_alloc, pkey_mprotect and pkey_free, passed through.
     ///
     /// An address space that allocates or applies a protection key may hold
@@ -9640,10 +9678,11 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
             // Linux's answer ([`claims_backend_refusal`]). The rule is keyed
             // on the refusal, not on a backend.
             let refusal = guest.take_unsupported_refusal();
-            let through_bind = refusal
+            let procfs_refusal = refusal
                 .as_ref()
-                .is_some_and(|refusal| refusal.operation == reverie::UnsupportedOperation::Procfs)
-                && self.call_reaches_procfs_bind(guest, &call);
+                .is_some_and(|refusal| refusal.operation == reverie::UnsupportedOperation::Procfs);
+            let through_bind = procfs_refusal && self.call_reaches_procfs_bind(guest, &call);
+            let renders_procfs = !procfs_refusal || self.renders_procfs(guest);
             let res = match refusal {
                 Some(refusal)
                     if claims_backend_refusal(
@@ -9651,10 +9690,16 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                         &res,
                         procfs_inode::run_procfs_device(),
                         through_bind,
+                        renders_procfs,
                     ) =>
                 {
-                    self.refuse_backend_declined_call(guest, call.number(), refusal)
-                        .await
+                    if renders_procfs {
+                        self.refuse_backend_declined_call(guest, call.number(), refusal)
+                            .await
+                    } else {
+                        self.refuse_unrendered_procfs_lookup(guest, call.number(), refusal)
+                            .await
+                    }
                 }
                 refusal => {
                     crate::syscalls::helpers::judge_backend_refusal::<T, _>(
@@ -10364,6 +10409,15 @@ fn signal_ends_thread_group(status: &ExitStatus) -> bool {
 ///   synthesizes only at its `/proc` spelling, such as `self/maps`), not one
 ///   of `/proc`'s known gaps.
 ///
+/// - `Procfs` for a task Detcore renders no procfs file for
+///   (`renders_procfs` false, `Detcore::renders_procfs`): one that changed its
+///   root with chroot, or a run under record and replay. Nothing then serves
+///   the lookup: before such a task's chroot, Detcore answers its `/proc`
+///   files itself, and after it the provider's EACCES stands for every one of
+///   them, where Linux reads the file (buildah's chroot child read
+///   `/proc/sys/kernel/cap_last_cap` and exited 1). A refusal that names no
+///   object is claimed there too, as no procfs is served.
+///
 /// A `Procfs` refusal on the run's own procfs keeps the backend's answer
 /// otherwise.
 /// That procfs includes its bind mounts and its copies in other mount
@@ -10378,11 +10432,13 @@ fn claims_backend_refusal(
     result: &Result<i64, Error>,
     run_procfs: Option<u64>,
     through_bind: bool,
+    renders_procfs: bool,
 ) -> bool {
     let claimed = match refusal.operation {
         reverie::UnsupportedOperation::ChangedRoot => true,
         reverie::UnsupportedOperation::Procfs => {
             through_bind
+                || !renders_procfs
                 || refusal
                     .object
                     .is_some_and(|reached| run_procfs != Some(reached.device))
@@ -10414,25 +10470,29 @@ mod backend_refusal_claim_tests {
             &changed_root,
             &eacces(),
             Some(RUN_PROCFS),
-            false
+            false,
+            true
         ));
         assert!(claims_backend_refusal(
             &changed_root,
             &eacces(),
             None,
-            false
+            false,
+            true
         ));
         assert!(!claims_backend_refusal(
             &changed_root,
             &Ok(0),
             Some(RUN_PROCFS),
-            false
+            false,
+            true
         ));
         assert!(!claims_backend_refusal(
             &changed_root,
             &Err(Error::Errno(Errno::ENOENT)),
             Some(RUN_PROCFS),
-            false
+            false,
+            true
         ));
     }
 
@@ -10455,33 +10515,50 @@ mod backend_refusal_claim_tests {
             &on(0x9a),
             &eacces(),
             Some(RUN_PROCFS),
-            false
+            false,
+            true
         ));
-        assert!(claims_backend_refusal(&on(0x9a), &eacces(), None, false));
+        assert!(claims_backend_refusal(
+            &on(0x9a),
+            &eacces(),
+            None,
+            false,
+            true
+        ));
         assert!(!claims_backend_refusal(
             &on(RUN_PROCFS),
             &eacces(),
             Some(RUN_PROCFS),
-            false
+            false,
+            true
         ));
         assert!(!claims_backend_refusal(
             &procfs,
             &eacces(),
             Some(RUN_PROCFS),
-            false
+            false,
+            true
         ));
-        assert!(!claims_backend_refusal(&procfs, &eacces(), None, false));
+        assert!(!claims_backend_refusal(
+            &procfs,
+            &eacces(),
+            None,
+            false,
+            true
+        ));
         assert!(!claims_backend_refusal(
             &on(0x9a),
             &Ok(0),
             Some(RUN_PROCFS),
-            false
+            false,
+            true
         ));
         assert!(!claims_backend_refusal(
             &on(0x9a),
             &Err(Error::Errno(Errno::ENOENT)),
             Some(RUN_PROCFS),
-            false
+            false,
+            true
         ));
     }
 
@@ -10496,18 +10573,21 @@ mod backend_refusal_claim_tests {
             &procfs,
             &eacces(),
             Some(RUN_PROCFS),
+            true,
             true
         ));
         assert!(!claims_backend_refusal(
             &procfs,
             &eacces(),
             Some(RUN_PROCFS),
-            false
+            false,
+            true
         ));
         assert!(!claims_backend_refusal(
             &procfs,
             &Ok(0),
             Some(RUN_PROCFS),
+            true,
             true
         ));
     }
@@ -10520,8 +10600,54 @@ mod backend_refusal_claim_tests {
             &other,
             &eacces(),
             Some(RUN_PROCFS),
-            false
+            false,
+            true
         ));
+    }
+
+    /// For a task Detcore renders no procfs file for (after its chroot, or
+    /// under record and replay), a procfs refusal is claimed on the run's own
+    /// procfs too, and with no object named, but still only at its errno:
+    /// nothing serves the lookup there.
+    #[test]
+    fn a_procfs_refusal_where_detcore_renders_no_procfs_is_claimed() {
+        let procfs = refusal(reverie::UnsupportedOperation::Procfs);
+        let own = procfs.with_object(reverie::RefusedObject::new(
+            RUN_PROCFS,
+            libc::S_IFREG | 0o444,
+            Some(7),
+            false,
+        ));
+        for refusal in [&own, &procfs] {
+            assert!(!claims_backend_refusal(
+                refusal,
+                &eacces(),
+                Some(RUN_PROCFS),
+                false,
+                true
+            ));
+            assert!(claims_backend_refusal(
+                refusal,
+                &eacces(),
+                Some(RUN_PROCFS),
+                false,
+                false
+            ));
+            assert!(!claims_backend_refusal(
+                refusal,
+                &Ok(0),
+                Some(RUN_PROCFS),
+                false,
+                false
+            ));
+            assert!(!claims_backend_refusal(
+                refusal,
+                &Err(Error::Errno(Errno::ENOENT)),
+                Some(RUN_PROCFS),
+                false,
+                false
+            ));
+        }
     }
 }
 
