@@ -404,22 +404,28 @@ fn container_init_exits_when_its_hermit_parent_died_before_it_armed() {
     argv.extend_from_slice(SPINNER);
 
     let spawned = Instant::now();
-    let (mut hermit, guard, init) = start_hung_run(&argv, &[(ARMING_STALL_ENV, "1")]);
+    let (mut hermit, guard, first) = start_hung_run(&argv, &[(ARMING_STALL_ENV, "1")]);
     let outer = hermit.id() as i32;
     assert_ne!(
-        outer, init,
+        outer, first,
         "the container init must be a distinct process from the hermit CLI"
     );
+    // The init held is the one that runs hermit's container closure, found by
+    // the name the hold gives it (see
+    // `container_init_honours_signals_sent_before_it_arms`).
     let stalled = poll_until(STARTUP_BUDGET, || {
-        let comm = fs::read_to_string(format!("/proc/{init}/comm")).ok()?;
-        (comm.trim_end() == ARMING_STALL_COMM).then_some(())
+        pids_in_session(guard.0).into_iter().find(|pid| {
+            is_namespace_init(*pid)
+                && fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .is_ok_and(|comm| comm.trim_end() == ARMING_STALL_COMM)
+        })
     });
     assert!(
         stalled.is_some(),
-        "container init {init} never showed the {ARMING_STALL_COMM:?} thread name, so it \
-         is not waiting before it arms and this test cannot place the parent's death in \
-         that window. The hermit under test ignores {ARMING_STALL_ENV}; is it older than \
-         this test?"
+        "no container init of the run (the first one is {first}) showed the \
+         {ARMING_STALL_COMM:?} thread name, so none is waiting before it arms and this \
+         test cannot place the parent's death in that window. The hermit under test \
+         ignores {ARMING_STALL_ENV}; is it older than this test?"
     );
 
     // SAFETY: `kill` takes a pid and a signal number and touches no caller
@@ -499,6 +505,12 @@ fn container_init_honours_signals_aimed_at_it_directly() {
 /// another. Here the init is held before it arms for longer than this test
 /// waits, so every signal lands in the window, and the init must still honour
 /// it.
+///
+/// The init held is the namespace init that runs hermit's container closure,
+/// found by the name the hold gives it. Where the container locks its mounts
+/// it is PID 1 of a PID namespace nested in the container's first process's,
+/// which is a namespace init too and only waits for it
+/// (`reverie::process::Container::lock_mounts`).
 #[test]
 fn container_init_honours_signals_sent_before_it_arms() {
     let _lock = HERMIT_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -508,18 +520,22 @@ fn container_init_honours_signals_sent_before_it_arms() {
         argv.extend_from_slice(SPINNER);
 
         let spawned = Instant::now();
-        let (mut hermit, guard, init) = start_hung_run(&argv, &[(ARMING_STALL_ENV, "1")]);
+        let (mut hermit, guard, first) = start_hung_run(&argv, &[(ARMING_STALL_ENV, "1")]);
         let stalled = poll_until(STARTUP_BUDGET, || {
-            let comm = fs::read_to_string(format!("/proc/{init}/comm")).ok()?;
-            (comm.trim_end() == ARMING_STALL_COMM).then_some(())
+            pids_in_session(guard.0).into_iter().find(|pid| {
+                is_namespace_init(*pid)
+                    && fs::read_to_string(format!("/proc/{pid}/comm"))
+                        .is_ok_and(|comm| comm.trim_end() == ARMING_STALL_COMM)
+            })
         });
         assert!(
             stalled.is_some(),
-            "signal {signal}: container init {init} never showed the {ARMING_STALL_COMM:?} \
-             thread name, so it is not waiting before it arms and this test cannot \
-             place a signal in that window. The hermit under test ignores \
-             {ARMING_STALL_ENV}; is it older than this test?"
+            "signal {signal}: no container init of the run (the first one is {first}) \
+             showed the {ARMING_STALL_COMM:?} thread name, so none is waiting before it \
+             arms and this test cannot place a signal in that window. The hermit under \
+             test ignores {ARMING_STALL_ENV}; is it older than this test?"
         );
+        let init = stalled.unwrap();
 
         // SAFETY: `kill` takes a pid and a signal number and touches no caller
         // memory. `init` was observed alive immediately above.

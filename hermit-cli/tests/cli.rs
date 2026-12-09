@@ -33274,19 +33274,21 @@ fn a_host_detach_of_a_reachable_hidden_mount_stops_the_run() {
 }
 
 /// Under ruling (A) the guest runs in a user namespace nested in Hermit's
-/// container's. The container's network namespace is made anew in that
-/// nested user namespace, which owns it, as a rootless runtime owns its
-/// container's; the PID and IPC namespaces stay owned by the container's.
-/// So Linux refuses the guest a new `proc` or `mqueue` instance of the PID or
-/// IPC namespace it starts in (EPERM: each needs CAP_SYS_ADMIN over the
-/// namespace's owner), and lets it mount a `sysfs` of its network namespace,
-/// writable too, as crun does under `--network host` (S2 with the overlay
-/// driver on the pinned image stopped on that sysfs: "the call failed with
-/// errno 1 but the model predicted success"). A network namespace the guest
-/// makes is its own as well. Natively, a user, mount, PID, network and IPC
+/// container's, and the container's setup makes the PID, IPC and network
+/// namespaces the guest runs in inside that nested user namespace, which owns
+/// them, as a rootless runtime owns its container's. So Linux lets the guest
+/// mount a new `proc` of its PID namespace and an `mqueue` of its IPC
+/// namespace (each needs CAP_SYS_ADMIN over the namespace's owner, which an
+/// earlier layout, whose PID and IPC namespaces a user namespace above the
+/// guest's owned, refused with EPERM), and a `sysfs` of its network
+/// namespace, writable too, as crun does under `--network host` (S2 with the
+/// overlay driver on the pinned image stopped on that sysfs: "the call failed
+/// with errno 1 but the model predicted success"). A network namespace the
+/// guest makes is its own as well. Natively, a user, mount and network
 /// namespace with a sysfs at `/sys` stands in for Hermit's container, and a
-/// nested user namespace with a mount namespace copy, a new network
-/// namespace and its sysfs at `/sys`, read-only for that mount, for the
+/// nested user namespace with a mount namespace copy, new PID, IPC and
+/// network namespaces, a `proc` of its PID namespace at `/proc` and a sysfs
+/// of its network namespace at `/sys`, read-only for that mount, for the
 /// guest's.
 #[test]
 fn a_guest_proc_sysfs_or_mqueue_in_hermits_namespaces_answers_as_linux() {
@@ -33320,23 +33322,21 @@ for name, flags, target in (("own-net-sysfs-ro", 1, sys.argv[1]), ("own-net-sysf
             "--user",
             "--map-root-user",
             "--mount",
-            "--pid",
-            "--fork",
             "--net",
-            "--ipc",
             "--",
             "/bin/sh",
             "-c",
-            "mount -t sysfs none /sys && exec unshare --user --map-root-user --mount --net -- \
-             /bin/sh -c 'mount -t sysfs none /sys && mount -o remount,bind,ro /sys && exec \
-             /bin/sh -c \"$1\" guest \"$2\"' sh \"$1\" \"$2\"",
+            "mount -t sysfs none /sys && exec unshare --user --map-root-user --mount --pid \
+             --fork --mount-proc --ipc --net -- /bin/sh -c 'mount -t sysfs none /sys && \
+             mount -o remount,bind,ro /sys && exec /bin/sh -c \"$1\" guest \"$2\"' sh \"$1\" \
+             \"$2\"",
             "sh",
             guest,
         ])
         .arg(directory.path())
         .output()
         .expect("run the native leg");
-    let expected = "proc 1\nsysfs 0\nmqueue 1\nown-net-sysfs-ro 0\nown-net-sysfs-rw 0\n";
+    let expected = "proc 0\nsysfs 0\nmqueue 0\nown-net-sysfs-ro 0\nown-net-sysfs-rw 0\n";
     assert_eq!(stdout(&native), expected, "native: {native:?}");
     let output = Command::new(env!("CARGO_BIN_EXE_hermit"))
         .args([
@@ -33443,9 +33443,13 @@ hermit=$1; dir=$2; guest=$3; mode=$4; d=$dir/covered; mv=$dir/mv
 mkdir -p "$d" "$mv" && mount -t tmpfs none "$d" && mkdir "$d/x" && mount -t tmpfs none "$d/x" \
     && touch "$d/x/hidden" || { echo setup-failed; exit 0; }
 if [ "$mode" = hermit ]; then
+    # /run is covered: the host removes a user's /run/user/<uid> when the
+    # user's last session ends, which detaches it in every namespace, and a
+    # reachable host detach stops the run by name at the guest's next mount
+    # call, which says nothing about these routes.
     timeout -k 10 300 "$hermit" run --strict --epoch=2026-01-01T00:00:00Z --base-env=minimal \
-        --mount "type=tmpfs,target=$d" -- /bin/sh -c '/bin/sh "$1" "$2" "$3" $$' guest \
-        "$guest" "$d" "$mv"
+        --mount type=tmpfs,target=/run --mount "type=tmpfs,target=$d" \
+        -- /bin/sh -c '/bin/sh "$1" "$2" "$3" $$' guest "$guest" "$d" "$mv"
 else
     unshare --user --map-root-user --mount --propagation private /bin/sh -c '
         mount -t tmpfs none "$2" && exec unshare --user --map-root-user --mount /bin/sh -c \
@@ -33482,8 +33486,38 @@ echo "exit=$?"
                     exit=0\n";
     let (native, native_err) = run("native");
     assert_eq!(native, expected, "native stderr:\n{native_err}");
-    let (hermit, hermit_err) = run("hermit");
-    assert_eq!(hermit, expected, "hermit stderr:\n{hermit_err}");
+    // The guest sees the host's tree beside its covers, and on a shared host
+    // other users' sessions and other agents' sandboxes remove mount points
+    // there at any time; Linux detaches such a mount in every namespace, and
+    // Hermit stops the run by name at the guest's next mount call where a
+    // guest lookup reaches the place (`why_a_detach_stops`). That stop is
+    // host churn, not an answer of the routes: the hermit leg is retried, at
+    // most HOST_CHURN_ATTEMPTS times, only for a stop naming a mount outside
+    // this test's own directory, only after the routes it answered matched,
+    // and each retry is printed (HOST-CHURN-RETRY) so it is never silent.
+    const HOST_CHURN_ATTEMPTS: usize = 3;
+    let own = directory.path().to_str().unwrap();
+    for attempt in 1..=HOST_CHURN_ATTEMPTS {
+        let (hermit, hermit_err) = run("hermit");
+        let churn = hermit_err.lines().find_map(|line| {
+            let rest = line.split("divergence (reconcile): a mount at ").nth(1)?;
+            let (path, _) = rest.split_once(" vanished outside any of the guest's mount calls")?;
+            (!path.starts_with(own)).then(|| line.to_owned())
+        });
+        let answered = hermit.strip_suffix("exit=122\n").unwrap_or(&hermit);
+        match churn {
+            Some(line) if attempt < HOST_CHURN_ATTEMPTS && expected.starts_with(answered) => {
+                eprintln!(
+                    "HOST-CHURN-RETRY hermits_covers_are_locked_for_the_guest_as_in_a_rootless_container: \
+                     attempt {attempt} of at most {HOST_CHURN_ATTEMPTS} stopped on host churn: {line}"
+                );
+            }
+            _ => {
+                assert_eq!(hermit, expected, "hermit stderr:\n{hermit_err}");
+                return;
+            }
+        }
+    }
 }
 
 /// The host-`/etc` fixture of the two tests below, run inside an

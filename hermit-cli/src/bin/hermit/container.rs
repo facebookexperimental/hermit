@@ -790,10 +790,6 @@ pub(super) struct IdentityGuard {
     /// Whether the container's init is to lock them, once it has recorded
     /// the plan ([`Self::lock_mounts_if_asked`]).
     lock_in_init: bool,
-    /// Whether the container has a network namespace of its own
-    /// (`Container::local_networking_only`), which the lock makes anew in
-    /// the guest's nested user namespace.
-    local_network: bool,
 }
 
 /// One mount of the container's mount plan.
@@ -882,7 +878,6 @@ impl IdentityGuard {
             image_overlay: None,
             mounts_locked: false,
             lock_in_init: false,
-            local_network: false,
         }
     }
 
@@ -894,11 +889,10 @@ impl IdentityGuard {
 
     /// The container's init is to lock these mounts for the guest, once it
     /// has recorded the plan ([`Self::lock_mounts_if_asked`],
-    /// [`GUEST_MOUNTS_LOCKED`]); `local_network` where the container has a
-    /// network namespace of its own, which the lock makes anew.
-    pub(super) fn lock_mounts_in_init(&mut self, local_network: bool) {
+    /// [`GUEST_MOUNTS_LOCKED`]), in a container made with
+    /// `Container::lock_mounts_later`.
+    pub(super) fn lock_mounts_in_init(&mut self) {
         self.lock_in_init = GUEST_MOUNTS_LOCKED;
-        self.local_network = local_network;
     }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
@@ -906,10 +900,11 @@ impl IdentityGuard {
     // locks its mounts after the plan's record and restates the record.
     /// Lock the container's mounts for the guest, in the container's init,
     /// right after the plan's record, where [`Self::lock_mounts_in_init`]
-    /// asked for it: the init enters a user namespace nested in the
-    /// container's with a copy of its mount namespace
+    /// asked for it: the init, which the container's setup made in a user
+    /// namespace nested in the container's, copies its mount namespace there
     /// (`reverie::process::lock_mounts_of_current_process`), every mount of
-    /// which is locked ([`GUEST_MOUNTS_LOCKED`]), before any thread, tracer or
+    /// which is then locked ([`GUEST_MOUNTS_LOCKED`]), and the container's
+    /// writable sysfs read-only for its mount, before any thread, tracer or
     /// guest exists. The record comes first because it rests on the order the
     /// namespace lists its mounts in, the order they were made
     /// ([`Self::record_plan`]), which a copy does not keep (it lists them in
@@ -980,17 +975,6 @@ impl IdentityGuard {
                     None::<&str>,
                 );
             }
-        }
-        // The container's network namespace, made anew in the guest's user
-        // namespace, which then owns it: after the record's restatement,
-        // whose correspondence holds the copy's mounts only.
-        if self.local_network {
-            reverie::process::own_network_namespace_anew().map_err(|error| {
-                anyhow!(
-                    "Failed to make the container's network namespace anew in the guest's user \
-                     namespace: {error}"
-                )
-            })?;
         }
         self.mounts_locked = true;
         Ok(())
@@ -2407,7 +2391,6 @@ pub(super) fn identity_hardening_mounts_on(
             image_overlay: None,
             mounts_locked: false,
             lock_in_init: false,
-            local_network: false,
         },
     ))
 }
@@ -2518,13 +2501,23 @@ pub(super) fn namespace_container(
 pub(super) const GUEST_NAMESPACES: Namespace = Namespace::PID.union(Namespace::IPC);
 
 // TODO-HUMAN-REVIEW(nested-containers-locked-covers): every mount Hermit places
-// is locked for the guest, a guest-visible change (BREAKING CHANGES).
+// is locked for the guest, in namespaces the guest's user namespace owns, a
+// guest-visible change (BREAKING CHANGES).
 /// Whether the guest's container locks every mount its setup made
-/// (`reverie::process::Container::lock_mounts`, which [`namespace_container`]
-/// and [`image_container`] ask for): after the mounts, the container enters a
-/// user namespace nested in its own with a copy of its mount namespace, and
-/// Linux locks every mount of a copy made for a less privileged user
-/// namespace (`lock_mnt_tree`). The guest can then neither unmount, move nor
+/// (`reverie::process::Container::lock_mounts` for [`image_container`],
+/// `Container::lock_mounts_later` for a run's, whose init locks them after
+/// the plan's record,
+/// [`IdentityGuard::lock_mounts_if_asked`]). The container's setup makes a
+/// user namespace nested in the container's own and, in it, the PID, IPC,
+/// UTS and network namespaces the guest runs in, which that user namespace
+/// therefore owns, as a rootless runtime owns its container's; the
+/// container's init (Hermit's own process, the tracer) is PID 1 of that PID
+/// namespace, so the guest's first process is still pid 3. The setup's
+/// mounts are made before the lock, `/proc` by a process in that PID
+/// namespace and `/sys` and `/dev/mqueue` in those network and IPC
+/// namespaces, and the init then copies the mount namespace: Linux locks
+/// every mount of a copy made for a less privileged user namespace
+/// (`lock_mnt_tree`). The guest can then neither unmount, move nor
 /// `pivot_root` onto a mount Hermit placed (EINVAL), nor clear its read-only,
 /// `nodev`, `nosuid`, `noexec` or atime settings (EPERM), nor reconfigure a
 /// filesystem Hermit mounted (EPERM), as in any unprivileged container; a
@@ -2532,8 +2525,10 @@ pub(super) const GUEST_NAMESPACES: Namespace = Namespace::PID.union(Namespace::I
 /// attached. So a mount Hermit placed over a host mount covers it whatever
 /// the guest does, and Detcore applies the host's detaches below such a
 /// cover without counting them as followed host input
-/// (`ContainerMountTable::mounts_locked`). The guest's root keeps mapping to
-/// the user who ran Hermit, through one more user namespace.
+/// (`ContainerMountTable::mounts_locked`). Owning its namespaces, the guest
+/// may `setns` into them and mount a new `proc`, `sysfs` or `mqueue` of them,
+/// as in a rootless container. The guest's root keeps mapping to the user who
+/// ran Hermit, through one more user namespace.
 pub(super) const GUEST_MOUNTS_LOCKED: bool = true;
 
 /// The container's own `/proc`, a new procfs of its PID namespace.
@@ -9610,7 +9605,6 @@ mod tests {
             image_overlay: None,
             mounts_locked: false,
             lock_in_init: false,
-            local_network: false,
         };
 
         let rewrites = guard.mountinfo_root_rewrites().unwrap();
@@ -9717,7 +9711,6 @@ mod tests {
             image_overlay: None,
             mounts_locked: false,
             lock_in_init: false,
-            local_network: false,
         };
 
         let error = guard.mountinfo_root_rewrites().unwrap_err().to_string();

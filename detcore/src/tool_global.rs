@@ -8869,6 +8869,13 @@ impl GlobalState {
                 .container_mount_table
                 .as_ref()
                 .is_some_and(|table| table.mounts_locked),
+            pid_and_ipc_owned_above: self
+                .cfg
+                .container_mount_table
+                .as_ref()
+                .map_or((false, false), |table| {
+                    (table.container_pid_ns != 0, table.container_ipc_ns != 0)
+                }),
         };
         let presentation = DetPresentation {
             memory: crate::machine::MachineDescription::of(&self.cfg).memory,

@@ -1045,6 +1045,12 @@ pub(crate) struct StaticView {
     /// nested in the container's, every mount of which but its root is
     /// locked (`ContainerMountTable::mounts_locked`).
     pub mounts_locked: bool,
+    /// Whether a user namespace above the guest's owns the PID and the IPC
+    /// namespaces the guest starts in (`ContainerMountTable::container_pid_ns`
+    /// and `container_ipc_ns` name them): then the container's user
+    /// namespace owns the superblocks of Hermit's `proc` and `mqueue`, and
+    /// otherwise the guest's own does.
+    pub pid_and_ipc_owned_above: (bool, bool),
 }
 
 impl StaticView {
@@ -2067,6 +2073,21 @@ impl GuestMountState {
             }
         };
         let container_user_ns = self.container_user_ns.unwrap_or(user_ns);
+        // A `proc` or `mqueue` superblock belongs to the user namespace that
+        // owns the PID or IPC namespace it shows (`proc_init_fs_context`,
+        // `mqueue_init_fs_context`): the guest's own where the container made
+        // those namespaces in the guest's user namespace, the container's
+        // where a user namespace above the guest's owns them. Hermit's other
+        // filesystems belong to the container's user namespace, whose
+        // process mounted them.
+        let (pid_above, ipc_above) = view.pid_and_ipc_owned_above;
+        let owner_above = |above: bool| if above { container_user_ns } else { user_ns };
+        let (proc_owner, mqueue_owner) = (owner_above(pid_above), owner_above(ipc_above));
+        let owner_of = |fs_type: &[u8]| match fs_type {
+            b"proc" => proc_owner,
+            b"mqueue" => mqueue_owner,
+            _ => container_user_ns,
+        };
         let rows: Vec<nsm::KernelMount> = table.mounts.iter().map(KernelMount::model_row).collect();
         let by_unique: BTreeMap<u64, &KernelMount> =
             table.mounts.iter().map(|m| (m.unique_id, m)).collect();
@@ -2095,7 +2116,7 @@ impl GuestMountState {
                 } else {
                     nsm::MountLocks::default()
                 },
-                sb_owner: sb_owned[&row.superblock].then_some(container_user_ns),
+                sb_owner: sb_owned[&row.superblock].then(|| owner_of(&m.fs_type)),
                 created: timespec(now),
             }
         };
@@ -4036,6 +4057,7 @@ mod tests {
             device_rewrites: BTreeMap::new(),
             mountpoint_rewrites: Vec::new(),
             mounts_locked: false,
+            pid_and_ipc_owned_above: (false, false),
         };
         let presentation = DetPresentation { memory: 1 << 30 };
         let task = DetTid::from_raw(3);
@@ -4879,6 +4901,7 @@ mod tests {
             device_rewrites: BTreeMap::new(),
             mountpoint_rewrites: Vec::new(),
             mounts_locked: false,
+            pid_and_ipc_owned_above: (false, false),
         }
     }
 
@@ -5247,6 +5270,7 @@ mod tests {
             device_rewrites: BTreeMap::new(),
             mountpoint_rewrites: Vec::new(),
             mounts_locked: false,
+            pid_and_ipc_owned_above: (false, false),
         };
         let presentation = DetPresentation { memory: 1 << 30 };
         let task = DetTid::from_raw(3);
@@ -5660,6 +5684,76 @@ mod tests {
                 reason: "covered".to_owned(),
             }]
         );
+    }
+
+    /// Under the lock, the superblock of Hermit's `/proc` and `/dev/mqueue`
+    /// belongs to the user namespace that owns the PID or IPC namespace each
+    /// shows: the guest's own where the container made those namespaces in
+    /// the guest's user namespace, the container's where a user namespace
+    /// above the guest's owns them (`StaticView::pid_and_ipc_owned_above`).
+    /// Hermit's tmpfs stays the container's, whose process mounted it.
+    #[test]
+    fn proc_and_mqueue_superblocks_belong_to_the_owner_of_their_namespaces() {
+        let row = |unique, classic, point: &str, minor, fs_type: &[u8]| KernelMount {
+            fs_type: fs_type.to_vec(),
+            ..km(unique, 100, classic, point, minor)
+        };
+        let table = KernelTable {
+            ns_id: 77,
+            mounts: vec![
+                km(100, 99, 10, "/", 1),
+                row(101, 11, "/proc", 2, b"proc"),
+                row(102, 12, "/dev/mqueue", 3, b"mqueue"),
+                row(103, 13, "/tmp", 4, b"tmpfs"),
+            ],
+        };
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let task = DetTid::from_raw(3);
+        let owners = |above: (bool, bool)| {
+            let view = StaticView {
+                mounts_locked: true,
+                pid_and_ipc_owned_above: above,
+                ..shown_view(&[10, 11, 12, 13])
+            };
+            let mut state = GuestMountState::default();
+            assert_eq!(
+                state.handle(
+                    task,
+                    MountRpc::Seed {
+                        table: table.clone(),
+                        now: (0, 0),
+                    },
+                    &mut Pool(100),
+                    &mut Devs(0),
+                    &view,
+                    &presentation,
+                ),
+                MountReply::Seeded
+            );
+            let guest = state.user_ns.unwrap();
+            let container = state.container_user_ns.unwrap();
+            assert_ne!(
+                guest, container,
+                "the lock nests the guest's user namespace"
+            );
+            let ns = state.ns_by_kernel[&77];
+            let owner = |point: &[u8]| {
+                let mount = state.model.mount_at_path(ns, point).unwrap();
+                let sb = state.model.mount(mount).unwrap().sb;
+                match state.model.superblock(sb).unwrap().owner_user_ns {
+                    Some(owner) if owner == guest => "guest",
+                    Some(owner) if owner == container => "container",
+                    _ => "other",
+                }
+            };
+            [owner(b"/proc"), owner(b"/dev/mqueue"), owner(b"/tmp")]
+        };
+        assert_eq!(owners((false, false)), ["guest", "guest", "container"]);
+        assert_eq!(
+            owners((true, true)),
+            ["container", "container", "container"]
+        );
+        assert_eq!(owners((true, false)), ["container", "guest", "container"]);
     }
 
     #[test]
@@ -6543,6 +6637,7 @@ mod tests {
             device_rewrites: BTreeMap::new(),
             mountpoint_rewrites: Vec::new(),
             mounts_locked: false,
+            pid_and_ipc_owned_above: (false, false),
         };
         let presentation = DetPresentation { memory: 1 << 30 };
         let task = DetTid::from_raw(3);
