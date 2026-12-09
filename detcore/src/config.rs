@@ -498,6 +498,10 @@ mod tests {
         // existing ThreadDeregistration layout is unchanged. Measured from
         // the formatted source with the same text-digest algorithm.
         (68, "375b671aad3c1451", "878bf500cb907b38"),
+        // Boxes the owned-file Begin grant. Serde keeps its payload encoding,
+        // while domain 16 deliberately binds the declared type as well.
+        // Measured from these patched source strings; prior rows are intact.
+        (69, "07f094a607065679", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

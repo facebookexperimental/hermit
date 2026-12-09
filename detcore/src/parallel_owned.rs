@@ -63,7 +63,7 @@ pub enum Response {
         leased: bool,
     },
     Begin {
-        grant: LogicalLocalGrant,
+        grant: Box<LogicalLocalGrant>,
         ticket: FileWriteTicket,
     },
 }

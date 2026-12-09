@@ -270,7 +270,10 @@ impl ParallelRuntime {
             .local_arrived(tid, binding.owner.mm, region, boundary, actual)?;
         self.local_native.insert(tid, (ticket, false));
         self.changed.notify_one();
-        Ok(crate::parallel_owned::Response::Begin { grant, ticket })
+        Ok(crate::parallel_owned::Response::Begin {
+            grant: Box::new(grant),
+            ticket,
+        })
     }
 
     pub(crate) fn logical_local_ready(
@@ -1069,7 +1072,7 @@ impl Scheduler {
                 Ok(Response::Done)
             }
             Request::Status(open_file) => Ok(Response::Status {
-                outstanding: runtime.owned_files.has_outstanding(),
+                outstanding: runtime.owned_files.guard_observer().is_err(),
                 owns: runtime.owned_files.owns_process(process),
                 leased: open_file.is_some_and(|id| runtime.owned_files.contains_open_file(id)),
             }),

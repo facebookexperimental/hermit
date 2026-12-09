@@ -468,24 +468,29 @@ impl OwnedFileRegistry {
     }
 
     /// Use the actual returning native write result, after backend completion.
-    /// Failure quarantines the lease and retains its pending ticket. It cannot
-    /// be retried, closed, or joined as if the original operation succeeded.
+    /// Failure quarantines all leases of this owner and retains every pending
+    /// ticket. No lease can be retried, closed, or joined as if it succeeded.
     pub(crate) fn complete_write(
         &mut self,
         ticket: FileWriteTicket,
         binding: DescriptorBinding,
         raw_result: i64,
     ) -> Result<(), OwnedFileError> {
-        let lease = self.lease(binding)?;
-        if lease.pending != Some(ticket) || ticket.binding != binding {
-            return Err(OwnedFileError::WrongCompletion);
+        {
+            let lease = self.lease(binding)?;
+            if lease.pending != Some(ticket) || ticket.binding != binding {
+                return Err(OwnedFileError::WrongCompletion);
+            }
+            if raw_result == 1 {
+                lease.pending = None;
+                return Ok(());
+            }
         }
-        if raw_result != 1 {
-            lease.life = Life::Revoked;
-            return Err(OwnedFileError::NativeWriteFailed);
-        }
-        lease.pending = None;
-        Ok(())
+        // A malformed completion has returned above without changing any
+        // authority. An authenticated native failure quarantines this owner,
+        // including other open files, without losing a pending ticket.
+        self.revoke(binding.owner)?;
+        Err(OwnedFileError::NativeWriteFailed)
     }
 
     /// Snapshot the binding before the ordinary close removes its fd metadata;
@@ -825,6 +830,57 @@ mod tests {
             Err(OwnedFileError::Revoked)
         );
         assert!(registry.has_outstanding());
+    }
+
+    #[test]
+    fn native_failure_quarantines_a_second_lease_without_losing_pending_tickets() {
+        let mut registry = OwnedFileRegistry::default();
+        let first = proof(2, 0, 10);
+        let mut second = proof(2, 1, 11);
+        second.binding.slot.fd = 4;
+        let peer = proof(3, 0, 12);
+        let (first, second, peer) = (first.binding, second.binding, peer.binding);
+        registry.mint(proof(2, 0, 10), parent()).unwrap();
+        let mut second_proof = proof(2, 1, 11);
+        second_proof.binding = second;
+        registry.mint(second_proof, parent()).unwrap();
+        registry.mint(proof(3, 0, 12), parent()).unwrap();
+        let failed = registry.begin_write(first, 1).unwrap();
+        let peer_pending = registry.begin_write(peer, 1).unwrap();
+
+        let mut malformed = failed;
+        malformed.sequence += 1;
+        let before = format!("{registry:?}");
+        assert_eq!(
+            registry.complete_write(malformed, first, -i64::from(libc::ENOSPC)),
+            Err(OwnedFileError::WrongCompletion)
+        );
+        assert_eq!(format!("{registry:?}"), before);
+
+        assert_eq!(
+            registry.complete_write(failed, first, -i64::from(libc::ENOSPC)),
+            Err(OwnedFileError::NativeWriteFailed)
+        );
+        assert_eq!(
+            registry.begin_write(second, 1),
+            Err(OwnedFileError::Revoked),
+            "native failure must quarantine the owner's other lease"
+        );
+        assert_eq!(registry.close(second), Err(OwnedFileError::Revoked));
+        assert_eq!(registry.leases[&first.open_file].pending, Some(failed));
+        assert_eq!(registry.leases[&second.open_file].pending, None);
+        assert_eq!(registry.leases[&peer.open_file].pending, Some(peer_pending));
+        assert_eq!(
+            registry.join(parent(), first.owner.process),
+            Err(OwnedFileError::Revoked)
+        );
+        registry.complete_write(peer_pending, peer, 1).unwrap();
+        registry.exit(peer.owner).unwrap();
+        registry.join(parent(), peer.owner.process).unwrap();
+        assert_eq!(
+            registry.guard_observer(),
+            Err(OwnedFileError::ObserverBeforeJoin)
+        );
     }
 
     #[test]

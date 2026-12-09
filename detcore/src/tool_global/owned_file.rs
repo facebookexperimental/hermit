@@ -230,7 +230,7 @@ where
     )
     .await?;
     let (grant, ticket) = match response {
-        Response::Begin { grant, ticket } => (grant, ticket),
+        Response::Begin { grant, ticket } => (*grant, ticket),
         other => {
             return Err(anyhow::anyhow!("logical-owned-file-expected-begin: {other:?}").into());
         }

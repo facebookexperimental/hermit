@@ -9317,8 +9317,10 @@ pub enum SignalScope {
 /// transport request, which never publishes a clock or ends compute.
 /// 68 adds owned-file authority and native-completion messages, including
 /// scheduler-issued task identities at startup and consuming deregistration.
-/// 68 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 68;
+/// 69 boxes the owned-file Begin grant; its encoded fields are unchanged,
+/// but the declared domain-16 payload type changes.
+/// 69 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 69;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
