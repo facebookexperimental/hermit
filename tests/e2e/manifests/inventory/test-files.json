@@ -2521,6 +2521,12 @@
       "why": "tests/c/pty_input_processing.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration test pty_input_the_slave_acts_on_is_refused_by_name compiles this guest, which writes a pseudo-terminal master whose slave echoes the bytes, turns ^C into SIGINT or acts on ^S and ^Q, and requires the native line natively and the named refusal under hermit run --strict; its plain and two-writes modes are compared with native at L2. It allocates its pty from a devpts instance of its own where it may mount one, so the names a run logs do not depend on the host's other ptys."
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/pty_names.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/pty_names.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration tests plain_runs_open_ptys_from_a_devpts_of_their_own and an_inherited_terminal_keeps_its_host_name_in_the_runs_devpts compile this guest, which opens two pseudo-terminals through /dev/ptmx and prints their names, the name of the terminal on its standard input and what /dev/pts lists; the first requires two simultaneous runs at L2 to name /dev/pts/0 and /dev/pts/1, the second requires an inherited terminal's host name under hermit record, its replay and hermit run --strict."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/pty_nr_count.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",

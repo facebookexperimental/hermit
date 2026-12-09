@@ -790,6 +790,10 @@ pub(super) struct IdentityGuard {
     /// Whether the container's init is to lock them, once it has recorded
     /// the plan ([`Self::lock_mounts_if_asked`]).
     lock_in_init: bool,
+    /// A plain run's own devpts at `/dev/pts`, with the masters that keep its
+    /// inherited terminals' nodes ([`Self::install_private_devpts`]), held
+    /// until the container is gone.
+    private_devpts: Option<PrivateDevpts>,
 }
 
 /// One mount of the container's mount plan.
@@ -878,6 +882,7 @@ impl IdentityGuard {
             image_overlay: None,
             mounts_locked: false,
             lock_in_init: false,
+            private_devpts: None,
         }
     }
 
@@ -1062,6 +1067,32 @@ impl IdentityGuard {
     /// of them Hermit's.
     pub(super) fn set_image_root(&mut self) {
         self.plan = MountPlan::ImageRoot;
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-fresh-devpts): a plain run's guest
+    // sees a devpts of its own at /dev/pts, its inherited terminals bound at
+    // their host names (a container mount-layout change, BREAKING CHANGES).
+    /// Give the container a devpts of its own at `/dev/pts`, in its init,
+    /// once the init has locked the container's mounts
+    /// ([`Self::lock_mounts_if_asked`]) and before anything reads the
+    /// container's mount table, whose rows then show it
+    /// ([`Self::container_mount_view`]): the lock's copy of the mount
+    /// namespace belongs to the user namespace the init runs in, where the
+    /// init may mount, which the setup's namespace is not
+    /// ([`install_private_devpts`]). Once, and only for a run's or a
+    /// recording's container, with a recorded plan whose mounts the init
+    /// locked: an image root mounts its own fresh devpts in its setup
+    /// ([`image_container`]).
+    pub(super) fn install_private_devpts(&mut self) -> Result<(), Error> {
+        if self.private_devpts.is_some()
+            || !matches!(self.plan, MountPlan::Recorded(..))
+            || !self.mounts_locked
+        {
+            return Ok(());
+        }
+        self.private_devpts = Some(install_private_devpts()?);
+        Ok(())
     }
 
     // TODO-HUMAN-REVIEW(https://github.com/rrnewton/hermit/issues/4213):
@@ -2391,6 +2422,7 @@ pub(super) fn identity_hardening_mounts_on(
             image_overlay: None,
             mounts_locked: false,
             lock_in_init: false,
+            private_devpts: None,
         },
     ))
 }
@@ -2444,6 +2476,137 @@ pub(super) fn host_autofs_mountpoints() -> Result<Vec<PathBuf>, Error> {
         .ok_or_else(|| anyhow!("the host mount table has a malformed row"))?;
     detcore_model::container_mounts::autofs_mountpoints(&rows)
         .ok_or_else(|| anyhow!("an autofs mountpoint in the host mount table is malformed"))
+}
+
+/// The data of a fresh devpts instance: a new instance, numbering its
+/// pseudo-terminals from 0 whatever other instances hold, whose own `ptmx`
+/// anyone may open. Image mode mounts one in its root ([`image_container`]),
+/// and a plain run's container over `/dev/pts` ([`install_private_devpts`]).
+pub(super) const FRESH_DEVPTS_DATA: &str = "newinstance,ptmxmode=0666";
+
+/// The flags of that mount.
+pub(super) fn fresh_devpts_flags() -> MountFlags {
+    MountFlags::MS_NOSUID | MountFlags::MS_NOEXEC
+}
+
+/// The UNIX98 slave majors (`UNIX98_PTY_SLAVE_MAJOR` and the
+/// `UNIX98_PTY_MAJOR_COUNT` after it, include/uapi/linux/major.h): a slave's
+/// index is `(major - 136) * 256 + minor`.
+const PTY_SLAVE_MAJORS: std::ops::RangeInclusive<u32> = 136..=143;
+
+/// A plain run's devpts of its own at `/dev/pts` ([`install_private_devpts`]).
+pub(super) struct PrivateDevpts {
+    /// A master of the fresh instance at each of those indices, held for
+    /// the run: while it is open, the node its index names exists for the
+    /// bind to cover, and no pseudo-terminal the guest opens takes the index.
+    _held: Vec<OwnedFd>,
+}
+
+/// Give this mount namespace, a plain run's container's, a fresh devpts at
+/// `/dev/pts`, as image mode does, so that the pseudo-terminals a guest
+/// opens are numbered from 0 in every run, whatever the host's other ptys:
+/// opening `/dev/ptmx`, the host's node, allocates from the devpts at `pts`
+/// beside it (`ptmx_open`, `devpts_acquire`, fs/devpts/inode.c).
+///
+/// A terminal the guest inherits on a standard descriptor, from the host's
+/// devpts, keeps its identity: its node is bound into the fresh instance at
+/// its host name, so `ttyname` finds it there, as it does on the host. Its
+/// index is host input, which the run's recording carries in the guest's
+/// own calls that read it. Before the fresh instance covers the host's, the
+/// node is opened by name in this namespace's copy of the host devpts (a
+/// bind's source must be in the caller's namespace, `do_loopback`); the
+/// fresh instance then gets a pseudo-terminal at that index, whose master
+/// is held for the run, and the host node is bound over its slave's node.
+/// No inherited terminal, no bind.
+pub(super) fn install_private_devpts() -> Result<PrivateDevpts, Error> {
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::Mode;
+    use nix::sys::stat::SFlag;
+
+    let mut terminals: std::collections::BTreeMap<u32, OwnedFd> = Default::default();
+    for fd in 0..=2 {
+        // SAFETY: a standard descriptor this process holds, read only.
+        let descriptor = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        let Ok(stat) = nix::sys::stat::fstat(descriptor) else {
+            continue;
+        };
+        let (major, minor) = (libc::major(stat.st_rdev), libc::minor(stat.st_rdev));
+        if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFCHR
+            || !PTY_SLAVE_MAJORS.contains(&major)
+        {
+            continue;
+        }
+        let index = (major - PTY_SLAVE_MAJORS.start()) * 256 + minor;
+        if terminals.contains_key(&index) {
+            continue;
+        }
+        // The host's node, by name, in this namespace's copy of the host's
+        // devpts; a terminal of another instance is left as it is.
+        let Ok(node) = nix::fcntl::open(
+            format!("/dev/pts/{index}").as_str(),
+            OFlag::O_PATH | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) else {
+            continue;
+        };
+        let same = nix::sys::stat::fstat(&node)
+            .is_ok_and(|node| (node.st_dev, node.st_rdev) == (stat.st_dev, stat.st_rdev));
+        if same {
+            terminals.insert(index, node);
+        }
+    }
+    nix::mount::mount(
+        Some("devpts"),
+        "/dev/pts",
+        Some("devpts"),
+        fresh_devpts_flags(),
+        Some(FRESH_DEVPTS_DATA),
+    )
+    .context("Failed to mount the container's own devpts at /dev/pts")?;
+    // A pseudo-terminal of the fresh instance at each terminal's index: the
+    // instance hands out the lowest free index, so every index below the
+    // highest is taken once, and those not wanted are let go.
+    let mut held = Vec::new();
+    let mut spare = Vec::new();
+    while held.len() < terminals.len() {
+        let master = nix::fcntl::open(
+            "/dev/pts/ptmx",
+            OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .context("Failed to open the container's devpts ptmx")?;
+        let mut index: libc::c_uint = 0;
+        // SAFETY: TIOCGPTN writes one unsigned int to the live `index`.
+        if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN, &raw mut index) } != 0 {
+            return Err(anyhow!(
+                "the container's devpts gave a master with no index: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if terminals.contains_key(&index) {
+            held.push(master);
+        } else if terminals.keys().all(|wanted| index > *wanted) {
+            return Err(anyhow!(
+                "the container's devpts skipped index {index} it was to hold for an inherited terminal"
+            ));
+        } else {
+            spare.push(master);
+        }
+    }
+    drop(spare);
+    for (index, node) in &terminals {
+        nix::mount::mount(
+            Some(format!("/proc/self/fd/{}", node.as_raw_fd()).as_str()),
+            format!("/dev/pts/{index}").as_str(),
+            None::<&str>,
+            MountFlags::MS_BIND,
+            None::<&str>,
+        )
+        .with_context(|| {
+            format!("Failed to bind the inherited terminal at /dev/pts/{index} in the container")
+        })?;
+    }
+    Ok(PrivateDevpts { _held: held })
 }
 
 pub fn default_container(pin_threads: bool) -> Result<Container, Error> {
@@ -3258,8 +3421,8 @@ pub(super) fn image_container(
     // materializer creates points at.
     container.mount(
         Mount::devpts(dev_root.join("pts"))
-            .data("newinstance,ptmxmode=0666")
-            .flags(MountFlags::MS_NOSUID | MountFlags::MS_NOEXEC),
+            .data(FRESH_DEVPTS_DATA)
+            .flags(fresh_devpts_flags()),
     );
 
     // The image root shows no sysfs, but the KVM `--strict` binder admission
@@ -9607,6 +9770,7 @@ mod tests {
             image_overlay: None,
             mounts_locked: false,
             lock_in_init: false,
+            private_devpts: None,
         };
 
         let rewrites = guard.mountinfo_root_rewrites().unwrap();
@@ -9713,6 +9877,7 @@ mod tests {
             image_overlay: None,
             mounts_locked: false,
             lock_in_init: false,
+            private_devpts: None,
         };
 
         let error = guard.mountinfo_root_rewrites().unwrap_err().to_string();

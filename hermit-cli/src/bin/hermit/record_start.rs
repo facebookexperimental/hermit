@@ -970,6 +970,9 @@ impl StartOpts {
                     // (`IdentityGuard::lock_mounts_if_asked`).
                     identity.record_plan()?;
                     identity.lock_mounts_if_asked()?;
+                    // Its own devpts, in the mount namespace the lock made, before
+                    // anything reads the container's mount table.
+                    identity.install_private_devpts()?;
                     let _guard = global.init_tracing();
                     options.log_auto_choice();
                     let command = options.guest_command()?;
@@ -1114,6 +1117,9 @@ impl StartOpts {
                     // (`IdentityGuard::lock_mounts_if_asked`).
                     identity.record_plan()?;
                     identity.lock_mounts_if_asked()?;
+                    // Its own devpts, in the mount namespace the lock made, before
+                    // anything reads the container's mount table.
+                    identity.install_private_devpts()?;
                     let _guard = record_global.init_tracing();
                     options.log_auto_choice();
                     let command = options.guest_command()?;
@@ -1303,6 +1309,9 @@ impl StartOpts {
                 // (`IdentityGuard::lock_mounts_if_asked`).
                 identity.record_plan()?;
                 identity.lock_mounts_if_asked()?;
+                // Its own devpts, in the mount namespace the lock made, before
+                // anything reads the container's mount table.
+                identity.install_private_devpts()?;
                 let _guard = record_global.init_tracing();
                 let command = options.guest_command()?;
                 let mountinfo = identity.mount_provenance()?;
@@ -1406,6 +1415,9 @@ impl StartOpts {
                 // (`IdentityGuard::lock_mounts_if_asked`).
                 identity.record_plan()?;
                 identity.lock_mounts_if_asked()?;
+                // Its own devpts, in the mount namespace the lock made, before
+                // anything reads the container's mount table.
+                identity.install_private_devpts()?;
                 let _guard = record_global.init_tracing();
                 let command = options.guest_command()?;
                 let mountinfo = identity.mount_provenance()?;
