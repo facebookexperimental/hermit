@@ -690,10 +690,25 @@ impl Drop for EtcStage {
 /// up too. Each directory is opened `O_PATH | O_DIRECTORY | O_NOFOLLOW`
 /// relative to its parent's descriptor and changed through its own
 /// descriptor, so a symbolic link is never followed or changed, even one that
-/// replaces a directory during the walk. Errors are left to the removal that
-/// follows, which reports them.
+/// replaces a directory during the walk. A directory whose owner already has
+/// all three is not changed. Errors are left to the removal that follows,
+/// which reports them.
 fn restore_owner_access(parent: libc::c_int, name: &std::ffi::CStr) {
-    // SAFETY: a plain `openat`; a returned descriptor is owned just below.
+    // SAFETY: `openat` only reads its arguments, which hold what it needs:
+    // - `parent` is `AT_FDCWD`, the special value for the current directory
+    //   that the root call passes, or the caller's `dir`, an open descriptor
+    //   that caller keeps open across this recursion;
+    // - `name` is a `CStr`, so the pointer names a NUL-terminated string
+    //   that outlives the call;
+    // - the flags open a path handle that needs no read permission
+    //   (`O_PATH`), closed on exec (`O_CLOEXEC`). `O_NOFOLLOW` applies to the
+    //   last component only, and with `O_PATH` alone it would open a
+    //   symbolic link itself; `O_DIRECTORY` is what refuses one (`ENOTDIR`).
+    //   The root call's absolute path still follows symbolic links in its
+    //   earlier components, as any path to the stage root does; a child's
+    //   name has no earlier components.
+    // A descriptor it returns is new and unowned, and the `File` below takes
+    // it at once, before any early return.
     let fd = unsafe {
         libc::openat(
             parent,
@@ -704,18 +719,20 @@ fn restore_owner_access(parent: libc::c_int, name: &std::ffi::CStr) {
     if fd < 0 {
         return;
     }
-    // SAFETY: `openat` returned a new owned descriptor above.
+    // SAFETY: `fd` is the new descriptor `openat` just returned; nothing
+    // else owns or closes it.
     let dir = unsafe { File::from_raw_fd(fd) };
     let Ok(metadata) = dir.metadata() else {
         return;
     };
     // `fchmod` refuses an `O_PATH` descriptor; its `/proc/self/fd` link names
-    // exactly the directory opened above.
+    // exactly the directory opened above. A directory whose owner already
+    // has read, write and search is left as it is.
     let by_fd = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-    let _ = fs::set_permissions(
-        &by_fd,
-        fs::Permissions::from_mode((metadata.mode() & 0o7777) | 0o700),
-    );
+    let mode = metadata.mode() & 0o7777;
+    if mode & 0o700 != 0o700 {
+        let _ = fs::set_permissions(&by_fd, fs::Permissions::from_mode(mode | 0o700));
+    }
     let Ok(entries) = fs::read_dir(&by_fd) else {
         return;
     };
@@ -7796,7 +7813,10 @@ mod tests {
         let root = staged._dir.path().to_path_buf();
         drop(staged);
         let leaked = etc_stage_leaked(root);
-        assert!(leaked.is_none(), "the staged /etc outlived its guard: {leaked:?}");
+        assert!(
+            leaked.is_none(),
+            "the staged /etc outlived its guard: {leaked:?}"
+        );
     }
 
     // (b) A nested read-only directory, as a host submount path is mirrored
@@ -7821,7 +7841,10 @@ mod tests {
             _frozen: Vec::new(),
         });
         let leaked = etc_stage_leaked(root);
-        assert!(leaked.is_none(), "the staged /etc outlived its guard: {leaked:?}");
+        assert!(
+            leaked.is_none(),
+            "the staged /etc outlived its guard: {leaked:?}"
+        );
     }
 
     // (c) A setup error after a read-only directory is staged. A 0444 host
@@ -7890,7 +7913,10 @@ mod tests {
             _frozen: Vec::new(),
         });
         let leaked = etc_stage_leaked(root);
-        assert!(leaked.is_none(), "the staged /etc outlived its guard: {leaked:?}");
+        assert!(
+            leaked.is_none(),
+            "the staged /etc outlived its guard: {leaked:?}"
+        );
     }
 
     // (e) A symbolic link in the stage to a directory outside it is removed
@@ -7914,10 +7940,131 @@ mod tests {
         let target_mode = fs::metadata(&target).unwrap().mode() & 0o7777;
         fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
         let leaked = etc_stage_leaked(root);
-        assert!(leaked.is_none(), "the staged /etc outlived its guard: {leaked:?}");
+        assert!(
+            leaked.is_none(),
+            "the staged /etc outlived its guard: {leaked:?}"
+        );
         assert_eq!(
             target_mode, 0o555,
             "removing the stage changed a directory outside it through a link"
+        );
+    }
+
+    // (f) Only a directory whose owner lacks read, write or search is changed.
+    // One that already grants all three keeps its mode and gets no chmod: the
+    // inotify `IN_ATTRIB` event every chmod raises, same mode or not, never
+    // comes for it. (Its change time is checked too, though a same-mode chmod
+    // moves that only on kernels and filesystems with fine-grained change
+    // times.) Each directory missing one of the three bits opens to the
+    // owner: 0555 (no write), 0300 (no read) and 0600 (no search), each
+    // holding an entry. The same watch must report each of those three
+    // chmods by name, so a watch that delivers nothing fails instead of
+    // passing. The tree is opened and removed before any assert.
+    #[test]
+    fn restore_owner_access_changes_only_directories_that_need_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = dir.path().join("open");
+        let shut = [
+            ("no-write", 0o555, 0o755),
+            ("no-read", 0o300, 0o700),
+            ("no-search", 0o600, 0o700),
+        ];
+        for (name, _, _) in shut {
+            fs::create_dir_all(open.join(name)).unwrap();
+            fs::write(open.join(name).join("entry"), b"ENTRY").unwrap();
+        }
+        for (name, mode, _) in shut {
+            fs::set_permissions(open.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = CString::new(open.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `inotify_init1` takes no pointer; the descriptor it returns
+        // is owned just below.
+        let inotify = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(
+            inotify >= 0,
+            "inotify_init1: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: `inotify_init1` returned a new owned descriptor.
+        let inotify = unsafe { OwnedFd::from_raw_fd(inotify) };
+        // SAFETY: the descriptor is owned above, and `path` is a NUL-terminated
+        // CString that outlives the call.
+        let watch =
+            unsafe { libc::inotify_add_watch(inotify.as_raw_fd(), path.as_ptr(), libc::IN_ATTRIB) };
+        assert!(
+            watch >= 0,
+            "inotify_add_watch: {}",
+            io::Error::last_os_error()
+        );
+        let before = fs::metadata(&open).unwrap();
+        restore_owner_access(libc::AT_FDCWD, &path);
+        let after = fs::metadata(&open).unwrap();
+        // The events for `open` itself are those with no name; a child's
+        // chmod reports with its name.
+        let mut events = [0_u8; 4096];
+        // SAFETY: reads into an owned buffer of the length given.
+        let got = unsafe {
+            libc::read(
+                inotify.as_raw_fd(),
+                events.as_mut_ptr().cast(),
+                events.len(),
+            )
+        };
+        let read_error = io::Error::last_os_error();
+        let header = std::mem::size_of::<libc::inotify_event>();
+        let mut on_open = 0;
+        let mut on_children = Vec::new();
+        let mut offset = 0;
+        while got > 0 && offset + header <= got as usize {
+            let mask = u32::from_ne_bytes(events[offset + 4..offset + 8].try_into().unwrap());
+            let len = u32::from_ne_bytes(events[offset + 12..offset + 16].try_into().unwrap());
+            let name = &events[offset + header..offset + header + len as usize];
+            if mask & libc::IN_ATTRIB != 0 {
+                if len == 0 {
+                    on_open += 1;
+                } else {
+                    let end = name
+                        .iter()
+                        .position(|&byte| byte == 0)
+                        .unwrap_or(name.len());
+                    on_children.push(String::from_utf8_lossy(&name[..end]).into_owned());
+                }
+            }
+            offset += header + len as usize;
+        }
+        on_children.sort();
+        let opened: Vec<_> = shut
+            .iter()
+            .map(|&(name, mode, expected)| {
+                let now = fs::metadata(open.join(name)).unwrap().mode() & 0o7777;
+                (name, mode, expected, now)
+            })
+            .collect();
+        // Everything the asserts need is read; open the whole tree to its
+        // owner and remove it first, so a failing run leaves nothing behind
+        // in the temp directory, as the suite's convention above requires.
+        assert!(etc_stage_leaked(open.clone()).is_some());
+        for (name, mode, expected, now) in opened {
+            assert_eq!(now, expected, "{name} ({mode:o}) opens to its owner");
+        }
+        // The watch was live in this run: each of the three child chmods
+        // arrived, by name. Only then does no event for `open` mean no chmod.
+        assert_eq!(
+            on_children,
+            ["no-read", "no-search", "no-write"],
+            "inotify read returned {got} ({read_error})"
+        );
+        assert_eq!(on_open, 0, "a directory that needed nothing was chmodded");
+        assert_eq!(
+            after.mode() & 0o7777,
+            0o755,
+            "an open directory keeps its mode"
+        );
+        assert_eq!(
+            (after.ctime(), after.ctime_nsec()),
+            (before.ctime(), before.ctime_nsec()),
+            "a directory that needed nothing kept its change time"
         );
     }
 
