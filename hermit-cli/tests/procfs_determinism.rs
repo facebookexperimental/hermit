@@ -719,111 +719,186 @@ fn a_bind_mounted_cgroup_file_reads_as_the_root_cgroup() {
     assert_root_cgroup_lines(rest);
 }
 
-/// Through a bind of the whole of `/proc` at another path, a process's
-/// cgroup file reads as the root cgroup too, and a mountinfo file, which
-/// Detcore leaves unclassified there, runs to completion: classifying it as
-/// the guest's own mountinfo failed its identity check, and Hermit killed the
-/// guest (exit 125; Claude re-check of
-/// https://github.com/rrnewton/hermit/pull/4386).
+/// Through a bind of the whole of the host's `/proc` at another path, made
+/// before Hermit starts, a process's cgroup file reads as the root cgroup:
+/// cgroup is a kind Detcore names by its provenance wherever it is reached,
+/// and serves sanitized. A mountinfo file there is a procfs file reached
+/// outside `/proc` of a kind it does not name that way, so since 98e0ed183
+/// Detcore refuses its open for reading by name instead of passing the
+/// host's file from the kernel (`procfs_alias`):
+/// - fail-closed, that read ends its run with exit 122, naming the file
+///   within procfs and the mount;
+/// - with `--allow-unsupported-syscalls` the open gets EACCES, and the guest
+///   reports it and exits 1.
+///
+/// Before 98e0ed183 the mountinfo file was left unclassified there and ran
+/// to completion, which this test required. Classifying it as the guest's
+/// own had failed its identity check, and Hermit had killed the guest (exit
+/// 125; Claude re-check of https://github.com/rrnewton/hermit/pull/4386).
+/// The refusal rules that out too, since nothing is classified or served.
 #[test]
-fn a_bind_of_proc_reads_cgroup_as_root_and_leaves_mountinfo_alone() {
+fn a_bind_of_proc_reads_cgroup_as_root_and_refuses_mountinfo_by_name() {
     let _guard = hermit_run_lock();
     let (build, guest) = process_cgroup_guest();
     let copy = build.path().join("proc-copy");
     fs::create_dir(&copy).expect("create the bind target");
-    let mut command = Command::new("unshare");
-    command
-        .args([
-            "--user",
-            "--map-root-user",
-            "--mount",
-            "sh",
-            "-c",
-            r#"mount --rbind /proc "$1" || exit 3; copy=$1; shift
-               "$@" read "$copy/1/mountinfo" > /dev/null || exit 4
-               "$@" read "$copy/self/cgroup""#,
-            "sh",
-        ])
-        .arg(&copy)
-        .arg(hermit_test::hermit_binary())
-        .args([
-            "--log=error",
-            "run",
-            "--base-env=minimal",
-            // x86-64-v2 beside --no-virtualize-cpuid: see read_procfs_with.
-            "--no-virtualize-cpuid",
-            "--cpu-profile=x86-64-v2",
-            "--max-timeslice=disabled",
-            "--",
-        ])
-        .arg(&guest);
-    hermit_test::configure_guest_execution(&mut command);
-    let output = hermit_test::hermit_output(&format!("{command:?}"), &mut command);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "status {}\nstdout:\n{stdout}\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let rest = stdout
-        .strip_prefix("procfs 1\n")
-        .unwrap_or_else(|| panic!("the copy's cgroup file is not procfs:\n{stdout}"));
-    assert_root_cgroup_lines(rest);
+    for allow in [false, true] {
+        let mut command = Command::new("unshare");
+        command
+            .args([
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "sh",
+                "-c",
+                r#"mount --rbind /proc "$1" || exit 3; copy=$1; shift
+                   "$@" read "$copy/1/mountinfo" > /dev/null; echo "mountinfo rc=$?"
+                   "$@" read "$copy/self/cgroup""#,
+                "sh",
+            ])
+            .arg(&copy)
+            .arg(hermit_test::hermit_binary())
+            .args([
+                "--log=error",
+                "run",
+                "--base-env=minimal",
+                // x86-64-v2 beside --no-virtualize-cpuid: see read_procfs_with.
+                "--no-virtualize-cpuid",
+                "--cpu-profile=x86-64-v2",
+                "--max-timeslice=disabled",
+            ]);
+        if allow {
+            command.arg("--allow-unsupported-syscalls");
+        }
+        command.arg("--").arg(&guest);
+        hermit_test::configure_guest_execution(&mut command);
+        let output = hermit_test::hermit_output(&format!("{command:?}"), &mut command);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "allow={allow}: status {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        let rc = if allow {
+            1
+        } else {
+            detcore_model::HERMIT_POLICY_REFUSAL_EXIT
+        };
+        let rest = stdout
+            .strip_prefix(&format!("mountinfo rc={rc}\nprocfs 1\n"))
+            .unwrap_or_else(|| {
+                panic!("allow={allow}: not the refusal and then the cgroup file:\n{stdout}")
+            });
+        assert_root_cgroup_lines(rest);
+        assert!(
+            stderr.lines().any(|line| {
+                line.contains(&format!(
+                    "openat(\"{}/1/mountinfo\"): Hermit does not present a procfs file reached \
+                     outside /proc yet: it is /1/mountinfo of the procfs mounted at {}",
+                    copy.display(),
+                    copy.display()
+                ))
+            }),
+            "allow={allow}: no named refusal of the mountinfo file\nstderr:\n{stderr}"
+        );
+        if allow {
+            assert!(
+                stderr.contains(&format!(
+                    "{}/1/mountinfo: Permission denied",
+                    copy.display()
+                )),
+                "the guest's open of the mountinfo file did not get EACCES\nstderr:\n{stderr}"
+            );
+        }
+    }
 }
 
-/// A process's status file bind-mounted at an ordinary path keeps Linux's
-/// `seq_lseek` answers before and after a read: Detcore leaves it to the
-/// kernel, as before. Classifying it by the entry it reaches served it from a
-/// snapshot that answered SEEK_END, SEEK_DATA and SEEK_HOLE once read (Codex
-/// re-check of https://github.com/rrnewton/hermit/pull/4386).
+/// A process's status file bind-mounted at an ordinary path, made before
+/// Hermit starts, is a procfs file reached outside `/proc`. Since 98e0ed183
+/// Detcore refuses its open for reading by name, before any read or seek,
+/// instead of passing the host's file from the kernel (`procfs_alias`):
+/// - fail-closed, the run ends with exit 122, naming the file within procfs
+///   and the mount, and the guest prints nothing;
+/// - with `--allow-unsupported-syscalls` the open gets EACCES, and the guest
+///   reports it and exits 1.
+///
+/// The test began as a guard on that file's seeks, for when Detcore left it
+/// to the kernel. Classifying it by the entry it reaches had served it from
+/// a snapshot that answered SEEK_END, SEEK_DATA and SEEK_HOLE once read
+/// (Codex re-check of https://github.com/rrnewton/hermit/pull/4386). The
+/// refusal rules that out too, since nothing is served.
 #[test]
-fn a_bind_mounted_status_file_keeps_its_seeks() {
+fn a_bind_mounted_status_file_is_refused_by_name_not_served() {
     let _guard = hermit_run_lock();
     let (build, guest) = process_cgroup_guest();
     let alias = build.path().join("alias");
     fs::write(&alias, b"").expect("create the bind target");
-    let mut command = Command::new("unshare");
-    command
-        .args([
-            "--user",
-            "--map-root-user",
-            "--mount",
-            "sh",
-            "-c",
-            r#"mount --bind "/proc/$$/status" "$1" || exit 3; alias=$1; shift; "$@" seek "$alias""#,
-            "sh",
-        ])
-        .arg(&alias)
-        .arg(hermit_test::hermit_binary())
-        .args([
-            "--log=error",
-            "run",
-            "--base-env=minimal",
-            // x86-64-v2 beside --no-virtualize-cpuid: see read_procfs_with.
-            "--no-virtualize-cpuid",
-            "--cpu-profile=x86-64-v2",
-            "--max-timeslice=disabled",
-            "--",
-        ])
-        .arg(&guest);
-    hermit_test::configure_guest_execution(&mut command);
-    let output = hermit_test::hermit_output(&format!("{command:?}"), &mut command);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "status {}\nstdout:\n{stdout}\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        stdout.starts_with(
-            "cold: end EINVAL data EINVAL hole EINVAL\n\
-             read: end EINVAL data EINVAL hole EINVAL\n\
-             again: Name:"
-        ),
-        "{stdout}"
-    );
+    for allow in [false, true] {
+        let mut command = Command::new("unshare");
+        command
+            .args([
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "sh",
+                "-c",
+                r#"mount --bind "/proc/$$/status" "$1" || exit 3; alias=$1; shift; "$@" seek "$alias""#,
+                "sh",
+            ])
+            .arg(&alias)
+            .arg(hermit_test::hermit_binary())
+            .args([
+                "--log=error",
+                "run",
+                "--base-env=minimal",
+                // x86-64-v2 beside --no-virtualize-cpuid: see read_procfs_with.
+                "--no-virtualize-cpuid",
+                "--cpu-profile=x86-64-v2",
+                "--max-timeslice=disabled",
+            ]);
+        if allow {
+            command.arg("--allow-unsupported-syscalls");
+        }
+        command.arg("--").arg(&guest);
+        hermit_test::configure_guest_execution(&mut command);
+        let output = hermit_test::hermit_output(&format!("{command:?}"), &mut command);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let rc = if allow {
+            1
+        } else {
+            detcore_model::HERMIT_POLICY_REFUSAL_EXIT
+        };
+        assert_eq!(
+            output.status.code(),
+            Some(rc),
+            "allow={allow}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert_eq!(
+            stdout, "",
+            "allow={allow}: nothing is served\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.lines().any(|line| {
+                line.contains(&format!(
+                    "openat(\"{}\"): Hermit does not present a procfs file reached outside /proc \
+                     yet: it is /",
+                    alias.display()
+                )) && line.contains(&format!(
+                    "/status of the procfs mounted at {}",
+                    alias.display()
+                ))
+            }),
+            "allow={allow}: no named refusal\nstderr:\n{stderr}"
+        );
+        if allow {
+            assert!(
+                stderr.contains(&format!("{}: Permission denied", alias.display())),
+                "the guest's open did not get EACCES\nstderr:\n{stderr}"
+            );
+        }
+    }
 }
 
 #[test]
