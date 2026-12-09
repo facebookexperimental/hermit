@@ -6859,6 +6859,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                         }
                         Arc::clone(&pts.1.oom)
                     },
+                    // One record for the run: System V objects belong to
+                    // an IPC namespace, not to a task.
+                    sysv_ipc: Arc::clone(&pts.1.sysv_ipc),
                     parent_process_cpu_time: if clone_flags.contains(CloneFlags::CLONE_THREAD) {
                         pts.1.parent_process_cpu_time.clone()
                     } else {
@@ -8649,7 +8652,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // asynchronous and message-passing I/O and IPC interfaces Detcore
                 // does not model: Linux native AIO (io_setup/io_destroy/io_submit/
                 // io_cancel/io_getevents/io_pgetevents), POSIX message queues
-                // (mq_*), and System V message queues (msg*). AIO completion is
+                // (mq_*), and System V semaphores and shared memory (sem*, shm*);
+                // System V message queues are served below (handle_msg*). AIO
+                // completion is
                 // kernel-driven and lives outside logical time; the message-queue
                 // families operate on global, key/name-addressed kernel objects
                 // shared with the whole host. A fixed -ENOSYS is the errno a kernel
@@ -9378,6 +9383,14 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     // AUTONOMOUS-BOT-IMPLEMENTED
                     // TODO-HUMAN-REVIEW(#2373)
                     Syscall::Flock(s) => self.handle_flock(guest, s).await,
+                    // AUTONOMOUS-BOT-IMPLEMENTED
+                    // System V message queues, served by the kernel in the
+                    // container's own IPC namespace and determinized by
+                    // Detcore (`syscalls::sysv_ipc`).
+                    Syscall::Msgget(s) => self.handle_msgget(guest, s).await,
+                    Syscall::Msgsnd(s) => self.handle_msgsnd(guest, s).await,
+                    Syscall::Msgrcv(s) => self.handle_msgrcv(guest, s).await,
+                    Syscall::Msgctl(s) => self.handle_msgctl(guest, s).await,
 
                     // TODO-HUMAN-REVIEW(PR-1064): recvfrom/read/readv/recvmmsg reach
                     // a NETLINK_SOCK_DIAG dump exactly as recvmsg does. Until they

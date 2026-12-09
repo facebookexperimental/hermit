@@ -92,6 +92,7 @@ pub(crate) mod inotify;
 pub(crate) mod kcmp;
 pub(crate) mod socket_timestamp_ioctl;
 pub(crate) mod sysinfo;
+pub(crate) mod sysv_ipc;
 mod threads;
 pub(crate) mod unshare_namespaces;
 pub(crate) use threads::FatalDeliveryObservation;

@@ -31747,6 +31747,107 @@ fn pidfd_getfd_of_another_process_duplicates_its_descriptor_as_on_linux() {
     );
 }
 
+static SYSV_MSG_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// What `tests/c/sysv_msg.c` prints on Linux in each mode.
+const SYSV_MSG_LINES: [(&str, &str); 3] = [
+    (
+        "exchange",
+        "child received 6 bytes: hello (type 7)\nqueue holds 0 messages\n\
+         last sender is the parent: yes\nlast receiver is the child: yes\n\
+         times are the clock's: yes\nIPC_RMID: 0\nIPC_STAT after IPC_RMID: EINVAL\n",
+    ),
+    (
+        "eintr",
+        "msgrcv: EINTR despite SA_RESTART\nmsgsnd: EINTR despite SA_RESTART\n",
+    ),
+    (
+        "nowait",
+        "msgrcv on an empty queue: ENOMSG\nmsgsnd on a full queue: EAGAIN\n",
+    ),
+];
+
+/// System V message queues answer as on Linux, natively and at L2 on
+/// ptrace, in the IPC namespace of Hermit's container: a child's blocking
+/// msgrcv waits in Detcore's turns for its parent's msgsnd; IPC_STAT names
+/// them as the last sender and receiver, and its times are the guest's clock,
+/// which is virtual, where the kernel's are the host's; a blocking msgrcv and
+/// a blocking msgsnd interrupted by a handler with SA_RESTART fail with EINTR,
+/// as signal(7) says they are never restarted (`-ERESTARTNOHAND`, ipc/msg.c);
+/// IPC_NOWAIT gives ENOMSG and EAGAIN. Before, every call failed with
+/// ENOSYS (tests/c/sysv_msg.c).
+#[test]
+fn sysv_message_queues_answer_as_linux() {
+    let guest = SYSV_MSG_GUEST.get_or_init(|| compile_c_guest("sysv_msg"));
+    for (mode, expected) in SYSV_MSG_LINES {
+        let native = Command::new(guest)
+            .arg(mode)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the System V message guest natively");
+        assert!(native.status.success(), "native {mode}: {native:?}");
+        assert_eq!(stdout(&native), expected, "native {mode}");
+        assert_eq!(
+            guest_transcript_at_l2("ptrace", guest, &[mode]),
+            expected,
+            "ptrace {mode}"
+        );
+    }
+}
+
+/// System V IPC is refused by name where Hermit does not serve it: under
+/// `--no-namespace`, where the guest shares its launcher's IPC namespace and
+/// would see the host's objects, and on KVM, whose guest tasks are no host
+/// tasks. Each run stops with the policy's exit and its reason on stderr.
+#[test]
+fn sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it() {
+    let guest = SYSV_MSG_GUEST.get_or_init(|| compile_c_guest("sysv_msg"));
+    let guest = guest.to_str().expect("guest path is UTF-8");
+    let mut cases = vec![(
+        vec![
+            "run",
+            "--no-namespace",
+            "--base-env=minimal",
+            "--",
+            guest,
+            "nowait",
+        ],
+        "msgget: System V IPC is not served here: the guest runs in its launcher's IPC \
+         namespace (--no-namespace), whose System V IPC objects the host shares",
+    )];
+    if !kvm_unavailable("sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it") {
+        cases.push((
+            vec![
+                "--backend",
+                "kvm",
+                "run",
+                "--strict",
+                "--epoch=2026-01-01T00:00:00Z",
+                "--base-env=minimal",
+                "--",
+                guest,
+                "nowait",
+            ],
+            "msgget: System V IPC is not served here: the backend's guest tasks are no host \
+             tasks, so no host kernel holds their System V IPC objects (KVM)",
+        ));
+    }
+    for (args, reason) in cases {
+        let output = hermit(&args);
+        let stderr = stderr(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal")
+                && stderr.contains(reason),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
 static KCMP_FILE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 
 /// What `tests/c/kcmp_file.c` prints on Linux.

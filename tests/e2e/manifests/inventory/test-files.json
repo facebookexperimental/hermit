@@ -3818,6 +3818,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/sysv_msg.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/sysv_msg.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration tests sysv_message_queues_answer_as_linux and sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it compile this guest, which exchanges System V messages between a process and its child (a blocking msgrcv, IPC_STAT's pids and times, IPC_RMID), interrupts a blocking msgrcv and msgsnd with an SA_RESTART handler, and checks IPC_NOWAIT; the first requires the native transcript natively and at L2 on ptrace, the second the named refusal under --no-namespace and on KVM."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/sysv_sem_enosys.c",
       "runner": "hermit-cli/tests/sysv_legacy_fallbacks.rs",
       "why": "tests/c/sysv_sem_enosys.c is owned by hermit-cli/tests/sysv_legacy_fallbacks.rs: the test compiles it with -Werror and requires a ptrace run --strict --verify --panic-on-unsupported-syscalls to report Determinism verified, so a raw semget must return ENOSYS. Its former manifest row was deleted by the 2026-10-17 test audit because c-programs/sysv-ipc-refusal asserts the semget, shmget and msgget refusals on the same six backends."
