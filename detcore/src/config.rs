@@ -635,6 +635,14 @@ mod tests {
         // 87 and this one refuse each other. after(87); digest computed at
         // this head.
         (88, "4eed98e367c4c4cf", "5281b09240644c36"),
+        // 89: MountNamespaceInode, the number a task's `ns/mnt` link and its
+        // nsfs file show, from the guest-mount model, and the open file
+        // description's `nsfs_inode` (`OPEN_FILE_MODEL_WIRE`), the number an
+        // nsfs file opened by a namespace link shows (KVM-B, c1e8ab25; 88 on its
+        // own base, renumbered to 89 at its merge onto 88). A build at 88 and
+        // this one refuse each other. after(88); digest computed at the merge
+        // head.
+        (89, "528c7376e2cb1751", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

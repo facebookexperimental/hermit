@@ -17873,7 +17873,15 @@ fn run_a_clone_newpid_childs_pids_are_the_same_on_kvm_and_ptrace() {
 /// backends, so they print the same lines: each link's type, mode, links,
 /// size and owner, whether other spellings and new namespaces show the same
 /// inode, and the errors of a name that is no link and of a trailing slash.
-/// Each backend at L2.
+/// Each nsfs file's inode is the number its link shows as `kind:[N]`, as on
+/// Linux (`ns_get_name` prints `ns->inum`, the inode's number), for each link
+/// and in a new mount and IPC namespace (a descriptor's,
+/// `run_ptrace_an_nsfs_descriptor_stats_as_its_link_shows`). Detcore takes that
+/// number from its record of namespaces, never from the host, which gives a
+/// dead namespace's number to the next namespace made anywhere on the host:
+/// the pool of inode numbers, keyed by the host's, showed the new mount
+/// namespace's file a dead IPC namespace's number in one of the two runs of
+/// one `--verify`. Each backend at L2.
 fn run_namespace_link_stat(backend: &str) -> String {
     let _guard = hermit_run_guard();
     let script = r#"
@@ -17892,15 +17900,49 @@ fn run_namespace_link_stat(backend: &str) -> String {
         same "$pid" "$(unshare --pid --fork stat -L -c %i /proc/self/ns/pid)" new-pid
         stat -L /proc/self/ns/nonesuch 2>&1 | sed 's/^stat: //'
         stat -L /proc/self/ns/user/ 2>&1 | sed 's/^stat: //'
+        agree='[ "$(stat -L -c %i /proc/self/ns/$1)" = "$(readlink /proc/self/ns/$1 | tr -dc 0-9)" ] && echo "$2 agrees" || echo "$2 disagrees"'
+        for n in user uts ipc pid pid_for_children mnt cgroup net time time_for_children; do
+            sh -c "$agree" sh $n "$n link"
+        done
+        unshare --mount --propagation unchanged sh -c "$agree" sh mnt "new-mnt link"
+        unshare --ipc sh -c "$agree" sh ipc "new-ipc link"
     "#;
     run_l2_shell_script(backend, script)
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-nslinks): an nsfs descriptor's inode.
+/// fstat(2) of an nsfs file the guest opened by a namespace link shows the
+/// number the link shows as `kind:[N]` (`DetFd::nsfs_inode`), in the
+/// container's mount and IPC namespaces and in a new mount namespace, and the
+/// descriptor keeps the namespace it was opened on after its holder enters
+/// another, as Linux's file holds its namespace (`stat -` reads its standard
+/// input). Ptrace only: on KVM the Linux provider answers an open of a
+/// namespace link with ELOOP (reverie-linuxemu presents a link's file to stat
+/// alone, `proc_ns`), so there is no descriptor to ask. At L2.
+#[test]
+fn run_ptrace_an_nsfs_descriptor_stats_as_its_link_shows() {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        same() { if [ "$1" = "$2" ]; then echo "$3 same"; else echo "$3 differs"; fi; }
+        link() { readlink /proc/self/ns/$1 | tr -dc 0-9; }
+        same "$(link mnt)" "$(stat -L -c %i - < /proc/self/ns/mnt)" mnt
+        same "$(link ipc)" "$(stat -L -c %i - < /proc/self/ns/ipc)" ipc
+        unshare --mount --propagation unchanged sh -c \
+            '[ "$(stat -L -c %i - < /proc/self/ns/mnt)" = "$(readlink /proc/self/ns/mnt | tr -dc 0-9)" ] && echo "new-mnt same" || echo "new-mnt differs"'
+        exec 3< /proc/self/ns/mnt
+        same "$(link mnt)" "$(unshare --mount --propagation unchanged stat -L -c %i - <&3)" kept
+    "#;
+    assert_eq!(
+        run_l2_shell_script("--backend=ptrace", script),
+        "mnt same\nipc same\nnew-mnt same\nkept same\n"
+    );
 }
 
 #[test]
 fn run_kvm_a_namespace_link_stats_as_on_ptrace() {
     let ptrace = run_namespace_link_stat("--backend=ptrace");
-    let mut expected = String::new();
-    for name in [
+    let links = [
         "user",
         "uts",
         "ipc",
@@ -17911,7 +17953,9 @@ fn run_kvm_a_namespace_link_stats_as_on_ptrace() {
         "net",
         "time",
         "time_for_children",
-    ] {
+    ];
+    let mut expected = String::new();
+    for name in links {
         // Owned by the initial user namespace's root, which Hermit's
         // container does not map: the overflow ids.
         expected.push_str(&format!("{name} regular empty file 444 1 0 65534 65534\n"));
@@ -17922,6 +17966,10 @@ fn run_kvm_a_namespace_link_stats_as_on_ptrace() {
          cannot statx '/proc/self/ns/nonesuch': No such file or directory\n\
          cannot statx '/proc/self/ns/user/': Not a directory\n",
     );
+    for name in links {
+        expected.push_str(&format!("{name} link agrees\n"));
+    }
+    expected.push_str("new-mnt link agrees\nnew-ipc link agrees\n");
     assert_eq!(ptrace, expected, "ptrace");
     if kvm_unavailable("run_kvm_a_namespace_link_stats_as_on_ptrace") {
         eprintln!("skipping the KVM half of the namespace link stat: /dev/kvm is unavailable");

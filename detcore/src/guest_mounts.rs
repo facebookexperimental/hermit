@@ -1238,6 +1238,23 @@ impl GuestMountState {
         nsm::TaskKey(task.as_raw() as u64)
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-nslinks): the number a task's
+    // `ns/mnt` link shows.
+    /// The number `task`'s mount namespace shows as its `ns/mnt` link's inode
+    /// (`mnt:[N]`, the nsfs file's `st_ino`): the launch namespace's
+    /// canonical number, and for a namespace the guest made one of its own,
+    /// fixed by the model's numbering, never by the host's (which reuses a
+    /// dead namespace's number). `None` while the model knows no namespace.
+    pub(crate) fn mount_namespace_inode(&self, task: DetTid) -> Option<u64> {
+        let ns = self.ns_of(task)?;
+        Some(if Some(ns) == self.default_ns {
+            crate::syscalls::INITIAL_MOUNT_NAMESPACE_INODE
+        } else {
+            crate::syscalls::GUEST_MOUNT_NAMESPACE_INODE_BASE + ns.0
+        })
+    }
+
     /// The modeled namespace `task` is in.
     fn ns_of(&self, task: DetTid) -> Option<nsm::NsId> {
         self.model
@@ -4490,6 +4507,111 @@ mod tests {
             } => {}
             other => panic!("an unplaced clone child should be refused by name, got {other:?}"),
         }
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-nslinks): the `ns/mnt` number.
+    /// The number a task's `ns/mnt` link and its nsfs file show is the
+    /// model's, never the host's (`GuestMountState::mount_namespace_inode`):
+    /// none before the model exists, the launch namespace's canonical number
+    /// for a task there, and for a task in a namespace a clone made, a number
+    /// of that namespace's own, which its threads share and the parent does
+    /// not, and which a second new namespace does not repeat. The kernel's
+    /// namespace IDs (77, 88, 89 here) never reach it.
+    #[test]
+    fn a_tasks_mount_namespace_number_is_the_models() {
+        use crate::syscalls::GUEST_MOUNT_NAMESPACE_INODE_BASE;
+        use crate::syscalls::INITIAL_MOUNT_NAMESPACE_INODE;
+        let view = shown_view(&[10, 11]);
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let parent = DetTid::from_raw(3);
+        let child = DetTid::from_raw(5);
+        let thread = DetTid::from_raw(6);
+        let second = DetTid::from_raw(7);
+        let mut state = GuestMountState::default();
+        assert_eq!(state.mount_namespace_inode(parent), None, "no model yet");
+        let handle = |state: &mut GuestMountState, task: DetTid, rpc: MountRpc| {
+            state.handle(task, rpc, &mut Pool(0), &mut Devs(0), &view, &presentation)
+        };
+        let seed = KernelTable {
+            ns_id: 77,
+            mounts: vec![km(100, 99, 10, "/", 1), km(102, 100, 11, "/tmp/w", 2)],
+        };
+        assert_eq!(
+            handle(
+                &mut state,
+                parent,
+                MountRpc::Seed {
+                    table: seed,
+                    now: (0, 0)
+                }
+            ),
+            MountReply::Seeded
+        );
+        assert_eq!(
+            state.mount_namespace_inode(parent),
+            Some(INITIAL_MOUNT_NAMESPACE_INODE)
+        );
+        // A clone with CLONE_NEWNS, committed as Detcore commits one
+        // (`a_clone_with_clone_newns_starts_in_the_models_copy`).
+        let clone_into = |state: &mut GuestMountState, child: DetTid, ns_id: u64| {
+            handle(
+                state,
+                parent,
+                MountRpc::Prepare {
+                    kernel_ns: 77,
+                    cap_sys_admin: true,
+                },
+            );
+            let committed = handle(
+                state,
+                parent,
+                MountRpc::Commit {
+                    op: MountOp::CloneMountNs {
+                        flags: (libc::CLONE_NEWNS | libc::SIGCHLD) as u64,
+                        child: child.as_raw(),
+                    },
+                    facts: Vec::new(),
+                    outcome: Outcome {
+                        result: Ok(i64::from(child.as_raw())),
+                        table: KernelTable {
+                            ns_id,
+                            mounts: vec![
+                                km(ns_id * 10, ns_id * 10 - 1, 20, "/", 1),
+                                km(ns_id * 10 + 1, ns_id * 10, 21, "/tmp/w", 2),
+                            ],
+                        },
+                    },
+                    now: (0, 0),
+                },
+            );
+            assert!(
+                matches!(committed, MountReply::Committed { .. }),
+                "{committed:?}"
+            );
+            state.fork(parent, child, true);
+        };
+        clone_into(&mut state, child, 88);
+        let number = state.mount_namespace_inode(child).expect("a namespace");
+        assert!(
+            number > GUEST_MOUNT_NAMESPACE_INODE_BASE
+                && number < GUEST_MOUNT_NAMESPACE_INODE_BASE + 16,
+            "{number} is the model's numbering, not a kernel ID"
+        );
+        assert_eq!(
+            state.mount_namespace_inode(parent),
+            Some(INITIAL_MOUNT_NAMESPACE_INODE),
+            "the parent stays"
+        );
+        // A thread (no CLONE_NEWNS) is in its creator's namespace.
+        state.fork(child, thread, false);
+        assert_eq!(state.mount_namespace_inode(thread), Some(number));
+        clone_into(&mut state, second, 89);
+        let other = state.mount_namespace_inode(second).expect("a namespace");
+        assert!(
+            other != number && other != INITIAL_MOUNT_NAMESPACE_INODE,
+            "{other} vs {number}"
+        );
     }
 
     /// The divergence table of one run never overwrites another's: runs in
