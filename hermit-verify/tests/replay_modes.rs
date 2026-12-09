@@ -55,6 +55,8 @@ use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Output;
 
+// A helper shared with hermit-cli's tests; this crate uses only part of it.
+#[allow(dead_code)]
 #[path = "../../hermit-cli/tests/common/skid_overshoot.rs"]
 mod skid_overshoot;
 #[path = "common/split_trace.rs"]
