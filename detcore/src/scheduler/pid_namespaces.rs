@@ -93,6 +93,11 @@ pub struct PidNamespaces {
     /// container's own `/proc`, or one mounted in the container's namespace)
     /// numbers tasks by their DetTids.
     procfs_instances: BTreeMap<u64, PidNamespace>,
+    /// The parent of each nested namespace, by its init (`None`: the
+    /// container's), kept for good: Linux keeps a PID namespace, and its
+    /// parent, while any file names it, after its init is gone
+    /// (`NS_GET_PARENT`, [`Self::parent_of`]).
+    parents: BTreeMap<DetPid, PidNamespace>,
 }
 
 /// What a pid named by a guest in a nested namespace names.
@@ -172,8 +177,21 @@ impl PidNamespaces {
             self.highest.insert(init, pid);
             self.tasks.insert((init, pid), task);
         }
+        // A new namespace's init: the namespace one level up is its parent.
+        if let [.., (init, 1)] = levels[..]
+            && init == task
+        {
+            let parent = levels.len().checked_sub(2).map(|up| levels[up].0);
+            self.parents.insert(init, parent);
+        }
         self.levels.insert(task, levels);
         Ok(())
+    }
+
+    /// The parent of the nested namespace whose init is `init`: `Some(None)`
+    /// for the container's, `None` for a namespace the record never saw made.
+    pub fn parent_of(&self, init: DetPid) -> Option<PidNamespace> {
+        self.parents.get(&init).copied()
     }
 
     /// `task`, a nested task, could not be recorded (`untranslatable`).
@@ -307,6 +325,19 @@ mod tests {
         ns.record(t(6), &[t(4), t(6)], &[6, 3, 1]).unwrap();
         ns.record(t(7), &[t(4), t(6)], &[7, 4, 2]).unwrap();
         ns
+    }
+
+    /// Each nested namespace's parent is the namespace one level above its
+    /// init, and stays known after the init is forgotten.
+    #[test]
+    fn a_nested_namespace_keeps_its_parent() {
+        let mut ns = family();
+        assert_eq!(ns.parent_of(t(4)), Some(None));
+        assert_eq!(ns.parent_of(t(6)), Some(Some(t(4))));
+        // A task that is no init's records no parent.
+        assert_eq!(ns.parent_of(t(5)), None);
+        ns.forget(t(6));
+        assert_eq!(ns.parent_of(t(6)), Some(Some(t(4))));
     }
 
     #[test]

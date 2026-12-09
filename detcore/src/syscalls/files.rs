@@ -20172,43 +20172,17 @@ impl<T: RecordOrReplay> Detcore<T> {
                 )
                 .await;
         }
-        // AUTONOMOUS-BOT-IMPLEMENTED
-        // TODO-HUMAN-REVIEW(nested-containers-nslinks): NS_GET_USERNS and
-        // NS_GET_PARENT refused by name.
-        // On an nsfs file they make a descriptor for another namespace (the
-        // user namespace that owns its namespace, or its namespace's parent),
-        // which Detcore's record does not number, so that descriptor's link,
-        // inode and fdinfo would show the host's number.
+        // NS_GET_USERNS and NS_GET_PARENT on an nsfs file make a descriptor
+        // for another namespace (the user namespace that owns its namespace,
+        // or its namespace's parent), which Detcore's record names
+        // (`Detcore::handle_nsfs_related_ioctl`).
         const NS_GET_USERNS: u32 = 0xb701;
         const NS_GET_PARENT: u32 = 0xb702;
         if matches!(command, NS_GET_USERNS | NS_GET_PARENT)
             && self.is_nsfs_descriptor(guest, fd).await
         {
-            let (name, what) = if command == NS_GET_USERNS {
-                (
-                    "NS_GET_USERNS",
-                    "the user namespace that owns its namespace",
-                )
-            } else {
-                ("NS_GET_PARENT", "its namespace's parent")
-            };
-            let reason = format!(
-                "ioctl({name}) on fd {fd}, a namespace file (nsfs): a new descriptor for {what}, \
-                 whose number Detcore does not keep, so the host's would show (named refusal; \
-                 with --allow-unsupported-syscalls the guest receives EOPNOTSUPP)"
-            );
-            let dettid = guest.thread_state().dettid;
-            crate::syscalls::helpers::report_refusal_reason(
-                self.cfg.panic_on_unsupported_syscalls,
-                &format!("[dtid {dettid}] {reason}"),
-            );
             return self
-                .refuse_unserviceable_operation_because(
-                    guest,
-                    syscalls::Sysno::ioctl,
-                    Errno::EOPNOTSUPP,
-                    &reason,
-                )
+                .handle_nsfs_related_ioctl(guest, call, fd, command == NS_GET_PARENT)
                 .await;
         }
         // Before anything else, so a refused call has no other effect.

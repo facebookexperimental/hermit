@@ -166,6 +166,7 @@ static PIPE_READER_REPLAY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static FIRST_SLICE_REPLAY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static DBT_MMAP_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GETRUSAGE_PEAK_RSS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static NSFS_RELATED_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static ANON_MAPPING_WRITE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static DBT_EXEC_FAILURE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static DBT_EXECVEAT_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -18300,54 +18301,86 @@ fn run_kvm_getrusage_peak_rss_is_the_guests_own_as_on_ptrace() {
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
-// TODO-HUMAN-REVIEW(nested-containers-nslinks): the nsfs ioctls that make
-// another namespace's descriptor.
-/// NS_GET_USERNS and NS_GET_PARENT on a namespace file are refused by name:
-/// each makes a descriptor for another namespace (the user namespace that
-/// owns it, its parent), which Detcore's record does not number, so that
-/// descriptor's link and inode would show the host's number. Before, the
-/// NS_GET_USERNS descriptor's link read user:[4026539146] in one run of a
-/// `--verify` and user:[4026539747] in the other. Ptrace (KVM cannot open the
-/// file).
+// TODO-HUMAN-REVIEW(nested-containers-nslinks): NS_GET_PARENT and
+// NS_GET_USERNS answered from the record.
+/// NS_GET_PARENT and NS_GET_USERNS on the caller's own namespace files, on
+/// those of children in a new PID or user namespace, on the descriptor one of
+/// them returned, and on a UTS namespace a child's own new user namespace
+/// owns (tests/c/nsfs_related.c) answer as natively in a container
+/// (`unshare -Urmuipnf --mount-proc`): each returned descriptor shows the
+/// inode and the link of the caller's own link to that namespace, and is
+/// close-on-exec, and each error is Linux's, EPERM above the caller's own
+/// namespace and EINVAL for a kind with no parent (LTP's ioctl_ns01, 02, 04,
+/// 05 and 06). Both ioctls were refused by name; before that, the descriptor
+/// showed the host's number. ptrace at L2; on KVM the guest's open of a
+/// namespace link is refused by name (the provider does not follow procfs's
+/// magic links), before any ioctl.
 #[test]
-fn run_ptrace_nsfs_ioctls_for_another_namespace_are_refused_by_name() {
-    let _guard = hermit_run_guard();
-    for (name, path, command) in [
-        ("NS_GET_USERNS", "/proc/self/ns/net", "0xb701"),
-        ("NS_GET_PARENT", "/proc/self/ns/pid", "0xb702"),
-    ] {
-        let program = format!(
-            "import fcntl, os\nfd = os.open('{path}', os.O_RDONLY)\n\
-             print('made', fcntl.ioctl(fd, {command}))\n"
-        );
-        let args = [
-            "--backend=ptrace",
-            "run",
-            "--strict",
-            "--base-env=minimal",
-            "--epoch=2026-01-01T00:00:00Z",
+fn run_kvm_nsfs_related_namespaces_read_as_natively() {
+    let guest = compiled_c_guest(&NSFS_RELATED_GUEST, "nsfs_related")
+        .to_str()
+        .expect("guest path should be UTF-8")
+        .to_owned();
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--uts",
+            "--ipc",
+            "--pid",
+            "--net",
+            "--fork",
+            "--mount-proc",
             "--",
-            "/usr/bin/python3",
-            "-I",
-            "-c",
-            &program,
-        ];
-        let output = hermit(&args);
-        let stderr = stderr(&output);
-        assert_eq!(
-            output.status.code(),
-            Some(HERMIT_POLICY_REFUSAL_EXIT),
-            "{name} must end the run on a refusal\nstderr:\n{stderr}"
-        );
-        assert!(
-            stderr.contains(&format!("ioctl({name})")),
-            "the refusal must name {name}\nstderr:\n{stderr}"
-        );
-        assert!(
-            !String::from_utf8_lossy(&output.stdout).contains("made"),
-            "{name}: no descriptor may be made"
-        );
+            &guest,
+        ])
+        .output()
+        .expect("run the nsfs ioctls natively");
+    assert!(native.status.success(), "native: {native:?}");
+    let native = String::from_utf8(native.stdout).expect("native output is UTF-8");
+    for line in [
+        "own pid NS_GET_PARENT: EPERM\n",
+        "own uts NS_GET_PARENT: EINVAL\n",
+        "own user NS_GET_USERNS: EPERM\n",
+        "new-pid child's pid NS_GET_PARENT: the caller's own pid namespace, link agrees, \
+         close-on-exec\n",
+        "new-user child's user NS_GET_USERNS: the caller's own user namespace, link agrees, \
+         close-on-exec\n",
+        "unsharing child's own uts NS_GET_USERNS: the caller's own user namespace, link \
+         agrees, close-on-exec\n",
+    ] {
+        assert!(native.contains(line), "native lacks {line:?}:\n{native}");
     }
+    let _guard = hermit_run_guard();
+    assert_eq!(
+        run_l2_shell_script("--backend=ptrace", &guest),
+        native,
+        "ptrace"
+    );
+    if kvm_unavailable("run_kvm_nsfs_related_namespaces_read_as_natively") {
+        eprintln!("skipping the KVM half of the nsfs ioctls: /dev/kvm is unavailable");
+        return;
+    }
+    let output = hermit(&[
+        "--backend=kvm",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--",
+        &guest,
+    ]);
+    let stderr = stderr(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "kvm must refuse the namespace link's open\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("does not follow procfs's magic links"),
+        "kvm: the refusal must name the open\nstderr:\n{stderr}"
+    );
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED

@@ -2671,9 +2671,9 @@ impl<T: RecordOrReplay> Detcore<T> {
             .map(|(directory, _)| directory)
     }
 
-    /// One injected `openat(dirfd, path, flags)` of a directory, with the path
-    /// staged on Reverie's guest stack.
-    async fn inject_openat<G: Guest<Self>>(
+    /// One injected `openat(dirfd, path, flags)`, with the path (under 64
+    /// bytes) staged on Reverie's guest stack.
+    pub(crate) async fn inject_openat<G: Guest<Self>>(
         guest: &mut G,
         dirfd: RawFd,
         path: &[u8],

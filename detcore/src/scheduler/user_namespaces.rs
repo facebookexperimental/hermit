@@ -78,6 +78,11 @@ pub struct UserNamespaces {
     /// namespace's owner may not be the effective user ID of a reader whose
     /// effective ID is its real one.
     owners_may_differ: BTreeSet<u64>,
+    /// The parent of each namespace the record named (`None`: the
+    /// container's), kept for good: Linux keeps a user namespace, and its
+    /// parent, while any file names it, after its last process is gone
+    /// (`NS_GET_PARENT`, [`Self::chain_of_namespace`]).
+    parents: BTreeMap<u64, Option<u64>>,
 }
 
 impl UserNamespaces {
@@ -103,7 +108,22 @@ impl UserNamespaces {
     pub fn enter_new(&mut self, process: DetPid) {
         self.named += 1;
         let named = self.named;
-        self.chains.entry(process).or_default().push(named);
+        let chain = self.chains.entry(process).or_default();
+        self.parents.insert(named, chain.last().copied());
+        chain.push(named);
+    }
+
+    /// The chain of the namespace the record named `named`, outermost first
+    /// and ending with it, or `None` for a name it never gave.
+    pub fn chain_of_namespace(&self, named: u64) -> Option<Vec<u64>> {
+        let mut chain = vec![named];
+        let mut at = named;
+        while let Some(parent) = *self.parents.get(&at)? {
+            chain.push(parent);
+            at = parent;
+        }
+        chain.reverse();
+        Some(chain)
     }
 
     /// Where `task`'s namespace is from `reader`'s.
@@ -253,5 +273,25 @@ mod tests {
         // A process below no namespace of its own notes nothing.
         record.note_owner_may_differ(pid(3));
         assert!(!record.owner_may_differ_below(pid(3), pid(8)));
+    }
+
+    #[test]
+    fn a_namespace_keeps_its_chain_after_its_processes_are_gone() {
+        let mut record = UserNamespaces::default();
+        record.inherit(pid(3), None);
+        record.inherit(pid(5), Some(pid(3)));
+        record.enter_new(pid(5));
+        record.inherit(pid(7), Some(pid(5)));
+        record.enter_new(pid(7));
+        assert_eq!(record.chain_of_namespace(1), Some(vec![1]));
+        assert_eq!(record.chain_of_namespace(2), Some(vec![1, 2]));
+        // A process that reuses 7's number in the container's namespace
+        // replaces its chain; namespace 2 still has its parent.
+        record.inherit(pid(7), Some(pid(3)));
+        assert_eq!(record.chain_of_namespace(2), Some(vec![1, 2]));
+        // An unshare below a namespace the process already lives in.
+        record.enter_new(pid(5));
+        assert_eq!(record.chain_of_namespace(3), Some(vec![1, 3]));
+        assert_eq!(record.chain_of_namespace(4), None);
     }
 }

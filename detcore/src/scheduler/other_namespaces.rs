@@ -248,6 +248,38 @@ impl NsfsTarget {
     }
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-nslinks): NS_GET_PARENT and
+// NS_GET_USERNS answered from the record.
+/// The namespace an `NS_GET_*` ioctl asks of an nsfs file (`ns_ioctl`,
+/// fs/nsfs.c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NsfsRelation {
+    /// `NS_GET_USERNS`: the user namespace that owns it (`ns_get_owner`
+    /// with the kind's `owner`; a user namespace's is its parent,
+    /// `userns_owner`).
+    Owner,
+    /// `NS_GET_PARENT`: its parent (`ns->ops->get_parent`), which only a
+    /// PID namespace (`pidns_get_parent`) and a user namespace
+    /// (`ns_get_owner`) have.
+    Parent,
+}
+
+/// The record's answer to an `NS_GET_*` ioctl on an nsfs file whose
+/// namespace it numbers (`ThreadTree::nsfs_related`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NsfsRelated {
+    /// The namespace asked for, which the caller may see: the descriptor the
+    /// call makes (`open_related_ns`) names it.
+    Namespace(NsfsTarget),
+    /// Linux's error: `EINVAL` for a kind with no parent, `EPERM` for a
+    /// namespace outside the caller's (above its own user or PID namespace,
+    /// or in another branch).
+    Errno(i32),
+    /// The record does not know the namespace asked for, for this reason.
+    Unknown(String),
+}
+
 /// The namespace `unshare(CLONE_NEWPID)` made for a task's children.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildrenPidNamespace {
@@ -488,6 +520,12 @@ pub struct OtherNamespaces {
     /// root ([`Self::prepare_cgroup_root`]); the unshare or clone that makes
     /// it takes it.
     pending_cgroup_roots: BTreeMap<DetTid, Vec<u8>>,
+    /// The owner of each namespace guests made, of a kind other than user,
+    /// by its number: the chain of the user namespace the call that made it
+    /// ran in, after a new user namespace of the same call
+    /// (`create_new_namespaces` makes the others with the new credentials;
+    /// [`Self::own`]).
+    owners: BTreeMap<u32, Vec<u64>>,
 }
 
 /// `base` (a cgroup path from the container's cgroup namespace root, empty
@@ -615,6 +653,66 @@ impl OtherNamespaces {
     /// others with the new credentials).
     pub fn own_uts(&mut self, id: u32, owner: Vec<u64>) {
         self.uts.entry(id).or_default().owner = owner;
+    }
+
+    /// The namespace numbered `id`, of `kind`, which a clone or unshare just
+    /// made, is owned by the user namespace whose chain is `owner`, as
+    /// [`Self::own_uts`] says for a UTS namespace. A user namespace's owner
+    /// is its parent, which the record of user namespaces keeps.
+    pub fn own(&mut self, kind: NamespaceKind, id: u32, owner: Vec<u64>) {
+        match kind {
+            NamespaceKind::User => {}
+            NamespaceKind::Uts => {
+                self.own_uts(id, owner.clone());
+                self.owners.insert(id, owner);
+            }
+            NamespaceKind::Ipc
+            | NamespaceKind::Pid
+            | NamespaceKind::Cgroup
+            | NamespaceKind::Net => {
+                self.owners.insert(id, owner);
+            }
+        }
+    }
+
+    /// The chain of the user namespace that owns the namespace `target`
+    /// names, of a kind other than user (Linux's `ns->ops->owner`): `None`
+    /// where the initial user namespace owns it, outside the container, as
+    /// it owns the cgroup and time namespaces the container shares with the
+    /// host. The container's own UTS, IPC, PID, network and mount namespaces
+    /// are its user namespace's, which Hermit's setup makes first (a
+    /// `--network=host` run shares the host's network namespace instead,
+    /// whose owner the kernel's own answer then gives). `initial_mount` says
+    /// whether a mount namespace is the container's. `Err` names an owner
+    /// the record does not keep: a mount namespace a guest made, which the
+    /// guest-mount model keeps without one.
+    pub fn owner_of(
+        &self,
+        target: NsfsTarget,
+        initial_mount: bool,
+    ) -> Result<Option<Vec<u64>>, String> {
+        match target {
+            NsfsTarget::Recorded(NamespaceKind::User, _) => {
+                Err("a user namespace's owner is its parent".to_owned())
+            }
+            NsfsTarget::Recorded(NamespaceKind::Cgroup, 0) | NsfsTarget::Time => Ok(None),
+            NsfsTarget::Recorded(_, 0) => Ok(Some(Vec::new())),
+            NsfsTarget::Recorded(kind, id) => {
+                self.owners.get(&id).cloned().map(Some).ok_or_else(|| {
+                    format!(
+                        "the owner of {} namespace {}, which Detcore did not record",
+                        kind.link_name(),
+                        id
+                    )
+                })
+            }
+            NsfsTarget::Mount if initial_mount => Ok(Some(Vec::new())),
+            NsfsTarget::Mount => Err(
+                "the owner of a mount namespace a guest made, which the guest-mount model does \
+                 not record"
+                    .to_owned(),
+            ),
+        }
     }
 
     /// `task`'s `unshare` succeeded with `flags`: it now lives in a new
@@ -792,6 +890,15 @@ impl OtherNamespaces {
         named
             .and_then(|named| self.user_namespaces.get(&named).copied())
             .unwrap_or(0)
+    }
+
+    /// The name the record of user namespaces gives the user namespace this
+    /// record numbered `id` (a guest-made one), if it does.
+    pub fn user_namespace_named(&self, id: u32) -> Option<u64> {
+        self.user_namespaces
+            .iter()
+            .find(|(_, numbered)| **numbered == id)
+            .map(|(named, _)| *named)
     }
 
     /// The links of `task`, whose PID namespace has the init `pid_init`
