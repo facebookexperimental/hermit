@@ -2202,7 +2202,9 @@ impl GuestMountState {
     /// observes, so the model follows the kernel there. A detached mount
     /// the guest is shown is a guest-visible change the host made: the run
     /// stops by name. The reading must otherwise agree with the model
-    /// (`Model::detach_vanished`).
+    /// (`Model::detach_vanished`). Copies that another namespace's call made
+    /// in the caller's namespace, which the model holds with no kernel ID,
+    /// are bound from the same reading (`Model::sync_table`).
     fn reconcile(&mut self, task: DetTid, table: &KernelTable, operands: &[u64]) -> MountReply {
         let Some(ns) = self.ns_of(task) else {
             return MountReply::Diverged {
@@ -2239,7 +2241,45 @@ impl GuestMountState {
                 };
             }
         };
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-clonens): copies a call in
+        // another mount namespace made here are bound at this namespace's
+        // next reading.
+        // A call in another mount namespace (a task that entered it with
+        // setns, say) may have made copies of its mount here through
+        // propagation, while that namespace's table was read back, not this
+        // one's: the model holds them with no kernel ID, and an operand of
+        // this call may resolve on one, naming an ID the model does not know.
+        // Bind them from this reading, on the copy that already holds the
+        // host's detaches (`Model::sync_table` checks the whole reading
+        // against the model, binds only mounts with no ID yet, and changes
+        // nothing when the reading does not match). A reading it cannot
+        // match stops the run when an operand needs such a mount.
+        if probe
+            .mounts_in(ns)
+            .iter()
+            .any(|m| m.state == nsm::MountState::Visible && m.kernel_id.is_none())
+        {
+            match probe.sync_table(ns, &rows) {
+                Ok(_) => {}
+                Err(divergence)
+                    if operands
+                        .iter()
+                        .any(|kernel| probe.mount_by_kernel(*kernel).is_none()) =>
+                {
+                    return MountReply::Diverged {
+                        detail: format!(
+                            "copies another namespace's call made here do not match this \
+                             namespace's reading: {}",
+                            divergence.detail
+                        ),
+                    };
+                }
+                Err(_) => {}
+            }
+        }
         if detached.is_empty() {
+            self.model = probe;
             return MountReply::Seeded;
         }
         // The host detached mounts outside the guest's calls. The model
@@ -2259,7 +2299,7 @@ impl GuestMountState {
         // stops then (`depends_on_host_change`).
         let operand_mounts: std::collections::BTreeSet<nsm::MountId> = operands
             .iter()
-            .filter_map(|k| self.model.mount_by_kernel(*k))
+            .filter_map(|k| probe.mount_by_kernel(*k))
             .collect();
         let gone: std::collections::BTreeSet<nsm::MountId> = detached.iter().copied().collect();
         let mut followed: Vec<(nsm::MountId, &'static str)> = Vec::new();
@@ -7103,6 +7143,201 @@ mod tests {
             MountReply::Seeded
         );
         assert!(!shows_srv(&mut state), "the joiner now reads 88's table");
+    }
+
+    /// A bind made in another mount namespace propagates into the caller's
+    /// (fs_bind_cloneNS01: `mount --bind` run through `nsenter` in a
+    /// namespace whose `/srv` is a peer of the caller's). The call reads back
+    /// only its own namespace, so the model makes the copy here with no
+    /// kernel ID, and binds it at this namespace's next reading: the caller's
+    /// umount of the copy is then decided. The host may have detached a mount
+    /// below a locked cover meanwhile (a login manager removing
+    /// `/run/user/<uid>`): the reading is checked with that detach applied,
+    /// which is applied without being followed, as it is with no copy to
+    /// bind.
+    #[test]
+    fn a_peer_copy_of_a_bind_made_in_another_namespace_is_bound_at_the_next_reading() {
+        let shared = |mut m: KernelMount, group: u64| {
+            m.propagation = MS_SHARED;
+            m.peer_group = group;
+            m
+        };
+        let base = vec![
+            km(100, 99, 10, "/", 1),
+            km(101, 100, 11, "/run", 2),
+            km(102, 101, 12, "/run/user/7", 3),
+            km(107, 101, 17, "/run", 8),
+            shared(km(105, 100, 15, "/srv", 6), 9),
+            km(106, 100, 16, "/disk3", 7),
+        ];
+        let copies = vec![
+            km(200, 199, 20, "/", 1),
+            km(201, 200, 21, "/run", 2),
+            km(202, 201, 22, "/run/user/7", 3),
+            km(207, 201, 27, "/run", 8),
+            shared(km(205, 200, 25, "/srv", 6), 9),
+            km(206, 200, 26, "/disk3", 7),
+        ];
+        // The bind of /disk3 at /srv/b in 88 (not of /, whose locked children
+        // refuse a bind that is not recursive: `do_loopback`), and its copy
+        // in 77: a mount attached on a shared parent is made shared, and its
+        // copies join its new group (`attach_recursive_mnt`, fs/namespace.c;
+        // `propagate_one`, fs/pnode.c).
+        let bound = shared(km(210, 205, 30, "/srv/b", 7), 11);
+        let copy = shared(km(211, 105, 31, "/srv/b", 7), 11);
+        let view = StaticView {
+            mounts_locked: true,
+            ..shown_view(&[10, 15, 16, 17])
+        };
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let (maker, stayer) = (DetTid::from_raw(3), DetTid::from_raw(4));
+        let handle = |state: &mut GuestMountState, task: DetTid, rpc: MountRpc| {
+            state.handle(
+                task,
+                rpc,
+                &mut Pool(100),
+                &mut Devs(100),
+                &view,
+                &presentation,
+            )
+        };
+        let fact = |kernel: u64, path: &str, root: bool| {
+            Ok(WireFact {
+                kernel_mount_id: kernel,
+                path: path.as_bytes().to_vec(),
+                file_type: WireFileType::Directory,
+                is_mount_root: root,
+                final_is_symlink: false,
+            })
+        };
+        let committed = |reply: MountReply| {
+            assert!(
+                matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+                "{reply:?}"
+            );
+        };
+        for host_detach in [false, true] {
+            let mut state = GuestMountState::default();
+            assert_eq!(
+                handle(
+                    &mut state,
+                    maker,
+                    MountRpc::Seed {
+                        table: KernelTable {
+                            ns_id: 77,
+                            mounts: base.clone(),
+                        },
+                        now: (0, 0),
+                    }
+                ),
+                MountReply::Seeded
+            );
+            for task in [maker, stayer] {
+                handle(
+                    &mut state,
+                    task,
+                    MountRpc::Prepare {
+                        kernel_ns: 77,
+                        cap_sys_admin: true,
+                    },
+                );
+            }
+            // The maker makes namespace 88, a peer copy in the guest's own
+            // user namespace, and binds /disk3 at /srv/b there.
+            committed(handle(
+                &mut state,
+                maker,
+                MountRpc::Commit {
+                    op: MountOp::UnshareMountNs {
+                        flags: nsm::CLONE_NEWNS,
+                    },
+                    facts: Vec::new(),
+                    outcome: Outcome {
+                        result: Ok(0),
+                        table: KernelTable {
+                            ns_id: 88,
+                            mounts: copies.clone(),
+                        },
+                    },
+                    now: (0, 0),
+                },
+            ));
+            handle(
+                &mut state,
+                maker,
+                MountRpc::Prepare {
+                    kernel_ns: 88,
+                    cap_sys_admin: true,
+                },
+            );
+            let mut after = copies.clone();
+            after.push(bound.clone());
+            committed(handle(
+                &mut state,
+                maker,
+                MountRpc::Commit {
+                    op: MountOp::Mount {
+                        source: Some(b"/disk3".to_vec()),
+                        target: b"/srv/b".to_vec(),
+                        fstype: None,
+                        flags: nsm::MS_BIND,
+                        data: None,
+                    },
+                    facts: vec![fact(206, "/disk3", true), fact(205, "/srv/b", false)],
+                    outcome: Outcome {
+                        result: Ok(0),
+                        table: KernelTable {
+                            ns_id: 88,
+                            mounts: after,
+                        },
+                    },
+                    now: (0, 0),
+                },
+            ));
+            assert_eq!(state.model.mount_by_kernel(211), None);
+            // The stayer, still in 77, unmounts the copy.
+            let mut reading: Vec<KernelMount> = base
+                .iter()
+                .filter(|m| !(host_detach && m.unique_id == 102))
+                .cloned()
+                .collect();
+            reading.push(copy.clone());
+            assert_eq!(
+                handle(
+                    &mut state,
+                    stayer,
+                    MountRpc::Reconcile {
+                        table: KernelTable {
+                            ns_id: 77,
+                            mounts: reading,
+                        },
+                        operands: vec![211],
+                    }
+                ),
+                MountReply::Seeded,
+                "host detach: {host_detach}"
+            );
+            assert!(
+                state.model.mount_by_kernel(211).is_some(),
+                "host detach: {host_detach}"
+            );
+            let reply = handle(
+                &mut state,
+                stayer,
+                MountRpc::Decide {
+                    op: MountOp::Umount {
+                        target: b"/srv/b".to_vec(),
+                        flags: 0,
+                    },
+                    facts: vec![fact(211, "/srv/b", true)],
+                },
+            );
+            assert!(
+                matches!(reply, MountReply::Admit { .. }),
+                "host detach: {host_detach}: {reply:?}"
+            );
+            assert_eq!(state.followed_host_mounts(), Vec::new());
+        }
     }
 
     /// The A4 rule's later-call stops (third review seat, finding 3, case b,

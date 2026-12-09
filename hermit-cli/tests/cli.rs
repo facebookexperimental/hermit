@@ -35034,6 +35034,81 @@ fn a_guest_umount_of_its_own_cover_over_a_host_detach_stops_the_run_by_name() {
     assert_eq!(guest_out, "", "hermit stderr:\n{err}");
 }
 
+/// A bind made by a task that entered a sibling mount namespace with setns
+/// propagates back, through shared mounts, into the namespace it left, and a
+/// later umount there of the propagated copy answers as Linux answers. This is
+/// LTP's fs_bind_cloneNS01: `dir1` and `dir2` are shared peers holding a bind
+/// of `disk1`, a sibling namespace is made with `unshare -m` (peers of the
+/// first's mounts), and `nsenter -m` there binds `disk3` at `dir1/b`. Linux
+/// copies that bind into every peer, the first namespace's `dir1/b` and
+/// `dir2/b` included. The model made those copies with the call, but only the
+/// caller's namespace was read back, so they had no kernel ID, and the first
+/// namespace's `umount dir1/b` stopped the run ("an operand resolved on a
+/// mount the model does not hold"; fs_bind_cloneNS01, 02, 05, 06 and 07 were
+/// refused so). The first namespace's next reading now binds them
+/// (`Model::sync_table`). Natively, in a user and mount namespace, the same
+/// guest prints the same.
+#[test]
+fn a_bind_made_in_a_namespace_entered_with_setns_propagates_back_as_in_linux() {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let guest = r#"
+        cd "$1" || exit 1
+        mkdir sandbox && mount --bind sandbox sandbox && mount --make-private sandbox \
+            && cd sandbox || { echo setup-failed; exit 1; }
+        mkdir -p disk1/a disk1/b disk1/c disk2/d disk3/g dir1 dir2
+        mount --bind dir1 dir1 && mount --make-rshared dir1
+        mount --bind dir2 dir2 && mount --make-rshared dir2
+        mount --bind disk1 dir1 && mount --bind dir1 dir2 && echo shared
+        mkfifo ready
+        unshare -m --propagation unchanged sh -c 'echo x > ready; exec sleep 300' &
+        ns=$!
+        cat ready > /dev/null
+        mount --bind disk2 dir2/a && echo bound-here
+        nsenter -t "$ns" -m mount --bind "$PWD/disk3" "$PWD/dir1/b" && echo bound-there
+        ls dir2/b
+        umount dir1/b; echo "umount dir1/b rc=$?"
+        umount dir2/a; echo "umount dir2/a rc=$?"
+        kill $ns
+        wait
+    "#;
+    let target = directory.path().to_str().unwrap();
+    let expected = "shared\nbound-here\nbound-there\ng\numount dir1/b rc=0\numount dir2/a rc=0\n";
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--",
+            "/bin/sh",
+            "-c",
+            guest,
+            "guest",
+            target,
+        ])
+        .output()
+        .expect("run the native leg");
+    assert_eq!(stdout(&native), expected, "native: {native:?}");
+    let mount = format!("type=tmpfs,target={target}");
+    let output = hermit(&[
+        "run",
+        "--strict",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--base-env=minimal",
+        "--mount",
+        &mount,
+        "--",
+        "/bin/sh",
+        "-c",
+        guest,
+        "guest",
+        target,
+    ]);
+    let log = stderr(&output);
+    assert!(output.status.success(), "{log}");
+    assert_eq!(stdout(&output), expected, "{log}");
+}
+
 /// Under ruling (A) the guest runs in a user namespace nested in Hermit's
 /// container's, and the container's setup makes the PID, IPC and network
 /// namespaces the guest runs in inside that nested user namespace, which owns
