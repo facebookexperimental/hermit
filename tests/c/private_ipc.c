@@ -24,8 +24,8 @@
  *                               looks up the shared memory segment KEY,
  *                               without creating either.
  *
- * Under Detcore the System V and mq_* calls fail with ENOSYS; under
- * --namespace-only they reach the kernel.
+ * Detcore serves the System V and mq_* calls in the run's own IPC
+ * namespace; under --namespace-only they reach the kernel directly.
  */
 
 #include <dirent.h>

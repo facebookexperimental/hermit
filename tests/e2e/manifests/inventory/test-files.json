@@ -3862,7 +3862,7 @@
       "disposition": "guest-fixture",
       "path": "tests/c/sysv_sem_enosys.c",
       "runner": "hermit-cli/tests/sysv_legacy_fallbacks.rs",
-      "why": "tests/c/sysv_sem_enosys.c is owned by hermit-cli/tests/sysv_legacy_fallbacks.rs: the test compiles it with -Werror and requires a ptrace run --strict --verify --panic-on-unsupported-syscalls to report Determinism verified, so a raw semget must return ENOSYS. Its former manifest row was deleted by the 2026-10-17 test audit because c-programs/sysv-ipc-refusal asserts the semget, shmget and msgget refusals on the same six backends."
+      "why": "tests/c/sysv_sem_enosys.c is owned by hermit-cli/tests/sysv_legacy_fallbacks.rs: the test compiles it with -Werror and requires a KVM run --verify --allow-unsupported-syscalls to report Determinism verified, where Detcore refuses System V IPC by name, so a raw semget must return ENOSYS (ptrace serves it, which cli.rs tests at L2). Its former manifest row was deleted by the 2026-10-17 test audit because c-programs/sysv-ipc-refusal asserts the semget, shmget and msgget refusals on the same six backends."
     },
     {
       "disposition": "guest-fixture",
@@ -3874,7 +3874,7 @@
       "disposition": "guest-fixture",
       "path": "tests/c/sysv_shm_enosys.c",
       "runner": "hermit-cli/tests/sysv_legacy_fallbacks.rs",
-      "why": "tests/c/sysv_shm_enosys.c is owned by hermit-cli/tests/sysv_legacy_fallbacks.rs: the test compiles it with -Werror and requires a ptrace run --strict --verify --panic-on-unsupported-syscalls to report Determinism verified, so a raw shmget must return ENOSYS. Its former manifest row was deleted by the 2026-10-17 test audit because c-programs/sysv-ipc-refusal asserts the semget, shmget and msgget refusals on the same six backends."
+      "why": "tests/c/sysv_shm_enosys.c is owned by hermit-cli/tests/sysv_legacy_fallbacks.rs: the test compiles it with -Werror and requires a KVM run --verify --allow-unsupported-syscalls to report Determinism verified, where Detcore refuses System V IPC by name, so a raw shmget must return ENOSYS (ptrace serves it, which cli.rs tests at L2). Its former manifest row was deleted by the 2026-10-17 test audit because c-programs/sysv-ipc-refusal asserts the semget, shmget and msgget refusals on the same six backends."
     },
     {
       "disposition": "manifest-test",

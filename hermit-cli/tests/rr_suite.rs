@@ -676,20 +676,10 @@ rr_test!(rr_shared_exec, "shared_exec", 0, &[]);
 rr_test!(rr_shared_monitor, "shared_monitor", 0, &[]);
 rr_test!(rr_shared_offset, "shared_offset", 0, &[]);
 rr_test!(rr_shared_write, "shared_write", 0, &[]);
-rr_test!(
-    #[ignore = "refused by design: SysV shmget is ENOSYS (cell sysv-shm-enosys); https://github.com/rrnewton/hermit/issues/4257"]
-    rr_shm,
-    "shm",
-    0,
-    &[]
-);
-rr_test!(
-    #[ignore = "refused by design: SysV shmget is ENOSYS (cell sysv-shm-enosys); https://github.com/rrnewton/hermit/issues/4257"]
-    rr_shm_unmap,
-    "shm_unmap",
-    0,
-    &[]
-);
+// System V shared memory is served in the run's own IPC namespace
+// (e7ea9681), where before shmget failed with ENOSYS.
+rr_test!(rr_shm, "shm", 0, &[]);
+rr_test!(rr_shm_unmap, "shm_unmap", 0, &[]);
 rr_test!(rr_sigaction_old, "sigaction_old", 0, &[]);
 rr_test!(rr_sigaltstack, "sigaltstack", 0, &[]);
 rr_test!(

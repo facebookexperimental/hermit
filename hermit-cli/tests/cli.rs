@@ -59231,11 +59231,15 @@ fn ipc_test_key() -> i32 {
 
 /// Every run gets its own IPC namespace and a fresh mqueue filesystem at
 /// `/dev/mqueue`, mounted as systemd mounts it. A guest neither lists nor
-/// collides with the host's message queues, even under the same name; Detcore
-/// refuses the System V and `mq_*` calls (ENOSYS), and a `--namespace-only`
-/// guest, which makes them for real, gets the System V key and the queue name
-/// the host already uses. A bind of the host's `/dev/mqueue` keeps the host's
-/// queues there. The guest is `tests/c/private_ipc.c`.
+/// collides with the host's message queues, even under the same name. Detcore
+/// serves the System V and `mq_*` calls in the run's own IPC namespace, so
+/// the guest's exclusive creates of a System V key and a queue name the host
+/// already uses succeed, as Linux answers them natively in a private IPC
+/// namespace (`unshare --ipc`), whose answers the test compares; a
+/// `--namespace-only` guest, which makes them for real, gets the same. A
+/// bind of the host's `/dev/mqueue` keeps the host's queues there, while the
+/// host's System V segment stays out of the guest's sight, as natively. The
+/// guest is `tests/c/private_ipc.c`.
 #[test]
 fn a_run_gets_a_private_ipc_namespace() {
     let _lock = hermit_run_guard();
@@ -59247,6 +59251,40 @@ fn a_run_gets_a_private_ipc_namespace() {
     let host_queue = HostMessageQueue::create(&name);
     let _host_mq_open_queue = HostMessageQueue::create(&format!("{name}-mq"));
     let host_segment = HostShmSegment::create(ipc_test_key());
+    // Linux's answers to the exclusive creates in a private IPC namespace,
+    // as `unshare --ipc` gives one: Detcore serves these calls in the run's
+    // own IPC namespace (System V message queues, semaphores and shared
+    // memory, and POSIX message queues: a9a496b0, db7de967, e7ea9681 and
+    // 58e3ffe9), where before they failed with ENOSYS. The native run's other
+    // lines describe the host's `/dev/mqueue`, which Hermit's run does not
+    // share, and are not compared.
+    let native_ipc = |mode: &str| {
+        let native = Command::new("unshare")
+            .args(["--user", "--map-root-user", "--ipc", "--"])
+            .arg(guest)
+            .args([mode, &name, &key])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run private_ipc natively in a private IPC namespace");
+        assert!(native.status.success(), "native {mode}: {native:?}");
+        stdout(&native)
+    };
+    let natively = native_ipc("check");
+    let answers = natively
+        .lines()
+        .filter(|line| {
+            ["shmget(", "semget(", "msgget(", "mq_open("]
+                .iter()
+                .any(|call| line.starts_with(call))
+        })
+        .map(|line| line.rsplit_once(": ").map_or("", |(_, answer)| answer))
+        .collect::<Vec<_>>();
+    assert_eq!(answers.len(), 4, "native check: {natively}");
+    let calls = answers[0];
+    assert!(
+        answers.iter().all(|answer| *answer == calls),
+        "native check: {natively}"
+    );
     let expected = |calls: &str| {
         format!(
             "/dev/mqueue entries: 0\n\
@@ -59267,11 +59305,7 @@ fn a_run_gets_a_private_ipc_namespace() {
         args.extend(["--base-env=minimal", "--", guest, "check", &name, &key]);
         let output = hermit(&args);
         assert_success(&output, &args);
-        assert_eq!(
-            stdout(&output),
-            expected("Function not implemented"),
-            "{args:?}"
-        );
+        assert_eq!(stdout(&output), expected(calls), "{args:?}");
     }
     let args = [
         "run",
@@ -59307,10 +59341,7 @@ fn a_run_gets_a_private_ipc_namespace() {
     ];
     let output = hermit(&args);
     assert_success(&output, &args);
-    assert_eq!(
-        stdout(&output),
-        format!("open(/dev/mqueue/{name}): opened\nshmget(key): Function not implemented\n")
-    );
+    assert_eq!(stdout(&output), native_ipc("sees"), "{args:?}");
 
     // A mount the private /dev/mqueue would cover is refused.
     let args = [
