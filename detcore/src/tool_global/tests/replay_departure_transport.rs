@@ -74,8 +74,15 @@ async fn fixture(edited: bool) -> (tempfile::TempDir, Config, GlobalState, Threa
         private_memory: None,
     };
     assert_eq!(
-        crate::tool_global::create_child_thread(&mut guest, tid, 0, None, libc::SIGCHLD, None)
-            .await,
+        crate::tool_global::create_child_thread(
+            &mut guest,
+            reverie::Pid::from_raw(tid.as_raw()),
+            0,
+            None,
+            libc::SIGCHLD,
+            None
+        )
+        .await,
         None
     );
     let (history, first_slice) =
@@ -407,7 +414,7 @@ async fn a_fresh_registered_child_without_exec_history_can_publish_in_its_grant(
         assert_eq!(
             crate::tool_global::create_child_thread(
                 &mut root,
-                child,
+                reverie::Pid::from_raw(child.as_raw()),
                 0,
                 Some(reverie::syscalls::CloneFlags::empty()),
                 libc::SIGCHLD,

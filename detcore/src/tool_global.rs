@@ -13715,19 +13715,30 @@ fn is_replay_root(config: &Config, dettid: DetTid) -> bool {
     }
 }
 
-/// Global method RPC for the parent to add a child-thread to the round-robin pool.
-///
-/// Nonblocking: future returning does not guarantee anything about the central scheduler,
-/// except that it will eventually give a slot to the child.  Then the protocol is that
-/// child will subsequently make a `thread_start_request` to gate the start of its execution.
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-A-N1): the backend's tid, not a DetTid,
+// names the child to the backend.
 /// The `NSpid` of a child its creator (`guest`) just made with clone `flags`
 /// (`None` for a fork), as its backend reports it (`Guest::namespace_pids`),
 /// for a child below the container's PID namespace: one made with
 /// `CLONE_NEWPID`, by a task below it, or after its creator's
 /// `unshare(CLONE_NEWPID)`. `None` for a child in the container's.
+///
+/// `child` is the child as its backend numbers it, the numbering
+/// `Guest::tid` and `Guest::namespace_pids` take: the clone's result as the
+/// backend returned it to the Tool (the child's pid in the outermost namespace
+/// the backend runs the guest in, whatever namespace its creator is in), or a
+/// child's own `Guest::tid` where the child registers itself. It is never
+/// converted from a DetTid. Detcore numbers each thread by that same number
+/// (`Detcore::init_thread_state`, asserted at `handle_thread_start`), and the
+/// record checks the two agree where it takes the answer: the `NSpid`'s
+/// first entry, the backend's pid for the child in its outermost namespace,
+/// must be the DetTid the child is registered under
+/// (`PidNamespaces::record`), so a backend that numbered tasks otherwise is
+/// refused by name instead of recorded under another task.
 fn reported_child_nspid<G, T>(
     guest: &G,
-    child_dettid: DetTid,
+    child: reverie::Pid,
     flags: Option<CloneFlags>,
 ) -> Option<Result<Vec<i32>, String>>
 where
@@ -13740,14 +13751,24 @@ where
         || state.pid_for_children_unshared;
     nested.then(|| {
         guest
-            .namespace_pids(reverie::Pid::from_raw(child_dettid.as_raw()))
-            .map_err(|error| format!("Guest::namespace_pids of {child_dettid}: {error:?}"))
+            .namespace_pids(child)
+            .map_err(|error| format!("Guest::namespace_pids of backend tid {child}: {error:?}"))
     })
 }
 
+/// Global method RPC for the parent to add a child-thread to the round-robin pool.
+///
+/// Nonblocking: future returning does not guarantee anything about the central scheduler,
+/// except that it will eventually give a slot to the child.  Then the protocol is that
+/// child will subsequently make a `thread_start_request` to gate the start of its execution.
+///
+/// `child` is the new thread as its backend numbers it (`Guest::tid`; the
+/// clone's result as the backend returned it to the Tool, or the thread's own
+/// `Guest::tid` where it registers itself), which is also its DetTid
+/// (`Detcore::init_thread_state`).
 pub async fn create_child_thread<G, T>(
     guest: &mut G,
-    child_dettid: DetTid,
+    child: reverie::Pid,
     ctid: usize,
     flags: Option<CloneFlags>,
     exit_signal: libc::c_int,
@@ -13757,6 +13778,8 @@ where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
 {
+    // Detcore numbers a thread by its backend tid (`init_thread_state`).
+    let child_dettid = DetTid::from_raw(child.as_raw());
     // Random (or replayed) starting priority in chaos mode, constant priority otherwise.
     let starting_priority = if guest.config().replay_preemptions_from.is_some() {
         // In preemption replay mode, the initial priority is set on the other
@@ -13818,7 +13841,7 @@ where
             exit_signal,
             physical_ids,
             starting_priority,
-            reported_child_nspid(guest, child_dettid, flags),
+            reported_child_nspid(guest, child, flags),
         ),
     )
     .await;
@@ -13876,7 +13899,8 @@ pub async fn create_vfork_child_thread<G, T>(
             vfork.flags,
             vfork.exit_signal,
             starting_priority,
-            reported_child_nspid(guest, child_dettid, Some(vfork.flags)),
+            // The child registers itself: its own backend tid names it.
+            reported_child_nspid(guest, guest.tid(), Some(vfork.flags)),
         ),
     )
     .await;

@@ -2185,7 +2185,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // roll the successful clone back.
         tool_global::create_child_thread(
             guest,
-            child_dettid,
+            child_tid,
             tool_global::child_tid_clear_address(flags, child_tid_addr),
             Some(flags),
             exit_signal,
@@ -7067,7 +7067,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 None
             };
             if let Some(post_exec_mm) =
-                create_child_thread(guest, new_dettid, 0, None, libc::SIGCHLD, physical_ids).await
+                create_child_thread(guest, guest.tid(), 0, None, libc::SIGCHLD, physical_ids).await
             {
                 guest.thread_state_mut().mm_id = post_exec_mm;
             }

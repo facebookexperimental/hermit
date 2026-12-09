@@ -565,7 +565,7 @@ async fn a_clone_publishes_the_creators_current_mask_before_its_child_is_seeded(
                 };
                 crate::tool_global::create_child_thread(
                     &mut guest,
-                    child,
+                    reverie::Pid::from_raw(child.as_raw()),
                     0,
                     Some(CloneFlags::empty()),
                     libc::SIGCHLD,

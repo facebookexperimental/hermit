@@ -94,8 +94,15 @@ async fn stale_filing_cleanup(stale: bool) -> (anyhow::Result<()>, Option<u64>, 
         private_memory: None,
     };
     assert_eq!(
-        crate::tool_global::create_child_thread(&mut guest, tid, 0, None, libc::SIGCHLD, None)
-            .await,
+        crate::tool_global::create_child_thread(
+            &mut guest,
+            reverie::Pid::from_raw(tid.as_raw()),
+            0,
+            None,
+            libc::SIGCHLD,
+            None
+        )
+        .await,
         None,
     );
     let (history, first_slice) =
