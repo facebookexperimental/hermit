@@ -137,7 +137,7 @@ const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
 /// `statmount` buffer, a `statx` buffer and short strings. Mapped in the
 /// calling guest thread's address space for the transition and unmapped
 /// before the guest resumes; its address never reaches the guest.
-const SCRATCH_LEN: usize = 160 * 1024;
+const SCRATCH_LEN: usize = 168 * 1024;
 const IDS_OFFSET: usize = 0;
 const IDS_CAPACITY: usize = 4096;
 const STATMOUNT_OFFSET: usize = 32 * 1024;
@@ -153,6 +153,14 @@ const DATA_LEN: usize = 16 * 1024;
 const CAP_OFFSET: usize = NAME_OFFSET + 2048;
 /// `NS_GET_MNTNS_ID`'s answer (8 bytes).
 const NS_ID_OFFSET: usize = CAP_OFFSET + 64;
+/// The paths a transition stages in place of operands spelled as descriptor
+/// links to placeholder directories (`Detcore::placeholder_operands`), one
+/// `OPERAND_LEN` slot each.
+const OPERAND_OFFSET: usize = 160 * 1024;
+const OPERAND_LEN: usize = 4096;
+/// How many operands a mount-family call has at most (`mount`'s source and
+/// target, `pivot_root`'s two).
+const OPERAND_SLOTS: usize = 2;
 
 /// A transient private mapping in the calling thread.
 struct Scratch {
@@ -239,7 +247,7 @@ fn served_procfs_root(
         return None;
     }
     let object = refusal.object?;
-    if run_procfs != Some(object.device) || !object.mount_root {
+    if !served_procfs_device(object.device, run_procfs) || !object.mount_root {
         return None;
     }
     let file_type = WireFileType::from_mode(object.mode);
@@ -250,6 +258,21 @@ fn served_procfs_root(
         is_mount_root: true,
         final_is_symlink: !follow && file_type == WireFileType::Symlink,
     })
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-procfs-instance): a mount operand on a
+// recorded procfs instance, as on the run's own procfs.
+/// Whether a procfs object on raw device `device` is one Detcore serves as a
+/// mount operand: on the run's own procfs (`run_procfs`), or on a procfs
+/// instance a task in a nested PID namespace mounted, which this tool process
+/// recorded (`procfs_inode::noted_procfs_instance`) and whose directories it
+/// serves as the run's /proc's (`syscalls::files::procfs_instance`): a bind of
+/// one of its directories is that instance's directory again, and a remount
+/// of such a bind is that mount's, as on Linux. The caller confirms an
+/// instance with the registry ([`Detcore::served_instance_device`]).
+fn served_procfs_device(device: u64, run_procfs: Option<u64>) -> bool {
+    run_procfs == Some(device) || procfs_inode::noted_procfs_instance(device)
 }
 
 /// The operand at the absolute guest path `path`, followed where `follow`
@@ -763,6 +786,118 @@ impl<T: RecordOrReplay> Detcore<T> {
         Ok(le_u32(&data, 0) & (1 << CAP_SYS_ADMIN) != 0)
     }
 
+    /// Whether the procfs object a declined identification names
+    /// (`refusal`) is on a device Detcore may serve as a mount operand
+    /// ([`served_procfs_device`]): the run's own procfs, or a procfs instance
+    /// the registry holds (`tool_global::procfs_instance_view`), not one
+    /// whose device was reused since this process noted it. `true` for every
+    /// other refusal, which the operand checks below decide.
+    async fn served_instance_device<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        refusal: &reverie::UnsupportedRefusal,
+    ) -> bool {
+        match refusal.object {
+            Some(object)
+                if procfs_inode::run_procfs_device() != Some(object.device)
+                    && procfs_inode::noted_procfs_instance(object.device) =>
+            {
+                crate::tool_global::procfs_instance_view(guest, object.device)
+                    .await
+                    .is_some()
+            }
+            _ => true,
+        }
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-procfs-instance): a mount operand
+    // spelled as a descriptor link to a placeholder directory is that
+    // directory.
+    /// `call` and its operands `paths` with every operand spelled as one of
+    /// the caller's descriptor links to a directory Detcore serves on a
+    /// placeholder (crun's `mount("/proc/self/fd/12", "/proc/self/fd/12",
+    /// NULL, MS_BIND|MS_REC)` of a read-only path below its container's
+    /// procfs) spelled instead as that directory's guest path, staged in
+    /// `scratch`: the placeholder's object is no part of the directory, so
+    /// the model identifies, and the provider performs the call on, the
+    /// directory itself, where a mount of it shows the directory now
+    /// (`Detcore::placeholder_path_now`: after a `pivot_root`, as the new root
+    /// reaches it). Linux's jump through the link reaches the directory the
+    /// descriptor holds; the path reaches it unless a mount was stacked on
+    /// its path since the open (a named residual). Only where the
+    /// placeholder's object is not the directory (KVM,
+    /// `Detcore::decides_instance_names`). Every other operand is as the
+    /// guest spelled it. `Err` names a staging failure.
+    fn placeholder_operands<G: Guest<Self>>(
+        &self,
+        guest: &G,
+        scratch: &Scratch,
+        call: Syscall,
+        paths: &[(usize, bool)],
+    ) -> Result<(Syscall, Vec<(usize, bool)>), String> {
+        use reverie::syscalls::ReadAddr;
+        // Where a placeholder's object is the kernel's own procfs directory
+        // (ptrace), the kernel's jump through the link reaches it already.
+        if !Self::decides_instance_names(guest) {
+            return Ok((call, paths.to_vec()));
+        }
+        let own = self.procfs_caller_ids(guest).unwrap_or((
+            self.own_detpid(guest).as_raw(),
+            guest.thread_state().dettid.as_raw(),
+        ));
+        let (sysno, mut args) = call.into_parts();
+        let mut staged = Vec::with_capacity(paths.len());
+        let mut slot = 0;
+        for &(path, follow) in paths {
+            let spelled: Option<std::path::PathBuf> =
+                reverie::syscalls::PathPtr::from_ptr(path as *const libc::c_char)
+                    .and_then(|pointer| pointer.read(&guest.memory()).ok());
+            let directory = spelled
+                .as_deref()
+                .and_then(|spelled| {
+                    crate::syscalls::namespace::own_descriptor_link(spelled, Some(own))
+                })
+                .and_then(|link| Self::placeholder_of(guest, link.fd))
+                .map(|state| Self::placeholder_path_now(guest, &state.directory));
+            let Some(directory) = directory else {
+                staged.push((path, follow));
+                continue;
+            };
+            if slot >= OPERAND_SLOTS {
+                return Err("more placeholder operands than the performer stages".to_owned());
+            }
+            let mut bytes = std::os::unix::ffi::OsStringExt::into_vec(directory.into_os_string());
+            bytes.push(0);
+            if bytes.len() > OPERAND_LEN {
+                return Err(
+                    "a placeholder directory's path exceeds the performer's slot".to_owned(),
+                );
+            }
+            let offset = OPERAND_OFFSET + slot * OPERAND_LEN;
+            guest
+                .memory()
+                .write_exact(scratch.addr_mut(offset), &bytes)
+                .map_err(|errno| format!("staging a placeholder operand's path: {errno}"))?;
+            slot += 1;
+            let respelled = scratch.at(offset);
+            for arg in [
+                &mut args.arg0,
+                &mut args.arg1,
+                &mut args.arg2,
+                &mut args.arg3,
+                &mut args.arg4,
+                &mut args.arg5,
+            ] {
+                if *arg == path {
+                    *arg = respelled;
+                }
+            }
+            staged.push((respelled, follow));
+        }
+        Ok((Syscall::from_raw(sysno, args), staged))
+    }
+
     /// Identify one path operand (step D of the brief): `Ok(Err(errno))` is
     /// Linux's resolution error, which the guest receives.
     async fn identify<G: Guest<Self>>(
@@ -796,11 +931,14 @@ impl<T: RecordOrReplay> Detcore<T> {
                     .filter(|refusal| refusal.errno == errno);
                 return match refusal {
                     Some(refusal) => {
-                        let served =
+                        let served = if self.served_instance_device(guest, &refusal).await {
                             served_procfs_root(&refusal, procfs_inode::run_procfs_device(), follow)
                                 .or_else(|| {
                                     self.served_procfs_operand(guest, path, follow, &refusal)
-                                });
+                                })
+                        } else {
+                            None
+                        };
                         match served {
                             Some(fact) => {
                                 procfs_inode::note_procfs_bind_operand();
@@ -880,7 +1018,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
         use reverie::syscalls::ReadAddr;
         let object = refusal.object?;
-        if procfs_inode::run_procfs_device() != Some(object.device) {
+        if !served_procfs_device(object.device, procfs_inode::run_procfs_device()) {
             return None;
         }
         let spelled: std::path::PathBuf =
@@ -1751,10 +1889,17 @@ impl<T: RecordOrReplay> Detcore<T> {
         &self,
         guest: &mut G,
         scratch: &Scratch,
-        mut call: Syscall,
+        call: Syscall,
         op: &MountOp,
         paths: &[(usize, bool)],
     ) -> Transition {
+        // An operand spelled as a descriptor link to a placeholder directory
+        // is that directory, by its path (`placeholder_operands`).
+        let (mut call, paths) = match self.placeholder_operands(guest, scratch, call, paths) {
+            Ok(respelled) => respelled,
+            Err(reason) => return Transition::Refused(reason),
+        };
+        let paths = paths.as_slice();
         // Identify every operand the model asks for, keeping Linux's lookup
         // errors: the model orders them against its own checks, as Linux
         // does (`Model::admit_lookups`).

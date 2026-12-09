@@ -369,6 +369,15 @@ pub(crate) fn noted_procfs_instance(device: u64) -> bool {
         .contains(&device)
 }
 
+/// Whether this tool process recorded any procfs instance
+/// ([`PROCFS_INSTANCES`]).
+pub(crate) fn procfs_instances_noted() -> bool {
+    !PROCFS_INSTANCES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_empty()
+}
+
 /// The raw devices of the procfs instances this tool process recorded
 /// ([`PROCFS_INSTANCES`]).
 fn noted_procfs_instances() -> Vec<u64> {
@@ -428,6 +437,35 @@ pub(crate) fn below_procfs_instance(path: &Path) -> Option<(u64, PathBuf)> {
     }
     let below = path.strip_prefix(&mount.mount_point).ok()?;
     Some((device, mount.root.join(below)))
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-procfs-instance): where a directory of
+// a procfs instance is now.
+/// The path, in the calling thread's view (its own mount table and root,
+/// `/proc/thread-self`), at which a mount of the procfs instance on raw device
+/// `device` shows the directory `within` it (`/`, `/sys`): the mount whose
+/// root within the instance is the longest one at or above `within`, its
+/// mount point joined to the rest, as Linux names a directory by a mount it
+/// is reached through from the reader's root (`d_path`). The table is read
+/// again once where the one read before shows no such mount. `None` where no
+/// mount of the instance shows the directory any more.
+pub(crate) fn instance_directory_now(device: u64, within: &Path) -> Option<PathBuf> {
+    let task = Path::new("/proc/thread-self");
+    let placed = |reread: bool| {
+        let mounts = procfs_mounts_at(task, device, reread).ok()??;
+        let mount = mounts
+            .iter()
+            .filter(|mount| within.starts_with(&mount.root))
+            .max_by_key(|mount| mount.root.components().count())?;
+        let rest = within.strip_prefix(&mount.root).ok()?;
+        Some(if rest.as_os_str().is_empty() {
+            mount.mount_point.clone()
+        } else {
+            mount.mount_point.join(rest)
+        })
+    };
+    placed(false).or_else(|| placed(true))
 }
 
 /// Whether the calling thread's current call serves a name below a recorded
