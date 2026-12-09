@@ -20,6 +20,8 @@
  *             calls never restarted after a handler.
  *   nowait    IPC_NOWAIT: msgrcv on an empty queue fails with ENOMSG, msgsnd
  *             on a full one with EAGAIN.
+ *   removed   a child waiting in msgrcv when the queue is removed: EIDRM
+ *             (freeque, ipc/msg.c); a msgrcv on an id no queue has: EINVAL.
  */
 
 #define _GNU_SOURCE
@@ -47,7 +49,7 @@ static void sleep_ms(long ms) {
 
 static const char* name(int error) {
   return error == EINTR ? "EINTR" : error == ENOMSG ? "ENOMSG" : error == EAGAIN ? "EAGAIN"
-         : error == EINVAL ? "EINVAL" : strerror(error);
+         : error == EINVAL ? "EINVAL" : error == EIDRM ? "EIDRM" : strerror(error);
 }
 
 static void on_usr1(int signal) {
@@ -72,7 +74,7 @@ static int within_a_second(time_t a, time_t b) {
 
 int main(int argc, char** argv) {
   if (argc != 2) {
-    fprintf(stderr, "usage: %s exchange|eintr|nowait\n", argv[0]);
+    fprintf(stderr, "usage: %s exchange|eintr|nowait|removed\n", argv[0]);
     return 2;
   }
   const char* mode = argv[1];
@@ -153,6 +155,30 @@ int main(int argc, char** argv) {
     printf("msgsnd on a full queue: %s\n", sent < 0 ? name(errno) : "no error");
     msgctl(empty, IPC_RMID, NULL);
     msgctl(full, IPC_RMID, NULL);
+  } else if (!strcmp(mode, "removed")) {
+    int id = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+    int ready[2];
+    if (id < 0 || pipe(ready)) {
+      perror("setup");
+      return 2;
+    }
+    pid_t child = fork();
+    if (child == 0) {
+      struct message got;
+      if (write(ready[1], "r", 1) != 1) _exit(3);
+      ssize_t n = msgrcv(id, &got, sizeof got.text, 0, 0);
+      printf("msgrcv when the queue is removed: %s\n", n < 0 ? name(errno) : "no error");
+      fflush(stdout);
+      _exit(0);
+    }
+    char byte;
+    if (read(ready[0], &byte, 1) != 1) return 2;
+    sleep_ms(100);
+    msgctl(id, IPC_RMID, NULL);
+    waitpid(child, NULL, 0);
+    struct message got;
+    printf("msgrcv on an id no queue has: %s\n",
+           msgrcv(id, &got, sizeof got.text, 0, IPC_NOWAIT) < 0 ? name(errno) : "no error");
   } else {
     fprintf(stderr, "unknown mode %s\n", mode);
     return 2;

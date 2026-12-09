@@ -3824,6 +3824,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/sysv_sem.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/sysv_sem.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration tests sysv_semaphores_answer_as_linux and sysv_semaphore_waiters_are_released_in_one_order_every_run compile this guest, which exercises System V semaphores between a process and its children (SEM_UNDO at exit with two holders in each order, GETNCNT and GETZCNT, EINTR for semop and semtimedop under SA_RESTART, a semtimedop timeout, EIDRM for a removed set, virtual sem_ctime and sem_otime, and three contended waiters); the first requires the native transcript natively and at L2 on ptrace, the second the same order in three L2 runs."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/sysv_sem_enosys.c",
       "runner": "hermit-cli/tests/sysv_legacy_fallbacks.rs",
       "why": "tests/c/sysv_sem_enosys.c is owned by hermit-cli/tests/sysv_legacy_fallbacks.rs: the test compiles it with -Werror and requires a ptrace run --strict --verify --panic-on-unsupported-syscalls to report Determinism verified, so a raw semget must return ENOSYS. Its former manifest row was deleted by the 2026-10-17 test audit because c-programs/sysv-ipc-refusal asserts the semget, shmget and msgget refusals on the same six backends."

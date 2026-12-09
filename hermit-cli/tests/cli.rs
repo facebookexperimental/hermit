@@ -31750,7 +31750,7 @@ fn pidfd_getfd_of_another_process_duplicates_its_descriptor_as_on_linux() {
 static SYSV_MSG_GUEST: OnceLock<PathBuf> = OnceLock::new();
 
 /// What `tests/c/sysv_msg.c` prints on Linux in each mode.
-const SYSV_MSG_LINES: [(&str, &str); 3] = [
+const SYSV_MSG_LINES: [(&str, &str); 4] = [
     (
         "exchange",
         "child received 6 bytes: hello (type 7)\nqueue holds 0 messages\n\
@@ -31765,6 +31765,10 @@ const SYSV_MSG_LINES: [(&str, &str); 3] = [
         "nowait",
         "msgrcv on an empty queue: ENOMSG\nmsgsnd on a full queue: EAGAIN\n",
     ),
+    (
+        "removed",
+        "msgrcv when the queue is removed: EIDRM\nmsgrcv on an id no queue has: EINVAL\n",
+    ),
 ];
 
 /// System V message queues answer as on Linux, natively and at L2 on
@@ -31774,8 +31778,9 @@ const SYSV_MSG_LINES: [(&str, &str); 3] = [
 /// which is virtual, where the kernel's are the host's; a blocking msgrcv and
 /// a blocking msgsnd interrupted by a handler with SA_RESTART fail with EINTR,
 /// as signal(7) says they are never restarted (`-ERESTARTNOHAND`, ipc/msg.c);
-/// IPC_NOWAIT gives ENOMSG and EAGAIN. Before, every call failed with
-/// ENOSYS (tests/c/sysv_msg.c).
+/// IPC_NOWAIT gives ENOMSG and EAGAIN; a waiter whose queue is removed
+/// fails with EIDRM, and a call on an id no queue has with EINVAL. Before,
+/// every call failed with ENOSYS (tests/c/sysv_msg.c).
 #[test]
 fn sysv_message_queues_answer_as_linux() {
     let guest = SYSV_MSG_GUEST.get_or_init(|| compile_c_guest("sysv_msg"));
@@ -31793,6 +31798,110 @@ fn sysv_message_queues_answer_as_linux() {
             "ptrace {mode}"
         );
     }
+}
+
+static SYSV_SEM_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// What `tests/c/sysv_sem.c` prints on Linux in each mode whose output Linux
+/// fixes.
+const SYSV_SEM_LINES: [(&str, &str); 6] = [
+    (
+        "undo-ab",
+        "holders took 2, value 0, waiting 1\n\
+         after A's exit: the waiter took 1, value 0, waiting 1\n\
+         after B's exit: the waiter took 2, value 0, waiting 0\n",
+    ),
+    (
+        "undo-ba",
+        "holders took 2, value 0, waiting 1\n\
+         after B's exit: the waiter took 1, value 0, waiting 1\n\
+         after A's exit: the waiter took 2, value 0, waiting 0\n",
+    ),
+    (
+        "zero",
+        "waiting for zero 1, for a decrease 0\nthe waiter went on: yes, waiting for zero 0\n",
+    ),
+    (
+        "eintr",
+        "semop: EINTR despite SA_RESTART\nsemtimedop: EINTR despite SA_RESTART\n\
+         semtimedop of 200 ms: EAGAIN after it\n",
+    ),
+    (
+        "removed",
+        "semop when the set is removed: EIDRM\nsemop on an id no set has: EINVAL\n",
+    ),
+    (
+        "times",
+        "new set: ctime is the clock's yes, otime 0\n\
+         after a semop: otime is the clock's yes, ctime unchanged yes\n",
+    ),
+];
+
+/// System V semaphores answer as on Linux, natively and at L2 on ptrace
+/// (tests/c/sysv_sem.c):
+/// - SEM_UNDO at exit, two holders in each order: each holder's exit gives
+///   its adjustment back at the exit the schedule granted, and the waiter
+///   takes it, GETNCNT counting the waiter Detcore holds;
+/// - GETZCNT counts a task waiting for zero;
+/// - a blocking semop and semtimedop interrupted by a handler with SA_RESTART
+///   fail with EINTR, never restarted (signal(7)); a semtimedop times out on
+///   virtual time with EAGAIN;
+/// - a waiter whose set is removed fails with EIDRM, a call on an id no set
+///   has with EINVAL;
+/// - sem_ctime and sem_otime are the guest's clock, which is virtual.
+///
+/// Before, every call failed with ENOSYS.
+#[test]
+fn sysv_semaphores_answer_as_linux() {
+    let guest = SYSV_SEM_GUEST.get_or_init(|| compile_c_guest("sysv_sem"));
+    for (mode, expected) in SYSV_SEM_LINES {
+        let native = Command::new(guest)
+            .arg(mode)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the System V semaphore guest natively");
+        assert!(native.status.success(), "native {mode}: {native:?}");
+        assert_eq!(stdout(&native), expected, "native {mode}");
+        assert_eq!(
+            guest_transcript_at_l2("ptrace", guest, &[mode]),
+            expected,
+            "ptrace {mode}"
+        );
+    }
+}
+
+/// Three tasks wait to take from one semaphore, and three gives release them
+/// one at a time: Detcore's turn order decides which waiter each give
+/// releases, not the kernel's queue, which never holds a sleeper here.
+/// Linux allows that: semop(2) promises no order among waiters. So the order
+/// must be the same in every run (three runs, each at L2) and a permutation
+/// of the three, and the native run, whose order the kernel's queue decides,
+/// is checked for its counts alone (tests/c/sysv_sem.c, waiters mode).
+#[test]
+fn sysv_semaphore_waiters_are_released_in_one_order_every_run() {
+    let guest = SYSV_SEM_GUEST.get_or_init(|| compile_c_guest("sysv_sem"));
+    let native = Command::new(guest)
+        .arg("waiters")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the System V semaphore guest natively");
+    assert!(native.status.success(), "native: {native:?}");
+    let native = stdout(&native);
+    assert!(
+        native.starts_with("waiting 3\norder: ") && native.ends_with("\nwaiting 0\n"),
+        "native: {native}"
+    );
+    let runs: Vec<String> = (0..3)
+        .map(|_| guest_transcript_at_l2("ptrace", guest, &["waiters"]))
+        .collect();
+    assert!(runs.iter().all(|run| *run == runs[0]), "{runs:?}");
+    let order = runs[0]
+        .lines()
+        .find_map(|line| line.strip_prefix("order: "))
+        .expect("an order line");
+    let mut sorted: Vec<&str> = order.split(' ').collect();
+    sorted.sort_unstable();
+    assert_eq!(sorted, ["1", "2", "3"], "{}", runs[0]);
 }
 
 /// System V IPC is refused by name where Hermit does not serve it: under

@@ -9,8 +9,8 @@
 //! System V IPC, served by the kernel in the IPC namespace Hermit's container
 //! makes for every run, and made deterministic by Detcore (design note
 //! `ai_docs/plans/2026-12-08-deterministic-sysv-ipc.md` in dev-hermit, approved
-//! by the lead as b36b6dd8). This phase covers message queues (`msgget`,
-//! `msgsnd`, `msgrcv`, `msgctl`).
+//! by the lead as b36b6dd8). Message queues (`msgget`, `msgsnd`, `msgrcv`,
+//! `msgctl`) and semaphores (`semget`, `semop`, `semtimedop`, `semctl`).
 //!
 //! The container's IPC namespace is empty at the start of every run
 //! (`GUEST_NAMESPACES`, hermit-cli/src/bin/hermit/container.rs), and only
@@ -63,9 +63,42 @@
 //! each guest process (its record of times would not be one record), and
 //! where threads are not sequentialized (no turns to wait in).
 //!
-//! Not modelled: `/proc/sysvipc/msg` (outside every `--proc` level, so it is
-//! absent); the per-namespace limits a guest can change through
-//! `/proc/sys/kernel/msg*`, which keep their kernel defaults.
+//! Semaphores, besides:
+//!
+//! - **A waiting `semop` or `semtimedop`** is made as attempts with a zero
+//!   timeout (`EAGAIN` where it would wait, nothing changed), in the caller's
+//!   turns, the operations' own flags kept (`SEM_UNDO` among them), and a
+//!   `semtimedop`'s timeout runs on virtual time. A signal ends it with
+//!   `-EINTR`, never restarted (`do_semtimedop`, ipc/sem.c; signal(7)).
+//! - **Wake order.** Which of several waiters an increase lets go is the
+//!   schedule's: the one whose attempt runs first. Linux promises no order
+//!   among waiters (semop(2)); its queue, which would decide there, never
+//!   holds a sleeper here.
+//! - **`SEM_UNDO` at exit.** The kernel applies a process's adjustments in
+//!   its exit (`exit_sem`). Every attempt, and every `semctl`, first holds
+//!   the caller's turn until the host has torn down every process whose exit
+//!   the schedule granted ([`await_undo_of_granted_exits`]), so it finds the
+//!   adjustments of exactly the exits granted before it: the grant is the
+//!   committed point of their effect.
+//! - **`GETNCNT` and `GETZCNT`** count the waiters Detcore holds
+//!   ([`SysvIpcRecord::sem_waiters`]), where the kernel, holding no sleeper,
+//!   would count none: a waiter counts on the semaphore of the first of its
+//!   operations that would block against the values now
+//!   ([`blocking_operation`]), as Linux counts its sleepers (`count_semcnt`).
+//! - **Refused by name:** a waiting operation whose operations mix
+//!   `IPC_NOWAIT` and waiting ones, since which of them blocks first decides
+//!   between `EAGAIN` and a wait, and an attempt's `EAGAIN` cannot tell.
+//!
+//! A waiter whose object is removed while it waits fails with `EIDRM`, as
+//! Linux's waiters do (`freeque`, `freeary`); its attempts find the id gone
+//! (`EINVAL`), which a call that has waited reports as `EIDRM`.
+//!
+//! Not modelled: `/proc/sysvipc/*` (outside every `--proc` level, so absent);
+//! the per-namespace limits a guest can change through `/proc/sys/kernel/msg*`
+//! and `sem`, which keep their kernel defaults. Linux applies a waiter's
+//! operation within the call that makes it possible (`update_queue`), so no
+//! third task sees the value between; here the waiter's attempt applies it at
+//! its next turn, and a task that runs before it can read the value between.
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(nested-containers-sysv-ipc): kernel-backed System V IPC in
 // the container's own IPC namespace, determinized by Detcore (waits in turns,
@@ -80,8 +113,11 @@ use reverie::Error;
 use reverie::Guest;
 use reverie::Stack;
 use reverie::syscalls;
+use reverie::syscalls::AddrMut;
 use reverie::syscalls::MemoryAccess;
+use reverie::syscalls::Syscall;
 use reverie::syscalls::Sysno;
+use reverie::syscalls::Timespec;
 
 use crate::Detcore;
 use crate::record_or_replay::RecordOrReplay;
@@ -90,6 +126,7 @@ use crate::resources::ResourceID;
 use crate::resources::Resources;
 use crate::syscalls::helpers::NonblockableSyscall;
 use crate::syscalls::helpers::TimeoutableSyscall;
+use crate::types::DetTid;
 use crate::types::LogicalTime;
 
 /// `IPC_NOWAIT` (include/uapi/linux/ipc.h).
@@ -103,23 +140,41 @@ const IPC_SET: i32 = 1;
 const IPC_STAT: i32 = 2;
 const MSG_STAT: i32 = 11;
 const MSG_STAT_ANY: i32 = 13;
+/// `semctl` commands (include/uapi/linux/sem.h).
+const GETVAL: i32 = 12;
+const GETNCNT: i32 = 14;
+const GETZCNT: i32 = 15;
+const SETVAL: i32 = 16;
+const SETALL: i32 = 17;
+const SEM_STAT: i32 = 18;
+const SEM_STAT_ANY: i32 = 20;
+/// The most operations one `semop` takes (`SEMOPM`, the fresh namespace's
+/// `sc_semopm`), and the largest semaphore value (`SEMVMX`).
+const SEMOPM: usize = 500;
+const SEMVMX: i32 = 32767;
+/// How long a semaphore operation's attempt waits for the host teardown of
+/// granted exits before it calls the wait a livelock.
+const UNDO_LIVELOCK: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Which System V object family an id belongs to: each has its own id table
 /// in an IPC namespace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum IpcKind {
     Msg,
+    Sem,
 }
 
 /// The virtual times Linux keeps for one object, in whole seconds since the
 /// epoch, 0 for an operation that has not happened yet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ObjectTimes {
-    /// `msg_stime`: the last successful `msgsnd`.
+    /// `msg_stime`: the last successful `msgsnd`; a set's `sem_otime`, its
+    /// last successful `semop`.
     pub(crate) sent: i64,
     /// `msg_rtime`: the last successful `msgrcv`.
     pub(crate) received: i64,
-    /// `msg_ctime`: the queue's creation, or the last `IPC_SET`.
+    /// `msg_ctime` or `sem_ctime`: the object's creation, or the last
+    /// `IPC_SET` (and for a set, `SETVAL` and `SETALL`).
     pub(crate) changed: i64,
 }
 
@@ -138,6 +193,51 @@ pub(crate) enum ObjectTime {
 #[derive(Debug, Default)]
 pub(crate) struct SysvIpcRecord {
     objects: Mutex<BTreeMap<(u32, IpcKind, i32), ObjectTimes>>,
+    /// The tasks waiting in a semaphore operation, in Detcore's turns, with
+    /// what each waits to do: `GETNCNT` and `GETZCNT` count them, where the
+    /// kernel, in which no task ever sleeps, would count none.
+    sem_waiters: Mutex<BTreeMap<DetTid, SemWaiter>>,
+}
+
+/// A task's semaphore operation that waits ([`SysvIpcRecord::sem_waiters`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SemWaiter {
+    /// The caller's IPC namespace (Detcore's number).
+    pub(crate) namespace: u32,
+    /// The set.
+    pub(crate) semid: i32,
+    /// Its operations, as the call gave them: semaphore, operation, flags.
+    pub(crate) ops: Vec<(u16, i16, i16)>,
+}
+
+/// The operation of `ops` that blocks them against the values `value` gives,
+/// as Linux finds it (`perform_atomic_semop`, ipc/sem.c): the operations
+/// apply in order to a copy, and the first that would make a value negative,
+/// or that waits for zero on a value that is not, blocks; `None` where none
+/// blocks (or one would overflow, which fails with `ERANGE` instead).
+pub(crate) fn blocking_operation(
+    ops: &[(u16, i16, i16)],
+    mut value: impl FnMut(u16) -> i32,
+) -> Option<(u16, i16)> {
+    let mut values: BTreeMap<u16, i32> = BTreeMap::new();
+    for &(num, op, _) in ops {
+        let current = *values.entry(num).or_insert_with(|| value(num));
+        if op == 0 {
+            if current != 0 {
+                return Some((num, op));
+            }
+            continue;
+        }
+        let next = current + i32::from(op);
+        if next < 0 {
+            return Some((num, op));
+        }
+        if next > SEMVMX {
+            return None;
+        }
+        values.insert(num, next);
+    }
+    None
 }
 
 impl SysvIpcRecord {
@@ -176,6 +276,81 @@ impl SysvIpcRecord {
     /// The times of an object, if the record holds it.
     pub(crate) fn times(&self, namespace: u32, kind: IpcKind, id: i32) -> Option<ObjectTimes> {
         self.lock().get(&(namespace, kind, id)).copied()
+    }
+
+    fn waiters(&self) -> std::sync::MutexGuard<'_, BTreeMap<DetTid, SemWaiter>> {
+        self.sem_waiters
+            .lock()
+            .expect("System V semaphore waiters poisoned")
+    }
+
+    /// Task `tid` waits in a semaphore operation.
+    pub(crate) fn wait_begins(&self, tid: DetTid, waiter: SemWaiter) {
+        self.waiters().insert(tid, waiter);
+    }
+
+    /// Task `tid`'s semaphore operation no longer waits.
+    pub(crate) fn wait_ends(&self, tid: DetTid) {
+        self.waiters().remove(&tid);
+    }
+
+    /// The operations of the tasks waiting on set `semid` of `namespace`,
+    /// among those `live` holds.
+    pub(crate) fn waiting_on(
+        &self,
+        namespace: u32,
+        semid: i32,
+        live: impl Fn(DetTid) -> bool,
+    ) -> Vec<Vec<(u16, i16, i16)>> {
+        self.waiters()
+            .iter()
+            .filter(|(tid, waiter)| {
+                waiter.namespace == namespace && waiter.semid == semid && live(**tid)
+            })
+            .map(|(_, waiter)| waiter.ops.clone())
+            .collect()
+    }
+}
+
+/// The operations of a `semtimedop`: `None` where the kernel would refuse
+/// the call before any wait (no operations, more than `SEMOPM`, an array it
+/// cannot read).
+fn read_operations<T, G>(guest: &G, call: syscalls::Semtimedop) -> Option<Vec<(u16, i16, i16)>>
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    let count = usize::try_from(call.nsops()).ok()?;
+    if count == 0 || count > SEMOPM {
+        return None;
+    }
+    let address = call.tsops()?;
+    let mut ops = vec![
+        libc::sembuf {
+            sem_num: 0,
+            sem_op: 0,
+            sem_flg: 0,
+        };
+        count
+    ];
+    guest.memory().read_values(address.into(), &mut ops).ok()?;
+    Some(
+        ops.iter()
+            .map(|op| (op.sem_num, op.sem_op, op.sem_flg))
+            .collect(),
+    )
+}
+
+/// The end of a wait for an object that existed when it began, as the first
+/// attempt proved: `EINVAL`, the id naming no object any more, is the
+/// object's removal while the call waited, which Linux reports to its
+/// waiters as `EIDRM` (`freeque` and `expunge_all`, ipc/msg.c; `freeary`,
+/// ipc/sem.c). An id that names no object when the call begins fails at the
+/// first attempt with `EINVAL`, which stays as it is.
+fn removed_while_waiting(result: Result<i64, Error>) -> Result<i64, Error> {
+    match result {
+        Err(Error::Errno(Errno::EINVAL)) => Err(Errno::EIDRM.into()),
+        other => other,
     }
 }
 
@@ -235,6 +410,68 @@ impl TimeoutableSyscall for syscalls::Msgsnd {
 impl TimeoutableSyscall for syscalls::Msgrcv {
     fn timeout_return_val(&self) -> Result<i64, Errno> {
         Err(Errno::ENOMSG)
+    }
+}
+
+#[async_trait]
+impl NonblockableSyscall for syscalls::Semtimedop {
+    /// The same operations with a zero timeout: those that would wait time
+    /// out at once with `EAGAIN`, having changed nothing (`do_semtimedop`),
+    /// and the call keeps every operation's own flags, `SEM_UNDO` among them.
+    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+        self,
+        guest: &mut G,
+    ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
+        let mut stack = guest.stack().await;
+        let zero = stack.push(Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        });
+        let guard = stack.commit().expect("stack.commit to succeed");
+        (self.with_timeout(Some(zero)), Some(guard))
+    }
+
+    fn syscall_would_have_blocked(&self, res: Result<i64, Errno>) -> bool {
+        res == Err(Errno::EAGAIN)
+    }
+
+    /// `-EINTR` (`do_semtimedop`, ipc/sem.c): never restarted, as signal(7)
+    /// lists `semop` and `semtimedop`.
+    fn signal_interrupt_errno(&self) -> Errno {
+        Errno::EINTR
+    }
+}
+
+impl TimeoutableSyscall for syscalls::Semtimedop {
+    /// `semtimedop` whose timeout expires fails with `EAGAIN`.
+    fn timeout_return_val(&self) -> Result<i64, Errno> {
+        Err(Errno::EAGAIN)
+    }
+}
+
+/// Before a semaphore operation's attempt, or a read of a set: hold the
+/// caller's turn until the host has torn down every process whose exit the
+/// schedule granted, so that the `SEM_UNDO` adjustments the kernel applies
+/// in those exits (`exit_sem`, ipc/sem.c) are in the values the attempt
+/// finds, and those of no later exit are: the exit's grant is the committed
+/// point at which its adjustments take effect, in every run. Called by the
+/// retry loop before each probe of a `semtimedop`
+/// (`retry_blocking_wait_under_mask`).
+pub(crate) async fn await_undo_of_granted_exits<T, G>(guest: &mut G)
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    if let Err(reason) =
+        crate::syscalls::files::await_granted_exit_teardowns_within(guest, UNDO_LIVELOCK).await
+    {
+        crate::tool_global::report_determinism_loss(
+            guest,
+            format!(
+                "a semaphore operation was tried before the host had torn down every process                  whose exit the schedule granted, so the SEM_UNDO adjustments it finds may follow                  the host's timing: {reason}"
+            ),
+        )
+        .await;
     }
 }
 
@@ -355,11 +592,23 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .await
                 .map_err(Error::from)
         } else {
-            let rsrc = Self::sysv_ipc_wait_resources(guest, "msgsnd");
-            crate::syscalls::helpers::retry_nonblocking_syscall_with_timeout(
-                guest, call, rsrc, None,
-            )
-            .await
+            // A first attempt, in this turn: a call that does not wait (room,
+            // or an error of its own, such as an id no queue has) is answered
+            // by it; one that waits for room goes on in Detcore's turns.
+            let first = self
+                .record_or_replay(guest, call.with_msgflg(call.msgflg() | IPC_NOWAIT))
+                .await;
+            if first != Err(Errno::EAGAIN) {
+                first.map_err(Error::from)
+            } else {
+                let rsrc = Self::sysv_ipc_wait_resources(guest, "msgsnd");
+                removed_while_waiting(
+                    crate::syscalls::helpers::retry_nonblocking_syscall_with_timeout(
+                        guest, call, rsrc, None,
+                    )
+                    .await,
+                )
+            }
         };
         if result.is_ok()
             && let Some((namespace, now)) = self.sysv_ipc_now(guest).await
@@ -385,11 +634,21 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .await
                 .map_err(Error::from)
         } else {
-            let rsrc = Self::sysv_ipc_wait_resources(guest, "msgrcv");
-            crate::syscalls::helpers::retry_nonblocking_syscall_with_timeout(
-                guest, call, rsrc, None,
-            )
-            .await
+            // As for `msgsnd`: a first attempt in this turn.
+            let first = self
+                .record_or_replay(guest, call.with_msgflg(call.msgflg() | IPC_NOWAIT))
+                .await;
+            if first != Err(Errno::ENOMSG) {
+                first.map_err(Error::from)
+            } else {
+                let rsrc = Self::sysv_ipc_wait_resources(guest, "msgrcv");
+                removed_while_waiting(
+                    crate::syscalls::helpers::retry_nonblocking_syscall_with_timeout(
+                        guest, call, rsrc, None,
+                    )
+                    .await,
+                )
+            }
         };
         // A copy (`MSG_COPY`) dequeues nothing and sets no time.
         if result.is_ok()
@@ -406,6 +665,239 @@ impl<T: RecordOrReplay> Detcore<T> {
             );
         }
         result
+    }
+
+    /// `semget(2)`: the kernel's, in the container's IPC namespace.
+    pub async fn handle_semget<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Semget,
+    ) -> Result<i64, Error> {
+        if let Some(answer) = self.sysv_ipc_unserved(guest, Sysno::semget).await {
+            return answer;
+        }
+        let id = self.record_or_replay(guest, call).await?;
+        if let Some((namespace, now)) = self.sysv_ipc_now(guest).await {
+            let record = std::sync::Arc::clone(&guest.thread_state().sysv_ipc);
+            record.note_got(namespace, IpcKind::Sem, id as i32, now);
+        }
+        Ok(id)
+    }
+
+    /// `semop(2)`: `semtimedop` with no timeout.
+    pub async fn handle_semop<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Semop,
+    ) -> Result<i64, Error> {
+        if let Some(answer) = self.sysv_ipc_unserved(guest, Sysno::semop).await {
+            return answer;
+        }
+        let timed = syscalls::Semtimedop::new()
+            .with_semid(call.semid())
+            .with_tsops(call.tsops())
+            .with_nsops(u32::try_from(call.nsops()).unwrap_or(u32::MAX))
+            .with_timeout(None);
+        self.semaphore_operation(guest, Sysno::semop, call.into(), timed, None)
+            .await
+    }
+
+    /// `semtimedop(2)`: its timeout runs on virtual time.
+    pub async fn handle_semtimedop<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Semtimedop,
+    ) -> Result<i64, Error> {
+        if let Some(answer) = self.sysv_ipc_unserved(guest, Sysno::semtimedop).await {
+            return answer;
+        }
+        let deadline = match call.timeout() {
+            None => None,
+            Some(address) => match guest.memory().read_value(address) {
+                Ok(Timespec { tv_sec, tv_nsec })
+                    if tv_sec >= 0 && (0..1_000_000_000).contains(&tv_nsec) =>
+                {
+                    let wait = std::time::Duration::new(tv_sec as u64, tv_nsec as u32);
+                    Some(crate::tool_global::thread_observe_time(guest).await + wait)
+                }
+                // A timeout the kernel cannot read, or refuses: its own answer
+                // (EFAULT, EINVAL), which it gives before waiting.
+                _ => {
+                    return self
+                        .record_or_replay(guest, call)
+                        .await
+                        .map_err(Error::from);
+                }
+            },
+        };
+        self.semaphore_operation(guest, Sysno::semtimedop, call.into(), call, deadline)
+            .await
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-sysv-ipc): a semaphore operation that
+    // would wait is made as zero-timeout attempts in Detcore's turns, each after
+    // the granted exits' SEM_UNDO adjustments; GETNCNT and GETZCNT count the
+    // waiters Detcore holds (a scheduling and determinization change).
+    /// A `semop` or `semtimedop` (`original`, the guest's own call), made as
+    /// `call` with the guest's timeout, `deadline` on virtual time:
+    /// - with `IPC_NOWAIT` on every operation, once, as the kernel never waits;
+    /// - with it on none, as a first attempt in this turn and then, while the
+    ///   operations would wait, as attempts in Detcore's turns, each with a
+    ///   zero timeout and after the granted exits' `SEM_UNDO` adjustments,
+    ///   the task counted as a waiter for `GETNCNT` and `GETZCNT` meanwhile;
+    /// - with it on some, refused by name: which operation blocks first
+    ///   decides between `EAGAIN` and waiting, and every attempt's `EAGAIN`
+    ///   looks the same.
+    async fn semaphore_operation<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        sysno: Sysno,
+        original: Syscall,
+        call: syscalls::Semtimedop,
+        deadline: Option<LogicalTime>,
+    ) -> Result<i64, Error> {
+        let ops = read_operations(guest, call);
+        let Some(ops) = ops else {
+            // No operations, too many, or an array the kernel cannot read:
+            // its own answer (EINVAL, E2BIG, EFAULT), before any wait.
+            return self
+                .record_or_replay(guest, original)
+                .await
+                .map_err(Error::from);
+        };
+        await_undo_of_granted_exits(guest).await;
+        let nowait = ops
+            .iter()
+            .filter(|(_, _, flags)| i32::from(*flags) & IPC_NOWAIT != 0)
+            .count();
+        let result = if nowait == ops.len() {
+            self.record_or_replay(guest, original)
+                .await
+                .map_err(Error::from)
+        } else if nowait > 0 {
+            let reason = "its operations mix IPC_NOWAIT and waiting ones, and Detcore cannot \
+                          tell from an attempt which of them would block first";
+            return self.refuse_sysv_ipc(guest, sysno, reason).await;
+        } else {
+            let (attempt, guard) = call.into_nonblocking(guest).await;
+            let first = self.record_or_replay(guest, attempt).await;
+            drop(guard);
+            if first != Err(Errno::EAGAIN) {
+                first.map_err(Error::from)
+            } else {
+                let dettid = guest.thread_state().dettid;
+                let record = std::sync::Arc::clone(&guest.thread_state().sysv_ipc);
+                if let Some((namespace, _)) = self.sysv_ipc_now(guest).await {
+                    record.wait_begins(
+                        dettid,
+                        SemWaiter {
+                            namespace,
+                            semid: call.semid(),
+                            ops: ops.clone(),
+                        },
+                    );
+                }
+                let rsrc = Self::sysv_ipc_wait_resources(guest, "semop");
+                let waited = crate::syscalls::helpers::retry_nonblocking_syscall_with_timeout(
+                    guest, call, rsrc, deadline,
+                )
+                .await;
+                record.wait_ends(dettid);
+                removed_while_waiting(waited)
+            }
+        };
+        if result.is_ok()
+            && let Some((namespace, now)) = self.sysv_ipc_now(guest).await
+        {
+            let record = std::sync::Arc::clone(&guest.thread_state().sysv_ipc);
+            record.note(namespace, IpcKind::Sem, call.semid(), ObjectTime::Sent, now);
+        }
+        result
+    }
+
+    /// `semctl(2)`: the kernel's, after the granted exits' `SEM_UNDO`
+    /// adjustments, with Detcore's virtual times written over the kernel's
+    /// in a status answer, and `GETNCNT` and `GETZCNT` counting the waiters
+    /// Detcore holds, as Linux counts its sleepers: a task whose operation's
+    /// first blocking operation, against the values now, is on that
+    /// semaphore and takes from it (`GETNCNT`) or waits for zero (`GETZCNT`)
+    /// (`count_semcnt`, ipc/sem.c).
+    pub async fn handle_semctl<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Semctl,
+    ) -> Result<i64, Error> {
+        if let Some(answer) = self.sysv_ipc_unserved(guest, Sysno::semctl).await {
+            return answer;
+        }
+        await_undo_of_granted_exits(guest).await;
+        let value = self.record_or_replay(guest, call).await?;
+        let Some((namespace, now)) = self.sysv_ipc_now(guest).await else {
+            return Ok(value);
+        };
+        let record = std::sync::Arc::clone(&guest.thread_state().sysv_ipc);
+        let semid = call.semid();
+        match call.cmd() & !IPC_64 {
+            IPC_RMID => record.forget(namespace, IpcKind::Sem, semid),
+            IPC_SET | SETVAL | SETALL => {
+                record.note(namespace, IpcKind::Sem, semid, ObjectTime::Changed, now)
+            }
+            cmd @ (IPC_STAT | SEM_STAT | SEM_STAT_ANY) => {
+                let id = if cmd == IPC_STAT { semid } else { value as i32 };
+                let times = record
+                    .times(namespace, IpcKind::Sem, id)
+                    .unwrap_or_default();
+                if let Some(buf) = AddrMut::<libc::semid_ds>::from_raw(call.arg() as usize) {
+                    let mut status: libc::semid_ds = guest.memory().read_value(buf)?;
+                    status.sem_otime = times.sent;
+                    status.sem_ctime = times.changed;
+                    guest.memory().write_value(buf, &status)?;
+                }
+            }
+            cmd @ (GETNCNT | GETZCNT) => {
+                let live = {
+                    let tasks = guest
+                        .thread_state()
+                        .live_tasks
+                        .lock()
+                        .expect("live tasks mutex poisoned");
+                    let waiting: Vec<_> =
+                        record.waiting_on(namespace, semid, |tid| tasks.process_of(tid).is_some());
+                    waiting
+                };
+                let mut values: BTreeMap<u16, i32> = BTreeMap::new();
+                for ops in &live {
+                    for (num, _, _) in ops {
+                        if let std::collections::btree_map::Entry::Vacant(entry) =
+                            values.entry(*num)
+                        {
+                            let read = syscalls::Semctl::new()
+                                .with_semid(semid)
+                                .with_semnum(i32::from(*num))
+                                .with_cmd(GETVAL);
+                            entry.insert(self.record_or_replay(guest, read).await? as i32);
+                        }
+                    }
+                }
+                let wants_zero = cmd == GETZCNT;
+                let semnum = call.semnum();
+                let counted = live
+                    .iter()
+                    .filter(|ops| {
+                        blocking_operation(ops, |num| values.get(&num).copied().unwrap_or(0))
+                            .is_some_and(|(num, op)| {
+                                i32::from(num) == semnum && (op == 0) == wants_zero
+                            })
+                    })
+                    .count();
+                return Ok(counted as i64);
+            }
+            // GETPID, GETVAL, GETALL, IPC_INFO, SEM_INFO: the kernel's, read
+            // after the granted exits' adjustments.
+            _ => {}
+        }
+        Ok(value)
     }
 
     /// `msgctl(2)`: the kernel's, with Detcore's virtual times written over
@@ -460,6 +952,26 @@ impl<T: RecordOrReplay> Detcore<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_blocking_operation_is_the_first_linux_would_sleep_on() {
+        let values = |num: u16| [0, 3, 1][usize::from(num)];
+        // Taking from an empty semaphore blocks.
+        assert_eq!(blocking_operation(&[(0, -1, 0)], values), Some((0, -1)));
+        // Operations apply in order: taking 2 then 2 more from 3 blocks on the
+        // second.
+        assert_eq!(
+            blocking_operation(&[(1, -2, 0), (1, -2, 0)], values),
+            Some((1, -2))
+        );
+        // Waiting for zero on a value that is not.
+        assert_eq!(blocking_operation(&[(2, 0, 0)], values), Some((2, 0)));
+        // An earlier operation can make a later one possible.
+        assert_eq!(blocking_operation(&[(2, -1, 0), (2, 0, 0)], values), None);
+        assert_eq!(blocking_operation(&[(0, 1, 0), (0, -1, 0)], values), None);
+        // An overflow is ERANGE, not a wait.
+        assert_eq!(blocking_operation(&[(1, 32767, 0)], values), None);
+    }
 
     #[test]
     fn the_record_keeps_each_queues_times_by_namespace_and_id() {

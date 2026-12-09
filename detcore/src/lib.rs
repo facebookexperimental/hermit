@@ -8652,9 +8652,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // asynchronous and message-passing I/O and IPC interfaces Detcore
                 // does not model: Linux native AIO (io_setup/io_destroy/io_submit/
                 // io_cancel/io_getevents/io_pgetevents), POSIX message queues
-                // (mq_*), and System V semaphores and shared memory (sem*, shm*);
-                // System V message queues are served below (handle_msg*). AIO
-                // completion is
+                // (mq_*), and System V shared memory (shm*); System V message
+                // queues and semaphores are served below (handle_msg*,
+                // handle_sem*). AIO completion is
                 // kernel-driven and lives outside logical time; the message-queue
                 // families operate on global, key/name-addressed kernel objects
                 // shared with the whole host. A fixed -ENOSYS is the errno a kernel
@@ -9391,6 +9391,12 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     Syscall::Msgsnd(s) => self.handle_msgsnd(guest, s).await,
                     Syscall::Msgrcv(s) => self.handle_msgrcv(guest, s).await,
                     Syscall::Msgctl(s) => self.handle_msgctl(guest, s).await,
+                    // AUTONOMOUS-BOT-IMPLEMENTED
+                    // System V semaphores, likewise.
+                    Syscall::Semget(s) => self.handle_semget(guest, s).await,
+                    Syscall::Semop(s) => self.handle_semop(guest, s).await,
+                    Syscall::Semtimedop(s) => self.handle_semtimedop(guest, s).await,
+                    Syscall::Semctl(s) => self.handle_semctl(guest, s).await,
 
                     // TODO-HUMAN-REVIEW(PR-1064): recvfrom/read/readv/recvmmsg reach
                     // a NETLINK_SOCK_DIAG dump exactly as recvmsg does. Until they
