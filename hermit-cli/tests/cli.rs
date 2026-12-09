@@ -66009,6 +66009,155 @@ fn a_first_process_killed_by_a_signal_records_its_exit_reconcile_as_not_taken() 
     }
 }
 
+/// The guest in a user namespace of its own nested in the container's (`unshare
+/// -U`), with a mount namespace but no PID or IPC namespace of its own, asks
+/// for a new `mqueue` and a new `proc`: Linux answers EPERM to both, since
+/// the IPC and PID namespaces they would show belong to the user namespace
+/// above the caller's (`mount_capable`). The model knows no PID or IPC
+/// namespace, so the kernel's answer decides, on every backend
+/// (`kernel_decides_new_instance`). Natively, inside a rootless container
+/// (`unshare -Urm --pid --fork --mount-proc --ipc`), the same guest prints
+/// the same. Before, the `mqueue` refusal stopped the run as a model
+/// divergence ("the call failed with errno 1 but the model predicted
+/// success").
+#[test]
+fn a_nested_user_namespace_gets_linuxs_eperm_for_a_new_mqueue_or_proc() {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let guest = r#"
+        mkdir -p "$1"
+        unshare -U -r -m /usr/bin/python3 -c '
+import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+target = sys.argv[1].encode()
+for fs in (b"mqueue", b"proc"):
+    r = libc.mount(fs, target, fs, 0, None)
+    print(fs.decode(), 0 if r == 0 else ctypes.get_errno(), flush=True)
+    if r == 0:
+        libc.umount2(target, 0)
+' "$1"
+    "#;
+    let target = directory.path().join("q");
+    let target = target.to_str().unwrap();
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "--ipc",
+            "--",
+            "/bin/sh",
+            "-c",
+            guest,
+            "guest",
+            target,
+        ])
+        .output()
+        .expect("run the native leg");
+    let expected = "mqueue 1\nproc 1\n";
+    assert_eq!(stdout(&native), expected, "native: {native:?}");
+    let output = hermit(&[
+        "run",
+        "--strict",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--base-env=minimal",
+        "--mount",
+        &format!("type=tmpfs,target={}", directory.path().display()),
+        "--",
+        "/bin/sh",
+        "-c",
+        guest,
+        "guest",
+        target,
+    ]);
+    let log = stderr(&output);
+    assert!(output.status.success(), "{log}");
+    assert_eq!(stdout(&output), expected, "{log}");
+}
+
+/// crun's container process, made by clone(CLONE_NEWUTS | CLONE_NEWIPC |
+/// CLONE_NEWPID) in the guest's user namespace, mounts a new `proc` (with
+/// `MS_NOSUID | MS_NODEV | MS_NOEXEC`, as crun does): its PID namespace is
+/// its own, owned by the guest's user namespace, so Linux answers 0
+/// (`mount_capable`), on every backend, as natively in a rootless container.
+/// The kernel decides it (`kernel_decides_new_instance`); before, Detcore
+/// read the caller's PID namespace from the host's `/proc`, which on KVM
+/// names no guest task, and refused it (S2 on KVM).
+fn a_clone_newpid_child_mounts_its_own_proc(backend: &str) {
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let guest = r#"
+        mkdir -p "$1"
+        exec /usr/bin/python3 -c '
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+target = sys.argv[1].encode()
+flags = 0x04000000 | 0x08000000 | 0x20000000 | 17
+child = libc.syscall(56, flags, 0, 0, 0, 0)
+if child == 0:
+    r = libc.mount(b"proc", target, b"proc", 2 | 4 | 8, None)
+    print("proc", 0 if r == 0 else ctypes.get_errno(), flush=True)
+    os._exit(0)
+os.waitpid(child, 0)
+' "$1"
+    "#;
+    let target = directory.path().join("p");
+    let target = target.to_str().unwrap();
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "--",
+            "/bin/sh",
+            "-c",
+            guest,
+            "guest",
+            target,
+        ])
+        .output()
+        .expect("run the native leg");
+    assert_eq!(stdout(&native), "proc 0\n", "native: {native:?}");
+    let mut args = vec!["--backend", backend, "run", "--strict"];
+    let mount = format!("type=tmpfs,target={}", directory.path().display());
+    args.extend([
+        "--epoch=2026-01-01T00:00:00Z",
+        "--base-env=minimal",
+        "--mount",
+        &mount,
+        "--",
+        "/bin/sh",
+        "-c",
+        guest,
+        "guest",
+        target,
+    ]);
+    let output = hermit(&args);
+    let log = stderr(&output);
+    assert!(output.status.success(), "{backend}: {log}");
+    assert_eq!(stdout(&output), "proc 0\n", "{backend}: {log}");
+}
+
+#[test]
+fn run_ptrace_a_clone_newpid_child_mounts_its_own_proc() {
+    a_clone_newpid_child_mounts_its_own_proc("ptrace");
+}
+
+#[test]
+fn run_kvm_a_clone_newpid_child_mounts_its_own_proc() {
+    let test = "run_kvm_a_clone_newpid_child_mounts_its_own_proc";
+    if kvm_unavailable(test) {
+        return;
+    }
+    a_clone_newpid_child_mounts_its_own_proc("kvm");
+}
+
 /// The `--virtual-timeout` the virtual-timeout tests give the sleeping
 /// `tests/c/virtual_timeout_loop.c`, in virtual nanoseconds: three and a half
 /// of its one-second sleeps.
