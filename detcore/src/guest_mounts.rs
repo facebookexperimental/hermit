@@ -2270,6 +2270,7 @@ impl GuestMountState {
             .collect();
         let gone: std::collections::BTreeSet<nsm::MountId> = detached.iter().copied().collect();
         let mut followed: Vec<(nsm::MountId, &'static str)> = Vec::new();
+        let mut beneath: Vec<nsm::MountId> = Vec::new();
         let mut decisive = None;
         for root in detached.iter().copied().filter(|id| {
             let parent = self.model.mount(*id).map_or(*id, |m| m.parent);
@@ -2281,7 +2282,7 @@ impl GuestMountState {
                 .filter(|id| self.is_in_subtree(*id, root))
                 .collect();
             match self.why_a_detach_stops(ns, root, &subtree, &operand_mounts, &[]) {
-                Ok(BENEATH_A_LOCKED_MOUNT) => {}
+                Ok(BENEATH_A_LOCKED_MOUNT) => beneath.push(root),
                 Ok(reason) => followed.push((root, reason)),
                 Err((mount, why)) => {
                     decisive = Some((mount, why));
@@ -2306,6 +2307,7 @@ impl GuestMountState {
         }
         let parents = host_detach_parents(&probe, &detached);
         self.host_changed.extend(parents);
+        self.record_beneath(ns, &beneath);
         self.record_followed(ns, &followed);
         self.model = probe;
         MountReply::Seeded
@@ -2463,6 +2465,45 @@ impl GuestMountState {
              detached, followed as host input: L2 holds relative to an unchanging host \
              filesystem for them)",
             followed.len(),
+            ns.0,
+            listed.join(" ")
+        );
+    }
+
+    /// Say, for audit, which host mounts the host detached below a locked
+    /// cover ([`BENEATH_A_LOCKED_MOUNT`]): applied without being followed,
+    /// since no route of the guest's reaches them, so never host input to
+    /// the run, nor a reason to withhold an L2 claim. One machine-readable
+    /// line on Hermit's own stderr, outside every comparison, as
+    /// [`Self::record_followed`] writes its own (delta review, seat A on
+    /// 74499e29).
+    fn record_beneath(&self, ns: nsm::NsId, beneath: &[nsm::MountId]) {
+        if beneath.is_empty() {
+            return;
+        }
+        let listed: Vec<String> = beneath
+            .iter()
+            .map(|mount| {
+                format!(
+                    "{}:{}",
+                    self.model
+                        .mount(*mount)
+                        .and_then(|m| m.kernel_id)
+                        .unwrap_or_default(),
+                    self.model
+                        .visible_path(*mount)
+                        .map(|p| String::from_utf8_lossy(&p).into_owned())
+                        .unwrap_or_default()
+                )
+            })
+            .collect();
+        use std::io::Write;
+        let _ = writeln!(
+            crate::util::RetryingStderr,
+            "HERMIT_HOST_MOUNT_BELOW_LOCKED_COVER count={} namespace={} mounts=[{}] (host mounts \
+             the host detached below a locked cover, applied without being followed: no route \
+             of the guest's reaches them; for audit, outside every comparison)",
+            beneath.len(),
             ns.0,
             listed.join(" ")
         );
@@ -2661,6 +2702,7 @@ impl GuestMountState {
         let no_operands = std::collections::BTreeSet::new();
         let mut roots = Vec::new();
         let mut followed = Vec::new();
+        let mut beneath: Vec<nsm::MountId> = Vec::new();
         for id in &vanished {
             let parent = self.model.mount(*id).map_or(*id, |m| m.parent);
             if parent != *id && vanished.contains(&parent) {
@@ -2680,7 +2722,9 @@ impl GuestMountState {
             if let Ok(reason) = self.why_a_detach_stops(ns, *id, &subtree, &no_operands, &consulted)
             {
                 roots.push(*id);
-                if reason != BENEATH_A_LOCKED_MOUNT {
+                if reason == BENEATH_A_LOCKED_MOUNT {
+                    beneath.push(*id);
+                } else {
                     followed.push((*id, reason));
                 }
             }
@@ -2689,6 +2733,7 @@ impl GuestMountState {
             return Ok(());
         }
         // The identities, before the detach makes the mounts invisible.
+        self.record_beneath(ns, &beneath);
         self.record_followed(ns, &followed);
         let rows: Vec<nsm::KernelMount> = table.mounts.iter().map(KernelMount::model_row).collect();
         let detached = self

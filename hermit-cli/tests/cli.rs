@@ -33160,9 +33160,9 @@ open("/flag", "w").close()
 /// holding another at `$dir/d/x`, waits until the guest writes `ready`,
 /// then unmounts `$dir/d/x` and removes its directory, which detaches the
 /// guest namespace's copy of it (a removed mount point detaches its mounts
-/// in every namespace), and releases the guest. Returns the fixture's
-/// output (`exit=<hermit's status>`), the guest's stdout, Hermit's stderr
-/// and the run's summary.
+/// in every namespace), and releases the guest. `{dir}` in `flags` names the
+/// fixture's directory. Returns the fixture's output (`exit=<hermit's
+/// status>`), the guest's stdout, Hermit's stderr and the run's summary.
 fn host_detach_while_guest_waits(guest: &str, flags: &[&str]) -> (String, String, String, String) {
     let _guard = hermit_run_guard();
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -33196,7 +33196,11 @@ echo "exit=$?"
         .arg(env!("CARGO_BIN_EXE_hermit"))
         .arg(directory.path())
         .arg(guest)
-        .args(flags)
+        .args(
+            flags
+                .iter()
+                .map(|flag| flag.replace("{dir}", directory.path().to_str().unwrap())),
+        )
         .output()
         .expect("run the host-detach fixture");
     let read = |name: &str| fs::read_to_string(directory.path().join(name)).unwrap_or_default();
@@ -33238,6 +33242,63 @@ fn a_host_detach_after_the_last_mount_call_is_counted_at_exit() {
         .unwrap_or_else(|| panic!("no host_mounts_followed in the summary: {summary}"));
     assert_eq!(followed.len(), 1, "{summary}");
     assert_eq!(followed[0]["reason"], "covered", "{summary}");
+}
+
+/// A guest's recursive bind copies Hermit's locked cover and the host mount
+/// hidden below it, and the guest then runs chrooted in the copy, as buildah
+/// does. When the host removes that mount's mount point, Linux
+/// detaches the original and the copy in every namespace (`__detach_mounts`).
+/// Linux keeps `MNT_LOCKED` on every mount `copy_tree` copies for a recursive
+/// bind but its top, so the copied cover is locked and the copy below it as
+/// unreachable as the original, from any root. The detach is applied without
+/// being followed, and the run goes on: the guest prints what it prints
+/// natively, nothing is followed or withheld from an L2 claim, and the
+/// detach is logged for audit (`HERMIT_HOST_MOUNT_BELOW_LOCKED_COVER`).
+/// Before, the chrooted task made the model stop the run by name ("a task of
+/// the namespace has a root chroot moved"), as S1 on KVM did on this host's
+/// churn.
+#[test]
+fn a_host_detach_below_a_copy_of_hermits_cover_in_a_chrooted_rbind_is_applied() {
+    // The guest binds the fixture's directory recursively (a bind of `/`
+    // meets the host's autofs mounts, unbindable and locked, which Linux
+    // refuses to copy: EPERM, `copy_tree`), then chroots into the copy and
+    // waits there on the fixture's fifos.
+    let (fixture, guest_out, err, summary) = host_detach_while_guest_waits(
+        r#"mkdir -p /tmp/r && mount --rbind "$1" /tmp/r && exec /usr/bin/python3 -c '
+import os
+os.chroot("/tmp/r")
+os.chdir("/")
+with open("/ready", "w") as ready:
+    ready.write("ready\n")
+with open("/release") as release:
+    release.read()
+print("guest-ok", flush=True)
+'"#,
+        &[
+            "--mount",
+            "type=tmpfs,target=/run",
+            "--mount",
+            "type=tmpfs,target={dir}/d",
+        ],
+    );
+    assert_eq!(fixture, "exit=0\n", "hermit stderr:\n{err}");
+    assert_eq!(guest_out, "guest-ok\n", "hermit stderr:\n{err}");
+    assert!(
+        err.contains("HERMIT_HOST_MOUNT_BELOW_LOCKED_COVER count="),
+        "hermit stderr:\n{err}"
+    );
+    assert!(
+        !err.contains("HERMIT_HOST_MOUNT_FOLLOWED"),
+        "hermit stderr:\n{err}"
+    );
+    assert!(
+        !err.contains("HERMIT_EXIT_RECONCILE_NOT_TAKEN"),
+        "hermit stderr:\n{err}"
+    );
+    let summary: serde_json::Value = serde_json::from_str(&summary)
+        .unwrap_or_else(|error| panic!("the run's summary is not JSON ({error}):\n{err}"));
+    assert!(summary["host_mounts_followed"].is_null(), "{summary}");
+    assert!(summary["exit_reconcile_not_taken"].is_null(), "{summary}");
 }
 
 /// A host detach of a hidden mount the guest's lookups reach stops the run
