@@ -5346,32 +5346,44 @@ mod tests {
     /// The four capabilities split out of
     /// `supports_blocked_wait_signal_interruption` in A5 step 3c.0 equal it
     /// on every backend, as the readings they replace did, so no backend's
-    /// behaviour moves, except `kernel_signal_targets_are_predictable` on
-    /// KVM, which SIGSHARE S3b sets alone: under Tool-controlled delivery the
-    /// tool's choice is the target. `models_signal_targets` is serialized
-    /// threads and `kernel_signal_targets_are_predictable`, under both thread
-    /// modes.
+    /// behaviour moves, except on KVM, where one of the five is set alone
+    /// twice: `kernel_signal_targets_are_predictable`, which SIGSHARE S3b
+    /// sets (under Tool-controlled delivery the tool's choice is the target),
+    /// and `supports_blocked_wait_signal_interruption` itself, which N8a sets
+    /// (Reverie 272eca5, "reverie-core: KVM reports
+    /// supports_blocked_wait_signal_interruption (N8a)", with hermit
+    /// 0dfe1654; its guest threads are not host tasks, so the other four stay
+    /// off there). `models_signal_targets` is serialized threads and
+    /// `kernel_signal_targets_are_predictable`, under both thread modes.
     #[test]
     fn split_signal_facts_equal_their_former_bundle_on_every_backend() {
         // Only ptrace and e9patch set the bundle today; KVM sets
-        // `kernel_signal_targets_are_predictable` alone (the last column).
+        // `supports_blocked_wait_signal_interruption` (the third column) and
+        // `kernel_signal_targets_are_predictable` (the last) alone.
         let backends = [
-            ("ptrace", BackendCapabilities::PTRACE, true, true),
-            ("e9patch", BackendCapabilities::E9PATCH, true, true),
+            ("ptrace", BackendCapabilities::PTRACE, true, true, true),
+            ("e9patch", BackendCapabilities::E9PATCH, true, true, true),
             (
                 "liteinst",
                 BackendCapabilities::LITEINST_IN_GUEST,
                 false,
                 false,
+                false,
             ),
-            ("sabre", BackendCapabilities::SABRE, false, false),
-            ("dbt", BackendCapabilities::DBT, false, false),
-            ("kvm", BackendCapabilities::KVM, false, true),
-            ("unprepared", DEFAULT_BACKEND_CAPABILITIES, false, false),
+            ("sabre", BackendCapabilities::SABRE, false, false, false),
+            ("dbt", BackendCapabilities::DBT, false, false, false),
+            ("kvm", BackendCapabilities::KVM, true, false, true),
+            (
+                "unprepared",
+                DEFAULT_BACKEND_CAPABILITIES,
+                false,
+                false,
+                false,
+            ),
         ];
-        for (name, backend, expected, predictable) in backends {
+        for (name, backend, blocked_waits, expected, predictable) in backends {
             assert_eq!(
-                backend.supports_blocked_wait_signal_interruption, expected,
+                backend.supports_blocked_wait_signal_interruption, blocked_waits,
                 "{name}"
             );
             assert_eq!(backend.kernel_signal_state_is_guests, expected, "{name}");
@@ -5397,6 +5409,7 @@ mod tests {
             assert_eq!(toggled, flipped, "{name}");
             set_kernel_signal_facts(&mut toggled, expected);
             let mut uniform = backend;
+            uniform.supports_blocked_wait_signal_interruption = expected;
             uniform.kernel_signal_targets_are_predictable = expected;
             assert_eq!(toggled, uniform, "{name}");
             for sequentialize_threads in [false, true] {
