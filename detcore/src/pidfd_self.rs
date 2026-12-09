@@ -619,6 +619,10 @@ where
         self.inner.link_path(tid, link)
     }
 
+    fn namespace_pids(&self, tid: Pid) -> Result<Vec<i32>, reverie::FactError> {
+        self.inner.namespace_pids(tid)
+    }
+
     fn memory_map(&self, tid: Pid) -> Result<reverie::MemoryMap, reverie::FactError> {
         self.inner.memory_map(tid)
     }

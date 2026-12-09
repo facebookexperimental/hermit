@@ -165,6 +165,7 @@ const DETERMINISM_LOSS_REFUSAL_LINE: &str =
 static PIPE_READER_REPLAY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static FIRST_SLICE_REPLAY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static DBT_MMAP_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static GETRUSAGE_PEAK_RSS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static ANON_MAPPING_WRITE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static DBT_EXEC_FAILURE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static DBT_EXECVEAT_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -18250,9 +18251,13 @@ fn run_namespace_link_stat(backend: &str) -> String {
 /// container's mount and IPC namespaces and in a new mount namespace, and the
 /// descriptor keeps the namespace it was opened on after its holder enters
 /// another, as Linux's file holds its namespace (`stat -` reads its standard
-/// input). Ptrace only: on KVM the Linux provider answers an open of a
-/// namespace link with ELOOP (reverie-linuxemu presents a link's file to stat
-/// alone, `proc_ns`), so there is no descriptor to ask. At L2.
+/// input). The descriptor's own link (`/proc/self/fd/3`, Linux's `ns_dname`:
+/// `kind:[N]`), a stat through that link, and its fdinfo `ino:` show the same
+/// number; the kernel's link text, which carries the host's number, differed
+/// between the two runs of one `--verify`. Ptrace only: on KVM the Linux
+/// provider answers an open of a namespace link with ELOOP (reverie-linuxemu
+/// presents a link's file to stat alone, `proc_ns`), so there is no
+/// descriptor to ask. At L2.
 #[test]
 fn run_ptrace_an_nsfs_descriptor_stats_as_its_link_shows() {
     let _guard = hermit_run_guard();
@@ -18265,10 +18270,143 @@ fn run_ptrace_an_nsfs_descriptor_stats_as_its_link_shows() {
             '[ "$(stat -L -c %i - < /proc/self/ns/mnt)" = "$(readlink /proc/self/ns/mnt | tr -dc 0-9)" ] && echo "new-mnt same" || echo "new-mnt differs"'
         exec 3< /proc/self/ns/mnt
         same "$(link mnt)" "$(unshare --mount --propagation unchanged stat -L -c %i - <&3)" kept
+        same "$(readlink /proc/self/ns/mnt)" "$(readlink /proc/self/fd/3)" fd-link
+        same "$(readlink /proc/self/ns/mnt)" "$(unshare --mount --propagation unchanged readlink /proc/self/fd/3)" kept-fd-link
+        same "$(link mnt)" "$(stat -L -c %i /proc/self/fd/3)" fd-path
+        same "$(link mnt)" "$(stat -L -c %i /dev/fd/3)" dev-fd-path
+        same "$(link mnt)" "$(grep '^ino:' /proc/self/fdinfo/3 | tr -dc 0-9)" fdinfo
+        exec 4< /proc/self/ns/pid_for_children
+        same "$(readlink /proc/self/ns/pid_for_children)" "$(readlink /proc/self/fd/4)" pid-for-children-fd-link
     "#;
     assert_eq!(
         run_l2_shell_script("--backend=ptrace", script),
-        "mnt same\nipc same\nnew-mnt same\nkept same\n"
+        "mnt same\nipc same\nnew-mnt same\nkept same\nfd-link same\nkept-fd-link same\n\
+         fd-path same\ndev-fd-path same\nfdinfo same\npid-for-children-fd-link same\n"
+    );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-hostprocfs): ru_maxrss on KVM.
+/// getrusage's ru_maxrss, for RUSAGE_SELF and RUSAGE_THREAD, is positive and
+/// the same in both runs of one `--verify`, on ptrace and KVM, each at L2
+/// (tests/c/getrusage_peak_rss.c). On KVM it was Hermit's own peak RSS, read
+/// from the host's /proc/<guest pid>/status, which names one of Hermit's
+/// threads there: 106536 in one run and 108712 in the other. Where the
+/// guest's pid names no host process of it, Detcore reports the value a
+/// failed read reports.
+#[test]
+fn run_kvm_getrusage_peak_rss_is_the_guests_own_as_on_ptrace() {
+    let guest = compiled_c_guest(&GETRUSAGE_PEAK_RSS_GUEST, "getrusage_peak_rss")
+        .to_str()
+        .expect("guest path should be UTF-8")
+        .to_owned();
+    let _guard = hermit_run_guard();
+    for backend in ["--backend=ptrace", "--backend=kvm"] {
+        if backend == "--backend=kvm"
+            && kvm_unavailable("run_kvm_getrusage_peak_rss_is_the_guests_own_as_on_ptrace")
+        {
+            eprintln!("skipping the KVM half of the getrusage peak RSS: /dev/kvm is unavailable");
+            return;
+        }
+        let output = run_l2_shell_script(backend, &guest);
+        assert!(
+            output.lines().next().is_some_and(
+                |line| line.starts_with("self maxrss ") && line.ends_with(" positive 1")
+            ),
+            "{backend}: {output}"
+        );
+    }
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-nslinks): the nsfs ioctls that make
+// another namespace's descriptor.
+/// NS_GET_USERNS and NS_GET_PARENT on a namespace file are refused by name:
+/// each makes a descriptor for another namespace (the user namespace that
+/// owns it, its parent), which Detcore's record does not number, so that
+/// descriptor's link and inode would show the host's number. Before, the
+/// NS_GET_USERNS descriptor's link read user:[4026539146] in one run of a
+/// `--verify` and user:[4026539747] in the other. Ptrace (KVM cannot open the
+/// file).
+#[test]
+fn run_ptrace_nsfs_ioctls_for_another_namespace_are_refused_by_name() {
+    let _guard = hermit_run_guard();
+    for (name, path, command) in [
+        ("NS_GET_USERNS", "/proc/self/ns/net", "0xb701"),
+        ("NS_GET_PARENT", "/proc/self/ns/pid", "0xb702"),
+    ] {
+        let program = format!(
+            "import fcntl, os\nfd = os.open('{path}', os.O_RDONLY)\n\
+             print('made', fcntl.ioctl(fd, {command}))\n"
+        );
+        let args = [
+            "--backend=ptrace",
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--",
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            &program,
+        ];
+        let output = hermit(&args);
+        let stderr = stderr(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{name} must end the run on a refusal\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("ioctl({name})")),
+            "the refusal must name {name}\nstderr:\n{stderr}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("made"),
+            "{name}: no descriptor may be made"
+        );
+    }
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-nslinks): another process's nsfs
+// descriptor link.
+/// A readlink of another process's descriptor link to an nsfs file is refused
+/// by name: the kernel's text carries the host's number for the namespace,
+/// and the number Detcore shows for it is kept with the descriptor in that
+/// process's table, which the reader's thread cannot read. Without the
+/// refusal the host's number reached the guest and differed between runs.
+/// Ptrace (KVM cannot open the file, see above).
+#[test]
+fn run_ptrace_another_processs_nsfs_descriptor_link_is_refused_by_name() {
+    let _guard = hermit_run_guard();
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--",
+        "/bin/sh",
+        "-c",
+        "sleep 30 3< /proc/self/ns/mnt & while [ ! -h /proc/$!/fd/3 ]; do :; done; \
+         readlink /proc/$!/fd/3; kill $!",
+    ];
+    let output = hermit(&args);
+    let stderr = stderr(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "the readlink must end the run on a refusal\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("another process's descriptor link to a namespace file (nsfs)"),
+        "the refusal must name the link\nstderr:\n{stderr}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("mnt:["),
+        "no host number may reach the guest"
     );
 }
 
@@ -18309,6 +18447,56 @@ fn run_kvm_a_namespace_link_stats_as_on_ptrace() {
         return;
     }
     assert_eq!(run_namespace_link_stat("--backend=kvm"), ptrace, "kvm");
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-nslinks): namespace links in a nested
+// PID namespace.
+/// A task in a nested PID namespace reads its namespace links as one at the
+/// run's depth does, from Detcore's record, the same on KVM as on ptrace,
+/// each at L2: its own pid link names the new namespace, the rest the ones it
+/// shares. Before, KVM's executor answered such a readlink with EACCES, as
+/// the decided-link path left every procfs link of a nested PID namespace to
+/// the backend.
+#[test]
+fn run_kvm_a_nested_pid_namespace_reads_its_namespace_links_as_on_ptrace() {
+    let script = r#"
+        for n in pid pid_for_children user mnt net ipc uts; do
+            echo "outer $n $(readlink /proc/self/ns/$n)"
+        done
+        unshare --pid --fork sh -c 'for n in pid pid_for_children user mnt net ipc uts; do echo "nested $n $(readlink /proc/self/ns/$n)"; done'
+    "#;
+    let _guard = hermit_run_guard();
+    let ptrace = run_l2_shell_script("--backend=ptrace", script);
+    let line = |depth: &str, name: &str| {
+        ptrace
+            .lines()
+            .find(|line| line.starts_with(&format!("{depth} {name} ")))
+            .unwrap_or_else(|| panic!("no {depth} {name} line: {ptrace}"))
+            .to_owned()
+    };
+    assert_eq!(ptrace.lines().count(), 14, "{ptrace}");
+    assert!(
+        ptrace.lines().all(|line| line.ends_with(']')),
+        "every link reads: {ptrace}"
+    );
+    assert_ne!(
+        line("outer", "pid").replace("outer", ""),
+        line("nested", "pid").replace("nested", ""),
+        "the nested task's pid link names the new namespace"
+    );
+    for name in ["user", "mnt", "net", "ipc", "uts"] {
+        assert_eq!(
+            line("outer", name).replace("outer", ""),
+            line("nested", name).replace("nested", ""),
+            "{name} is shared"
+        );
+    }
+    if kvm_unavailable("run_kvm_a_nested_pid_namespace_reads_its_namespace_links_as_on_ptrace") {
+        eprintln!("skipping the KVM half of the nested namespace links: /dev/kvm is unavailable");
+        return;
+    }
+    assert_eq!(run_l2_shell_script("--backend=kvm", script), ptrace, "kvm");
 }
 
 /// What each of the five namespaces a rootless container makes for itself

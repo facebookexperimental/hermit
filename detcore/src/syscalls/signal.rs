@@ -733,10 +733,39 @@ where
         _ => return None,
     };
     let pid = guest.thread_state().detpid?.as_raw();
-    let uid = crate::syscalls::real_uid(guest.tid().as_raw())?;
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-hostprocfs): the sender's uid without
+    // host procfs where guest threads are not host tasks.
+    // The sender's real uid. Where its thread ID names its host task, from
+    // that task's status file. Elsewhere (KVM, DBT) `/proc/<tid>` names an
+    // unrelated host task, one of Hermit's own threads or none, so the uid
+    // is the run's: every guest task keeps the credentials the run started
+    // with (Detcore keeps the credential setters deterministic no-ops), and
+    // such a backend answers a guest's getuid from its own process's, which
+    // are the Tool's.
+    let uid = if guest_tid_names_host_task(guest) {
+        crate::syscalls::real_uid(guest.tid().as_raw())?
+    } else {
+        // SAFETY: getuid cannot fail.
+        unsafe { libc::getuid() }
+    };
     Some(crate::scheduler::signal_lists::ordinary_siginfo(
         signal, code, pid, uid,
     ))
+}
+
+/// Whether the calling guest thread's ID names its own host task, whose
+/// `/proc/<tid>` files Detcore may read for it
+/// (`procfs_inode::guest_tids_name_host_tasks`): under ptrace, not under KVM
+/// or DBT.
+fn guest_tid_names_host_task<T, G: Guest<Detcore<T>>>(guest: &G) -> bool
+where
+    T: RecordOrReplay,
+{
+    crate::procfs_inode::guest_tids_name_host_tasks(
+        &guest.config().backend,
+        guest.thread_state().physical_tid,
+    )
 }
 
 /// The 128 bytes of the guest's `siginfo_t` at `info`, `None` when they
@@ -753,6 +782,11 @@ where
     info.as_raw().checked_add(128)?;
     if let Ok(bytes) = guest.memory().read_value(info.cast::<[u8; 128]>()) {
         return Some(bytes);
+    }
+    // A page the guest's memory reader cannot read (no read permission) is
+    // read through the host task's `mem`, only where the thread ID names it.
+    if !guest_tid_names_host_task(guest) {
+        return None;
     }
     use std::os::unix::fs::FileExt;
     let mem = crate::host_fs::open_read(format!("/proc/{}/mem", guest.tid().as_raw())).ok()?;
@@ -784,6 +818,10 @@ where
         };
         if guest.memory().read_exact(remote, &mut piece).is_err() {
             use std::os::unix::fs::FileExt;
+            // Only where the thread ID names the guest's host task.
+            if !guest_tid_names_host_task(guest) {
+                break;
+            }
             if mem.is_none() {
                 mem = crate::host_fs::open_read(format!("/proc/{}/mem", guest.tid().as_raw())).ok();
             }

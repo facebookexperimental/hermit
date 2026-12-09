@@ -1063,6 +1063,12 @@
       "why": "tests/c/getpriority_identity.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/getrusage_peak_rss.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/getrusage_peak_rss.c is owned by hermit-cli/tests/cli.rs: run_kvm_getrusage_peak_rss_is_the_guests_own_as_on_ptrace prints getrusage's ru_maxrss for RUSAGE_SELF and RUSAGE_THREAD and requires it positive and the same in both runs of one --verify, on ptrace and KVM, each at L2; on KVM it was Hermit's own peak RSS, read from the host's /proc/<guest pid>/status, which differed between the two runs. It stays a fixture because a generic manifest cannot assert these outputs."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/getrusage_self_accounting.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",

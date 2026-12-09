@@ -59,9 +59,11 @@ use crate::types::DetPid;
 use crate::types::DetTid;
 
 /// Whether a run with `cfg` keeps this record: where the scheduler models
-/// signal targets (`Scheduler::models_signal_targets`, ptrace), whose guest
-/// thread IDs are host tasks. Every guest-side hook and `/proc` read of the
-/// record is gated on it, so another backend (KVM) behaves as before.
+/// signal targets (`Scheduler::models_signal_targets`), on ptrace and on KVM,
+/// which also reports `kernel_signal_targets_are_predictable`. Its guest-side
+/// hooks are gated on it. It does not say that guest thread IDs are host
+/// tasks (they are not on KVM): a host `/proc/<tid>` read under it is gated
+/// on `procfs_inode::guest_tids_name_host_tasks` as well (`sent_siginfo`).
 pub(crate) fn records(cfg: &crate::config::Config) -> bool {
     cfg.models_signal_targets()
 }

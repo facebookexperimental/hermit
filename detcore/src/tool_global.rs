@@ -16868,6 +16868,20 @@ where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
 {
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-hostprocfs): no host probe where
+    // guest IDs are not host tasks.
+    // A guest whose thread IDs are not host tasks (KVM, DBT) never names one
+    // of Hermit's tasks by a pid: its numbers are the backend's, which
+    // Hermit's own threads may share by chance, so the host probes below
+    // (`hermit_task_named`: tgkill of Hermit's group, the caller's
+    // /proc/<pid>/ns/pid and stat) would answer for unrelated tasks.
+    if !crate::procfs_inode::guest_tids_name_host_tasks(
+        &guest.config().backend,
+        guest.thread_state().physical_tid,
+    ) {
+        return false;
+    }
     let caller = guest.thread_state().dettid;
     let response =
         send_and_update_time(guest, GlobalRequest::NamesHermitTask(caller, tgid, tid)).await;

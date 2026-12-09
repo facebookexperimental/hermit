@@ -4412,6 +4412,24 @@ fn stdio_inode_override<T: RecordOrReplay, G: Guest<Detcore<T>>>(
         .flatten()
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-nslinks): an nsfs descriptor's number.
+/// The number the nsfs file open as `fd` shows as its inode, where the guest
+/// opened it by a namespace link: the `N` that link showed as `kind:[N]` at
+/// the open (`DetFd::nsfs_inode`). Its `fstat`, a stat through its
+/// descriptor link, its fdinfo `ino:` and its descriptor link's own text
+/// (`ns_dname`) all show this one number, as Linux's do (`ns->inum`).
+pub(crate) fn nsfs_descriptor_inode<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    guest: &G,
+    fd: RawFd,
+) -> Option<u64> {
+    guest
+        .thread_state()
+        .with_detfd(fd, |detfd| detfd.nsfs_inode())
+        .ok()
+        .flatten()
+}
+
 /// The file a stat call describes, as Detcore finds it again to learn the
 /// canonical path of a procfs file (see [`procfs_inode`]).
 #[derive(Clone, Copy)]
@@ -12827,7 +12845,9 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// The inode number a descriptor's fdinfo shows for descriptor
     /// `target_fd`, whose raw stat is `stat`: keyed as `fstat` keys the
     /// descriptor, so the two numbers agree. A standard stream's fixed number
-    /// (`deterministic_stdio_inode_for_resource`); a procfs file Detcore
+    /// (`deterministic_stdio_inode_for_resource`); an nsfs file the guest
+    /// opened by a namespace link, the number that link showed
+    /// ([`nsfs_descriptor_inode`]); a procfs file Detcore
     /// renders (`rendered`), the number Detcore gave it; a directory Detcore
     /// serves on a placeholder, the number its `fstat` shows
     /// (`placeholder_inode`); any other file, its number in the run's pool.
@@ -12842,6 +12862,12 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> DetInode {
         match deterministic_stdio_inode_for_resource(target_fd, resource) {
             Some(inode) => inode,
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(nested-containers-nslinks): an nsfs
+            // descriptor's fdinfo shows the number its `fstat` does.
+            None if let Some(inode) = nsfs_descriptor_inode(guest, target_fd) => {
+                DetInode::mint(inode)
+            }
             // Detcore numbered it when it rendered the file.
             None if let Some(path) = rendered => DetInode::mint(procfs_inode::rendered_inode(path)),
             // The directory a placeholder stands for, as its `fstat` numbers
@@ -16953,38 +16979,70 @@ impl<T: RecordOrReplay> Detcore<T> {
     // Detcore's record of namespaces.
     /// The number a stat of `target` shows as the inode if the call reaches a
     /// namespace's nsfs file, found before the call: by a path that spells a
-    /// namespace link, followed ([`Self::namespace_link_inode`]), or by a
-    /// descriptor the guest opened by one (`DetFd::nsfs_inode`). The file's
-    /// host number is no use: the kernel hands namespaces their numbers
-    /// host-wide (`proc_alloc_inum`) and gives a dead namespace's number to
-    /// the next one made anywhere on the host, and the pool of inode numbers
-    /// keys on the host number, so a new namespace's file was shown a dead
-    /// one's number in one run and a fresh number in the next. `None` for
-    /// every other target.
+    /// namespace link, followed ([`Self::namespace_link_inode`]); by a
+    /// descriptor the guest opened by one ([`nsfs_descriptor_inode`]); or by
+    /// a followed spelling of the caller's descriptor link to such a
+    /// descriptor (`/proc/self/fd/N`, `/dev/fd/N`,
+    /// `namespace::own_descriptor_link`), which Linux follows to the same
+    /// file. The file's host number is no use: the kernel hands namespaces
+    /// their numbers host-wide (`proc_alloc_inum`) and gives a dead
+    /// namespace's number to the next one made anywhere on the host, and the
+    /// pool of inode numbers keys on the host number, so a new namespace's
+    /// file was shown a dead one's number in one run and a fresh number in
+    /// the next. `None` for every other target.
     async fn nsfs_stat_inode<G: Guest<Self>>(
         &self,
         guest: &mut G,
         target: StatTarget<'_>,
     ) -> Option<u64> {
+        use crate::syscalls::namespace::DescriptorTable;
         match target {
-            StatTarget::Descriptor(fd) => guest
-                .thread_state()
-                .with_detfd(fd, |detfd| detfd.nsfs_inode())
-                .ok()
-                .flatten(),
+            StatTarget::Descriptor(fd) => nsfs_descriptor_inode(guest, fd),
             StatTarget::Path {
                 path: Some(path),
                 follow: true,
                 ..
             } => {
                 let path: PathBuf = path.read(&guest.memory()).ok()?;
-                if !crate::syscalls::namespace::is_namespace_link_spelling(&path) {
-                    return None;
+                if crate::syscalls::namespace::is_namespace_link_spelling(&path) {
+                    return Box::pin(self.namespace_link_inode(guest, &path)).await;
                 }
-                Box::pin(self.namespace_link_inode(guest, &path)).await
+                let link = crate::syscalls::namespace::own_descriptor_link(
+                    &path,
+                    self.procfs_caller_ids(guest),
+                )?;
+                // The process's table is the caller's only where the caller
+                // holds it (a thread cloned without CLONE_FILES has its own).
+                let readable = link.table == DescriptorTable::Thread
+                    || guest.thread_state().holds_process_files()
+                    || guest.thread_state().dettid.as_raw() == self.own_detpid(guest).as_raw();
+                readable.then(|| nsfs_descriptor_inode(guest, link.fd))?
             }
             StatTarget::Cwd | StatTarget::Path { .. } | StatTarget::Overwritten => None,
         }
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-nslinks): whether a descriptor is
+    // an nsfs file.
+    /// Whether `fd` is open on a namespace's nsfs file: one the guest opened
+    /// by a namespace link (`DetFd::nsfs_target`), or any regular file on
+    /// nsfs's device (`namespace::nsfs_device`), which the kernel's `fstat`
+    /// of the descriptor shows. `false` for a descriptor `fstat` refuses.
+    async fn is_nsfs_descriptor<G: Guest<Self>>(&self, guest: &mut G, fd: RawFd) -> bool {
+        let opened_by_link = guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.nsfs_target().is_some())
+            .unwrap_or(false);
+        if opened_by_link {
+            return true;
+        }
+        let Some(nsfs) = crate::syscalls::namespace::nsfs_device() else {
+            return false;
+        };
+        self.inject_fstat(guest, fd)
+            .await
+            .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFREG && stat.st_dev == nsfs)
     }
 
     /// Handles all stat syscalls.
@@ -20152,6 +20210,45 @@ impl<T: RecordOrReplay> Detcore<T> {
                 "ioctl(TUNSETIFF) on fd {fd}: creating or attaching {what}, which Hermit does not \
                  determinize (named refusal; with --allow-unsupported-syscalls the guest receives \
                  EOPNOTSUPP)"
+            );
+            let dettid = guest.thread_state().dettid;
+            crate::syscalls::helpers::report_refusal_reason(
+                self.cfg.panic_on_unsupported_syscalls,
+                &format!("[dtid {dettid}] {reason}"),
+            );
+            return self
+                .refuse_unserviceable_operation_because(
+                    guest,
+                    syscalls::Sysno::ioctl,
+                    Errno::EOPNOTSUPP,
+                    &reason,
+                )
+                .await;
+        }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-nslinks): NS_GET_USERNS and
+        // NS_GET_PARENT refused by name.
+        // On an nsfs file they make a descriptor for another namespace (the
+        // user namespace that owns its namespace, or its namespace's parent),
+        // which Detcore's record does not number, so that descriptor's link,
+        // inode and fdinfo would show the host's number.
+        const NS_GET_USERNS: u32 = 0xb701;
+        const NS_GET_PARENT: u32 = 0xb702;
+        if matches!(command, NS_GET_USERNS | NS_GET_PARENT)
+            && self.is_nsfs_descriptor(guest, fd).await
+        {
+            let (name, what) = if command == NS_GET_USERNS {
+                (
+                    "NS_GET_USERNS",
+                    "the user namespace that owns its namespace",
+                )
+            } else {
+                ("NS_GET_PARENT", "its namespace's parent")
+            };
+            let reason = format!(
+                "ioctl({name}) on fd {fd}, a namespace file (nsfs): a new descriptor for {what}, \
+                 whose number Detcore does not keep, so the host's would show (named refusal; \
+                 with --allow-unsupported-syscalls the guest receives EOPNOTSUPP)"
             );
             let dettid = guest.thread_state().dettid;
             crate::syscalls::helpers::report_refusal_reason(

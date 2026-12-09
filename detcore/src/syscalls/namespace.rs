@@ -758,6 +758,23 @@ pub(crate) struct AnonymousObjectDevices {
     socket: u64,
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-nslinks): the nsfs filesystem's device.
+/// The device of Linux's nsfs filesystem, which every namespace's file is on
+/// (one internal mount, `nsfs_init`), read once from a namespace link of
+/// Detcore's own process; `None` where that cannot be read. A regular file on
+/// this device is a namespace's nsfs file. Read through `host_fs::stat`, a
+/// raw `newfstatat` that opens nothing, as under in-guest LiteInst this runs
+/// inside the guest.
+pub(crate) fn nsfs_device() -> Option<u64> {
+    static DEVICE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *DEVICE.get_or_init(|| {
+        crate::host_fs::stat("/proc/self/ns/user")
+            .ok()
+            .map(|stat| stat.st_dev)
+    })
+}
+
 /// The [`AnonymousObjectDevices`], read once per process, or why they could
 /// not be read. Detcore reads them when it starts in a process
 /// ([`crate::Detcore`]'s `Tool::new`), before any guest syscall, so a guest's
@@ -901,6 +918,51 @@ fn deterministic_stdio_inode_for_raw(
     deterministic_stdio_inode(fd as i32)
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-nslinks): an nsfs descriptor's link.
+/// The text of the caller's descriptor link to `fd` (`/proc/self/fd/N`) when
+/// `fd` is an nsfs file the guest opened by a namespace link: `kind:[N]`, as
+/// Linux names the file (`ns_dname`, fs/nsfs.c: the kind of its namespace,
+/// `pid` for a `pid_for_children` file and `time` for a `time_for_children`
+/// one, and the namespace's inode number), with the number its link showed at
+/// the open (`files::nsfs_descriptor_inode`), never the host's, which the
+/// kernel's own text carries. `None` for any other descriptor.
+fn nsfs_descriptor_link<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    guest: &G,
+    fd: i32,
+) -> Option<Vec<u8>> {
+    use crate::scheduler::other_namespaces::NsfsTarget;
+    let target = guest
+        .thread_state()
+        .with_detfd(fd, |detfd| detfd.nsfs_target())
+        .ok()
+        .flatten()?;
+    let inode = super::files::nsfs_descriptor_inode(guest, fd)?;
+    let kind = match target {
+        NsfsTarget::Recorded(kind, _) => kind.link_name(),
+        NsfsTarget::Mount => "mnt",
+        NsfsTarget::Time => "time",
+    };
+    Some(format!("{kind}:[{inode}]").into_bytes())
+}
+
+/// Whether a descriptor link's text (another process's, read from the
+/// kernel) names an nsfs file: `kind:[N]` for one of the namespace kinds
+/// (`ns_dname`), whose `N` is the host's number.
+fn names_nsfs_file(target: &[u8]) -> bool {
+    const KINDS: [&[u8]; 8] = [
+        b"cgroup", b"ipc", b"mnt", b"net", b"pid", b"time", b"user", b"uts",
+    ];
+    let Some(at) = target.windows(2).position(|pair| pair == b":[") else {
+        return false;
+    };
+    let (kind, rest) = (&target[..at], &target[at + 2..]);
+    KINDS.contains(&kind)
+        && rest
+            .strip_suffix(b"]")
+            .is_some_and(|digits| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
+}
+
 fn canonical_anonymous_proc_fd_target(
     identity: &AnonymousProcFdIdentity,
     inode: DetInode,
@@ -937,6 +999,26 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .write_exact(buffer.cast(), &link[..written])?;
             restore_link_tail(guest, buffer, written, raw_target.len(), saved)?;
             return Ok(Some(written as i64));
+        }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-nslinks): another process's
+        // nsfs descriptor link.
+        // Another process's descriptor on an nsfs file: the kernel's text
+        // carries the host's number for the namespace (`ns_dname`), and the
+        // number Detcore shows for it is kept with the descriptor in the
+        // other process's table (`DetFd::nsfs_inode`), which this thread
+        // cannot read. Refused by name, rather than shown a number another
+        // run would not show.
+        if names_nsfs_file(raw_target) {
+            return self
+                .refuse_nsfs_descriptor_link(
+                    guest,
+                    "a readlink of another process's descriptor link to a namespace file \
+                     (nsfs), whose number Detcore keeps with the descriptor in that process's \
+                     table",
+                )
+                .await
+                .map(Some);
         }
         let Some(identity) = anonymous_proc_fd_identity(raw_target) else {
             return Ok(None);
@@ -976,6 +1058,31 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// Canonicalize a pipe/socket link belonging to another virtual process.
     /// The target descriptor is not in the caller's table, so its raw readlink
     /// bytes are the only safe identity evidence available here.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-nslinks): an nsfs descriptor link
+    // Detcore cannot name.
+    /// Refuse by name a readlink of a descriptor link to an nsfs file whose
+    /// number Detcore cannot show (`what`): the kernel's text carries the
+    /// host's number for the namespace, which another run would not show.
+    async fn refuse_nsfs_descriptor_link<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        what: &str,
+    ) -> Result<i64, Error> {
+        let reason = format!("unsupported: {what}");
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!("[dtid {}] readlink: {reason}", guest.thread_state().dettid),
+        );
+        self.refuse_unserviceable_operation_because(
+            guest,
+            reverie::syscalls::Sysno::readlink,
+            Errno::EOPNOTSUPP,
+            &reason,
+        )
+        .await
+    }
+
     async fn canonicalize_other_proc_fd_readlink<G>(
         &self,
         guest: &mut G,
@@ -1250,28 +1357,49 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
             }
 
-            let stat = self.inject_fstat(guest, fd).await?;
-            let kind = match stat.st_mode & libc::S_IFMT {
-                libc::S_IFIFO => "pipe",
-                libc::S_IFSOCK => "socket",
-                _ => return Ok(result),
-            };
-            let inode_override = guest
-                .thread_state()
-                .with_detfd(fd, |detfd| {
-                    deterministic_stdio_inode_for_resource(fd, detfd.resource())
-                })
-                .ok()
-                .flatten();
-            let inode = match inode_override {
-                Some(inode) => inode,
-                None => {
-                    determinize_inode(guest, RawInode::new(stat.st_dev, stat.st_ino))
-                        .await
-                        .0
-                }
-            };
-            format!("{kind}:[{inode}]").into_bytes()
+            // An nsfs file the guest opened by a namespace link: named as
+            // that link named it (`nsfs_descriptor_link`), never by the
+            // kernel's text, which carries the host's number.
+            if let Some(target) = nsfs_descriptor_link(guest, fd) {
+                target
+            } else {
+                let stat = self.inject_fstat(guest, fd).await?;
+                let kind = match stat.st_mode & libc::S_IFMT {
+                    libc::S_IFIFO => "pipe",
+                    libc::S_IFSOCK => "socket",
+                    // An nsfs file the guest did not open by a namespace link
+                    // (received, or opened through a bind mount): Detcore has
+                    // no number for its namespace, and the kernel's text
+                    // carries the host's.
+                    libc::S_IFREG if Some(stat.st_dev) == nsfs_device() => {
+                        return self
+                            .refuse_nsfs_descriptor_link(
+                                guest,
+                                "a readlink of the caller's descriptor link to a namespace file \
+                                 (nsfs) it did not open by a namespace link, whose namespace \
+                                 Detcore does not number",
+                            )
+                            .await;
+                    }
+                    _ => return Ok(result),
+                };
+                let inode_override = guest
+                    .thread_state()
+                    .with_detfd(fd, |detfd| {
+                        deterministic_stdio_inode_for_resource(fd, detfd.resource())
+                    })
+                    .ok()
+                    .flatten();
+                let inode = match inode_override {
+                    Some(inode) => inode,
+                    None => {
+                        determinize_inode(guest, RawInode::new(stat.st_dev, stat.st_ino))
+                            .await
+                            .0
+                    }
+                };
+                format!("{kind}:[{inode}]").into_bytes()
+            }
         } else {
             return Ok(result);
         };
@@ -2484,8 +2612,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         buffer_len: usize,
     ) -> Result<Option<i64>, Error> {
         let state = guest.thread_state();
-        if state.nested_pid_namespace
-            || state.changed_root.load(std::sync::atomic::Ordering::SeqCst)
+        if state.changed_root.load(std::sync::atomic::Ordering::SeqCst)
             || spelled.as_os_str().len() >= libc::PATH_MAX as usize
         {
             return Ok(None);
@@ -2497,6 +2624,14 @@ impl<T: RecordOrReplay> Detcore<T> {
         // namespace link always: the guest-mount model numbers mount
         // namespaces, which the record, and so `namespaces_differ`, leaves
         // out, and its nsfs file shows the same number (`namespace_link_inode`).
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-nslinks): namespace links in a
+        // nested PID namespace.
+        // Also in a nested PID namespace, whose other procfs links are left
+        // to the kernel below: `self` and `thread-self` name the caller in any
+        // procfs instance, and a numbered spelling is read through the procfs
+        // instance that holds it (`namespace_link_task`). Without this, KVM's
+        // executor answered the link with EACCES there.
         if (guest.thread_state().namespaces_differ || names_mount_namespace_link(path))
             && let Some(target) = self.namespace_link_target(guest, path).await
         {
@@ -2509,6 +2644,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .write_exact(address.cast::<u8>(), &target[..copied])
                 .map_err(|_| Errno::EFAULT)?;
             return Ok(Some(copied as i64));
+        }
+        if guest.thread_state().nested_pid_namespace {
+            return Ok(None);
         }
         let tid = guest.thread_state().dettid.as_raw();
         // Where Detcore serves the caller's own task directories (KVM, where
@@ -3127,6 +3265,41 @@ mod tests {
     }
 
     use super::*;
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-nslinks): another process's nsfs
+    // descriptor link is recognized by its text.
+    /// Another process's descriptor link names an nsfs file when its text is
+    /// `kind:[N]` for one of the eight namespace kinds (`ns_dname`); pipes,
+    /// sockets, anonymous inodes, paths and partial texts do not.
+    #[test]
+    fn an_nsfs_descriptor_link_is_known_by_its_text() {
+        for target in [
+            "mnt:[4026540014]",
+            "user:[4026531837]",
+            "pid:[1]",
+            "time:[4026531834]",
+            "cgroup:[4026531835]",
+            "ipc:[7]",
+            "net:[4026531840]",
+            "uts:[4026531838]",
+        ] {
+            assert!(names_nsfs_file(target.as_bytes()), "{target}");
+        }
+        for target in [
+            "pipe:[123]",
+            "socket:[123]",
+            "anon_inode:[eventfd]",
+            "/proc/self/ns/mnt",
+            "mnt:[]",
+            "mnt:[12",
+            "mnt:[1x]",
+            "pid_for_children:[1]",
+            "",
+        ] {
+            assert!(!names_nsfs_file(target.as_bytes()), "{target}");
+        }
+    }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(nested-containers-nslinks): one number per namespace.
