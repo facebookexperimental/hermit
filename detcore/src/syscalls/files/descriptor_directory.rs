@@ -4440,7 +4440,16 @@ impl<T: RecordOrReplay> Detcore<T> {
                 Err(fallocate_answer(args.arg1 as i32, args.arg2 as i64, args.arg3 as i64).into())
             }
             Syscall::Readahead(_) => Err(Errno::EINVAL.into()),
-            Syscall::Fstatfs(c) => self.write_procfs_statfs(guest, c.buf()).map(|()| 0),
+            // A procfs instance's directory reports the flags of the mount
+            // that shows it (`write_procfs_statfs_through`).
+            Syscall::Fstatfs(c) => match &state.directory {
+                PlaceholderDirectory::Instance(_) => {
+                    let path = Self::placeholder_path_now(guest, &state.directory);
+                    self.write_procfs_statfs_through(guest, c.buf(), Some(&path))
+                        .map(|()| 0)
+                }
+                _ => self.write_procfs_statfs(guest, c.buf()).map(|()| 0),
+            },
             Syscall::Mmap(_) => return None,
             _ => match sysno {
                 Sysno::syncfs => Ok(0),
@@ -6121,7 +6130,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             if links > LINK_LIMIT {
                 return Err(Errno::ELOOP);
             }
-            bytes = below(&directory.canonical(), &rest);
+            bytes = below(&Self::placeholder_path_now(guest, &directory), &rest);
         }
         Ok((PathBuf::from(std::ffi::OsString::from_vec(bytes)), links))
     }
@@ -6262,7 +6271,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             Ok((decided, _, _)) => PathBuf::from(std::ffi::OsString::from_vec(decided)),
             Err(errno) => return Some(Err(errno.into())),
         };
-        let target = Self::own_link_directory(guest, &decided)?.canonical();
+        let directory = Self::own_link_directory(guest, &decided)?;
+        let target = Self::placeholder_path_now(guest, &directory);
         let size = match crate::syscalls::namespace::readlink_size(buf_len) {
             Ok(size) => size,
             Err(errno) => return Some(Err(errno.into())),
@@ -6461,6 +6471,45 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .ok()
                 .map(|below| Path::new("/").join(below)),
         }
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-procfs-instance): a placeholder
+    // directory's path from the caller's root now.
+    /// The guest path of the directory placeholder `directory` stands for,
+    /// from the caller's root now, as Linux names it at each reading of its
+    /// descriptor link (`d_path`): for a directory of a procfs instance, where
+    /// a mount of the instance shows it in the guest's mount namespace now
+    /// (`procfs_inode::instance_directory_now`, in the tool's view, which
+    /// shares the guest's mount namespace, made relative to the guest's root),
+    /// so that a descriptor taken before a `pivot_root` names the directory as
+    /// the new root reaches it (crun's read-only remount of `proc/sys` after
+    /// its pivot), and the path at the open where no mount shows it any more;
+    /// for every other directory, its canonical path.
+    pub(crate) fn placeholder_path_now<G: Guest<Self>>(
+        guest: &G,
+        directory: &PlaceholderDirectory,
+    ) -> PathBuf {
+        let PlaceholderDirectory::Instance(instance) = directory else {
+            return directory.canonical();
+        };
+        // The guest's root in the tool's view (`Detcore::guest_root_in_view`).
+        let root = if !guest.thread_state().changed_root.load(Ordering::SeqCst) {
+            Some(None)
+        } else if guest.config().recordreplay_modes {
+            None
+        } else {
+            Self::root_in_tool_view(guest)
+        };
+        let now = procfs_inode::instance_directory_now(instance.device, &instance.within())
+            .and_then(|tool| match root? {
+                None => Some(tool),
+                Some(root) => tool
+                    .strip_prefix(&root)
+                    .ok()
+                    .map(|below| Path::new("/").join(below)),
+            });
+        now.unwrap_or_else(|| directory.canonical())
     }
 
     /// The facts of the procfs directory object `reached`, which a lookup

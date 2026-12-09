@@ -1485,7 +1485,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// The calling thread's root in the tool's view, outside record and
     /// replay, read as [`Self::guest_root_in_view`] reads a changed root:
     /// `/` as `Some(None)`.
-    fn root_in_tool_view<G: Guest<Self>>(guest: &G) -> Option<Option<PathBuf>> {
+    pub(crate) fn root_in_tool_view<G: Guest<Self>>(guest: &G) -> Option<Option<PathBuf>> {
         let config = guest.config();
         let root = if crate::procfs_inode::tool_can_read_guest_cwd(&config.backend) {
             let directory = Self::proc_directory_of(guest);

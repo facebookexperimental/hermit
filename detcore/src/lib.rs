@@ -7657,8 +7657,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         call: Syscall,
     ) -> Result<i64, Error> {
         // A new call serves no name below a procfs instance yet
-        // (`procfs_inode::InstanceCall`).
+        // (`procfs_inode::InstanceCall`), unless it names one's root, its
+        // system-wide names or the reader's own task there.
         guest.thread_state().procfs_instance_call.clear();
+        self.enter_instance_call_for(guest, &call);
         // Before anything this callback changes: the slice ends a lone thread
         // ran past came first (`catch_up_lone_slice_ends`).
         self.catch_up_lone_slice_ends(guest).await;

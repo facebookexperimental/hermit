@@ -125,6 +125,14 @@ fn is_task_selector(name: &OsStr) -> bool {
     matches!(name.as_bytes(), b"self" | b"thread-self")
 }
 
+/// Whether `within`, a path within a procfs instance, names a task by `self`
+/// or `thread-self`, which every procfs resolves to its reader.
+pub(crate) fn selects_the_reader(within: &Path) -> bool {
+    normal_components(within)
+        .first()
+        .is_some_and(|first| is_task_selector(first))
+}
+
 /// The pid `name` is as procfs reads a task's name (`name_to_int`,
 /// fs/proc/util.c): decimal digits, without a leading zero unless it is `0`
 /// itself, below `u32::MAX`. A number no namespace hands out (0, or one past
@@ -321,6 +329,73 @@ impl<T: RecordOrReplay> Detcore<T> {
             .filter(crate::procfs::ProcfsFile::sanitized_through_an_instance)
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-procfs-instance): a call that names
+    // a recorded procfs instance's root, system-wide names or the reader's
+    // own task is served as the run's /proc serves them.
+    /// Enter the instance-call gate (`procfs_inode::InstanceCall`) for `call`
+    /// where Detcore decides the names below recorded procfs instances
+    /// ([`Self::decides_instance_names`]) and a path operand of `call` is at or
+    /// below one's mount (`procfs_inode::below_procfs_instance`) and names no
+    /// task by its pid there: the instance's root, a system-wide name, or a
+    /// name below `self` or `thread-self`, which every procfs spells alike and
+    /// resolves to the same objects (the system-wide ones) or to the reader.
+    /// Detcore then serves the call as the run's `/proc` serves those names
+    /// (a `pivot_root` that made the instance the guest's `/proc` included).
+    /// A name below one of the instance's tasks by its pid is left to the
+    /// handlers that spell it with the task's DetTid (`handle_openat`,
+    /// [`Self::answer_instance_link`]); elsewhere it reaches the backend,
+    /// which refuses it by name.
+    pub(crate) fn enter_instance_call_for<G: Guest<Self>>(
+        &self,
+        guest: &G,
+        call: &reverie::syscalls::Syscall,
+    ) {
+        use reverie::syscalls::ReadAddr;
+        use reverie::syscalls::SyscallInfo;
+        if !crate::procfs_inode::procfs_instances_noted() || !Self::decides_instance_names(guest) {
+            return;
+        }
+        let (sysno, args) = call.into_parts();
+        let Some(super::procfs_levels::Lookups::Paths(operands)) =
+            super::procfs_levels::looked_up(sysno)
+        else {
+            return;
+        };
+        let values = [
+            args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, args.arg5,
+        ];
+        let serves = operands.iter().any(|(dirfd, path)| {
+            let Some(spelling) =
+                reverie::syscalls::PathPtr::from_ptr(values[*path] as *const libc::c_char)
+                    .and_then(|address| address.read(&guest.memory()).ok())
+            else {
+                return false;
+            };
+            if spelling.as_os_str().is_empty() {
+                return false;
+            }
+            let dirfd = dirfd.map_or(libc::AT_FDCWD, |position| values[position] as i32);
+            let Some(observed) = Self::observed_path(guest, dirfd, &spelling)
+                .ok()
+                .filter(|observed| observed.is_absolute())
+            else {
+                return false;
+            };
+            let Some(tool) = self.instance_path_in_tool_view(guest, &observed) else {
+                return false;
+            };
+            crate::procfs_inode::below_procfs_instance(&tool).is_some_and(|(_, within)| {
+                normal_components(&within)
+                    .first()
+                    .is_none_or(|first| is_task_selector(first) || procfs_pid(first).is_none())
+            })
+        });
+        if serves {
+            Self::enter_instance_call(guest);
+        }
+    }
+
     /// Mark the calling thread's current call as one that serves a name below
     /// a recorded procfs instance as the run's `/proc` serves it
     /// (`procfs_inode::InstanceCall`, `Detcore::proc_is_run_procfs`).
@@ -391,6 +466,15 @@ impl<T: RecordOrReplay> Detcore<T> {
                     .await,
             );
         };
+        // The caller's own descriptor link by `self` or `thread-self`
+        // (`self/fd/N`) names the same descriptor through every procfs: it is
+        // answered as the run's `/proc` answers it, for this call.
+        if selects_the_reader(&spelling.within)
+            && crate::syscalls::namespace::own_descriptor_link(&local, Some((pid, tid))).is_some()
+        {
+            Self::enter_instance_call(guest);
+            return None;
+        }
         let decided_link =
             crate::syscalls::namespace::decided_procfs_link(local.as_os_str().as_bytes(), pid, tid);
         let size = match crate::syscalls::namespace::readlink_size(buffer_len) {

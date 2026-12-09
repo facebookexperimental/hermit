@@ -263,6 +263,17 @@ pub struct InstancePath(u32);
 /// The paths [`InstancePath`]s name, by index.
 static INSTANCE_PATHS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
+impl InstancePlaceholder {
+    /// The directory's path within its instance: `/` for the root, the
+    /// system-wide directory's (`/sys`) below it.
+    pub(crate) fn within(&self) -> PathBuf {
+        match &self.system {
+            None => PathBuf::from("/"),
+            Some(system) => system.within(),
+        }
+    }
+}
+
 impl InstancePath {
     /// The interned name of `path`, an absolute guest path.
     pub(crate) fn intern(path: &Path) -> Self {

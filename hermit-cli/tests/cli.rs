@@ -18084,6 +18084,82 @@ fn run_ptrace_a_procfs_instance_serves_through_a_pivot() {
     run_procfs_instance_through_a_pivot("--backend=ptrace");
 }
 
+/// crun's read-only path for `/proc/sys` below its container's procfs (crun
+/// 1.29.1 `do_masked_or_readonly_path` with `keep_flags`, and the remount it
+/// defers past its `pivot_root`): an `O_PATH` handle on `ROOTFS/proc/sys`,
+/// `fstatfs` of it reopened through `/proc/self/fd/N` for the mount's flags,
+/// a bind of it onto itself through its descriptor link, a new handle, the
+/// pivot and a lazy unmount of the old root, then a read-only remount through
+/// the handle taken before the pivot, whose link now names `/proc/sys`.
+/// Detcore serves the instance's directories on placeholders, so a mount
+/// operand spelled as a descriptor link to one is that directory: identified,
+/// and the call performed, at the path where a mount of the instance shows it
+/// now (`Detcore::placeholder_operands`, `Detcore::placeholder_path_now`).
+/// Before, on KVM the model saw the placeholder's own object and refused the
+/// bind by name ("a bind whose source is on a mount the guest is not shown",
+/// podman run's stop after step (b)). Linux's lines on each backend, at L2.
+fn run_read_only_bind_below_a_procfs_instance(backend: &str) {
+    let _guard = hermit_run_guard();
+    let script = r#"
+        mkdir -p /tmp/cp/proc /tmp/cp/old
+        unshare -m -p -f /usr/bin/python3 -c '
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REMOUNT, MS_BIND, MS_REC, MS_PRIVATE = 1, 2, 4, 8, 32, 4096, 1 << 14, 1 << 18
+def answer(r):
+    return 0 if r == 0 else os.strerror(ctypes.get_errno())
+class StatFs(ctypes.Structure):
+    _fields_ = [("f_type", ctypes.c_long), ("f_bsize", ctypes.c_long), ("blocks", ctypes.c_ulong * 5), ("f_fsid", ctypes.c_int * 2), ("f_namelen", ctypes.c_long), ("f_frsize", ctypes.c_long), ("f_flags", ctypes.c_long), ("spare", ctypes.c_long * 4)]
+print("private /:", answer(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None)))
+print("bind rootfs:", answer(libc.mount(b"/tmp/cp", b"/tmp/cp", None, MS_BIND | MS_REC, None)))
+root = os.open("/tmp/cp", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+covered = os.open("proc", os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root)
+print("mount proc:", answer(libc.mount(b"proc", b"/proc/self/fd/%d" % covered, b"proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, None)))
+os.close(covered)
+sys = os.open("proc/sys", os.O_PATH | os.O_CLOEXEC, dir_fd=root)
+print("sys link:", os.readlink("/proc/self/fd/%d" % sys))
+proc = os.open("/proc", os.O_DIRECTORY | os.O_CLOEXEC)
+again = os.open("self/fd/%d" % sys, os.O_PATH | os.O_CLOEXEC, dir_fd=proc)
+s = StatFs()
+print("fstatfs:", libc.fstatfs(again, ctypes.byref(s)), hex(s.f_type), "nosuid", bool(s.f_flags & 2), "nodev", bool(s.f_flags & 4), "noexec", bool(s.f_flags & 8), "ro", bool(s.f_flags & 1))
+link = b"/proc/self/fd/%d" % sys
+print("bind:", answer(libc.mount(link, link, None, MS_BIND | MS_REC, None)))
+target = os.open("proc/sys", os.O_PATH | os.O_CLOEXEC, dir_fd=root)
+os.chdir("/tmp/cp")
+print("pivot:", answer(libc.syscall(155, b".", b"old")))
+print("umount old:", answer(libc.umount2(b"old", 2)))
+os.chdir("/")
+print("target link after pivot:", os.readlink("/proc/self/fd/%d" % target))
+flags = MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC
+print("remount ro:", answer(libc.mount(None, b"/proc/self/fd/%d" % target, None, flags, None)))
+print("sys read-only:", bool(os.statvfs("/proc/sys").f_flag & 1))
+print("proc read-only:", bool(os.statvfs("/proc").f_flag & 1))
+'
+        echo "rc=$?"
+    "#;
+    assert_eq!(
+        run_l2_shell_script(backend, script),
+        "private /: 0\nbind rootfs: 0\nmount proc: 0\nsys link: /tmp/cp/proc/sys\n\
+         fstatfs: 0 0x9fa0 nosuid True nodev True noexec True ro False\nbind: 0\npivot: 0\n\
+         umount old: 0\ntarget link after pivot: /proc/sys\nremount ro: 0\n\
+         sys read-only: True\nproc read-only: False\nrc=0\n",
+        "{backend}"
+    );
+}
+
+#[test]
+fn run_kvm_a_read_only_bind_below_a_procfs_instance_survives_a_pivot() {
+    if kvm_unavailable("run_kvm_a_read_only_bind_below_a_procfs_instance_survives_a_pivot") {
+        return;
+    }
+    run_read_only_bind_below_a_procfs_instance("--backend=kvm");
+}
+
+#[test]
+fn run_ptrace_a_read_only_bind_below_a_procfs_instance_survives_a_pivot() {
+    run_read_only_bind_below_a_procfs_instance("--backend=ptrace");
+}
+
 /// A bind of a procfs instance the guest mounted (`mount -t proc proc DIR`,
 /// then `mount --bind DIR DIR2`) on KVM is refused by name: the mount model
 /// identifies an operand on the run's own procfs only, and the new instance

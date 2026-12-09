@@ -6357,10 +6357,12 @@ impl<T: RecordOrReplay> Detcore<T> {
 
     /// [`Self::write_procfs_statfs`] for the absolute guest path `reached`,
     /// where it names one: a path through a bind of the run's procfs that
-    /// the guest made (`procfs_inode::respelled_below_procfs_bind`) gets the
-    /// flags of the mount it reaches (`f_flags`: a read-only bind's
-    /// `ST_RDONLY`, `ST_NOSUID`, ...), as Linux's `statfs` reports the mount
-    /// a path reaches, with procfs's statistics.
+    /// the guest made (`procfs_inode::respelled_below_procfs_bind`), and a
+    /// path below a procfs instance a task in a nested PID namespace mounted
+    /// (`procfs_inode::below_procfs_instance`, where Detcore decides those
+    /// names), gets the flags of the mount it reaches (`f_flags`: a read-only
+    /// bind's `ST_RDONLY`, the instance mount's `ST_NOSUID`, ...), as Linux's
+    /// `statfs` reports the mount a path reaches, with procfs's statistics.
     pub(super) fn write_procfs_statfs_through<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -6368,9 +6370,25 @@ impl<T: RecordOrReplay> Detcore<T> {
         reached: Option<&Path>,
     ) -> Result<(), Error> {
         let (statfs, _) = GuestProcfs::statfs()?;
+        // A path below an instance, through the caller's descriptor links to
+        // placeholders, in the tool's view (which shares the guest's mount
+        // namespace).
+        let instance_path = reached
+            .filter(|_| Self::decides_instance_names(guest))
+            .and_then(|path| {
+                let decided = Self::decided_path(guest, path)
+                    .map_or(path.to_path_buf(), |(decided, _)| decided);
+                let tool = match self.guest_root_in_view(guest)? {
+                    None => decided,
+                    Some(root) => root.join(decided.strip_prefix("/").unwrap_or(&decided)),
+                };
+                crate::procfs_inode::below_procfs_instance(&tool).map(|_| tool)
+            });
         let statfs = match reached
             .filter(|path| Self::procfs_bind_spelling(guest, path).is_some())
-            .and_then(procfs_mount_flags_at)
+            .map(Path::to_path_buf)
+            .or(instance_path)
+            .and_then(|path| procfs_mount_flags_at(&path))
         {
             Some(flags) => GuestProcfs::with_flags(statfs, flags),
             None => statfs,
