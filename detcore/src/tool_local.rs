@@ -2399,6 +2399,13 @@ impl FileMetadata {
             .map(|(_, detfd)| detfd.clone())
     }
 
+    /// Descriptor `fd` of this table, if Detcore's model holds it: a copy
+    /// that shares its open file description (`kcmp`, `pidfd_getfd` of
+    /// another task's descriptor).
+    pub(crate) fn modeled_descriptor(&self, fd: RawFd) -> Option<DetFd> {
+        self.file_handles.get(&fd).cloned()
+    }
+
     /// get detfd from rawfd, rawfd must be added or dup-ed first.
     fn with_detfd<F, U>(&mut self, fd: RawFd, mut f: F) -> Result<U, Errno>
     where
@@ -6277,6 +6284,11 @@ pub(crate) struct LiveTasks {
     /// have run unnamed, so from then on which tasks are live is unknown,
     /// and no task is taken to be alone.
     unannounced_clone: bool,
+    /// Each task's descriptor table, by thread ID, as its thread state last
+    /// set it (`ThreadState::register_file_table`), for a call that names
+    /// another task's descriptor (`kcmp(KCMP_FILE)`, `pidfd_getfd`). Weak: a
+    /// table lives as long as a task holds it.
+    tables: BTreeMap<DetTid, std::sync::Weak<Mutex<FileMetadata>>>,
 }
 
 impl LiveTasks {
@@ -6312,6 +6324,21 @@ impl LiveTasks {
             return None;
         }
         self.tasks.get(&tid).copied()
+    }
+
+    /// Record `table` as task `tid`'s descriptor table.
+    pub(crate) fn register_table(&mut self, tid: DetTid, table: &Arc<Mutex<FileMetadata>>) {
+        self.tables.insert(tid, Arc::downgrade(table));
+    }
+
+    /// Task `tid`'s descriptor table, while the task is live and its thread
+    /// state has recorded it; `None` otherwise, and where which tasks are
+    /// live is unknown.
+    pub(crate) fn table_of(&self, tid: DetTid) -> Option<Arc<Mutex<FileMetadata>>> {
+        if self.unknown || !self.tasks.contains_key(&tid) {
+            return None;
+        }
+        self.tables.get(&tid)?.upgrade()
     }
 
     /// Whether process `pid` is gone: the record holds none of its tasks,
@@ -6361,10 +6388,12 @@ impl LiveTasks {
     /// A wait reaped process `pid`: none of its tasks is left.
     pub(crate) fn reaped(&mut self, pid: DetPid) {
         let exited = &mut self.exited;
+        let tables = &mut self.tables;
         self.tasks.retain(|tid, process| {
             let kept = *process != pid;
             if !kept {
                 exited.remove(tid);
+                tables.remove(tid);
             }
             kept
         });
@@ -6393,6 +6422,7 @@ impl LiveTasks {
             return false;
         }
         self.tasks.remove(&tid);
+        self.tables.remove(&tid);
         self.unreported.insert(tid, pid);
         true
     }
@@ -6487,6 +6517,45 @@ impl LiveTasks {
 #[cfg(test)]
 mod live_tasks_tests {
     use super::*;
+
+    /// A task's descriptor table is found while the task is live and its
+    /// thread state recorded it: not for a task the record does not hold,
+    /// after a wait reaps its process, once no task holds the table, or
+    /// where which tasks are live is unknown.
+    #[test]
+    fn a_tasks_table_is_found_while_it_lives() {
+        let one = DetTid::from_raw(1);
+        let two = DetTid::from_raw(2);
+        let record = LiveTasks::of_first_task(one, one);
+        let table = Arc::new(Mutex::new(FileMetadata::new(one)));
+        let mut tasks = record.lock().unwrap();
+        tasks.register_table(one, &table);
+        assert!(
+            tasks
+                .table_of(one)
+                .is_some_and(|found| Arc::ptr_eq(&found, &table))
+        );
+        // Registered, but not yet live: its clone has not returned.
+        let other = Arc::new(Mutex::new(FileMetadata::new(two)));
+        tasks.register_table(two, &other);
+        assert!(tasks.table_of(two).is_none());
+        tasks.begin_clone(one);
+        tasks.end_clone(one, Some((two, DetPid::from_raw(2))));
+        assert!(
+            tasks
+                .table_of(two)
+                .is_some_and(|found| Arc::ptr_eq(&found, &other))
+        );
+        tasks.reaped(DetPid::from_raw(2));
+        assert!(tasks.table_of(two).is_none());
+        drop(table);
+        assert!(tasks.table_of(one).is_none());
+        drop(tasks);
+        let unknown = LiveTasks::unknown();
+        let table = Arc::new(Mutex::new(FileMetadata::new(one)));
+        unknown.lock().unwrap().register_table(one, &table);
+        assert!(unknown.lock().unwrap().table_of(one).is_none());
+    }
 
     /// A task counts among the run's tasks from the entry of the clone that
     /// makes it, before it exists, until a wait reaps its process: an exited
@@ -8416,7 +8485,7 @@ impl<T> ThreadState<T> {
             metadata
         };
         let process_files = Some(file_metadata.files_id);
-        ThreadState {
+        let state = ThreadState {
             dettid: pid,
             detpid: None, // Initialized later.
             thread_start_entered: false,
@@ -8562,7 +8631,9 @@ impl<T> ThreadState<T> {
             slice_boundary: None,
             callback_history: Default::default(),
             schedule_replay_over: false,
-        }
+        };
+        state.register_file_table();
+        state
     }
 
     /// Select the current image before its first registration, only from the
@@ -9212,6 +9283,17 @@ impl<T> ThreadState<T> {
     /// (`FileMetadata::unaccounted_receipts`).
     pub(crate) fn note_unaccounted_receipt(&self) {
         self.metadata().unaccounted_receipts = true;
+    }
+
+    /// Record this thread's descriptor table as its task's in the run's
+    /// record of live tasks (`LiveTasks::table_of`). Called wherever a thread
+    /// state gets its table: at its creation and whenever the table is
+    /// replaced (an exec, `unshare(CLONE_FILES)`).
+    pub(crate) fn register_file_table(&self) {
+        self.live_tasks
+            .lock()
+            .expect("live tasks mutex poisoned")
+            .register_table(self.dettid, &self.file_metadata);
     }
 
     /// Identity of this thread's descriptor table.

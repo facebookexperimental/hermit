@@ -31747,6 +31747,67 @@ fn pidfd_getfd_of_another_process_duplicates_its_descriptor_as_on_linux() {
     );
 }
 
+static KCMP_FILE_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// What `tests/c/kcmp_file.c` prints on Linux.
+const KCMP_FILE_LINES: &str = "dup: 0\ninherited: 0\npidfd_getfd: 0\nseparate: consistent\n\
+                               three: consistent\nEBADF\nESRCH\ndone\n";
+
+/// `kcmp(pid1, pid2, KCMP_FILE, fd1, fd2)` answers as on Linux, natively
+/// and at L2 on ptrace: 0 for a descriptor and its dup, for a parent's
+/// descriptor and its child's inherited copy, and for a child's descriptor
+/// and the parent's copy of it through `pidfd_getfd` (as LTP pidfd_getfd01
+/// asks); for separate descriptions an order that is the same each way round
+/// and over three descriptions in two tables; EBADF and ESRCH as Linux. The
+/// kernel decides the errors and the equality in the caller's turn, and
+/// Detcore's descriptor model the order, whose bits on Linux are a boot-time
+/// cookie's (`syscalls::kcmp`). Before, every kcmp failed with EPERM. A
+/// caller in a nested PID namespace that compares two descriptions is
+/// refused by name, its pids being its namespace's, not Detcore's.
+#[test]
+fn kcmp_file_answers_as_linux() {
+    let guest = KCMP_FILE_GUEST.get_or_init(|| compile_c_guest("kcmp_file"));
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = directory.path().to_str().expect("directory path is UTF-8");
+    let native = Command::new(guest)
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the kcmp guest natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), KCMP_FILE_LINES, "native");
+    assert_eq!(
+        guest_transcript_at_l2("ptrace", guest, &[path]),
+        KCMP_FILE_LINES,
+        "ptrace"
+    );
+    let args = [
+        "run",
+        "--strict",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--base-env=minimal",
+        "--",
+        guest.to_str().expect("guest path is UTF-8"),
+        path,
+        "nested",
+    ];
+    let output = hermit(&args);
+    let stderr = stderr(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "nested: {stderr}"
+    );
+    assert!(
+        stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal")
+            && stderr.contains(
+                "KCMP_FILE, fd 4, fd 5): the two are separate descriptions, and the caller's PID \
+                 namespace is nested, whose pids are not Detcore's, so Detcore cannot order them"
+            ),
+        "nested: {stderr}"
+    );
+}
+
 static SIGNALFD_RECEIVED_FLAGS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 
 fn signalfd_received_flags_guest() -> &'static Path {

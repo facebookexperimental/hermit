@@ -5523,6 +5523,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             let thread_state = guest.thread_state_mut();
             thread_state.file_metadata = Arc::new(Mutex::new(new_metadata));
+            thread_state.register_file_table();
             thread_state.adopt_process_files();
             thread_state.memory_metadata = Arc::new(Mutex::new(MemoryMetadata::new()));
             thread_state.mm_id = old_mm_id.for_exec(detpid);
@@ -5541,6 +5542,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             let thread_state = guest.thread_state_mut();
             thread_state.file_metadata = old_metadata;
+            thread_state.register_file_table();
             thread_state.process_files = old_process_files;
             thread_state.memory_metadata = old_memory_metadata;
             thread_state.mm_id = old_mm_id;

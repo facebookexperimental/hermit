@@ -89,6 +89,7 @@ pub(crate) use signal::take_pending_signal;
 pub(crate) use signal::virtual_sigalrm_blocked;
 /// Rename cookies in inotify events, renumbered by first observation.
 pub(crate) mod inotify;
+pub(crate) mod kcmp;
 pub(crate) mod socket_timestamp_ioctl;
 pub(crate) mod sysinfo;
 mod threads;
