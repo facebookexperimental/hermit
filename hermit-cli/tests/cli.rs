@@ -18231,9 +18231,13 @@ fn run_namespace_link_stat(backend: &str) -> String {
 /// container's mount and IPC namespaces and in a new mount namespace, and the
 /// descriptor keeps the namespace it was opened on after its holder enters
 /// another, as Linux's file holds its namespace (`stat -` reads its standard
-/// input). Ptrace only: on KVM the Linux provider answers an open of a
-/// namespace link with ELOOP (reverie-linuxemu presents a link's file to stat
-/// alone, `proc_ns`), so there is no descriptor to ask. At L2.
+/// input). The descriptor's own link (`/proc/self/fd/3`, Linux's `ns_dname`:
+/// `kind:[N]`), a stat through that link, and its fdinfo `ino:` show the same
+/// number; the kernel's link text, which carries the host's number, differed
+/// between the two runs of one `--verify`. Ptrace only: on KVM the Linux
+/// provider answers an open of a namespace link with ELOOP (reverie-linuxemu
+/// presents a link's file to stat alone, `proc_ns`), so there is no
+/// descriptor to ask. At L2.
 #[test]
 fn run_ptrace_an_nsfs_descriptor_stats_as_its_link_shows() {
     let _guard = hermit_run_guard();
@@ -18246,10 +18250,59 @@ fn run_ptrace_an_nsfs_descriptor_stats_as_its_link_shows() {
             '[ "$(stat -L -c %i - < /proc/self/ns/mnt)" = "$(readlink /proc/self/ns/mnt | tr -dc 0-9)" ] && echo "new-mnt same" || echo "new-mnt differs"'
         exec 3< /proc/self/ns/mnt
         same "$(link mnt)" "$(unshare --mount --propagation unchanged stat -L -c %i - <&3)" kept
+        same "$(readlink /proc/self/ns/mnt)" "$(readlink /proc/self/fd/3)" fd-link
+        same "$(readlink /proc/self/ns/mnt)" "$(unshare --mount --propagation unchanged readlink /proc/self/fd/3)" kept-fd-link
+        same "$(link mnt)" "$(stat -L -c %i /proc/self/fd/3)" fd-path
+        same "$(link mnt)" "$(stat -L -c %i /dev/fd/3)" dev-fd-path
+        same "$(link mnt)" "$(grep '^ino:' /proc/self/fdinfo/3 | tr -dc 0-9)" fdinfo
+        exec 4< /proc/self/ns/pid_for_children
+        same "$(readlink /proc/self/ns/pid_for_children)" "$(readlink /proc/self/fd/4)" pid-for-children-fd-link
     "#;
     assert_eq!(
         run_l2_shell_script("--backend=ptrace", script),
-        "mnt same\nipc same\nnew-mnt same\nkept same\n"
+        "mnt same\nipc same\nnew-mnt same\nkept same\nfd-link same\nkept-fd-link same\n\
+         fd-path same\ndev-fd-path same\nfdinfo same\npid-for-children-fd-link same\n"
+    );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-nslinks): another process's nsfs
+// descriptor link.
+/// A readlink of another process's descriptor link to an nsfs file is refused
+/// by name: the kernel's text carries the host's number for the namespace,
+/// and the number Detcore shows for it is kept with the descriptor in that
+/// process's table, which the reader's thread cannot read. Without the
+/// refusal the host's number reached the guest and differed between runs.
+/// Ptrace (KVM cannot open the file, see above).
+#[test]
+fn run_ptrace_another_processs_nsfs_descriptor_link_is_refused_by_name() {
+    let _guard = hermit_run_guard();
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--",
+        "/bin/sh",
+        "-c",
+        "sleep 30 3< /proc/self/ns/mnt & while [ ! -h /proc/$!/fd/3 ]; do :; done; \
+         readlink /proc/$!/fd/3; kill $!",
+    ];
+    let output = hermit(&args);
+    let stderr = stderr(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "the readlink must end the run on a refusal\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("another process's descriptor link to a namespace file (nsfs)"),
+        "the refusal must name the link\nstderr:\n{stderr}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("mnt:["),
+        "no host number may reach the guest"
     );
 }
 

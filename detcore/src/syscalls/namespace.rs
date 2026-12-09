@@ -901,6 +901,51 @@ fn deterministic_stdio_inode_for_raw(
     deterministic_stdio_inode(fd as i32)
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-nslinks): an nsfs descriptor's link.
+/// The text of the caller's descriptor link to `fd` (`/proc/self/fd/N`) when
+/// `fd` is an nsfs file the guest opened by a namespace link: `kind:[N]`, as
+/// Linux names the file (`ns_dname`, fs/nsfs.c: the kind of its namespace,
+/// `pid` for a `pid_for_children` file and `time` for a `time_for_children`
+/// one, and the namespace's inode number), with the number its link showed at
+/// the open (`files::nsfs_descriptor_inode`), never the host's, which the
+/// kernel's own text carries. `None` for any other descriptor.
+fn nsfs_descriptor_link<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+    guest: &G,
+    fd: i32,
+) -> Option<Vec<u8>> {
+    use crate::scheduler::other_namespaces::NsfsTarget;
+    let target = guest
+        .thread_state()
+        .with_detfd(fd, |detfd| detfd.nsfs_target())
+        .ok()
+        .flatten()?;
+    let inode = super::files::nsfs_descriptor_inode(guest, fd)?;
+    let kind = match target {
+        NsfsTarget::Recorded(kind, _) => kind.link_name(),
+        NsfsTarget::Mount => "mnt",
+        NsfsTarget::Time => "time",
+    };
+    Some(format!("{kind}:[{inode}]").into_bytes())
+}
+
+/// Whether a descriptor link's text (another process's, read from the
+/// kernel) names an nsfs file: `kind:[N]` for one of the namespace kinds
+/// (`ns_dname`), whose `N` is the host's number.
+fn names_nsfs_file(target: &[u8]) -> bool {
+    const KINDS: [&[u8]; 8] = [
+        b"cgroup", b"ipc", b"mnt", b"net", b"pid", b"time", b"user", b"uts",
+    ];
+    let Some(at) = target.windows(2).position(|pair| pair == b":[") else {
+        return false;
+    };
+    let (kind, rest) = (&target[..at], &target[at + 2..]);
+    KINDS.contains(&kind)
+        && rest
+            .strip_suffix(b"]")
+            .is_some_and(|digits| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
+}
+
 fn canonical_anonymous_proc_fd_target(
     identity: &AnonymousProcFdIdentity,
     inode: DetInode,
@@ -937,6 +982,33 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .write_exact(buffer.cast(), &link[..written])?;
             restore_link_tail(guest, buffer, written, raw_target.len(), saved)?;
             return Ok(Some(written as i64));
+        }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-nslinks): another process's
+        // nsfs descriptor link.
+        // Another process's descriptor on an nsfs file: the kernel's text
+        // carries the host's number for the namespace (`ns_dname`), and the
+        // number Detcore shows for it is kept with the descriptor in the
+        // other process's table (`DetFd::nsfs_inode`), which this thread
+        // cannot read. Refused by name, rather than shown a number another
+        // run would not show.
+        if names_nsfs_file(raw_target) {
+            let reason = "unsupported: a readlink of another process's descriptor link to a \
+                          namespace file (nsfs), whose number Detcore keeps with the descriptor \
+                          in that process's table";
+            crate::syscalls::helpers::report_refusal_reason(
+                self.cfg.panic_on_unsupported_syscalls,
+                &format!("[dtid {}] readlink: {reason}", guest.thread_state().dettid),
+            );
+            return self
+                .refuse_unserviceable_operation_because(
+                    guest,
+                    reverie::syscalls::Sysno::readlink,
+                    Errno::EOPNOTSUPP,
+                    reason,
+                )
+                .await
+                .map(Some);
         }
         let Some(identity) = anonymous_proc_fd_identity(raw_target) else {
             return Ok(None);
@@ -1250,28 +1322,35 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
             }
 
-            let stat = self.inject_fstat(guest, fd).await?;
-            let kind = match stat.st_mode & libc::S_IFMT {
-                libc::S_IFIFO => "pipe",
-                libc::S_IFSOCK => "socket",
-                _ => return Ok(result),
-            };
-            let inode_override = guest
-                .thread_state()
-                .with_detfd(fd, |detfd| {
-                    deterministic_stdio_inode_for_resource(fd, detfd.resource())
-                })
-                .ok()
-                .flatten();
-            let inode = match inode_override {
-                Some(inode) => inode,
-                None => {
-                    determinize_inode(guest, RawInode::new(stat.st_dev, stat.st_ino))
-                        .await
-                        .0
-                }
-            };
-            format!("{kind}:[{inode}]").into_bytes()
+            // An nsfs file the guest opened by a namespace link: named as
+            // that link named it (`nsfs_descriptor_link`), never by the
+            // kernel's text, which carries the host's number.
+            if let Some(target) = nsfs_descriptor_link(guest, fd) {
+                target
+            } else {
+                let stat = self.inject_fstat(guest, fd).await?;
+                let kind = match stat.st_mode & libc::S_IFMT {
+                    libc::S_IFIFO => "pipe",
+                    libc::S_IFSOCK => "socket",
+                    _ => return Ok(result),
+                };
+                let inode_override = guest
+                    .thread_state()
+                    .with_detfd(fd, |detfd| {
+                        deterministic_stdio_inode_for_resource(fd, detfd.resource())
+                    })
+                    .ok()
+                    .flatten();
+                let inode = match inode_override {
+                    Some(inode) => inode,
+                    None => {
+                        determinize_inode(guest, RawInode::new(stat.st_dev, stat.st_ino))
+                            .await
+                            .0
+                    }
+                };
+                format!("{kind}:[{inode}]").into_bytes()
+            }
         } else {
             return Ok(result);
         };
@@ -3127,6 +3206,41 @@ mod tests {
     }
 
     use super::*;
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-nslinks): another process's nsfs
+    // descriptor link is recognized by its text.
+    /// Another process's descriptor link names an nsfs file when its text is
+    /// `kind:[N]` for one of the eight namespace kinds (`ns_dname`); pipes,
+    /// sockets, anonymous inodes, paths and partial texts do not.
+    #[test]
+    fn an_nsfs_descriptor_link_is_known_by_its_text() {
+        for target in [
+            "mnt:[4026540014]",
+            "user:[4026531837]",
+            "pid:[1]",
+            "time:[4026531834]",
+            "cgroup:[4026531835]",
+            "ipc:[7]",
+            "net:[4026531840]",
+            "uts:[4026531838]",
+        ] {
+            assert!(names_nsfs_file(target.as_bytes()), "{target}");
+        }
+        for target in [
+            "pipe:[123]",
+            "socket:[123]",
+            "anon_inode:[eventfd]",
+            "/proc/self/ns/mnt",
+            "mnt:[]",
+            "mnt:[12",
+            "mnt:[1x]",
+            "pid_for_children:[1]",
+            "",
+        ] {
+            assert!(!names_nsfs_file(target.as_bytes()), "{target}");
+        }
+    }
 
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(nested-containers-nslinks): one number per namespace.
