@@ -791,3 +791,59 @@ fn a_copy_chosen_for_a_sibling_that_is_not_waiting_here_leaves_the_waiter_asleep
         ]
     );
 }
+
+/// An outside-fed producer's signal is host-timed for its owner's process
+/// alone (`record_outside_fed_owner`; delta-2 seat cl, F6): `send_sigio`
+/// signals the owner the descriptor names, so another process keeps its gated
+/// waits for that signal and no refusal names a copy it gets. An owner the
+/// thread tree does not hold, and one a caller in a PID namespace below the
+/// container's names by a number Detcore does not map, record for every
+/// process, conservatively.
+#[test]
+fn an_outside_fed_producer_is_host_timed_for_its_owner_alone() {
+    let io = bit(libc::SIGIO);
+    let owner = DetTid::from_raw(40);
+    let other = DetTid::from_raw(50);
+    let fresh = || {
+        let mut scheduler = Scheduler::new(&Config {
+            sequentialize_threads: true,
+            ..Config::default()
+        });
+        scheduler.thread_tree.add_child(owner, owner, true);
+        scheduler.thread_tree.add_child(owner, other, true);
+        scheduler
+    };
+
+    let mut scheduler = fresh();
+    assert_eq!(
+        scheduler.record_outside_fed_owner(owner, owner, io) & io,
+        io
+    );
+    assert_eq!(scheduler.host_timed_signals(owner) & io, io);
+    assert_eq!(scheduler.outside_fed_signals_of(owner) & io, io);
+    assert_eq!(scheduler.host_timed_signals(other) & io, 0);
+    assert_eq!(scheduler.outside_fed_signals_of(other) & io, 0);
+
+    // The owner is the other process: only it holds the signal.
+    let mut scheduler = fresh();
+    assert_eq!(scheduler.record_outside_fed_owner(owner, other, io) & io, 0);
+    assert_eq!(scheduler.host_timed_signals(other) & io, io);
+    assert_eq!(scheduler.outside_fed_signals_of(other) & io, io);
+    assert_eq!(scheduler.outside_fed_signals_of(owner) & io, 0);
+
+    // An owner the thread tree does not hold records for everyone.
+    let mut scheduler = fresh();
+    scheduler.record_outside_fed_owner(owner, DetTid::from_raw(999), io);
+    assert_eq!(scheduler.host_timed_signals(owner) & io, io);
+    assert_eq!(scheduler.outside_fed_signals_of(owner) & io, io);
+    assert_eq!(scheduler.outside_fed_signals_of(other) & io, io);
+
+    // A caller below the container's PID namespace records for everyone.
+    let mut scheduler = fresh();
+    scheduler
+        .thread_tree
+        .enter_new_pid_namespace(DetPid::from_raw(40));
+    scheduler.record_outside_fed_owner(owner, owner, io);
+    assert_eq!(scheduler.host_timed_signals(other) & io, io);
+    assert_eq!(scheduler.outside_fed_signals_of(other) & io, io);
+}

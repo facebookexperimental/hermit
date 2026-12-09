@@ -664,6 +664,13 @@ mod tests {
         // on its own base, renumbered at merge). A build at 91 and this one
         // refuse each other. after(91); digest computed at this head.
         (92, "ae15e67d4b5b2ae7", "5281b09240644c36"),
+        // 93: `RecordOutsideFedOwner` and `OutsideFedSignalsOf`, the record and
+        // the query of an outside-fed producer's signals for the one process
+        // its owner names, and `OutsideFedSignals` dropped (TRI, delta-2 seat
+        // cl, F6 and F7; 92 on its own base, renumbered to 93 at its merge onto
+        // KVM-P's 92). A build at 92 and this one refuse each other. after(92);
+        // digest computed at the merge head.
+        (93, "6eb4011d1d8f7b15", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

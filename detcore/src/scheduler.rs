@@ -411,7 +411,7 @@ pub enum HostTimedSignalScope {
     Container,
     /// As `Container`, from a descriptor the outside feeds: its signal comes
     /// when outside data arrives, so when the kernel sends one, the run ends
-    /// by name (`Scheduler::outside_fed_signals`). Appended last, so that
+    /// by name (`Scheduler::outside_fed_signals_of`). Appended last, so that
     /// adding it left the earlier variants' encoded tags unchanged.
     OutsideFed,
 }
@@ -1922,6 +1922,10 @@ pub struct Scheduler {
     /// outside the guest, at a moment host timing decides. Never cleared, as
     /// `host_timed_signals` is not (milestone seat A, item D1).
     outside_fed_signals: u64,
+    /// The signals a host-timed source on a descriptor the outside feeds can
+    /// post to one guest process, the owner the descriptor names
+    /// (`record_outside_fed_owner`), by that process.
+    outside_fed_signals_by_process: BTreeMap<DetPid, u64>,
 
     /// Kernel signal states that tests install for parked futex waiters, in
     /// place of reading `/proc`.
@@ -6709,6 +6713,7 @@ impl Scheduler {
             host_timed_signals: Default::default(),
             host_timed_signals_everywhere: startup_host_timed_signals(cfg),
             outside_fed_signals: 0,
+            outside_fed_signals_by_process: BTreeMap::new(),
             #[cfg(test)]
             test_kernel_signal_states: Default::default(),
             #[cfg(test)]
@@ -17821,12 +17826,60 @@ impl Scheduler {
             || self.terminal_virtual_timeout.is_some()
     }
 
+    /// Records that `caller` armed a descriptor the outside feeds to send
+    /// `signals` to the guest thread or process `owner` names: an
+    /// `F_OWNER_TID` thread, or an `F_OWNER_PID` or positive `F_SETOWN`
+    /// process (`send_sigio` signals that thread or process alone, fs/fcntl.c,
+    /// at v6.12). They are host-timed for that process only
+    /// (`host_timed_signals`), and a kernel-sent copy of one to it ends the
+    /// run by name (`outside_fed_signals_of`), while every other process keeps
+    /// its own uses of those signals (delta-2 seat cl, F6). An owner Detcore
+    /// cannot resolve to a guest process records for the whole container
+    /// instead (`HostTimedSignalScope::OutsideFed`), conservatively: one a
+    /// caller in a PID namespace below the container's names by a number
+    /// Detcore does not map, and one the thread tree does not hold (no guest
+    /// task holds it, so none would be signalled, but a task whose creation
+    /// the tree has not yet seen must not escape the refusal). Returns the
+    /// signals `caller`'s gated waits now hold.
+    pub fn record_outside_fed_owner(&mut self, caller: DetTid, owner: DetTid, signals: u64) -> u64 {
+        let caller_process = self.sigchld_process(caller);
+        let process = (self.thread_tree.pid_ns_depth(caller_process) == 0)
+            .then(|| self.thread_tree.process_of(owner))
+            .flatten();
+        let Some(process) = process else {
+            return self.record_host_timed_signals(
+                caller,
+                HostTimedSignalScope::OutsideFed,
+                signals,
+            );
+        };
+        *self.host_timed_signals.entry(process).or_default() |= signals;
+        *self
+            .outside_fed_signals_by_process
+            .entry(process)
+            .or_default() |= signals;
+        // As in `record_host_timed_signals`: the source ends its pairs'
+        // observability, decided in this turn, before it can post.
+        for signal in (1..32).filter(|signal| signals & kernel_signal_bit(*signal) != 0) {
+            if self.coalesces_alarms() {
+                self.lose_timer_observability(process, signal);
+            }
+        }
+        self.host_timed_signals(caller)
+    }
+
     /// The signals a host-timed source on a descriptor the outside feeds can
-    /// post to a guest process (`HostTimedSignalScope::OutsideFed`): when the
-    /// kernel sends one, the run ends by name
-    /// (`Detcore::host_timed_signal_refusal`).
-    pub fn outside_fed_signals(&self) -> u64 {
+    /// post to `thread`'s process: those recorded for every process
+    /// (`outside_fed_signals`) and those its own owner records hold
+    /// (`record_outside_fed_owner`). A kernel-sent copy of one ends the run by
+    /// name (`Detcore::host_timed_signal_refusal`).
+    pub fn outside_fed_signals_of(&self, thread: DetTid) -> u64 {
         self.outside_fed_signals
+            | self
+                .outside_fed_signals_by_process
+                .get(&self.sigchld_process(thread))
+                .copied()
+                .unwrap_or(0)
     }
 
     /// `thread`'s host-timed signals (`host_timed_signals`) and the `SIGCHLD`

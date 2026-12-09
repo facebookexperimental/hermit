@@ -2062,7 +2062,8 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// `host_timed_producers::guest_sigxcpu_refusal`), or a signal a
     /// descriptor's owner gets from the kernel
     /// (`host_timed_producers::sent_by_a_descriptor_owner`) while a descriptor
-    /// the outside feeds is armed to send it (`Scheduler::outside_fed_signals`;
+    /// the outside feeds is armed to send it to this thread's process
+    /// (`Scheduler::outside_fed_signals_of`;
     /// `host_timed_producers::outside_fed_signal_refusal`). With no code (an
     /// `rt_sigtimedwait` given no siginfo buffer), the kernel is assumed where
     /// such a source exists. `None` in a run that does not sequentialize
@@ -2098,7 +2099,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         if from_an_owner
             && guest.config().backend.host_timed_signals_are_physical
             && (1..=64).contains(&signal)
-            && tool_global::outside_fed_signals(guest).await
+            && tool_global::outside_fed_signals_of(guest).await
                 & crate::scheduler::kernel_signal_bit(signal)
                 != 0
         {
