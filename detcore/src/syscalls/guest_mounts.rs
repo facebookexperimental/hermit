@@ -92,6 +92,42 @@ const STATMOUNT_HEADER: usize = 512;
 /// cure: a listed mount was detached before its statmount.
 const VANISHED_DURING_READ: &str = "a listed mount vanished during the reading";
 
+/// Test-only hook, like `HERMIT_TEST_ACCEPT_BRACKET_FAULT`: a directory
+/// holding two FIFOs, `held` and `release`. Every call that makes a mount
+/// namespace (`unshare(2)` or `clone(2)` with `CLONE_NEWNS`) then stops
+/// after the model admitted it, before it is performed: Detcore writes a
+/// line to `held` and reads `release` to its end; it creates nothing. A
+/// test plays the host there, between the reading before the call and the
+/// call, without a race. It is read from the environment of Detcore's own
+/// process, as the other test hooks are; under the ptrace and KVM backends
+/// that is Hermit's, which no guest can set (a guest's environment is built
+/// for it: `--base-env=minimal` passes it none of Hermit's). Unset, nothing
+/// happens ([`hold_before_performing`]).
+const MOUNT_HOLD_ENV: &str = "HERMIT_TEST_MOUNT_HOLD";
+
+/// [`MOUNT_HOLD_ENV`]'s stop, for a call that makes a mount namespace.
+fn hold_before_performing(op: &MountOp) {
+    if !matches!(
+        op,
+        MountOp::UnshareMountNs { .. } | MountOp::CloneMountNs { .. }
+    ) {
+        return;
+    }
+    let Some(dir) = std::env::var_os(MOUNT_HOLD_ENV) else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    // Host paths, whatever namespace the calling thread follows the guest
+    // into (`crate::host_fs`). Each blocks: opening `held` until the test
+    // reads it, reading `release` until the test writes and closes it.
+    let Ok(mut held) = crate::host_fs::open_file(dir.join("held"), libc::O_WRONLY, 0) else {
+        return;
+    };
+    let _ = std::io::Write::write_all(&mut held, b"held\n");
+    drop(held);
+    let _ = crate::host_fs::read(dir.join("release"));
+}
+
 /// `statx(2)` mask and attribute bits.
 const STATX_TYPE: u32 = 0x1;
 const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
@@ -1824,6 +1860,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             _ => None,
         };
+        hold_before_performing(op);
         // Perform: the guest's own call, as made.
         let result = guest.inject_with_retry(call).await;
         // A provider that carries this call for other tasks but declines it

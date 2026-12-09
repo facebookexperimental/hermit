@@ -2738,6 +2738,59 @@ impl GuestMountState {
         Ok(())
     }
 
+    /// A new namespace's read-back lacks the copies of `uncopied`, mounts of
+    /// the copied namespace `ns`, and nothing else disagrees with the model
+    /// (`nsm::Divergence::uncopied`): the host detached them between the
+    /// reading before the call and the copy, or their copies right after it
+    /// (a removed mount point detaches its mounts in every namespace). The
+    /// reconcile's rule decides each subtree ([`Self::why_a_detach_stops`],
+    /// as [`Self::follow_detaches_during_call`] applies it to a call's own
+    /// namespace), but only a detach below a locked cover of the launch
+    /// namespace's, or a copy of one ([`BENEATH_A_LOCKED_MOUNT`]), is applied
+    /// here: logged for audit, then applied to `ns`, so that the copy,
+    /// admitted again, holds none of them. Stricter than the reconcile: a
+    /// subtree the rule would follow as host input (below a cover a guest
+    /// made) keeps the commit's divergence, as does one it stops at. Returns
+    /// whether the detaches were applied; when not, nothing changed.
+    fn apply_uncopied(
+        &mut self,
+        ns: nsm::NsId,
+        uncopied: &[nsm::MountId],
+        rows: &[nsm::KernelMount],
+        facts: &[Result<WireFact, i32>],
+    ) -> bool {
+        let consulted: Vec<nsm::MountId> = self.consulted_by(facts).into_iter().collect();
+        let no_operands = std::collections::BTreeSet::new();
+        for root in uncopied {
+            let mut subtree = vec![*root];
+            let mut at = 0;
+            while at < subtree.len() {
+                subtree.extend(self.model.children(subtree[at]));
+                at += 1;
+            }
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(nested-containers-locked-covers): a host detach
+            // below a locked cover that a namespace copy is found to lack is
+            // applied without being counted as followed host input.
+            if !matches!(
+                self.why_a_detach_stops(ns, *root, &subtree, &no_operands, &consulted),
+                Ok(BENEATH_A_LOCKED_MOUNT)
+            ) {
+                return false;
+            }
+        }
+        let mut probe = self.model.clone();
+        let Ok(detached) = probe.detach_vanished_during_call(ns, uncopied, rows) else {
+            return false;
+        };
+        // The identities, before the detach makes the mounts invisible.
+        self.record_beneath(ns, uncopied);
+        let parents = host_detach_parents(&probe, &detached);
+        self.host_changed.extend(parents);
+        self.model = probe;
+        true
+    }
+
     /// `table` with every cgroup mount's root restated from the container's
     /// cgroup namespace root, the form the model holds (`cgroup_from_reader`):
     /// Linux names a cgroup mount's root from the reading task's cgroup
@@ -3422,15 +3475,12 @@ impl GuestMountState {
             }
             _ => None,
         };
-        let observed = nsm::Observed::Table {
-            result: outcome.result.map_err(nsm::Errno::from_raw),
-            mounts: outcome
-                .table
-                .mounts
-                .iter()
-                .map(KernelMount::model_row)
-                .collect(),
-        };
+        let rows: Vec<nsm::KernelMount> = outcome
+            .table
+            .mounts
+            .iter()
+            .map(KernelMount::model_row)
+            .collect();
         // The guest overlays attached before the call, for
         // `MountRpc::OverlaysUnmounted`.
         let overlays_attached_before: Vec<nsm::SbId> = self
@@ -3439,36 +3489,64 @@ impl GuestMountState {
             .copied()
             .filter(|sb| self.mounted_anywhere(*sb))
             .collect();
-        let mut ids = DetIds {
-            counters: &mut self.counters,
-            planned_mounts: VecDeque::new(),
-            planned_minors: VecDeque::new(),
-        };
         let mut clock = VirtualClock(timespec(now));
-        let committed =
-            match self
-                .model
-                .admit_with_presentation(&caller, &request, &lookups, presentation)
-            {
-                Err(divergence) => return diverged(divergence.detail),
-                Ok(nsm::Decision::Refuse(refusal)) => {
-                    return diverged(format!(
-                        "admission changed between decision and commit: now refused ({})",
-                        refusal.reason.name()
-                    ));
-                }
-                Ok(nsm::Decision::Admit(pending)) => {
-                    match pending.commit(observed, &mut ids, &mut clock) {
-                        Ok(committed) => committed,
-                        Err(divergence) => {
-                            drop(ids);
-                            let dump = self.divergence_dump(ns, op, &outcome);
-                            return diverged(format!("{}{dump}", divergence.detail));
-                        }
-                    }
-                }
+        // A new namespace's read-back may lack the copies of mounts the host
+        // detached between the reading before the call and the copy. Where
+        // the reconcile's rule applies such a detach (`apply_uncopied`), the
+        // call is admitted and committed once more, the copied namespace now
+        // without them; at most once.
+        let mut applied_uncopied: Option<usize> = None;
+        let committed = loop {
+            let mut ids = DetIds {
+                counters: &mut self.counters,
+                planned_mounts: VecDeque::new(),
+                planned_minors: VecDeque::new(),
             };
-        drop(ids);
+            let attempt =
+                match self
+                    .model
+                    .admit_with_presentation(&caller, &request, &lookups, presentation)
+                {
+                    Err(divergence) => return diverged(divergence.detail),
+                    Ok(nsm::Decision::Refuse(refusal)) => {
+                        return diverged(format!(
+                            "admission changed between decision and commit: now refused ({})",
+                            refusal.reason.name()
+                        ));
+                    }
+                    Ok(nsm::Decision::Admit(pending)) => pending.commit(
+                        nsm::Observed::Table {
+                            result: outcome.result.map_err(nsm::Errno::from_raw),
+                            mounts: rows.clone(),
+                        },
+                        &mut ids,
+                        &mut clock,
+                    ),
+                };
+            drop(ids);
+            match attempt {
+                Ok(committed) => break committed,
+                // A divergence consumes neither identifiers nor time, and
+                // leaves the model unchanged (`Pending::commit`).
+                Err(divergence)
+                    if applied_uncopied.is_none()
+                        && !divergence.uncopied.is_empty()
+                        && self.apply_uncopied(ns, &divergence.uncopied, &rows, facts) =>
+                {
+                    applied_uncopied = Some(divergence.uncopied.len());
+                }
+                Err(divergence) => {
+                    let dump = self.divergence_dump(ns, op, &outcome);
+                    let second = applied_uncopied.map_or_else(String::new, |applied| {
+                        format!(
+                            " (at the second binding, after the host's detach of {applied} \
+                             mount(s) below a locked cover was applied)"
+                        )
+                    });
+                    return diverged(format!("{}{second}{dump}", divergence.detail));
+                }
+            }
+        };
         self.overlays_attached_before = overlays_attached_before;
         let by_unique: BTreeMap<u64, &KernelMount> = outcome
             .table
@@ -6212,6 +6290,142 @@ mod tests {
             MountReply::Seeded
         );
         assert_eq!(state.followed_host_mounts(), Vec::new());
+    }
+
+    /// An unshare whose copy the host raced: between the reading before the
+    /// call and the copy, the host detached a mount, so the read-back lacks
+    /// its copy and the binding alone cannot place the rest. Below a locked
+    /// cover of the launch namespace's, the detach is applied as the
+    /// reconcile applies it (`why_a_detach_stops`, `BENEATH_A_LOCKED_MOUNT`),
+    /// without being followed, and the unshare commits, the copy without it.
+    /// The missing copy of a mount a guest lookup reaches, or a read-back
+    /// that also holds a row the model cannot account for, still stops the
+    /// run by name, as before, and applies nothing.
+    #[test]
+    fn a_host_detach_below_a_locked_cover_that_a_namespace_copy_lacks_is_applied() {
+        // 101 is the host's /run, 102 a user's runtime directory under it,
+        // 107 Hermit's /run stacked on 101's root, covering both; 104 is a
+        // host mount at /mnt/x, which no mount covers.
+        let base = vec![
+            km(100, 99, 10, "/", 1),
+            km(101, 100, 11, "/run", 2),
+            km(102, 101, 12, "/run/user/7", 3),
+            km(107, 101, 17, "/run", 8),
+            km(103, 100, 13, "/mnt", 4),
+            km(104, 103, 14, "/mnt/x", 5),
+        ];
+        let view = StaticView {
+            mounts_locked: true,
+            ..shown_view(&[10, 13, 17])
+        };
+        let presentation = DetPresentation { memory: 1 << 30 };
+        let task = DetTid::from_raw(3);
+        let handle = |state: &mut GuestMountState, rpc: MountRpc| {
+            state.handle(
+                task,
+                rpc,
+                &mut Pool(100),
+                &mut Devs(100),
+                &view,
+                &presentation,
+            )
+        };
+        let seeded = || {
+            let mut state = GuestMountState::default();
+            assert_eq!(
+                handle(
+                    &mut state,
+                    MountRpc::Seed {
+                        table: KernelTable {
+                            ns_id: 77,
+                            mounts: base.clone(),
+                        },
+                        now: (0, 0),
+                    }
+                ),
+                MountReply::Seeded
+            );
+            handle(
+                &mut state,
+                MountRpc::Prepare {
+                    kernel_ns: 77,
+                    cap_sys_admin: true,
+                },
+            );
+            state
+        };
+        // The new namespace's read-back: a copy of every mount but `gone`'s,
+        // with new IDs, and `extra`.
+        let unshare = |state: &mut GuestMountState, gone: &[u64], extra: Option<KernelMount>| {
+            let mut mounts: Vec<KernelMount> = base
+                .iter()
+                .filter(|m| !gone.contains(&m.unique_id))
+                .map(|m| KernelMount {
+                    unique_id: m.unique_id + 100,
+                    parent_unique_id: m.parent_unique_id + 100,
+                    classic_id: m.classic_id + 10,
+                    ..m.clone()
+                })
+                .collect();
+            mounts.extend(extra);
+            handle(
+                state,
+                MountRpc::Commit {
+                    op: MountOp::UnshareMountNs {
+                        flags: libc::CLONE_NEWNS as u64,
+                    },
+                    facts: Vec::new(),
+                    outcome: Outcome {
+                        result: Ok(0),
+                        table: KernelTable { ns_id: 78, mounts },
+                    },
+                    now: (0, 0),
+                },
+            )
+        };
+        let state_of = |state: &GuestMountState, kernel: u64| {
+            state
+                .model
+                .mount(state.model.mount_by_kernel(kernel).expect("seeded"))
+                .expect("held")
+                .state
+        };
+        // The host removed /run/user/7: applied, not followed, and the copy
+        // holds the other five.
+        let mut state = seeded();
+        let reply = unshare(&mut state, &[102], None);
+        assert!(
+            matches!(reply, MountReply::Committed { result: Ok(0), .. }),
+            "{reply:?}"
+        );
+        assert_eq!(state_of(&state, 102), nsm::MountState::Detached);
+        assert_eq!(state.followed_host_mounts(), Vec::new());
+        let copied = state.ns_of(task).expect("the caller's new namespace");
+        assert_eq!(state.model.mounts_in(copied).len(), 5);
+        // The host removed /mnt/x, which a guest lookup reaches: the
+        // binding's stop.
+        let mut state = seeded();
+        let MountReply::Diverged { detail } = unshare(&mut state, &[104], None) else {
+            panic!("a reachable mount's missing copy is applied");
+        };
+        assert!(
+            detail.starts_with("model mount at /mnt/x has no counterpart in the kernel table"),
+            "{detail}"
+        );
+        assert_eq!(state_of(&state, 104), nsm::MountState::Visible);
+        // /run/user/7's copy is missing, and a row nothing accounts for is
+        // there: the binding's stop.
+        let mut state = seeded();
+        let MountReply::Diverged { detail } =
+            unshare(&mut state, &[102], Some(km(290, 201, 90, "/run/new", 9)))
+        else {
+            panic!("a read-back with an unexplained row is applied");
+        };
+        assert!(
+            detail.starts_with("model mount at /run/user/7 has no counterpart in the kernel table"),
+            "{detail}"
+        );
+        assert_eq!(state_of(&state, 102), nsm::MountState::Visible);
     }
 
     #[test]
