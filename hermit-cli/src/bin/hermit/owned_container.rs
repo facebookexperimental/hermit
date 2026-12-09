@@ -539,9 +539,13 @@ where
     let started = container.checked_run_with_deferred_drop_owned(&mut factory);
     drop(stop_signal_bridge);
     let (first, child_pid, stop) = match started {
-        Ok(run) => {
+        Ok(mut run) => {
             let pid = run.cleanup().child_pid().as_raw();
-            let (first, stop) = finalize_published(run, pid, budgets);
+            // The budgets measure the process that runs `work`: where the
+            // container nests, its init, not the first process, which only
+            // waits for it (`reverie::process::Container::lock_mounts`).
+            let workload = run.workload_pid().as_raw();
+            let (first, stop) = finalize_published(run, workload, budgets);
             (first, pid, stop)
         }
         Err(StartupOwnedFailure::BeforeClone { cause }) => return Err(Error::new(cause)),

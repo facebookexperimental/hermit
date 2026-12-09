@@ -6904,6 +6904,11 @@ fn inject_test_fault(site: &str) {
             // A genuine memory fault, NOT a panic. catch_unwind must not touch this.
             unsafe { std::ptr::null_mut::<u8>().write_volatile(1) };
         }
+        Some("abort") => {
+            // An abort, as an allocation failure or a panic in a panic=abort
+            // build makes one: no handler catches it.
+            std::process::abort();
+        }
         Some("block") => {
             eprintln!("hermit: test fault: container child blocked at site {site}");
             loop {

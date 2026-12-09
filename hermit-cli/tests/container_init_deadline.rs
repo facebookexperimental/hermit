@@ -387,6 +387,61 @@ fn container_init_dies_with_the_hermit_process_that_forked_it() {
     );
 }
 
+/// A run whose container's first process is killed outright leaves nothing
+/// of the container running once the outer `hermit`'s wait for it returns:
+/// the keeper, the init and the guest have ended too. The kernel kills those
+/// through their death signals (`PR_SET_PDEATHSIG`) only after it reports the
+/// first process's death, so the outer waits for the keeper and the init
+/// besides the first process (`reverie::process::Container::lock_mounts`),
+/// and the init ends only after every process of its PID namespace has.
+/// Where the first process was PID 1 of a PID namespace holding them all, the
+/// kernel finished that end before reporting the first process's death.
+#[test]
+fn a_run_whose_first_process_is_killed_leaves_nothing_when_hermit_returns() {
+    let _lock = HERMIT_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut argv = vec![hermit_bin(), "run", "--"];
+    argv.extend_from_slice(SPINNER);
+
+    let (mut hermit, guard, _init) = start_hung_run(&argv, &[]);
+    let outer = hermit.id() as i32;
+    let parent_of = |pid: i32| -> Option<i32> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    };
+    let first = pids_in_session(guard.0)
+        .into_iter()
+        .find(|pid| parent_of(*pid) == Some(outer))
+        .expect("the run has no container process below the outer hermit");
+
+    // SAFETY: `kill` takes a pid and a signal number and touches no caller
+    // memory. `first` is a live process of this test's own session.
+    assert_eq!(
+        unsafe { libc::kill(first, libc::SIGKILL) },
+        0,
+        "failed to kill the container's first process: {}",
+        io::Error::last_os_error()
+    );
+    let status = hermit.wait().expect("failed to wait for hermit");
+    // At once, without polling: nothing of the run may still run.
+    let left: Vec<String> = pids_in_session(guard.0)
+        .into_iter()
+        .map(|pid| {
+            let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            format!("{pid} ({})", comm.trim())
+        })
+        .collect();
+    assert!(
+        left.is_empty(),
+        "processes of the run still ran when hermit returned ({status:?}): {left:?}"
+    );
+}
+
 /// The same outright kill, landed while the container init is still in
 /// container setup, before it has armed its parent-death signal. The kernel
 /// never sends that signal for a parent that died first, so the init has to
@@ -508,8 +563,8 @@ fn container_init_honours_signals_aimed_at_it_directly() {
 ///
 /// The init held is the namespace init that runs hermit's container closure,
 /// found by the name the hold gives it. Where the container locks its mounts
-/// it is PID 1 of a PID namespace nested in the container's first process's,
-/// which is a namespace init too and only waits for it
+/// it is PID 1 of the container's only PID namespace, below the container's
+/// first process and keeper, which only wait for it
 /// (`reverie::process::Container::lock_mounts`).
 #[test]
 fn container_init_honours_signals_sent_before_it_arms() {
