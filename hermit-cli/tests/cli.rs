@@ -13583,8 +13583,8 @@ fn detcore_renders_its_procfs_files_on(test: &str, among: &[&str]) -> Vec<&'stat
 /// spellings read (Detcore renders them; KVM keeps no copy, package K slice
 /// K3b); below a received `/proc/self/ns` and `/proc/self/fd`, the
 /// namespace, socket and pipe links read as their absolute spellings, which
-/// Detcore canonicalizes; below a received `/proc/self`, `limits` (which
-/// `minimal` omits) is absent; and a thread with a descriptor table of its
+/// Detcore canonicalizes; below a received `/proc/self`, `personality` (in
+/// no level) is absent; and a thread with a descriptor table of its
 /// own finds the `/proc` it received at a number its process's table gives
 /// another directory, which a lookup by `/proc/self/fd/N` (the leader's
 /// table) would misname. The guest checks the same natively first, then
