@@ -187,8 +187,8 @@ impl Store {
                 ),
             ));
         }
-        let mut partial_file = open_verified(partial, &partial_meta)
-            .map_err(|e| FetchError::store(partial, e))?;
+        let mut partial_file =
+            open_verified(partial, &partial_meta).map_err(|e| FetchError::store(partial, e))?;
         let computed = hash_reader(&mut partial_file, partial, digest)?;
         if computed.sha256 != digest {
             return Err(FetchError::DigestMismatch {
@@ -245,8 +245,7 @@ impl Store {
         let committed_id = committed
             .metadata()
             .map_err(|e| FetchError::store(target, e))?;
-        let landed =
-            std::fs::symlink_metadata(target).map_err(|e| FetchError::store(target, e))?;
+        let landed = std::fs::symlink_metadata(target).map_err(|e| FetchError::store(target, e))?;
         if landed.file_type().is_file()
             && landed.dev() == committed_id.dev()
             && landed.ino() == committed_id.ino()
@@ -600,13 +599,13 @@ mod tests {
         std::fs::write(&external, b"hello").expect("write external");
         std::os::unix::fs::symlink(&external, &path).expect("plant symlink object");
         let computed = hash_reader(&mut handle, &path, digest).expect("hash through handle");
-        assert_eq!(computed.sha256, digest, "handle still proves the original bytes");
+        assert_eq!(
+            computed.sha256, digest,
+            "handle still proves the original bytes"
+        );
         assert_eq!(computed.size, 5);
         assert!(
-            matches!(
-                store.check(digest),
-                Err(FetchError::ObjectMissing { .. })
-            ),
+            matches!(store.check(digest), Err(FetchError::ObjectMissing { .. })),
             "check() must not follow the swapped symlink"
         );
     }
