@@ -65852,6 +65852,52 @@ fn a_guest_umount_of_a_mount_hermit_locked_stops_its_recording_by_name() {
     );
 }
 
+/// A replay's guest sees the same user-namespace nesting and the same `/proc`
+/// as its recording's guest: its uid and gid maps, its setgroups setting, its
+/// capability sets and the statfs flags of its `/proc` print the same in the
+/// recording and in its replay (delta review, seat A N1 and seat B R2). Both
+/// containers lock their mounts in a user namespace nested in the
+/// container's (`record start`'s `Container::lock_mounts_later`, replay's
+/// `deterministic_container`), so the maps read "0 0 1" in both.
+#[test]
+fn a_replay_shows_its_recordings_user_namespace_maps_capabilities_and_proc_flags() {
+    let _guard = hermit_run_guard();
+    let data = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let directory = data.path().to_str().unwrap();
+    let guest = "cat /proc/self/uid_map /proc/self/gid_map /proc/self/setgroups; \
+                 grep -E '^Cap(Inh|Prm|Eff|Bnd|Amb):' /proc/self/status; \
+                 /usr/bin/python3 -c 'import os; print(\"proc f_flag\", os.statvfs(\"/proc\").f_flag)'";
+    let record = hermit(&[
+        "record",
+        "start",
+        "--strict",
+        "--base-env=minimal",
+        "--data-dir",
+        directory,
+        "--",
+        "/bin/sh",
+        "-c",
+        guest,
+    ]);
+    let log = stderr(&record);
+    assert!(record.status.success(), "{log}");
+    assert!(log.contains("RECORDING COMPLETE!"), "{log}");
+    let recorded = stdout(&record);
+    let maps: Vec<Vec<&str>> = recorded
+        .lines()
+        .take(2)
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(maps, [["0", "0", "1"], ["0", "0", "1"]], "{recorded}");
+    assert!(recorded.contains("\ndeny\n"), "{recorded}");
+    assert!(recorded.contains("CapEff:"), "{recorded}");
+    assert!(recorded.contains("proc f_flag "), "{recorded}");
+    let replay = hermit(&["replay", "--autopilot", "--data-dir", directory]);
+    let replay_log = stderr(&replay);
+    assert!(replay.status.success(), "{replay_log}");
+    assert_eq!(stdout(&replay), recorded, "{replay_log}");
+}
+
 /// The `--virtual-timeout` the virtual-timeout tests give the sleeping
 /// `tests/c/virtual_timeout_loop.c`, in virtual nanoseconds: three and a half
 /// of its one-second sleeps.
