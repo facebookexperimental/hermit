@@ -7,28 +7,28 @@
  */
 
 /*
- * copy_file_range(2) deterministic-refusal parity probe.
+ * copy_file_range(2) parity probe. The file keeps the name it had while
+ * Detcore refused every call with ENOSYS; its manifest row names it.
  *
- * copy_file_range performs an in-kernel byte copy between two file descriptors.
- * Detcore does not implement it on any backend, so every backend must refuse it
- * identically with a deterministic errno rather than performing a
- * host-dependent copy. This mirrors the io_uring and listmount refusal rows: it
- * pins the deterministic error so the syscall cannot silently start copying
- * bytes on one backend while refusing on another.
+ * copy_file_range performs an in-kernel byte copy between two file
+ * descriptors. Detcore hands it to the kernel in the caller's turn, so every
+ * backend must copy as Linux does (fs/read_write.c, vfs_copy_file_range): two
+ * regular files on one filesystem (both in /tmp) are copied up to the
+ * source's end.
  *
- * A single process creates a source file holding the six bytes "abcdef" and an
- * empty destination file, then calls copy_file_range to copy them. The contract
- * requires:
+ * A single process creates a source file holding the six bytes "abcdef" and
+ * an empty destination file, then calls copy_file_range with explicit
+ * offsets to copy them. The contract requires:
  *
- *   - copy_file_range fails with a deterministic errno (ENOSYS), and
- *   - it copies no bytes, so the destination stays empty (size 0).
+ *   - copy_file_range returns 6 and writes both offsets back as 6,
+ *   - the destination now holds the six bytes (size 6, the same bytes),
+ *   - the source is unchanged (size 6).
  *
- * The destination emptiness is verified through fstat, whose file-size result
- * is a pure function of what was written. The printed checksum is derived by
- * reading the source back, independent of copy_file_range, and equals
+ * The sizes come from fstat, a pure function of what was written. The
+ * printed checksum is derived by reading the destination back and equals
  * 'a'+'b'+'c'+'d'+'e'+'f' = 597. Only invariants are printed:
  *
- *   copy_file_range_refusal src=6 dst=0 checksum=597 ok=3
+ *   copy_file_range src=6 dst=6 checksum=597 ok=4
  *
  * It is deliberately free of gated concerns: single process, no fork/thread,
  * and no pid, timestamp, cpu-time, inode, device, uid, gid, or address is
@@ -73,31 +73,32 @@ int main(void) {
   if (write(src_fd, PAYLOAD, PAYLOAD_LEN) != PAYLOAD_LEN)
     fail("write payload");
 
-  enum { EXPECTED_CHECKS = 3 };
+  enum { EXPECTED_CHECKS = 4 };
   int ok = 0;
 
-  /* copy_file_range must be refused deterministically with ENOSYS. */
+  /* copy_file_range copies the six bytes and writes both offsets back. */
   off_t in_off = 0;
   off_t out_off = 0;
   errno = 0;
   ssize_t copied =
       copy_file_range(src_fd, &in_off, dst_fd, &out_off, PAYLOAD_LEN, 0);
-  if (copied < 0 && errno == ENOSYS)
+  if (copied == PAYLOAD_LEN && in_off == PAYLOAD_LEN && out_off == PAYLOAD_LEN)
     ok++;
 
-  /* The refusal copied no bytes: the destination is still empty. */
-  if (fd_size(dst_fd) == 0)
+  /* The destination now holds the payload's six bytes. */
+  if (fd_size(dst_fd) == PAYLOAD_LEN)
     ok++;
 
   /* The source is unchanged and still holds the full payload. */
   if (fd_size(src_fd) == PAYLOAD_LEN)
     ok++;
 
-  /* Derive a content checksum by reading the source, independent of the copy.
-   */
+  /* Derive a content checksum by reading the destination back. */
   char buf[PAYLOAD_LEN];
-  if (pread(src_fd, buf, PAYLOAD_LEN, 0) != PAYLOAD_LEN)
-    fail("pread payload");
+  if (pread(dst_fd, buf, PAYLOAD_LEN, 0) != PAYLOAD_LEN)
+    fail("pread copy");
+  if (memcmp(buf, PAYLOAD, PAYLOAD_LEN) == 0)
+    ok++;
   long checksum = 0;
   for (size_t i = 0; i < PAYLOAD_LEN; i++)
     checksum += (unsigned char)buf[i];
@@ -115,7 +116,7 @@ int main(void) {
     fail("unlink dst");
 
   printf(
-      "copy_file_range_refusal src=%ld dst=%ld checksum=%ld ok=%d\n",
+      "copy_file_range src=%ld dst=%ld checksum=%ld ok=%d\n",
       src_size,
       dst_size,
       checksum,
