@@ -192,6 +192,77 @@ fn record_retry(name: &str, attempts: u64, final_outcome: &str) {
         .unwrap_or_else(|error| panic!("cannot write {RETRY_RECORD_ENV}={path:?}: {error}"));
 }
 
+/// The understood-infrastructure signature of an attempt that stopped
+/// because the host changed an input under the run, such as a mount point
+/// another session or job removed while the guest could reach it, as the
+/// ledger's retry rollup names it (`retries_by_subcategory`,
+/// ci/manifest-plan/src/ledger/retry_rollup.rs).
+pub const HOST_INPUT_CHANGED_SIGNATURE: &str = "host_input_changed";
+
+/// One `RetryRecordV1` JSON line (ci/manifest-plan/src/ledger/
+/// retry_rollup.rs) for a test whose first `attempts - 1` attempts each
+/// stopped on the understood infrastructure cause `signature` (class
+/// `understood_infrastructure_failure`, error kind `infrastructure`) and
+/// whose last attempt finished with `final_outcome`, `PASS` or `FAIL` (then
+/// class `product_failure`). A pass after a retry is a FLAKY pass
+/// (`flaky_pass`), never a clean one.
+pub fn infrastructure_retry_record_json(
+    name: &str,
+    backend: Option<&str>,
+    attempts: u64,
+    signature: &str,
+    final_outcome: &str,
+) -> String {
+    let retries = attempts.saturating_sub(1);
+    let failed = retries as usize;
+    let mut outcomes = vec!["ERROR"; failed];
+    outcomes.push(final_outcome);
+    let mut classes: Vec<Option<&str>> = vec![Some("understood_infrastructure_failure"); failed];
+    classes.push((final_outcome != "PASS").then_some("product_failure"));
+    let mut kinds: Vec<Option<&str>> = vec![Some("infrastructure"); failed];
+    kinds.push(None);
+    let mut signatures: Vec<Option<&str>> = vec![Some(signature); failed];
+    signatures.push(None);
+    serde_json::json!({
+        "test": name, "mode": "nextest", "backend": backend,
+        "attempts": attempts, "retries": retries,
+        "attempt_outcomes": outcomes, "attempt_classes": classes,
+        "attempt_error_kinds": kinds, "attempt_signatures": signatures,
+        "final_outcome": final_outcome,
+        "flaky_pass": final_outcome == "PASS" && retries > 0,
+    })
+    .to_string()
+}
+
+/// Append [`infrastructure_retry_record_json`]'s line to the
+/// [`RETRY_RECORD_ENV`] file for a finished test that needed a retry, so
+/// the run's record and ledger count it as FLAKY; nothing for a test that
+/// passed or failed at its first attempt. A line that cannot be written
+/// fails the test, so the count never under-reports silently.
+pub fn record_infrastructure_retry(
+    name: &str,
+    backend: Option<&str>,
+    attempts: u64,
+    signature: &str,
+    final_outcome: &str,
+) {
+    use std::io::Write;
+    if attempts <= 1 {
+        return;
+    }
+    let Some(path) = std::env::var_os(RETRY_RECORD_ENV).filter(|path| !path.is_empty()) else {
+        return;
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&path)
+        .unwrap_or_else(|error| panic!("cannot open {RETRY_RECORD_ENV}={path:?}: {error}"));
+    let line = infrastructure_retry_record_json(name, backend, attempts, signature, final_outcome);
+    file.write_all(format!("{line}\n").as_bytes())
+        .unwrap_or_else(|error| panic!("cannot write {RETRY_RECORD_ENV}={path:?}: {error}"));
+}
+
 /// The file the per-test CPU wrapper (ci/manifest-plan/src/bin/
 /// nextest-cpu-wrapper.rs) gives this test process. Each retry line written
 /// here earns the next attempt one more base CPU budget, so a retried run does

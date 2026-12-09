@@ -34164,9 +34164,13 @@ echo "exit=$?"
     // guest lookup reaches the place (`why_a_detach_stops`). That stop is
     // host churn, not an answer of the routes: the hermit leg is retried, at
     // most HOST_CHURN_ATTEMPTS times, only for a stop naming a mount outside
-    // this test's own directory, only after the routes it answered matched,
-    // and each retry is printed (HOST-CHURN-RETRY) so it is never silent.
-    const HOST_CHURN_ATTEMPTS: usize = 3;
+    // this test's own directory, only after the routes it answered matched.
+    // Each retry is printed (HOST-CHURN-RETRY), and a finished test that
+    // needed one appends its `RetryRecordV1` line (signature
+    // `host_input_changed`) to the run's retry record, which the ledger
+    // counts as FLAKY: never a silent or a clean pass.
+    const HOST_CHURN_ATTEMPTS: u64 = 3;
+    let name = "hermits_covers_are_locked_for_the_guest_as_in_a_rootless_container";
     let own = directory.path().to_str().unwrap();
     for attempt in 1..=HOST_CHURN_ATTEMPTS {
         let (hermit, hermit_err) = run("hermit");
@@ -34179,16 +34183,100 @@ echo "exit=$?"
         match churn {
             Some(line) if attempt < HOST_CHURN_ATTEMPTS && expected.starts_with(answered) => {
                 eprintln!(
-                    "HOST-CHURN-RETRY hermits_covers_are_locked_for_the_guest_as_in_a_rootless_container: \
-                     attempt {attempt} of at most {HOST_CHURN_ATTEMPTS} stopped on host churn: {line}"
+                    "HOST-CHURN-RETRY {name}: attempt {attempt} of at most {HOST_CHURN_ATTEMPTS} \
+                     stopped on host churn: {line}"
                 );
             }
             _ => {
+                skid_overshoot::record_infrastructure_retry(
+                    name,
+                    Some("ptrace"),
+                    attempt,
+                    skid_overshoot::HOST_INPUT_CHANGED_SIGNATURE,
+                    if hermit == expected { "PASS" } else { "FAIL" },
+                );
                 assert_eq!(hermit, expected, "hermit stderr:\n{hermit_err}");
                 return;
             }
         }
     }
+}
+
+/// The record the cover-routes test appends after a host-churn retry
+/// ([`skid_overshoot::record_infrastructure_retry`]) has the ledger's
+/// `RetryRecordV1` fields, no others (that type refuses unknown fields),
+/// and classifies each retried attempt as understood infrastructure with
+/// the `host_input_changed` signature, so the rollup counts a pass after a
+/// retry as a FLAKY pass and a failure after one as a product failure.
+#[test]
+fn host_churn_retry_record_matches_the_retry_rollup_schema() {
+    let flaky: serde_json::Value =
+        serde_json::from_str(&skid_overshoot::infrastructure_retry_record_json(
+            "routes",
+            Some("ptrace"),
+            2,
+            skid_overshoot::HOST_INPUT_CHANGED_SIGNATURE,
+            "PASS",
+        ))
+        .unwrap();
+    let mut keys: Vec<&str> = flaky
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "attempt_classes",
+            "attempt_error_kinds",
+            "attempt_outcomes",
+            "attempt_signatures",
+            "attempts",
+            "backend",
+            "final_outcome",
+            "flaky_pass",
+            "mode",
+            "retries",
+            "test",
+        ]
+    );
+    assert_eq!(flaky["test"], "routes");
+    assert_eq!(flaky["backend"], "ptrace");
+    assert_eq!(flaky["attempts"], 2);
+    assert_eq!(flaky["retries"], 1);
+    assert_eq!(
+        flaky["attempt_outcomes"],
+        serde_json::json!(["ERROR", "PASS"])
+    );
+    assert_eq!(
+        flaky["attempt_classes"],
+        serde_json::json!(["understood_infrastructure_failure", null])
+    );
+    assert_eq!(
+        flaky["attempt_error_kinds"],
+        serde_json::json!(["infrastructure", null])
+    );
+    assert_eq!(
+        flaky["attempt_signatures"],
+        serde_json::json!(["host_input_changed", null])
+    );
+    assert_eq!(flaky["final_outcome"], "PASS");
+    assert_eq!(flaky["flaky_pass"], true);
+    let failed: serde_json::Value =
+        serde_json::from_str(&skid_overshoot::infrastructure_retry_record_json(
+            "routes",
+            None,
+            3,
+            skid_overshoot::HOST_INPUT_CHANGED_SIGNATURE,
+            "FAIL",
+        ))
+        .unwrap();
+    assert_eq!(failed["retries"], 2);
+    assert_eq!(failed["flaky_pass"], false);
+    assert_eq!(failed["attempt_classes"][2], "product_failure");
+    assert_eq!(failed["attempt_signatures"][1], "host_input_changed");
 }
 
 /// The host-`/etc` fixture of the two tests below, run inside an
