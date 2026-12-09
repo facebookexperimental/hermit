@@ -18745,6 +18745,9 @@ impl RunOpts {
                     identity.record_plan()?;
                     identity.confirm_directory_placeholder();
                     identity.lock_mounts_if_asked()?;
+                    // Its own devpts, in the mount namespace the lock made, before
+                    // anything reads the container's mount table.
+                    identity.install_private_devpts()?;
                 }
                 if let Some(port) = gdbserver_port.take() {
                     port.serve_next_gdbserver();

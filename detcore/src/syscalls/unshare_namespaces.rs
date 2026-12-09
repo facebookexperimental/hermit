@@ -664,6 +664,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
         let files = copy.files_id;
         state.file_metadata = std::sync::Arc::new(std::sync::Mutex::new(copy));
+        state.register_file_table();
         if dettid == process {
             state.process_files = Some(files);
         }

@@ -6687,7 +6687,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     Some(file_metadata.lock().unwrap().files_id)
                 };
 
-                ThreadState {
+                let child = ThreadState {
                     dettid,
                     // Boundary production is not enabled yet; a child must
                     // never inherit its parent's occurrence/hint ownership.
@@ -7028,7 +7028,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     },
                     // A new task has no exec in flight.
                     exec_robust_commit: None,
-                }
+                };
+                child.register_file_table();
+                child
             }
         }
     }
@@ -8544,8 +8546,22 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 SyscallClassification::Determinized
                     if is_privileged_observation_refused_syscall(call.number()) =>
                 {
-                    syscall_histogram::mark_refused::<T, _>(guest);
-                    Err(Error::Errno(Errno::EPERM))
+                    match call {
+                        // AUTONOMOUS-BOT-IMPLEMENTED
+                        // Errors and equality from the kernel, the order of
+                        // two descriptions from Detcore's model
+                        // (`syscalls::kcmp`).
+                        Syscall::Kcmp(kcmp)
+                            if kcmp.typ() == syscalls::kcmp::KCMP_FILE
+                                && self.serves_kcmp_file() =>
+                        {
+                            self.handle_kcmp_file(guest, kcmp).await
+                        }
+                        _ => {
+                            syscall_histogram::mark_refused::<T, _>(guest);
+                            Err(Error::Errno(Errno::EPERM))
+                        }
+                    }
                 }
                 // Detcore presents a kernel built without NUMA
                 // (https://github.com/rrnewton/hermit/issues/5269): every

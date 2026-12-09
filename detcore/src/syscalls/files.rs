@@ -24765,6 +24765,23 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .await;
         }
         let fd = self.record_or_replay(guest, call).await? as RawFd;
+        // Linux installed the target's own `struct file`: where Detcore holds
+        // the target's table and that descriptor, the new descriptor is an
+        // alias of the same modeled description, as `dup` makes one, so that
+        // `kcmp(KCMP_FILE)` orders it as the target's (`syscalls::kcmp`).
+        let target = guest
+            .thread_state()
+            .with_detfd(pidfd, |detfd| detfd.pidfd_target())
+            .ok()
+            .flatten();
+        if let Some(alias) = target
+            .and_then(|target| self.alias_of_another_tables_descriptor(guest, target, targetfd, fd))
+        {
+            guest.thread_state().install_alias(alias);
+            self.refresh_description_locks(guest, fd, LockCall::PidfdGetfdOther, None)
+                .await?;
+            return Ok(fd as i64);
+        }
         let delivered = crate::syscalls::scm_rights::Delivered {
             fds: vec![fd],
             messages: vec![crate::syscalls::scm_rights::DeliveredMessage {

@@ -32207,6 +32207,67 @@ fn pidfd_getfd_of_another_process_duplicates_its_descriptor_as_on_linux() {
     );
 }
 
+static KCMP_FILE_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// What `tests/c/kcmp_file.c` prints on Linux.
+const KCMP_FILE_LINES: &str = "dup: 0\ninherited: 0\npidfd_getfd: 0\nseparate: consistent\n\
+                               three: consistent\nEBADF\nESRCH\ndone\n";
+
+/// `kcmp(pid1, pid2, KCMP_FILE, fd1, fd2)` answers as on Linux, natively
+/// and at L2 on ptrace: 0 for a descriptor and its dup, for a parent's
+/// descriptor and its child's inherited copy, and for a child's descriptor
+/// and the parent's copy of it through `pidfd_getfd` (as LTP pidfd_getfd01
+/// asks); for separate descriptions an order that is the same each way round
+/// and over three descriptions in two tables; EBADF and ESRCH as Linux. The
+/// kernel decides the errors and the equality in the caller's turn, and
+/// Detcore's descriptor model the order, whose bits on Linux are a boot-time
+/// cookie's (`syscalls::kcmp`). Before, every kcmp failed with EPERM. A
+/// caller in a nested PID namespace that compares two descriptions is
+/// refused by name, its pids being its namespace's, not Detcore's.
+#[test]
+fn kcmp_file_answers_as_linux() {
+    let guest = KCMP_FILE_GUEST.get_or_init(|| compile_c_guest("kcmp_file"));
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = directory.path().to_str().expect("directory path is UTF-8");
+    let native = Command::new(guest)
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the kcmp guest natively");
+    assert!(native.status.success(), "native: {native:?}");
+    assert_eq!(stdout(&native), KCMP_FILE_LINES, "native");
+    assert_eq!(
+        guest_transcript_at_l2("ptrace", guest, &[path]),
+        KCMP_FILE_LINES,
+        "ptrace"
+    );
+    let args = [
+        "run",
+        "--strict",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--base-env=minimal",
+        "--",
+        guest.to_str().expect("guest path is UTF-8"),
+        path,
+        "nested",
+    ];
+    let output = hermit(&args);
+    let stderr = stderr(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "nested: {stderr}"
+    );
+    assert!(
+        stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal")
+            && stderr.contains(
+                "KCMP_FILE, fd 4, fd 5): the two are separate descriptions, and the caller's PID \
+                 namespace is nested, whose pids are not Detcore's, so Detcore cannot order them"
+            ),
+        "nested: {stderr}"
+    );
+}
+
 static SIGNALFD_RECEIVED_FLAGS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 
 fn signalfd_received_flags_guest() -> &'static Path {
@@ -83559,6 +83620,125 @@ fn a_pty_read_beside_its_writer_returns_its_bytes() {
         );
         assert_eq!(out, expected, "stderr:\n{err}");
     }
+}
+
+static PTY_NAMES_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// `tests/c/pty_names.c`'s transcript where its container's devpts holds no
+/// pseudo-terminal but its own two, and no terminal is inherited.
+const PTY_NAMES_WITHOUT_A_TERMINAL: &str =
+    "first /dev/pts/0\nsecond /dev/pts/1\nstdin not a terminal\n/dev/pts: 0 1 ptmx\n";
+
+/// A plain run's guest opens its pseudo-terminals from a devpts of its own,
+/// numbered from 0 whatever ptys the host holds: two runs at once, each at
+/// L2, name their two ptys /dev/pts/0 and /dev/pts/1, and /dev/pts lists only
+/// those and ptmx, no inherited terminal's node being bound where none is
+/// inherited (tests/c/pty_names.c). Before, the guest's /dev/ptmx allocated
+/// from the host's devpts, so the names, which the run's log records, were
+/// the host's next free numbers, and two runs at once diverged at L2 on them
+/// (/dev/pts/11 against /dev/pts/14).
+#[test]
+fn plain_runs_open_ptys_from_a_devpts_of_their_own() {
+    let guest = PTY_NAMES_GUEST.get_or_init(|| compile_c_guest("pty_names"));
+    let runs: Vec<_> = (0..2)
+        .map(|_| std::thread::spawn(move || guest_transcript_at_l2("ptrace", guest, &[])))
+        .collect();
+    for run in runs {
+        assert_eq!(
+            run.join().expect("an L2 run panicked"),
+            PTY_NAMES_WITHOUT_A_TERMINAL
+        );
+    }
+}
+
+/// A terminal a run inherits keeps its host name in the run's own devpts:
+/// its node is bound there, so /dev/pts lists it beside the guest's own ptys,
+/// which skip its index, and under `hermit record` the guest's `ttyname(0)`
+/// is the host's name, which the replay, run with no terminal, reproduces
+/// from the recording (tests/c/pty_names.c, its stdin a pseudo-terminal this
+/// test opens). Under `hermit run`, `ttyname(0)` of an inherited terminal
+/// finds no name, before and after this change: Detcore gives a standard
+/// stream its own inode in `fstat`, which differs from the one `stat` of the
+/// path gives, so glibc's check that the name is the descriptor's fails.
+#[test]
+fn an_inherited_terminal_keeps_its_host_name_in_the_runs_devpts() {
+    use std::os::fd::AsRawFd;
+    use std::os::fd::FromRawFd;
+    use std::os::fd::OwnedFd;
+
+    let guest = PTY_NAMES_GUEST.get_or_init(|| compile_c_guest("pty_names"));
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: openpty writes the two descriptors it opens; no name, settings
+    // or size are asked for.
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
+    // SAFETY: openpty returned both descriptors to this test, which owns them.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let index = {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fstat writes the live `stat` for the open `slave`.
+        assert_eq!(unsafe { libc::fstat(slave.as_raw_fd(), &mut stat) }, 0);
+        (libc::major(stat.st_rdev) - 136) * 256 + libc::minor(stat.st_rdev)
+    };
+    // The guest's two ptys take the lowest indices the terminal leaves free.
+    let own: Vec<u32> = (0..).filter(|own| *own != index).take(2).collect();
+    let mut listed: Vec<String> = own.iter().chain([&index]).map(u32::to_string).collect();
+    listed.push("ptmx".to_owned());
+    listed.sort();
+    let names = format!("first /dev/pts/{}\nsecond /dev/pts/{}\n", own[0], own[1]);
+    let listing = format!("/dev/pts: {}\n", listed.join(" "));
+    let data = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data_dir = format!("--data-dir={}", data.path().display());
+    let guest_path = guest.to_str().expect("guest path is UTF-8");
+    let record = hermit_test::hermit_output(
+        "hermit record start, stdin a terminal",
+        hermit_command(&[
+            "--log=off",
+            "record",
+            "start",
+            "--record-timeout=60",
+            &data_dir,
+            "--",
+            guest_path,
+        ])
+        .stdin(Stdio::from(slave.try_clone().expect("duplicate the slave"))),
+    );
+    assert!(record.status.success(), "record: {record:?}");
+    let expected = format!("{names}stdin /dev/pts/{index}\n{listing}");
+    assert_eq!(stdout(&record), expected, "record");
+    let replay = hermit_test::hermit_output(
+        "hermit replay, no terminal",
+        hermit_command(&["--log=off", "replay", "--autopilot", &data_dir]).stdin(Stdio::null()),
+    );
+    assert!(replay.status.success(), "replay: {replay:?}");
+    assert_eq!(stdout(&replay), expected, "replay");
+    let run = hermit_test::hermit_output(
+        "hermit run --strict, stdin a terminal",
+        hermit_command(&[
+            "run",
+            "--strict",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--base-env=minimal",
+            "--",
+            guest_path,
+        ])
+        .stdin(Stdio::from(slave)),
+    );
+    assert!(run.status.success(), "run: {run:?}");
+    assert_eq!(
+        stdout(&run),
+        format!("{names}stdin not a terminal\n{listing}"),
+        "run"
+    );
+    drop(master);
 }
 
 static PTY_READ_VMIN_VTIME_GUEST: OnceLock<PathBuf> = OnceLock::new();
