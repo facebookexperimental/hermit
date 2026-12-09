@@ -12,7 +12,8 @@ oncall("hermit")
 # hermit library.
 rust_library(
     name = "hermit-record-format",
-    srcs = glob(["src/**/*.rs"]),
+    # The .stream fixture is a recorded event stream a test reads with include_bytes!.
+    srcs = glob(["src/**/*.rs"]) + ["src/testdata/mmap_one_file.stream"],
     autocargo = {"cargo_toml_dir": "."},
     named_deps = {"reverie": "//hermetic_infra/reverie:reverie"},
     rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
@@ -27,6 +28,7 @@ rust_library(
         "fbsource//third-party/rust:goblin",
         "fbsource//third-party/rust:libc",
         "fbsource//third-party/rust:serde",
+        "fbsource//third-party/rust:serde_bytes",
         "fbsource//third-party/rust:tracing",
         "//hermetic_infra/hermit/detcore:detcore",
     ],

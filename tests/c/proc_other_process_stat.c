@@ -173,6 +173,13 @@ static void print_stat(const char* label, char* line, pid_t pid, pid_t parent, p
   if (f[2][0] == 'Z') {
     printf("%s: vsize,rss=%s,%s startcode..sigcatch zero=%d start_data..env_end zero=%d\n",
            label, f[22], f[23], all_zero(f, 26, 34), all_zero(f, 45, 51));
+    /* Name fields 26-34 with their values when they are not all 0. A zombie
+     * has no memory map, so Linux fills only the signal words, 31-34; an
+     * ignored disposition survives exec, so a runner's can show there. */
+    if (!all_zero(f, 26, 34)) {
+      printf("%s: startcode..sigcatch=%s,%s,%s,%s,%s,%s,%s,%s,%s\n", label, f[25], f[26], f[27],
+             f[28], f[29], f[30], f[31], f[32], f[33]);
+    }
   }
 }
 

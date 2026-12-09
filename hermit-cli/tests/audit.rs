@@ -14,8 +14,11 @@
 //! no-libc guest (`cc -nostdlib -nodefaultlibs -static`, raw syscalls only)
 //! whose arguments are operations: `mkdir:P`, `write:P:TEXT`, `link:OLD:NEW`,
 //! `symlink:TARGET:NEW`, `out:TEXT`, `err:TEXT`, `urandom:N` (N random bytes
-//! from /dev/urandom, printed in hex) and `exit:N`. Each test has its own
-//! `XDG_CACHE_HOME`, so no test sees another's image trees.
+//! from /dev/urandom, printed in hex), `cat:P` (file bytes to stdout, NULs
+//! as `\0` text), `splice:P` (file bytes to stdout raw, through splice),
+//! `stat:P` (`st_dev st_ino`, or the errno), `lsdir:P` (entry names, one
+//! per line), `sleep:N` (nanosleep N seconds) and `exit:N`. Each test has
+//! its own `XDG_CACHE_HOME`, so no test sees another's image trees.
 
 #[path = "common/hermit_binary.rs"]
 mod hermit_test;
@@ -64,6 +67,84 @@ static int split(const char *s) {
     return 1;
 }
 static long parse(const char *s) { long n = 0; while (*s >= '0' && *s <= '9') n = n * 10 + (*s++ - '0'); return n; }
+static void putnum(long v) {
+    char buf[32]; int i = 31; buf[i] = 0;
+    if (v == 0) { put(1, "0", 1); return; }
+    int neg = v < 0; if (neg) v = -v;
+    while (v > 0) { buf[--i] = (char)('0' + (v % 10)); v /= 10; }
+    if (neg) buf[--i] = '-';
+    put(1, buf + i, (u64)(31 - i));
+}
+static void puterr(long e) { put(1, "ERR ", 4); putnum(e); put(1, "\n", 1); }
+static unsigned char io_buf[65536];
+static void do_cat(const char *path) {
+    long fd = sys3(2, (long)path, 0, 0);
+    if (fd < 0) { puterr(-fd); return; }
+    long n;
+    while ((n = sys3(0, fd, (long)io_buf, (long)sizeof(io_buf))) > 0) {
+        for (long i = 0; i < n; i++) {
+            if (io_buf[i] == 0) put(1, "\\0", 2); else put(1, (char *)(io_buf + i), 1);
+        }
+    }
+    sys3(3, fd, 0, 0);
+}
+static long sys6(long n, long a, long b, long c, long d, long e, long f) {
+    long ret;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    __asm__ volatile("syscall" : "=a"(ret)
+                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+static void do_splice(const char *path) {
+    long fd = sys3(2, (long)path, 0, 0);
+    if (fd < 0) { puterr(-fd); return; }
+    int pfd[2];
+    long pr = sys3(293, (long)pfd, 0, 0);
+    if (pr < 0) { puterr(-pr); sys3(3, fd, 0, 0); return; }
+    for (;;) {
+        long in = sys6(275, fd, 0, pfd[1], 0, 65536, 0);
+        if (in < 0) { puterr(-in); break; }
+        if (in == 0) break;
+        long left = in;
+        while (left > 0) {
+            long out = sys6(275, pfd[0], 0, 1, 0, left, 0);
+            if (out <= 0) { left = 0; break; }
+            left -= out;
+        }
+    }
+    sys3(3, pfd[0], 0, 0);
+    sys3(3, pfd[1], 0, 0);
+    sys3(3, fd, 0, 0);
+}
+struct statbuf2 { unsigned long dev, ino; unsigned long nlink; unsigned mode; unsigned uid, gid; int pad; unsigned long rdev; long size; long blksize; long blocks; long atime, atime_nsec, mtime, mtime_nsec, ctime, ctime_nsec; long res[3]; };
+static void do_stat(const char *path) {
+    struct statbuf2 st;
+    long r = sys3(4, (long)path, (long)&st, 0);
+    if (r < 0) { puterr(-r); return; }
+    putnum((long)st.dev); put(1, " ", 1); putnum((long)st.ino); put(1, "\n", 1);
+}
+struct dirent64 { unsigned long ino; long off; unsigned short reclen; unsigned char type; char name[]; };
+static void do_lsdir(const char *path) {
+    long fd = sys3(2, (long)path, 0, 0);
+    if (fd < 0) { puterr(-fd); return; }
+    long n;
+    while ((n = sys3(217, fd, (long)io_buf, (long)sizeof(io_buf))) > 0) {
+        long off = 0;
+        while (off < n) {
+            struct dirent64 *d = (struct dirent64 *)(io_buf + off);
+            put(1, d->name, slen(d->name)); put(1, "\n", 1);
+            off += d->reclen;
+        }
+    }
+    sys3(3, fd, 0, 0);
+}
+static void do_sleep(long secs) {
+    long req[2] = {secs, 0};
+    sys3(35, (long)req, 0, 0);
+}
 static unsigned char random_buf[256];
 void guest_main(long *stack) {
     long argc = stack[0];
@@ -97,6 +178,16 @@ void guest_main(long *stack) {
                 put(1, "\n", 1);
                 sys3(3, fd, 0, 0);
             }
+        } else if (has_prefix(a, "cat:")) {
+            do_cat(a + 4);
+        } else if (has_prefix(a, "splice:")) {
+            do_splice(a + 7);
+        } else if (has_prefix(a, "stat:")) {
+            do_stat(a + 5);
+        } else if (has_prefix(a, "lsdir:")) {
+            do_lsdir(a + 6);
+        } else if (has_prefix(a, "sleep:")) {
+            do_sleep(parse(a + 6));
         } else if (has_prefix(a, "exit:")) {
             status = parse(a + 5);
         }
@@ -287,6 +378,72 @@ fn reproduce_with(scratch: &Scratch, binary: &Path) -> Output {
     )
 }
 
+/// `hermit run --audit=RECORD [extra] -- /bin/guest OPS...` into a chosen
+/// record directory of the same scratch, so traced and untraced runs
+/// share one image path and one cache.
+fn audit_into(scratch: &Scratch, record: &Path, extra: &[String], ops: &[&str]) -> Output {
+    let mut args = vec![
+        "run".to_owned(),
+        format!("--image=oci-dir:{}", scratch.image.display()),
+        "--cpu-profile=x86-64-v2".to_owned(),
+        format!("--audit={}", record.display()),
+    ];
+    args.extend(extra.iter().cloned());
+    args.push("--".to_owned());
+    args.push("/bin/guest".to_owned());
+    args.extend(ops.iter().map(|op| op.to_string()));
+    hermit(scratch, hermit_test::hermit_binary(), &args)
+}
+
+fn reproduce_record(scratch: &Scratch, record: &Path) -> Output {
+    hermit(
+        scratch,
+        hermit_test::hermit_binary(),
+        &["reproduce".to_owned(), record.display().to_string()],
+    )
+}
+
+/// The schedule's global events, through either envelope (as in
+/// `tests/common/access_trace.rs`, whose reader this mirrors in small).
+fn recorded_global_events(events: &[u8]) -> Vec<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_slice(events).unwrap();
+    let mut record = &value;
+    if let Some(inner) = record
+        .get("rcb_history")
+        .and_then(|envelope| envelope.get("recording"))
+    {
+        record = inner;
+    }
+    if let Some(inner) = record
+        .get("slice_boundary_recording")
+        .and_then(|envelope| envelope.get("preemptions"))
+    {
+        record = inner;
+    }
+    if let Some(envelope) = record.get("incomplete_preemption_record") {
+        record = &envelope["record"];
+    }
+    record["global"].as_array().expect("global events").clone()
+}
+
+/// The rows a schedule stores, through either envelope: a boundary
+/// recording's `schedule` (its events and slice boundaries), else a legacy
+/// record's `global` events. Two runs of one step record equal rows.
+fn recorded_schedule_rows(events: &[u8]) -> serde_json::Value {
+    let value: serde_json::Value = serde_json::from_slice(events).unwrap();
+    let mut record = &value;
+    if let Some(inner) = record
+        .get("rcb_history")
+        .and_then(|envelope| envelope.get("recording"))
+    {
+        record = inner;
+    }
+    if let Some(boundaries) = record.get("slice_boundary_recording") {
+        return boundaries["schedule"].clone();
+    }
+    record["global"].clone()
+}
+
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -453,6 +610,637 @@ fn an_audited_run_records_its_output_and_reproduces() {
         std::fs::read(scratch.record.join("reproductions/1/step.json")).unwrap(),
         step_bytes
     );
+}
+
+/// A traced audited run writes the trace and its implied schedule at
+/// the fixed names in the record directory. Recording is a
+/// semantic input, so the traced step differs from the untraced
+/// step by exactly the `record-preemptions` input; the three
+/// spellings of the schedule request bind to the same effective
+/// recording inputs and keep one step byte-identical among
+/// themselves, with `listing.json` and the result unchanged, and
+/// the traced record still reproduces (its inputs carry the
+/// recording), with no trace in the reproduction.
+#[test]
+fn a_traced_audited_run_keeps_the_untraced_step() {
+    let scratch = scratch(None);
+    let plain_record = scratch._dir.path().join("record-plain");
+    let plain = audit_into(&scratch, &plain_record, &[], T1_OPS);
+    assert_eq!(plain.status.code(), Some(3), "{}", describe(&plain));
+    assert!(
+        !plain_record.join("schedule.json").exists(),
+        "an untraced run implies no schedule"
+    );
+    let plain_step = std::fs::read(plain_record.join("step.json")).unwrap();
+    let plain_listing = std::fs::read(plain_record.join("listing.json")).unwrap();
+    // A recording run's step is the untraced step plus exactly the
+    // recording input.
+    let mut expected: serde_json::Value = serde_json::from_slice(&plain_step).unwrap();
+    expected["inputs"]["run"]["record-preemptions"] = serde_json::Value::Bool(true);
+    // Every recording spelling binds the same effective inputs, so their
+    // step.json files must agree byte for byte, not only as values.
+    let mut recording_steps: Vec<(String, Vec<u8>)> = Vec::new();
+
+    for (name, extra) in [
+        (
+            "implied",
+            vec![format!(
+                "--record-access-trace-to={}",
+                scratch
+                    ._dir
+                    .path()
+                    .join("record-implied/access-trace.jsonl")
+                    .display()
+            )],
+        ),
+        (
+            "explicit",
+            vec![
+                format!(
+                    "--record-access-trace-to={}",
+                    scratch
+                        ._dir
+                        .path()
+                        .join("record-explicit/access-trace.jsonl")
+                        .display()
+                ),
+                format!(
+                    "--record-preemptions-to={}",
+                    scratch
+                        ._dir
+                        .path()
+                        .join("record-explicit/schedule.json")
+                        .display()
+                ),
+            ],
+        ),
+        (
+            "bare",
+            vec![
+                format!(
+                    "--record-access-trace-to={}",
+                    scratch
+                        ._dir
+                        .path()
+                        .join("record-bare/access-trace.jsonl")
+                        .display()
+                ),
+                "--record-preemptions".to_owned(),
+            ],
+        ),
+    ] {
+        let record = scratch._dir.path().join(format!("record-{name}"));
+        let output = audit_into(&scratch, &record, &extra, T1_OPS);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{name}: {}",
+            describe(&output)
+        );
+        assert_eq!(output.stdout, plain.stdout, "{name}");
+        // The traced step differs from the untraced step by
+        // exactly the recording input; every spelling binds the
+        // same effective recording, so the traced steps agree.
+        let step: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(record.join("step.json")).unwrap()).unwrap();
+        assert_eq!(
+            step, expected,
+            "{name}: tracing moved more than the recording input"
+        );
+        recording_steps.push((
+            name.to_owned(),
+            std::fs::read(record.join("step.json")).unwrap(),
+        ));
+        assert_eq!(
+            std::fs::read(record.join("listing.json")).unwrap(),
+            plain_listing,
+            "{name}"
+        );
+        assert!(record.join("access-trace.jsonl").exists(), "{name}");
+        assert!(record.join("schedule.json").exists(), "{name}");
+        assert!(
+            text(&output.stderr).contains("access trace written to"),
+            "{name}: {}",
+            describe(&output)
+        );
+    }
+
+    let traced = scratch._dir.path().join("record-implied");
+    let reproduced = reproduce_record(&scratch, &traced);
+    assert_eq!(
+        reproduced.status.code(),
+        Some(0),
+        "{}",
+        describe(&reproduced)
+    );
+    assert!(
+        text(&reproduced.stdout).starts_with("REPRODUCED step "),
+        "{}",
+        describe(&reproduced)
+    );
+    assert_eq!(
+        std::fs::read(traced.join("reproductions/1/step.json")).unwrap(),
+        std::fs::read(traced.join("step.json")).unwrap(),
+        "the reproduction of a recording record keeps its step"
+    );
+    assert!(!traced.join("reproductions/1/access-trace.jsonl").exists());
+    // The reproduction reruns the recording input, so it records the
+    // schedule again, inside its own directory, with the same rows.
+    let original_rows =
+        recorded_schedule_rows(&std::fs::read(traced.join("schedule.json")).unwrap());
+    assert!(!original_rows.is_null(), "the schedule stores rows");
+    assert_eq!(
+        recorded_schedule_rows(
+            &std::fs::read(traced.join("reproductions/1/schedule.json")).unwrap()
+        ),
+        original_rows,
+        "the reproduction records the same schedule"
+    );
+
+    // A schedule-only audited run binds the same effective recording
+    // input as the traced runs, so its step is theirs. Its record, which
+    // carries `record-preemptions: true`, reproduces as itself.
+    let schedule_only = scratch._dir.path().join("record-schedule-only");
+    let output = audit_into(
+        &scratch,
+        &schedule_only,
+        &["--record-preemptions".to_owned()],
+        T1_OPS,
+    );
+    assert_eq!(output.status.code(), Some(3), "{}", describe(&output));
+    assert_eq!(output.stdout, plain.stdout);
+    let step: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(schedule_only.join("step.json")).unwrap()).unwrap();
+    assert_eq!(step, expected, "the schedule-only step is the traced step");
+    recording_steps.push((
+        "schedule-only".to_owned(),
+        std::fs::read(schedule_only.join("step.json")).unwrap(),
+    ));
+    for (name, bytes) in &recording_steps {
+        assert_eq!(
+            bytes, &recording_steps[0].1,
+            "{name}: step.json bytes differ from {}'s",
+            recording_steps[0].0
+        );
+    }
+    assert!(schedule_only.join("schedule.json").exists());
+    assert!(!schedule_only.join("access-trace.jsonl").exists());
+    let reproduced = reproduce_record(&scratch, &schedule_only);
+    assert_eq!(
+        reproduced.status.code(),
+        Some(0),
+        "{}",
+        describe(&reproduced)
+    );
+    assert!(
+        text(&reproduced.stdout).starts_with("REPRODUCED step "),
+        "{}",
+        describe(&reproduced)
+    );
+    assert_eq!(
+        std::fs::read(schedule_only.join("reproductions/1/step.json")).unwrap(),
+        std::fs::read(schedule_only.join("step.json")).unwrap(),
+        "a record carrying record-preemptions reproduces as itself"
+    );
+}
+
+/// A traced audited run whose trace stops at its cap has no end
+/// line, so the record is refused and leaves no record, trace,
+/// or schedule behind.
+#[test]
+fn a_capped_traced_audited_run_is_refused() {
+    let scratch = scratch(None);
+    let record = scratch._dir.path().join("record-capped");
+    let output = audit_into(
+        &scratch,
+        &record,
+        &[
+            format!(
+                "--record-access-trace-to={}",
+                record.join("access-trace.jsonl").display()
+            ),
+            "--access-trace-max-records=1".to_owned(),
+        ],
+        T1_OPS,
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{}",
+        describe(&output)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("access trace is incomplete"),
+        "{}",
+        describe(&output)
+    );
+    assert!(!record.join("step.json").exists(), "no record");
+    assert!(!record.join("access-trace.jsonl").exists(), "no trace");
+    assert!(!record.join("schedule.json").exists(), "no schedule");
+}
+
+/// The guest's own view of a traced image run equals its view
+/// untraced: the sinks live on the host, outside the guest's
+/// filesystem, so listing / and stating the sink paths answer
+/// the same with and without the trace.
+#[test]
+fn a_traced_guest_sees_the_untraced_filesystem() {
+    let scratch = scratch(None);
+    let ops = [
+        "lsdir:/",
+        "stat:/access-trace.jsonl",
+        "cat:/access-trace.jsonl",
+        "splice:/access-trace.jsonl",
+        "stat:/schedule.json",
+        "out:done",
+    ];
+    let plain_record = scratch._dir.path().join("record-plain");
+    let plain = audit_into(&scratch, &plain_record, &[], &ops);
+    assert_eq!(plain.status.code(), Some(0), "{}", describe(&plain));
+    let traced_record = scratch._dir.path().join("record-traced");
+    let traced = audit_into(
+        &scratch,
+        &traced_record,
+        &[format!(
+            "--record-access-trace-to={}",
+            traced_record.join("access-trace.jsonl").display()
+        )],
+        &ops,
+    );
+    assert_eq!(traced.status.code(), Some(0), "{}", describe(&traced));
+    assert_eq!(traced.stdout, plain.stdout, "the guest's view is unchanged");
+    let step: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(traced_record.join("step.json")).unwrap()).unwrap();
+    let mut expected: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(plain_record.join("step.json")).unwrap()).unwrap();
+    expected["inputs"]["run"]["record-preemptions"] = serde_json::Value::Bool(true);
+    assert_eq!(
+        step, expected,
+        "the step differs by exactly the recording input"
+    );
+    assert!(traced_record.join("access-trace.jsonl").exists());
+    assert!(traced_record.join("schedule.json").exists());
+}
+
+/// The trace of a traced audited run is complete: it parses, ends
+/// with its end line, its indices name the run's own schedule
+/// events, and its records reach the run's own writes.
+#[test]
+fn a_traced_audited_runs_trace_names_its_own_events() {
+    let scratch = scratch(None);
+    let trace_arg = format!(
+        "--record-access-trace-to={}",
+        scratch.record.join("access-trace.jsonl").display()
+    );
+    let output = audit(&scratch, &[&trace_arg], T1_OPS);
+    assert_eq!(output.status.code(), Some(3), "{}", describe(&output));
+
+    let trace = detcore_model::access_trace::read_access_trace(
+        std::fs::read(scratch.record.join("access-trace.jsonl"))
+            .unwrap()
+            .as_slice(),
+    )
+    .expect("the trace parses");
+    let events =
+        recorded_global_events(&std::fs::read(scratch.record.join("schedule.json")).unwrap());
+    let end = trace.end.expect("the trace ends whole");
+    assert_eq!(end.events as usize, events.len(), "end line event count");
+    assert_eq!(end.records as usize, trace.records.len());
+
+    let syscall_event = |index: u64, tid: i32, number: i64, phase: &str| {
+        let event = &events[index as usize];
+        assert_eq!(event["dettid"], tid, "event {index}: {event}");
+        assert_eq!(
+            event["op"]["Syscall"],
+            serde_json::json!([number, phase]),
+            "event {index}: {event}"
+        );
+    };
+    let mut first = true;
+    let mut reaches_outbox = false;
+    for record in &trace.records {
+        let detcore_model::access_trace::TraceRecord::Syscall(call) = record else {
+            continue;
+        };
+        if first {
+            first = false;
+            assert_eq!(
+                (call.sysno.name(), call.nth),
+                ("execve", 1),
+                "first record: {call:?}"
+            );
+        }
+        syscall_event(call.pre, call.tid.as_raw(), call.sysno as i64, "Prehook");
+        if let Some(post) = call.post {
+            syscall_event(post, call.tid.as_raw(), call.sysno as i64, "Posthook");
+        }
+        for access in &call.accesses {
+            if let detcore_model::access_trace::Access::Fd {
+                op:
+                    detcore_model::access_trace::FdOp::Open {
+                        path: Some(path), ..
+                    },
+                ..
+            } = access
+                && path.contains("/outbox/a")
+            {
+                reaches_outbox = true;
+            }
+        }
+    }
+    assert!(
+        reaches_outbox,
+        "the trace names the run's own /outbox/a open"
+    );
+}
+
+/// A plain image run traces to host files: the trace completes, the
+/// schedule parses, and the guest's output is the untraced run's. A
+/// schedule-only image run likewise leaves a parseable schedule.
+#[test]
+fn an_image_run_traces_to_host_files() {
+    let scratch = scratch(None);
+    let run_plain = |extra: &[String]| -> Output {
+        let mut args = vec![
+            "run".to_owned(),
+            format!("--image=oci-dir:{}", scratch.image.display()),
+            "--cpu-profile=x86-64-v2".to_owned(),
+        ];
+        args.extend(extra.iter().cloned());
+        args.push("--".to_owned());
+        args.push("/bin/guest".to_owned());
+        args.extend(
+            ["write:/tmp/x:img", "out:hello"]
+                .iter()
+                .map(|s| s.to_string()),
+        );
+        hermit(&scratch, hermit_test::hermit_binary(), &args)
+    };
+    let untraced = run_plain(&[]);
+    assert_eq!(untraced.status.code(), Some(0), "{}", describe(&untraced));
+
+    let trace_path = scratch._dir.path().join("trace.jsonl");
+    let schedule_path = scratch._dir.path().join("sched.json");
+    let traced = run_plain(&[
+        format!("--record-preemptions-to={}", schedule_path.display()),
+        format!("--record-access-trace-to={}", trace_path.display()),
+    ]);
+    assert_eq!(traced.status.code(), Some(0), "{}", describe(&traced));
+    assert_eq!(traced.stdout, untraced.stdout);
+    let trace = detcore_model::access_trace::read_access_trace(
+        std::fs::read(&trace_path).unwrap().as_slice(),
+    )
+    .expect("the trace parses");
+    assert!(trace.end.is_some(), "the image trace ends whole");
+    let events = recorded_global_events(&std::fs::read(&schedule_path).unwrap());
+    assert!(!events.is_empty(), "the schedule names events");
+
+    let schedule_only_path = scratch._dir.path().join("sched-only.json");
+    let schedule_only = run_plain(&[format!(
+        "--record-preemptions-to={}",
+        schedule_only_path.display()
+    )]);
+    assert_eq!(
+        schedule_only.status.code(),
+        Some(0),
+        "{}",
+        describe(&schedule_only)
+    );
+    assert_eq!(schedule_only.stdout, untraced.stdout);
+    let events = recorded_global_events(&std::fs::read(&schedule_only_path).unwrap());
+    assert!(!events.is_empty(), "the schedule-only schedule parses");
+}
+
+/// A plain image run refused before its sinks are armed creates no sink
+/// files: the image's layer blob is corrupted, and the image is refused
+/// before `trace_sinks::arm` runs. (The removal of sinks after arming, by
+/// the exit class, is tested through `launch_in_container` itself, in
+/// `run.rs`'s `a_launch_ending_in_an_internal_failure_removes_its_sinks`.)
+#[test]
+fn an_image_refused_before_arming_creates_no_sink_files() {
+    let scratch = scratch(None);
+    let index = read_json(&scratch.image.join("index.json"));
+    let blob = |digest: &serde_json::Value| {
+        scratch
+            .image
+            .join("blobs/sha256")
+            .join(digest.as_str().unwrap().strip_prefix("sha256:").unwrap())
+    };
+    let manifest = read_json(&blob(&index["manifests"][0]["digest"]));
+    std::fs::write(blob(&manifest["layers"][0]["digest"]), b"corrupt layer").unwrap();
+    let trace = scratch._dir.path().join("trace.jsonl");
+    let schedule = scratch._dir.path().join("sched.json");
+    let output = hermit(
+        &scratch,
+        hermit_test::hermit_binary(),
+        &[
+            "run".to_owned(),
+            format!("--image=oci-dir:{}", scratch.image.display()),
+            "--cpu-profile=x86-64-v2".to_owned(),
+            format!("--record-preemptions-to={}", schedule.display()),
+            format!("--record-access-trace-to={}", trace.display()),
+            "--".to_owned(),
+            "/bin/guest".to_owned(),
+            "out:never".to_owned(),
+        ],
+    );
+    assert_ne!(output.status.code(), Some(0), "{}", describe(&output));
+    assert!(!trace.exists(), "no trace file: {}", describe(&output));
+    assert!(
+        !schedule.exists(),
+        "no schedule file: {}",
+        describe(&output)
+    );
+}
+
+/// An image run's sink under the host's /tmp lands there whatever TMPDIR
+/// says: the launcher opens it on the host at the path given, before the
+/// image replaces the root (the guest's /tmp is the container's own).
+#[test]
+fn an_image_run_sink_under_host_tmp_lands_there_whatever_tmpdir_says() {
+    let scratch = scratch(None);
+    let host_tmp = tempfile::Builder::new()
+        .prefix("hermit-audit-sink-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let other_tmpdir = scratch._dir.path().join("tmpdir");
+    std::fs::create_dir(&other_tmpdir).unwrap();
+    let trace = host_tmp.path().join("trace.jsonl");
+    let schedule = host_tmp.path().join("sched.json");
+    let mut command = Command::new(hermit_test::hermit_binary());
+    command
+        .arg("run")
+        .arg(format!("--image=oci-dir:{}", scratch.image.display()))
+        .arg("--cpu-profile=x86-64-v2")
+        .arg(format!("--record-preemptions-to={}", schedule.display()))
+        .arg(format!("--record-access-trace-to={}", trace.display()))
+        .args(["--", "/bin/guest", "out:hello"])
+        .env("XDG_CACHE_HOME", &scratch.cache)
+        .env("TMPDIR", &other_tmpdir)
+        .stdin(Stdio::null());
+    let output = hermit_test::hermit_output("hermit audit test", &mut command);
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let parsed =
+        detcore_model::access_trace::read_access_trace(std::fs::read(&trace).unwrap().as_slice())
+            .expect("the /tmp trace parses");
+    assert!(parsed.end.is_some(), "the /tmp trace ends whole");
+    assert!(schedule.exists(), "the /tmp schedule was written");
+}
+
+/// Audited trace/schedule destinations other than the fixed names
+/// refuse by name (exit 122) and write nothing; so do the retained
+/// inside-image outputs.
+#[test]
+fn audited_trace_destinations_outside_the_fixed_names_refuse() {
+    let scratch = scratch(None);
+    let record = scratch._dir.path().join("record");
+    for (extra, named) in [
+        (
+            vec![format!(
+                "--record-access-trace-to={}",
+                scratch._dir.path().join("elsewhere.jsonl").display()
+            )],
+            "--record-access-trace-to",
+        ),
+        (
+            vec![format!(
+                "--record-access-trace-to={}",
+                record.join("other.jsonl").display()
+            )],
+            "access-trace.jsonl",
+        ),
+        (
+            vec![format!(
+                "--record-preemptions-to={}",
+                record.join("other.json").display()
+            )],
+            "schedule.json",
+        ),
+        (
+            vec![format!(
+                "--record-access-trace-to={}",
+                record.join("schedule.json").display()
+            )],
+            "access-trace.jsonl",
+        ),
+        (
+            vec![format!(
+                "--record-preemptions-to={}",
+                record.join("access-trace.jsonl").display()
+            )],
+            "schedule.json",
+        ),
+        (
+            vec![format!(
+                "--summary-json={}",
+                record.join("summary.json").display()
+            )],
+            "--summary-json",
+        ),
+    ] {
+        let output = audit_into(&scratch, &record, &extra, &["out:hi"]);
+        assert_eq!(
+            output.status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{extra:?}: {}",
+            describe(&output)
+        );
+        assert!(
+            text(&output.stderr).contains(named),
+            "{extra:?}: {}",
+            describe(&output)
+        );
+        assert!(output.stdout.is_empty(), "{extra:?}: the guest ran");
+        assert!(!record.join("step.json").exists(), "{extra:?}");
+        assert!(!record.join("access-trace.jsonl").exists(), "{extra:?}");
+        assert!(!record.join("schedule.json").exists(), "{extra:?}");
+    }
+    // A plain image trace into a nonexistent directory fails before
+    // the guest runs and creates no trace file.
+    let trace_path = scratch._dir.path().join("no-such-dir/trace.jsonl");
+    let args = vec![
+        "run".to_owned(),
+        format!("--image=oci-dir:{}", scratch.image.display()),
+        "--cpu-profile=x86-64-v2".to_owned(),
+        format!(
+            "--record-preemptions-to={}",
+            scratch._dir.path().join("sched.json").display()
+        ),
+        format!("--record-access-trace-to={}", trace_path.display()),
+        "--".to_owned(),
+        "/bin/guest".to_owned(),
+        "out:hi".to_owned(),
+    ];
+    let output = hermit(&scratch, hermit_test::hermit_binary(), &args);
+    assert_ne!(output.status.code(), Some(0), "{}", describe(&output));
+    assert!(
+        output.stdout.is_empty(),
+        "the guest ran: {}",
+        describe(&output)
+    );
+    assert!(
+        text(&output.stderr).contains("trace.jsonl"),
+        "{}",
+        describe(&output)
+    );
+    assert!(!trace_path.exists());
+    assert!(!scratch._dir.path().join("sched.json").exists());
+}
+
+/// A traced audited run stopped by its virtual timeout leaves no
+/// record, trace or schedule; an unaudited image run stopped the
+/// same way leaves a complete trace of the partial run (the
+/// scheduler ends the run cleanly and the writer finishes it).
+#[test]
+fn a_timed_out_traced_run_leaves_no_record() {
+    let scratch = scratch(None);
+    let record = scratch._dir.path().join("record");
+    let output = audit_into(
+        &scratch,
+        &record,
+        &[
+            format!(
+                "--record-access-trace-to={}",
+                record.join("access-trace.jsonl").display()
+            ),
+            "--virtual-timeout=2000000000".to_owned(),
+        ],
+        &["sleep:60"],
+    );
+    assert_eq!(output.status.code(), Some(124), "{}", describe(&output));
+    assert!(!record.join("step.json").exists());
+    assert!(!record.join("access-trace.jsonl").exists());
+    assert!(!record.join("schedule.json").exists());
+
+    let trace_path = scratch._dir.path().join("trace.jsonl");
+    let output = hermit(
+        &scratch,
+        hermit_test::hermit_binary(),
+        &[
+            "run".to_owned(),
+            format!("--image=oci-dir:{}", scratch.image.display()),
+            "--cpu-profile=x86-64-v2".to_owned(),
+            "--virtual-timeout=2000000000".to_owned(),
+            format!(
+                "--record-preemptions-to={}",
+                scratch._dir.path().join("sched.json").display()
+            ),
+            format!("--record-access-trace-to={}", trace_path.display()),
+            "--".to_owned(),
+            "/bin/guest".to_owned(),
+            "sleep:60".to_owned(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(124), "{}", describe(&output));
+    let trace = detcore_model::access_trace::read_access_trace(
+        std::fs::read(&trace_path).unwrap().as_slice(),
+    )
+    .expect("the partial trace parses");
+    let end = trace.end.expect("the partial trace ends whole");
+    let events =
+        recorded_global_events(&std::fs::read(scratch._dir.path().join("sched.json")).unwrap());
+    assert_eq!(end.events as usize, events.len());
+    assert_eq!(end.records as usize, trace.records.len());
 }
 
 /// One flipped byte in a kept object is refused before any rerun, naming

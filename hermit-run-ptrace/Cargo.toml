@@ -1,13 +1,13 @@
 [package]
 name = "hermit-run-ptrace"
 description = "Hermit's plain ptrace run: the root of Detcore's ptrace instantiation, compiled apart from the hermit library so it builds in parallel."
-version = "0.5.7"
+version = "0.5.8"
 edition = "2024"
 license = "BSD-3-Clause"
 repository = "https://github.com/facebookexperimental/hermit"
 publish = false
 
 [dependencies]
-detcore = { package = "hermit-detcore", version = "0.5.7", path = "../detcore" }
+detcore = { package = "hermit-detcore", version = "0.5.8", path = "../detcore" }
 reverie-core = { workspace = true }
 reverie-ptrace = { workspace = true }

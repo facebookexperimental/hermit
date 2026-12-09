@@ -1,0 +1,38 @@
+# x86-64-v2 baseline; collapse to one real file through the reverie cell once cross-cell loads work.
+load("@fbcode_macros//build_defs:export_files.bzl", "buck_export_file")
+load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
+
+HERMIT_X86_64_V2_RUSTC_FLAGS = select({
+    "DEFAULT": [],
+    "ovr_config//cpu:x86_64": ["-Ctarget-cpu=x86-64-v2"],
+})
+oncall("hermit")
+
+# Pinned-hash fetcher core: fat hashes, lockfile, content-addressed store.
+rust_library(
+    name = "hermit-fetch-core",
+    srcs = glob(["src/**/*.rs"]),
+    autocargo = {"cargo_toml_dir": "."},
+    rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
+    # Hermit hosts are x86-64; the fetcher ships beside Hermit.
+    target_compatible_with = ["ovr_config//cpu:x86_64"],
+    test_deps = [
+        "fbsource//third-party/rust:tempfile",
+    ],
+    unittests = True,
+    deps = [
+        "fbsource//third-party/rust:blake3",
+        "fbsource//third-party/rust:serde",
+        "fbsource//third-party/rust:sha1",
+        "fbsource//third-party/rust:sha2",
+        "fbsource//third-party/rust:thiserror",
+        "fbsource//third-party/rust:toml",
+    ],
+)
+
+# This package's Cargo manifest, for the tree check.backend_abstraction runs
+# on (//hermetic_infra/hermit:backend-abstraction-repository).
+buck_export_file(
+    name = "Cargo.toml",
+    visibility = ["//hermetic_infra/hermit:"],
+)

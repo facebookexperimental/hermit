@@ -1,0 +1,8 @@
+[package]
+name = "hermit-fetch-https"
+description = "HTTPS transport plugin for the Hermit pinned-hash fetcher: A1a package skeleton; the URL-hint, IPFS-gateway and OCI-registry sources land in A2."
+version = "0.5.8"
+edition = "2024"
+license = "BSD-3-Clause"
+repository = "https://github.com/facebookexperimental/hermit"
+publish = false

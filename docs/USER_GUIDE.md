@@ -1680,11 +1680,10 @@ a recording chose by the declarations) or `explicit`;
 its rerun (`hermit run --from`)
 presents the same profile. x86-64-v2 is exactly the psABI level.
 What an older document means by it is told by its version: a
-recording from before the split (recording version 0x1a0, naming
-x86-64-v2 or no profile) replays on the legacy table it recorded
-with, which also advertised AVX, BMI1, HLE, AVX2, BMI2, RTM and
-ADX; a pre-split manifest (schema v1/v2) or saved run config
-(hermit-run-config/v1) likewise reruns on that table, with the
+pre-split manifest (schema v1/v2) or saved run config
+(hermit-run-config/v1) naming x86-64-v2 or no profile reruns on
+the legacy table it ran with, which also advertised AVX, BMI1,
+HLE, AVX2, BMI2, RTM and ADX, with the
 migration recorded in the run's manifest as
 `cpu_profile_migration` and a line in the log saying so. That
 table's public name is `x86-64-v2-legacy`: a manifest or saved
@@ -1699,7 +1698,11 @@ era-mapped profile wins over the environment variable, which
 supplies a value only where neither the document nor the flag
 names one, so overriding a document's era takes the flag. New recordings record the psABI table's digest
 as well as its name, and replay refuses a digest that is not
-this replayer's. The legacy table cannot be recorded onto.
+this replayer's. The legacy table cannot be recorded onto. A
+recording from before the split (recording version 0x1a0)
+replayed on the legacy table only up to recording version
+0x1a1; replay now refuses it by its version, as it refuses every
+recording an older version made.
 
 So software built for x86-64-v3 (CentOS Stream 10's glibc, for example)
 starts wherever v3 can be offered. Where it cannot, its loader prints
@@ -2490,9 +2493,15 @@ means binderfs listed in `/proc/filesystems`, a misc device in `/proc/misc`
 whose name contains "binder" or that the binder driver's `devices` parameter
 names, or a binder descriptor among those Hermit's guest inherits. It is
 refused, too, when any of that, or that parameter, cannot be read, when
-`/sys/module` is not visible as sysfs, where a missing parameter would not
-show that there is no binder driver, or when `/sys/module` lists the binder
-module without its `devices` parameter. The check trusts these host files as
+`/sys/module` is not visible as sysfs (a directory of another file system
+standing in for it, or sysfs present at `/sys` but `/sys/module` hidden,
+uninspectable or unlistable), where a missing parameter would not show that
+there is no binder driver, or when `/sys/module` lists the binder module
+without its `devices` parameter. Hermit's image root mounts no sysfs, so
+the launcher captures the host's `/sys/module` listing and `devices`
+parameter before it creates the container and admission inside the root
+decides from that capture; where nothing was captured, the same absence
+of a module view refuses by name. The check trusts these host files as
 the kernel presents them; a host that deliberately mounts a substitute over
 them is outside `--strict`'s threat model. Run a guest that uses binder
 without `--strict`.

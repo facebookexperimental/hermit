@@ -64,6 +64,14 @@ pub(super) fn for_step(tag: &str) -> Option<&'static [&'static str]> {
             "--test",
             "inherited_terminal_read",
         ]),
+        "test.pty_blocking_read" => Some(&[
+            "-p",
+            "hermit-run",
+            "--features",
+            "liteinst",
+            "--test",
+            "pty_blocking_read",
+        ]),
         "test.detcore_misc"
         | "privileged-build.privileged_tests"
         | "privileged-cpuid.faulting"
@@ -1804,6 +1812,37 @@ mod tests {
         assert_ne!(terminal_key, hardware_key);
         assert_eq!(full.get(&terminal_key), Some(&terminal_selection));
         assert!(!portable.contains_key(&terminal_key));
+        let pty_blocking = graph
+            .steps
+            .iter()
+            .find(|step| step.tag() == "test.pty_blocking_read")
+            .unwrap();
+        assert_command_selection(pty_blocking).unwrap();
+        assert_eq!(
+            dagrun::model::command_with_inner_jobs(pty_blocking, "-j", Some(8)),
+            pty_blocking.cmd,
+            "the eight-CPU pty node must preserve its single -j 1 argument"
+        );
+        assert_eq!(
+            dagrun::model::env_with_inner_jobs(pty_blocking, "", Some(8)),
+            Some(("CARGO_BUILD_JOBS".into(), "8".into()))
+        );
+        let pty_blocking_selection: Vec<String> =
+            serde_json::from_str(&pty_blocking.env[SELECTION_ENV]).unwrap();
+        assert_eq!(
+            pty_blocking_selection,
+            [
+                "-p",
+                "hermit-run",
+                "--features",
+                "liteinst",
+                "--test",
+                "pty_blocking_read"
+            ]
+        );
+        let pty_blocking_key = crate::nextest_binaries::selection_key(&pty_blocking_selection);
+        assert_eq!(full.get(&pty_blocking_key), Some(&pty_blocking_selection));
+        assert!(!portable.contains_key(&pty_blocking_key));
         // The KVM gap-ledger node lists and runs its suite through the prepared
         // executables of the selection after its runner's `--`.
         let ledger = graph
@@ -1860,9 +1899,10 @@ mod tests {
             .replace("kvm-gap-ledger.rs run -- ", "kvm-gap-ledger.rs run ");
         let error = assert_command_selection(&separatorless).unwrap_err();
         assert!(error.contains("no `--`"), "{error}");
-        // The hardware CLI selection, the inherited-terminal selection, the
-        // KVM gap-ledger selection, the PMU integration selection and the
-        // privileged-only autofs selection are full-only, and nothing else is.
+        // The hardware CLI selection, the inherited-terminal and
+        // pty-blocking-read selections, the KVM gap-ledger selection, the
+        // PMU integration selection and the privileged-only autofs selection
+        // are full-only, and nothing else is.
         let full_only: BTreeSet<String> = full
             .keys()
             .filter(|key| !portable.contains_key(*key))
@@ -1873,6 +1913,7 @@ mod tests {
             BTreeSet::from([
                 hardware_key.clone(),
                 terminal_key.clone(),
+                pty_blocking_key.clone(),
                 ledger_key.clone(),
                 pmu_key.clone(),
                 autofs_key.clone()

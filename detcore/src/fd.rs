@@ -75,6 +75,13 @@ pub enum FdType {
     Userfaultfd,
     /// Random-number generator device
     Rng,
+    /// One end of a pseudoterminal pair (`is_pty_device`): a stream
+    /// whose blocking transfers take the nonblockable route — polling
+    /// in Detcore's turns where the description is physically
+    /// nonblocking, outside the turn (BlockingExternalIO) where it is
+    /// not (record/replay, a discovered end) — never the regular-file
+    /// fill loop in the kernel holding the turn.
+    Pty,
 }
 
 /// Whether a file of mode `mode` and device number `rdev` is one of Linux's
@@ -87,6 +94,32 @@ pub(crate) fn is_random_device(mode: libc::mode_t, rdev: libc::dev_t) -> bool {
     mode & libc::S_IFMT == libc::S_IFCHR
         && libc::major(rdev) == 1
         && matches!(libc::minor(rdev), 8 | 9)
+}
+
+/// Whether a file of mode `mode` and device number `rdev` is one end of
+/// a pseudoterminal pair Linux's devpts serves: the master multiplexor
+/// (`/dev/ptmx`, 5:2), a master (major 128) or a slave (major 136), as
+/// `/proc/tty/drivers` lists them (`pty_master`, `pty_slave`). As with
+/// the random devices, Linux names the object by this number whatever
+/// path reached it, so Detcore classifies the object. A pty end is a
+/// stream whose readiness only its peer changes, never a regular
+/// file: classifying one `Regular` sends its blocking reads through
+/// the fill-the-buffer loop, which waits in the kernel holding the
+/// scheduler turn (dh-s0wj1y).
+pub(crate) fn is_pty_device(mode: libc::mode_t, rdev: libc::dev_t) -> bool {
+    mode & libc::S_IFMT == libc::S_IFCHR
+        && ((libc::major(rdev) == 5 && libc::minor(rdev) == 2)
+            || libc::major(rdev) == 128
+            || libc::major(rdev) == 136)
+}
+
+/// Whether a file of mode `mode` and device number `rdev` is the slave
+/// end of a pseudoterminal pair (major 136, `is_pty_device`). Only the
+/// slave runs a line discipline, so only its reads complete by the
+/// terminal's `VMIN`/`VTIME` rules (`n_tty_read`, drivers/tty/n_tty.c);
+/// a master's buffered byte completes its read however those are set.
+pub(crate) fn is_pty_slave_device(mode: libc::mode_t, rdev: libc::dev_t) -> bool {
+    mode & libc::S_IFMT == libc::S_IFCHR && libc::major(rdev) == 136
 }
 
 /// Which of Hermit's random-device streams an open file description reads.
@@ -822,6 +855,11 @@ impl OpenFileModel {
     pub(crate) fn path_for_test(&self) -> Option<PathBuf> {
         self.0.path.clone()
     }
+
+    #[cfg(test)]
+    pub(crate) fn pipe_identity_for_test(&self) -> Option<(u64, u64)> {
+        self.0.pipe_identity
+    }
 }
 
 /// The canonical model of one shared open file description, taken by one
@@ -1027,6 +1065,12 @@ struct OpenFileDescription {
     ///
     /// This should always be `Some` for regular files, as we eagerly populate it.
     stat: Option<DetStat>,
+    /// The host device and inode of the pipe this description names, kept
+    /// where metadata virtualization is off and so `stat` is not
+    /// (`Detcore::add_fd_with_stat`): a reopen check identifies a
+    /// scheduler-managed pipe end by it without asking the guest.
+    #[serde(default)]
+    pipe_identity: Option<(u64, u64)>,
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(PR-1096): Review canonical random-device cursor sharing.
     /// Cursor into Hermit's backend-independent random-device byte stream.
@@ -1410,6 +1454,9 @@ impl std::fmt::Debug for OpenFileDescription {
             debug.field("blocking_mode_unknown", &true);
         }
         debug.field("stat", &self.stat);
+        if let Some(identity) = &self.pipe_identity {
+            debug.field("pipe_identity", identity);
+        }
         debug.field("random_device_offset", &self.random_device_offset);
         debug.field("random_device_stream", &self.random_device_stream);
         debug.field("resource", &self.resource);
@@ -1801,6 +1848,7 @@ impl DetFd {
                 fifo_awaiting_guest_peer: false,
                 named_fifo: false,
                 stat: None,
+                pipe_identity: None,
                 random_device_offset: 0,
                 random_device_stream: RandomDeviceStream::default(),
                 resource: None,
@@ -2996,6 +3044,17 @@ impl DetFd {
     /// Cached stat data attached to the backing object.
     pub fn stat(&self) -> Option<DetStat> {
         self.with_description(|d| d.stat)
+    }
+
+    /// The host device and inode of the pipe this description names, kept
+    /// where metadata virtualization is off (`DetFd::set_pipe_identity`).
+    pub(crate) fn pipe_identity(&self) -> Option<(u64, u64)> {
+        self.with_description(|d| d.pipe_identity)
+    }
+
+    /// Keep the host device and inode of the pipe this description names.
+    pub(crate) fn set_pipe_identity(&self, identity: (u64, u64)) {
+        self.with_description(|d| d.pipe_identity = Some(identity));
     }
 
     /// Whether Detcore has made the open file description physically nonblocking.
@@ -4293,6 +4352,35 @@ mod tests {
         ] {
             assert_eq!(ReceiveTimeout::set_by(value), expected, "{label}");
             assert_eq!(SendTimeout::set_by(value), expected, "send {label}");
+        }
+    }
+
+    #[test]
+    fn pty_devices_are_ptmx_and_the_pty_majors() {
+        let chr = libc::S_IFCHR | 0o620;
+        assert!(is_pty_device(chr, libc::makedev(5, 2)), "/dev/ptmx");
+        assert!(is_pty_device(chr, libc::makedev(128, 3)), "pty master");
+        assert!(is_pty_device(chr, libc::makedev(136, 72)), "pty slave");
+        // The other terminal singletons and devices are not pty ends:
+        // /dev/tty, /dev/console, a virtual console, /dev/null.
+        for (major, minor) in [(5, 0), (5, 1), (4, 1), (1, 3)] {
+            assert!(!is_pty_device(chr, libc::makedev(major, minor)));
+        }
+        for kind in [libc::S_IFBLK, libc::S_IFREG, libc::S_IFIFO] {
+            assert!(!is_pty_device(kind | 0o620, libc::makedev(136, 0)));
+        }
+        // Only major 136 runs a line discipline whose VMIN/VTIME rules
+        // complete a read: the multiplexor and a master are not slaves,
+        // and no other file kind at that number is one either.
+        assert!(
+            is_pty_slave_device(chr, libc::makedev(136, 72)),
+            "pty slave"
+        );
+        for (major, minor) in [(5, 2), (128, 3), (5, 0), (4, 64), (1, 3)] {
+            assert!(!is_pty_slave_device(chr, libc::makedev(major, minor)));
+        }
+        for kind in [libc::S_IFBLK, libc::S_IFREG, libc::S_IFIFO] {
+            assert!(!is_pty_slave_device(kind | 0o620, libc::makedev(136, 0)));
         }
     }
 

@@ -742,6 +742,34 @@ mod tests {
         assert!(channel.peak_buffered.load(Ordering::Relaxed) <= CHUNK_LEN);
     }
 
+    /// The host identity a pipe's description keeps where metadata
+    /// virtualization is off (`DetFd::set_pipe_identity`) is part of the
+    /// model, so the positional encoding carries it both ways: promoted,
+    /// taken and published again, the description still names its pipe, and
+    /// a reopen check never has to ask a held end for it. A build without
+    /// the field encodes another layout, which its global RPC revision and so
+    /// its fingerprint refuse before anything is decoded
+    /// (`config::tests::the_fingerprint_carries_the_global_rpc_revision`).
+    #[test]
+    fn a_shared_pipe_description_keeps_its_identity_both_ways() {
+        let id = OpenFileId::new(THREAD, 803);
+        let identity = (0x0102_0304_0506_0708, 0x1112_1314_1516_1718);
+        let pipe = DetFd::new(4, OFlag::O_RDONLY, FdType::Pipe, id);
+        pipe.set_pipe_identity(identity);
+        let store = Mutex::new(SharedOpenFileStore::default());
+        let channel = ChunkedOpenFileChannel::new(Direct(&store));
+
+        channel.promote(&pipe.model_for_test()).unwrap();
+        let promoted = store.lock().unwrap().model(id).pipe_identity_for_test();
+        assert_eq!(promoted, Some(identity), "lost at the promotion");
+        let lease = channel.take(id).unwrap();
+        let taken = lease.model.pipe_identity_for_test();
+        assert_eq!(taken, Some(identity), "lost at the take");
+        channel.publish(lease).unwrap();
+        let published = store.lock().unwrap().model(id).pipe_identity_for_test();
+        assert_eq!(published, Some(identity), "lost at the publish");
+    }
+
     /// Calls the store directly and records the largest model chunk any one
     /// message carried.
     struct Recording<'a> {

@@ -472,7 +472,7 @@ dependencies = [
 [[package]]
 name = "dagrun"
 version = "0.15.0"
-source = "git+https://github.com/rrnewton/agent-utils.git?rev=ac2403a530f1d51b69d22115baecbc567407b1e1#ac2403a530f1d51b69d22115baecbc567407b1e1"
+source = "git+https://github.com/rrnewton/agent-utils.git?rev=db0f7488ce403a82e7166b1db4b973f3057e6840#db0f7488ce403a82e7166b1db4b973f3057e6840"
 dependencies = [
  "dagrun-model",
  "libc",
@@ -486,7 +486,7 @@ dependencies = [
 [[package]]
 name = "dagrun-model"
 version = "0.1.0"
-source = "git+https://github.com/rrnewton/agent-utils.git?rev=ac2403a530f1d51b69d22115baecbc567407b1e1#ac2403a530f1d51b69d22115baecbc567407b1e1"
+source = "git+https://github.com/rrnewton/agent-utils.git?rev=db0f7488ce403a82e7166b1db4b973f3057e6840#db0f7488ce403a82e7166b1db4b973f3057e6840"
 dependencies = [
  "libc",
  "serde_json",
@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "detcore-liteinst"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bincode",
  "detcore-model",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "detcore-model"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "bincode",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "detcore-testutils"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "hermit-detcore",
  "hermit-test-workdir",
@@ -932,11 +932,11 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hermetic_infra_hermit_flaky-tests"
-version = "0.5.7"
+version = "0.5.8"
 
 [[package]]
 name = "hermetic_infra_hermit_tests"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "close-err",
  "hermit-detcore",
@@ -948,14 +948,14 @@ dependencies = [
 
 [[package]]
 name = "hermit-cdylib"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "hermit-run",
 ]
 
 [[package]]
 name = "hermit-detcore"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-detcore-tests"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "chrono",
  "detcore-model",
@@ -1010,8 +1010,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "hermit-fetch"
+version = "0.5.8"
+
+[[package]]
+name = "hermit-fetch-core"
+version = "0.5.8"
+dependencies = [
+ "blake3",
+ "serde",
+ "sha1",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "hermit-fetch-https"
+version = "0.5.8"
+
+[[package]]
 name = "hermit-inguest-engine"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "hermit-detcore",
  "libc",
@@ -1026,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-install"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "reverie-liteinst-artifact",
  "serde_json",
@@ -1035,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-lit-guests"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "close-err",
  "libc",
@@ -1046,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-manifest-plan"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "blake3",
  "chrono",
@@ -1065,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-record"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bincode",
  "hermit-detcore",
@@ -1080,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-record-format"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "bincode",
  "goblin",
@@ -1088,6 +1109,7 @@ dependencies = [
  "libc",
  "reverie-core",
  "serde",
+ "serde_bytes",
  "serde_json",
  "tempfile",
  "tracing",
@@ -1095,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-replay"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "hermit-detcore",
@@ -1112,11 +1134,11 @@ dependencies = [
 
 [[package]]
 name = "hermit-resources"
-version = "0.5.7"
+version = "0.5.8"
 
 [[package]]
 name = "hermit-run"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "addr2line",
  "anyhow",
@@ -1178,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-run-kvm"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "hermit-detcore",
  "reverie-kvm",
@@ -1186,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "hermit-run-ptrace"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "hermit-detcore",
  "reverie-core",
@@ -1195,14 +1217,14 @@ dependencies = [
 
 [[package]]
 name = "hermit-test-workdir"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "hermit-verify"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "clap",
@@ -2167,6 +2189,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_bytes"
+version = "0.11.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5d440709e79d88e51ac01c4b72fc6cb7314017bb7da9eeff678aa94c10e3ea8"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_core"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2243,6 +2275,17 @@ dependencies = [
  "ryu",
  "serde",
  "unsafe-libyaml",
+]
+
+[[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.0",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -2442,7 +2485,7 @@ dependencies = [
 
 [[package]]
 name = "test-allocator"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "libc",
 ]
@@ -2483,7 +2526,7 @@ dependencies = [
 [[package]]
 name = "testrun-core"
 version = "0.1.0"
-source = "git+https://github.com/rrnewton/agent-utils.git?rev=ac2403a530f1d51b69d22115baecbc567407b1e1#ac2403a530f1d51b69d22115baecbc567407b1e1"
+source = "git+https://github.com/rrnewton/agent-utils.git?rev=db0f7488ce403a82e7166b1db4b973f3057e6840#db0f7488ce403a82e7166b1db4b973f3057e6840"
 dependencies = [
  "libc",
  "serde",

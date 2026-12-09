@@ -1363,6 +1363,11 @@ pub struct GlobalState {
     /// so that `/proc/locks` keeps exactly the guest's own rows
     /// (`procfs::locks::LockLedger`). Locked after `sched`, never before it.
     lock_ledger: Mutex<crate::procfs::locks::LockLedger>,
+    /// Each pseudoterminal reader lock held, by the thread that holds it
+    /// (`GlobalRequest::PtyReader`). A holder that is no longer live loses it
+    /// at the next request for it, and a deregistered thread loses its locks
+    /// at once.
+    pty_readers: Mutex<std::collections::BTreeMap<PtyReaderKey, DetTid>>,
     /// The descriptor table each guest thread holds, as the thread last named
     /// it (`GlobalRequest::HoldTable`, `Detcore::name_table_for_death`): at its
     /// start, and after an exec gave it a new one; forgotten when the thread
@@ -1418,6 +1423,7 @@ pub struct GlobalState {
     /// `--watch`: the run summary's watch part, taken from the access trace
     /// when it is finished.
     watch_summary: Option<detcore_model::summary::WatchRunSummary>,
+    access_trace_error: Option<String>,
 }
 
 /// The stores a process's physical exit must clean up, shared with the
@@ -2098,6 +2104,7 @@ impl GlobalState {
             exec_images: process_exit_cleanup.exec_images,
             process_auxv: process_exit_cleanup.process_auxv,
             lock_ledger: Mutex::new(Default::default()),
+            pty_readers: Mutex::new(Default::default()),
             held_tables: Mutex::new(BTreeMap::new()),
             root_dettid: OnceLock::new(),
             root_image_marked: AtomicBool::new(false),
@@ -2126,6 +2133,7 @@ impl GlobalState {
             preemptions_to_replay,
             network,
             watch_summary: None,
+            access_trace_error: None,
         }
     }
 
@@ -2180,14 +2188,25 @@ impl GlobalState {
             );
         }
         // Output I/O runs without the scheduler mutex.
-        if let Some(writer) = writer
-            && let Err(error) = writer.finish(events)
-        {
-            let path = self.cfg.access_trace.as_ref().map(|p| p.display());
-            warn!(
-                "hermit: the access trace {} is incomplete: {error}",
-                path.map_or_else(String::new, |p| p.to_string())
-            );
+        if let Some(writer) = writer {
+            let capped = writer.capped();
+            match writer.finish(events) {
+                Err(error) => {
+                    let path = self.cfg.access_trace.as_ref().map(|p| p.display());
+                    warn!(
+                        "hermit: the access trace {} is incomplete: {error}",
+                        path.map_or_else(String::new, |p| p.to_string())
+                    );
+                    self.access_trace_error = Some(error.to_string());
+                }
+                Ok(()) if capped => {
+                    self.access_trace_error = Some(
+                        "the access trace stopped at its record or byte cap without its end line"
+                            .to_owned(),
+                    );
+                }
+                Ok(()) => {}
+            }
         }
     }
 
@@ -2681,6 +2700,7 @@ impl GlobalState {
                 let (reasons, total) = crate::detlog::determinism_losses();
                 summary.record_determinism_losses(reasons, total);
                 summary.watch = watch_summary;
+                summary.access_trace_error = self.access_trace_error.take();
                 // No summary is published unless terminal validation and recording
                 // output both succeeded. Output errors retain their ordinary class.
                 if let Some(path) = print_summary_to_json_file {
@@ -5414,6 +5434,13 @@ impl GlobalState {
                     .lock()
                     .unwrap()
                     .remove(&deregistration.dettid);
+                // ... and no pseudoterminal reader lock: a reader that exits
+                // or is killed mid-read frees its terminal, as the kernel's
+                // `atomic_read_lock` is never held past its reader's return.
+                self.pty_readers
+                    .lock()
+                    .unwrap()
+                    .retain(|_, holder| *holder != deregistration.dettid);
                 R::DeregisterThread(self.recv_deregister_thread(from, deregistration).await)
             }
             GlobalRequest::PublishedGuestSigmask(thread) => {
@@ -6218,6 +6245,25 @@ impl GlobalState {
                     .unwrap()
                     .note_lease(process, open_file, lease, slots);
                 R::DescriptionLease(())
+            }
+            GlobalRequest::PtyReader(control) => {
+                let sched = self.lock_rpc_scheduler(false).await;
+                let mut readers = self.pty_readers.lock().unwrap();
+                R::PtyReader(match control {
+                    PtyReaderControl::Acquire(key) => match readers.get(&key) {
+                        Some(holder) if *holder != dtid && sched.thread_is_live(*holder) => false,
+                        _ => {
+                            readers.insert(key, dtid);
+                            true
+                        }
+                    },
+                    PtyReaderControl::Release(key) => {
+                        if readers.get(&key) == Some(&dtid) {
+                            readers.remove(&key);
+                        }
+                        true
+                    }
+                })
             }
             GlobalRequest::LedgerLockRows => {
                 let sched = self.lock_rpc_scheduler(false).await;
@@ -7387,11 +7433,7 @@ impl GlobalState {
                 }
             }
 
-            sched.register_preemption_thread(
-                child_dettid,
-                initial_priority,
-                parent_is_kernel_blocked,
-            );
+            sched.register_preemption_thread(child_dettid, initial_priority);
 
             // Describe *how* the admission side is chosen, but do not resolve it
             // (and in particular do not draw the post-fork PRNG) here: this
@@ -8802,8 +8844,51 @@ pub enum SignalScope {
 /// model an exec carries in digest: `ProcfsFile`'s fdinfo fields, which
 /// `PrepareExec` and `MarkPastFirstExecve` encode by position, and the shared
 /// open-file model; a runtime built at 63 did not digest them, so the two
-/// refuse each other. 64 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 64;
+/// refuse each other. 65 adds `pipe_identity` to the shared open-file
+/// model's open file description: with metadata virtualization off, a
+/// scheduler-managed pipe end keeps its host identity for the reopen check.
+/// 66 adds `PtyReader` and its response, a pseudoterminal's reader lock
+/// (`PtyReaderKey`, `PtyReaderControl`), which a logically blocking pty read
+/// holds across turns as `n_tty_read` holds `atomic_read_lock` (dh-gxmvo
+/// reserves row 80 for it in landing order; it renumbers mechanically to its
+/// parent's revision plus one at each rebase). 66 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 66;
+
+/// A pseudoterminal's reader lock, `GlobalRequest::PtyReader`'s key: the
+/// terminal every reader of it shares, as `n_tty_read`'s
+/// `atomic_read_lock` belongs to the terminal (drivers/tty/n_tty.c:2207-2213
+/// in Linux v6.12).
+#[derive(
+    PartialEq,
+    Debug,
+    Eq,
+    Clone,
+    Copy,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize
+)]
+pub enum PtyReaderKey {
+    /// A slave: its devpts instance and its device number, which every open
+    /// of that terminal shares.
+    Slave { dev: u64, rdev: u64 },
+    /// A master: its open file description, which only its own descriptors
+    /// name (every ptmx master stats as the same device).
+    Master(OpenFileId),
+}
+
+/// `GlobalRequest::PtyReader`: take or give back a pseudoterminal's reader
+/// lock for the calling thread (`crate::syscalls::helpers::PtyRead`).
+#[derive(PartialEq, Debug, Eq, Clone, Copy, Serialize, Deserialize)]
+pub enum PtyReaderControl {
+    /// Take the lock if it is free, already the caller's, or held by a
+    /// thread that is no longer live (one that exited or was killed while
+    /// it read); answers whether the caller now holds it.
+    Acquire(PtyReaderKey),
+    /// Give the caller's lock back; answers `true`.
+    Release(PtyReaderKey),
+}
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -9873,6 +9958,9 @@ pub enum GlobalRequest {
     /// line spells), or none, and how many slots of the caller's table name
     /// it (`procfs::locks::LockLedger::note_lease`). Appended last.
     DescriptionLease(OpenFileId, Option<String>, u32),
+    /// Take or give back a pseudoterminal's reader lock for the calling
+    /// thread (`crate::syscalls::helpers::PtyRead`). Appended last.
+    PtyReader(PtyReaderControl),
 }
 
 /// What a guest thread publishes of its CPU accounting with a request
@@ -10327,6 +10415,9 @@ pub enum GlobalResponse {
     FdinfoLockOwners(Result<Vec<i64>, String>),
     /// The ledger noted the description's lease. Appended last.
     DescriptionLease(()),
+    /// The answer to `GlobalRequest::PtyReader`: whether the caller holds the
+    /// lock it asked for (always `true` for a release). Appended last.
+    PtyReader(bool),
 }
 
 /// Read only the mapping predicate through a backend's synchronous external
@@ -12401,8 +12492,10 @@ where
 /// Unlike an ordinary clone, the parent cannot perform this registration
 /// because the kernel has blocked it until the child execs or exits. The child
 /// therefore registers itself, carrying the inherited parent identity, flags,
-/// and starting priority. The starting priority is derived the same way as an
-/// ordinary clone so that chaos and replay scheduling stay deterministic.
+/// and starting priority. The starting priority is chosen as for an ordinary
+/// clone, so that chaos and replay scheduling stay deterministic: the default
+/// priority in plain mode, the replayed priority under a schedule replay, and
+/// a chaos draw (from entropy the parent drew before it blocked) under chaos.
 pub async fn create_vfork_child_thread<G, T>(
     guest: &mut G,
     child_dettid: DetTid,
@@ -12420,12 +12513,16 @@ pub async fn create_vfork_child_thread<G, T>(
             "vfork child priority entropy missing in chaos mode",
         )))
     } else {
-        // POSIX vfork suspends the parent until the child execs or _exits. Give
-        // the vfork child a strictly higher priority (lower number) than the
-        // parent's DEFAULT_PRIORITY so the deterministic scheduler always runs
-        // the child first, rather than round-robining the parent and child at
-        // equal priority (which leaves fork/exec ordering nondeterministic).
-        Some(DEFAULT_PRIORITY - 1)
+        // An ordinary clone child's priority. POSIX vfork suspends the parent
+        // until the child execs or _exits, and inside that interval the vfork
+        // barrier already runs this child before every other thread while it
+        // is queued, whatever its priority (`gated_child` in
+        // `Scheduler::step3_peek`); a child polling a call that is not ready
+        // competes by priority instead. A better
+        // priority would outlive the interval: it is the thread's persistent
+        // priority, so after an exec the new program's first thread would
+        // outrank every other thread and starve them all by spinning.
+        Some(DEFAULT_PRIORITY)
     };
 
     let resp = send_and_update_time(
@@ -14766,6 +14863,23 @@ pub(crate) async fn note_description_lease<G, T>(
     .1
     {
         GlobalResponse::DescriptionLease(()) => {}
+        _ => unreachable!(),
+    }
+}
+
+/// Take or give back a pseudoterminal's reader lock for the calling thread
+/// (`GlobalRequest::PtyReader`); answers whether it now holds the lock it
+/// asked for, and `true` for a release.
+pub(crate) async fn pty_reader<G, T>(guest: &mut G, control: PtyReaderControl) -> bool
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    match send_and_update_time(guest, GlobalRequest::PtyReader(control))
+        .await
+        .1
+    {
+        GlobalResponse::PtyReader(holds) => holds,
         _ => unreachable!(),
     }
 }
@@ -18156,17 +18270,16 @@ mod tests {
             );
             let sched = state.sched.lock().unwrap();
             assert_eq!(sched.priorities[&child], priority);
+            // The root, an ordinary clone and a vfork child are all born at
+            // the default priority in a run without a replayed schedule, so
+            // each records that, whatever its dispatch band.
             assert_eq!(
                 sched
                     .preemption_writer
                     .as_ref()
                     .unwrap()
                     .current_priority(child),
-                if is_vfork {
-                    DEFAULT_PRIORITY - 1
-                } else {
-                    DEFAULT_PRIORITY
-                }
+                DEFAULT_PRIORITY
             );
             assert_eq!((sched.turn, sched.committed_time), before);
         }
@@ -23757,7 +23870,7 @@ mod tests {
                         0,
                         CloneFlags::CLONE_VFORK | CloneFlags::CLONE_VM,
                         libc::SIGCHLD,
-                        Some(DEFAULT_PRIORITY - 1),
+                        Some(DEFAULT_PRIORITY),
                     ),
                 ),
             )
@@ -24203,7 +24316,7 @@ mod tests {
                         0,
                         CloneFlags::CLONE_VFORK | CloneFlags::CLONE_VM,
                         libc::SIGCHLD,
-                        Some(DEFAULT_PRIORITY - 1),
+                        Some(DEFAULT_PRIORITY),
                     ),
                 ),
             )

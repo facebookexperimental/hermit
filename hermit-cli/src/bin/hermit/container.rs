@@ -248,8 +248,16 @@ enum Backing {
 /// replaces a directory holding a symbolic link the target crossed).
 #[derive(Debug, Default)]
 struct InstallTimeTree {
-    /// The plan's mounts so far: where each was mounted, and what it shows.
-    layers: Vec<(PathBuf, Backing)>,
+    /// What the plan's mounts so far show, by mountpoint: the latest mount at
+    /// each one (a later mount at the same path covers an earlier one). Keyed
+    /// by path, so that a lookup probes only the ancestors of the path it
+    /// resolves, never every mount installed before it: a plan holds one
+    /// mount per entry of the staged `/etc`, hundreds on a typical host.
+    layers: std::collections::HashMap<PathBuf, Backing>,
+    /// How many mountpoints [`Self::backing_of`] has compared against the
+    /// paths it looked up: the work a test bounds.
+    #[cfg(test)]
+    probes: std::cell::Cell<usize>,
 }
 
 impl InstallTimeTree {
@@ -257,27 +265,25 @@ impl InstallTimeTree {
     const MAX_LINKS: usize = 40;
 
     /// Where the contents at the resolved guest path `path` come from: the
-    /// latest of the plan's mounts at `path` or above it, or the host.
+    /// latest of the plan's mounts at the deepest of its mountpoints at or
+    /// above `path`, or the host. A mountpoint is at or above `path` exactly
+    /// when it is one of `path`'s ancestors (`path` itself included), so the
+    /// lookup visits those, deepest first, and nothing else.
     fn backing_of(&self, path: &Path) -> Backing {
-        let layer = self
-            .layers
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (mountpoint, backing))| {
-                let rest = path.strip_prefix(mountpoint).ok()?;
-                Some((mountpoint.components().count(), index, rest, backing))
-            })
-            .max_by_key(|(depth, index, _, _)| (*depth, *index));
+        let layer = path.ancestors().find_map(|mountpoint| {
+            #[cfg(test)]
+            self.probes.set(self.probes.get() + 1);
+            let backing = self.layers.get(mountpoint)?;
+            Some((path.strip_prefix(mountpoint).ok()?, backing))
+        });
         match layer {
             None => Backing::Host(path.to_path_buf()),
-            Some((_, _, rest, Backing::Host(source))) => {
-                Backing::Host(if rest.as_os_str().is_empty() {
-                    source.clone()
-                } else {
-                    source.join(rest)
-                })
-            }
-            Some((_, _, _, Backing::Fresh)) => Backing::Fresh,
+            Some((rest, Backing::Host(source))) => Backing::Host(if rest.as_os_str().is_empty() {
+                source.clone()
+            } else {
+                source.join(rest)
+            }),
+            Some((_, Backing::Fresh)) => Backing::Fresh,
         }
     }
 
@@ -343,7 +349,7 @@ impl InstallTimeTree {
             }
             None => (Backing::Fresh, None),
         };
-        self.layers.push((mountpoint.clone(), backing));
+        self.layers.insert(mountpoint.clone(), backing);
         (Some(mountpoint), source)
     }
 }
@@ -656,6 +662,90 @@ impl EtcStage {
     /// `guest_path` (named by its file name under `/etc`).
     fn file(&self, guest_path: &Path) -> PathBuf {
         self.stage.join(guest_path.file_name().unwrap_or_default())
+    }
+}
+
+impl Drop for EtcStage {
+    /// The stage keeps each mirrored directory's host mode, because the guest
+    /// stats them through its `/etc`, and a read-only one (a read-only host
+    /// `/etc`, or a read-only directory on a host-submount path) leaves its
+    /// owner unable to unlink the entries inside it. `TempDir`'s own removal
+    /// then fails, ignores the error and leaks the tree into the temp
+    /// directory (https://github.com/facebookexperimental/hermit/issues/584).
+    /// So give the owner its access back first, then remove the tree here and
+    /// report, by path, a removal that still fails. [`frozen_etc_stage`]
+    /// builds this guard before it stages anything, so a failed setup is
+    /// removed the same way.
+    fn drop(&mut self) {
+        let root = self._dir.path();
+        if let Ok(root) = CString::new(root.as_os_str().as_bytes()) {
+            restore_owner_access(libc::AT_FDCWD, &root);
+        }
+        if let Err(error) = fs::remove_dir_all(root) {
+            tracing::warn!(
+                "Failed to remove the staged guest /etc at {}: {error}",
+                root.display()
+            );
+        }
+    }
+}
+
+/// Add owner read, write and search to the directory `name` (relative to the
+/// directory descriptor `parent`) and to every directory below it, each
+/// before it is listed, so one its owner could neither list nor search opens
+/// up too. Each directory is opened `O_PATH | O_DIRECTORY | O_NOFOLLOW`
+/// relative to its parent's descriptor and changed through its own
+/// descriptor, so a symbolic link is never followed or changed, even one that
+/// replaces a directory during the walk. A directory whose owner already has
+/// all three is not changed. Errors are left to the removal that follows,
+/// which reports them.
+fn restore_owner_access(parent: libc::c_int, name: &std::ffi::CStr) {
+    // SAFETY: `openat` only reads its arguments, which hold what it needs:
+    // - `parent` is `AT_FDCWD`, the special value for the current directory
+    //   that the root call passes, or the caller's `dir`, an open descriptor
+    //   that caller keeps open across this recursion;
+    // - `name` is a `CStr`, so the pointer names a NUL-terminated string
+    //   that outlives the call;
+    // - the flags open a path handle that needs no read permission
+    //   (`O_PATH`), closed on exec (`O_CLOEXEC`). `O_NOFOLLOW` applies to the
+    //   last component only, and with `O_PATH` alone it would open a
+    //   symbolic link itself; `O_DIRECTORY` is what refuses one (`ENOTDIR`).
+    //   The root call's absolute path still follows symbolic links in its
+    //   earlier components, as any path to the stage root does; a child's
+    //   name has no earlier components.
+    // A descriptor it returns is new and unowned, and the `File` below takes
+    // it at once, before any early return.
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return;
+    }
+    // SAFETY: `fd` is the new descriptor `openat` just returned; nothing
+    // else owns or closes it.
+    let dir = unsafe { File::from_raw_fd(fd) };
+    let Ok(metadata) = dir.metadata() else {
+        return;
+    };
+    // `fchmod` refuses an `O_PATH` descriptor; its `/proc/self/fd` link names
+    // exactly the directory opened above. A directory whose owner already
+    // has read, write and search is left as it is.
+    let by_fd = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let mode = metadata.mode() & 0o7777;
+    if mode & 0o700 != 0o700 {
+        let _ = fs::set_permissions(&by_fd, fs::Permissions::from_mode(mode | 0o700));
+    }
+    let Ok(entries) = fs::read_dir(&by_fd) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Ok(child) = CString::new(entry.file_name().as_bytes()) {
+            restore_owner_access(dir.as_raw_fd(), &child);
+        }
     }
 }
 
@@ -1551,12 +1641,31 @@ fn frozen_etc_stage(
     group: Option<(&[u8], &[u8])>,
     cache: Option<(&CapturedLdSoCache, &[u8])>,
 ) -> Result<Option<FrozenEtcStage>, Error> {
+    frozen_etc_stage_in(&tempfile::env::temp_dir(), etc, group, cache)
+}
+
+/// [`frozen_etc_stage`], creating its private temp directory in `temp`.
+fn frozen_etc_stage_in(
+    temp: &Path,
+    etc: &Path,
+    group: Option<(&[u8], &[u8])>,
+    cache: Option<(&CapturedLdSoCache, &[u8])>,
+) -> Result<Option<FrozenEtcStage>, Error> {
     if group.is_none() && cache.is_none() {
         return Ok(None);
     }
     require_guest_etc_stage(etc)?;
-    let dir = tempfile::TempDir::new().context("Failed to create the private staged guest /etc")?;
-    let stage = dir.path().join("etc");
+    let dir = tempfile::TempDir::new_in(temp)
+        .context("Failed to create the private staged guest /etc")?;
+    // The guard owns the stage from here on, so every return below -- an
+    // error after a read-only mode is applied included -- removes the stage
+    // through its Drop. The frozen files are recorded once they are staged.
+    let mut guard = EtcStage {
+        stage: dir.path().join("etc"),
+        _dir: dir,
+        _frozen: Vec::new(),
+    };
+    let stage = guard.stage.clone();
     fs::create_dir(&stage).context("Failed to create the staged guest /etc")?;
     // The staged root keeps the host `/etc` mode, so the guest's `/etc`
     // directory stats as the host's does rather than as a temp directory.
@@ -1596,13 +1705,10 @@ fn frozen_etc_stage(
         roots.push(MountInfoRootSource::new(file, guest, root)?);
         mounts.push(PlannedMount::hermit(Mount::bind(file, guest).readonly()));
     }
+    guard._frozen = frozen.iter().map(|(file, _, _)| file.clone()).collect();
     Ok(Some(FrozenEtcStage {
         mounts,
-        stage: EtcStage {
-            _dir: dir,
-            stage,
-            _frozen: frozen.iter().map(|(file, _, _)| file.clone()).collect(),
-        },
+        stage: guard,
         roots,
     }))
 }
@@ -6362,6 +6468,142 @@ mod tests {
         );
     }
 
+    /// Installing one mount of a plan compares a number of mountpoints set by
+    /// the paths it resolves (their ancestors), never by how many mounts the
+    /// plan installed before it. A plan holds one bind per entry of the
+    /// staged `/etc` (hundreds on a typical host), so a lookup that compared
+    /// every earlier mount made a launch quadratic in the plan's length. A
+    /// count of comparisons, not time: the last of many sibling binds, shaped
+    /// exactly like the first, may cost no more probes than the first did.
+    #[test]
+    fn installing_a_mount_costs_no_more_however_many_mounts_precede_it() {
+        const SIBLINGS: usize = 256;
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let mut tree = InstallTimeTree::default();
+        tree.install(&container_proc_mount());
+        let probes = (0..SIBLINGS)
+            .map(|index| {
+                let name = format!("entry{index:04}");
+                let before = tree.probes.get();
+                tree.install(&Mount::bind(
+                    root.join("host").join(&name),
+                    root.join("stage").join(&name),
+                ));
+                tree.probes.get() - before
+            })
+            .collect::<Vec<_>>();
+        let (first, last) = (probes[0], probes[SIBLINGS - 1]);
+        assert!(first > 0, "the count observed no lookup: {probes:?}");
+        assert!(
+            last <= first,
+            "installing bind {SIBLINGS} of {SIBLINGS} compared {last} mountpoints, \
+             the first only {first}: a lookup's cost grows with the plan"
+        );
+    }
+
+    /// [`InstallTimeTree`] resolves what a scan of every layer resolved (the
+    /// lookup it replaced, kept here as the reference): for every path, the
+    /// latest mount at the deepest mountpoint at or above it, or the host
+    /// where there is none. Checked after each install of every order of a
+    /// plan that exercises each rule: one mountpoint mounted three times,
+    /// once spelled with a trailing slash (the latest wins), nested
+    /// mountpoints installed in either order (the deeper wins even when
+    /// installed first), `/` itself, a fresh filesystem over a host bind and
+    /// under one, a bind whose source an earlier mount may cover, and paths
+    /// that no mount, or only `/`, covers.
+    #[test]
+    fn install_time_tree_resolves_what_a_scan_of_every_layer_resolves() {
+        fn scan(layers: &[(PathBuf, Backing)], path: &Path) -> Backing {
+            let layer = layers
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (mountpoint, backing))| {
+                    let rest = path.strip_prefix(mountpoint).ok()?;
+                    Some((mountpoint.components().count(), index, rest, backing))
+                })
+                .max_by_key(|(depth, index, _, _)| (*depth, *index));
+            match layer {
+                None => Backing::Host(path.to_path_buf()),
+                Some((_, _, rest, Backing::Host(source))) => {
+                    Backing::Host(if rest.as_os_str().is_empty() {
+                        source.clone()
+                    } else {
+                        source.join(rest)
+                    })
+                }
+                Some((_, _, _, Backing::Fresh)) => Backing::Fresh,
+            }
+        }
+        fn orders(items: &[usize]) -> Vec<Vec<usize>> {
+            if items.is_empty() {
+                return vec![Vec::new()];
+            }
+            (0..items.len())
+                .flat_map(|position| {
+                    let mut rest = items.to_vec();
+                    let first = rest.remove(position);
+                    orders(&rest).into_iter().map(move |mut order| {
+                        order.insert(0, first);
+                        order
+                    })
+                })
+                .collect()
+        }
+        // Nothing exists below `root`: no path the tree resolves crosses a
+        // symbolic link, so each mount's mountpoint is its target as spelled.
+        let scratch = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let at = |rest: &str| root.join(rest);
+        let plan = [
+            Mount::bind(at("one"), at("a")),
+            Mount::tmpfs(at("a/b")),
+            Mount::bind(at("two"), at("a/")),
+            Mount::bind(at("over-root"), "/"),
+            Mount::bind(at("a/three"), at("a/b/c")),
+            Mount::bind(at("four"), at("a")),
+        ];
+        let paths = [
+            PathBuf::from("/"),
+            PathBuf::from("/x"),
+            at("a"),
+            at("a/"),
+            at("a/b"),
+            at("a/b/c"),
+            at("a/b/c/d"),
+            at("a/bc"),
+            at("ab"),
+            at("a/x/y"),
+            at("one/z"),
+        ];
+        let mut compared = 0;
+        for order in orders(&(0..plan.len()).collect::<Vec<_>>()) {
+            let mut tree = InstallTimeTree::default();
+            let mut layers = Vec::new();
+            for index in std::iter::once(None).chain(order.into_iter().map(Some)) {
+                if let Some(index) = index {
+                    let mount = &plan[index];
+                    let mountpoint = mount.get_target().components().collect::<PathBuf>();
+                    let backing = match mount.get_source().filter(|_| is_bind_mount(mount)) {
+                        Some(source) => scan(&layers, source),
+                        None => Backing::Fresh,
+                    };
+                    assert_eq!(tree.install(mount).0, Some(mountpoint.clone()));
+                    layers.push((mountpoint, backing));
+                }
+                for path in &paths {
+                    assert_eq!(
+                        tree.backing_of(path),
+                        scan(&layers, path),
+                        "{path:?} over {layers:?}"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        assert_eq!(compared, 720 * 7 * paths.len());
+    }
+
     /// Each installation's mountpoint is the one its target resolved to when
     /// the setup installed it, over the plan's earlier mounts: a bind at
     /// opt/x crosses the symbolic link x -> foo in the first bind at opt, so
@@ -7637,6 +7879,334 @@ mod tests {
                 true
             ),
             "(first read, read after the host rename, frozen write errno, saw the go signal)"
+        );
+    }
+
+    // The staged /etc keeps host directory modes, and a read-only one must not
+    // stop its removal: not when the guard drops, and not when setup fails
+    // after a read-only directory is staged. Without the guard's own cleanup,
+    // TempDir's removal fails inside such a directory, ignores the error and
+    // leaks the whole stage into the temp directory. Root ignores directory
+    // modes, so the leak exists only for a non-root owner: each such test
+    // first checks that precondition and says by name when it cannot be
+    // exercised. A leaked tree is removed by the test itself before it fails,
+    // so no run leaves one.
+    fn etc_stage_leaked(root: PathBuf) -> Option<PathBuf> {
+        fn grant_owner(path: &Path) {
+            if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+                    grant_owner(&entry.path());
+                }
+            }
+        }
+        if !root.exists() {
+            return None;
+        }
+        grant_owner(&root);
+        let _ = fs::remove_dir_all(&root);
+        Some(root)
+    }
+
+    /// Whether this process is refused unlinking an entry inside its own
+    /// read-only directory, which the leak needs. When it is not (root, or
+    /// CAP_DAC_OVERRIDE), say so naming `test`, which then shows nothing.
+    fn owner_is_refused_by_read_only_directories(test: &str) -> bool {
+        let probe = tempfile::tempdir().unwrap();
+        let dir = probe.path().join("read-only");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("entry"), b"").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let refused = fs::remove_file(dir.join("entry"))
+            .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        if !refused {
+            eprintln!(
+                "NOT EXERCISED: {test}: this process may unlink inside a read-only \
+                 directory (root or CAP_DAC_OVERRIDE), so the staged /etc cannot leak here"
+            );
+        }
+        refused
+    }
+
+    // (a) Through the real builder: the staged root takes the host /etc mode,
+    // here 0555, and holds the frozen file and a mirrored entry.
+    #[test]
+    fn etc_stage_drop_removes_a_read_only_root() {
+        if !owner_is_refused_by_read_only_directories("etc_stage_drop_removes_a_read_only_root") {
+            return;
+        }
+        let sandbox = tempfile::tempdir().unwrap();
+        let etc = sandbox.path().join("etc");
+        fs::create_dir(&etc).unwrap();
+        fs::write(etc.join("hosts"), b"HOSTS").unwrap();
+        fs::set_permissions(&etc, fs::Permissions::from_mode(0o555)).unwrap();
+        let built = frozen_etc_stage(
+            &etc,
+            Some((b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT)),
+            None,
+        );
+        fs::set_permissions(&etc, fs::Permissions::from_mode(0o755)).unwrap();
+        let staged = built
+            .unwrap()
+            .expect("a frozen group builds a staged /etc")
+            .stage;
+        assert_eq!(fs::metadata(&staged.stage).unwrap().mode() & 0o777, 0o555);
+        let root = staged._dir.path().to_path_buf();
+        drop(staged);
+        let leaked = etc_stage_leaked(root);
+        assert!(
+            leaked.is_none(),
+            "the staged /etc outlived its guard: {leaked:?}"
+        );
+    }
+
+    // (b) A nested read-only directory, as a host submount path is mirrored
+    // entry by entry with its host mode.
+    #[test]
+    fn etc_stage_drop_removes_a_nested_read_only_directory() {
+        if !owner_is_refused_by_read_only_directories(
+            "etc_stage_drop_removes_a_nested_read_only_directory",
+        ) {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let stage = dir.path().join("etc");
+        let deep = stage.join("pki/ca-trust/extracted/pem/directory-hash");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("cert.pem"), b"CERT").unwrap();
+        fs::set_permissions(&deep, fs::Permissions::from_mode(0o555)).unwrap();
+        let root = dir.path().to_path_buf();
+        drop(EtcStage {
+            _dir: dir,
+            stage,
+            _frozen: Vec::new(),
+        });
+        let leaked = etc_stage_leaked(root);
+        assert!(
+            leaked.is_none(),
+            "the staged /etc outlived its guard: {leaked:?}"
+        );
+    }
+
+    // (c) A setup error after a read-only directory is staged. A 0444 host
+    // /etc can be listed but not searched, so staging it succeeds and the
+    // staged root takes its mode; pinning the frozen group file inside that
+    // root then needs search permission and fails. The failed setup must not
+    // leave its stage behind.
+    #[test]
+    fn etc_stage_setup_error_removes_a_read_only_stage() {
+        if !owner_is_refused_by_read_only_directories(
+            "etc_stage_setup_error_removes_a_read_only_stage",
+        ) {
+            return;
+        }
+        let sandbox = tempfile::tempdir().unwrap();
+        let etc = sandbox.path().join("etc");
+        fs::create_dir(&etc).unwrap();
+        fs::write(etc.join("hosts"), b"HOSTS").unwrap();
+        let temp = sandbox.path().join("tmp");
+        fs::create_dir(&temp).unwrap();
+        fs::set_permissions(&etc, fs::Permissions::from_mode(0o444)).unwrap();
+        let built = frozen_etc_stage_in(
+            &temp,
+            &etc,
+            Some((b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT)),
+            None,
+        );
+        fs::set_permissions(&etc, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            built.is_err(),
+            "pinning a frozen file inside a 0444 staged root must fail"
+        );
+        let leaked: Vec<PathBuf> = fs::read_dir(&temp)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| etc_stage_leaked(entry.path()))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "the failed setup left its staged /etc behind: {leaked:?}"
+        );
+    }
+
+    // (d) Directories their owner can neither list nor search (0000), one
+    // inside the other: each must be opened up before it is listed, or the
+    // inner one is never reached.
+    #[test]
+    fn etc_stage_drop_removes_nested_unlistable_directories() {
+        if !owner_is_refused_by_read_only_directories(
+            "etc_stage_drop_removes_nested_unlistable_directories",
+        ) {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let stage = dir.path().join("etc");
+        let outer = stage.join("outer");
+        let inner = outer.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("entry"), b"ENTRY").unwrap();
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o000)).unwrap();
+        let root = dir.path().to_path_buf();
+        drop(EtcStage {
+            _dir: dir,
+            stage,
+            _frozen: Vec::new(),
+        });
+        let leaked = etc_stage_leaked(root);
+        assert!(
+            leaked.is_none(),
+            "the staged /etc outlived its guard: {leaked:?}"
+        );
+    }
+
+    // (e) A symbolic link in the stage to a directory outside it is removed
+    // as a link: the walk never follows it, so that directory keeps its mode.
+    #[test]
+    fn etc_stage_drop_leaves_a_linked_directory_alone() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o555)).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let stage = dir.path().join("etc");
+        fs::create_dir(&stage).unwrap();
+        std::os::unix::fs::symlink(&target, stage.join("link")).unwrap();
+        let root = dir.path().to_path_buf();
+        drop(EtcStage {
+            _dir: dir,
+            stage,
+            _frozen: Vec::new(),
+        });
+        let target_mode = fs::metadata(&target).unwrap().mode() & 0o7777;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let leaked = etc_stage_leaked(root);
+        assert!(
+            leaked.is_none(),
+            "the staged /etc outlived its guard: {leaked:?}"
+        );
+        assert_eq!(
+            target_mode, 0o555,
+            "removing the stage changed a directory outside it through a link"
+        );
+    }
+
+    // (f) Only a directory whose owner lacks read, write or search is changed.
+    // One that already grants all three keeps its mode and gets no chmod: the
+    // inotify `IN_ATTRIB` event every chmod raises, same mode or not, never
+    // comes for it. (Its change time is checked too, though a same-mode chmod
+    // moves that only on kernels and filesystems with fine-grained change
+    // times.) Each directory missing one of the three bits opens to the
+    // owner: 0555 (no write), 0300 (no read) and 0600 (no search), each
+    // holding an entry. The same watch must report each of those three
+    // chmods by name, so a watch that delivers nothing fails instead of
+    // passing. The tree is opened and removed before any assert.
+    #[test]
+    fn restore_owner_access_changes_only_directories_that_need_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = dir.path().join("open");
+        let shut = [
+            ("no-write", 0o555, 0o755),
+            ("no-read", 0o300, 0o700),
+            ("no-search", 0o600, 0o700),
+        ];
+        for (name, _, _) in shut {
+            fs::create_dir_all(open.join(name)).unwrap();
+            fs::write(open.join(name).join("entry"), b"ENTRY").unwrap();
+        }
+        for (name, mode, _) in shut {
+            fs::set_permissions(open.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = CString::new(open.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `inotify_init1` takes no pointer; the descriptor it returns
+        // is owned just below.
+        let inotify = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(
+            inotify >= 0,
+            "inotify_init1: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: `inotify_init1` returned a new owned descriptor.
+        let inotify = unsafe { OwnedFd::from_raw_fd(inotify) };
+        // SAFETY: the descriptor is owned above, and `path` is a NUL-terminated
+        // CString that outlives the call.
+        let watch =
+            unsafe { libc::inotify_add_watch(inotify.as_raw_fd(), path.as_ptr(), libc::IN_ATTRIB) };
+        assert!(
+            watch >= 0,
+            "inotify_add_watch: {}",
+            io::Error::last_os_error()
+        );
+        let before = fs::metadata(&open).unwrap();
+        restore_owner_access(libc::AT_FDCWD, &path);
+        let after = fs::metadata(&open).unwrap();
+        // The events for `open` itself are those with no name; a child's
+        // chmod reports with its name.
+        let mut events = [0_u8; 4096];
+        // SAFETY: reads into an owned buffer of the length given.
+        let got = unsafe {
+            libc::read(
+                inotify.as_raw_fd(),
+                events.as_mut_ptr().cast(),
+                events.len(),
+            )
+        };
+        let read_error = io::Error::last_os_error();
+        let header = std::mem::size_of::<libc::inotify_event>();
+        let mut on_open = 0;
+        let mut on_children = Vec::new();
+        let mut offset = 0;
+        while got > 0 && offset + header <= got as usize {
+            let mask = u32::from_ne_bytes(events[offset + 4..offset + 8].try_into().unwrap());
+            let len = u32::from_ne_bytes(events[offset + 12..offset + 16].try_into().unwrap());
+            let name = &events[offset + header..offset + header + len as usize];
+            if mask & libc::IN_ATTRIB != 0 {
+                if len == 0 {
+                    on_open += 1;
+                } else {
+                    let end = name
+                        .iter()
+                        .position(|&byte| byte == 0)
+                        .unwrap_or(name.len());
+                    on_children.push(String::from_utf8_lossy(&name[..end]).into_owned());
+                }
+            }
+            offset += header + len as usize;
+        }
+        on_children.sort();
+        let opened: Vec<_> = shut
+            .iter()
+            .map(|&(name, mode, expected)| {
+                let now = fs::metadata(open.join(name)).unwrap().mode() & 0o7777;
+                (name, mode, expected, now)
+            })
+            .collect();
+        // Everything the asserts need is read; open the whole tree to its
+        // owner and remove it first, so a failing run leaves nothing behind
+        // in the temp directory, as the suite's convention above requires.
+        assert!(etc_stage_leaked(open.clone()).is_some());
+        for (name, mode, expected, now) in opened {
+            assert_eq!(now, expected, "{name} ({mode:o}) opens to its owner");
+        }
+        // The watch was live in this run: each of the three child chmods
+        // arrived, by name. Only then does no event for `open` mean no chmod.
+        assert_eq!(
+            on_children,
+            ["no-read", "no-search", "no-write"],
+            "inotify read returned {got} ({read_error})"
+        );
+        assert_eq!(on_open, 0, "a directory that needed nothing was chmodded");
+        assert_eq!(
+            after.mode() & 0o7777,
+            0o755,
+            "an open directory keeps its mode"
+        );
+        assert_eq!(
+            (after.ctime(), after.ctime_nsec()),
+            (before.ctime(), before.ctime_nsec()),
+            "a directory that needed nothing kept its change time"
         );
     }
 

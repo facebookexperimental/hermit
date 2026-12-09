@@ -25,12 +25,19 @@ paths.
 
 Its guest output depends on the seven CPUID bits of
 https://github.com/facebookexperimental/hermit/issues/124, so it
-is the bit-for-bit replay oracle for the legacy-table
+was the bit-for-bit replay oracle for the legacy-table
 migration: replayed on the legacy table it prints the seven
 LEAK lines in
 `7a1b8833fde348c785270b61161d3a17-expected-stdout.txt` byte for
 byte; on the psABI table the same guest prints FIXED lines and
 exits nonzero, so a broken migration cannot pass.
+
+Since RECORD_VERSION 0x1aa, which changed the priority of a vfork
+child under every older recording, replay refuses this recording
+by its version, and the 0x1a1 replayer was the last to replay it.
+It stays as the fixture for that refusal and for the psABI era's
+table-digest gate, which its copies edited to the current version
+exercise.
 
 Nothing was normalized after recording: editing the recorded
 program path breaks the recording's bootstrap exec request
@@ -44,3 +51,27 @@ point gdb at that snapshot for symbols. The test
 `the_checked_in_pre_psabi_recording_carries_no_host_environment`
 scans every file here for host paths, host names, and internal
 names, and fails if a future re-record leaks them.
+
+`8c7a2e4565e34dd8af7eaf087de353bc/` is the same guest recorded
+again at RECORD_VERSION 0x1aa, on 2026-11-22, with a hermit binary
+built from the change that introduced 0x1aa (binary sha256
+aaed04cf796f181448a21948504c4dfc18427eddc655a251d251b526bbb1500b),
+so that a genuine recording at the current version is replayed bit
+for bit (`a_genuine_current_version_recording_replays_bit_for_bit`).
+The recipe is the one above, made exact:
+
+1. Copy the guest out of the pre-split fixture's `exec_files/`
+   snapshot (sha256 4587db6d...2479c, the static leak-reporting
+   probe) to `/tmp/v2record/work/cpuid-v2-probe`, mode 755.
+2. From `/tmp/v2record/work`, with `HERMIT_DATA_DIR=/tmp/v2record/store`,
+   run `hermit record start --cpu-profile=x86-64-v2 --base-env=minimal
+   -- /tmp/v2record/work/cpuid-v2-probe`, with the guest's stdout
+   through a pipe into `<ID>-expected-stdout.txt`.
+3. Check in the recording without its top-level `exe` file.
+
+On the psABI table it records, the guest prints a FIXED line for
+each of the seven bits and exits 1; replay reproduces both, and it
+binds the table by the recorded `cpu_table_digest`. When
+RECORD_VERSION moves, replay refuses this recording by its version:
+record it again the same way in that change, and update its ID in
+that test and in the host-environment scan.

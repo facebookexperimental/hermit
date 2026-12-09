@@ -1,3 +1,9 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 """Small regression tests for nightly append-only publication handoffs."""
 
 import copy
@@ -490,6 +496,28 @@ class RetentionTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(b"requires one builder-config path", result.stderr)
 
+    def test_check_retention_also_requires_the_applicable_cell_count(self):
+        # The rebuild asks check-retention before an expensive rebuild, so a pin
+        # that declares no applicable population is refused there, not after.
+        declared = json.loads(BUILDER.read_bytes())["applicable_cell_count"]
+        result = self.helper("check-retention", BUILDER)
+        self.assertIn(
+            f"builder config applicable_cell_count is {declared}".encode(), result.stdout
+        )
+        for case, value in (("missing", None), ("zero", 0), ("bool", True), ("text", "4282")):
+            config = {"retention": self.retention}
+            if value is not None:
+                config["applicable_cell_count"] = value
+            with self.subTest(case=case):
+                result = self.helper(
+                    "check-retention", self.config(text=json.dumps(config)), check=False
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    b"applicable_cell_count is missing or not a positive integer",
+                    result.stderr,
+                )
+
     def test_not_before_is_inclusive_to_the_second(self):
         retention = dict(self.retention, budget_bytes=10**12)
         self.set_published("4", NOT_BEFORE)
@@ -735,6 +763,9 @@ class PublicationGateTests(unittest.TestCase):
         self.root = Path(directory.name)
         baseline = json.loads(PINS.read_bytes())
         self.template = copy.deepcopy(baseline["releases"][-1])
+        # The applicable population each summary() tree serves, which check()
+        # declares in its builder config unless a test names another count.
+        self.applicable = {}
 
     def pin(self, identity, green, red):
         pin = copy.deepcopy(self.template)
@@ -755,23 +786,50 @@ class PublicationGateTests(unittest.TestCase):
             "releases": sorted(pins, key=lambda pin: pin["identity"]),
         }
 
-    def summary(self, name, passes, red, when, never=3):
+    def summary(self, name, passes, red, when, never=3, not_applicable=0):
+        applicable = {"never_run_by_policy": False}
         cells = (
-            [{"latest_result": "pass", "latest_result_time": when}] * passes
-            + [{"latest_result": "product_failure", "latest_result_time": when}] * red
-            + [{"latest_result": None, "latest_result_time": None}] * never
+            [{"latest_result": "pass", "latest_result_time": when, **applicable}] * passes
+            + [
+                {"latest_result": "product_failure", "latest_result_time": when, **applicable}
+            ]
+            * red
+            + [{"latest_result": None, "latest_result_time": None, **applicable}] * never
+            + [
+                {
+                    "latest_result": None,
+                    "latest_result_time": None,
+                    "never_run_by_policy": True,
+                }
+            ]
+            * not_applicable
         )
         path = self.root / name / "data" / "site-summary.json.gz"
         path.parent.mkdir(parents=True)
         with gzip.open(path, "wb") as stream:
             stream.write(json.dumps({"cells": cells}).encode())
+        self.applicable[self.root / name] = passes + red + never
         return path
 
-    def check(self, proposed, published, tree, served):
+    def builder_config(self, name, applicable_cell_count):
+        """The checked-in builder config with its applicable_cell_count replaced
+        (None removes it)."""
+        config = json.loads(BUILDER.read_bytes())
+        config.pop("applicable_cell_count", None)
+        if applicable_cell_count is not None:
+            config["applicable_cell_count"] = applicable_cell_count
+        path = self.root / name
+        path.write_text(json.dumps(config))
+        return path
+
+    def check(self, proposed, published, tree, served, applicable=None, config=None):
         files = []
         for name, value in (("proposed.json", proposed), ("published.json", published)):
             files.append(self.root / name)
             files[-1].write_text(json.dumps(value))
+        if config is None:
+            declared = applicable if applicable is not None else self.applicable.get(tree, 1)
+            config = self.builder_config("builder.json", declared)
         return subprocess.run(
             [
                 sys.executable,
@@ -780,6 +838,7 @@ class PublicationGateTests(unittest.TestCase):
                 *map(str, files),
                 str(tree),
                 str(served),
+                str(config),
             ],
             capture_output=True,
             text=True,
@@ -1003,6 +1062,137 @@ class PublicationGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"latest stays {self.SERVED}", result.stdout)
 
+    # The reviewed builder config declares the applicable population, the cells
+    # of hermit's cells.json at its hermit_commit whose status is green or red;
+    # a new build's site summary must serve exactly that many cells whose
+    # never_run_by_policy is false. Here 2,509 + 679 + 3 = 3,191.
+    APPLICABLE = 2509 + 679 + 3
+
+    def test_a_new_build_serving_another_applicable_count_is_refused(self):
+        # A build that drops applicable cells from the page (as reduce.py's
+        # omissions did: 2,758 of 4,282 on 2026-12-01) or adds some is refused
+        # by name, and the served page stays.
+        served, published, served_summary = self.served_page()
+        new = self.pin(self.NEW, 2509, 679)
+        self.summary("new", 2509, 679, "2026-12-01T09:30:00Z", not_applicable=40)
+        for declared in (self.APPLICABLE + 1, self.APPLICABLE - 1):
+            with self.subTest(declared=declared):
+                result = self.check(
+                    self.registry(self.NEW, [served, new]),
+                    published,
+                    self.root / "new",
+                    served_summary,
+                    applicable=declared,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    f"candidate latest build {self.NEW} serves {self.APPLICABLE} "
+                    "applicable cells (never_run_by_policy false), but the builder "
+                    f"config declares applicable_cell_count {declared}",
+                    result.stderr,
+                )
+                self.assertIn(f"keeping the served latest build {self.SERVED}", result.stderr)
+
+    def test_a_new_build_serving_the_declared_applicable_count_passes(self):
+        # Cells whose never_run_by_policy is true are outside the population.
+        served, published, served_summary = self.served_page()
+        new = self.pin(self.NEW, 2509, 679)
+        self.summary("new", 2509, 679, "2026-12-01T09:30:00Z", not_applicable=40)
+        result = self.check(
+            self.registry(self.NEW, [served, new]),
+            published,
+            self.root / "new",
+            served_summary,
+            applicable=self.APPLICABLE,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            f"{self.APPLICABLE} applicable cells, the builder config's "
+            "applicable_cell_count",
+            result.stdout,
+        )
+
+    def test_a_builder_config_without_a_positive_applicable_cell_count_is_refused(self):
+        served, published, served_summary = self.served_page()
+        new = self.pin(self.NEW, 2509, 679)
+        self.summary("new", 2509, 679, "2026-12-01T09:30:00Z")
+        proposed = self.registry(self.NEW, [served, new])
+        for case, value in (
+            ("missing", None),
+            ("zero", 0),
+            ("negative", -1),
+            ("bool", True),
+            ("text", str(self.APPLICABLE)),
+        ):
+            config = self.builder_config(f"builder-{case}.json", value)
+            # Refused before judging: an unchanged latest needs a valid pin too.
+            for name, registry in (("new", proposed), ("unchanged", published)):
+                with self.subTest(case=case, latest=name):
+                    result = self.check(
+                        registry, published, self.root / "new", served_summary, config=config
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(
+                        "applicable_cell_count is missing or not a positive integer",
+                        result.stderr,
+                    )
+                    self.assertNotIn("Traceback", result.stderr)
+
+    def test_a_candidate_cell_without_a_boolean_never_run_by_policy_is_refused(self):
+        served, published, served_summary = self.served_page()
+        new = self.pin(self.NEW, 2509, 679)
+        tree = self.root / "new"
+        path = tree / "data" / "site-summary.json.gz"
+        path.parent.mkdir(parents=True)
+        when = "2026-12-01T09:30:00Z"
+        cells = [
+            {"latest_result": "pass", "latest_result_time": when, "never_run_by_policy": False}
+        ] * 2509 + [
+            {
+                "latest_result": "product_failure",
+                "latest_result_time": when,
+                "never_run_by_policy": False,
+            }
+        ] * 679
+        for case, flag in (("absent", None), ("text", "false")):
+            with self.subTest(case=case):
+                odd = {"latest_result": None, "latest_result_time": None}
+                if flag is not None:
+                    odd["never_run_by_policy"] = flag
+                with gzip.open(path, "wb") as stream:
+                    stream.write(json.dumps({"cells": cells + [odd]}).encode())
+                result = self.check(
+                    self.registry(self.NEW, [served, new]),
+                    published,
+                    tree,
+                    served_summary,
+                    applicable=2509 + 679 + 1,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    f"the candidate site summary cell {2509 + 679} has no boolean "
+                    "never_run_by_policy",
+                    result.stderr,
+                )
+
+    def test_a_restore_is_not_judged_by_the_applicable_count(self):
+        # Restoring an already-published build (a rollback) keeps the restore
+        # rules: its applicable population is a fixed historical fact.
+        served = self.pin(self.SERVED, 2509, 679)
+        older = self.pin(self.NEW, 2509, 679)
+        published = self.registry(self.SERVED, [served, older])
+        served_summary = self.summary("served", 2509, 679, "2026-11-17T03:10:19Z")
+        self.summary("older", 2509, 679, "2026-11-01T00:00:00Z")
+        result = self.check(
+            self.registry(self.NEW, [served, older]),
+            published,
+            self.root / "older",
+            served_summary,
+            applicable=self.APPLICABLE + 1093,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"restoring published build {self.NEW}", result.stdout)
+
     def test_docs_workflow_runs_the_gate_before_finalize(self):
         workflow = (ROOT / ".github/workflows/docs.yml").read_text()
         gate = workflow.index("publish-compatibility-site.py check-publishable")
@@ -1010,6 +1200,9 @@ class PublicationGateTests(unittest.TestCase):
         extract = workflow.index("publish-compatibility-site.py extract")
         self.assertLess(extract, gate)
         self.assertLess(gate, finalize)
+        # The gate reads the reviewed builder config's applicable_cell_count.
+        builder = workflow.index(".github/compatibility-site-builder.json", gate)
+        self.assertLess(builder, finalize)
 
 
 if __name__ == "__main__":

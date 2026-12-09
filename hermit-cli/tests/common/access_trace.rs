@@ -435,11 +435,11 @@ fn syscalls(trace: &AccessTrace) -> impl Iterator<Item = &SyscallRecord> {
 /// the first read dropped the rest of the first packet. A successful fcntl
 /// F_SETFL notes the open file of the end it changed. A write through a
 /// reopen of a pipe end by /proc/self/fd names a pipe channel without a
-/// pair identity, on a description other than the pipe's own; a forked
-/// child holding no end that reopens the parent's end through
-/// /proc/<parent>/fd writes to a FIFO channel, and so does a thread with a
-/// descriptor table of its own that reopens it through
-/// /proc/<pid>/task/<tid>/fd. A write larger than
+/// pair identity, on a description other than the pipe's own, and so does a
+/// write through a reopen by /proc/<pid>/task/<tid>/fd from a thread with a
+/// descriptor table of its own, which its clone copied with both ends in it;
+/// a forked child holding no end that reopens the parent's end through
+/// /proc/<parent>/fd writes to a FIFO channel. A write larger than
 /// the pipe, which a child drains while it blocks, is one record with its
 /// whole length and result, though it went in in parts; it waited, so its
 /// return is not the event after its entry, while each small write's is.
@@ -544,7 +544,10 @@ fn the_trace_shows_what_leaves_a_pipes_data_edges_out() {
     );
     // A thread with a descriptor table of its own (CLONE_THREAD without
     // CLONE_FILES) reopens the main thread's end through
-    // /proc/<pid>/task/<tid>/fd: a FIFO too, though under the same process.
+    // /proc/<pid>/task/<tid>/fd. Its table is a copy that holds both ends,
+    // and the reopen's fstat names their pipe: like the reopen through
+    // /proc/self/fd, a pipe channel without a pair identity, on a description
+    // other than the pipe's own.
     assert!(
         stdout.contains("reopened by a thread with its own descriptor table, first read: TTTT"),
         "{stdout}"
@@ -562,9 +565,11 @@ fn the_trace_shows_what_leaves_a_pipes_data_edges_out() {
         thread_write.accesses.iter().any(|access| matches!(
             access,
             Access::Channel {
-                channel: ChannelKind::Fifo,
+                open_file,
+                id: None,
+                channel: ChannelKind::Pipe,
                 ..
-            }
+            } if !ends(pipes[4]).contains(open_file)
         )),
         "{thread_write:?}"
     );

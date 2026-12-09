@@ -141,6 +141,14 @@ const RUN_OUTPUTS: &[&str] = &[
     "record-networking",
     "fatal-core-dir",
     "preemption-stacktrace-log-file",
+    // The schedule's destination is an output. The recording
+    // boolean is not: recording changes behaviour (a non-leader
+    // exec answers EOPNOTSUPP while recording, and
+    // untrap-passthrough and native-exec runs refuse recording),
+    // so `record-preemptions` stays a semantic input of the run
+    // (see `audit_inputs` and `saved_run_config`, which capture
+    // implied recording as given). Existing records that carry
+    // it reproduce as themselves.
     "record-preemptions-to",
     "summary-json",
     "verify-json",
@@ -1266,10 +1274,18 @@ mod tests {
         let mut run_inputs = BTreeMap::from([
             ("verify-json".to_owned(), "/v.json".into()),
             ("seed".to_owned(), 3.into()),
+            // The recording boolean is a semantic input and
+            // stays; only its destination drops.
+            ("record-preemptions".to_owned(), true.into()),
+            ("record-preemptions-to".to_owned(), "/s.json".into()),
+            ("record-access-trace-to".to_owned(), "/t.jsonl".into()),
         ]);
         drop_outputs(&mut global, &mut run_inputs);
         assert_eq!(global.keys().collect::<Vec<_>>(), ["log"]);
-        assert_eq!(run_inputs.keys().collect::<Vec<_>>(), ["seed"]);
+        assert_eq!(
+            run_inputs.keys().collect::<Vec<_>>(),
+            ["record-preemptions", "seed"]
+        );
     }
 
     /// A network recording's manifest goes beside its trace, and a rerun

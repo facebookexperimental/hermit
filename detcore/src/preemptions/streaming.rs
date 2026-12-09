@@ -141,6 +141,17 @@ pub(super) fn write_file<T: Serialize + ?Sized>(path: &Path, value: &T) -> anyho
     write_buffered(&mut file, value).with_context(|| format!("writing {}", path.display()))
 }
 
+/// Like [`write_file`], but writes to a file the caller already holds
+/// (a launcher-created sink): the same serialization preflight runs
+/// first, so a refusal writes nothing.
+pub(super) fn write_to_writer<T: Serialize + ?Sized, W: Write>(
+    writer: &mut W,
+    value: &T,
+) -> anyhow::Result<()> {
+    serde_json::to_writer(io::sink(), value)?;
+    write_buffered(writer, value)
+}
+
 fn write_buffered<T: Serialize + ?Sized, W: Write>(
     output: &mut W,
     value: &T,

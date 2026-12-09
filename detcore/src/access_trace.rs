@@ -1340,6 +1340,38 @@ impl AccessTraceWriter {
         Ok(writer)
     }
 
+    /// Like [`Self::create`], but writes to a file the launcher already
+    /// created host-side (an `--image` run's trace sink). The file must
+    /// be empty and at offset 0: bytes already in it would corrupt the
+    /// trace's one-header shape, so a non-empty handed-over file is
+    /// refused by name.
+    pub fn create_from_file(
+        file: File,
+        name: String,
+        from: EventIndex,
+        untyped_descriptors: Vec<String>,
+        max_records: Option<u64>,
+        max_bytes: Option<u64>,
+    ) -> io::Result<Self> {
+        use std::io::Seek;
+
+        let mut file = file;
+        if file.metadata()?.len() != 0 || file.stream_position()? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("access trace file {name} handed over by the launcher is not empty"),
+            ));
+        }
+        let mut writer = Self::with_header(
+            Box::new(BufWriter::with_capacity(1 << 20, file)),
+            TraceHeader::new(from).with_untyped_descriptors(untyped_descriptors),
+            max_records,
+            max_bytes,
+        )?;
+        writer.name = name;
+        Ok(writer)
+    }
+
     /// Write the header of a trace to `out`, of a run that records every
     /// descriptor's type.
     #[cfg(test)]
@@ -2203,6 +2235,12 @@ impl AccessTraceWriter {
                 }));
             }
         }
+    }
+
+    /// Whether a record or byte cap stopped this trace before its
+    /// end line.
+    pub fn capped(&self) -> bool {
+        self.capped
     }
 
     /// Write the calls that never returned and the end line, and flush.
@@ -3322,6 +3360,85 @@ mod tests {
             assert_eq!(record["observed_disposition"], expected, "{record}");
             assert!(record.get("delivery").is_none(), "{record}");
         }
+    }
+
+    /// A writer handed a launcher-created file writes the same trace
+    /// the by-path writer writes, end line included; a non-empty
+    /// handed-over file is refused by name.
+    #[test]
+    fn a_writer_from_a_file_writes_the_by_path_trace() {
+        use std::io::Read;
+        use std::io::Seek;
+        use std::io::Write;
+
+        let run = |mut writer: AccessTraceWriter| {
+            writer.observe(
+                0,
+                &prehook(3, Sysno::getpid),
+                Some(entry(Sysno::getpid, 1)),
+                &Groups,
+            );
+            writer.observe(
+                1,
+                &posthook(3, Sysno::getpid),
+                Some(exit(3, vec![])),
+                &Groups,
+            );
+            writer.finish(2).unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("by-path.jsonl");
+        run(AccessTraceWriter::create(&path, 0, Vec::new(), None, None).unwrap());
+        let sink = tempfile::tempfile().unwrap();
+        run(AccessTraceWriter::create_from_file(
+            sink.try_clone().unwrap(),
+            "trace.jsonl".to_owned(),
+            0,
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap());
+        let mut sink_bytes = Vec::new();
+        let mut sink = sink;
+        sink.seek(std::io::SeekFrom::Start(0)).unwrap();
+        sink.read_to_end(&mut sink_bytes).unwrap();
+        assert_eq!(sink_bytes, std::fs::read(&path).unwrap());
+        let trace = read_access_trace(&sink_bytes[..]).unwrap();
+        assert_eq!(trace.records.len(), 1);
+        assert!(trace.end.is_some(), "the handed-over trace ends whole");
+
+        let mut nonempty = tempfile::tempfile().unwrap();
+        nonempty.write_all(b"x").unwrap();
+        let refused = AccessTraceWriter::create_from_file(
+            nonempty,
+            "trace.jsonl".to_owned(),
+            0,
+            Vec::new(),
+            None,
+            None,
+        );
+        assert!(
+            refused.unwrap_err().to_string().contains("is not empty"),
+            "a non-empty handed-over trace file is refused by name"
+        );
+
+        // Empty but seeked: length 0, offset above 0. The offset
+        // alone refuses it, so the header cannot land mid-file.
+        let mut seeked = tempfile::tempfile().unwrap();
+        seeked.seek(std::io::SeekFrom::Start(5)).unwrap();
+        let refused = AccessTraceWriter::create_from_file(
+            seeked,
+            "trace.jsonl".to_owned(),
+            0,
+            Vec::new(),
+            None,
+            None,
+        );
+        assert!(
+            refused.unwrap_err().to_string().contains("is not empty"),
+            "an empty but seeked handed-over trace file is refused by name"
+        );
     }
 
     /// `--access-trace-max-records`: past the cap the trace stops without

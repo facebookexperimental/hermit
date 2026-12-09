@@ -758,9 +758,17 @@ fn remove_tree(path: &Path) {
 }
 
 /// Materialize a local image input (`oci-dir:`/`docker-archive:`) into the
-/// rootfs cache, keyed by its verified content identity. Verification of
-/// every digest and diff_id happens in `image_source::load_local_image`
-/// before anything is applied; podman is never invoked on this path.
+/// rootfs cache, keyed by its verified content identity; podman is never
+/// invoked on this path.
+///
+/// The cache is checked first. For an OCI layout, finding the identity
+/// reads and verifies only the index, the manifest and the config: the
+/// manifest digest pins every layer, and a ready tree was built from layers
+/// that were verified, so a cache hit reads and hashes no layer bytes. On a
+/// miss, each layer's blob digest, size and diff_id are verified in one read
+/// of the blob ([`crate::app::image_source::PendingLocalImage::verify`])
+/// before anything is applied. A docker archive is verified whole when it
+/// is opened, because its identity comes from scanning the archive.
 ///
 /// Materialization is atomic at cache granularity: layers apply into a
 /// per-identity, per-process staging directory beside the final cache
@@ -775,14 +783,33 @@ fn materialize_via_local_source(
     path: &Path,
     variant: RootfsVariant,
 ) -> Result<MaterializedRootfs, Error> {
-    let loaded = crate::app::image_source::load_local_image(kind, path)?;
-    let identity = Some(image_from_local_identity(kind, &loaded.identity)?);
-    let cache = local_rootfs_cache_dir(&loaded.identity, variant)?;
+    let pending = crate::app::image_source::open_local_image(kind, path)?;
+    let cache = local_rootfs_cache_dir(&pending.identity(), variant)?;
+    materialize_local_at(
+        kind,
+        pending,
+        &cache,
+        variant,
+        &mut crate::app::image_source::LayerHashCount::default(),
+    )
+}
+
+/// [`materialize_via_local_source`] with the cache directory given, adding
+/// the layer bytes it hashes to `hashed` (none on a cache hit).
+fn materialize_local_at(
+    kind: crate::app::image_source::LocalImageKind,
+    pending: crate::app::image_source::PendingLocalImage,
+    cache: &Path,
+    variant: RootfsVariant,
+    hashed: &mut crate::app::image_source::LayerHashCount,
+) -> Result<MaterializedRootfs, Error> {
+    let image_identity = pending.identity();
+    let identity = Some(image_from_local_identity(kind, &image_identity)?);
     let rootfs = cache.join("rootfs");
-    if ready_marker(&cache).exists() {
+    if ready_marker(cache).exists() {
         tracing::info!(
             "Reusing cached OCI rootfs for {} at {}",
-            loaded.identity,
+            image_identity,
             rootfs.display()
         );
         return Ok(MaterializedRootfs {
@@ -794,15 +821,15 @@ fn materialize_via_local_source(
         .parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| Error::msg("OCI rootfs cache dir has no parent".to_string()))?;
-    std::fs::create_dir_all(&base)
-        .with_context(|| format!("Failed to create rootfs cache dir {}", base.display()))?;
     let key = cache
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    // Clean up staging leftovers on entry: our own earlier staging, and
-    // staging from processes that no longer exist. A live concurrent
-    // materializer's staging (its pid still exists) is left alone.
+    // Clean up staging leftovers first: our own earlier staging, and staging
+    // from processes that no longer exist. A live concurrent materializer's
+    // staging (its pid still exists) is left alone. This runs before
+    // verification, so a miss that is then refused leaves no stale staging
+    // behind either.
     let my_pid = std::process::id();
     if let Ok(entries) = std::fs::read_dir(&base) {
         let prefix = format!("{key}.staging-");
@@ -820,6 +847,10 @@ fn materialize_via_local_source(
             }
         }
     }
+    // A miss: verify every layer before anything is created or applied.
+    let loaded = pending.verify(hashed)?;
+    std::fs::create_dir_all(&base)
+        .with_context(|| format!("Failed to create rootfs cache dir {}", base.display()))?;
     let staging = base.join(format!("{key}.staging-{my_pid}"));
     let staging_rootfs = staging.join("rootfs");
     let apply = (|| -> Result<(), Error> {
@@ -844,23 +875,23 @@ fn materialize_via_local_source(
     // materializer) wins; an incomplete final entry can only be a leftover
     // from before staging existed, because this path never writes to the
     // final location directly, so it is cleared to unblock the rename.
-    if ready_marker(&cache).exists() {
+    if ready_marker(cache).exists() {
         remove_tree(&staging);
         return Ok(MaterializedRootfs {
             path: rootfs,
             identity,
         });
     }
-    if std::fs::symlink_metadata(&cache).is_ok() {
-        remove_tree(&cache);
+    if std::fs::symlink_metadata(cache).is_ok() {
+        remove_tree(cache);
     }
-    match std::fs::rename(&staging, &cache) {
+    match std::fs::rename(&staging, cache) {
         Ok(()) => Ok(MaterializedRootfs {
             path: rootfs,
             identity,
         }),
         Err(rename_err) => {
-            if ready_marker(&cache).exists() {
+            if ready_marker(cache).exists() {
                 remove_tree(&staging);
                 Ok(MaterializedRootfs {
                     path: rootfs,
@@ -1838,6 +1869,187 @@ mod tests {
                     PathBuf::from("/nonexistent")
                 ),
             }
+        }
+    }
+
+    /// Open the OCI layout at `dir` and materialize it at `cache`, counting
+    /// the layer bytes hashed.
+    fn materialize_test_layout(
+        dir: &Path,
+        cache: &Path,
+    ) -> (
+        Result<MaterializedRootfs, Error>,
+        crate::app::image_source::LayerHashCount,
+    ) {
+        use crate::app::image_source::LocalImageKind;
+        let pending = crate::app::image_source::open_local_image(LocalImageKind::OciDir, dir)
+            .expect("the test layout's index, manifest and config verify");
+        let mut hashed = crate::app::image_source::LayerHashCount::default();
+        let result = materialize_local_at(
+            LocalImageKind::OciDir,
+            pending,
+            cache,
+            RootfsVariant::Plain,
+            &mut hashed,
+        );
+        (result, hashed)
+    }
+
+    /// A cache hit hashes no layer bytes. The second materialization finds
+    /// the tree the first made, after the layer blobs were removed, so it
+    /// cannot have read them: the manifest digest, which the cache key is,
+    /// pins every layer.
+    #[test]
+    fn an_oci_cache_hit_hashes_no_layer_bytes() {
+        use crate::app::image_source::LayerHashCount;
+        use crate::app::image_source::TestOciFault;
+        use crate::app::image_source::TestOciLayer;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let image = tmp.path().join("image");
+        let layout = crate::app::image_source::write_test_oci_layout(
+            &image,
+            &[TestOciLayer {
+                tar: crate::app::image_source::test_tar(&[("hello.txt", b"hi")]),
+                gzip: true,
+            }],
+            TestOciFault::None,
+        );
+        let cache = tmp.path().join("oci-rootfs").join("key");
+
+        let (built, first) = materialize_test_layout(&image, &cache);
+        let built = built.expect("the first materialization misses and builds the tree");
+        assert_eq!(first.stored, layout.stored_bytes);
+
+        for blob in &layout.blobs {
+            std::fs::remove_file(blob).unwrap();
+        }
+        let (reused, second) = materialize_test_layout(&image, &cache);
+        let reused = reused.expect("a ready tree is reused without the layer blobs");
+        assert_eq!(second, LayerHashCount::default());
+        assert_eq!(reused.path, built.path);
+        assert_eq!(reused.identity, built.identity);
+        assert_eq!(std::fs::read(reused.path.join("hello.txt")).unwrap(), b"hi");
+    }
+
+    /// A miss hashes each stored byte once and each decompressed byte once:
+    /// a gzipped layer's blob and its tar, and an uncompressed layer's blob,
+    /// which is its tar and so needs one digest for both.
+    #[test]
+    fn an_oci_cache_miss_hashes_each_stored_and_decompressed_byte_once() {
+        use crate::app::image_source::LayerHashCount;
+        use crate::app::image_source::TestOciFault;
+        use crate::app::image_source::TestOciLayer;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let image = tmp.path().join("image");
+        let layout = crate::app::image_source::write_test_oci_layout(
+            &image,
+            &[
+                TestOciLayer {
+                    tar: crate::app::image_source::test_tar(&[("gz.txt", &[7u8; 50_000])]),
+                    gzip: true,
+                },
+                TestOciLayer {
+                    tar: crate::app::image_source::test_tar(&[("plain.txt", b"plain")]),
+                    gzip: false,
+                },
+            ],
+            TestOciFault::None,
+        );
+        let cache = tmp.path().join("oci-rootfs").join("key");
+        let (built, hashed) = materialize_test_layout(&image, &cache);
+        let built = built.expect("a whole layout materializes");
+        assert_eq!(
+            hashed,
+            LayerHashCount {
+                stored: layout.stored_bytes,
+                decompressed: layout.gzip_tar_bytes,
+            }
+        );
+        assert_eq!(
+            std::fs::read(built.path.join("gz.txt")).unwrap(),
+            [7u8; 50_000]
+        );
+        assert_eq!(
+            std::fs::read(built.path.join("plain.txt")).unwrap(),
+            b"plain"
+        );
+        assert!(ready_marker(&cache).exists());
+    }
+
+    /// A layer whose blob digest, declared size or diff_id is wrong is
+    /// refused by name, and leaves no ready tree, no tree at all and no
+    /// staging directory: not its own, and not the stale staging an
+    /// interrupted earlier import left. A live concurrent materializer's
+    /// staging is left alone.
+    #[test]
+    fn an_oci_layer_that_fails_verification_leaves_no_ready_tree_and_no_staging() {
+        use crate::app::image_source::TestOciFault;
+        use crate::app::image_source::TestOciLayer;
+        let cases: [(&str, TestOciFault, &str); 3] = [
+            ("blob digest", TestOciFault::None, "digest mismatch"),
+            ("size", TestOciFault::Size(1), "size mismatch"),
+            ("diff_id", TestOciFault::DiffId(0), "diff_id mismatch"),
+        ];
+        for (what, fault, expected) in cases {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let image = tmp.path().join("image");
+            let layout = crate::app::image_source::write_test_oci_layout(
+                &image,
+                &[
+                    TestOciLayer {
+                        tar: crate::app::image_source::test_tar(&[("a.txt", b"a")]),
+                        gzip: true,
+                    },
+                    TestOciLayer {
+                        tar: crate::app::image_source::test_tar(&[("b.txt", b"b")]),
+                        gzip: false,
+                    },
+                ],
+                fault,
+            );
+            if what == "blob digest" {
+                // Same length, different bytes: only the digest can tell.
+                let mut bytes = std::fs::read(&layout.blobs[1]).unwrap();
+                bytes[0] ^= 0xff;
+                std::fs::write(&layout.blobs[1], bytes).unwrap();
+            }
+            let base = tmp.path().join("oci-rootfs");
+            let cache = base.join("key");
+            // An interrupted earlier import whose process is gone (no pid is
+            // 4294967295) left staging; a live concurrent materializer (pid 1
+            // exists) has its own.
+            let stale = base.join("key.staging-4294967295");
+            let live = base.join("key.staging-1");
+            for dir in [&stale, &live] {
+                std::fs::create_dir_all(dir.join("rootfs")).unwrap();
+                std::fs::write(dir.join("rootfs").join("partial"), b"x").unwrap();
+            }
+            let (result, _) = materialize_test_layout(&image, &cache);
+            let err = match result {
+                Ok(_) => panic!("{what}: a faulty layer must be refused"),
+                Err(err) => format!("{err:#}"),
+            };
+            assert!(err.contains(expected), "{what}: {err}");
+            assert!(!ready_marker(&cache).exists(), "{what}: no ready tree");
+            assert!(
+                std::fs::symlink_metadata(&cache).is_err(),
+                "{what}: nothing at the cache path"
+            );
+            let mut staging: Vec<String> = std::fs::read_dir(&base)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .filter(|name| name.contains(".staging-"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            staging.sort();
+            assert_eq!(
+                staging,
+                ["key.staging-1"],
+                "{what}: only the live materializer's staging may remain"
+            );
         }
     }
 }

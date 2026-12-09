@@ -25,6 +25,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use detcore::Digest;
+use detcore::DigestBuilder;
 use hermit::Error;
 
 /// Where the objects live, relative to a record directory.
@@ -50,6 +51,153 @@ impl std::fmt::Display for ObjectMismatch {
 }
 
 impl std::error::Error for ObjectMismatch {}
+
+/// A digest computed beside the SHA-256 while
+/// [`ObjectDir::store_expected`] copies bytes into the store, so that one
+/// pass over the bytes serves every digest. `finish` takes `&mut self`:
+/// a mismatch still reports every side digest, over exactly the bytes
+/// that were read.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the first caller is hermit reproduce --fetch, the next diff"
+    )
+)]
+pub(crate) trait SideDigester {
+    /// The digest's name, as an [`ExpectedMismatch`] reports it.
+    fn name(&self) -> &str;
+    /// Adds the next bytes of the stream being stored.
+    fn update(&mut self, bytes: &[u8]);
+    /// The digest of every byte added so far.
+    fn finish(&mut self) -> String;
+}
+
+/// The receipt for bytes stored under an expected digest: only
+/// [`ObjectDir::store_expected`] makes one (its fields are private to
+/// this module and it has no other constructor), so holding one proves
+/// the object's bytes were hashed, in this process, and matched.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the first caller is hermit reproduce --fetch, the next diff"
+    )
+)]
+pub(crate) struct StoredExpected {
+    digest: Digest,
+    size: u64,
+    side: Vec<(String, String)>,
+}
+
+impl StoredExpected {
+    /// The expected digest the object's bytes matched.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the first caller is hermit reproduce --fetch, the next diff"
+        )
+    )]
+    pub(crate) fn digest(&self) -> Digest {
+        self.digest
+    }
+
+    /// How many bytes the object holds.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the first caller is hermit reproduce --fetch, the next diff"
+        )
+    )]
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Each side digester's `(name, digest)`, in the order given.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the first caller is hermit reproduce --fetch, the next diff"
+        )
+    )]
+    pub(crate) fn side(&self) -> &[(String, String)] {
+        &self.side
+    }
+}
+
+/// Bytes whose digest or size is not the expected one. The
+/// `.partial` file's removal has been attempted and nothing was
+/// renamed into the store.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the first caller is hermit reproduce --fetch, the next diff"
+    )
+)]
+pub(crate) struct ExpectedMismatch {
+    pub(crate) expected: Digest,
+    pub(crate) actual: Digest,
+    /// The size the caller required, when it required one: step,
+    /// listing and execution records carry no size for their bytes.
+    pub(crate) expected_size: Option<u64>,
+    pub(crate) actual_size: u64,
+    /// Every side digest computed over the bytes that arrived.
+    pub(crate) side: Vec<(String, String)>,
+}
+
+impl std::fmt::Display for ExpectedMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "expected SHA-256 {}", self.expected)?;
+        if let Some(size) = self.expected_size {
+            write!(f, " ({size} bytes)")?;
+        }
+        write!(
+            f,
+            ", but the bytes have SHA-256 {} ({} bytes)",
+            self.actual, self.actual_size
+        )?;
+        for (name, digest) in &self.side {
+            write!(f, "; {name} {digest}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ExpectedMismatch {}
+
+/// Why [`ObjectDir::store_expected`] stored nothing: the bytes are not
+/// the expected ones ([`ExpectedMismatch`]), or storing them failed.
+/// The two stay apart so a caller can refuse the first and propagate
+/// the second without matching on message text.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the first caller is hermit reproduce --fetch, the next diff"
+    )
+)]
+pub(crate) enum StoreExpectedError {
+    Mismatch(ExpectedMismatch),
+    Failed(Error),
+}
+
+impl std::fmt::Display for StoreExpectedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreExpectedError::Mismatch(mismatch) => write!(f, "{mismatch}"),
+            StoreExpectedError::Failed(error) => write!(f, "{error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreExpectedError {}
 
 /// Reads from `reader` and writes everything it read to `writer`.
 struct Tee<'a, R, W> {
@@ -112,12 +260,7 @@ impl ObjectDir {
     /// name and then renamed to its digest, and returns the digest and size.
     /// Storing the same bytes twice leaves one object.
     pub(crate) fn store(&self, reader: impl Read) -> Result<(Digest, u64), Error> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let partial = format!(
-            ".partial-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
+        let partial = partial_name();
         let mut file = self
             .open_at(&partial, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
             .map_err(|e| anyhow::anyhow!("cannot create object {partial}: {e}"))?;
@@ -137,8 +280,105 @@ impl ObjectDir {
         };
         drop(file);
         let name = digest.to_string();
-        let old = CString::new(partial.as_str())?;
-        let new = CString::new(name.as_str())?;
+        self.rename_partial(&partial, &name)?;
+        Ok((digest, size))
+    }
+
+    /// Copies everything `reader` yields into the store only if its
+    /// SHA-256 is `expected` and, when `expected_size` is given, its
+    /// size is that many bytes. The bytes are read once, to the end
+    /// before anything is judged, so a mismatch reports digests of
+    /// exactly the bytes that arrived. Writing to the `.partial` file
+    /// stops once the stream is longer than a given `expected_size`:
+    /// the mismatch is then certain, and writing known-mismatched
+    /// bytes could fill the disk and turn that mismatch into a
+    /// storing failure. Hashing and counting continue to the end.
+    /// On a match the partial is renamed to `expected` and the receipt
+    /// returned; on a mismatch the partial's removal is attempted,
+    /// nothing is stored, and the error names both digests and
+    /// carries every side digest. Storing the same bytes twice
+    /// leaves one object.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the first caller is hermit reproduce --fetch, the next diff"
+        )
+    )]
+    pub(crate) fn store_expected(
+        &self,
+        mut reader: impl Read,
+        expected: &Digest,
+        expected_size: Option<u64>,
+        side: &mut [&mut dyn SideDigester],
+    ) -> Result<StoredExpected, StoreExpectedError> {
+        let partial = partial_name();
+        let mut file = self
+            .open_at(&partial, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
+            .map_err(|e| {
+                let message = format!("cannot create object {partial}: {e}");
+                StoreExpectedError::Failed(anyhow::Error::msg(message))
+            })?;
+        let mut builder = DigestBuilder::default();
+        let mut size = 0u64;
+        let mut buffer = [0u8; 16384];
+        let copied = loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break Ok(()),
+                Ok(read) => {
+                    size += read as u64;
+                    if expected_size.is_none_or(|want| size <= want)
+                        && let Err(error) = file.write_all(&buffer[..read])
+                    {
+                        break Err(error);
+                    }
+                    builder.update(&buffer[..read]);
+                    for digester in side.iter_mut() {
+                        digester.update(&buffer[..read]);
+                    }
+                }
+                // A signal can interrupt a pipe read; retry it, as
+                // `std::io::copy` does.
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => break Err(error),
+            }
+        };
+        if let Err(error) = copied {
+            self.remove(&partial);
+            return Err(StoreExpectedError::Failed(anyhow::anyhow!(
+                "cannot copy object {partial}: {error}"
+            )));
+        }
+        drop(file);
+        let actual = builder.finish();
+        let digests: Vec<(String, String)> = side
+            .iter_mut()
+            .map(|digester| (digester.name().to_owned(), digester.finish()))
+            .collect();
+        if actual != *expected || expected_size.is_some_and(|want| want != size) {
+            self.remove(&partial);
+            return Err(StoreExpectedError::Mismatch(ExpectedMismatch {
+                expected: *expected,
+                actual,
+                expected_size,
+                actual_size: size,
+                side: digests,
+            }));
+        }
+        self.rename_partial(&partial, &expected.to_string())
+            .map_err(StoreExpectedError::Failed)?;
+        Ok(StoredExpected {
+            digest: *expected,
+            size,
+            side: digests,
+        })
+    }
+
+    /// Renames the `.partial` file `partial` to the object `name`,
+    /// removing the partial and failing by name when the rename fails.
+    fn rename_partial(&self, partial: &str, name: &str) -> Result<(), Error> {
+        let old = CString::new(partial)?;
+        let new = CString::new(name)?;
         // SAFETY: both names are NUL-terminated and relative to the open
         // directory descriptor.
         let renamed = unsafe {
@@ -151,10 +391,10 @@ impl ObjectDir {
         };
         if renamed != 0 {
             let error = std::io::Error::last_os_error();
-            self.remove(&partial);
+            self.remove(partial);
             anyhow::bail!("cannot name object {name}: {error}");
         }
-        Ok((digest, size))
+        Ok(())
     }
 
     fn remove(&self, name: &str) {
@@ -208,6 +448,17 @@ impl ObjectDir {
         check_digest(name, &Digest::new(&bytes))?;
         Ok(bytes)
     }
+}
+
+/// A fresh `.partial` name in the object directory, unique to this
+/// process and call.
+fn partial_name() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        ".partial-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 fn mismatch(name: &str, detail: String) -> ObjectMismatch {
@@ -367,5 +618,356 @@ mod tests {
             at += std::mem::size_of::<libc::inotify_event>() + event.len as usize;
         }
         assert_eq!(opens, 1, "read opened object {name} {opens} times");
+    }
+
+    /// More bytes than one read in `store_expected` holds, so the side
+    /// digesters are fed in several pieces.
+    fn long_input() -> Vec<u8> {
+        (0..100_000u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn object_names(dir: &tempfile::TempDir) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(dir.path().join(OBJECTS_DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn stored_expected_bytes_are_named_by_their_digest_and_checked() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let objects = ObjectDir::create(dir.path()).unwrap();
+        let input = long_input();
+        let expected = Digest::new(&input);
+        let stored = objects
+            .store_expected(&input[..], &expected, Some(input.len() as u64), &mut [])
+            .unwrap();
+        assert_eq!(stored.digest(), expected);
+        assert_eq!(stored.size(), input.len() as u64);
+        assert!(stored.side().is_empty());
+        let path = dir.path().join(OBJECTS_DIR).join(expected.to_string());
+        assert_eq!(std::fs::read(&path).unwrap(), input);
+        assert_eq!(
+            objects.check(&expected.to_string()).unwrap(),
+            input.len() as u64
+        );
+        assert_eq!(objects.read(&expected.to_string()).unwrap(), input);
+        // Without a required size the same bytes store again, leaving
+        // one object and no partial file.
+        objects
+            .store_expected(&input[..], &expected, None, &mut [])
+            .unwrap();
+        assert_eq!(
+            object_names(&dir),
+            [std::ffi::OsString::from(expected.to_string())]
+        );
+        // The empty bytes store under their digest too.
+        let empty = Digest::new(b"");
+        let stored = objects
+            .store_expected(&b""[..], &empty, Some(0), &mut [])
+            .unwrap();
+        assert_eq!(stored.digest(), empty);
+        assert_eq!(stored.size(), 0);
+        assert_eq!(objects.read(&empty.to_string()).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_digest_mismatch_leaves_neither_the_object_nor_a_partial_and_names_both_digests() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let objects = ObjectDir::create(dir.path()).unwrap();
+        let input = b"the bytes that arrived";
+        let expected = Digest::new(b"the bytes that were wanted");
+        let error = objects
+            .store_expected(&input[..], &expected, None, &mut [])
+            .unwrap_err();
+        let mismatch = match error {
+            StoreExpectedError::Mismatch(mismatch) => mismatch,
+            other => panic!("wrong bytes must be a mismatch, got {other:?}"),
+        };
+        assert_eq!(mismatch.expected, expected);
+        assert_eq!(mismatch.actual, Digest::new(input));
+        assert_eq!(mismatch.expected_size, None);
+        assert_eq!(mismatch.actual_size, input.len() as u64);
+        let text = mismatch.to_string();
+        assert!(text.contains(&expected.to_string()), "{text}");
+        assert!(text.contains(&Digest::new(input).to_string()), "{text}");
+        assert_eq!(object_names(&dir), Vec::<std::ffi::OsString>::new());
+    }
+
+    #[test]
+    fn a_mismatch_against_a_stored_digest_leaves_the_stored_bytes_intact() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let objects = ObjectDir::create(dir.path()).unwrap();
+        let good = b"the stored bytes";
+        let expected = Digest::new(good);
+        objects
+            .store_expected(&good[..], &expected, Some(good.len() as u64), &mut [])
+            .unwrap();
+        let wrong = b"other bytes entirely";
+        let error = objects
+            .store_expected(&wrong[..], &expected, None, &mut [])
+            .unwrap_err();
+        match error {
+            StoreExpectedError::Mismatch(mismatch) => {
+                assert_eq!(mismatch.expected, expected);
+                assert_eq!(mismatch.actual, Digest::new(wrong));
+            }
+            other => panic!("wrong bytes must be a mismatch, got {other:?}"),
+        }
+        assert_eq!(objects.read(&expected.to_string()).unwrap(), good);
+        assert_eq!(
+            object_names(&dir),
+            [std::ffi::OsString::from(expected.to_string())]
+        );
+    }
+
+    #[test]
+    fn a_size_mismatch_is_refused_and_leaves_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let objects = ObjectDir::create(dir.path()).unwrap();
+        let input = b"sized bytes";
+        let expected = Digest::new(input);
+        for want in [input.len() as u64 - 1, input.len() as u64 + 1] {
+            let error = objects
+                .store_expected(&input[..], &expected, Some(want), &mut [])
+                .unwrap_err();
+            match error {
+                StoreExpectedError::Mismatch(mismatch) => {
+                    assert_eq!(mismatch.expected, expected);
+                    assert_eq!(mismatch.actual, expected);
+                    assert_eq!(mismatch.expected_size, Some(want));
+                    assert_eq!(mismatch.actual_size, input.len() as u64);
+                }
+                other => panic!("a wrong size must be a mismatch, got {other:?}"),
+            }
+            assert_eq!(object_names(&dir), Vec::<std::ffi::OsString>::new());
+        }
+    }
+
+    /// A reader that records the largest `.partial` file it can see in
+    /// the objects directory while it is being read, so a test can
+    /// prove writing stopped without filling a disk.
+    struct PartialWatching<'a> {
+        inner: &'a [u8],
+        objects_dir: std::path::PathBuf,
+        largest_partial: u64,
+    }
+
+    impl Read for PartialWatching<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            for entry in std::fs::read_dir(&self.objects_dir)? {
+                let entry = entry?;
+                if entry.file_name().to_string_lossy().starts_with(".partial")
+                    && let Ok(metadata) = entry.metadata()
+                {
+                    self.largest_partial = self.largest_partial.max(metadata.len());
+                }
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    #[test]
+    fn an_oversized_stream_stops_writing_and_still_mismatches_over_every_byte() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let objects = ObjectDir::create(dir.path()).unwrap();
+        let input = long_input();
+        let expected = Digest::new(&input);
+        // One full read chunk fits under the expected size; the
+        // second chunk crosses it, and the rest of the stream must
+        // be hashed and counted, not written.
+        let want = 20_000u64;
+        let mut collecting = Collecting { bytes: Vec::new() };
+        let mut reader = PartialWatching {
+            inner: &input,
+            objects_dir: dir.path().join(OBJECTS_DIR),
+            largest_partial: 0,
+        };
+        let error = objects
+            .store_expected(&mut reader, &expected, Some(want), &mut [&mut collecting])
+            .unwrap_err();
+        assert!(
+            reader.largest_partial > 0 && reader.largest_partial <= want,
+            "partial grew to {} bytes past the expected size {want}",
+            reader.largest_partial
+        );
+        assert_eq!(collecting.bytes, input);
+        match error {
+            StoreExpectedError::Mismatch(mismatch) => {
+                assert_eq!(mismatch.expected, expected);
+                // The full stream's digest, not a prefix's: hashing
+                // continued past the expected size to the end.
+                assert_eq!(mismatch.actual, expected);
+                assert_eq!(mismatch.expected_size, Some(want));
+                assert_eq!(mismatch.actual_size, input.len() as u64);
+                assert_eq!(
+                    mismatch.side,
+                    [("collecting".to_owned(), expected.to_string())]
+                );
+            }
+            other => panic!("an oversized stream must be a mismatch, got {other:?}"),
+        }
+        assert_eq!(object_names(&dir), Vec::<std::ffi::OsString>::new());
+    }
+
+    /// A side digester that keeps every byte it is given, so a test can
+    /// compare them with the stored bytes exactly.
+    struct Collecting {
+        bytes: Vec<u8>,
+    }
+
+    impl SideDigester for Collecting {
+        fn name(&self) -> &str {
+            "collecting"
+        }
+
+        fn update(&mut self, bytes: &[u8]) {
+            self.bytes.extend_from_slice(bytes);
+        }
+
+        fn finish(&mut self) -> String {
+            Digest::new(&self.bytes).to_string()
+        }
+    }
+
+    /// A second, independent SHA-256 as a side digester.
+    struct SecondSha256(DigestBuilder);
+
+    impl SideDigester for SecondSha256 {
+        fn name(&self) -> &str {
+            "sha256-again"
+        }
+
+        fn update(&mut self, bytes: &[u8]) {
+            self.0.update(bytes);
+        }
+
+        fn finish(&mut self) -> String {
+            std::mem::take(&mut self.0).finish().to_string()
+        }
+    }
+
+    #[test]
+    fn side_digesters_receive_exactly_the_stored_bytes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let objects = ObjectDir::create(dir.path()).unwrap();
+        let input = long_input();
+        let expected = Digest::new(&input);
+        let mut collecting = Collecting { bytes: Vec::new() };
+        let mut second = SecondSha256(DigestBuilder::default());
+        let stored = objects
+            .store_expected(
+                &input[..],
+                &expected,
+                Some(input.len() as u64),
+                &mut [&mut collecting, &mut second],
+            )
+            .unwrap();
+        assert_eq!(collecting.bytes, input);
+        assert_eq!(
+            stored.side(),
+            [
+                ("collecting".to_owned(), expected.to_string()),
+                ("sha256-again".to_owned(), expected.to_string()),
+            ]
+        );
+        assert_eq!(objects.read(&expected.to_string()).unwrap(), input);
+
+        // A mismatch carries the side digests of the bytes that
+        // arrived, and still stores nothing.
+        let mut collecting = Collecting { bytes: Vec::new() };
+        let wrong = Digest::new(b"wanted");
+        let error = objects
+            .store_expected(&input[..], &wrong, None, &mut [&mut collecting])
+            .unwrap_err();
+        assert_eq!(collecting.bytes, input);
+        match error {
+            StoreExpectedError::Mismatch(mismatch) => {
+                assert_eq!(
+                    mismatch.side,
+                    [("collecting".to_owned(), expected.to_string())]
+                );
+            }
+            other => panic!("wrong bytes must be a mismatch, got {other:?}"),
+        }
+        assert_eq!(
+            object_names(&dir),
+            [std::ffi::OsString::from(expected.to_string())]
+        );
+    }
+
+    /// A reader that yields `left` bytes and then fails.
+    struct Failing {
+        left: usize,
+    }
+
+    impl Read for Failing {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.left == 0 {
+                return Err(std::io::Error::other("the stream broke"));
+            }
+            let n = self.left.min(buf.len());
+            buf[..n].fill(7);
+            self.left -= n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_reader_that_fails_leaves_no_partial() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let objects = ObjectDir::create(dir.path()).unwrap();
+        let error = objects
+            .store_expected(Failing { left: 10 }, &Digest::new(b"x"), None, &mut [])
+            .unwrap_err();
+        match error {
+            StoreExpectedError::Failed(error) => {
+                let text = format!("{error:#}");
+                assert!(text.contains("the stream broke"), "{text}");
+            }
+            other => panic!("a broken stream must be a failure, got {other:?}"),
+        }
+        assert_eq!(object_names(&dir), Vec::<std::ffi::OsString>::new());
+    }
+
+    /// A reader whose first read is interrupted, as a signal interrupts
+    /// a pipe read, and which then yields its bytes.
+    struct Interrupting<'a> {
+        interrupted: bool,
+        inner: &'a [u8],
+    }
+
+    impl Read for Interrupting<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    #[test]
+    fn an_interrupted_read_is_retried() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let objects = ObjectDir::create(dir.path()).unwrap();
+        let input = long_input();
+        let expected = Digest::new(&input);
+        let stored = objects
+            .store_expected(
+                Interrupting {
+                    interrupted: false,
+                    inner: &input,
+                },
+                &expected,
+                Some(input.len() as u64),
+                &mut [],
+            )
+            .unwrap();
+        assert_eq!(stored.digest(), expected);
+        assert_eq!(stored.size(), input.len() as u64);
+        assert_eq!(objects.read(&expected.to_string()).unwrap(), input);
     }
 }

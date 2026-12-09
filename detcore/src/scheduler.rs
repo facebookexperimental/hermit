@@ -210,7 +210,7 @@ pub enum SchedResponse {
     /// (`Resources::waits_until_nothing_else_can_run`). The payload is `Go`'s.
     GoAlone(Option<SchedValue>),
 
-    /// The guest was interupted by a signal while waiting on the scheduler, and will now execute
+    /// The guest was interrupted by a signal while waiting on the scheduler, and will now execute
     /// the handler.
     Signaled(Option<Vec<SigWrapper>>),
     ObserveSignal(Box<parked::AlarmControl>),
@@ -4709,6 +4709,23 @@ pub(crate) fn exit_on_scheduler_refusal(refusal: &dyn std::fmt::Display) -> ! {
     std::process::exit(detcore_model::HERMIT_POLICY_REFUSAL_EXIT);
 }
 
+/// Adopt a launcher-opened sink descriptor (trace or schedule): duplicate
+/// it `CLOEXEC` at or above its own number, so the writer owns its copy
+/// and the number stays in the high band the launcher chose. The shape
+/// mirrors the unsupported-syscall report adoption in `GlobalState::new`.
+fn dup_sink_fd(fd: i32) -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+
+    // SAFETY: fcntl with F_DUPFD_CLOEXEC duplicates a valid open
+    // descriptor; the result is a new descriptor this process owns.
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, fd) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `dup` is a fresh descriptor returned by fcntl above.
+    Ok(unsafe { std::fs::File::from_raw_fd(dup) })
+}
+
 /// What a process does with the number of late precise timer events it
 /// recorded (Reverie's skid-overshoot witness, `reverie::skid_overshoot_count`)
 /// just before a replay refusal exits it with `HERMIT_POLICY_REFUSAL_EXIT`
@@ -5570,7 +5587,7 @@ pub fn immediate_fatal_exit() {
 /// decisions about what to do next, but are actions which we cannot implement inside
 /// `consume_schedevent`.
 pub struct ConsumeResult {
-    /// Should we keep runnning this thread, if false we background the current thread after this schedevent to let the next thread run.
+    /// Should we keep running this thread, if false we background the current thread after this schedevent to let the next thread run.
     pub keep_running: bool,
     /// A remaining (delta) timeslice this thread is required to run according to the replay
     /// schedule, and whether the thread may take its end without a stop (only when it is
@@ -6180,6 +6197,25 @@ impl Scheduler {
             } else {
                 writer
             };
+            // An `--image` run's schedule sink: the launcher opened the
+            // destination host-side, so the writer streams to that file
+            // instead of opening the path inside the container.
+            let writer = match cfg.record_preemptions_fd {
+                Some(fd) => writer
+                    .with_dest_file(dup_sink_fd(fd).unwrap_or_else(|error| {
+                        exit_on_scheduler_refusal(&format!(
+                            "hermit: cannot adopt the schedule file {}: {error}. Pass \
+                             --record-preemptions-to a path in an existing directory the \
+                             run can write.",
+                            cfg.record_preemptions_to
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default()
+                        ))
+                    }))
+                    .unwrap_or_else(|error| exit_on_scheduler_refusal(&format!("hermit: {error}"))),
+                None => writer,
+            };
             if boundaries {
                 writer
                     .with_slice_boundaries()
@@ -6203,14 +6239,29 @@ impl Scheduler {
                 cfg.record_preemptions,
                 "an access trace needs a recorded schedule"
             );
-            crate::access_trace::AccessTraceWriter::create(
-                path,
-                cfg.access_trace_from,
-                cfg.untyped_descriptor_settings(),
-                cfg.access_trace_max_records,
-                cfg.access_trace_max_bytes,
-            )
-            .unwrap_or_else(|error| {
+            // An `--image` run's trace sink: the launcher opened the
+            // destination host-side, so the writer writes through that
+            // descriptor instead of creating the path in the container.
+            let created = match cfg.access_trace_fd {
+                Some(fd) => dup_sink_fd(fd).and_then(|file| {
+                    crate::access_trace::AccessTraceWriter::create_from_file(
+                        file,
+                        path.display().to_string(),
+                        cfg.access_trace_from,
+                        cfg.untyped_descriptor_settings(),
+                        cfg.access_trace_max_records,
+                        cfg.access_trace_max_bytes,
+                    )
+                }),
+                None => crate::access_trace::AccessTraceWriter::create(
+                    path,
+                    cfg.access_trace_from,
+                    cfg.untyped_descriptor_settings(),
+                    cfg.access_trace_max_records,
+                    cfg.access_trace_max_bytes,
+                ),
+            };
+            created.unwrap_or_else(|error| {
                 exit_on_scheduler_refusal(&format!(
                     "hermit: cannot create the access trace {}: {error}. Pass \
                          --record-access-trace-to a path in an existing directory the run \
@@ -23009,21 +23060,17 @@ impl Scheduler {
     }
 
     /// Record the actual birth policy separately from raw replay's dispatch
-    /// priority. `vfork_child` comes from CreateVforkChildThread's authenticated
-    /// registration path, not a speculative priority-map key or replay row.
-    /// Other policies retain their existing writer behavior.
+    /// priority: a run without a replayed schedule gives every thread, a vfork
+    /// child included, `DEFAULT_PRIORITY` at birth (`create_child_thread`,
+    /// `create_vfork_child_thread`). Other policies retain their existing
+    /// writer behavior.
     pub(crate) fn register_preemption_thread(
         &mut self,
         dettid: DetTid,
         starting_priority: Priority,
-        vfork_child: bool,
     ) {
         let logical_priority = if self.record_logical_replay_priorities {
-            if vfork_child {
-                DEFAULT_PRIORITY - 1
-            } else {
-                DEFAULT_PRIORITY
-            }
+            DEFAULT_PRIORITY
         } else {
             starting_priority
         };
@@ -24639,6 +24686,8 @@ impl Scheduler {
                 seed_reproducible: None,
                 // GlobalState takes it from the access trace.
                 watch: None,
+                // GlobalState records the trace outcome at finish.
+                access_trace_error: None,
                 stdio_changed: Vec::new(),
                 // GlobalState names the files the exclusive rewrite left
                 // unchanged for want of mapping symbols (aarch64).
@@ -25094,6 +25143,71 @@ mod test {
     use crate::tool_local::RobustListExit;
     use crate::tool_local::RobustListWake;
     use crate::tool_local::ThreadState;
+
+    /// With launcher sink descriptors set, the scheduler writes the
+    /// trace and the schedule through them and never opens the path
+    /// fields: both paths name a directory that does not exist, so
+    /// the by-path writers would refuse the run before this test
+    /// could assert anything.
+    #[test]
+    fn scheduler_writers_use_launcher_sink_descriptors() {
+        use std::io::Read;
+        use std::io::Seek;
+        use std::os::fd::AsRawFd;
+
+        let trace_sink = tempfile::tempfile().unwrap();
+        let schedule_sink = tempfile::tempfile().unwrap();
+        // Strict boundaries need sequentialized threads: without them the
+        // cfg(test) constructor refuses the configuration by exiting the
+        // process (`refuse_invalid_strict_boundary_config`).
+        let config = Config {
+            record_preemptions: true,
+            strict_schedule_boundaries: true,
+            sequentialize_threads: true,
+            record_preemptions_to: Some(PathBuf::from("/nonexistent-dir/schedule.json")),
+            record_preemptions_fd: Some(schedule_sink.as_raw_fd()),
+            access_trace: Some(PathBuf::from("/nonexistent-dir/trace.jsonl")),
+            access_trace_fd: Some(trace_sink.as_raw_fd()),
+            ..Default::default()
+        };
+        // Asserted before construction: an invalid strict-boundary
+        // configuration would otherwise end this test process by exit.
+        validate_strict_boundary_config(&config)
+            .expect("strict boundaries need sequentialized threads");
+        let mut sched = Scheduler::new(&config);
+        let trace_writer = sched.access_trace.take().expect("trace writer");
+        trace_writer.finish(0).unwrap();
+        let schedule_writer = sched.preemption_writer.take().expect("schedule writer");
+        schedule_writer.flush().unwrap();
+
+        let mut trace_bytes = Vec::new();
+        let mut trace_sink = trace_sink;
+        trace_sink.seek(std::io::SeekFrom::Start(0)).unwrap();
+        trace_sink.read_to_end(&mut trace_bytes).unwrap();
+        let trace = detcore_model::access_trace::read_access_trace(&trace_bytes[..]).unwrap();
+        assert!(trace.end.is_some(), "the sink trace ends whole");
+
+        let mut schedule_bytes = Vec::new();
+        let mut schedule_sink = schedule_sink;
+        schedule_sink.seek(std::io::SeekFrom::Start(0)).unwrap();
+        schedule_sink.read_to_end(&mut schedule_bytes).unwrap();
+        assert!(!schedule_bytes.is_empty(), "the sink schedule was written");
+        let recording =
+            crate::preemptions::boundary_recording::Recording::decode(&schedule_bytes).unwrap();
+        assert!(
+            matches!(
+                recording,
+                crate::preemptions::boundary_recording::Recording::Boundaries(_)
+            ),
+            "strict boundaries survive the sink adoption: {}",
+            String::from_utf8_lossy(&schedule_bytes)
+        );
+        assert!(
+            !std::path::Path::new("/nonexistent-dir/trace.jsonl").exists()
+                && !std::path::Path::new("/nonexistent-dir/schedule.json").exists(),
+            "the path fields were never opened"
+        );
+    }
 
     /// The backstop for an uncapped record outlasts every recorded slice: it
     /// runs from a thread's start past the latest logical time the record
@@ -29984,7 +30098,7 @@ mod test {
                     ] {
                         register_known_thread(&mut sched, tid);
                         sched.priorities.insert(tid, priority);
-                        sched.register_preemption_thread(tid, priority, false);
+                        sched.register_preemption_thread(tid, priority);
                         sched.runqueue_push_back(tid);
                     }
                     let exit = ResourceID::Exit {
@@ -30106,7 +30220,7 @@ mod test {
                 Scheduler::records_logical_replay_priorities(&cfg);
             sched.preemption_writer = Some(PreemptionWriter::new(None));
             let tid = DetTid::from_raw(3);
-            sched.register_preemption_thread(tid, REPLAY_DEFERRED_PRIORITY, false);
+            sched.register_preemption_thread(tid, REPLAY_DEFERRED_PRIORITY);
             assert_eq!(
                 sched
                     .preemption_writer
@@ -30131,14 +30245,14 @@ mod test {
         sched.thread_tree.add_child(root, root, true);
         sched.thread_tree.add_child(root, child, false);
         sched.thread_tree.add_child(root, vfork, true);
-        for (tid, control, is_vfork) in [
-            (root, REPLAY_FOREGROUND_PRIORITY, false),
-            (child, REPLAY_DEFERRED_PRIORITY, false),
-            (vfork, REPLAY_DEFERRED_PRIORITY, true),
+        for (tid, control) in [
+            (root, REPLAY_FOREGROUND_PRIORITY),
+            (child, REPLAY_DEFERRED_PRIORITY),
+            (vfork, REPLAY_DEFERRED_PRIORITY),
         ] {
             register_known_thread(&mut sched, tid);
             sched.priorities.insert(tid, control);
-            sched.register_preemption_thread(tid, control, is_vfork);
+            sched.register_preemption_thread(tid, control);
         }
         sched.readmit_ready_thread(vfork);
         sched.logically_kill_thread(&child, &root, MmId::initial(root));
@@ -30157,14 +30271,27 @@ mod test {
                 .current_priority(root),
             DEFAULT_PRIORITY
         );
+        // A vfork child is born at the default priority like any other thread
+        // (`create_vfork_child_thread`), so its logical row is the default
+        // too, not its deferred dispatch band.
         assert_eq!(
             sched
                 .preemption_writer
                 .as_ref()
                 .unwrap()
                 .current_priority(vfork),
-            DEFAULT_PRIORITY - 1
+            DEFAULT_PRIORITY
         );
+        // The end of the schedule returns the dispatch priorities to the
+        // default as well. Give the vfork child's logical row a marker value
+        // through the writer, so that a change that copied a dispatch priority
+        // into the record at the end of the schedule would show.
+        let vfork_logical = DEFAULT_PRIORITY - 1;
+        sched
+            .preemption_writer
+            .as_mut()
+            .unwrap()
+            .set_current(vfork, vfork_logical);
         let _ = sched.consume_schedevent(&last);
         assert!(sched.replay_priorities_released);
         assert_eq!(sched.priorities[&root], DEFAULT_PRIORITY);
@@ -30173,10 +30300,10 @@ mod test {
             Some(DEFAULT_PRIORITY)
         );
         assert_eq!((sched.turn, sched.committed_time), before);
-        for (tid, is_vfork) in [(DetTid::from_raw(9), false), (DetTid::from_raw(11), true)] {
+        for tid in [DetTid::from_raw(9), DetTid::from_raw(11)] {
             register_known_thread(&mut sched, tid);
             assert!(!sched.replay_registration_priority(tid, REPLAY_DEFERRED_PRIORITY));
-            sched.register_preemption_thread(tid, REPLAY_DEFERRED_PRIORITY, is_vfork);
+            sched.register_preemption_thread(tid, REPLAY_DEFERRED_PRIORITY);
             assert_eq!(sched.priorities[&tid], DEFAULT_PRIORITY);
         }
         let queue = sched.run_queue.tids().copied().collect::<Vec<_>>();
@@ -30186,11 +30313,11 @@ mod test {
         let exported: serde_json::Value =
             serde_json::from_str(&sched.preemption_writer.take().unwrap().into_string()).unwrap();
         for (tid, priority) in [
-            ("3", 1000),
-            ("5", 1000),
-            ("7", 999),
-            ("9", 1000),
-            ("11", 999),
+            ("3", DEFAULT_PRIORITY),
+            ("5", DEFAULT_PRIORITY),
+            ("7", vfork_logical),
+            ("9", DEFAULT_PRIORITY),
+            ("11", DEFAULT_PRIORITY),
         ] {
             assert_eq!(exported["per_thread"][tid]["final_prio"], priority);
             assert_eq!(
@@ -30213,7 +30340,7 @@ mod test {
         let mut sched = plain_replay_with_writer(vec![first.clone(), skipped, last.clone()]);
         register_known_thread(&mut sched, tid);
         sched.priorities.insert(tid, REPLAY_FOREGROUND_PRIORITY);
-        sched.register_preemption_thread(tid, REPLAY_FOREGROUND_PRIORITY, false);
+        sched.register_preemption_thread(tid, REPLAY_FOREGROUND_PRIORITY);
         let _ = sched.consume_schedevent(&first);
         assert_eq!(sched.priorities[&future], REPLAY_FOREGROUND_PRIORITY);
         assert!(!sched.next_turns.contains_key(&future));
@@ -30238,16 +30365,26 @@ mod test {
             let mut sched = plain_replay_with_writer(vec![]);
             let (detpid, mm, _) = install_runnable_exec_group(&mut sched, leader, caller);
             sched.requeue_with_new_priority(caller, control);
-            sched.register_preemption_thread(leader, REPLAY_FOREGROUND_PRIORITY, false);
-            sched.register_preemption_thread(caller, REPLAY_DEFERRED_PRIORITY, true);
+            sched.register_preemption_thread(leader, REPLAY_FOREGROUND_PRIORITY);
+            sched.register_preemption_thread(caller, REPLAY_DEFERRED_PRIORITY);
+            // Every thread is born at the default logical priority, so give the
+            // caller a logical priority of its own, as a recorded change would
+            // (`Scheduler::perform_priority_changepoint`), to tell its row apart from
+            // the leader's and from both dispatch bands.
+            let caller_logical = DEFAULT_PRIORITY - 1;
+            sched
+                .preemption_writer
+                .as_mut()
+                .unwrap()
+                .set_current(caller, caller_logical);
             let before = (sched.turn, sched.committed_time);
             reconnect_nonleader_exec(&mut sched, leader, caller, detpid, mm);
             assert_eq!(sched.priorities[&leader], control);
             assert!(!sched.next_turns.contains_key(&caller));
             assert_eq!((sched.turn, sched.committed_time), before);
             let writer = sched.preemption_writer.as_ref().unwrap();
-            assert_eq!(writer.current_priority(leader), DEFAULT_PRIORITY - 1);
-            assert_eq!(writer.current_priority(caller), DEFAULT_PRIORITY - 1);
+            assert_eq!(writer.current_priority(leader), caller_logical);
+            assert_eq!(writer.current_priority(caller), caller_logical);
         }
     }
 
@@ -30258,7 +30395,7 @@ mod test {
         let caller = DetTid::from_raw(18);
         let mut sched = plain_replay_with_writer(vec![]);
         let (detpid, mm, _) = install_runnable_exec_group(&mut sched, leader, caller);
-        sched.register_preemption_thread(leader, REPLAY_FOREGROUND_PRIORITY, false);
+        sched.register_preemption_thread(leader, REPLAY_FOREGROUND_PRIORITY);
         reconnect_nonleader_exec(&mut sched, leader, caller, detpid, mm);
     }
 
@@ -30269,7 +30406,7 @@ mod test {
         let caller = DetTid::from_raw(18);
         let mut sched = plain_replay_with_writer(vec![]);
         let (detpid, mm, _) = install_runnable_exec_group(&mut sched, leader, caller);
-        sched.register_preemption_thread(caller, REPLAY_DEFERRED_PRIORITY, true);
+        sched.register_preemption_thread(caller, REPLAY_DEFERRED_PRIORITY);
         reconnect_nonleader_exec(&mut sched, leader, caller, detpid, mm);
     }
 

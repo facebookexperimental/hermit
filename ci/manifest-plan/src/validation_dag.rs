@@ -685,6 +685,7 @@ const PINNED_ROOT_EXECUTION_STEPS: &[&str] = &[
     "test.liteinst_stacks",
     "test.isolated_dbt_workdir",
     "test.inherited_terminal_read",
+    "test.pty_blocking_read",
     "test.isolation_matrix_ptrace_runtime",
     "test.isolation_matrix_dbt_in_guest",
     "test.isolated_detcore_workdir",
@@ -4526,9 +4527,11 @@ fn assert_structured_result_producers(cfg: &DagConfig) -> Result<(), String> {
     // cohort's counted consumer.
     // 157 with privileged-test.autofs_cases, the autofs-capable
     // privileged node for the two host-limited autofs cases (dh-b1go3k).
-    if expected.len() != 157 {
+    // 158 with test.pty_blocking_read, the dedicated pty slave
+    // completion node (dh-s0wj1y).
+    if expected.len() != 158 {
         return Err(format!(
-            "structured result producer registry has {} entries, expected 157",
+            "structured result producer registry has {} entries, expected 158",
             expected.len()
         ));
     }
@@ -4670,6 +4673,7 @@ fn assert_structured_result_producers(cfg: &DagConfig) -> Result<(), String> {
     // The second PMU integration shard adds the 77th Nextest writer.
     // Conformance 3: the three isolation-matrix nodes (2026-10-17).
     // sabrecompat.sabre_examples adds the 78th Nextest writer (2026-10-26).
+    // test.pty_blocking_read adds the 79th Nextest writer (dh-s0wj1y).
     if actual_group_counts != expected_core_group_counts {
         return Err(format!(
             "structured result producer group counts changed: {actual_group_counts:?}"
@@ -6980,11 +6984,15 @@ mod tests {
     /// node proves its host conditions, then runs inside the pinned root.
     const PINNED_AUTOFS_TAGS: [&str; 1] = ["privileged-test.autofs_cases"];
 
+    /// The pinned-root step the dedicated pty slave completion node adds.
+    const PINNED_PTY_BLOCKING_READ_TAGS: [&str; 1] = ["test.pty_blocking_read"];
+
     fn expected_pinned_len(pinned: &[&Step]) -> usize {
         for tag in PINNED_NATIVE_EXEC_TAGS
             .iter()
             .chain(&PINNED_EXEC_STOP_LAUNCHER_TAGS)
             .chain(&PINNED_AUTOFS_TAGS)
+            .chain(&PINNED_PTY_BLOCKING_READ_TAGS)
         {
             assert!(
                 pinned.iter().any(|step| step.tag() == *tag),
@@ -6996,6 +7004,7 @@ mod tests {
         87 + PINNED_NATIVE_EXEC_TAGS.len()
             + PINNED_EXEC_STOP_LAUNCHER_TAGS.len()
             + PINNED_AUTOFS_TAGS.len()
+            + PINNED_PTY_BLOCKING_READ_TAGS.len()
     }
 
     /// The `pre` nodes that no manifest gate waits for, directly or through

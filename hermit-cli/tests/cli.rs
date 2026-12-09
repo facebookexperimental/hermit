@@ -23,6 +23,9 @@ mod pidfd_forwarding;
 #[path = "common/timerfd_virtual_time.rs"]
 mod timerfd_virtual_time;
 
+#[path = "common/reopened_pipe.rs"]
+mod reopened_pipe;
+
 #[path = "common/first_instruction_cpuid.rs"]
 mod first_instruction_cpuid;
 
@@ -13590,7 +13593,7 @@ fn a_recording_from_before_rendered_io_and_arch_status_is_refused_by_version() {
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
     assert_eq!(
-        metadata["version"], 0x1a1,
+        metadata["version"], 0x1aa,
         "RECORD_VERSION moved; point this test at the current version and the one before"
     );
     metadata["version"] = serde_json::json!(0x197);
@@ -36270,20 +36273,44 @@ fn happens_before_cycle_through_a_child_wait_is_refused_by_name() {
     }
 }
 
+/// The turn of the first `COMMIT` line in `log` by a thread whose dettid
+/// `tid` accepts, with every string of `resources` in its resource set.
+fn first_commit_turn(log: &str, tid: impl Fn(&str) -> bool, resources: &[&str]) -> Option<u64> {
+    log.lines().find_map(|line| {
+        let rest = line.split(" COMMIT turn ").nth(1)?;
+        let (turn, rest) = rest.split_once(", dettid ")?;
+        let (dettid, rest) = rest.split_once(" using resources ")?;
+        if tid(dettid) && resources.iter().all(|resource| rest.contains(resource)) {
+            turn.parse().ok()
+        } else {
+            None
+        }
+    })
+}
+
 /// A BEFORE anchor at the posthook orders the BEFORE syscall's completed
 /// effect (https://github.com/rrnewton/hermit/issues/3929). The parent
-/// posix_spawns `/bin/echo child`, then writes `parent`; an edge orders the
+/// posix_spawns `/bin/echo child`, sleeps so that the echo reaches its write
+/// first and is held there, then writes `parent`; an edge orders the
 /// parent's write before the child's. Fired at the prehook, the edge only
-/// orders the parent *reaching* its write: the held child is re-admitted
-/// before the parent's write commits, so stdout is `child` then `parent`.
-/// Fired at the posthook, the child is held until the parent's write has
-/// completed, so stdout is `parent` then `child`.
+/// orders the parent *reaching* its write: the anchor fires at the checkpoint
+/// before the parent's write commits, and the held child is re-admitted
+/// there. Fired at the posthook, the anchor fires at a checkpoint after the
+/// parent's write has completed. Either way the child's write commits after
+/// the anchor, and the commit order shows which phase fired.
+///
+/// stdout is `parent` then `child` in both cases. At the prehook that order
+/// is the scheduler's choice, not the edge's: once the child is re-admitted,
+/// the two writes come from independent processes, and Linux allows either
+/// order. Until RECORD_VERSION 0x1aa a vfork child kept a priority ahead of
+/// every other thread after its exec, so the re-admitted echo wrote first;
+/// at equal priority the parent's write, already requested, commits first.
 #[test]
 fn happens_before_posthook_before_anchor_orders_the_completed_write() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let guest = hb_spawn_echo_guest().to_str().unwrap().to_owned();
     for (name, phase, expected) in [
-        ("prehook.json", "prehook", "child\nparent\n"),
+        ("prehook.json", "prehook", "parent\nchild\n"),
         ("posthook.json", "posthook", "parent\nchild\n"),
     ] {
         let spec = directory.path().join(name);
@@ -36317,6 +36344,34 @@ fn happens_before_posthook_before_anchor_orders_the_completed_write() {
             log.contains("held at happens-before anchor(s) [\"child_writes\"]"),
             "{name}: the child was never held at its gate"
         );
+        let turn = |tid: &dyn Fn(&str) -> bool, resources: &[&str]| {
+            first_commit_turn(&log, tid, resources)
+                .unwrap_or_else(|| panic!("{name}: no commit of {resources:?}:\n{log}"))
+        };
+        let parent = |dettid: &str| dettid == "3";
+        let child = |dettid: &str| dettid != "3";
+        let anchor = turn(
+            &parent,
+            &["HappensBeforeSyscallCheckpoint", "\"parent_writes\""],
+        );
+        let parent_write = turn(&parent, &["Device(ContainerStdout): W"]);
+        let child_write = turn(&child, &["Device(ContainerStdout): W"]);
+        assert!(
+            anchor < child_write,
+            "{name}: the child wrote at turn {child_write}, before the anchor at turn {anchor}"
+        );
+        match phase {
+            "prehook" => assert!(
+                anchor < parent_write,
+                "{name}: the anchor fired at turn {anchor}, not before the parent's write at \
+                 turn {parent_write}"
+            ),
+            _ => assert!(
+                parent_write < anchor,
+                "{name}: the anchor fired at turn {anchor}, not after the parent's write at \
+                 turn {parent_write}"
+            ),
+        }
     }
 }
 
@@ -36509,6 +36564,10 @@ fn happens_before_posthook_after_anchor_holds_the_thread_after_its_call() {
 /// The posix_spawn echo case with the posthook edge passes at L2 on ptrace:
 /// `--verify --verify-strict` gives a canonical matched report with nonzero
 /// INFO counts on both sides (https://github.com/rrnewton/hermit/issues/3929).
+/// The edge must actually hold the echo: the golden log `--keep-logs` keeps
+/// names the hold, and the second run's log compared equal to it. A run in
+/// which the parent wrote before the echo reached its gate verifies nothing
+/// about the edge, so it fails here.
 #[test]
 fn happens_before_posthook_edge_passes_strict_verify() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -36525,6 +36584,7 @@ fn happens_before_posthook_edge_passes_strict_verify() {
     )
     .unwrap();
     let report_path = directory.path().join("verify.json");
+    let kept_logs = directory.path().join("verify-logs");
     let args = [
         "--log",
         "info",
@@ -36534,6 +36594,9 @@ fn happens_before_posthook_edge_passes_strict_verify() {
         "--verify-strict",
         "--verify-json",
         report_path.to_str().unwrap(),
+        "--keep-logs",
+        "--verify-log-dir",
+        kept_logs.to_str().unwrap(),
         "--happens-before",
         spec.to_str().unwrap(),
         "--",
@@ -36542,6 +36605,19 @@ fn happens_before_posthook_edge_passes_strict_verify() {
     let output = hermit(&args);
     assert_success(&output, &args);
     assert_eq!(stdout(&output), "parent\nchild\n");
+    let holds: usize = fs::read_dir(&kept_logs)
+        .expect("no kept verification logs")
+        .map(|entry| {
+            fs::read_to_string(entry.unwrap().path())
+                .unwrap()
+                .matches("held at happens-before anchor(s) [\"child_writes\"]")
+                .count()
+        })
+        .sum();
+    assert!(
+        holds >= 1,
+        "the edge never held the echo, so the verified runs exercised nothing of it"
+    );
     let report: serde_json::Value =
         serde_json::from_slice(&fs::read(&report_path).expect("no verify report")).unwrap();
     let left = report["compared_log_messages"]["left"]
@@ -51273,6 +51349,97 @@ fn run_kvm_timerfd_virtual_zero_timeout() {
     timerfd_virtual_time::verify("kvm", "zero-timeout", timerfd_virtual_time::ZERO_TIMEOUT);
 }
 
+/// The reopened-pipe scenarios of `reopened_pipe_progress.rs`, on KVM
+/// (`common/reopened_pipe.rs`). Before Detcore identified a reopened pipe by
+/// the kernel's `fstat`, it could not recognize one on KVM, and each of these
+/// hung until its timeout; `/dev/stdin` is reopened as `/dev/fd/0` here,
+/// because KVM fails to open `/dev/stdin` (ELOOP).
+#[test]
+fn run_kvm_reopened_pipe_dev_fd_0_reads_a_late_writer() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::run_bash("kvm", &[], reopened_pipe::DEV_FD_0, "hi\n");
+}
+
+/// L2 on KVM.
+#[test]
+fn run_kvm_reopened_pipe_dev_fd_0_passes_strict_verify() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::passes_strict_verify("kvm", reopened_pipe::DEV_FD_0, "hi\n");
+}
+
+#[test]
+fn run_kvm_reopened_pipe_proc_self_fd_reads_a_late_writer() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::run_bash("kvm", &[], reopened_pipe::PROC_SELF_FD, "hi\n");
+}
+
+#[test]
+fn run_kvm_reopened_pipe_process_substitution_reads_a_late_writer() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::run_bash("kvm", &[], reopened_pipe::PROCESS_SUBSTITUTION, "n=3\n");
+}
+
+#[test]
+fn run_kvm_reopened_pipe_process_substitution_completes_under_strict() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::run_bash(
+        "kvm",
+        &["--strict"],
+        reopened_pipe::PROCESS_SUBSTITUTION,
+        "n=3\n",
+    );
+}
+
+/// L2 on KVM.
+#[test]
+fn run_kvm_reopened_pipe_process_substitution_passes_strict_verify() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::passes_strict_verify("kvm", reopened_pipe::PROCESS_SUBSTITUTION, "n=3\n");
+}
+
+#[test]
+fn run_kvm_reopened_pipe_inherited_descriptor_reads_a_late_writer() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::run_bash("kvm", &[], reopened_pipe::INHERITED_DESCRIPTOR, "hi\n");
+}
+
+/// With metadata virtualization off, Detcore keeps no `fstat` of the pipe's
+/// ends and identifies the reopen by asking the guest for them.
+#[test]
+fn run_kvm_reopened_pipe_dev_fd_0_reads_a_late_writer_without_metadata_virtualization() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::run_bash(
+        "kvm",
+        reopened_pipe::NO_METADATA_VIRTUALIZATION,
+        reopened_pipe::DEV_FD_0,
+        "hi\n",
+    );
+}
+
+#[test]
+fn run_kvm_reopened_pipe_inherited_descriptor_reads_a_late_writer_without_metadata_virtualization()
+{
+    let _lock = hermit_run_guard();
+    reopened_pipe::run_bash(
+        "kvm",
+        reopened_pipe::NO_METADATA_VIRTUALIZATION,
+        reopened_pipe::INHERITED_DESCRIPTOR,
+        "hi\n",
+    );
+}
+
+#[test]
+fn run_kvm_reopened_pipe_cargo_builds_with_its_jobserver() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::cargo_builds_with_its_jobserver("kvm");
+}
+
+#[test]
+fn run_kvm_reopened_pipe_host_pipe_keeps_the_deterministic_full_read() {
+    let _lock = hermit_run_guard();
+    reopened_pipe::reopened_host_pipe_keeps_the_deterministic_full_read("kvm", "/dev/fd/0");
+}
+
 #[test]
 fn run_ptrace_timerfd_virtual_waits() {
     timerfd_virtual_time::verify("ptrace", "waits", timerfd_virtual_time::WAITS);
@@ -54600,7 +54767,7 @@ fn the_4505_signal_guests_get_past_their_handlers_under_record() {
     };
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    assert_eq!(metadata["version"], 0x1a1, "RECORD_VERSION moved");
+    assert_eq!(metadata["version"], 0x1aa, "RECORD_VERSION moved");
     metadata["version"] = serde_json::json!(0x17f);
     // Drop the current recorder's CPU profile fields, so the era check does not fire first.
     if let Some(document) = metadata.as_object_mut() {
@@ -58217,6 +58384,24 @@ fn a_nested_namespace_only_run_is_refused_without_its_kill_filter() {
 /// own). `TIOCSIG` on the guest's terminal, a slave, sends no signal. Hermit
 /// runs in a session of its own whose controlling terminal is a fresh pty, so
 /// nothing here reaches the test runner.
+///
+/// Hermit starts with Linux's default signal dispositions
+/// ([`with_default_signal_dispositions`]). A runner that ignores SIGINT, as a
+/// non-interactive shell does for a job it starts with `&`, would otherwise
+/// pass the ignore on to Hermit and the guest, and Ctrl-C would not end the
+/// run.
+///
+/// The test's waits are idle (terminal I/O and signal delivery), so only a
+/// wall deadline can stop a hang in them. One wall backstop, 150 s from the
+/// test's start (so it includes compiling the guest), covers all four. It is
+/// generous on a loaded host, and below the runner's 180 s per-test wall kill
+/// (`.config/nextest.toml`), whose clock starts no later, so a hang fails here
+/// as HUNG, naming the wait and showing the kernel's view of the run's
+/// process tree. Hermit's own `--timeout` (wall clock) is above the backstop,
+/// so it cannot end a stalled run first with exit 124. The CPU-primary bound
+/// is the runner's per-test CPU cap on the test's cgroup (22 s by default,
+/// `DEFAULT_TEST_CPU_TIMEOUT_SECONDS` in `ci/manifest-plan/src/timeouts.rs`),
+/// which counts Hermit and the guest together; the test does not repeat it.
 #[test]
 fn a_namespace_only_run_on_a_terminal_keeps_its_terminal_behaviour() {
     use std::io::Read;
@@ -58225,6 +58410,24 @@ fn a_namespace_only_run_on_a_terminal_keeps_its_terminal_behaviour() {
     use std::os::fd::FromRawFd;
     use std::os::unix::process::CommandExt;
     use std::os::unix::process::ExitStatusExt;
+    // Wall clock, from the test's start: the one backstop for every wait
+    // below.
+    const INTERACTION_BACKSTOP_SECONDS: u64 = 150;
+    // Hermit's `--timeout`, also wall clock, stays above the backstop.
+    const HERMIT_TIMEOUT_SECONDS: u64 = 170;
+    const _: () = assert!(HERMIT_TIMEOUT_SECONDS > INTERACTION_BACKSTOP_SECONDS);
+    let deadline = Instant::now() + Duration::from_secs(INTERACTION_BACKSTOP_SECONDS);
+    // A wait that reached the backstop: record where the run's threads
+    // waited, then stop the run and fail by name.
+    fn hung(child: &mut std::process::Child, wait: &str, transcript: &str) -> ! {
+        let tree = process_tree_snapshot(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "HUNG {wait}: the {INTERACTION_BACKSTOP_SECONDS} s wall backstop passed\n\
+             process tree:\n{tree}transcript:\n{transcript}"
+        );
+    }
     let guest = kill_process_group_guest().to_str().unwrap().to_owned();
     let (mut master, slave) = {
         let (mut master, mut slave) = (-1, -1);
@@ -58242,15 +58445,17 @@ fn a_namespace_only_run_on_a_terminal_keeps_its_terminal_behaviour() {
         // SAFETY: the master was just opened and is owned here.
         (unsafe { fs::File::from_raw_fd(master) }, slave)
     };
+    let timeout = HERMIT_TIMEOUT_SECONDS.to_string();
     let mut command = hermit_command(&[
         "run",
         "--namespace-only",
         "--timeout",
-        "60",
+        &timeout,
         "--",
         &guest,
         "tty",
     ]);
+    with_default_signal_dispositions(&mut command);
     // SAFETY: setsid, ioctl and dup2 are async-signal-safe and touch only
     // the child's descriptors.
     unsafe {
@@ -58270,18 +58475,18 @@ fn a_namespace_only_run_on_a_terminal_keeps_its_terminal_behaviour() {
     // SAFETY: the parent's copy of the slave is no longer needed.
     unsafe { libc::close(slave) };
     let mut transcript = String::new();
-    // Polls before each read, so a line that never comes fails at the deadline
+    // Polls before each read, so a line that never comes fails at the backstop
     // instead of blocking, and stops the run before failing.
     let read_until = |master: &mut fs::File,
                       child: &mut std::process::Child,
                       transcript: &mut String,
                       needle: &str| {
-        // Well inside nextest's per-test timeout, so a regression fails here,
-        // with its transcript.
-        let deadline = Instant::now() + Duration::from_secs(20);
         let mut buffer = [0u8; 4096];
         while !transcript.contains(needle) {
             let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                hung(child, &format!("waiting for {needle:?}"), transcript);
+            }
             let mut ready = libc::pollfd {
                 fd: master.as_raw_fd(),
                 events: libc::POLLIN,
@@ -58289,7 +58494,11 @@ fn a_namespace_only_run_on_a_terminal_keeps_its_terminal_behaviour() {
             };
             // SAFETY: one pollfd that lives across the call.
             let polled = unsafe { libc::poll(&mut ready, 1, left.as_millis() as i32) };
-            if polled <= 0 {
+            if polled == 0 {
+                // Nothing yet: the loop checks the backstop again.
+                continue;
+            }
+            if polled < 0 {
                 break;
             }
             match master.read(&mut buffer) {
@@ -58320,15 +58529,12 @@ fn a_namespace_only_run_on_a_terminal_keeps_its_terminal_behaviour() {
     );
     // Ctrl-C: the terminal's foreground group is Hermit's, guest included.
     master.write_all(&[0x03]).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("Ctrl-C did not end the run:\n{transcript}");
+            hung(&mut child, "waiting for Ctrl-C to end the run", &transcript);
         }
         thread::sleep(Duration::from_millis(50));
     };
@@ -66527,31 +66733,72 @@ fn a_rerun_of_an_era_migrated_manifest_stays_on_the_legacy_table() {
     );
 }
 
-/// A genuine pre-split (0x1a0) recording of a CPUID-dependent guest
-/// replays bit for bit on the legacy table its era migrates to.
-/// The fixture under tests/fixtures/recordings was recorded by a
-/// pre-fix binary (see its README); its guest prints a LEAK line
-/// per leaked bit, so replaying it on the psABI table instead —
-/// which is what removing the load-time migration would do —
-/// changes its output and its exit status, and this test goes red.
-/// The copy whose version is edited to the psABI era must instead
-/// be refused: no digest was ever recorded for it to bind.
+/// Copies a checked-in recording under tests/fixtures/recordings into a
+/// test's data directory.
 #[cfg(target_arch = "x86_64")]
-#[test]
-fn a_genuine_pre_psabi_recording_replays_bit_for_bit() {
-    const ID: &str = "7a1b8833fde348c785270b61161d3a17";
-    fn copy_recording(from: &Path, to: &Path) {
-        fs::create_dir_all(to).unwrap();
-        for entry in fs::read_dir(from).unwrap() {
-            let entry = entry.unwrap();
-            let target = to.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy_recording(&entry.path(), &target);
-            } else {
-                fs::copy(entry.path(), target).unwrap();
-            }
+fn copy_recording(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_recording(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
         }
     }
+}
+
+/// A genuine recording made at the current RECORD_VERSION replays bit
+/// for bit. The fixture under tests/fixtures/recordings is the same
+/// static leak-reporting CPUID probe as the pre-split fixture, recorded
+/// with the same recipe at 0x1aa (see its README), on the psABI
+/// x86-64-v2 table it binds by digest. Its guest prints a FIXED line
+/// for each of the seven bits that table hides and exits 1, so a replay
+/// on another table, or one that loses or reorders a recorded event,
+/// changes its output or its exit status. When RECORD_VERSION moves,
+/// replay refuses this recording by its version: re-record it with the
+/// README's recipe in the same change.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_genuine_current_version_recording_replays_bit_for_bit() {
+    const ID: &str = "8c7a2e4565e34dd8af7eaf087de353bc";
+    let recordings = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recordings");
+    let expected =
+        fs::read_to_string(recordings.join(format!("{ID}-expected-stdout.txt"))).unwrap();
+    let run = UnpinnedRun::new();
+    copy_recording(&recordings.join(ID), &run.data().join(ID));
+    let (status, stdout, stderr) = run.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
+    assert!(
+        !stderr.contains("Version mismatch"),
+        "RECORD_VERSION moved: re-record this fixture with the recipe in \
+         tests/fixtures/recordings/README.md\n{stderr}"
+    );
+    // The probe exits 1 after its seven FIXED lines; replay reproduces both.
+    // EXIT-CLASS: guest
+    assert_eq!(
+        (status, stdout.as_str()),
+        (Some(1), expected.as_str()),
+        "{stderr}"
+    );
+    assert_eq!(logged_profile(&stderr), Some("x86-64-v2"), "{stderr}");
+}
+
+/// A genuine pre-split (0x1a0) recording of a CPUID-dependent guest
+/// is refused by its version before any guest runs. It replayed bit
+/// for bit on the legacy table while the 0x1a1 replayer kept a
+/// window open for it; 0x1aa changed the vfork child priority that
+/// every older recording was made under, and closed the window. The
+/// fixture under tests/fixtures/recordings was recorded by a
+/// pre-fix binary (see its README); its guest prints a LEAK line
+/// per leaked bit. Its copies edited to the current version still
+/// exercise the psABI era's digest gate: without a digest one is
+/// refused by name, and with the psABI table's digest one replays
+/// on that table and departs from the recorded output.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_genuine_pre_psabi_recording_is_refused_by_its_version() {
+    const ID: &str = "7a1b8833fde348c785270b61161d3a17";
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/recordings")
         .join(ID);
@@ -66564,25 +66811,22 @@ fn a_genuine_pre_psabi_recording_replays_bit_for_bit() {
     let run = UnpinnedRun::new();
     copy_recording(&fixture, &run.data().join(ID));
     let (status, stdout, stderr) = run.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
-    assert_eq!(
-        (status, stdout.as_str()),
-        (Some(0), expected.as_str()),
-        "{stderr}"
-    );
-    assert_eq!(
-        logged_profile(&stderr),
-        Some("x86-64-v2-legacy"),
-        "{stderr}"
+    assert_ne!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, "", "no guest may run:\n{stderr}");
+    assert!(
+        stderr.contains("Version mismatch, recording version RecordVersion(416)"),
+        "the 0x1a0 recording must be refused by its version:\n{stderr}"
     );
 
-    // The same recording claiming the psABI era carries no table
-    // digest for replay to bind, so it is refused by name.
+    // The same recording claiming the current, psABI-era version
+    // carries no table digest for replay to bind, so it is refused
+    // by name.
     let edited = UnpinnedRun::new();
     copy_recording(&fixture, &edited.data().join(ID));
     let metadata_path = edited.data().join(ID).join("metadata.json");
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["version"] = 0x1a1.into();
+    metadata["version"] = 0x1aa.into();
     fs::write(&metadata_path, serde_json::to_string(&metadata).unwrap()).unwrap();
     let (status, stdout, stderr) = edited.run(&["--log=debug", "replay", "--autopilot", ID], &[]);
     assert_ne!(status, Some(0), "{stderr}");
@@ -66593,16 +66837,14 @@ fn a_genuine_pre_psabi_recording_replays_bit_for_bit() {
     // the psABI era WITH that table's digest passes the digest gate
     // and replays on the psABI table, where the guest's branches on
     // the seven bits go the other way and the replay departs from
-    // the recorded output instead of reproducing it. This is what
-    // removing the load-time migration would do to the genuine
-    // replay above, so the migration is pinned by output, not only
-    // by the refusal.
+    // the recorded output instead of reproducing it, so the table
+    // the digest binds is pinned by output, not only by the refusal.
     let forced = UnpinnedRun::new();
     copy_recording(&fixture, &forced.data().join(ID));
     let metadata_path = forced.data().join(ID).join("metadata.json");
     let mut metadata: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["version"] = 0x1a1.into();
+    metadata["version"] = 0x1aa.into();
     let digest = detcore::virtual_cpuid_digest(&detcore::Config {
         cpu_profile: detcore_model::cpu_profile::CpuProfile::X86_64V2,
         ..Default::default()
@@ -66711,8 +66953,8 @@ fn hermit_cpu_profile_in_the_environment_does_not_lift_a_documents_migration() {
     );
 }
 
-/// The checked-in pre-split recording is exported publicly, so no file
-/// of it may carry the recording host's environment: no
+/// The checked-in recordings are exported publicly, so no file of
+/// them may carry the recording host's environment: no
 /// home-directory paths, host names, or internal tree or domain
 /// names. The fixture was recorded with `--base-env=minimal` from a
 /// neutral scratch directory for exactly this property (see its
@@ -66793,34 +67035,36 @@ fn the_checked_in_pre_psabi_recording_carries_no_host_environment() {
 
     // The recorded guest environment is exactly the synthetic
     // minimal set `--base-env=minimal` presents, key for key:
-    // anything else in `envs` came from a recording host.
-    let metadata: serde_json::Value = serde_json::from_slice(
-        &fs::read(
-            root.join("7a1b8833fde348c785270b61161d3a17")
-                .join("metadata.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let env_keys: BTreeSet<&str> = metadata["envs"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    assert_eq!(
-        env_keys,
-        BTreeSet::from([
-            "ASAN_OPTIONS",
-            "HOME",
-            "HOSTNAME",
-            "LOGNAME",
-            "LSAN_OPTIONS",
-            "PATH",
-            "USER"
-        ]),
-        "the checked-in recording's guest environment is not the minimal set"
-    );
+    // anything else in `envs` came from a recording host. Both
+    // checked-in recordings, the pre-split one and its re-record at
+    // the current version, were made that way.
+    for id in [
+        "7a1b8833fde348c785270b61161d3a17",
+        "8c7a2e4565e34dd8af7eaf087de353bc",
+    ] {
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(id).join("metadata.json")).unwrap())
+                .unwrap();
+        let env_keys: BTreeSet<&str> = metadata["envs"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            env_keys,
+            BTreeSet::from([
+                "ASAN_OPTIONS",
+                "HOME",
+                "HOSTNAME",
+                "LOGNAME",
+                "LSAN_OPTIONS",
+                "PATH",
+                "USER"
+            ]),
+            "the checked-in recording {id}'s guest environment is not the minimal set"
+        );
+    }
 }
 
 /// Runs `image` with `--cpu-profile auto`, which `what` makes resolve to
@@ -78385,15 +78629,17 @@ fn chosen_json_provenance_follows_real_target_setup_and_both_replay_loaders() {
     // than replaying the producer's priority history. Under PR 4966's
     // `records_logical_replay_priorities` gate (schedule-only replay, no
     // preemptions file, no chaos, heuristic None), the writer records the
-    // logical priority: the default for every thread except a vfork child,
-    // which records one less. This expectation corrects the pre-4966
+    // logical priority: the default for every thread, a vfork child
+    // included, since RECORD_VERSION 0x1aa (before it, a vfork child
+    // recorded one less). This expectation corrects the pre-4966
     // deferred-dispatch value (9999) for that composition; every other
     // assertion in this test is unchanged. Chosen IDs here are all above
     // the inherited low-ID foreground special case. The fixture creates,
     // in order, main, two pthread threads, a fork child, a vfork child, a
     // raw clone and a clone3 (see tests/c/chosen_guest_ids.c), so with
-    // --pid-base=5000 the vfork child is 5004. Keep every history key and
-    // field exact; priority replay still expects the original.
+    // --pid-base=5000 the vfork child is 5004, and its row is expected to
+    // hold the default like every other. Keep every history key and field
+    // exact; priority replay still expects the original.
     let mut schedule_per_thread = original["per_thread"].clone();
     for (tid, history) in schedule_per_thread.as_object_mut().unwrap() {
         assert!(
@@ -78407,7 +78653,7 @@ fn chosen_json_provenance_follows_real_target_setup_and_both_replay_loaders() {
                 "producer {tid}: {field}"
             );
         }
-        history["final_prio"] = serde_json::json!(if tid == "5004" { 999 } else { 1000 });
+        history["final_prio"] = serde_json::json!(detcore::DEFAULT_PRIORITY);
     }
     // A schedule replay notes no background starts, so its re-record states
     // the format below the background-starts format, with the same timing
@@ -82077,24 +82323,9 @@ fn proc_other_process_stat_native_with(
     let mut command = Command::new(proc_other_process_stat_guest());
     without_core_dumps(&mut command);
     configure(&mut command);
-    // A runner may ignore SIGPIPE/SIGXFSZ. Those dispositions survive exec
-    // and appear in a zombie's sigignore field; they are not guest inputs.
-    // SAFETY: only the child is changed, using async-signal-safe calls.
-    unsafe {
-        command.pre_exec(|| {
-            let mut default = std::mem::zeroed::<libc::sigaction>();
-            default.sa_sigaction = libc::SIG_DFL;
-            if libc::sigemptyset(&mut default.sa_mask) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            for signal in [libc::SIGPIPE, libc::SIGXFSZ] {
-                if libc::sigaction(signal, &default, std::ptr::null_mut()) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
+    // Whatever the runner ignores would appear in a zombie's sigignore field;
+    // it is not a guest input.
+    with_default_signal_dispositions(&mut command);
     let output = command
         .args(args)
         .stdin(Stdio::null())
@@ -82193,6 +82424,51 @@ fn without_core_dumps(command: &mut Command) {
     }
 }
 
+/// Sets every signal to its default action in the process `command` starts,
+/// just before exec, so that the program starts with Linux's default
+/// dispositions whoever runs the test. An ignored disposition survives exec
+/// (a handler does not), so a child otherwise inherits whatever its runner
+/// ignores: a non-interactive shell starts a job with `&` with SIGINT and
+/// SIGQUIT ignored, and runners often ignore SIGPIPE. Every signal from 1 to
+/// `SIGRTMAX()` is reset except SIGKILL and SIGSTOP, which cannot be changed.
+/// The reset uses the x86_64 `rt_sigaction` system call directly, because
+/// the C library's `sigaction` refuses the signals it keeps for itself (32
+/// and 33 in glibc), and an inherited ignore of those survives exec too. The
+/// signal mask needs no reset: `Command` empties it in the child, and fork
+/// clears pending signals.
+fn with_default_signal_dispositions(command: &mut Command) {
+    // The x86_64 kernel's signal set, `_NSIG` (64) bits.
+    const KERNEL_SIGSET_BYTES: usize = 8;
+    // Read before fork, so that the child makes only system calls.
+    let last = libc::SIGRTMAX();
+    // SAFETY: the callback changes only the child about to exec, and makes
+    // only rt_sigaction system calls, which are async-signal-safe, with the
+    // x86_64 argument list (signal, new action, old action, set size).
+    // `default` is an all-zero x86_64 kernel `struct sigaction` (handler,
+    // flags, restorer and mask, 32 bytes): SIG_DFL, no flags, an empty mask.
+    unsafe {
+        command.pre_exec(move || {
+            let default = [0u64; 4];
+            for signal in 1..=last {
+                if signal == libc::SIGKILL || signal == libc::SIGSTOP {
+                    continue;
+                }
+                if libc::syscall(
+                    libc::SYS_rt_sigaction,
+                    libc::c_long::from(signal),
+                    default.as_ptr(),
+                    std::ptr::null_mut::<u64>(),
+                    KERNEL_SIGSET_BYTES,
+                ) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
 /// The other-process stat guest's transcript under Hermit on `backend` at
 /// L2 ([`guest_transcript_at_l2`]).
 fn proc_other_process_stat_at_l2(backend: &str) -> String {
@@ -82206,8 +82482,10 @@ fn proc_other_process_stat_at_l2(backend: &str) -> String {
 /// `guest`'s transcript, run with `guest_args` under Hermit on `backend` at
 /// L2: two runs at bitwise parity under `--verify-strict`, with the same
 /// nonzero number of INFO records compared. Hermit runs under
-/// [`without_core_dumps`], as the native run does, and its guest processes
-/// inherit that limit.
+/// [`without_core_dumps`] and [`with_default_signal_dispositions`], as the
+/// native runs of the stat, status and cmdline guests do, and its guest
+/// processes inherit both: Hermit keeps the signal policy it inherits, so
+/// without the reset its guest would start with the runner's ignored signals.
 fn guest_transcript_at_l2(backend: &str, guest: &Path, guest_args: &[&str]) -> String {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let report = directory.path().join(format!("{backend}.json"));
@@ -82231,6 +82509,7 @@ fn guest_transcript_at_l2(backend: &str, guest: &Path, guest_args: &[&str]) -> S
     .collect::<Vec<_>>();
     let mut command = hermit_command(&args);
     without_core_dumps(&mut command);
+    with_default_signal_dispositions(&mut command);
     let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
     assert_success(&output, &args);
     let verdict: serde_json::Value =
@@ -82247,7 +82526,12 @@ fn guest_transcript_at_l2(backend: &str, guest: &Path, guest_args: &[&str]) -> S
 }
 
 /// An ignored disposition survives exec. The native control must establish
-/// its own SIGPIPE/SIGXFSZ preconditions, including when a runner ignores both.
+/// its own preconditions when a runner ignores signals: here every signal
+/// from 1 to 31 that can be ignored, among them SIGPIPE and SIGXFSZ, which
+/// runners often ignore, and SIGINT and SIGQUIT, which a non-interactive
+/// shell ignores in a job it starts with `&`. A zombie's sigignore field
+/// shows signals 1 to 31, so any of these that reached the guest would fail
+/// its zombie line.
 #[test]
 fn native_other_process_stat_is_independent_of_ignored_pipe_and_file_size_signals() {
     for backend in ["ptrace", "kvm"] {
@@ -82262,7 +82546,9 @@ fn native_other_process_stat_is_independent_of_ignored_pipe_and_file_size_signal
                     if libc::sigemptyset(&mut ignored.sa_mask) == -1 {
                         return Err(std::io::Error::last_os_error());
                     }
-                    for signal in [libc::SIGPIPE, libc::SIGXFSZ] {
+                    for signal in
+                        (1..32).filter(|&signal| signal != libc::SIGKILL && signal != libc::SIGSTOP)
+                    {
                         let mut observed = std::mem::zeroed::<libc::sigaction>();
                         if libc::sigaction(signal, &ignored, std::ptr::null_mut()) == -1
                             || libc::sigaction(signal, std::ptr::null(), &mut observed) == -1
@@ -82377,7 +82663,11 @@ fn proc_other_process_status_native() -> String {
     const ZOMBIE: &str = "Name,State,Tgid,Ngid,Pid,PPid,TracerPid,Uid,Gid,Groups,NStgid,NSpid,\
         NSpgid,NSsid,Kthread,Threads,Cpus_allowed,Cpus_allowed_list,Mems_allowed,\
         Mems_allowed_list,voluntary_ctxt_switches,nonvoluntary_ctxt_switches";
-    let output = Command::new(proc_other_process_status_guest())
+    let mut command = Command::new(proc_other_process_status_guest());
+    // As on Hermit's side (`guest_transcript_at_l2`): the runner's ignored
+    // signals are not guest inputs.
+    with_default_signal_dispositions(&mut command);
+    let output = command
         .stdin(Stdio::null())
         .output()
         .expect("run the other-process status guest natively");
@@ -82524,7 +82814,10 @@ const PROC_OTHER_PROCESS_CMDLINE_LINES: &[&str] = &[
 /// line first ([`PROC_OTHER_PROCESS_CMDLINE_LINES`]), so a host that
 /// answers otherwise fails here rather than in the comparison.
 fn proc_other_process_cmdline_native() -> String {
-    let output = Command::new(proc_other_process_cmdline_guest())
+    let mut command = Command::new(proc_other_process_cmdline_guest());
+    // As on Hermit's side (`guest_transcript_at_l2`).
+    with_default_signal_dispositions(&mut command);
+    let output = command
         .stdin(Stdio::null())
         .output()
         .expect("run the other-process cmdline guest natively");

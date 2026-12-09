@@ -409,6 +409,51 @@
       ]
     },
     {
+      "_why": "@generated: Cargo package `hermit-fetch`; reverse-dependent closure: hermit-fetch.",
+      "nodes": [
+        "build.workspace_on_host",
+        "doc.doctests_on_host",
+        "doc.rustdoc_on_host",
+        "lint.clippy_on_host",
+        "lint.rustfmt",
+        "test.regular_crates_on_host"
+      ],
+      "paths": [
+        "hermit-fetch/**/*.rs",
+        "hermit-fetch/Cargo.toml"
+      ]
+    },
+    {
+      "_why": "@generated: Cargo package `hermit-fetch-core`; reverse-dependent closure: hermit-fetch-core.",
+      "nodes": [
+        "build.workspace_on_host",
+        "doc.doctests_on_host",
+        "doc.rustdoc_on_host",
+        "lint.clippy_on_host",
+        "lint.rustfmt",
+        "test.regular_crates_on_host"
+      ],
+      "paths": [
+        "hermit-fetch-core/**/*.rs",
+        "hermit-fetch-core/Cargo.toml"
+      ]
+    },
+    {
+      "_why": "@generated: Cargo package `hermit-fetch-https`; reverse-dependent closure: hermit-fetch-https.",
+      "nodes": [
+        "build.workspace_on_host",
+        "doc.doctests_on_host",
+        "doc.rustdoc_on_host",
+        "lint.clippy_on_host",
+        "lint.rustfmt",
+        "test.regular_crates_on_host"
+      ],
+      "paths": [
+        "hermit-fetch-https/**/*.rs",
+        "hermit-fetch-https/Cargo.toml"
+      ]
+    },
+    {
       "_why": "@generated: Cargo package `hermit-install`; reverse-dependent closure: hermit-install.",
       "e2e_all": true,
       "nodes": [

@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 """GitHub Actions adapter for the maintained, source-pinned website builder.
 
 Python keeps this adapter on the existing builder/publisher API. It contains no
@@ -147,6 +153,7 @@ def configuration(path=CONFIG):
             "parent_repository",
             "parent_commit",
             "hermit_commit",
+            "applicable_cell_count",
             "retention",
         }
         or value["schema"] != 2
@@ -744,6 +751,7 @@ def rebuild(
                 previous_file,
                 website.path,
                 served_summary,
+                config_path if config_path is not None else CONFIG,
             ]
         )
         print(gate.decode().strip(), file=sys.stderr, flush=True)

@@ -180,6 +180,7 @@ pub use consts::ROOT_DETPID;
 pub use detcore_model::cpu_profile::CpuProfile;
 pub use detcore_model::pid::GuestIds;
 pub use digest::Digest;
+pub use digest::DigestBuilder;
 pub use fatal_core::RegisterReader as FatalCoreRegisterReader;
 pub use fatal_core::install_register_reader as install_fatal_core_register_reader;
 pub use finalization::FinalizationFailure;
@@ -569,6 +570,7 @@ pub use scheduler::runqueue::LAST_PRIORITY;
 pub use scheduler::set_replay_refusal_exit_hook;
 pub use scheduler::set_terminal_deadlock_hook;
 pub use scheduler::set_virtual_timeout_exit_hook;
+pub use syscalls::binder::capture_binder_host_view;
 pub use syscalls::chosen_ids::holder_of as chosen_id_holder;
 pub use tool_global::BackendFailureCleanup;
 pub use tool_global::GlobalState;
@@ -6371,6 +6373,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     send_inspection: None,
                     inotify_queue: None,
                     call_parts: None,
+                    pty_read: None,
                     traced_call: Default::default(),
                     // Debug registers are not inherited.
                     watch: Default::default(),

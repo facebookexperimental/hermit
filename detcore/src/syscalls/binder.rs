@@ -416,25 +416,57 @@ pub(crate) enum DevicesParameter {
 /// `SYSFS_MAGIC` (include/uapi/linux/magic.h:90 at v6.16).
 const SYSFS_MAGIC: i64 = 0x6265_6572;
 
+/// What this process's view of `/sys/module` can say about binder modules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SysModuleView {
+    /// `/sys/module` is sysfs and lists these of [`BINDER_MODULES`].
+    Listed(Vec<&'static str>),
+    /// This mount namespace has no sysfs at `/sys`, as in Hermit's image
+    /// root, so it has no module view to consult. This is not evidence that
+    /// the host kernel lacks a binder driver: without a captured host view
+    /// it refuses, and with one the capture supplies the listing instead.
+    NoSysfs,
+}
+
 /// Which of [`BINDER_MODULES`] the kernel's own module directory lists, as
-/// `file_system` (the `statfs` magic of `/sys/module`) and `listing` (every
-/// entry it lists, [`directory_entries`]) say; or why `/sys/module` is not
-/// that directory: a missing, unmounted or unreadable `/sys`, or a directory
-/// of another file system standing in for it.
+/// `sys_file_system` and `module_file_system` (the `statfs` magics of `/sys`
+/// and `/sys/module`) and `listing` (every entry `/sys/module` lists,
+/// [`directory_entries`]) say; or why a sysfs that is present cannot be
+/// inspected. If `/sys` itself is absent or is not sysfs in this mount
+/// namespace, the answer is [`SysModuleView::NoSysfs`], not an empty listing.
 pub(crate) fn sys_module_binder_modules(
-    file_system: std::io::Result<i64>,
+    sys_file_system: std::io::Result<i64>,
+    module_file_system: std::io::Result<i64>,
     listing: std::io::Result<Vec<String>>,
-) -> Result<Vec<&'static str>, String> {
-    match file_system {
+) -> Result<SysModuleView, String> {
+    let no_sysfs = match &sys_file_system {
+        Ok(magic) => *magic != SYSFS_MAGIC,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    match module_file_system {
         Ok(SYSFS_MAGIC) => {}
-        Ok(magic) => return Err(format!("/sys/module is not sysfs (file system {magic:#x})")),
+        Ok(_) if no_sysfs => return Ok(SysModuleView::NoSysfs),
+        Ok(magic) => {
+            return Err(format!("/sys/module is not sysfs (file system {magic:#x})"));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if no_sysfs {
+                return Ok(SysModuleView::NoSysfs);
+            }
+            if let Err(sys_error) = sys_file_system {
+                return Err(format!("/sys cannot be inspected ({sys_error})"));
+            }
+            return Err(format!("/sys/module cannot be inspected ({error})"));
+        }
         Err(error) => return Err(format!("/sys/module cannot be inspected ({error})")),
     }
     let names = listing.map_err(|error| format!("/sys/module cannot be listed ({error})"))?;
-    Ok(BINDER_MODULES
-        .into_iter()
-        .filter(|module| names.iter().any(|name| name == module))
-        .collect())
+    Ok(SysModuleView::Listed(
+        BINDER_MODULES
+            .into_iter()
+            .filter(|module| names.iter().any(|name| name == module))
+            .collect(),
+    ))
 }
 
 /// The name of every entry `directory` lists, "." and ".." aside, read with
@@ -493,10 +525,15 @@ pub(crate) fn binder_devices_parameter_state(
 ///   name would not have;
 /// - the binder driver's `devices` parameter exists but cannot be read;
 /// - `sys_module`, which of [`BINDER_MODULES`] `/sys/module` lists
-///   ([`sys_module_binder_modules`]), is not `Ok`: there a missing parameter
-///   would not prove that there is no binder driver, which a misc device
-///   named neither like binder's nor by a parameter Hermit can read would
-///   let through;
+///   ([`sys_module_binder_modules`]), is not `Ok` with a listing: there a
+///   missing parameter would not prove that there is no binder driver,
+///   which a misc device named neither like binder's nor by a parameter
+///   Hermit can read would let through. That holds where this mount
+///   namespace has no sysfs at `/sys` ([`SysModuleView::NoSysfs`], as
+///   Hermit's image root deliberately has) and no host view was captured
+///   before the container was created
+///   ([`capture_binder_host_view`]): no sysfs here is not evidence about
+///   the host kernel;
 /// - `/sys/module` lists one of [`BINDER_MODULES`] whose `devices` parameter
 ///   is missing;
 /// - `held`, the first of Hermit's own descriptors, which the guest inherits,
@@ -507,7 +544,8 @@ pub(crate) fn binder_devices_parameter_state(
 ///
 /// A host with none of these is admitted: no binderfs registered, no misc
 /// device named like binder's or named by a binder driver, a visible
-/// `/sys/module`, and no binder descriptor handed to the guest. One binder
+/// `/sys/module` (here, or captured by the launcher before its container)
+/// listing no binder module, and no binder descriptor handed to the guest. One binder
 /// device this lets through remains, on KVM only: one a binder module loaded
 /// under a name other than [`BINDER_MODULES`] registers under a name without
 /// "binder" in it (ptrace refuses it as of unknown identity). Narrowing the
@@ -527,7 +565,7 @@ pub(crate) fn kvm_strict_binder_refusal(
     filesystems: Option<&str>,
     misc: Option<&str>,
     devices: &DevicesParameter,
-    sys_module: Result<Vec<&'static str>, String>,
+    sys_module: Result<SysModuleView, String>,
     held: std::io::Result<Option<(RawFd, Identity)>>,
 ) -> Option<String> {
     let reason = 'reason: {
@@ -576,7 +614,16 @@ pub(crate) fn kvm_strict_binder_refusal(
                      prove that the host kernel has no binder driver"
                 );
             }
-            (Ok(listed), DevicesParameter::Missing) if !listed.is_empty() => {
+            (Ok(SysModuleView::NoSysfs), _) => {
+                break 'reason "/sys/module is not visible from Hermit's mount namespace \
+                     and no host binder view was captured before the container was \
+                     created, so it cannot tell whether the host offers binder in \
+                     any form"
+                    .to_owned();
+            }
+            (Ok(SysModuleView::Listed(listed)), DevicesParameter::Missing)
+                if !listed.is_empty() =>
+            {
                 break 'reason format!(
                     "/sys/module lists the binder module ({}) but its devices parameter is \
                      missing, so it cannot tell which misc devices are binder's",
@@ -637,11 +684,16 @@ pub(crate) fn kvm_strict_binder_admission(
 
 /// [`kvm_strict_binder_admission`] with the host's files read by `read` and
 /// the calling process's descriptors checked by `held`, neither used unless
-/// the run is one the check is for.
+/// the run is one the check is for. The sysfs half of the check — the
+/// `devices` parameter and the `/sys/module` listing — comes from the
+/// launcher's captured host view (`Config::binder_host_view`) where one
+/// was carried, and from `read` and `sys_module` live where none was: the
+/// admission runs again inside an image root that mounts no sysfs, where
+/// only the capture still says what the host's sysfs said.
 fn kvm_strict_binder_admission_with(
     config: &detcore_model::config::Config,
     read: impl Fn(&str) -> std::io::Result<String>,
-    sys_module: impl FnOnce() -> Result<Vec<&'static str>, String>,
+    sys_module: impl FnOnce() -> Result<SysModuleView, String>,
     held: impl FnOnce() -> std::io::Result<Option<(RawFd, Identity)>>,
 ) -> Option<String> {
     if !config.strict_binder
@@ -651,32 +703,101 @@ fn kvm_strict_binder_admission_with(
     }
     let filesystems = read("/proc/filesystems").ok();
     let misc = read("/proc/misc").ok();
-    let devices = binder_devices_parameter_state(&read);
+    let (devices, sys_module) = match &config.binder_host_view {
+        Some(view) => (
+            match &view.devices {
+                detcore_model::host_input::CapturedBinderDevices::Present(text) => {
+                    DevicesParameter::Present(text.clone())
+                }
+                detcore_model::host_input::CapturedBinderDevices::Missing => {
+                    DevicesParameter::Missing
+                }
+                detcore_model::host_input::CapturedBinderDevices::Unreadable(why) => {
+                    DevicesParameter::Unreadable(why.clone())
+                }
+            },
+            view.sys_module_binder_modules.clone().map(|names| {
+                SysModuleView::Listed(
+                    BINDER_MODULES
+                        .into_iter()
+                        .filter(|module| names.iter().any(|name| name == module))
+                        .collect(),
+                )
+            }),
+        ),
+        None => (binder_devices_parameter_state(&read), sys_module()),
+    };
     kvm_strict_binder_refusal(
         filesystems.as_deref(),
         misc.as_deref(),
         &devices,
-        sys_module(),
+        sys_module,
         held(),
     )
 }
 
+/// The `statfs` magic of `path`, or why it cannot be read.
+fn statfs_magic(path: &std::ffi::CStr) -> std::io::Result<i64> {
+    // SAFETY: a zeroed `statfs` is a valid value of the plain C struct.
+    let mut file_system: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a buffer this frame owns.
+    let status = unsafe { libc::statfs(path.as_ptr(), &mut file_system) };
+    if status == 0 {
+        Ok(file_system.f_type as i64)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// [`sys_module_binder_modules`] of the host's `/sys/module`, from `statfs`
-/// and a listing of every entry.
-fn host_sys_module_binder_modules() -> Result<Vec<&'static str>, String> {
-    let file_system = {
-        // SAFETY: a zeroed `statfs` is a valid value of the plain C struct.
-        let mut file_system: libc::statfs = unsafe { std::mem::zeroed() };
-        // SAFETY: a NUL-terminated path and a buffer this frame owns.
-        let status = unsafe { libc::statfs(c"/sys/module".as_ptr(), &mut file_system) };
-        if status == 0 {
-            Ok(file_system.f_type as i64)
-        } else {
-            Err(std::io::Error::last_os_error())
+/// of `/sys` and `/sys/module` and a listing of every entry in the latter.
+fn host_sys_module_binder_modules() -> Result<SysModuleView, String> {
+    let sys_file_system = statfs_magic(c"/sys");
+    let module_file_system = statfs_magic(c"/sys/module");
+    let listing = directory_entries(std::path::Path::new("/sys/module"));
+    sys_module_binder_modules(sys_file_system, module_file_system, listing)
+}
+
+/// A live [`SysModuleView`] as the capture carries it: a listing keeps
+/// its module names, and every other outcome — uninspectable, or no
+/// sysfs in the capturing namespace at all — is an inspection failure.
+/// A capture taken without sysfs must never read as an empty listing:
+/// that would reopen exactly the hole the capture exists to close.
+fn captured_sys_module(view: Result<SysModuleView, String>) -> Result<Vec<String>, String> {
+    match view {
+        Ok(SysModuleView::Listed(listed)) => Ok(listed.into_iter().map(str::to_owned).collect()),
+        Ok(SysModuleView::NoSysfs) => Err(
+            "/sys/module cannot be inspected (no sysfs in the capturing \
+             process's mount namespace)"
+                .to_owned(),
+        ),
+        Err(why) => Err(why),
+    }
+}
+
+/// The host's binder view, read in this process's mount namespace for
+/// `Config::binder_host_view`: which binder modules `/sys/module` lists
+/// (or why it cannot be inspected — a namespace with no sysfs captures
+/// that as an inspection failure, never as an empty listing) and what
+/// the binder drivers' `devices` parameter says. The launcher calls
+/// this before it creates a run's container, while its own namespace
+/// still sees the host's sysfs; admission inside the image root then
+/// decides the sysfs half of its check from the capture.
+pub fn capture_binder_host_view() -> detcore_model::host_input::BinderHostView {
+    let devices = match binder_devices_parameter_state(|path: &str| std::fs::read_to_string(path)) {
+        DevicesParameter::Present(text) => {
+            detcore_model::host_input::CapturedBinderDevices::Present(text)
+        }
+        DevicesParameter::Missing => detcore_model::host_input::CapturedBinderDevices::Missing,
+        DevicesParameter::Unreadable(why) => {
+            detcore_model::host_input::CapturedBinderDevices::Unreadable(why)
         }
     };
-    let listing = directory_entries(std::path::Path::new("/sys/module"));
-    sys_module_binder_modules(file_system, listing)
+    let sys_module_binder_modules = captured_sys_module(host_sys_module_binder_modules());
+    detcore_model::host_input::BinderHostView {
+        sys_module_binder_modules,
+        devices,
+    }
 }
 
 /// Whether `request`, an `ioctl` request word, is `BINDER_WRITE_READ`.
@@ -1584,8 +1705,14 @@ mod tests {
         let missing = DevicesParameter::Missing;
         let unreadable = DevicesParameter::Unreadable("permission denied".into());
         let refused = |filesystems, misc, devices: &DevicesParameter, held| {
-            kvm_strict_binder_refusal(filesystems, misc, devices, Ok(Vec::new()), held)
-                .unwrap_or_else(|| panic!("{filesystems:?} {misc:?} {devices:?}"))
+            kvm_strict_binder_refusal(
+                filesystems,
+                misc,
+                devices,
+                Ok(SysModuleView::Listed(Vec::new())),
+                held,
+            )
+            .unwrap_or_else(|| panic!("{filesystems:?} {misc:?} {devices:?}"))
         };
         // Admitted: a kernel without binder, whether or not a binder
         // driver's parameter is there, and no inherited binder descriptor.
@@ -1595,7 +1722,7 @@ mod tests {
                     Some(plain),
                     Some(misc),
                     devices,
-                    Ok(Vec::new()),
+                    Ok(SysModuleView::Listed(Vec::new())),
                     Ok(None)
                 ),
                 None
@@ -1606,11 +1733,38 @@ mod tests {
                 Some(plain),
                 Some(misc),
                 &missing,
-                Ok(Vec::new()),
+                Ok(SysModuleView::Listed(Vec::new())),
                 Ok(Some((0, Identity::NotBinder)))
             ),
             None
         );
+        // With no sysfs in this mount namespace and nothing captured, the
+        // same otherwise-clean host is still refused: no module view at
+        // all is not evidence, and every other refusal still fires first.
+        for (filesystems, misc, devices, held) in [
+            (Some(plain), Some(misc), &missing, Ok(None)),
+            (Some(binderfs), Some(misc), &missing, Ok(None)),
+            (Some(plain), Some(binder_misc), &present, Ok(None)),
+            (Some(plain), Some(misc), &unreadable, Ok(None)),
+            (
+                Some(plain),
+                Some(misc),
+                &present,
+                Ok(Some((3, Identity::Binder("a binderfs device".into())))),
+            ),
+        ] {
+            assert!(
+                kvm_strict_binder_refusal(
+                    filesystems,
+                    misc,
+                    devices,
+                    Ok(SysModuleView::NoSysfs),
+                    held
+                )
+                .is_some(),
+                "{filesystems:?} {misc:?} {devices:?}"
+            );
+        }
         for (reason, expected) in [
             (
                 refused(Some(binderfs), Some(misc), &missing, Ok(None)),
@@ -1634,9 +1788,10 @@ mod tests {
                 refused(Some(plain), Some(misc), &unreadable, Ok(None)),
                 "the binder driver's devices parameter cannot be read (permission denied)",
             ),
-            // No parameter, and /sys/module not visible: its absence proves
-            // nothing, so a custom-named legacy device ("ipc0") is not let
-            // through.
+            // No parameter, and /sys/module not inspectable (hidden in a
+            // present sysfs, or no sysfs here and nothing captured): its
+            // absence proves nothing, so a custom-named legacy device
+            // ("ipc0") is not let through.
             (
                 kvm_strict_binder_refusal(
                     Some(plain),
@@ -1760,9 +1915,13 @@ mod tests {
             ..Default::default()
         };
         let kvm = config(true, reverie::BackendCapabilities::KVM);
-        let refusal =
-            kvm_strict_binder_admission_with(&kvm, binder_host, || Ok(Vec::new()), || Ok(None))
-                .unwrap();
+        let refusal = kvm_strict_binder_admission_with(
+            &kvm,
+            binder_host,
+            || Ok(SysModuleView::Listed(Vec::new())),
+            || Ok(None),
+        )
+        .unwrap();
         assert!(
             refusal.contains("the host kernel offers binderfs"),
             "{refusal}"
@@ -1788,11 +1947,15 @@ mod tests {
     /// as the kernel's: on a legacy binder host (binderfs not registered, a
     /// misc device "ipc0" named by `binder.devices=ipc0`) whose parameter
     /// paths read as not found:
-    /// - a view that hides sysfs proves nothing, and is refused;
+    /// - a sysfs view that hides `/sys/module` proves nothing, and is
+    ///   refused;
     /// - a full module view that lists `binder` (past its first entries)
     ///   with no `devices` parameter is refused by name;
     /// - a full module view that lists neither `binder` nor `binder_linux`
-    ///   is a host without a binder driver, and is admitted.
+    ///   is a host without a binder driver, and is admitted;
+    /// - a mount namespace with no sysfs at `/sys` and nothing captured
+    ///   is refused by name, while the same namespace with a clean
+    ///   captured host view is admitted.
     #[test]
     fn a_strict_kvm_run_is_refused_unless_sys_module_shows_no_binder_driver() {
         let host = |path: &str| match path {
@@ -1814,6 +1977,7 @@ mod tests {
         };
         let hidden = || {
             sys_module_binder_modules(
+                Ok(SYSFS_MAGIC),
                 Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
                 Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
             )
@@ -1826,8 +1990,13 @@ mod tests {
         );
         for module in BINDER_MODULES {
             let view = modules(&["acpi", "kvm", "fuse", "loop", "zswap", module]);
-            let listed =
-                || sys_module_binder_modules(Ok(SYSFS_MAGIC), directory_entries(view.path()));
+            let listed = || {
+                sys_module_binder_modules(
+                    Ok(SYSFS_MAGIC),
+                    Ok(SYSFS_MAGIC),
+                    directory_entries(view.path()),
+                )
+            };
             let refusal =
                 kvm_strict_binder_admission_with(&kvm, host, listed, || Ok(None)).unwrap();
             assert!(
@@ -1839,17 +2008,96 @@ mod tests {
             );
         }
         let view = modules(&["acpi", "kvm", "fuse", "loop", "zswap"]);
-        let listed = || sys_module_binder_modules(Ok(SYSFS_MAGIC), directory_entries(view.path()));
+        let listed = || {
+            sys_module_binder_modules(
+                Ok(SYSFS_MAGIC),
+                Ok(SYSFS_MAGIC),
+                directory_entries(view.path()),
+            )
+        };
         assert_eq!(
             kvm_strict_binder_admission_with(&kvm, host, listed, || Ok(None)),
             None
         );
+        // Hermit's image root deliberately mounts no sysfs, so the live
+        // listing is NoSysfs. Without a captured host view that is a
+        // refusal by name, not an admission: no module view at all is not
+        // evidence about the host kernel.
+        let no_sysfs = || {
+            sys_module_binder_modules(
+                Ok(0x794c_7630),
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            )
+        };
+        let refusal = kvm_strict_binder_admission_with(&kvm, host, no_sysfs, || Ok(None)).unwrap();
+        assert!(
+            refusal.contains("no host binder view was captured"),
+            "{refusal}"
+        );
+        // With a clean view captured before the container was created,
+        // the same no-sysfs namespace is admitted: the sysfs half of the
+        // check decides from the capture, the rest live.
+        let captured = detcore_model::config::Config {
+            binder_host_view: Some(detcore_model::host_input::BinderHostView {
+                sys_module_binder_modules: Ok(Vec::new()),
+                devices: detcore_model::host_input::CapturedBinderDevices::Missing,
+            }),
+            ..kvm.clone()
+        };
+        assert_eq!(
+            kvm_strict_binder_admission_with(&captured, host, no_sysfs, || Ok(None)),
+            None
+        );
+        // A captured view that itself could not inspect sysfs refuses
+        // with its own reason, and one listing a binder module with no
+        // devices parameter refuses by name.
+        for view in [
+            detcore_model::host_input::BinderHostView {
+                sys_module_binder_modules: Err(
+                    "/sys/module cannot be inspected (permission denied)".into(),
+                ),
+                devices: detcore_model::host_input::CapturedBinderDevices::Missing,
+            },
+            detcore_model::host_input::BinderHostView {
+                sys_module_binder_modules: Ok(vec!["binder".into()]),
+                devices: detcore_model::host_input::CapturedBinderDevices::Missing,
+            },
+        ] {
+            let captured = detcore_model::config::Config {
+                binder_host_view: Some(view),
+                ..kvm.clone()
+            };
+            assert!(
+                kvm_strict_binder_admission_with(&captured, host, no_sysfs, || Ok(None)).is_some()
+            );
+        }
+    }
+
+    /// A capture taken in a namespace with no sysfs is an inspection
+    /// failure, never an empty listing: carried as one, it would admit a
+    /// host whose binder driver the capture simply never saw.
+    #[test]
+    fn a_capture_without_sysfs_is_an_inspection_failure() {
+        assert_eq!(
+            captured_sys_module(Ok(SysModuleView::Listed(vec!["binder_linux"]))),
+            Ok(vec!["binder_linux".to_owned()])
+        );
+        let no_sysfs = captured_sys_module(Ok(SysModuleView::NoSysfs)).unwrap_err();
+        assert!(
+            no_sysfs.starts_with("/sys/module cannot be inspected"),
+            "{no_sysfs}"
+        );
+        assert_eq!(
+            captured_sys_module(Err("/sys/module cannot be listed (denied)".into())),
+            Err("/sys/module cannot be listed (denied)".to_owned())
+        );
     }
 
     /// The module directory is listed to its end, every entry named, and
-    /// `/sys/module` counts only as a sysfs directory that lists: not where
-    /// `statfs` fails, not on another file system (an empty tmpfs standing
-    /// in for sysfs), and not where it cannot be listed.
+    /// `/sys/module` counts only as a sysfs directory that lists. A mount
+    /// namespace with no sysfs at `/sys` is told from one whose sysfs hides
+    /// or cannot list `/sys/module`: only the latter cannot be inspected.
     #[test]
     fn sys_module_is_listed_in_full_and_only_as_sysfs() {
         use std::io::Error;
@@ -1865,31 +2113,64 @@ mod tests {
         expected.sort();
         assert_eq!(listed, expected);
         assert_eq!(
-            sys_module_binder_modules(Ok(SYSFS_MAGIC), Ok(listed)),
-            Ok(vec!["binder_linux"])
+            sys_module_binder_modules(Ok(SYSFS_MAGIC), Ok(SYSFS_MAGIC), Ok(listed)),
+            Ok(SysModuleView::Listed(vec!["binder_linux"]))
         );
         assert_eq!(
-            sys_module_binder_modules(Ok(SYSFS_MAGIC), Ok(vec!["kvm".into(), "fuse".into()])),
-            Ok(vec![])
+            sys_module_binder_modules(
+                Ok(SYSFS_MAGIC),
+                Ok(SYSFS_MAGIC),
+                Ok(vec!["kvm".into(), "fuse".into()])
+            ),
+            Ok(SysModuleView::Listed(vec![]))
         );
-        for (file_system, listing, expected) in [
+        // No sysfs in this namespace: `/sys` is absent, or another file
+        // system (0x794c7630 is overlayfs), and so is `/sys/module`.
+        for (sys_file_system, module_file_system) in [
             (
+                Err(Error::from(ErrorKind::NotFound)),
+                Err(Error::from(ErrorKind::NotFound)),
+            ),
+            (Ok(0x794c_7630), Err(Error::from(ErrorKind::NotFound))),
+            (Ok(0x794c_7630), Ok(0x794c_7630)),
+        ] {
+            assert_eq!(
+                sys_module_binder_modules(
+                    sys_file_system,
+                    module_file_system,
+                    Err(Error::from(ErrorKind::NotFound))
+                ),
+                Ok(SysModuleView::NoSysfs)
+            );
+        }
+        for (sys_file_system, module_file_system, listing, expected) in [
+            (
+                Ok(SYSFS_MAGIC),
                 Err(Error::from(ErrorKind::NotFound)),
                 Ok(Vec::new()),
                 "/sys/module cannot be inspected",
             ),
             (
+                Err(Error::from(ErrorKind::PermissionDenied)),
+                Err(Error::from(ErrorKind::NotFound)),
+                Ok(Vec::new()),
+                "/sys cannot be inspected",
+            ),
+            (
+                Ok(SYSFS_MAGIC),
                 Ok(0x0102_1994),
                 Ok(Vec::new()),
                 "/sys/module is not sysfs (file system 0x1021994)",
             ),
             (
                 Ok(SYSFS_MAGIC),
+                Ok(SYSFS_MAGIC),
                 Err(Error::from(ErrorKind::PermissionDenied)),
                 "/sys/module cannot be listed",
             ),
         ] {
-            let why = sys_module_binder_modules(file_system, listing).unwrap_err();
+            let why = sys_module_binder_modules(sys_file_system, module_file_system, listing)
+                .unwrap_err();
             assert!(why.starts_with(expected), "{why}");
         }
     }

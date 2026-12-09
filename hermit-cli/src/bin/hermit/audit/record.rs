@@ -51,6 +51,12 @@ pub(crate) const STEP_FILE: &str = "step.json";
 pub(crate) const LISTING_FILE: &str = "listing.json";
 pub(crate) const EXECUTION_FILE: &str = "execution.json";
 
+/// The fixed names of a traced audited run's sinks in the record
+/// directory, outside `step.json` so tracing never moves the step
+/// identity.
+pub(crate) const TRACE_FILE: &str = "access-trace.jsonl";
+pub(crate) const SCHEDULE_FILE: &str = "schedule.json";
+
 /// The step record's `kind`.
 pub(crate) const KIND_AUDITED: &str = "audited";
 

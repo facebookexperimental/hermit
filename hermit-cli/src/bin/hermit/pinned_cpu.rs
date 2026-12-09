@@ -9,10 +9,14 @@
 //! The CPU a sequentialized run is pinned to.
 //!
 //! A run with a `max_timeslice` pins its tracer, its notifier threads and
-//! every guest thread to one CPU for the whole run, because its retired-branch
-//! counts must not see a migration (`RunOpts::pin_threads`). Every ptrace stop
-//! then costs several wakeups on that one CPU: the guest stops, its notifier
-//! thread wakes, the tracer wakes, and the tracer resumes the guest.
+//! every guest thread to one CPU for the whole run (`RunOpts::pin_threads`).
+//! Its retired-branch counts do not depend on that where every core has the
+//! same PMU: Linux saves a thread's count at each context switch, migration
+//! or not, and reloads it, with the remaining distance to an armed overflow,
+//! on whichever CPU runs the thread next (`perf_event_context_sched_out` and
+//! `x86_pmu_start` in the kernel). Every ptrace stop of a pinned run costs
+//! several wakeups on that one CPU: the guest stops, its notifier thread
+//! wakes, the tracer wakes, and the tracer resumes the guest.
 //!
 //! So the CPU matters, and a CPU-bound task already on it is the worst case.
 //! Linux shares a CPU between cgroups by weight, and it scales a cgroup's

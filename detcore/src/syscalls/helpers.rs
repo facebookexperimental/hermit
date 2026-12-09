@@ -519,6 +519,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         C: NonblockableSyscall + Into<Syscall> + Copy,
     {
         let wrapped: Syscall = call.into();
+        if inherited_read_must_announce_blocking(guest, wrapped) {
+            return true;
+        }
         match ioaction_based_on_fd_status(guest, call) {
             Err(_) => true,
             Ok(action) => {
@@ -544,6 +547,19 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: C,
     ) -> Result<i64, Error> {
         let wrapped: Syscall = call.into();
+
+        // Inherited external input (a discovered terminal or controller
+        // pipe) announces one blocking kernel read whatever descriptor
+        // type classification gave it and whatever Detcore's cached flags
+        // say: another holder of the shared open file description may
+        // have cleared the kernel's `O_NONBLOCK` since (`fs/fcntl.c`
+        // `setfl`), so a `PassThru` chosen from stale cached flags could
+        // wait in the kernel holding the scheduler turn. The handlers'
+        // inherited arms take this route directly; this keeps it for
+        // every other caller (`inherited_read_must_announce_blocking`).
+        if inherited_read_must_announce_blocking(guest, wrapped) {
+            return self.record_or_replay_blocking(guest, wrapped).await;
+        }
 
         let action = match ioaction_based_on_fd_status(guest, call) {
             Ok(action) => action,
@@ -642,6 +658,72 @@ impl<T: RecordOrReplay> Detcore<T> {
             // replay (see retry_nonblocking_syscall). In plain `hermit run` there is no
             // recorder, so execute directly (subtool = None).
             let subtool = (self.cfg.recordreplay_modes && internal_fd).then_some(self);
+            // A logically blocking read of a pseudoterminal end waits by
+            // its line discipline's rules, which the physical
+            // `O_NONBLOCK` Detcore forced at the open switches off in
+            // the kernel: outside canonical mode `VMIN`/`VTIME` decide
+            // when the read completes (`n_tty_read`, drivers/tty/n_tty.c
+            // in Linux v6.12: `VMIN=0, VTIME>0` is a timed read that
+            // returns 0, `VMIN>0` waits for that many bytes with `VTIME`
+            // as the inter-byte timer once one arrives, and `VMIN=0,
+            // VTIME=0` polls). The settings are the kernel's, through
+            // whichever alias set them (`pty_end`), read here and again
+            // when the read takes the terminal's reader lock after waiting
+            // for it, as `n_tty_read` reads them once it holds the lock;
+            // the timed forms become a virtual-clock deadline from that
+            // moment. The read's attempts are made by `pty_read_attempt`
+            // (`ThreadState::pty_read`): readiness is only ever what a
+            // nonblocking attempt in this turn answers, never a queued
+            // count. A master reads as the raw stream its discipline
+            // always holds: whatever is there, at least one byte; in
+            // packet mode, one attempt per turn (`PtyEnd::completion`).
+            // A read whose handler future ended without returning
+            // (`end_pty_read`) must not leave its state to a later call on
+            // a reused descriptor number, nor the terminal's reader lock it
+            // held: `end_pty_read` releases that lock as it forgets the
+            // read. Dropping the state alone would leave the terminal's
+            // other readers waiting until this thread deregisters.
+            end_pty_read(guest).await;
+            let pty = pty_read_fd(wrapped)
+                .filter(|_| !call.flags_forbid_waiting())
+                .and_then(|fd| {
+                    guest
+                        .thread_state()
+                        .with_detfd(fd, |detfd| {
+                            (detfd.ty() == FdType::Pty)
+                                .then(|| (fd, detfd.status_flags(), detfd.open_file_id()))
+                        })
+                        .ok()
+                        .flatten()
+                });
+            if let Some((fd, status_flags, open_file)) = pty {
+                let entry = thread_observe_time(guest).await;
+                let end = self.pty_end(guest, fd).await;
+                if let Some(completion) = end.completion() {
+                    // A minimum read may wait with nothing attempted while
+                    // another reader holds the terminal, so the checks
+                    // Linux makes before waiting run now, in its order
+                    // (`pty_validate_before_wait`), which also gives the
+                    // capped count.
+                    let call_total = pty_validate_before_wait(guest, status_flags, wrapped)?;
+                    if call_total > 0 {
+                        guest.thread_state_mut().pty_read = Some(PtyRead {
+                            fd,
+                            completion,
+                            key: end.key(open_file),
+                            holds: false,
+                            lock_waited: false,
+                            entry: Some(entry),
+                            started: None,
+                            call_total,
+                            total: pty_completion_total(completion, call_total),
+                            taken: 0,
+                            last_progress: None,
+                            pieces: pty_read_pieces(guest, wrapped),
+                        });
+                    }
+                }
+            }
             // A logically blocking socket call waits only as long as the
             // socket's timeout allows: `SO_RCVTIMEO` for a receive or an
             // accept, `SO_SNDTIMEO` for a send or a connect
@@ -687,6 +769,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 _ => None,
             };
             let expiry = socket_timeout_expiry(wrapped, connect_family);
+            // A pty read's deadlines are its own attempts' (`pty_read_attempt`),
+            // started when it takes the terminal's reader lock, not here; a
+            // signal ends its wait with the restart errno as `n_tty_read`
+            // ends it.
             let immediate_expiry = matches!(socket_timeout, Some(ReceiveTimeout::Immediate));
             let maybe_timeout = match socket_timeout {
                 Some(ReceiveTimeout::After(duration)) => {
@@ -697,7 +783,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
                 _ => None,
             };
-            Ok(retry_nonblocking_syscall_helper(
+            let result = retry_nonblocking_syscall_helper(
                 guest,
                 call,
                 rsrc,
@@ -706,16 +792,130 @@ impl<T: RecordOrReplay> Detcore<T> {
                 entry_interrupt_errno,
                 immediate_expiry,
             )
-            .await?)
+            .await;
+            end_pty_read(guest).await;
+            Ok(result?)
         } else {
             assert!(action == IOAction::PassThru);
             tracing::trace!(
                 "NonblockableSyscall: just passing it through: {}",
                 call.name()
             );
+            if let Some(result) = self.pty_nonblocking_read(guest, wrapped).await {
+                return result;
+            }
             // Otherwise, the socket was already nonblocking, so we can safely execute it just once.
             self.record_or_replay_preserving_tool_errors(guest, wrapped)
                 .await
+        }
+    }
+
+    /// A read of a pseudoterminal end the guest made nonblocking: one turn,
+    /// under the terminal's reader lock, never a wait. Linux's checks come
+    /// first (`pty_validate_before_wait`): a call they refuse, or one with
+    /// a zero count, takes the guest's own attempt, which answers with the
+    /// kernel's error (`EBADF`, `EFAULT`, `EINVAL`, `EOPNOTSUPP`) or its 0.
+    /// Then `EAGAIN` while another live reader holds the lock, as
+    /// `n_tty_read`'s `mutex_trylock` answers it (drivers/tty/n_tty.c:2207-2209
+    /// in Linux v6.12), canonical or not. Otherwise a canonical read (and a
+    /// packet-mode master) makes its one attempt; every other read drains,
+    /// and answers the bytes it takes, or the drain's own last answer when
+    /// it takes none (`EAGAIN`, or the `VMIN=0, VTIME=0` form's or a lone
+    /// `VEOF`'s 0, n_tty.c:2265-2269, 1984-1987). A single attempt would
+    /// answer only what the line discipline had been handed by then, which
+    /// the kernel's flip-buffer worker decides; the drain's last attempt
+    /// answers after the kernel flushed it. `None` for every other call.
+    async fn pty_nonblocking_read<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: Syscall,
+    ) -> Option<Result<i64, Error>> {
+        let fd = pty_read_fd(call)?;
+        let (open_file, status_flags) = guest
+            .thread_state()
+            .with_detfd(fd, |detfd| {
+                (detfd.ty() == FdType::Pty).then(|| (detfd.open_file_id(), detfd.status_flags()))
+            })
+            .ok()
+            .flatten()?;
+        let end = self.pty_end(guest, fd).await;
+        let completion = end.completion()?;
+        let call_total = pty_validate_before_wait(guest, status_flags, call).ok()?;
+        if call_total == 0 {
+            return None;
+        }
+        let key = end.key(open_file);
+        if let Some(key) = key {
+            let acquire = crate::tool_global::PtyReaderControl::Acquire(key);
+            if !crate::tool_global::pty_reader(guest, acquire).await {
+                return Some(Err(Errno::EAGAIN.into()));
+            }
+        }
+        let result = if completion == PtyReadCompletion::Stream {
+            guest.inject_with_retry(call).await.map_err(Error::from)
+        } else {
+            let read = PtyRead {
+                fd,
+                completion,
+                key,
+                holds: true,
+                lock_waited: false,
+                entry: None,
+                started: None,
+                call_total,
+                total: pty_completion_total(completion, call_total),
+                taken: 0,
+                last_progress: None,
+                pieces: pty_read_pieces(guest, call),
+            };
+            let (taken, end) = pty_drain(guest, &read, call).await;
+            match end {
+                _ if taken > 0 => Ok(taken as i64),
+                PtyDrainEnd::Full | PtyDrainEnd::Zero => Ok(0),
+                PtyDrainEnd::Empty => Err(Errno::EAGAIN.into()),
+                PtyDrainEnd::Error(errno) => Err(errno.into()),
+            }
+        };
+        if let Some(key) = key {
+            let release = crate::tool_global::PtyReaderControl::Release(key);
+            crate::tool_global::pty_reader(guest, release).await;
+        }
+        Some(result)
+    }
+
+    /// Which pseudoterminal end `fd` names (`pty_read_fd`'s callers have
+    /// typed it `Pty`), by an injected `fstat`. For a slave, also the
+    /// kernel's own termios (`pty_termios`), so a `tcsetattr` through any
+    /// alias -- another descriptor, another open of the same terminal, the
+    /// master -- is the copy the read completes by, as it is for the
+    /// kernel; and its reader-lock key, its devpts instance and device
+    /// number, which every open of that terminal shares. For a master,
+    /// whether it is in packet mode (`pty_packet_mode`). `Unknown` for a
+    /// discipline other than `N_TTY`, and where a slave's query fails (a
+    /// hung-up slave's `TCGETS` fails): the read then keeps the plain
+    /// stream route, and the kernel's attempt answers.
+    async fn pty_end<G: Guest<Self>>(&self, guest: &mut G, fd: i32) -> PtyEnd {
+        let Ok(stat) = self.inject_fstat(guest, fd).await else {
+            return PtyEnd::Unknown;
+        };
+        if !crate::fd::is_pty_slave_device(stat.st_mode, stat.st_rdev) {
+            return if crate::fd::is_pty_device(stat.st_mode, stat.st_rdev) {
+                PtyEnd::Master {
+                    packet: pty_packet_mode(guest, fd).await,
+                }
+            } else {
+                PtyEnd::Unknown
+            };
+        }
+        match pty_termios(guest, fd).await {
+            Some(termios) => PtyEnd::Slave {
+                termios,
+                key: Some(crate::tool_global::PtyReaderKey::Slave {
+                    dev: stat.st_dev,
+                    rdev: stat.st_rdev,
+                }),
+            },
+            None => PtyEnd::Unknown,
         }
     }
 
@@ -1603,6 +1803,34 @@ fn ioaction_for_fd_status(fd: i32, virt: bool, phys: bool, flags_forbid_waiting:
         // FT: Need to simulate blocking on top of nonblocking.
         IOAction::NonblockizeRetry
     }
+}
+
+/// Whether `call` reads an inherited external descriptor
+/// (`DetFd::inherited_external_read`), whose kernel read must be
+/// announced as blocking outside the turn even where Detcore's cached
+/// flags say nonblocking: the flags belong to the shared open file
+/// description, which another holder can change behind the cache
+/// (`setfl`, fs/fcntl.c in Linux v6.12), so the kernel copy decides
+/// and it may wait. Provenance decides, never `FdType`: a discovered
+/// terminal typed `Pty` keeps the route its `Regular` typing had, as
+/// `handle_readv_with_output`'s inherited arm already gives it. Only
+/// the read family waits for outside input this way; a positioned
+/// `preadv2` of a pty end still announces and then fails with the
+/// kernel's `ESPIPE` without waiting.
+pub(crate) fn inherited_read_must_announce_blocking<G: Guest<Detcore<T>>, T: RecordOrReplay>(
+    guest: &G,
+    call: Syscall,
+) -> bool {
+    let fd = match call {
+        Syscall::Read(call) => call.fd(),
+        Syscall::Readv(call) => call.fd(),
+        Syscall::Preadv2(call) => call.fd(),
+        _ => return false,
+    };
+    guest
+        .thread_state()
+        .with_detfd(fd, |detfd| detfd.inherited_external_read().is_some())
+        .unwrap_or(false)
 }
 
 /// Does this single-fd syscall operate on a container-INTERNAL file descriptor?
@@ -2719,6 +2947,27 @@ impl NonblockableSyscall for reverie::syscalls::Preadv2 {
     }
 }
 
+/// Positioned vectored writes have the same blocking behavior as
+/// vectored writes on pipes and sockets, and `RWF_NOWAIT` keeps the
+/// call itself from waiting on a file the guest left blocking.
+#[async_trait]
+impl NonblockableSyscall for reverie::syscalls::Pwritev2 {
+    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+        self,
+        guest: &mut G,
+    ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
+        network_comm_syscall(self, guest)
+    }
+
+    fn syscall_would_have_blocked(&self, res: Result<i64, Errno>) -> bool {
+        res == Err(Errno::EAGAIN) || res == Err(Errno::EWOULDBLOCK)
+    }
+
+    fn flags_forbid_waiting(&self) -> bool {
+        self.flags() & libc::RWF_NOWAIT != 0
+    }
+}
+
 // AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(#547)
 /// Vectored writes have the same blocking behavior as scalar writes on pipes and sockets.
@@ -3583,6 +3832,935 @@ where
     socket_timeout_interrupt_errno(default, timeout)
 }
 
+/// The size of the kernel `struct termios` a `TCGETS` writes: four
+/// flag words, the line discipline and nineteen control characters
+/// (`syscalls::ioctl::Termios`, include/uapi/asm-generic/termbits.h).
+const KERNEL_TERMIOS_BYTES: usize = std::mem::size_of::<syscalls::ioctl::Termios>();
+
+/// The parts of a pseudoterminal end's termios that complete its reads,
+/// as its kernel copy stood when the read took the terminal's reader lock
+/// (`pty_termios`), where `n_tty_read` reads them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PtyTermios {
+    canonical: bool,
+    /// `EXTPROC`, which sends a canonical read down the non-canonical
+    /// copy path (n_tty.c:2285-2314 in Linux v6.12).
+    extproc: bool,
+    vmin: u8,
+    vtime: u8,
+    /// `VEOF`, whose lone copy an `EXTPROC` canonical read turns into a
+    /// zero-length read (`copy_from_read_buf`, n_tty.c:1984-1987).
+    veof: u8,
+}
+
+impl PtyTermios {
+    /// The read-completion settings in the `KERNEL_TERMIOS_BYTES` a
+    /// `TCGETS` wrote, or `None` under a line discipline other than
+    /// `N_TTY` (discipline 0), whose completion rules these fields do
+    /// not give.
+    fn from_kernel_bytes(bytes: &[u8; KERNEL_TERMIOS_BYTES]) -> Option<Self> {
+        if bytes[16] != 0 {
+            return None;
+        }
+        let lflag = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+        Some(Self {
+            canonical: lflag & libc::ICANON != 0,
+            extproc: lflag & libc::EXTPROC != 0,
+            vtime: bytes[17 + libc::VTIME],
+            vmin: bytes[17 + libc::VMIN],
+            veof: bytes[17 + libc::VEOF],
+        })
+    }
+}
+
+/// The pseudoterminal end a read's descriptor names (`Detcore::pty_end`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PtyEnd {
+    /// A slave: the kernel's termios as the read began, and its
+    /// reader-lock key.
+    Slave {
+        termios: PtyTermios,
+        key: Option<crate::tool_global::PtyReaderKey>,
+    },
+    /// A master, and whether it is in packet mode (`TIOCGPKT`). Its own
+    /// line discipline is always raw with `VMIN=1`: the termios ioctls on
+    /// a master act on its slave (`tty_mode_ioctl`'s `real_tty =
+    /// tty->link`, drivers/tty/tty_ioctl.c; measured, a master's `TCSETS`
+    /// sets the slave's `ICANON` and `VMIN`).
+    Master { packet: bool },
+    /// Neither, or a query failed.
+    Unknown,
+}
+
+impl PtyEnd {
+    /// How a read of this end completes; `None` for `Unknown`.
+    ///
+    /// A master in packet mode keeps one attempt per turn: every
+    /// `n_tty_read` call there starts with its own `TIOCPKT_DATA` header
+    /// or is a lone status byte (n_tty.c:2232-2246, 2290-2292), so a drain's
+    /// continuation reads would put headers inside the data, which Linux
+    /// never returns. Any other master drains as raw `VMIN=1`.
+    fn completion(&self) -> Option<PtyReadCompletion> {
+        match self {
+            PtyEnd::Slave { termios, .. } => Some(pty_read_completion(termios)),
+            PtyEnd::Master { packet: true } => Some(PtyReadCompletion::Stream),
+            PtyEnd::Master { packet: false } => Some(PtyReadCompletion::AtLeast {
+                vmin: 1,
+                interbyte: None,
+            }),
+            PtyEnd::Unknown => None,
+        }
+    }
+
+    /// The end's reader-lock key: a slave's terminal, or a master's open
+    /// file description `open_file`.
+    fn key(&self, open_file: crate::types::OpenFileId) -> Option<crate::tool_global::PtyReaderKey> {
+        match self {
+            PtyEnd::Slave { key, .. } => *key,
+            PtyEnd::Master { .. } => Some(crate::tool_global::PtyReaderKey::Master(open_file)),
+            PtyEnd::Unknown => None,
+        }
+    }
+}
+
+/// The bytes one `n_tty_read` call can copy: `iterate_tty_read` hands it a
+/// 64-byte `kernel_buf` (drivers/tty/tty_io.c:851 in Linux v6.12), and
+/// `VMIN` is compared with the bytes copied into that buffer
+/// (n_tty.c:2304, 2314). So a `VMIN` above 64 completes at 64 bytes and
+/// returns exactly that many (measured on this host's kernel: `VMIN=100`
+/// with 130 queued and a count of 200 returns 64, `VMIN=65` with 64 queued
+/// returns 64, while `VMIN=64` with 130 queued returns 130).
+const PTY_READ_CHUNK: usize = 64;
+
+/// The count `completion`'s read can take of the call's capped count
+/// `total` (`PTY_READ_CHUNK`).
+fn pty_completion_total(completion: PtyReadCompletion, total: usize) -> usize {
+    match completion {
+        PtyReadCompletion::AtLeast { vmin, .. } if vmin > PTY_READ_CHUNK => {
+            total.min(PTY_READ_CHUNK)
+        }
+        _ => total,
+    }
+}
+
+/// A read's buffer in order (`PtyRead::pieces`): the one range of a `read`,
+/// capped as Linux caps one transfer, or the vector a `readv` or
+/// `preadv2` names, as the kernel imports it. Empty where the vector cannot
+/// be imported: the call's own first attempt then answers with the
+/// kernel's error.
+fn pty_read_pieces<T, G>(guest: &G, call: Syscall) -> Vec<crate::iovecs::ImportedIovec>
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    let vector = |address: usize, count: usize| {
+        crate::iovecs::import_read_iovecs(&guest.memory(), address, count, || {
+            crate::iovecs::UserAddressLimit::from_query(guest.user_address_limit())
+        })
+        .unwrap_or_default()
+    };
+    match call {
+        Syscall::Read(call) => vec![crate::iovecs::ImportedIovec {
+            base: call.buf().map_or(0, |address| address.as_raw()),
+            len: call.len().min(crate::page::max_rw_count()),
+        }],
+        Syscall::Readv(call) => {
+            vector(call.iov().map_or(0, |address| address.as_raw()), call.len())
+        }
+        Syscall::Preadv2(call) => vector(
+            call.iov().map_or(0, |address| address.as_raw()),
+            call.iov_len() as usize,
+        ),
+        _ => Vec::new(),
+    }
+}
+
+/// How a logically blocking read of a pseudoterminal end completes
+/// once Detcore's physical `O_NONBLOCK` is taken away from the kernel
+/// (`pty_read_completion`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PtyReadCompletion {
+    /// Canonical mode: any available line completes the read, as it
+    /// completes an ordinary stream read's retry. Also a master in packet
+    /// mode (`PtyEnd::completion`).
+    Stream,
+    /// Canonical mode with `EXTPROC`: whatever is queued, at least one
+    /// byte, by the non-canonical copy path with `minimum = 0`
+    /// (n_tty.c:2217-2226, 2285-2314); a lone `veof` is a zero-length read
+    /// (`copy_from_read_buf`, n_tty.c:1984-1987).
+    Extproc { veof: u8 },
+    /// `VMIN=0, VTIME=0`: one attempt, answering 0 with nothing ready.
+    Polling,
+    /// `VMIN=0, VTIME>0`: the bytes that arrive within the duration,
+    /// or 0 when it passes with none.
+    Timed(Duration),
+    /// `VMIN>0`: nothing until `vmin` bytes (or the call's count)
+    /// arrive; with `VTIME>0` the wait after each byte is bounded by
+    /// `interbyte`, answering what arrived when it passes.
+    AtLeast {
+        vmin: usize,
+        interbyte: Option<Duration>,
+    },
+}
+
+/// One logically blocking pseudoterminal read in the polling loop
+/// (`ThreadState::pty_read`), between its entry and its return: how it
+/// completes, and the bytes it has taken so far into the guest's own
+/// buffer. Readiness is only ever the result of nonblocking read attempts
+/// made in this reader's own turn (`pty_read_attempt`); no queued count is
+/// consulted. A drain's last attempt either fills the count or ends in the
+/// kernel's `EAGAIN`, which `n_tty_read` reaches only after it has flushed
+/// the port's pending flip buffer (`tty_buffer_flush_work`,
+/// drivers/tty/n_tty.c:2248-2251 in Linux v6.12), so the bytes a drain
+/// takes are fixed by the writes that completed in earlier turns, never by
+/// when the kernel's worker moved them into the line discipline.
+#[derive(Clone, Debug)]
+pub(crate) struct PtyRead {
+    fd: i32,
+    completion: PtyReadCompletion,
+    /// The terminal's reader lock (`GlobalRequest::PtyReader`), which a
+    /// read holds from its first attempt to its return, as `n_tty_read`
+    /// holds `atomic_read_lock` (n_tty.c:2207-2213): bytes a minimum read
+    /// keeps in the guest's buffer between turns are never joined by a
+    /// second reader's. `None` where no key exists (the read then holds
+    /// nothing, as before).
+    key: Option<crate::tool_global::PtyReaderKey>,
+    /// Whether this read holds `key`'s lock.
+    holds: bool,
+    /// Whether an earlier turn found the lock held by another reader, so the
+    /// read takes its termios again when it gets the lock
+    /// (`pty_read_attempt`).
+    lock_waited: bool,
+    /// The virtual time the call began; `None` for a guest-nonblocking read.
+    entry: Option<LogicalTime>,
+    /// The virtual time the read took the lock (its entry, when it never
+    /// waited for it), where `n_tty_read` reads `VMIN`/`VTIME` and starts
+    /// a timed read's timeout (n_tty.c:2207-2226).
+    started: Option<LogicalTime>,
+    /// The call's count, capped as Linux caps one transfer.
+    call_total: usize,
+    /// The count this read can take: `call_total`, and at most
+    /// `PTY_READ_CHUNK` where `VMIN` exceeds it (`pty_completion_total`).
+    total: usize,
+    /// The bytes taken so far: the first `taken` bytes of the call's
+    /// buffer, in stream order.
+    taken: usize,
+    /// The virtual time of the last turn whose drain took bytes, where
+    /// `VTIME`'s inter-byte timer starts again (`if (time) timeout =
+    /// time;`, n_tty.c:2316-2317).
+    last_progress: Option<LogicalTime>,
+    /// The call's buffer in order: one piece for a `read`, the imported
+    /// vector for a `readv` or `preadv2`. Attempts after the first read
+    /// into the next untaken byte.
+    pieces: Vec<crate::iovecs::ImportedIovec>,
+}
+
+impl PtyRead {
+    /// The guest address of byte `taken` of the call's buffer; `None` past
+    /// its end.
+    fn byte_address(&self, taken: usize) -> Option<usize> {
+        let mut skip = taken;
+        for piece in &self.pieces {
+            if skip < piece.len {
+                return Some(piece.base + skip);
+            }
+            skip -= piece.len;
+        }
+        None
+    }
+
+    /// The plain `read` that takes the bytes after the first `taken` of the
+    /// call's buffer, into the piece that holds the next untaken byte, and
+    /// no more than the read can still take: its `total`, which for a `VMIN`
+    /// above 64 is the 64 bytes one `n_tty_read` call completes at
+    /// (`pty_completion_total`). Unbounded, a turn that resumes a read with
+    /// some bytes taken could take a further chunk and return more than
+    /// Linux's 64 (automated review, finding 3). `None`
+    /// once the buffer or the total is full.
+    fn continuation(&self, taken: usize) -> Option<syscalls::Read> {
+        let room = self.total.checked_sub(taken).filter(|&room| room > 0)?;
+        let mut skip = taken;
+        for piece in &self.pieces {
+            if skip < piece.len {
+                return Some(
+                    syscalls::Read::new()
+                        .with_fd(self.fd)
+                        .with_buf(AddrMut::from_raw(piece.base + skip))
+                        .with_len((piece.len - skip).min(room)),
+                );
+            }
+            skip -= piece.len;
+        }
+        None
+    }
+}
+
+/// How the last attempt of one turn's drain ended (`pty_read_attempt`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PtyDrainEnd {
+    /// The call's whole count is taken.
+    Full,
+    /// An attempt answered `EAGAIN`: nothing is left once the kernel has
+    /// flushed its input.
+    Empty,
+    /// An attempt answered 0: the polling form's empty answer, or a hung-up
+    /// terminal's (`hung_up_tty_read`, drivers/tty/tty_io.c:420).
+    Zero,
+    /// An attempt failed with this errno.
+    Error(Errno),
+}
+
+/// Whether a turn's drain of a pty read with `completion` that ended with
+/// `end`, `taken` bytes in all, must ask `TCGETS` whether the terminal is
+/// hung up (`pty_hung_up`) before `pty_drain_verdict` decides. Only a 0 can
+/// be a hangup's, and only where the answer changes the verdict:
+/// - with nothing taken, for a reader that has waited (it gets `EIO` for a
+///   hangup; a polling read's 0 is its answer either way);
+/// - with bytes taken, for a minimum read (`VMIN>0`): a hangup returns the
+///   bytes, and any other 0 means the termios changed under the read, which
+///   keeps waiting by its snapshot. Every other completion returns bytes
+///   taken either way.
+fn pty_read_probes_hangup(
+    completion: PtyReadCompletion,
+    end: PtyDrainEnd,
+    taken: usize,
+    waited: bool,
+) -> bool {
+    end == PtyDrainEnd::Zero
+        && completion != PtyReadCompletion::Polling
+        && if taken == 0 {
+            waited
+        } else {
+            matches!(completion, PtyReadCompletion::AtLeast { .. })
+        }
+}
+
+/// What one turn's drain decides for a pty read (`pty_drain_verdict`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PtyDrainVerdict {
+    /// Return this many bytes.
+    Complete(usize),
+    /// Fail with this errno.
+    Fail(Errno),
+    /// Keep waiting, until the inter-byte deadline if one runs.
+    Wait(Option<LogicalTime>),
+}
+
+/// `n_tty_read`'s completion rule (drivers/tty/n_tty.c:2157-2335 in Linux
+/// v6.12) for a pty read that has taken `taken` bytes of its count `total`
+/// when a turn's drain ended with `end`, at virtual time `now`. `waited`:
+/// an earlier turn of this read already waited (the reader was asleep);
+/// `hung_up`: the terminal is hung up (`pty_hung_up`, asked only for a 0
+/// with nothing taken that a waited reader got); `signaled`: this turn
+/// found a signal that ends the wait; `deadline`: a timed read's, from the
+/// moment it took the reader lock.
+///
+/// - Bytes taken win over an error, a hangup and a signal: `if (kb - kbuf)
+///   retval = kb - kbuf;` returns them (n_tty.c:2332-2333). A 0 with bytes
+///   taken from a terminal that is not hung up is not a hangup: like the
+///   waiting reader's 0 below, it means another thread set `VMIN=0,
+///   VTIME=0`, which Linux's reader, already inside its read, does not see,
+///   so the read's own snapshot rule decides (a minimum read keeps waiting).
+/// - With nothing taken, a 0 is the polling form's answer, a hung-up
+///   terminal's, or a lone `VEOF` of an `EXTPROC` canonical read. A reader
+///   that was already waiting gets `EIO` for a hangup, as `n_tty_read`
+///   returns it to a reader asleep when the master closes
+///   (`TTY_OTHER_CLOSED`, n_tty.c:2253-2255); one that enters afterwards
+///   gets the 0. (A `vhangup` with the master still open gives Linux's
+///   sleeping reader 0, not `EIO`: a named gap, since its `TCGETS` fails
+///   just as a closed master's does.) A minimum or timed reader that was
+///   waiting and gets a 0 from a terminal that is not hung up got it
+///   because its termios changed to `VMIN=0, VTIME=0` (`if (!timeout)
+///   break;`, n_tty.c:2265-2266), which Linux's sleeping reader does not
+///   see: it keeps waiting by its own snapshot.
+/// - Otherwise the termios rule: `VMIN=0, VTIME>0` completes with any bytes
+///   or, with none, at its deadline; `VMIN>0` completes at `min(VMIN,
+///   total)` bytes, or with what it has once `VTIME` has passed since the
+///   last turn that took bytes (n_tty.c:2304-2317).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the verdict is a pure function of the read's whole state, so each input stays a named argument the tests script"
+)]
+fn pty_drain_verdict(
+    completion: PtyReadCompletion,
+    total: usize,
+    taken: usize,
+    end: PtyDrainEnd,
+    waited: bool,
+    hung_up: bool,
+    signaled: bool,
+    now: LogicalTime,
+    last_progress: Option<LogicalTime>,
+    deadline: Option<LogicalTime>,
+) -> PtyDrainVerdict {
+    match end {
+        PtyDrainEnd::Full => return PtyDrainVerdict::Complete(taken),
+        PtyDrainEnd::Error(_) if taken > 0 => return PtyDrainVerdict::Complete(taken),
+        PtyDrainEnd::Zero if taken > 0 && hung_up => return PtyDrainVerdict::Complete(taken),
+        // Not hung up: the termios changed under the read; its snapshot
+        // rule below decides, as for a waiting reader with nothing taken.
+        PtyDrainEnd::Zero if taken > 0 => {}
+        PtyDrainEnd::Error(errno) => return PtyDrainVerdict::Fail(errno),
+        PtyDrainEnd::Zero => {
+            if completion == PtyReadCompletion::Polling || !waited {
+                return PtyDrainVerdict::Complete(0);
+            }
+            if hung_up {
+                return PtyDrainVerdict::Fail(Errno::EIO);
+            }
+            if matches!(
+                completion,
+                PtyReadCompletion::Stream | PtyReadCompletion::Extproc { .. }
+            ) {
+                return PtyDrainVerdict::Complete(0);
+            }
+        }
+        PtyDrainEnd::Empty => {}
+    }
+    match completion {
+        PtyReadCompletion::Polling => PtyDrainVerdict::Complete(taken),
+        PtyReadCompletion::Stream | PtyReadCompletion::Extproc { .. } => {
+            if taken > 0 {
+                PtyDrainVerdict::Complete(taken)
+            } else {
+                PtyDrainVerdict::Wait(None)
+            }
+        }
+        PtyReadCompletion::Timed(_) => {
+            if taken > 0 {
+                return PtyDrainVerdict::Complete(taken);
+            }
+            match deadline {
+                Some(deadline) if now >= deadline => PtyDrainVerdict::Complete(0),
+                deadline => PtyDrainVerdict::Wait(deadline),
+            }
+        }
+        PtyReadCompletion::AtLeast { vmin, interbyte } => {
+            if taken >= vmin.min(total) || (taken > 0 && signaled) {
+                return PtyDrainVerdict::Complete(taken);
+            }
+            let deadline = match (interbyte, last_progress) {
+                (Some(interbyte), Some(last)) if taken > 0 => Some(last + interbyte),
+                _ => None,
+            };
+            match deadline {
+                Some(deadline) if now >= deadline => PtyDrainVerdict::Complete(taken),
+                deadline => PtyDrainVerdict::Wait(deadline),
+            }
+        }
+    }
+}
+
+/// `termios`'s completion rule for the slave read that snapshot it,
+/// with `VTIME` counting deciseconds as Linux counts it (`TIME_CHAR`
+/// in `n_tty_read`, drivers/tty/n_tty.c in Linux v6.12).
+fn pty_read_completion(termios: &PtyTermios) -> PtyReadCompletion {
+    // With ICANON set, EXTPROC sends the read down the non-canonical copy
+    // path, which returns whatever is queued (`Extproc`); without ICANON
+    // the MIN/TIME rules below apply in full (measured: ICANON=0/EXTPROC
+    // VMIN=0/VTIME=5 returns 0 at the decisecond deadline and VMIN=5 waits
+    // past two queued bytes).
+    if termios.canonical {
+        return if termios.extproc {
+            PtyReadCompletion::Extproc { veof: termios.veof }
+        } else {
+            PtyReadCompletion::Stream
+        };
+    }
+    let vtime = Duration::from_millis(u64::from(termios.vtime) * 100);
+    match (termios.vmin, termios.vtime) {
+        (0, 0) => PtyReadCompletion::Polling,
+        (0, _) => PtyReadCompletion::Timed(vtime),
+        (vmin, 0) => PtyReadCompletion::AtLeast {
+            vmin: usize::from(vmin),
+            interbyte: None,
+        },
+        (vmin, _) => PtyReadCompletion::AtLeast {
+            vmin: usize::from(vmin),
+            interbyte: Some(vtime),
+        },
+    }
+}
+
+/// The descriptor whose terminal settings, if it is a pseudoterminal
+/// slave, complete `syscall`'s read: a `read`, a `readv`, or a
+/// `preadv2` at the current offset, which reads as `readv` does,
+/// whatever its flags -- an accepted flag (`RWF_HIPRI` measured)
+/// keeps the terminal completion on the original call, flags
+/// intact, and a rejected one is refused before any wait
+/// (`pty_validate_before_wait`). A positioned form takes the
+/// kernel's `ESPIPE` from its own attempt, and every other call
+/// has no terminal completion rule.
+fn pty_read_fd(syscall: Syscall) -> Option<i32> {
+    match syscall {
+        Syscall::Read(call) => Some(call.fd()),
+        Syscall::Readv(call) => Some(call.fd()),
+        Syscall::Preadv2(call)
+            if crate::syscalls::files::vectored_offset(call.pos_l(), call.pos_h()) == -1 =>
+        {
+            Some(call.fd())
+        }
+        _ => None,
+    }
+}
+
+/// Linux's checks that precede any wait for a gated minimum read, in
+/// their order (measured: `EBADF` wins over an unknown flag, a bad
+/// vector's `EFAULT` over that flag): the descriptor can read
+/// (`files::can_read`), the vector imports whole within the user
+/// limit (`import_read_iovecs`, as `import_iovec` refuses an
+/// above-limit extent before the tty wait -- one byte queued of a
+/// two-byte minimum still fails at once), then a `preadv2`'s flags
+/// are known (`validate_random_vector_read`, whose accepted set the
+/// native per-bit controls match, `RWF_HIPRI` included). Returns the
+/// capped count `VMIN` is bounded by. A scalar buffer is the
+/// one-element range the same limit checks, as `vfs_read`'s
+/// `rw_verify_area` checks it. Only a minimum read needs this here:
+/// every other completion's first kernel attempt imports and
+/// validates in the kernel before it can wait.
+fn pty_validate_before_wait<T, G>(
+    guest: &G,
+    status_flags: i32,
+    call: Syscall,
+) -> Result<usize, Error>
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    if !crate::syscalls::files::can_read(status_flags) {
+        return Err(Errno::EBADF.into());
+    }
+    let (total, flags) = match call {
+        Syscall::Read(call) => {
+            let limit = crate::iovecs::UserAddressLimit::from_query(guest.user_address_limit())?;
+            limit.validate(&[crate::iovecs::ImportedIovec {
+                base: call.buf().map_or(0, |address| address.as_raw()),
+                len: call.len(),
+            }])?;
+            (call.len().min(crate::page::max_rw_count()), 0)
+        }
+        Syscall::Readv(call) => {
+            let imported = crate::iovecs::import_read_iovecs(
+                &guest.memory(),
+                call.iov().map_or(0, |address| address.as_raw()),
+                call.len(),
+                || crate::iovecs::UserAddressLimit::from_query(guest.user_address_limit()),
+            )?;
+            (imported.iter().map(|iovec| iovec.len).sum(), 0)
+        }
+        Syscall::Preadv2(call) => {
+            let imported = crate::iovecs::import_read_iovecs(
+                &guest.memory(),
+                call.iov().map_or(0, |address| address.as_raw()),
+                call.iov_len() as usize,
+                || crate::iovecs::UserAddressLimit::from_query(guest.user_address_limit()),
+            )?;
+            (imported.iter().map(|iovec| iovec.len).sum(), call.flags())
+        }
+        _ => (0, 0),
+    };
+    crate::syscalls::files::validate_random_vector_read(None, total, flags)?;
+    Ok(total)
+}
+
+/// One turn's attempt of the pty read `guest`'s thread is running
+/// (`ThreadState::pty_read`), which the polling loop
+/// (`retry_nonblocking_syscall_helper`) makes in place of its single
+/// attempt; `None` when the call is not that read. Returns the result the
+/// loop treats as the attempt's -- the call's result once it completes, or
+/// `EAGAIN` to keep waiting -- and the deadline its next poll waits by, if
+/// one runs (a timed read's, or `VTIME`'s inter-byte timer).
+///
+/// The read first takes its terminal's reader lock (`PtyRead::key`); while
+/// another live reader holds it, the turn makes no attempt and waits, as a
+/// second `n_tty_read` waits on `atomic_read_lock`. A read that had to wait
+/// takes its termios again once it gets the lock, and a timed read's
+/// deadline starts then, as `n_tty_read` reads `VMIN`/`VTIME` and starts
+/// its timeout only once it holds the lock (n_tty.c:2207-2226).
+///
+/// A canonical read (and a packet-mode master) makes one attempt, the
+/// guest's own call: the line discipline returns one line per read, the
+/// first complete one, and an attempt that finds no complete line flushes
+/// the port first (n_tty.c:2248-2251, 2286). Every other read drains: the
+/// guest's own call while nothing is taken, then plain `read`s into the
+/// next untaken byte, until the count is full or an attempt answers
+/// anything but a positive count (`pty_drain`); the termios rule then
+/// decides (`pty_drain_verdict`).
+async fn pty_read_attempt<T, G>(
+    guest: &mut G,
+    call: Syscall,
+    signaled: bool,
+    waited: bool,
+) -> Option<(Result<i64, Error>, Option<LogicalTime>)>
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    let mut read = guest.thread_state().pty_read.clone()?;
+    if pty_read_fd(call) != Some(read.fd) {
+        return None;
+    }
+    if let (Some(key), false) = (read.key, read.holds) {
+        let granted = crate::tool_global::pty_reader(
+            guest,
+            crate::tool_global::PtyReaderControl::Acquire(key),
+        )
+        .await;
+        if !granted {
+            if let Some(state) = guest.thread_state_mut().pty_read.as_mut() {
+                state.lock_waited = true;
+            }
+            return Some((Err(Errno::EAGAIN.into()), None));
+        }
+        read.holds = true;
+        if read.lock_waited {
+            let end = match key {
+                crate::tool_global::PtyReaderKey::Slave { .. } => pty_termios(guest, read.fd)
+                    .await
+                    .map(|termios| PtyEnd::Slave {
+                        termios,
+                        key: Some(key),
+                    }),
+                crate::tool_global::PtyReaderKey::Master(_) => Some(PtyEnd::Master {
+                    packet: pty_packet_mode(guest, read.fd).await,
+                }),
+            };
+            if let Some(completion) = end.as_ref().and_then(PtyEnd::completion) {
+                read.completion = completion;
+                read.total = pty_completion_total(completion, read.call_total);
+            }
+            read.started = Some(thread_observe_time(guest).await);
+        }
+    }
+    if read.started.is_none() {
+        read.started = read.entry;
+    }
+    if let Some(state) = guest.thread_state_mut().pty_read.as_mut() {
+        state.holds = read.holds;
+        state.completion = read.completion;
+        state.total = read.total;
+        state.started = read.started;
+    }
+    if read.completion == PtyReadCompletion::Stream {
+        let result = guest.inject_with_retry(call).await;
+        // A 0 is VEOF at the start of a line, or the hung-up terminal; a
+        // reader that was already waiting gets `EIO` for the latter
+        // (n_tty.c:2253-2255), which a hung-up terminal's `TCGETS` tells
+        // apart (`pty_hung_up`).
+        if waited && result == Ok(0) && pty_hung_up(guest, read.fd).await {
+            return Some((Err(Errno::EIO.into()), None));
+        }
+        return Some((result.map_err(Error::from), None));
+    }
+    let (taken, end) = pty_drain(guest, &read, call).await;
+    let now = thread_observe_time(guest).await;
+    let last_progress = if taken > read.taken {
+        Some(now)
+    } else {
+        read.last_progress
+    };
+    if let Some(state) = guest.thread_state_mut().pty_read.as_mut() {
+        state.taken = taken;
+        state.last_progress = last_progress;
+    }
+    let hung_up = pty_read_probes_hangup(read.completion, end, taken, waited)
+        && pty_hung_up(guest, read.fd).await;
+    let deadline = match read.completion {
+        PtyReadCompletion::Timed(duration) => read.started.map(|started| started + duration),
+        _ => None,
+    };
+    let verdict = pty_drain_verdict(
+        read.completion,
+        read.total,
+        taken,
+        end,
+        waited,
+        hung_up,
+        signaled,
+        now,
+        last_progress,
+        deadline,
+    );
+    Some(match verdict {
+        PtyDrainVerdict::Complete(count) => (Ok(count as i64), None),
+        PtyDrainVerdict::Fail(errno) => (Err(errno.into()), None),
+        PtyDrainVerdict::Wait(deadline) => (Err(Errno::EAGAIN.into()), deadline),
+    })
+}
+
+/// One turn's drain of the pty read `read` describes: the guest's own call
+/// `call` while nothing is taken, then plain `read`s into the next untaken
+/// byte (`PtyRead::continuation`), until the count is full or an attempt
+/// answers anything but a positive count. Returns the bytes taken in all,
+/// counting `read.taken`, and how the drain ended.
+///
+/// An `EXTPROC` canonical read's attempt that answers 0 on a terminal that
+/// is not hung up met a lone `VEOF`, which the kernel consumed
+/// (`copy_from_read_buf`, n_tty.c:1976-1987: a single EOF byte alone in
+/// `read_buf` becomes a zero-length read). One `n_tty_read` call would have
+/// copied it as a byte, with the bytes on either side of it, had the worker
+/// moved them all by then, so the drain gives that all-moved result, as it
+/// does for every other mode:
+/// - after bytes, `VEOF` is written into the next untaken byte, taken, and
+///   the drain goes on;
+/// - with nothing taken, byte 0 is held for it and the drain reads on into
+///   byte 1: any byte that follows puts `VEOF` at byte 0, and a drain that
+///   finds nothing after it ends as the zero-length read;
+/// - a count of 1 has no byte 1 to read into, so its lone `VEOF` stays the 0
+///   (named: there, a later byte's arrival time still decides).
+///
+/// Dropping a consumed `VEOF` would lose an end-of-file Linux never loses.
+async fn pty_drain<T, G>(guest: &mut G, read: &PtyRead, call: Syscall) -> (usize, PtyDrainEnd)
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    let mut state = PtyDrainState {
+        taken: read.taken,
+        leading_veof: false,
+    };
+    let end = loop {
+        let Some(position) = state.position(read.total) else {
+            break PtyDrainEnd::Full;
+        };
+        let attempt = if position == 0 {
+            guest.inject_with_retry(call).await
+        } else {
+            match read.continuation(position) {
+                Some(next) => guest.inject_with_retry(next).await,
+                None => break PtyDrainEnd::Full,
+            }
+        };
+        let lone_veof = attempt == Ok(0) && pty_lone_veof(guest, read).await;
+        let step = state.answer(attempt.map(|count| count as usize), lone_veof, read.total);
+        if let Some(end) = state.write_veofs(&step, |position| pty_write_veof(guest, read, position))
+        {
+            break end;
+        }
+        if let Some(end) = step.end {
+            break end;
+        }
+    };
+    (state.taken, state.finish(end))
+}
+
+/// The drain's bookkeeping (`pty_drain`), kept pure so the order of the
+/// kernel's answers can be scripted in a test: the bytes taken so far, and
+/// whether byte 0 is held for a lone `VEOF` the first attempt met.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PtyDrainState {
+    taken: usize,
+    leading_veof: bool,
+}
+
+/// What one attempt's answer makes the drain do (`PtyDrainState::answer`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PtyDrainStep {
+    /// The bytes of the call's buffer to fill with `VEOF`, in order.
+    veof_at: [Option<usize>; 2],
+    /// How the drain ends, once it does.
+    end: Option<PtyDrainEnd>,
+}
+
+impl PtyDrainState {
+    /// The byte the next attempt reads into; `None` once the count is full.
+    fn position(&self, total: usize) -> Option<usize> {
+        let position = self.taken + usize::from(self.leading_veof);
+        (position < total).then_some(position)
+    }
+
+    /// Takes one attempt's `answer` (the count, or the errno); `lone_veof`:
+    /// a 0 there was a lone `VEOF` the kernel consumed on a terminal that is
+    /// not hung up (an `EXTPROC` canonical read; `pty_lone_veof`).
+    fn answer(
+        &mut self,
+        answer: Result<usize, Errno>,
+        lone_veof: bool,
+        total: usize,
+    ) -> PtyDrainStep {
+        let mut veof_at = [None, None];
+        let end = match answer {
+            Ok(count) if count > 0 => {
+                if self.leading_veof {
+                    veof_at[0] = Some(0);
+                    self.leading_veof = false;
+                    self.taken += 1;
+                }
+                self.taken += count;
+                None
+            }
+            Ok(_) if !lone_veof => Some(PtyDrainEnd::Zero),
+            Ok(_) if self.taken == 0 && !self.leading_veof => {
+                if total < 2 {
+                    Some(PtyDrainEnd::Zero)
+                } else {
+                    self.leading_veof = true;
+                    None
+                }
+            }
+            Ok(_) => {
+                if self.leading_veof {
+                    veof_at[0] = Some(0);
+                    self.leading_veof = false;
+                    self.taken += 1;
+                }
+                veof_at[1] = Some(self.taken);
+                self.taken += 1;
+                None
+            }
+            Err(Errno::EAGAIN) => Some(PtyDrainEnd::Empty),
+            Err(errno) => Some(PtyDrainEnd::Error(errno)),
+        };
+        PtyDrainStep { veof_at, end }
+    }
+
+    /// Writes `step`'s `VEOF` bytes in order with `write` (the guest-memory
+    /// write, `pty_write_veof`). `answer` counted them as taken; a byte that
+    /// cannot be written ends the drain with `EFAULT` and cuts the count back
+    /// to that byte, since every byte before it was written, by the kernel
+    /// or here, and none from it on: `n_tty_read` returns the bytes it copied
+    /// before a failed copy, or `EFAULT` with none (`if (kb - kbuf) retval =
+    /// kb - kbuf;`, n_tty.c:2332-2333). Counting the unwritten byte would
+    /// report more than the guest's buffer holds (automated review,
+    /// finding 2).
+    fn write_veofs(
+        &mut self,
+        step: &PtyDrainStep,
+        mut write: impl FnMut(usize) -> bool,
+    ) -> Option<PtyDrainEnd> {
+        for &position in step.veof_at.iter().flatten() {
+            if !write(position) {
+                self.taken = position;
+                self.leading_veof = false;
+                return Some(PtyDrainEnd::Error(Errno::EFAULT));
+            }
+        }
+        None
+    }
+
+    /// The drain's end: a held `VEOF` that nothing followed is the
+    /// zero-length read it was.
+    fn finish(&self, end: PtyDrainEnd) -> PtyDrainEnd {
+        if self.leading_veof && self.taken == 0 {
+            PtyDrainEnd::Zero
+        } else {
+            end
+        }
+    }
+}
+
+/// Whether the 0 an attempt of the `EXTPROC` canonical read `read` just
+/// answered is a lone `VEOF` the kernel consumed, not a hangup's 0.
+async fn pty_lone_veof<T, G>(guest: &mut G, read: &PtyRead) -> bool
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    matches!(read.completion, PtyReadCompletion::Extproc { .. })
+        && !pty_hung_up(guest, read.fd).await
+}
+
+/// Writes the `EXTPROC` canonical read `read`'s `VEOF` into byte `position`
+/// of the call's buffer; false where it cannot.
+fn pty_write_veof<T, G>(guest: &G, read: &PtyRead, position: usize) -> bool
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    let PtyReadCompletion::Extproc { veof } = read.completion else {
+        return false;
+    };
+    read.byte_address(position)
+        .and_then(AddrMut::from_raw)
+        .is_some_and(|address| guest.memory().write_exact(address, &[veof]).is_ok())
+}
+
+/// The termios of the pseudoterminal `fd` names, by an injected `TCGETS`
+/// (`PtyTermios::from_kernel_bytes`); `None` where the query fails (a
+/// hung-up terminal) or the discipline is not `N_TTY`.
+async fn pty_termios<T, G>(guest: &mut G, fd: i32) -> Option<PtyTermios>
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    let (_, bytes) = crate::syscalls::scratch::inject_with_scratch(
+        guest,
+        [0_u8; KERNEL_TERMIOS_BYTES],
+        |buffer| {
+            Syscall::Ioctl(
+                syscalls::Ioctl::new()
+                    .with_fd(fd)
+                    .with_request(syscalls::ioctl::Request::TCGETS(Some(buffer.cast()))),
+            )
+        },
+    )
+    .await
+    .ok()?;
+    PtyTermios::from_kernel_bytes(&bytes)
+}
+
+/// `TIOCGPKT`, `_IOR('T', 0x38, int)` (include/uapi/asm-generic/ioctls.h).
+const TIOCGPKT: usize = 0x8004_5438;
+
+/// Whether the pseudoterminal master `fd` names is in packet mode, by an
+/// injected `TIOCGPKT`; `false` where the query fails.
+async fn pty_packet_mode<T, G>(guest: &mut G, fd: i32) -> bool
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    let probed = crate::syscalls::scratch::inject_with_scratch(guest, [0_u8; 4], |buffer| {
+        Syscall::Ioctl(
+            syscalls::Ioctl::new()
+                .with_fd(fd)
+                .with_request(syscalls::ioctl::Request::Other(TIOCGPKT, buffer.as_raw())),
+        )
+    })
+    .await;
+    matches!(probed, Ok((_, bytes)) if i32::from_ne_bytes(bytes) != 0)
+}
+
+/// Whether the pseudoterminal `fd` names is hung up: its `TCGETS` fails
+/// with `EIO`, as every ioctl but `TIOCSPGRP` does on a hung-up terminal
+/// (`hung_up_tty_ioctl`, drivers/tty/tty_io.c:436-439 in Linux v6.12).
+async fn pty_hung_up<T, G>(guest: &mut G, fd: i32) -> bool
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    let probed = crate::syscalls::scratch::inject_with_scratch(
+        guest,
+        [0_u8; KERNEL_TERMIOS_BYTES],
+        |buffer| {
+            Syscall::Ioctl(
+                syscalls::Ioctl::new()
+                    .with_fd(fd)
+                    .with_request(syscalls::ioctl::Request::TCGETS(Some(buffer.cast()))),
+            )
+        },
+    )
+    .await;
+    matches!(probed, Err(Errno::EIO))
+}
+
+/// Releases the reader lock the pty read `guest`'s thread ran held, as the
+/// read returns, and forgets the read (`ThreadState::pty_read`).
+async fn end_pty_read<T, G>(guest: &mut G)
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    if let Some(PtyRead {
+        key: Some(key),
+        holds: true,
+        ..
+    }) = guest.thread_state_mut().pty_read.take()
+    {
+        crate::tool_global::pty_reader(guest, crate::tool_global::PtyReaderControl::Release(key))
+            .await;
+    }
+}
+
 /// Which of a socket's two timeouts bounds a call's wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SocketTimeoutDirection {
@@ -4246,6 +5424,10 @@ where
     let (mut call, mut maybe_stackguard) = call0.into_nonblocking(guest).await;
     rsrc.poll_deadline = poll_deadline_for(guest, maybe_timeout.map(|(deadline, _)| deadline));
     rsrc.poll_expires = maybe_timeout.is_some();
+    // The inter-byte deadline a pty minimum read that holds part of its
+    // minimum waits by (`pty_read_attempt`); merged into each probe's poll
+    // deadline below.
+    let mut pty_gate_deadline: Option<LogicalTime> = None;
     // A restartable call parked in internal IO polling, such as a `read` of an
     // empty pipe, is interrupted by a signal another task sends, as a parked
     // pipe write is (`pipe_writev_resources`). The marker lets the scheduler
@@ -4373,12 +5555,16 @@ where
         if reconvert {
             maybe_stackguard = None;
         }
-        rsrc.poll_deadline = crate::syscalls::timerfd::publish_before_probe(
-            guest,
-            call.into(),
+        let probe_deadline = match (
             maybe_timeout.map(|(deadline, _)| deadline),
-        )
-        .await;
+            pty_gate_deadline,
+        ) {
+            (Some(timeout), Some(gate)) => Some(timeout.min(gate)),
+            (timeout, gate) => timeout.or(gate),
+        };
+        rsrc.poll_deadline =
+            crate::syscalls::timerfd::publish_before_probe(guest, call.into(), probe_deadline)
+                .await;
         if reconvert {
             (call, maybe_stackguard) = call0.into_nonblocking(guest).await;
         }
@@ -4533,35 +5719,70 @@ where
             } else {
                 None
             };
+        // A pty read makes this turn's attempts itself
+        // (`pty_read_attempt`): its reader lock, then one canonical attempt
+        // or a drain to `EAGAIN` or a full count, which the termios rule
+        // turns into the call's result or an `EAGAIN` that takes the
+        // ordinary would-block path below, signals, deadlines and retry
+        // accounting included. Reads hold no scratch stack
+        // (`maybe_stackguard` is `None` for them), which the hangup probe
+        // needs. Boxed, as the inotify count above is, so the future stays
+        // small (`hot_path_futures_stay_small`).
+        let pty_outcome = if maybe_stackguard.is_none() && guest.thread_state().pty_read.is_some() {
+            Box::pin(pty_read_attempt(
+                guest,
+                call.into(),
+                signaled,
+                rsrc.poll_attempt > 0,
+            ))
+            .await
+        } else {
+            None
+        };
+        if let Some((_, Some(deadline))) = pty_outcome {
+            // The latest inter-byte bound replaces any older one: a turn that
+            // took bytes restarts it, and only the merged probe deadline
+            // above takes the earlier of distinct waits.
+            pty_gate_deadline = Some(deadline);
+            rsrc.poll_deadline = Some(match rsrc.poll_deadline {
+                Some(earlier) => earlier.min(deadline),
+                None => deadline,
+            });
+            rsrc.poll_expires = true;
+        }
         // Route through the record/replay subtool for internal pipes so each poll (an
         // EAGAIN, or the final data-bearing read) becomes one recorded event that replay
         // reproduces deterministically; otherwise execute the syscall directly.
-        let res = match (subtool, call.into()) {
-            // A flock waiting in Detcore's flock model asks the model, not
-            // the kernel (`Detcore::flock_wait_attempt`).
-            (Some(detcore), Syscall::Flock(flock)) => {
-                let (answer, woke) = detcore.flock_wait_attempt(guest, flock).await;
-                // A retry that blocked again but woke other requests changed
-                // what their own retries find: progress, for the scheduler's
-                // check that only idle pollers remain, as a partial pipe
-                // write is (`Resources::previous_attempt_made_progress`).
-                rsrc.previous_attempt_made_progress = woke;
-                answer
-            }
-            (Some(detcore), _) => {
-                detcore
-                    .record_or_replay_preserving_tool_errors(guest, call)
-                    .await
-            }
-            (None, _) => {
-                // The preceding placeholder inspection can await. Publish
-                // persistent/reference effects at the actual issue cut,
-                // not from the descriptor or ancillary view before it.
-                match crate::reserved_input::before_native_call(guest, call.into()) {
-                    Ok(()) => guest.inject_with_retry(call).await.map_err(Error::from),
-                    // Keep the normal EntryImport restoration below even
-                    // when native issue is refused before it begins.
-                    Err(error) => Err(error),
+        let res = if let Some((result, _)) = pty_outcome {
+            result
+        } else {
+            match (subtool, call.into()) {
+                // A flock waiting in Detcore's flock model asks the model, not
+                // the kernel (`Detcore::flock_wait_attempt`).
+                (Some(detcore), Syscall::Flock(flock)) => {
+                    let (answer, woke) = detcore.flock_wait_attempt(guest, flock).await;
+                    // A retry that blocked again but woke other requests changed
+                    // what their own retries find: progress, for the scheduler's
+                    // check that only idle pollers remain, as a partial pipe
+                    // write is (`Resources::previous_attempt_made_progress`).
+                    rsrc.previous_attempt_made_progress = woke;
+                    answer
+                }
+                (Some(detcore), _) => {
+                    detcore
+                        .record_or_replay_preserving_tool_errors(guest, call)
+                        .await
+                }
+                (None, _) => {
+                    // The preceding placeholder inspection can await. Publish
+                    // persistent/reference effects at the actual issue cut,
+                    // not from the descriptor or ancillary view before it.
+                    match crate::reserved_input::before_native_call(guest, call.into()) {
+                        Ok(()) => guest.inject_with_retry(call).await.map_err(Error::from),
+                        // Keep the normal EntryImport restoration below even
+                        // when native issue is refused before it begins.
+                        Err(error) => Err(error),
+                    }
                 }
             }
         };
@@ -8753,6 +9974,932 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pty_noncanonical_vtime_read_preserves_linux_timeout() {
+        // The kernel layout a TCGETS writes (PtyTermios::from_kernel_bytes):
+        // four flag words, the discipline, then c_cc with VTIME at 5 and
+        // VMIN at 6. Outside canonical mode with VMIN=0 and VTIME=1 the
+        // read is timed by one decisecond and answers 0 (dh-s0wj1y D1).
+        let mut bytes = [0_u8; KERNEL_TERMIOS_BYTES];
+        bytes[17 + libc::VTIME] = 1;
+        let termios = PtyTermios::from_kernel_bytes(&bytes).expect("N_TTY settings parse");
+        assert_eq!(
+            termios,
+            PtyTermios {
+                canonical: false,
+                extproc: false,
+                vmin: 0,
+                vtime: 1,
+                veof: 0,
+            }
+        );
+        assert_eq!(
+            pty_read_completion(&termios),
+            PtyReadCompletion::Timed(Duration::from_millis(100)),
+            "VMIN=0, VTIME=1 must finite-return 0 at the decisecond deadline"
+        );
+        // A discipline other than N_TTY gives no settings to complete by.
+        bytes[16] = 1;
+        assert_eq!(PtyTermios::from_kernel_bytes(&bytes), None);
+        // With ICANON, EXTPROC takes the non-canonical copy path, which
+        // returns whatever is queued (Extproc, carrying VEOF: ^D here);
+        // without ICANON, MIN/TIME applies in full under EXTPROC too (this
+        // VMIN=0/VTIME=1 case timed-returns 0, and VMIN=5 waits past two
+        // queued bytes).
+        bytes[16] = 0;
+        bytes[17 + libc::VEOF] = 4;
+        for (label, lflag, expected) in [
+            ("canonical", libc::ICANON, PtyReadCompletion::Stream),
+            (
+                "canonical+extproc",
+                libc::ICANON | libc::EXTPROC,
+                PtyReadCompletion::Extproc { veof: 4 },
+            ),
+            (
+                "noncanonical",
+                0,
+                PtyReadCompletion::Timed(Duration::from_millis(100)),
+            ),
+            (
+                "noncanonical+extproc",
+                libc::EXTPROC,
+                PtyReadCompletion::Timed(Duration::from_millis(100)),
+            ),
+        ] {
+            bytes[12..16].copy_from_slice(&lflag.to_le_bytes());
+            let parsed = PtyTermios::from_kernel_bytes(&bytes).expect("N_TTY settings parse");
+            assert_eq!(pty_read_completion(&parsed), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn pty_noncanonical_vmin_read_waits_for_required_bytes() {
+        let settings = |canonical, vmin, vtime| PtyTermios {
+            canonical,
+            extproc: false,
+            vmin,
+            vtime,
+            veof: 4,
+        };
+        for (label, termios, expected) in [
+            (
+                "canonical keeps the stream rule",
+                settings(true, 0, 9),
+                PtyReadCompletion::Stream,
+            ),
+            (
+                "canonical with EXTPROC drains what is queued",
+                PtyTermios {
+                    extproc: true,
+                    ..settings(true, 0, 9)
+                },
+                PtyReadCompletion::Extproc { veof: 4 },
+            ),
+            (
+                "VMIN=0, VTIME=0 polls",
+                settings(false, 0, 0),
+                PtyReadCompletion::Polling,
+            ),
+            (
+                "VMIN>0, VTIME=0 waits without a deadline",
+                settings(false, 5, 0),
+                PtyReadCompletion::AtLeast {
+                    vmin: 5,
+                    interbyte: None,
+                },
+            ),
+            (
+                "VMIN>0, VTIME>0 bounds the wait between bytes",
+                settings(false, 5, 3),
+                PtyReadCompletion::AtLeast {
+                    vmin: 5,
+                    interbyte: Some(Duration::from_millis(300)),
+                },
+            ),
+            (
+                "VMIN=1 is the ordinary byte-at-a-time wait",
+                settings(false, 1, 0),
+                PtyReadCompletion::AtLeast {
+                    vmin: 1,
+                    interbyte: None,
+                },
+            ),
+        ] {
+            assert_eq!(pty_read_completion(&termios), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn pty_flagged_preadv2_keeps_the_kernel_flag_validation() {
+        // A current-offset preadv2 completes by the terminal's rules
+        // whatever its flags, on its original call; the upfront flag
+        // check (`validate_random_vector_read`, which the minimum
+        // path runs before it can wait) is what keeps a rejected bit
+        // from reaching the gate, matching the native per-bit
+        // controls: HIPRI accepted, ATOMIC and unknown bits refused.
+        let current = syscalls::Preadv2::new().with_fd(3).with_pos_l(u64::MAX);
+        assert_eq!(pty_read_fd(Syscall::Preadv2(current)), Some(3));
+        for flags in [0x8000_0000_u32 as i32, libc::RWF_HIPRI, libc::RWF_NOWAIT] {
+            assert_eq!(
+                pty_read_fd(Syscall::Preadv2(current.with_flags(flags))),
+                Some(3),
+                "flags {flags:#x} name the same terminal read"
+            );
+        }
+        let positioned = syscalls::Preadv2::new().with_fd(3);
+        assert_eq!(pty_read_fd(Syscall::Preadv2(positioned)), None);
+        let validate = crate::syscalls::files::validate_random_vector_read;
+        assert!(validate(None, 1, libc::RWF_HIPRI).is_ok(), "HIPRI accepted");
+        assert_eq!(
+            validate(None, 1, 0x8000_0000_u32 as i32),
+            Err(Errno::EOPNOTSUPP),
+            "unknown bit refused before any wait"
+        );
+        assert_eq!(
+            validate(None, 1, libc::RWF_ATOMIC),
+            Err(Errno::EOPNOTSUPP),
+            "ATOMIC refused as measured"
+        );
+    }
+
+    #[test]
+    fn pty_drain_completes_by_the_termios_rule_and_bytes_win() {
+        let t0 = LogicalTime::from_millis(1_000);
+        let ms = Duration::from_millis;
+        let at_least = |vmin, interbyte| PtyReadCompletion::AtLeast { vmin, interbyte };
+        let timed = PtyReadCompletion::Timed(ms(500));
+        let extproc = PtyReadCompletion::Extproc { veof: 4 };
+        let deadline = Some(t0 + ms(500));
+        use PtyDrainEnd as E;
+        use PtyDrainVerdict as V;
+        // (label, completion, total, taken, end, waited, hung_up, signaled, now,
+        //  last_progress, deadline, expected)
+        let cases = [
+            (
+                "full count completes",
+                at_least(5, None),
+                3,
+                3,
+                E::Full,
+                false,
+                false,
+                false,
+                t0,
+                Some(t0),
+                None,
+                V::Complete(3),
+            ),
+            (
+                "minimum completes",
+                at_least(2, None),
+                16,
+                2,
+                E::Empty,
+                false,
+                false,
+                false,
+                t0,
+                Some(t0),
+                None,
+                V::Complete(2),
+            ),
+            (
+                "part of a minimum waits, no timer",
+                at_least(5, None),
+                16,
+                2,
+                E::Empty,
+                true,
+                false,
+                false,
+                t0,
+                Some(t0),
+                None,
+                V::Wait(None),
+            ),
+            (
+                "part of a minimum waits for its inter-byte deadline",
+                at_least(5, Some(ms(100))),
+                16,
+                2,
+                E::Empty,
+                true,
+                false,
+                false,
+                t0 + ms(50),
+                Some(t0),
+                None,
+                V::Wait(Some(t0 + ms(100))),
+            ),
+            (
+                "inter-byte expiry returns the part",
+                at_least(5, Some(ms(100))),
+                16,
+                2,
+                E::Empty,
+                true,
+                false,
+                false,
+                t0 + ms(100),
+                Some(t0),
+                None,
+                V::Complete(2),
+            ),
+            (
+                "nothing yet: no timer runs",
+                at_least(5, Some(ms(100))),
+                16,
+                0,
+                E::Empty,
+                true,
+                false,
+                false,
+                t0,
+                None,
+                None,
+                V::Wait(None),
+            ),
+            (
+                "a signal returns the part",
+                at_least(5, None),
+                16,
+                2,
+                E::Empty,
+                true,
+                false,
+                true,
+                t0,
+                Some(t0),
+                None,
+                V::Complete(2),
+            ),
+            (
+                "a signal with nothing taken waits for the loop",
+                at_least(5, None),
+                16,
+                0,
+                E::Empty,
+                true,
+                false,
+                true,
+                t0,
+                None,
+                None,
+                V::Wait(None),
+            ),
+            (
+                "a minimum above the chunk completes at the capped count",
+                at_least(100, None),
+                64,
+                64,
+                E::Empty,
+                true,
+                false,
+                false,
+                t0,
+                Some(t0),
+                None,
+                V::Complete(64),
+            ),
+            (
+                "timed read returns any bytes",
+                timed,
+                16,
+                1,
+                E::Empty,
+                false,
+                false,
+                false,
+                t0,
+                Some(t0),
+                deadline,
+                V::Complete(1),
+            ),
+            (
+                "timed read with none waits for its deadline",
+                timed,
+                16,
+                0,
+                E::Empty,
+                false,
+                false,
+                false,
+                t0,
+                None,
+                deadline,
+                V::Wait(deadline),
+            ),
+            (
+                "timed read at its deadline returns 0",
+                timed,
+                16,
+                0,
+                E::Empty,
+                true,
+                false,
+                false,
+                t0 + ms(500),
+                None,
+                deadline,
+                V::Complete(0),
+            ),
+            (
+                "polling returns what it has",
+                PtyReadCompletion::Polling,
+                16,
+                0,
+                E::Zero,
+                false,
+                false,
+                false,
+                t0,
+                None,
+                None,
+                V::Complete(0),
+            ),
+            (
+                "polling returns 0 when it finds nothing",
+                PtyReadCompletion::Polling,
+                16,
+                0,
+                E::Empty,
+                false,
+                false,
+                false,
+                t0,
+                None,
+                None,
+                V::Complete(0),
+            ),
+            (
+                "bytes win over an error",
+                at_least(5, None),
+                16,
+                2,
+                E::Error(Errno::EFAULT),
+                true,
+                false,
+                false,
+                t0,
+                Some(t0),
+                None,
+                V::Complete(2),
+            ),
+            (
+                "an error with none fails",
+                at_least(5, None),
+                16,
+                0,
+                E::Error(Errno::EFAULT),
+                false,
+                false,
+                false,
+                t0,
+                None,
+                None,
+                V::Fail(Errno::EFAULT),
+            ),
+            (
+                "bytes win over a hangup",
+                at_least(5, None),
+                16,
+                2,
+                E::Zero,
+                true,
+                true,
+                false,
+                t0,
+                Some(t0),
+                None,
+                V::Complete(2),
+            ),
+            (
+                "a waiting reader at hangup gets EIO",
+                at_least(1, None),
+                16,
+                0,
+                E::Zero,
+                true,
+                true,
+                false,
+                t0,
+                None,
+                None,
+                V::Fail(Errno::EIO),
+            ),
+            (
+                "a timed reader at hangup gets EIO",
+                timed,
+                16,
+                0,
+                E::Zero,
+                true,
+                true,
+                false,
+                t0,
+                None,
+                deadline,
+                V::Fail(Errno::EIO),
+            ),
+            (
+                "a reader entering after hangup gets 0",
+                at_least(1, None),
+                16,
+                0,
+                E::Zero,
+                false,
+                true,
+                false,
+                t0,
+                None,
+                None,
+                V::Complete(0),
+            ),
+            (
+                "a waiting minimum reader's 0 with no hangup keeps its snapshot's wait",
+                at_least(1, None),
+                16,
+                0,
+                E::Zero,
+                true,
+                false,
+                false,
+                t0,
+                None,
+                None,
+                V::Wait(None),
+            ),
+            (
+                "a waiting timed reader's 0 with no hangup waits for its deadline",
+                timed,
+                16,
+                0,
+                E::Zero,
+                true,
+                false,
+                false,
+                t0,
+                None,
+                deadline,
+                V::Wait(deadline),
+            ),
+            (
+                "extproc returns what is queued",
+                extproc,
+                16,
+                3,
+                E::Empty,
+                false,
+                false,
+                false,
+                t0,
+                Some(t0),
+                None,
+                V::Complete(3),
+            ),
+            (
+                "extproc with nothing waits",
+                extproc,
+                16,
+                0,
+                E::Empty,
+                true,
+                false,
+                false,
+                t0,
+                None,
+                None,
+                V::Wait(None),
+            ),
+            (
+                "extproc's lone VEOF is a 0, even after waiting",
+                extproc,
+                16,
+                0,
+                E::Zero,
+                true,
+                false,
+                false,
+                t0,
+                None,
+                None,
+                V::Complete(0),
+            ),
+            (
+                "an extproc reader at hangup gets EIO",
+                extproc,
+                16,
+                0,
+                E::Zero,
+                true,
+                true,
+                false,
+                t0,
+                None,
+                None,
+                V::Fail(Errno::EIO),
+            ),
+        ];
+        for (
+            label,
+            completion,
+            total,
+            taken,
+            end,
+            waited,
+            hung_up,
+            signaled,
+            now,
+            last,
+            deadline,
+            expected,
+        ) in cases
+        {
+            assert_eq!(
+                pty_drain_verdict(
+                    completion, total, taken, end, waited, hung_up, signaled, now, last, deadline
+                ),
+                expected,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn pty_end_completion_and_the_read_chunk() {
+        // A master is raw VMIN=1 (its termios ioctls act on the slave), and
+        // in packet mode keeps one attempt per turn, so no TIOCPKT header
+        // lands inside the data.
+        assert_eq!(
+            PtyEnd::Master { packet: false }.completion(),
+            Some(PtyReadCompletion::AtLeast {
+                vmin: 1,
+                interbyte: None
+            })
+        );
+        assert_eq!(
+            PtyEnd::Master { packet: true }.completion(),
+            Some(PtyReadCompletion::Stream)
+        );
+        assert_eq!(PtyEnd::Unknown.completion(), None);
+        // n_tty_read compares VMIN with one 64-byte chunk (measured on the
+        // host kernel): above 64 the read takes exactly 64; at or below, the
+        // whole count.
+        let at_least = |vmin| PtyReadCompletion::AtLeast {
+            vmin,
+            interbyte: None,
+        };
+        assert_eq!(pty_completion_total(at_least(100), 200), 64);
+        assert_eq!(pty_completion_total(at_least(65), 200), 64);
+        assert_eq!(pty_completion_total(at_least(100), 50), 50);
+        assert_eq!(pty_completion_total(at_least(64), 200), 200);
+        assert_eq!(
+            pty_completion_total(PtyReadCompletion::Timed(Duration::from_millis(100)), 200),
+            200
+        );
+        assert_eq!(pty_completion_total(PtyReadCompletion::Polling, 200), 200);
+    }
+
+    /// The drain's VEOF bookkeeping under scripted kernel answers, forcing
+    /// the orders a split arrival produces (seat A R3 on v2.1): whatever the
+    /// worker had moved, the result is the all-moved copy.
+    #[test]
+    fn pty_drain_state_gives_the_all_moved_result_for_split_veof() {
+        use PtyDrainEnd as E;
+        /// Runs SCRIPT, (answer, lone VEOF) per attempt, to the drain's end:
+        /// (taken, end, VEOF bytes written, bytes each attempt read into).
+        fn run(
+            total: usize,
+            script: &[(Result<usize, Errno>, bool)],
+        ) -> (usize, PtyDrainEnd, Vec<usize>, Vec<usize>) {
+            let mut state = PtyDrainState {
+                taken: 0,
+                leading_veof: false,
+            };
+            let (mut writes, mut positions) = (Vec::new(), Vec::new());
+            for &(answer, lone) in script {
+                let Some(position) = state.position(total) else {
+                    return (state.taken, state.finish(E::Full), writes, positions);
+                };
+                positions.push(position);
+                let step = state.answer(answer, lone, total);
+                writes.extend(step.veof_at.iter().flatten().copied());
+                if let Some(end) = step.end {
+                    return (state.taken, state.finish(end), writes, positions);
+                }
+            }
+            // A drain whose count filled on the last answer ends full.
+            assert!(
+                state.position(total).is_none(),
+                "the script ended before the drain did"
+            );
+            (state.taken, state.finish(E::Full), writes, positions)
+        }
+        let lone = (Ok(0), true);
+        let eagain = (Err(Errno::EAGAIN), false);
+        let bytes = |count| (Ok(count), false);
+        // "ab" moved, then a VEOF alone in read_buf, then "cd": "ab^Dcd".
+        assert_eq!(
+            run(16, &[bytes(2), lone, bytes(2), eagain]),
+            (5, E::Empty, vec![2], vec![0, 2, 3, 5])
+        );
+        // A VEOF alone first, then "ef": byte 0 held, the drain reads on.
+        assert_eq!(
+            run(16, &[lone, bytes(2), eagain]),
+            (3, E::Empty, vec![0], vec![0, 1, 3])
+        );
+        // Two lone VEOFs in a row are two bytes, as one copy of both is.
+        assert_eq!(
+            run(16, &[lone, lone, eagain]),
+            (2, E::Empty, vec![0, 1], vec![0, 1, 2])
+        );
+        // A lone VEOF that nothing follows is the zero-length read.
+        assert_eq!(run(16, &[lone, eagain]), (0, E::Zero, vec![], vec![0, 1]));
+        // A count of 1 has no byte 1 to read on into: it stays the 0 (named).
+        assert_eq!(run(1, &[lone]), (0, E::Zero, vec![], vec![0]));
+        // A hangup's 0 is no VEOF: the drain ends with the bytes it has.
+        assert_eq!(
+            run(16, &[bytes(2), (Ok(0), false)]),
+            (2, E::Zero, vec![], vec![0, 2])
+        );
+        // A VEOF that fills the count ends the drain full.
+        assert_eq!(
+            run(3, &[bytes(2), lone, eagain]),
+            (3, E::Full, vec![2], vec![0, 2])
+        );
+        // Every other drain: to EAGAIN or to the full count, no VEOF.
+        assert_eq!(
+            run(4, &[bytes(3), bytes(1)]),
+            (4, E::Full, vec![], vec![0, 3])
+        );
+    }
+
+    #[test]
+    fn pty_continuation_reads_into_the_next_untaken_byte() {
+        let read = PtyRead {
+            fd: 7,
+            completion: PtyReadCompletion::AtLeast {
+                vmin: 5,
+                interbyte: None,
+            },
+            key: None,
+            holds: false,
+            lock_waited: false,
+            entry: None,
+            started: None,
+            call_total: 6,
+            total: 6,
+            taken: 0,
+            last_progress: None,
+            pieces: vec![
+                crate::iovecs::ImportedIovec {
+                    base: 0x1000,
+                    len: 2,
+                },
+                crate::iovecs::ImportedIovec {
+                    base: 0x2000,
+                    len: 4,
+                },
+            ],
+        };
+        let at = |taken| {
+            read.continuation(taken)
+                .map(|next| (next.fd(), next.buf().map(|b| b.as_raw()), next.len()))
+        };
+        assert_eq!(at(1), Some((7, Some(0x1001), 1)), "inside the first piece");
+        assert_eq!(at(2), Some((7, Some(0x2000), 4)), "at the second piece");
+        assert_eq!(at(5), Some((7, Some(0x2003), 1)), "inside the second piece");
+        assert_eq!(at(6), None, "the buffer is full");
+        assert_eq!(read.byte_address(1), Some(0x1001));
+        assert_eq!(read.byte_address(2), Some(0x2000));
+        assert_eq!(read.byte_address(5), Some(0x2003));
+        assert_eq!(read.byte_address(6), None);
+    }
+
+    /// A continuation reads no more than the read can still take (automated
+    /// review, finding 3). A `VMIN` above 64 completes at the 64
+    /// bytes one `n_tty_read` call copies (`pty_completion_total`), so a turn
+    /// that resumes such a read with 30 bytes taken reads at most 34 more,
+    /// whatever room the call's buffer has, and a read whose total is its count
+    /// is bounded by its buffer as before.
+    #[test]
+    fn a_pty_continuation_reads_no_more_than_the_reads_total() {
+        let read = |total, pieces: &[(usize, usize)]| PtyRead {
+            fd: 7,
+            completion: PtyReadCompletion::AtLeast {
+                vmin: 100,
+                interbyte: None,
+            },
+            key: None,
+            holds: true,
+            lock_waited: false,
+            entry: None,
+            started: None,
+            call_total: 200,
+            total,
+            taken: 0,
+            last_progress: None,
+            pieces: pieces
+                .iter()
+                .map(|&(base, len)| crate::iovecs::ImportedIovec { base, len })
+                .collect(),
+        };
+        let at = |read: &PtyRead, taken| {
+            read.continuation(taken)
+                .map(|next| (next.buf().map(|b| b.as_raw()), next.len()))
+        };
+        let one = read(64, &[(0x1000, 200)]);
+        assert_eq!(at(&one, 30), Some((Some(0x101e), 34)), "VMIN>64 resumed at 30");
+        assert_eq!(at(&one, 63), Some((Some(0x103f), 1)), "one byte left of 64");
+        assert_eq!(at(&one, 64), None, "the read's 64 are taken");
+        let vector = read(64, &[(0x1000, 10), (0x2000, 100)]);
+        assert_eq!(
+            at(&vector, 30),
+            Some((Some(0x2014), 34)),
+            "the bound holds in a later piece"
+        );
+        let whole = read(200, &[(0x1000, 200)]);
+        assert_eq!(
+            at(&whole, 30),
+            Some((Some(0x101e), 170)),
+            "a total that is the count leaves the buffer as the bound"
+        );
+    }
+
+    /// A `VEOF` byte the drain cannot write into the guest's buffer is not
+    /// counted (automated review, finding 2): the count is cut
+    /// back to that byte, since the bytes before it were written and none from
+    /// it on, so the read returns them, or `EFAULT` with none, as `n_tty_read`
+    /// returns what it copied before a failed copy.
+    #[test]
+    fn a_pty_veof_byte_that_cannot_be_written_is_not_counted() {
+        use PtyDrainEnd as E;
+        let completion = PtyReadCompletion::Extproc { veof: 4 };
+        let verdict = |taken, end| {
+            pty_drain_verdict(
+                completion,
+                16,
+                taken,
+                end,
+                false,
+                false,
+                false,
+                LogicalTime::from_nanos(0),
+                None,
+                None,
+            )
+        };
+        // "abc" taken, then a VEOF alone, written at byte 3, which faults.
+        let mut state = PtyDrainState {
+            taken: 3,
+            leading_veof: false,
+        };
+        let step = state.answer(Ok(0), true, 16);
+        assert_eq!(step.veof_at, [None, Some(3)]);
+        let mut writes = Vec::new();
+        let end = state.write_veofs(&step, |position| {
+            writes.push(position);
+            position != 3
+        });
+        assert_eq!(
+            (state.taken, end, writes),
+            (3, Some(E::Error(Errno::EFAULT)), vec![3]),
+            "the faulting VEOF is not counted"
+        );
+        assert_eq!(
+            verdict(state.taken, state.finish(E::Error(Errno::EFAULT))),
+            PtyDrainVerdict::Complete(3)
+        );
+        // A lone VEOF first holds byte 0; "de" follows, and byte 0 faults.
+        let mut state = PtyDrainState {
+            taken: 0,
+            leading_veof: false,
+        };
+        assert_eq!(state.answer(Ok(0), true, 16).veof_at, [None, None]);
+        let step = state.answer(Ok(2), false, 16);
+        assert_eq!(step.veof_at, [Some(0), None]);
+        let end = state.write_veofs(&step, |position| position != 0);
+        assert_eq!((state.taken, state.leading_veof), (0, false));
+        assert_eq!(
+            verdict(state.taken, state.finish(end.unwrap())),
+            PtyDrainVerdict::Fail(Errno::EFAULT),
+            "nothing written before byte 0"
+        );
+        // Two lone VEOFs in a row; the second faults, the first is counted.
+        let mut state = PtyDrainState {
+            taken: 0,
+            leading_veof: false,
+        };
+        assert_eq!(state.answer(Ok(0), true, 16).veof_at, [None, None]);
+        let step = state.answer(Ok(0), true, 16);
+        assert_eq!(step.veof_at, [Some(0), Some(1)]);
+        let end = state.write_veofs(&step, |position| position != 1);
+        assert_eq!(state.taken, 1);
+        assert_eq!(
+            verdict(state.taken, state.finish(end.unwrap())),
+            PtyDrainVerdict::Complete(1)
+        );
+        // Every write succeeding leaves the count as `answer` made it.
+        let mut state = PtyDrainState {
+            taken: 3,
+            leading_veof: false,
+        };
+        let step = state.answer(Ok(0), true, 16);
+        assert_eq!(state.write_veofs(&step, |_| true), None);
+        assert_eq!(state.taken, 4);
+    }
+
+    /// A 0 with bytes taken (automated review, finding 4). A minimum read
+    /// (`VMIN=5`) that holds 2 bytes when another thread sets `VMIN=0,
+    /// VTIME=0` gets a 0 from its next attempt, and keeps waiting by its own
+    /// snapshot, as Linux's reader already inside its read does; only a true
+    /// hangup returns the held bytes early. Every other completion returns
+    /// bytes taken either way, and an inter-byte timer keeps its deadline.
+    #[test]
+    fn a_pty_zero_with_bytes_taken_completes_only_on_a_hangup() {
+        let at_least = PtyReadCompletion::AtLeast {
+            vmin: 5,
+            interbyte: None,
+        };
+        let now = LogicalTime::from_nanos(1_000);
+        let last = Some(LogicalTime::from_nanos(500));
+        let verdict = |completion, hung_up| {
+            pty_drain_verdict(
+                completion,
+                10,
+                2,
+                PtyDrainEnd::Zero,
+                true,
+                hung_up,
+                false,
+                now,
+                last,
+                None,
+            )
+        };
+        assert_eq!(
+            verdict(at_least, false),
+            PtyDrainVerdict::Wait(None),
+            "the termios changed under the read: it keeps waiting"
+        );
+        assert_eq!(
+            verdict(at_least, true),
+            PtyDrainVerdict::Complete(2),
+            "a hangup returns the held bytes"
+        );
+        for completion in [
+            PtyReadCompletion::Stream,
+            PtyReadCompletion::Extproc { veof: 4 },
+            PtyReadCompletion::Polling,
+            PtyReadCompletion::Timed(Duration::from_millis(100)),
+        ] {
+            assert_eq!(
+                verdict(completion, false),
+                PtyDrainVerdict::Complete(2),
+                "{completion:?}"
+            );
+        }
+        let gap = PtyReadCompletion::AtLeast {
+            vmin: 5,
+            interbyte: Some(Duration::from_millis(100)),
+        };
+        assert!(
+            matches!(
+                pty_drain_verdict(gap, 10, 2, PtyDrainEnd::Zero, true, false, false, now, last, None),
+                PtyDrainVerdict::Wait(Some(_))
+            ),
+            "the inter-byte timer keeps running"
+        );
+    }
+
+    /// A drain asks whether the terminal hung up only where the answer
+    /// decides the verdict (automated review, finding 4): a 0 with nothing
+    /// taken for a reader that has waited, and a 0 with bytes taken for a
+    /// minimum read. A polling read, and every non-0 end, never asks.
+    #[test]
+    fn a_pty_read_probes_for_a_hangup_only_where_it_decides() {
+        use PtyDrainEnd as E;
+        let at_least = PtyReadCompletion::AtLeast {
+            vmin: 5,
+            interbyte: None,
+        };
+        assert!(pty_read_probes_hangup(at_least, E::Zero, 2, true), "bytes held from a turn");
+        assert!(pty_read_probes_hangup(at_least, E::Zero, 2, false), "bytes taken this turn");
+        assert!(pty_read_probes_hangup(at_least, E::Zero, 0, true), "nothing taken, waited");
+        assert!(!pty_read_probes_hangup(at_least, E::Zero, 0, false), "nothing taken, entered now");
+        assert!(!pty_read_probes_hangup(PtyReadCompletion::Polling, E::Zero, 0, true));
+        assert!(!pty_read_probes_hangup(PtyReadCompletion::Stream, E::Zero, 2, true));
+        assert!(!pty_read_probes_hangup(
+            PtyReadCompletion::Timed(Duration::from_millis(100)),
+            E::Zero,
+            2,
+            true
+        ));
+        for end in [E::Empty, E::Full, E::Error(Errno::EIO)] {
+            assert!(!pty_read_probes_hangup(at_least, end, 2, true), "{end:?}");
+        }
+    }
+
     /// <https://github.com/rrnewton/hermit/issues/4929> (the Codex review of
     /// slice 2, round 2): a receive or an accept on a socket with a finite
     /// `SO_RCVTIMEO` ends with EINTR, whatever its handler's `SA_RESTART`, as
@@ -9514,6 +11661,78 @@ pub(crate) mod kernel_signal_wait_failures {
         }
     }
 
+    /// A discovered pseudoterminal keeps the inherited-input route its
+    /// provenance earned (dh-s0wj1y checkpoint D2): with both cached
+    /// flags nonblocking -- the stale state after another holder of the
+    /// shared description clears the kernel's `O_NONBLOCK` -- the flag
+    /// decision alone would pass the read through to wait in the kernel
+    /// holding the turn, so provenance must announce blocking instead,
+    /// whatever `FdType` classification assigned. Without provenance
+    /// the same descriptor announces nothing, and writes never do.
+    #[test]
+    fn inherited_pty_read_announces_blocking_despite_stale_nonblock() {
+        use std::os::fd::AsRawFd;
+
+        let (mut guest, _) = WaitGuest::live(guest_mask());
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let fd = file.as_raw_fd();
+        guest
+            .thread
+            .add_fd(fd, nix::fcntl::OFlag::O_RDWR, FdType::Pty, None)
+            .unwrap();
+        guest
+            .thread
+            .with_detfd(fd, |detfd| {
+                detfd.set_physically_nonblocking();
+                detfd.set_nonblocking(true);
+            })
+            .unwrap();
+        assert_eq!(
+            ioaction_based_on_fd_status(&mut guest, syscalls::Read::new().with_fd(fd)),
+            Ok(IOAction::PassThru),
+            "the stale cached flags alone would pass the read through"
+        );
+        let read = Syscall::Read(syscalls::Read::new().with_fd(fd));
+        assert!(
+            !inherited_read_must_announce_blocking(&guest, read),
+            "a guest-created pty end announces nothing"
+        );
+        guest
+            .thread
+            .with_detfd(fd, |detfd| {
+                detfd.set_inherited_external_read(crate::fd::InheritedExternalRead {
+                    origin: detfd.open_file_id(),
+                    dev: 0,
+                    inode: 0,
+                    rdev: libc::makedev(136, 0),
+                    file_type: libc::S_IFCHR,
+                    access_mode: libc::O_RDWR,
+                    resource: detfd.resource(),
+                });
+            })
+            .unwrap();
+        for (label, call) in [
+            ("read", Syscall::Read(syscalls::Read::new().with_fd(fd))),
+            ("readv", Syscall::Readv(syscalls::Readv::new().with_fd(fd))),
+            (
+                "preadv2",
+                Syscall::Preadv2(syscalls::Preadv2::new().with_fd(fd)),
+            ),
+        ] {
+            assert!(
+                inherited_read_must_announce_blocking(&guest, call),
+                "inherited {label} must announce blocking despite the stale flags"
+            );
+        }
+        assert!(
+            !inherited_read_must_announce_blocking(
+                &guest,
+                Syscall::Write(syscalls::Write::new().with_fd(fd)),
+            ),
+            "only reads wait for inherited outside input"
+        );
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum ProofAction {
         None,
@@ -9532,6 +11751,8 @@ pub(crate) mod kernel_signal_wait_failures {
         publications: Vec<Option<KernelSigset>>,
         retry_boundaries: Vec<(&'static str, KernelSigset, Option<KernelSigset>)>,
         route_child_on_retry: bool,
+        /// The pty reader-lock controls the guest sent, in order.
+        pty_reader: Vec<crate::tool_global::PtyReaderControl>,
     }
 
     impl WaitGuest {
@@ -10224,6 +12445,10 @@ pub(crate) mod kernel_signal_wait_failures {
                     GlobalRequest::PendingRealTimeExpirations(_) => {
                         return (None, GlobalResponse::PendingRealTimeExpirations(0));
                     }
+                    GlobalRequest::PtyReader(control) => {
+                        script.lock().unwrap().pty_reader.push(*control);
+                        return (None, GlobalResponse::PtyReader(false));
+                    }
                     _ => panic!("unexpected proof fixture RPC: {:?}", message.2),
                 }
             }
@@ -10465,6 +12690,88 @@ pub(crate) mod kernel_signal_wait_failures {
         fn read_clock(&mut self) -> Result<u64, Error> {
             panic!("a blocked wait must not read a clock")
         }
+    }
+
+    /// A pty read whose handler future ended without returning never ran
+    /// `end_pty_read`, so `ThreadState::pty_read` still says it holds the
+    /// terminal's reader lock. The next call on the nonblockable route resets
+    /// that state, and must release the lock as it does (automated
+    /// review, finding 1): forgetting it alone would leave the
+    /// terminal's other readers waiting until this thread deregisters. Driven
+    /// through `execute_nonblockable_fd_syscall` with an ordinary pipe read, so
+    /// the reset the route makes at its start is what is checked.
+    #[tokio::test]
+    async fn the_next_nonblockable_call_releases_a_stale_held_pty_read() {
+        use std::os::fd::AsRawFd;
+
+        let (mut guest, kernel) = WaitGuest::new(Pid::from_raw(3), 0);
+        guest.config.sequentialize_threads = true;
+        guest.config.backend.kernel_signal_targets_are_predictable = false;
+        guest.thread.dettid = DetTid::from_raw(3);
+        guest.thread.detpid = Some(DetPid::from_raw(3));
+        let _proc = scripted_proc(&kernel);
+        let (reader, writer) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        let fd = reader.as_raw_fd();
+        guest
+            .thread
+            .add_fd(fd, nix::fcntl::OFlag::O_RDONLY, FdType::Pipe, None)
+            .unwrap();
+        guest
+            .thread
+            .with_detfd(fd, |entry| {
+                entry.set_physically_nonblocking();
+                entry.set_guest_held();
+            })
+            .unwrap();
+        assert_eq!(nix::unistd::write(&writer, b"x").unwrap(), 1);
+        let key = crate::tool_global::PtyReaderKey::Slave { dev: 1, rdev: 2 };
+        guest.thread.pty_read = Some(PtyRead {
+            fd: fd + 100,
+            completion: PtyReadCompletion::AtLeast {
+                vmin: 5,
+                interbyte: None,
+            },
+            key: Some(key),
+            holds: true,
+            lock_waited: false,
+            entry: None,
+            started: None,
+            call_total: 5,
+            total: 5,
+            taken: 2,
+            last_progress: None,
+            pieces: Vec::new(),
+        });
+        let script = Arc::new(Mutex::new(ProofScript::default()));
+        guest.proof_script = Some(script.clone());
+        let tool = Detcore {
+            detpid: guest.thread.detpid.unwrap(),
+            cfg: guest.config.clone(),
+            record_or_replay: crate::record_or_replay::NoopTool,
+        };
+        let mut byte = 0_u8;
+        let iov = libc::iovec {
+            iov_base: (&mut byte as *mut u8).cast(),
+            iov_len: 1,
+        };
+        let result = tool
+            .execute_nonblockable_fd_syscall(
+                &mut guest,
+                syscalls::Readv::new()
+                    .with_fd(fd)
+                    .with_iov(Addr::from_raw(&iov as *const _ as usize))
+                    .with_len(1),
+            )
+            .await;
+        // The scripted guest answers the read's count; the bytes are not
+        // copied, as in `proof_requests_from`.
+        assert_eq!(result.unwrap(), 1, "the pipe read itself is unchanged");
+        assert_eq!(
+            script.lock().unwrap().pty_reader,
+            [crate::tool_global::PtyReaderControl::Release(key)],
+            "the stale read's lock is released, once"
+        );
+        assert!(guest.thread.pty_read.is_none(), "the stale read is forgotten");
     }
 
     /// Exercise the actual retry/publication path. The host owns the second

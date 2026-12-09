@@ -393,6 +393,14 @@ pub struct RunSummary {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guest_deadlock: bool,
 
+    /// Why the run's access trace is incomplete (a write failure or
+    /// a record/byte cap stopped it before its end line), when it
+    /// is. Absent for complete traces and untraced runs. An audited
+    /// run refuses its record on this, so a successful record never
+    /// holds a truncated trace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_trace_error: Option<String>,
+
     /// The run ended because its virtual clock passed `--virtual-timeout`,
     /// whose bound in virtual nanoseconds this is: the scheduler granted no
     /// turn past it. Its status is then 124, not one the guest exited with.
@@ -943,6 +951,7 @@ impl RunSummary {
             exclusive_pairs_not_rewritten,
             store_exclusives_unavailable,
             guest_deadlock,
+            access_trace_error,
             guest_ids,
             host_id_tasks,
             virtual_timeout_ns,
@@ -984,6 +993,9 @@ impl RunSummary {
                 f,
                 "The run's virtual clock passed --virtual-timeout={bound}: no scheduler turn was granted after it."
             )?;
+        }
+        if let Some(reason) = access_trace_error {
+            writeln!(f, "INCOMPLETE access trace (it has no end line): {reason}")?;
         }
         if include_report_metadata {
             writeln!(

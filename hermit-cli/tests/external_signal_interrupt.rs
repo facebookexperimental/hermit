@@ -168,27 +168,69 @@ use std::time::Instant;
 /// took under 3 s wall on an unloaded host.
 /// Wall backstop on one whole cell, from starting Hermit to its exit.
 const WATCHDOG_BACKSTOP: Duration = Duration::from_secs(600);
-/// CPU bound on one whole cell (Hermit's whole process group).
-const CELL_CPU_BOUND: Duration = Duration::from_secs(10);
-/// CPU bound on a guest run's startup (`PhaseClock`): from starting Hermit to
-/// the guest's `READY` line, or to the first sight of its process for a guest
-/// that prints none; under `--verify`, from the start of each run to the first
-/// sight of its guest process.
-const STARTUP_CPU_BOUND: Duration = Duration::from_secs(4);
-/// CPU bound on the rest of a guest run (`PhaseClock`): from the end of its
-/// startup to the guest's `RESULT` line; under `--verify`, until none of the
-/// run's guest processes is alive.
-const RESULT_CPU_BOUND: Duration = Duration::from_secs(4);
-/// Under `--verify`, CPU bound from the exit of run 2's guest processes until
-/// Hermit exits: the comparison of the two runs and the output it then writes
-/// (`PhaseClock`). This span fell under the startup bound before the phases
-/// were per run, and it keeps that bound's 4 CPU-s.
-const COMPARE_CPU_BOUND: Duration = Duration::from_secs(4);
-/// For a streaming guest that prints no `READY` (`ReadyLine::Never`), CPU bound
-/// from its `RESULT` line until Hermit exits: the guest's teardown and Hermit's
-/// exit (`PhaseClock`). This span fell under the startup bound before, and it
-/// keeps that bound's 4 CPU-s.
-const POST_RESULT_CPU_BOUND: Duration = Duration::from_secs(4);
+/// CPU bound on one whole cell (Hermit's whole process group): the startup
+/// and result phases' bounds together (see `PHASE_CPU_BACKSTOP`).
+const CELL_CPU_BOUND: Duration = Duration::from_secs(40);
+/// The host-CPU bound on each guest-run phase below (`PhaseClock`) is a
+/// LIVELOCK BACKSTOP, not a measure of the work: a completed deterministic
+/// cell's work is bounded, load-invariantly, by Hermit's counted work
+/// (`CellCounts`, `SCHED_TURNS_BOUND`, `SYSCALLS_BOUND`), which Hermit writes
+/// when it exits. A run that never finishes is caught only by these
+/// backstops, as is every cell with no counted bound (see
+/// `SCHED_TURNS_BOUND`). Host CPU time is not load-invariant
+/// for these ptrace-heavy cells. Measured 2026-12-08 in the validation pinned
+/// root, with the two inherited-terminal tests
+/// (`ptrace_an_inherited_terminal_keeps_a_poll_to_its_deadline_through_*_in_a_namespace`),
+/// per cell, as the CPU its process tree used:
+/// - alone: median 1.3 s, max 2.15 s, every run passing;
+/// - 16 concurrent copies of each (32 processes, host load 35-39): median 1.58
+///   s, max 2.60 s, every run passing;
+/// - 48 concurrent copies of each (96 processes, load 40-43, most of it system
+///   time): median 2.9 s, max 4.31 s among passing cells, and 22 of the 96
+///   copies stopped by the former 4 s result bound at 4.00-4.05 s, so the worst
+///   under that load is above 4 s and was cut off there, not measured.
+///
+/// A full validation runs at a higher load than that (about 110), where the
+/// inflation is larger still. 20 s is about 4.6x the truncated worst and
+/// leaves room for that load; it stays a livelock backstop because a
+/// livelocked cell exceeds 20 s as surely as 4 s, and the phases still nest in
+/// `CELL_CPU_BOUND` and `TEST_CPU_BUDGET`.
+const PHASE_CPU_BACKSTOP: Duration = Duration::from_secs(20);
+/// Livelock backstop (`PHASE_CPU_BACKSTOP`) on a guest run's startup
+/// (`PhaseClock`): from starting Hermit to the guest's `READY` line, or to the
+/// first sight of its process for a guest that prints none; under `--verify`,
+/// from the start of each run to the first sight of its guest process.
+const STARTUP_CPU_BOUND: Duration = PHASE_CPU_BACKSTOP;
+/// Livelock backstop (`PHASE_CPU_BACKSTOP`) on the rest of a guest run
+/// (`PhaseClock`): from the end of its startup to the guest's `RESULT` line;
+/// under `--verify`, until none of the run's guest processes is alive.
+const RESULT_CPU_BOUND: Duration = PHASE_CPU_BACKSTOP;
+/// Under `--verify`, livelock backstop (`PHASE_CPU_BACKSTOP`) from the exit of
+/// run 2's guest processes until Hermit exits: the comparison of the two runs
+/// and the output it then writes (`PhaseClock`).
+const COMPARE_CPU_BOUND: Duration = PHASE_CPU_BACKSTOP;
+/// For a streaming guest that prints no `READY` (`ReadyLine::Never`), livelock
+/// backstop (`PHASE_CPU_BACKSTOP`) from its `RESULT` line until Hermit exits:
+/// the guest's teardown and Hermit's exit (`PhaseClock`).
+const POST_RESULT_CPU_BOUND: Duration = PHASE_CPU_BACKSTOP;
+/// The load-invariant bound on one deterministic run's work, from Hermit's own
+/// `--summary-json` (`CellCounts`): about 1.5x the largest count over every
+/// cell with no external signal, measured 2026-12-08 in the validation pinned
+/// root (224 such cells; sched_turns 12 to 3690, median 410; syscalls 52 to
+/// 196, median 78). The counts are fixed for a given guest build, environment
+/// and Hermit, not across environments: two full runs there gave the same
+/// counts for every cell label (compared as a multiset per label, 186 labels),
+/// while the same cells built and run directly on a host gave at most 3688
+/// turns and 173 syscalls, and at least 10 and 46. One ceiling for every cell
+/// is a coarse runaway detector: a median cell can grow about 13x before it
+/// trips. A deterministic cell that succeeds without writing its counts fails
+/// by name (`counted_work_failure`). A cell with an external signal is timed
+/// by this host process, so its counts differ from run to run; it is bounded
+/// by the phase backstops alone, as are the two inherited-terminal tests,
+/// whose own launcher reads no run summary.
+const SCHED_TURNS_BOUND: u64 = 5_535;
+/// See `SCHED_TURNS_BOUND`.
+const SYSCALLS_BOUND: u64 = 294;
 /// One test's total CPU budget across all of its cells (children's CPU).
 /// At the owner rule's 60 s cap, because one budget serves every test in
 /// this file and the largest cell matrices run far more cells than the
@@ -206,10 +248,12 @@ const NEXTEST_WALL_KILL: Duration = Duration::from_secs(57);
 /// it, and report which cell and phase ran out of time.
 const REPORT_MARGIN: Duration = Duration::from_secs(5);
 /// Wall backstop on the span `RESULT_CPU_BOUND` bounds: 8x the former 20 s
-/// wall-primary bound. The CPU bound above is primary; it
-/// catches a lost interruption, which hangs or spins; neither is a timing
-/// assertion, which the `ELAPSED` windows below make on Hermit's virtual
-/// clock. Every passing run measured on 2026-09-28 finished in under 3 s.
+/// wall-primary bound. A lost interruption that spins is caught by that CPU
+/// backstop and one that hangs idle by this wall backstop; a completed
+/// deterministic cell's work is bounded by its counts (`SCHED_TURNS_BOUND`).
+/// None of them is a timing assertion, which the `ELAPSED` windows below make
+/// on Hermit's virtual clock. Every passing run measured on 2026-09-28
+/// finished in under 3 s.
 const RESULT_BOUND: Duration = Duration::from_secs(160);
 /// Wall backstop on the span `COMPARE_CPU_BOUND` bounds: the 160 s of
 /// `STARTUP_BOUND`, under which this span fell before.
@@ -321,6 +365,8 @@ struct GuestRun {
     verify_report: Option<serde_json::Value>,
     /// Hermit's INFO log, for a cell run with `Observe::InfoLog`.
     info_log: Option<String>,
+    /// Hermit's counted work, when the run wrote its summary.
+    counts: Option<CellCounts>,
 }
 
 /// How a cell is observed.
@@ -2082,8 +2128,9 @@ fn a_hang_after_the_guest_started_is_charged_to_the_result_bound() {
     let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
     clock.observe_hermit_line(":: Run1...");
     read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
-    read_tree(&mut clock, t0, 4.26, &[(101, 20)]);
-    let (cpu, now) = (cpu_secs(4.26), t0 + cpu_secs(4.26));
+    let hung = 0.25 + RESULT_CPU_BOUND.as_secs_f64() + 0.01;
+    read_tree(&mut clock, t0, hung, &[(101, 20)]);
+    let (cpu, now) = (cpu_secs(hung), t0 + cpu_secs(hung));
     let failure = clock
         .startup_failure(1, cpu, now)
         .or_else(|| clock.result_failure(1, cpu, now, false));
@@ -2101,10 +2148,11 @@ fn a_hang_after_the_guest_started_is_charged_to_the_result_bound() {
 fn a_run_whose_guest_never_starts_fails_by_the_startup_bound() {
     let t0 = Instant::now();
     let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
-    read_tree(&mut clock, t0, 3.99, &[]);
-    let (cpu, now) = (cpu_secs(3.99), t0 + cpu_secs(3.99));
+    let below = STARTUP_CPU_BOUND.as_secs_f64() - 0.01;
+    read_tree(&mut clock, t0, below, &[]);
+    let (cpu, now) = (cpu_secs(below), t0 + cpu_secs(below));
     assert_eq!(clock.startup_failure(1, cpu, now), None);
-    let (cpu, now) = (cpu_secs(4.0), t0 + cpu_secs(4.0));
+    let (cpu, now) = (STARTUP_CPU_BOUND, t0 + STARTUP_CPU_BOUND);
     let failure = clock.startup_failure(1, cpu, now);
     assert!(
         failure
@@ -2124,8 +2172,9 @@ fn a_second_runs_slow_startup_fails_by_the_startup_bound() {
     read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
     read_tree(&mut clock, t0, 2.30, &[]);
     clock.observe_hermit_line(":: Run2...");
-    read_tree(&mut clock, t0, 6.31, &[]);
-    let failure = clock.startup_failure(1, cpu_secs(6.31), t0 + cpu_secs(6.31));
+    let slow = 2.30 + STARTUP_CPU_BOUND.as_secs_f64() + 0.01;
+    read_tree(&mut clock, t0, slow, &[]);
+    let failure = clock.startup_failure(1, cpu_secs(slow), t0 + cpu_secs(slow));
     assert!(
         failure
             .as_deref()
@@ -2136,18 +2185,19 @@ fn a_second_runs_slow_startup_fails_by_the_startup_bound() {
 
 /// The whole-cell bound and the test's CPU budget apply whatever the phases.
 #[test]
-fn a_verified_cell_over_ten_seconds_fails_by_the_cell_bound() {
+fn a_verified_cell_over_its_cell_bound_fails_by_the_cell_bound() {
     let t0 = Instant::now();
     let budget = CellBudget::new(t0, far_deadline(t0), Duration::ZERO);
-    assert_eq!(
-        budget.failure(1, cpu_secs(9.99), t0 + cpu_secs(9.99), false, false),
-        None
-    );
+    let below = cpu_secs(CELL_CPU_BOUND.as_secs_f64() - 0.01);
+    assert_eq!(budget.failure(1, below, t0 + below, false, false), None);
     let failure = budget.failure(1, CELL_CPU_BOUND, t0 + CELL_CPU_BOUND, false, false);
+    let bound = format!(
+        "cell CPU {:.2}s of {:.1}s",
+        CELL_CPU_BOUND.as_secs_f64(),
+        CELL_CPU_BOUND.as_secs_f64()
+    );
     assert!(
-        failure
-            .as_deref()
-            .is_some_and(|text| text.contains("cell CPU 10.00s of 10.0s")),
+        failure.as_deref().is_some_and(|text| text.contains(&bound)),
         "{failure:?}"
     );
     let spent = CellBudget::new(t0, far_deadline(t0), TEST_CPU_BUDGET - cpu_secs(1.0));
@@ -2167,19 +2217,24 @@ fn a_streaming_cell_keeps_its_result_bound() {
     let mut ended = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Streaming);
     ended.observe_stdout(true, false, cpu_secs(0.40), t0 + cpu_secs(0.40));
     ended.observe_stdout(true, true, cpu_secs(1.20), t0 + cpu_secs(1.20));
-    let (cpu, now) = (cpu_secs(6.0), t0 + cpu_secs(6.0));
+    // Past the result bound: once RESULT is printed, no phase bound applies.
+    let past = 1.20 + RESULT_CPU_BOUND.as_secs_f64() + 1.0;
+    let (cpu, now) = (cpu_secs(past), t0 + cpu_secs(past));
     assert_eq!(ended.startup_failure(1, cpu, now), None);
     assert_eq!(ended.result_failure(1, cpu, now, true), None);
     let mut hung = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Streaming);
     hung.observe_stdout(true, false, cpu_secs(0.40), t0 + cpu_secs(0.40));
-    let (cpu, now) = (cpu_secs(4.40), t0 + cpu_secs(4.40));
+    let bound = RESULT_CPU_BOUND.as_secs_f64();
+    let (cpu, now) = (cpu_secs(0.40 + bound), t0 + cpu_secs(0.40 + bound));
     hung.observe_stdout(true, false, cpu, now);
-    let expected = "cell 1: no RESULT line 4.0s after READY \
-                    (4.00s CPU of 4.0s result CPU bound), at its phase bound \
-                    (external=true): the blocked call was not interrupted";
+    let expected = format!(
+        "cell 1: no RESULT line {bound:.1}s after READY \
+         ({bound:.2}s CPU of {bound:.1}s result CPU bound), at its phase bound \
+         (external=true): the blocked call was not interrupted"
+    );
     assert_eq!(
         hung.result_failure(1, cpu, now, true).as_deref(),
-        Some(expected)
+        Some(expected.as_str())
     );
 }
 
@@ -2197,8 +2252,9 @@ fn a_process_left_from_run_one_does_not_end_run_twos_startup() {
     read_tree(&mut clock, t0, 2.30, &[]);
     clock.observe_hermit_line(":: Run2...");
     read_tree(&mut clock, t0, 2.40, &[(150, 200)]);
-    read_tree(&mut clock, t0, 6.31, &[(150, 200)]);
-    let failure = clock.startup_failure(1, cpu_secs(6.31), t0 + cpu_secs(6.31));
+    let slow = 2.30 + STARTUP_CPU_BOUND.as_secs_f64() + 0.01;
+    read_tree(&mut clock, t0, slow, &[(150, 200)]);
+    let failure = clock.startup_failure(1, cpu_secs(slow), t0 + cpu_secs(slow));
     assert!(
         failure
             .as_deref()
@@ -2302,15 +2358,16 @@ fn a_rerun_pair_is_bounded_and_counted() {
     ] {
         assert!(summary.contains(part), "{part:?} not in {summary:?}");
     }
-    read_tree(&mut clock, t0, 7.26, &[(404, 310)]);
-    let failure = clock.result_failure(1, cpu_secs(7.26), t0 + cpu_secs(7.26), false);
+    let hung = 3.25 + RESULT_CPU_BOUND.as_secs_f64() + 0.01;
+    read_tree(&mut clock, t0, hung, &[(404, 310)]);
+    let failure = clock.result_failure(1, cpu_secs(hung), t0 + cpu_secs(hung), false);
     assert!(
         failure
             .as_deref()
             .is_some_and(|text| text.contains("attempt 2 run 2 rest")),
         "{failure:?}"
     );
-    read_tree(&mut clock, t0, 7.30, &[]);
+    read_tree(&mut clock, t0, hung + 0.04, &[]);
     clock.observe_hermit_line(":: Comparing captured verification logs...");
     assert_eq!(clock.fault(1), None);
     assert_eq!(clock.end_failure(1, true), None);
@@ -2328,14 +2385,20 @@ fn the_comparison_keeps_its_own_bound() {
     read_tree(&mut clock, t0, 1.25, &[(202, 110)]);
     read_tree(&mut clock, t0, 2.00, &[]);
     clock.observe_hermit_line(":: Comparing captured verification logs...");
-    let (cpu, now) = (cpu_secs(5.99), t0 + cpu_secs(5.99));
+    let bound = COMPARE_CPU_BOUND.as_secs_f64();
+    let (cpu, now) = (
+        cpu_secs(2.00 + bound - 0.01),
+        t0 + cpu_secs(2.00 + bound - 0.01),
+    );
     assert_eq!(clock.last_phase_failure(1, cpu, now), None);
-    let (cpu, now) = (cpu_secs(6.0), t0 + cpu_secs(6.0));
-    let expected = "cell 1: compare: Hermit still running since run 2's guest processes exited \
-                    (the comparison did not finish), 4.0s (4.00s CPU of 4.0s compare CPU bound), \
-                    at its phase bound";
+    let (cpu, now) = (cpu_secs(2.00 + bound), t0 + cpu_secs(2.00 + bound));
+    let expected = format!(
+        "cell 1: compare: Hermit still running since run 2's guest processes exited \
+         (the comparison did not finish), {bound:.1}s ({bound:.2}s CPU of {bound:.1}s compare CPU bound), \
+         at its phase bound"
+    );
     let failure = clock.last_phase_failure(1, cpu, now);
-    assert_eq!(failure.as_deref(), Some(expected));
+    assert_eq!(failure.as_deref(), Some(expected.as_str()));
     assert_eq!(clock.startup_failure(1, cpu, now), None);
     assert_eq!(clock.result_failure(1, cpu, now, false), None);
 }
@@ -2807,7 +2870,12 @@ fn guest_runs_that_do_not_match_hermits_pairs_fail_by_name() {
 #[test]
 fn cell_tree_finds_a_guest_by_argv0_on_either_discovery_path() {
     let root = std::process::id();
-    let argv0 = PathBuf::from(format!("/nonexistent/esi-argv0-probe-{root}"));
+    // The path ends in `sleep`: a multicall `sleep` (coreutils, BusyBox)
+    // dispatches on the basename of argv[0] and would exit at once as an
+    // unknown program under any other name, leaving each reading of the
+    // tree to race the probe's exit. The full path stays unique to this
+    // probe, which is what the readings match.
+    let argv0 = PathBuf::from(format!("/nonexistent/esi-argv0-probe-{root}/sleep"));
     let before = boot_ticks();
     let mut child = Command::new("sleep")
         .arg0(&argv0)
@@ -2815,6 +2883,7 @@ fn cell_tree_finds_a_guest_by_argv0_on_either_discovery_path() {
         .stdin(Stdio::null())
         .spawn()
         .expect("failed to spawn sleep");
+    let pid = child.id();
     let found = |discovery| {
         let sample = cell_tree_by(root, Some(argv0.as_path()), discovery);
         let guests = sample.map(|sample| sample.guests).unwrap_or_default();
@@ -2833,9 +2902,16 @@ fn cell_tree_finds_a_guest_by_argv0_on_either_discovery_path() {
     let unnamed = cell_tree_by(root, None, ChildDiscovery::ParentScan)
         .expect("the parent scan failed")
         .guests;
+    let probe_alive = child
+        .try_wait()
+        .expect("failed to poll the argv0 probe")
+        .is_none();
     let _ = child.kill();
     let _ = child.wait();
-    let pid = child.id();
+    assert!(
+        probe_alive,
+        "the argv0 probe (pid {pid}) exited before every reading of the tree"
+    );
     assert!(by_scan, "the parent scan missed pid {pid}");
     // Only a kernel with CONFIG_PROC_CHILDREN can serve the children files.
     assert_ne!(by_files, Some(false), "children files missed pid {pid}");
@@ -2893,13 +2969,16 @@ fn a_streaming_cell_ignores_the_tree_and_hermits_lines() {
     let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Streaming);
     read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
     clock.observe_hermit_line(":: Run2...");
-    read_tree(&mut clock, t0, 4.0, &[(101, 20)]);
-    let (cpu, now) = (cpu_secs(4.0), t0 + cpu_secs(4.0));
+    let bound = STARTUP_CPU_BOUND.as_secs_f64();
+    read_tree(&mut clock, t0, bound, &[(101, 20)]);
+    let (cpu, now) = (cpu_secs(bound), t0 + cpu_secs(bound));
     clock.observe_stdout(false, false, cpu, now);
-    let expected = "cell 1: no READY line 4.0s after starting Hermit \
-                    (4.00s CPU of 4.0s startup CPU bound), at its phase bound";
+    let expected = format!(
+        "cell 1: no READY line {bound:.1}s after starting Hermit \
+         ({bound:.2}s CPU of {bound:.1}s startup CPU bound), at its phase bound"
+    );
     let failure = clock.startup_failure(1, cpu, now);
-    assert_eq!(failure.as_deref(), Some(expected));
+    assert_eq!(failure.as_deref(), Some(expected.as_str()));
     assert_eq!(clock.fault(1), None);
     assert_eq!(clock.end_failure(1, true), None);
 }
@@ -2912,17 +2991,26 @@ fn a_streaming_guest_without_ready_starts_at_its_process() {
     let t0 = Instant::now();
     let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::StreamingWithoutReady);
     read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
-    read_tree(&mut clock, t0, 4.24, &[(101, 20)]);
-    let (cpu, now) = (cpu_secs(4.24), t0 + cpu_secs(4.24));
+    let bound = RESULT_CPU_BOUND.as_secs_f64();
+    read_tree(&mut clock, t0, 0.25 + bound - 0.01, &[(101, 20)]);
+    let (cpu, now) = (
+        cpu_secs(0.25 + bound - 0.01),
+        t0 + cpu_secs(0.25 + bound - 0.01),
+    );
     clock.observe_stdout(false, false, cpu, now);
     assert_eq!(clock.startup_failure(1, cpu, now), None);
     assert_eq!(clock.result_failure(1, cpu, now, false), None);
-    let (cpu, now) = (cpu_secs(4.26), t0 + cpu_secs(4.26));
-    let expected = "cell 1: no RESULT line 4.0s after its guest process was seen \
-                    (4.01s CPU of 4.0s result CPU bound), at its phase bound \
-                    (external=false): the blocked call was not interrupted";
+    let over = 0.25 + bound + 0.01;
+    let (cpu, now) = (cpu_secs(over), t0 + cpu_secs(over));
+    let expected = format!(
+        "cell 1: no RESULT line {:.1}s after its guest process was seen \
+         ({:.2}s CPU of {bound:.1}s result CPU bound), at its phase bound \
+         (external=false): the blocked call was not interrupted",
+        over - 0.25,
+        over - 0.25
+    );
     let failure = clock.result_failure(1, cpu, now, false);
-    assert_eq!(failure.as_deref(), Some(expected));
+    assert_eq!(failure.as_deref(), Some(expected.as_str()));
     let mut unseen = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::StreamingWithoutReady);
     read_tree(&mut unseen, t0, 1.0, &[]);
     unseen.observe_stdout(false, true, cpu_secs(1.0), t0 + cpu_secs(1.0));
@@ -3063,19 +3151,28 @@ fn a_streaming_guest_without_ready_has_a_post_result_bound() {
     let mut clock = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::StreamingWithoutReady);
     read_tree(&mut clock, t0, 0.25, &[(101, 20)]);
     clock.observe_stdout(false, true, cpu_secs(1.20), t0 + cpu_secs(1.20));
-    let (cpu, now) = (cpu_secs(5.19), t0 + cpu_secs(5.19));
+    let bound = POST_RESULT_CPU_BOUND.as_secs_f64();
+    let (cpu, now) = (
+        cpu_secs(1.20 + bound - 0.01),
+        t0 + cpu_secs(1.20 + bound - 0.01),
+    );
     assert_eq!(clock.last_phase_failure(1, cpu, now), None);
     assert_eq!(clock.result_failure(1, cpu, now, false), None);
-    let (cpu, now) = (cpu_secs(5.20), t0 + cpu_secs(5.20));
-    let expected = "cell 1: Hermit still running 4.0s after the guest's RESULT line \
-                    (4.00s CPU of 4.0s post-RESULT CPU bound), at its phase bound: the \
-                    guest's teardown or Hermit's exit did not finish";
+    let (cpu, now) = (cpu_secs(1.20 + bound), t0 + cpu_secs(1.20 + bound));
+    let expected = format!(
+        "cell 1: Hermit still running {bound:.1}s after the guest's RESULT line \
+         ({bound:.2}s CPU of {bound:.1}s post-RESULT CPU bound), at its phase bound: the \
+         guest's teardown or Hermit's exit did not finish"
+    );
     let failure = clock.last_phase_failure(1, cpu, now);
-    assert_eq!(failure.as_deref(), Some(expected));
+    assert_eq!(failure.as_deref(), Some(expected.as_str()));
     assert_eq!(
-        clock.summary(cpu_secs(5.20)),
-        "startup 0.25s (guest pid 101), result 0.95s (RESULT), after RESULT 4.00s (open), \
-         other 0.00s, tree readings 5.20s CPU"
+        clock.summary(cpu_secs(1.20 + bound)),
+        format!(
+            "startup 0.25s (guest pid 101), result 0.95s (RESULT), after RESULT {bound:.2}s (open), \
+             other 0.00s, tree readings {:.2}s CPU",
+            1.20 + bound
+        )
     );
 }
 
@@ -3163,6 +3260,142 @@ fn cell_run_args(backend: &str) -> [&str; 6] {
     ]
 }
 
+/// Hermit's counted work bounds a deterministic cell's work whatever the load:
+/// a run over either bound is a runaway, named by the count that ran away.
+#[test]
+fn counted_work_over_its_bound_is_a_runaway() {
+    let at = CellCounts {
+        sched_turns: SCHED_TURNS_BOUND,
+        syscalls: Some(SYSCALLS_BOUND),
+        virttime_elapsed_ns: 1,
+    };
+    assert_eq!(at.over_bound(SCHED_TURNS_BOUND, SYSCALLS_BOUND), None);
+    let turns = CellCounts {
+        sched_turns: SCHED_TURNS_BOUND + 1,
+        ..at
+    };
+    let failure = turns.over_bound(SCHED_TURNS_BOUND, SYSCALLS_BOUND);
+    let named = format!(
+        "{} scheduler turns, over the bound of {SCHED_TURNS_BOUND}",
+        SCHED_TURNS_BOUND + 1
+    );
+    assert!(
+        failure.as_deref().is_some_and(|text| text.contains(&named)),
+        "{failure:?}"
+    );
+    let calls = CellCounts {
+        syscalls: Some(SYSCALLS_BOUND + 1),
+        ..at
+    };
+    let failure = calls.over_bound(SCHED_TURNS_BOUND, SYSCALLS_BOUND);
+    let named = format!(
+        "{} syscalls, over the bound of {SYSCALLS_BOUND}",
+        SYSCALLS_BOUND + 1
+    );
+    assert!(
+        failure.as_deref().is_some_and(|text| text.contains(&named)),
+        "{failure:?}"
+    );
+    let unrecorded = CellCounts {
+        syscalls: None,
+        ..at
+    };
+    assert_eq!(
+        unrecorded.over_bound(SCHED_TURNS_BOUND, SYSCALLS_BOUND),
+        None
+    );
+}
+
+/// A real deterministic cell reports Hermit's counted work, inside the bound,
+/// and the same counts against a bound just below them are named as a runaway:
+/// the summary Hermit writes is the one the bound reads.
+#[test]
+fn a_real_cells_counted_work_is_read_and_bounded() {
+    let run = run_cell("ptrace", FutexMode::Precise, &["futex", "timer"], false);
+    assert!(run.status.success(), "{}\n{}", run.status, run.stderr);
+    let counts = run
+        .counts
+        .unwrap_or_else(|| panic!("the cell wrote no run summary:\n{}", run.stderr));
+    assert!(counts.sched_turns > 0, "{counts}");
+    let syscalls = counts
+        .syscalls
+        .unwrap_or_else(|| panic!("the summary recorded no syscall count: {counts}"));
+    let succeeded = run.status.success();
+    assert_eq!(
+        counted_work_failure(
+            Some(&counts),
+            false,
+            succeeded,
+            SCHED_TURNS_BOUND,
+            SYSCALLS_BOUND
+        ),
+        None
+    );
+    let failure = counted_work_failure(
+        Some(&counts),
+        false,
+        succeeded,
+        counts.sched_turns - 1,
+        syscalls - 1,
+    );
+    assert!(
+        failure
+            .as_deref()
+            .is_some_and(|text| text.contains("scheduler turns") && text.contains("syscalls")),
+        "{failure:?}"
+    );
+}
+
+/// The counted bound fails closed: a deterministic cell whose run succeeded
+/// must have written its run summary, with a syscall count, or it fails by
+/// name instead of skipping the bound. A cell with an external signal has no
+/// counted bound, and a run that did not succeed fails on its own, so neither
+/// needs a summary; counts that are present are bounded either way.
+#[test]
+fn a_deterministic_cell_without_its_counts_fails_by_name() {
+    let bounds = (SCHED_TURNS_BOUND, SYSCALLS_BOUND);
+    let failure = counted_work_failure(None, false, true, bounds.0, bounds.1);
+    assert!(
+        failure
+            .as_deref()
+            .is_some_and(|text| text.contains("Hermit wrote no run summary")),
+        "{failure:?}"
+    );
+    let unrecorded = CellCounts {
+        sched_turns: 1,
+        syscalls: None,
+        virttime_elapsed_ns: 1,
+    };
+    let failure = counted_work_failure(Some(&unrecorded), false, true, bounds.0, bounds.1);
+    assert!(
+        failure
+            .as_deref()
+            .is_some_and(|text| text.contains("records no syscall count")),
+        "{failure:?}"
+    );
+    assert_eq!(
+        counted_work_failure(None, true, true, bounds.0, bounds.1),
+        None
+    );
+    assert_eq!(
+        counted_work_failure(None, false, false, bounds.0, bounds.1),
+        None
+    );
+    let within = CellCounts {
+        syscalls: Some(1),
+        ..unrecorded
+    };
+    assert_eq!(
+        counted_work_failure(Some(&within), false, true, bounds.0, bounds.1),
+        None
+    );
+    let runaway = CellCounts {
+        sched_turns: SCHED_TURNS_BOUND + 1,
+        ..within
+    };
+    assert!(counted_work_failure(Some(&runaway), false, false, bounds.0, bounds.1).is_some());
+}
+
 /// The guest of every cell runs without the test's environment, so a
 /// directory on the test's LD_LIBRARY_PATH never reaches its dynamic loader
 /// (`cell_run_args`).
@@ -3230,7 +3463,7 @@ fn run_cell_with_run_options(
     let label = format!(
         "{backend} {mode:?} {args:?} external_signals={external_signals:?} observe={observe:?}"
     );
-    let (output, (_trial, verify_report, info_log)) =
+    let (output, (_trial, verify_report, info_log, summary)) =
         hermit_binary::hermit_output_with(&label, || {
             run_cell_attempt(
                 backend,
@@ -3263,12 +3496,125 @@ fn run_cell_with_run_options(
             )
         })
     });
+    let counts = CellCounts::read(&summary);
+    if let Some(counts) = counts {
+        eprintln!("[esi] counts ({label}): {counts}");
+    }
+    if let Some(failure) = counted_work_failure(
+        counts.as_ref(),
+        !external_signals.is_empty(),
+        output.status.success(),
+        SCHED_TURNS_BOUND,
+        SYSCALLS_BOUND,
+    ) {
+        panic!("{label}: {failure}\nguest stdout:\n{stdout}\nhermit stderr:\n{stderr}");
+    }
     GuestRun {
         status: output.status,
         stdout,
         stderr,
         verify_report,
         info_log,
+        counts,
+    }
+}
+
+/// Why a finished cell fails its counted-work bound (`SCHED_TURNS_BOUND`), or
+/// `None`. A cell with an external signal is timed by this host process and
+/// has no counted bound. Any other cell is held to the bounds whenever Hermit
+/// wrote its counts, and one whose run succeeded must have written them, with
+/// a syscall count: without them the bound would be skipped without a word,
+/// so that fails by name. A run that did not succeed fails on its own.
+fn counted_work_failure(
+    counts: Option<&CellCounts>,
+    external: bool,
+    succeeded: bool,
+    sched_turns_bound: u64,
+    syscalls_bound: u64,
+) -> Option<String> {
+    if external {
+        return None;
+    }
+    match counts {
+        Some(counts) if succeeded && counts.syscalls.is_none() => Some(format!(
+            "a deterministic cell's run summary records no syscall count ({counts}), so its \
+             syscalls cannot be bounded"
+        )),
+        Some(counts) => counts.over_bound(sched_turns_bound, syscalls_bound),
+        None if succeeded => Some(
+            "a deterministic cell succeeded but Hermit wrote no run summary, so its counted \
+             work cannot be bounded"
+                .to_string(),
+        ),
+        None => None,
+    }
+}
+
+/// Hermit's own count of the work one run did, from its `--summary-json`.
+/// Unlike the host CPU the cell's process tree used, these do not move with
+/// the load on the host: for a given guest build, environment and Hermit, a
+/// strict run's scheduler turns and syscalls are fixed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CellCounts {
+    sched_turns: u64,
+    syscalls: Option<u64>,
+    virttime_elapsed_ns: u64,
+}
+
+impl CellCounts {
+    /// The counts in the summary Hermit wrote at `path`, or `None` when it
+    /// wrote none (a run that did not complete).
+    fn read(path: &Path) -> Option<Self> {
+        let bytes = fs::read(path).ok().filter(|bytes| !bytes.is_empty())?;
+        let summary: detcore_model::summary::RunSummary = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|error| panic!("{}: invalid run summary: {error}", path.display()));
+        Some(Self {
+            sched_turns: summary.sched_turns,
+            syscalls: summary.syscalls,
+            virttime_elapsed_ns: summary.virttime_elapsed,
+        })
+    }
+}
+
+impl CellCounts {
+    /// Why this run did more work than a deterministic cell may, if it did:
+    /// more scheduler turns than `sched_turns_bound` or more syscalls than
+    /// `syscalls_bound`. A run that recorded no syscall count is held to the
+    /// scheduler-turn bound alone.
+    fn over_bound(&self, sched_turns_bound: u64, syscalls_bound: u64) -> Option<String> {
+        let mut over = Vec::new();
+        if self.sched_turns > sched_turns_bound {
+            over.push(format!(
+                "{} scheduler turns, over the bound of {sched_turns_bound}",
+                self.sched_turns
+            ));
+        }
+        if let Some(syscalls) = self.syscalls
+            && syscalls > syscalls_bound
+        {
+            over.push(format!(
+                "{syscalls} syscalls, over the bound of {syscalls_bound}"
+            ));
+        }
+        (!over.is_empty()).then(|| {
+            format!(
+                "Hermit's counted work ({self}) is a runaway for a deterministic cell: {}",
+                over.join("; ")
+            )
+        })
+    }
+}
+
+impl std::fmt::Display for CellCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "sched_turns={} syscalls={} virttime_elapsed_ns={}",
+            self.sched_turns,
+            self.syscalls
+                .map_or_else(|| "unrecorded".to_string(), |n| n.to_string()),
+            self.virttime_elapsed_ns
+        )
     }
 }
 
@@ -3286,7 +3632,7 @@ fn run_cell_attempt(
     ready_line: ReadyLine,
 ) -> (
     std::process::Output,
-    (tempfile::TempDir, Option<PathBuf>, Option<PathBuf>),
+    (tempfile::TempDir, Option<PathBuf>, Option<PathBuf>, PathBuf),
 ) {
     let external = !external_signals.is_empty();
     // Compiling the guest also creates the directory that holds every trial.
@@ -3318,6 +3664,10 @@ fn run_cell_attempt(
     }
     command.args(cell_run_args(backend));
     command.args(run_options);
+    // Hermit's own count of the work the run did (`CellCounts`): run 2's under
+    // `--verify`, whose strict report proves it equal to run 1's.
+    let summary = trial.path().join("summary.json");
+    command.arg("--summary-json").arg(&summary);
     if let FutexMode::Polling = mode {
         command.arg("--debug-futex-mode=polling");
     }
@@ -3601,7 +3951,7 @@ fn run_cell_attempt(
             "{backend} {mode:?} {args:?}: {reason}\n{breakdown}\nguest stdout:\n{stdout}\nhermit stderr:\n{stderr}"
         );
     }
-    (output, (trial, verify_report, info_log))
+    (output, (trial, verify_report, info_log, summary))
 }
 
 /// Why a strict verification report is not determinism evidence, or `None` when

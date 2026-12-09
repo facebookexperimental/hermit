@@ -514,8 +514,12 @@ jobs:
       # 36499357369 failed both with "unshare: write failed /proc/self/uid_map:
       # Operation not permitted". Slice S13 of
       # https://github.com/rrnewton/hermit/issues/3301 removed both tests with
-      # the matrix leg. No remaining node of this job runs unshare, and the job
-      # unpacks no Hermit binary. Deleting this step is a separate decision.
+      # the matrix leg. The job unpacks no Hermit binary, but the step must
+      # stay: test-cargo-proxy.sh (check.lint_checks) and the
+      # production_host_fetch tests of scripts/check-nested-lockfiles.rs
+      # (check.script_unit_tests) hide any Cargo config above their fixture
+      # root through ci/hermetic/tests/lib/isolate-cargo-ancestry.sh, which
+      # always runs their cases in a user and mount namespace.
       - name: Enable unprivileged user and mount namespaces
         run: |
           if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then

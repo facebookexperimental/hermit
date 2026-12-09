@@ -84,6 +84,10 @@ LIBHERMIT_DEPS = [
 # (reverie:reverie-liteinst-exec-stop), beside their exec-stop dependency.
 LIBHERMIT_TEST_DEPS = [
     "//hermetic_infra/reverie:reverie-liteinst-exec-stop" if dep == "//hermetic_infra/reverie:reverie-liteinst" else dep for dep in LIBHERMIT_DEPS
+] + [
+    # Cargo dev-dependency parity: cpu_profile_admission's calibration
+    # version-pin test hashes the probe sources with sha2.
+    "fbsource//third-party/rust:sha2",
 ]
 
 # libhermit's production dependencies: the shared list with
@@ -723,6 +727,56 @@ rust_binary(
     deps = [
         "//hermetic_infra/hermit/detcore-model:detcore-model",
     ],
+)
+
+# The audited-run integration tests (tests/audit.rs): a libtest
+# harness built as integration_tests.bzl builds Cargo's, run on a
+# real host by hermit_host_test below. Hand-declared like
+# cpu-profile-v2-rootfs-test above: the OSS validate DAG has no
+# audit node yet, so generate.py does not own this entry.
+rust_binary(
+    name = "integration-audit",
+    autocargo = {"ignore_rule": True},
+    crate = "integration_audit",
+    crate_root = "hermit-cli/tests/audit.rs",
+    env = {
+        # Cargo always sets this.
+        "CARGO": "cargo",
+        # Hermit isolates guest /tmp, so scratch space must not be under /tmp.
+        "CARGO_TARGET_TMPDIR": "/var/tmp/hermit-audit-test",
+    },
+    mapped_srcs = {
+        src.removeprefix("hermit-cli/"): src
+        for src in [
+            "hermit-cli/tests/audit.rs",
+            "hermit-cli/tests/common/hermit_binary.rs",
+            "hermit-cli/tests/common/host_fact_v3.rs",
+            "hermit-cli/tests/common/skid_overshoot.rs",
+            "hermit-cli/tests/common/test_skip.rs",
+        ]
+    },
+    rustc_flags = ["--test"] + HERMIT_X86_64_V2_RUSTC_FLAGS,
+    # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
+    target_compatible_with = ["ovr_config//cpu:x86_64"],
+    # The binary is already a libtest harness.
+    unittests = False,
+    deps = [
+        "fbsource//third-party/rust:serde_json",
+        "fbsource//third-party/rust:tar",
+        "fbsource//third-party/rust:tempfile",
+        "//hermetic_infra/hermit/detcore:detcore",
+        "//hermetic_infra/hermit/detcore-model:detcore-model",
+    ],
+)
+
+hermit_host_test(
+    name = "test_audit",
+    # The cases each start several Hermit guests; run them serially.
+    args = ["--test-threads=1"],
+    env = {
+        "HERMIT_BIN": "$(exe_target :hermit)",
+    },
+    test = ":integration-audit",
 )
 
 # The v2 guest run on a v3-class host (admitted by hermit_host_test's

@@ -26295,6 +26295,58 @@
     },
     {
       "group": "test",
+      "job": "pty_blocking_read",
+      "desc": "PTY slave read completion under ptrace runs its blocking line",
+      "description": "Runs hermit-cli/tests/pty_blocking_read.rs in the pinned root: the guest opens a pseudoterminal pair and completes buffered-line, noncanonical VMIN/VTIME, validation-before-wait, signal-partial, accepted-flag, two-reader and EXTPROC cases natively and under strict ptrace, with the declared forms also compared under --verify --verify-strict at the canonical epoch. Its resource envelope is unmeasured and copies test.inherited_terminal_read (eight preferred CPUs and lanes, a 16 GiB baseline and hard cap, and 2,400 CPU-second / 600 wall-second node timeouts), so it requires remeasurement at the first full validation. It opens /dev/ptmx, arms grantpt and reads back through a pty slave by path; a slave classified as a regular file deterministically fills and blocks, while one with physical O_NONBLOCK synthesis must preserve VMIN/VTIME deterministically. It is serial by jobs_flag and -j 1. KVM is not declared: the guest-side posix_openpt/grantpt path is refused on that executor today, so no KVM outcome is claimed here.",
+      "labels": [
+        "full"
+      ],
+      "cmd": "./ci/hermetic/run-in-pinned-root.sh --src . --out ignored/hermetic/split --src-rw --cargo-home ignored/hermetic/split/cargo --env CARGO_BUILD_JOBS --env CI --env DAGRUN_STEP_STARTED_MONOTONIC_NS --env DAGRUN_TEST_COUNTS_PATH --env E2E_BUILD_ROOT --env E2E_KERNEL_VERSION --env E2E_MACHINE_SHORTNAME --env E2E_PARITY_POST_PASS --env E2E_PARITY_SELECT --env E2E_RESULT_ROOT --env E2E_RUN_ID --env HERMIT_CENSUS_BASE_COMMIT --env HERMIT_CENSUS_BASE_DIR --env HERMIT_CENSUS_BASE_LISTED_IDS --env HERMIT_CENSUS_DROPPED_FILE --env HERMIT_E2E_EMPTY_WORKDIR --env HERMIT_E2E_FAIL_FAST --env HERMIT_EPOCH --env HERMIT_NEXTEST_FAIL_FAST --env HERMIT_NEXTEST_FILTER_EXPR --env HERMIT_NEXTEST_RESULTS_SCHEMA --env HERMIT_NEXTEST_SELECTED_CASES --env HERMIT_PREPARED_NEXTEST_REQUIRED --env HERMIT_TEST_CPU_TIMEOUT_MULTIPLIER --env HERMIT_TEST_WALL_TIMEOUT_MULTIPLIER --env HERMIT_VALIDATE_BUCK2 --env HERMIT_VALIDATE_BUCK_DOTSLASH --env HERMIT_VALIDATE_BUILD_MODE --env HERMIT_VALIDATE_HOST_CAPABILITY_PRESENT --env HERMIT_VALIDATE_RELEASE_BUILD_MODE --env L4_REPS --env NEXTEST_PREPARED_BUILD_SELECTION --env NEXTEST_TEST_THREADS --env PR_NUMBER --env RUST_MIN_STACK --env SUPER_REPETITIONS --env THIRD_PARTY_BUILD_JOBS --env VALIDATE_RUN_STATE --env VALIDATE_VERBOSITY -- bash -c '/src/ci/hermetic/assert-no-network.sh && /src/ci/hermetic/assert-build-dependencies.sh && hermit_payload=$1 && shift && if [ \"$#\" -gt 0 ]; then printf -v hermit_extra '\\'' %q'\\'' \"$@\"; hermit_payload+=$hermit_extra; fi && exec bash -c \"$hermit_payload\"' bash 'export PATH=\"$PWD/ci/rust-script-bin:$PATH\"; export HERMIT_RUST_SCRIPT_ARTIFACT_ROOT=\"$PWD/target/ci/rust-scripts\"; export HERMIT_PREBUILT_RUST_SCRIPTS_REQUIRED=1; ./ci/run-with-core-build.sh ./ci/run-nextest-counted.sh ${CI:+--profile ci} -p hermit-run --features liteinst --test pty_blocking_read -j 1 -E '\\''binary(=pty_blocking_read)'\\'''",
+      "result_manifests": [
+        {
+          "kind": "structured-test-results",
+          "schema": 5,
+          "path_env": "DAGRUN_TEST_COUNTS_PATH",
+          "owner": "test.pty_blocking_read"
+        }
+      ],
+      "integration_test_binaries": [
+        "pty_blocking_read"
+      ],
+      "deps": [
+        "build.e2e_artifact_in_pinned_root",
+        "build.rust_scripts_in_pinned_root",
+        "build.workspace_in_pinned_root",
+        "gate.manifest",
+        "pre.reverie_pin",
+        "setup.pinned_root_fetch"
+      ],
+      "env": {
+        "HERMIT_E2E_EMPTY_WORKDIR": "/test",
+        "HERMIT_NEXTEST_RESULTS_SCHEMA": "5",
+        "HERMIT_PREPARED_NEXTEST_REQUIRED": "1",
+        "NEXTEST_PREPARED_BUILD_SELECTION": "[\"-p\",\"hermit-run\",\"--features\",\"liteinst\",\"--test\",\"pty_blocking_read\"]"
+      },
+      "networkonly": false,
+      "engine_only": false,
+      "timeout": 600,
+      "cpu_timeout": 2400,
+      "jobs_flag": "",
+      "jobs_env": "CARGO_BUILD_JOBS",
+      "hint": {
+        "resources": {},
+        "est_duration_s": 0.0,
+        "rss_baseline_bytes": 17179869184,
+        "hard_mem_max_bytes": 17179869184,
+        "classification": "latency-bound",
+        "preferred_inner_jobs": 8,
+        "measured_effective_cores": null,
+        "measured_cpu_utilization": null
+      },
+      "fail_fast_family": "test.pty_blocking_read"
+    },
+    {
+      "group": "test",
       "job": "isolation_matrix_ptrace_runtime",
       "desc": "Isolation matrix on ptrace, held to its expected-mismatch ledger",
       "description": "Runs the backend isolation matrix (tests/isolation/conformance.rs, the container contract of https://github.com/rrnewton/hermit/issues/4009) for every required cell of ptrace. The former mixed-backend selection measured 218 s serially in the pinned root; the restored first-party selection is unmeasured: the probe tests/isolation/backend_isolation.c beside a native baseline, each command a bounded child of the local executor, up to HERMIT_ISOLATION_JOBS cells at once (the cells of one cohort, which share an input fixture across backends, one at a time; output and the ledger check keep the selection order), every assertion row checked by hermit-cli/tests/common/backend_isolation.rs. No cell fully matches on any backend yet, so the node holds the matrix to tests/isolation/expected-mismatches.tsv: every cell that collects no guest observations, and every assertion that does not match, must be a ledger row naming its backend and linking its issue, and a row that no longer describes a failure on a backend it names fails the node until it is deleted, so what now matches stays matched. The ledger was measured in this pinned root; two host runs agreed cell for cell. Artifacts (assertion rows, per-backend totals, the required-cell ledger) are kept in target/ci/isolation-matrix/ptrace-runtime. It publishes one structured result row per cell it checks, through ci/conformance-test-counts.sh, so validate's per-node coverage counts it as executed; until 2026-10-17 it wrote none, and every full validation that planned it was NOT-VALIDATED.",

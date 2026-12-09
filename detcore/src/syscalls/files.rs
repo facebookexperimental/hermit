@@ -190,7 +190,11 @@ struct RandomVectoredRead {
 }
 
 /// Apply Linux's checks after complete iovec import, before touching output.
-fn validate_random_vector_read(offset: Option<u64>, total: usize, flags: i32) -> Result<(), Errno> {
+pub(crate) fn validate_random_vector_read(
+    offset: Option<u64>,
+    total: usize,
+    flags: i32,
+) -> Result<(), Errno> {
     if total == 0 {
         return Ok(());
     }
@@ -324,7 +328,7 @@ fn copy_procfs_output<M: MemoryAccess>(
 /// Whether a descriptor with status flags `status` can read: not `O_PATH`,
 /// and opened for reading (`O_RDONLY` or `O_RDWR`; not `O_WRONLY`, nor access
 /// mode 3, which grants neither).
-fn can_read(status: i32) -> bool {
+pub(crate) fn can_read(status: i32) -> bool {
     status & libc::O_PATH == 0 && matches!(status & libc::O_ACCMODE, libc::O_RDONLY | libc::O_RDWR)
 }
 
@@ -2262,39 +2266,30 @@ fn hash_property_copy(copy: &Path) -> Option<detcore_model::host_input::HostFile
     ))
 }
 
-/// Does the new guest descriptor `fd` reopen an anonymous pipe that the same
-/// process already holds as a scheduler-managed pipe (`managed_pipe_fds`)?
+/// Does the new guest descriptor `fd`, whose host `fstat` is `opened`, reopen
+/// a pipe that the same process already holds as a scheduler-managed pipe end?
+/// `managed` lists those ends with the host device and inode of their pipes
+/// (`ThreadState::scheduler_managed_pipes`).
 ///
-/// Both `/proc/<pid>/fd/<fd>` links read `pipe:[<inode>]` for the same pipe.
-/// A named FIFO links to its path, and on ptrace a host pipe is never in
-/// `managed_pipe_fds` (see `scheduler_managed_pipe_fds` for SaBRe), so neither
+/// Opening `/proc/<pid>/fd/<fd>`, `/proc/self/fd/<fd>`, `/dev/fd/<fd>` or
+/// `/dev/stdin` reaches the pipe the descriptor names and creates a new open
+/// file description of that same pipe, which `fstat` reports as a FIFO with
+/// the pipe's device and inode. The identity is the kernel's, read through the
+/// guest's own `fstat` (`Guest::inject`), so it holds on every backend and for
+/// every spelling that reaches the pipe. A pipe a host process made (Hermit's
+/// own stdin) is never a scheduler-managed end, so a reopen of it never
 /// matches: a host writer is outside the scheduler and must not be polled as if
 /// it were a guest
 /// (<https://github.com/rrnewton/hermit/pull/3534#issuecomment-5962369261>).
 fn reopens_scheduler_managed_pipe(
-    backend: &reverie::BackendCapabilities,
-    pid: i32,
     fd: RawFd,
-    managed_pipe_fds: &[RawFd],
+    opened: &libc::stat,
+    managed: &[(RawFd, (u64, u64))],
 ) -> bool {
-    // Under KVM `/proc/<pid>` is an unrelated host task, if any, and its
-    // links say nothing about this guest's pipes.
-    if !crate::procfs_inode::tool_can_name_guest_descriptors(backend) {
-        return false;
-    }
-    let link = |fd: RawFd| std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok();
-    let Some(opened) = link(fd) else {
-        return false;
-    };
-    if !opened
-        .to_str()
-        .is_some_and(|name| name.starts_with("pipe:["))
-    {
-        return false;
-    }
-    managed_pipe_fds
-        .iter()
-        .any(|&held| held != fd && link(held).as_ref() == Some(&opened))
+    opened.st_mode & libc::S_IFMT == libc::S_IFIFO
+        && managed
+            .iter()
+            .any(|&(held, pipe)| held != fd && pipe == (opened.st_dev, opened.st_ino))
 }
 
 /// The path the kernel resolved an open descriptor to, read from the guest's
@@ -5352,6 +5347,100 @@ impl<T: RecordOrReplay> Detcore<T> {
         Ok(())
     }
 
+    /// [`reopens_scheduler_managed_pipe`] for the new descriptor `fd`, whose host
+    /// `fstat` is `opened`, against `managed`, this process's scheduler-managed
+    /// pipe ends (`ThreadState::scheduler_managed_pipes`). Every end that
+    /// `Self::add_fd_with_stat` registered has its identity, with metadata
+    /// virtualization on or off. An end without one is left out, never asked
+    /// for it through the guest, so the new descriptor keeps its Regular
+    /// handling rather than being polled on a guess, and what it compares is
+    /// Detcore's own record, listed before the check's first injection, which
+    /// no guest signal handler that runs during one can change.
+    fn reopens_a_managed_pipe(
+        fd: RawFd,
+        opened: &libc::stat,
+        managed: Vec<(RawFd, Option<(u64, u64)>)>,
+    ) -> bool {
+        let identified: Vec<_> = managed
+            .into_iter()
+            .filter_map(|(held, identity)| identity.map(|pipe| (held, pipe)))
+            .collect();
+        reopens_scheduler_managed_pipe(fd, opened, &identified)
+    }
+
+    /// The type and the registration of `fd`, a new descriptor the guest's
+    /// open returned with `flags`, whose name gave it `fd_type`, as
+    /// `handle_openat` decides them. Returns the type, which the caller's
+    /// later steps follow, and the host `fstat` recorded for `fd`, which is
+    /// taken only when metadata is virtualized.
+    async fn add_opened_fd<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+        flags: OFlag,
+        fd_type: FdType,
+    ) -> Result<(FdType, Option<libc::stat>), Errno> {
+        // A guest-created pipe reopened by path (`/dev/stdin`,
+        // `/proc/self/fd/N`, bash's `< <(cmd)` as `/dev/fd/63`) is a NEW open
+        // file description, so it carries neither the Pipe type nor the
+        // physical O_NONBLOCK that `handle_pipe2` gave the original. Left as a
+        // physically blocking Regular fd, a read that waits for a writer blocks
+        // in the kernel while holding the scheduler turn, and the writer never
+        // runs (https://github.com/rrnewton/hermit/issues/1850). Give it the
+        // same treatment as `handle_pipe2`: Pipe type plus a Detcore-internal
+        // physical O_NONBLOCK, which F_GETFL hides from the guest. Only a pipe
+        // this process already holds as scheduler-managed qualifies, as the
+        // kernel's `fstat` identifies it (`reopens_scheduler_managed_pipe`); a
+        // host pipe or a named FIFO keeps `deterministic_read`'s Regular
+        // handling. Gated like the forced O_NONBLOCK in F_SETFL: Replayer's
+        // descriptor is an eventfd placeholder, so record and replay would not
+        // classify alike.
+        let managed = if fd_type == FdType::Regular
+            && self.cfg.use_nonblocking_sockets()
+            && !self.cfg.recordreplay_modes
+            && !flags.contains(OFlag::O_PATH)
+        {
+            guest.thread_state().scheduler_managed_pipes()
+        } else {
+            Vec::new()
+        };
+        // The new descriptor's host `fstat`, taken only where the check needs
+        // it. A failure leaves the check unmade.
+        let opened = if managed.is_empty() {
+            None
+        } else {
+            self.inject_fstat(guest, fd).await.ok()
+        };
+        let fd_type = if let Some(opened) = &opened
+            && Self::reopens_a_managed_pipe(fd, opened, managed)
+            && (flags.contains(OFlag::O_NONBLOCK)
+                || self.inject_physical_nonblocking(guest, fd).await.is_ok())
+        {
+            FdType::Pipe
+        } else {
+            fd_type
+        };
+        // The identity recorded is a fresh `fstat`, taken after every injection
+        // above, not the `opened` stat the check used: on SaBRe and in-guest
+        // LiteInst a guest signal handler can run during an injection and
+        // replace `fd`, and the stat Detcore records must be the descriptor's
+        // after the last of them, as before this check existed.
+        let host_stat = self.add_fd_with_stat(guest, fd, flags, fd_type).await?;
+        Ok((fd_type, host_stat))
+    }
+
+    /// The step `handle_openat` takes last for a descriptor of `fd_type` that
+    /// `Self::add_opened_fd` registered: the Pipe a reopen became is
+    /// nonblocking in Detcore's model as well as in the kernel, as
+    /// `handle_pipe2` leaves its ends, so a read that would wait nonblockizes
+    /// and retries (`IOAction::NonblockizeRetry`) rather than blocking in the
+    /// kernel while it holds the turn.
+    fn complete_opened_fd<G: Guest<Self>>(&self, guest: &G, fd: RawFd, fd_type: FdType) {
+        if fd_type == FdType::Pipe {
+            self.maybe_set_nonblocking_fd(guest, fd);
+        }
+    }
+
     /// A blocking `openat` of the FIFO `fifo` (found by the tracer at `path`),
     /// which a guest made in this run (`crate::fifo_peer::is_guest_made`), for
     /// reading or for writing. On Linux it waits in the kernel until the other
@@ -6337,10 +6426,62 @@ impl<T: RecordOrReplay> Detcore<T> {
         } else {
             None
         };
+        // With metadata virtualization off a pipe records no stat, but a reopen
+        // check still identifies it (`ThreadState::scheduler_managed_pipes`):
+        // keep its host device and inode from one `fstat` here, the last
+        // injection before the registration, so the check asks no held end.
+        // Without them the pipe is not registered, and the call fails with the
+        // `fstat`'s error, as a failed stat fails it with metadata on. An
+        // EBADF says `fd` was gone at that `fstat` (a guest signal handler on
+        // SaBRe or in-guest LiteInst closed it), so nothing is closed, which
+        // could reach only a number reused since; after any other error `fd`
+        // is closed as `Self::close_if_unregistered` allows.
+        let pipe_identity = if host_stat.is_none() && ty == FdType::Pipe {
+            match self.inject_fstat(guest, fd).await {
+                Ok(stat) => Some((stat.st_dev, stat.st_ino)),
+                Err(errno) => {
+                    if errno != Errno::EBADF {
+                        self.close_if_unregistered(guest, fd).await;
+                    }
+                    return Err(errno);
+                }
+            }
+        } else {
+            None
+        };
         guest
             .thread_state()
             .add_fd(fd, flags, ty, host_stat.map(Into::into))?;
+        if let Some(identity) = pipe_identity {
+            guest
+                .thread_state()
+                .with_detfd(fd, |detfd| detfd.set_pipe_identity(identity))?;
+        }
         Ok(host_stat)
+    }
+
+    /// Closes `fd`, a descriptor a guest call made that Detcore has not
+    /// registered, when the call fails after all, so its error leaves no
+    /// descriptor Detcore does not track. A number Detcore's table holds is
+    /// left as it is: a guest signal handler on SaBRe or in-guest LiteInst
+    /// that ran during an injection can have closed `fd` and opened another
+    /// file in its number, which a close would take from it. The table is
+    /// asked through `ThreadState::tracked_open_file_id`, which never
+    /// discovers a descriptor, as `ThreadState::with_detfd` does where the
+    /// tool shares the guest's descriptor table. Only an injection changes the
+    /// table between that check and the close, but no check spans the close's
+    /// own injection (follow-up bead dh-2p9bw0). Not retried on EINTR: Linux
+    /// releases the descriptor even then.
+    async fn close_if_unregistered<G: Guest<Self>>(&self, guest: &mut G, fd: RawFd) {
+        if guest.thread_state().tracked_open_file_id(fd).is_some() {
+            return;
+        }
+        if let Err(errno) = guest.inject(syscalls::Close::new().with_fd(fd)).await {
+            warn!(
+                "[detcore] could not close fd {} after its call failed: {}",
+                fd, errno
+            );
+        }
     }
 
     /// Under replay, makes descriptor `fd`, which an `SCM_RIGHTS` receive
@@ -8316,40 +8457,11 @@ impl<T: RecordOrReplay> Detcore<T> {
                         FdType::Regular
                     }
                 });
-                // A guest-created pipe reopened by path (`/dev/stdin`,
-                // `/proc/self/fd/N`, bash's `< <(cmd)` as `/dev/fd/63`) is a NEW open
-                // file description, so it carries neither the Pipe type nor the
-                // physical O_NONBLOCK that `handle_pipe2` gave the original. Left as a
-                // physically blocking Regular fd, a read that waits for a writer blocks
-                // in the kernel while holding the scheduler turn, and the writer never
-                // runs (https://github.com/rrnewton/hermit/issues/1850). Give it the
-                // same treatment as `handle_pipe2`: Pipe type plus a Detcore-internal
-                // physical O_NONBLOCK, which F_GETFL hides from the guest. Only a pipe
-                // this process already holds as scheduler-managed qualifies; a host
-                // pipe or a named FIFO keeps `deterministic_read`'s Regular handling.
-                // Gated like the forced O_NONBLOCK in F_SETFL: Replayer's descriptor
-                // is an eventfd placeholder, so record and replay would not classify
-                // alike.
-                let fd_type = if fd_type == FdType::Regular
-                    && self.cfg.use_nonblocking_sockets()
-                    && !self.cfg.recordreplay_modes
-                    && !call.flags().contains(OFlag::O_PATH)
-                    && reopens_scheduler_managed_pipe(
-                        &self.cfg.backend,
-                        guest.pid().as_raw(),
-                        fd,
-                        &guest.thread_state().scheduler_managed_pipe_fds(),
-                    )
-                    && (call.flags().contains(OFlag::O_NONBLOCK)
-                        || self.inject_physical_nonblocking(guest, fd).await.is_ok())
-                {
-                    FdType::Pipe
-                } else {
-                    fd_type
-                };
-                let host_stat = self
-                    .add_fd_with_stat(guest, fd, call.flags(), fd_type)
-                    .await?;
+                // A guest-created pipe reopened by path gets the treatment
+                // `handle_pipe2` gave the original (`Self::add_opened_fd`),
+                // and every step below follows the type decided there.
+                let (fd_type, host_stat) =
+                    self.add_opened_fd(guest, fd, call.flags(), fd_type).await?;
                 // A file in the property area the snapshot does not hold,
                 // which this open reached live: one made after the snapshot.
                 let live_read = match property_unknown.take() {
@@ -8415,17 +8527,47 @@ impl<T: RecordOrReplay> Detcore<T> {
                 // the recorded device, not by its placeholder's. If that
                 // `fstat` fails, the open fails with its error: a descriptor
                 // Detcore could not classify must not read the host.
+                // A pseudoterminal end is named by its device number the
+                // same way (dh-s0wj1y): left `Regular`, its blocking read
+                // would take the deterministic fill-the-buffer loop and
+                // wait in the kernel holding the scheduler turn. Typed
+                // `Pty` it takes the streaming route a pipe takes.
                 let fd_type = if fd_type == FdType::Regular && !call.flags().contains(OFlag::O_PATH)
                 {
-                    match self
-                        .opened_random_device(guest, fd, host_stat.as_ref())
-                        .await
-                    {
-                        Ok(true) => {
+                    match self.opened_device_kind(guest, fd, host_stat.as_ref()).await {
+                        Ok(FdType::Rng) => {
                             guest.thread_state().classify_random_device(fd)?;
                             FdType::Rng
                         }
-                        Ok(false) => fd_type,
+                        Ok(FdType::Pty) => {
+                            guest
+                                .thread_state()
+                                .with_detfd(fd, |detfd| detfd.set_type(FdType::Pty))?;
+                            // Made physically nonblocking under the same
+                            // gate as a pipe's ends. No guest-held mark:
+                            // an opened master's fstat reports 5:2, so
+                            // no device-number pairing with its slave
+                            // exists to key one on soundly (a real index
+                            // pairing needs TIOCGPTN plus a devpts-
+                            // instance key); a pty pair therefore polls
+                            // as an external-but-physically-nonblocking
+                            // stream, which still yields the turn.
+                            if self.cfg.use_nonblocking_sockets()
+                                && !self.cfg.recordreplay_modes
+                                && !call.flags().contains(OFlag::O_NONBLOCK)
+                            {
+                                match self.inject_physical_nonblocking(guest, fd).await {
+                                    Ok(()) => self.maybe_set_nonblocking_fd(guest, fd),
+                                    Err(errno) => tracing::warn!(
+                                        "[detcore] pty fd {fd}: making it physically \
+                                         nonblocking failed ({errno}); its blocking \
+                                         transfers run outside the turn instead"
+                                    ),
+                                }
+                            }
+                            FdType::Pty
+                        }
+                        Ok(_) => fd_type,
                         // Under record and replay, a buffer the guest's
                         // address space could not provide was never
                         // recorded; continuing would consume a different
@@ -8725,9 +8867,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     )
                     .await;
                 }
-                if fd_type == FdType::Pipe {
-                    self.maybe_set_nonblocking_fd(guest, fd);
-                }
+                self.complete_opened_fd(guest, fd, fd_type);
                 // Classify the spelling the guest used FIRST. Several kinds are
                 // defined by that spelling and MUST keep it: `/proc/self/...`,
                 // `/proc/thread-self/...` and the mountinfo aliases all resolve
@@ -10485,23 +10625,44 @@ impl<T: RecordOrReplay> Detcore<T> {
         ))
     }
 
-    /// Whether the descriptor `fd` an open just returned is one of Linux's
-    /// random devices (`crate::fd::is_random_device`), by the host `fstat`
-    /// the open already took (`stat`, when metadata is virtualized) or by one
-    /// `fstat` through the recording ([`Self::recorded_fstat`]). Under record
-    /// and replay the latter is always used: replay's descriptor is a
-    /// placeholder, so only the recorded result names the device.
+    /// The device kind an open of `fd` reached, when it is a specific
+    /// device Detcore models rather than forwards as a file: a random
+    /// device or one end of a pseudoterminal pair. The classification
+    /// takes the host `fstat` the open already took (`stat`, when
+    /// metadata is virtualized) or one `fstat` through the recording
+    /// ([`Self::recorded_fstat`]): under record and replay the latter
+    /// is always used, so replay classifies by the recorded device,
+    /// not by its placeholder's. One `fstat` answers for every kind.
+    async fn opened_device_kind<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        fd: RawFd,
+        stat: Option<&libc::stat>,
+    ) -> Result<FdType, StatFailure> {
+        let stat = match stat {
+            Some(stat) if !self.cfg.recordreplay_modes => *stat,
+            _ => self.recorded_fstat(guest, fd).await?,
+        };
+        Ok(if crate::fd::is_random_device(stat.st_mode, stat.st_rdev) {
+            FdType::Rng
+        } else if crate::fd::is_pty_device(stat.st_mode, stat.st_rdev) {
+            FdType::Pty
+        } else {
+            FdType::Regular
+        })
+    }
+
+    /// Whether the descriptor `fd` an open just returned is one of
+    /// Linux's random devices: [`Self::opened_device_kind`] narrowed
+    /// to that one answer, kept for its classification tests.
+    #[cfg(test)]
     async fn opened_random_device<G: Guest<Self>>(
         &self,
         guest: &mut G,
         fd: RawFd,
         stat: Option<&libc::stat>,
     ) -> Result<bool, StatFailure> {
-        let stat = match stat {
-            Some(stat) if !self.cfg.recordreplay_modes => *stat,
-            _ => self.recorded_fstat(guest, fd).await?,
-        };
-        Ok(crate::fd::is_random_device(stat.st_mode, stat.st_rdev))
+        Ok(self.opened_device_kind(guest, fd, stat).await? == FdType::Rng)
     }
 
     /// [`Self::recorded_fstat`] of a descriptor an `SCM_RIGHTS` receive
@@ -12423,7 +12584,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                     })
                     .map(|n| n as i64)
             }
-            FdType::Regular | FdType::Pipe if descriptor.inherited_external_read().is_some() => {
+            FdType::Regular | FdType::Pipe | FdType::Pty
+                if descriptor.inherited_external_read().is_some() =>
+            {
                 // An authenticated controller input or terminal can block
                 // after this Device grant.
                 // Announce one external kernel read even when our cached flags
@@ -12487,7 +12650,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 Ok(self.record_or_replay(guest, call).await?)
             }
 
-            FdType::Socket | FdType::Pipe => {
+            FdType::Socket | FdType::Pipe | FdType::Pty => {
                 trace!(
                     "Possibly blocking read call on {:?} fd {}",
                     fd_type,
@@ -13566,8 +13729,18 @@ impl<T: RecordOrReplay> Detcore<T> {
         let res = if physically_nonblocking && fd_type == FdType::Pipe && !logically_nonblocking {
             self.execute_blocking_pipe_write(guest, call, open_file_id)
                 .await
+        } else if fd_type == FdType::Pty {
+            // As scalar read: the nonblockable route itself resolves a
+            // physically blocking pty end (record/replay, a discovered
+            // end, a failed open-time conversion) to the outside-turn
+            // blocking path, so no pty write waits in the kernel
+            // holding the turn or takes the fill loop below.
+            self.execute_nonblockable_fd_syscall(guest, call).await
         } else if physically_nonblocking
-            && matches!(fd_type, FdType::Socket | FdType::Pipe | FdType::Eventfd)
+            && matches!(
+                fd_type,
+                FdType::Socket | FdType::Pipe | FdType::Eventfd | FdType::Pty
+            )
         {
             self.execute_nonblockable_fd_syscall(guest, call).await
         } else if guest.config().deterministic_io {
@@ -13788,8 +13961,14 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             self.execute_blocking_pipe_writev(guest, call, open_file_id)
                 .await
+        } else if fd_type == FdType::Pty {
+            // As scalar write: never a direct in-turn kernel wait.
+            self.execute_nonblockable_fd_syscall(guest, call).await
         } else if physically_nonblocking
-            && matches!(fd_type, FdType::Socket | FdType::Pipe | FdType::Eventfd)
+            && matches!(
+                fd_type,
+                FdType::Socket | FdType::Pipe | FdType::Eventfd | FdType::Pty
+            )
         {
             self.execute_nonblockable_fd_syscall(guest, call).await
         } else {
@@ -14222,7 +14401,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             let result = self.execute_nonblockable_fd_syscall(guest, call).await;
             crate::syscalls::timerfd::finish_readv(guest, call.fd(), call.iov(), call.len(), result)
         } else if physically_nonblocking
-            && matches!(fd_type, FdType::Socket | FdType::Pipe | FdType::Eventfd)
+            && matches!(
+                fd_type,
+                FdType::Socket | FdType::Pipe | FdType::Eventfd | FdType::Pty
+            )
         {
             self.execute_nonblockable_fd_syscall(guest, call).await
         } else if fd_type == FdType::Signalfd
@@ -14245,6 +14427,9 @@ impl<T: RecordOrReplay> Detcore<T> {
             // (https://github.com/rrnewton/hermit/issues/4768), and it reads
             // on into its later iovecs as Linux's does.
             self.readv_inotify(guest, call).await
+        } else if fd_type == FdType::Pty {
+            // As scalar read: never a direct in-turn kernel wait.
+            self.execute_nonblockable_fd_syscall(guest, call).await
         } else {
             self.record_or_replay_preserving_tool_errors(guest, call)
                 .await
@@ -14424,7 +14609,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             .unwrap_or(false);
         if offset == -1
             && ((inotify && call.flags() & !libc::RWF_HIPRI == 0)
-                || (call.flags() == 0 && self.waits_in_turns(guest, call.fd())))
+                || (call.flags() == 0 && self.awaits_in_turns(guest, call.fd())))
         {
             let readv = syscalls::Readv::new()
                 .with_fd(call.fd())
@@ -14500,6 +14685,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                 result,
             )
             .await
+        } else if detfd.ty() == FdType::Pty {
+            // A flagged current-offset form the delegation above did
+            // not take: run the original call, flags intact, through
+            // the nonblockable route, which resolves a physically
+            // blocking end outside the turn; positioned forms get
+            // ESPIPE from that attempt without waiting.
+            self.execute_nonblockable_fd_syscall(guest, call).await
         } else {
             self.record_or_replay_preserving_tool_errors(guest, call)
                 .await
@@ -14570,6 +14762,21 @@ impl<T: RecordOrReplay> Detcore<T> {
         result
     }
 
+    /// Whether a blocking transfer on `fd` must be run as its `readv`
+    /// or `writev` form rather than as one direct kernel attempt: it
+    /// waits in Detcore's turns ([`Self::waits_in_turns`]), or it is a
+    /// pty end, whose handlers route every state — physically
+    /// nonblocking or not — through the nonblockable path, so the
+    /// current-offset `preadv2`/`pwritev2` forms delegate to them
+    /// instead of waiting in the kernel holding the turn.
+    fn awaits_in_turns<G: Guest<Self>>(&self, guest: &G, fd: RawFd) -> bool {
+        self.waits_in_turns(guest, fd)
+            || guest
+                .thread_state()
+                .with_detfd(fd, |detfd| detfd.ty() == FdType::Pty)
+                .unwrap_or(false)
+    }
+
     /// Whether a blocking transfer on `fd` waits in Detcore's turns, or may
     /// once the `readv` and `writev` handlers look at it: an internal pipe,
     /// socket or eventfd Detcore made physically nonblocking, whose `readv`
@@ -14583,7 +14790,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             .thread_state()
             .with_detfd(fd, |detfd| {
                 (detfd.physically_nonblocking()
-                    && matches!(detfd.ty(), FdType::Socket | FdType::Pipe | FdType::Eventfd))
+                    && matches!(
+                        detfd.ty(),
+                        FdType::Socket | FdType::Pipe | FdType::Eventfd | FdType::Pty
+                    ))
                     || (detfd.fifo_awaiting_guest_peer() && !detfd.is_nonblocking())
                     || (detfd.ty() == FdType::Timerfd && crate::syscalls::timerfd::enabled(guest))
             })
@@ -14622,7 +14832,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // (https://github.com/rrnewton/hermit/issues/4822).
         if vectored_offset(call.pos_l(), call.pos_h()) == -1
             && call.flags() == 0
-            && self.waits_in_turns(guest, call.fd())
+            && self.awaits_in_turns(guest, call.fd())
         {
             let writev = syscalls::Writev::new()
                 .with_fd(call.fd())
@@ -14631,8 +14841,12 @@ impl<T: RecordOrReplay> Detcore<T> {
             return self.handle_writev(guest, writev).await;
         }
 
-        let (resource, raw_ino) = guest.thread_state().with_detfd(call.fd(), |detfd| {
-            (detfd.resource(), detfd.stat().map(|stat| stat.raw_inode()))
+        let (resource, raw_ino, fd_type) = guest.thread_state().with_detfd(call.fd(), |detfd| {
+            (
+                detfd.resource(),
+                detfd.stat().map(|stat| stat.raw_inode()),
+                detfd.ty(),
+            )
         })?;
         // The fd's cached `DetStat` carries the HOST inode (`DetStat` is built
         // straight from `fstat`/`statx`), so it must be determinized before it
@@ -14653,9 +14867,15 @@ impl<T: RecordOrReplay> Detcore<T> {
             resource_request(guest, request).await;
         }
 
-        let result = self
-            .record_or_replay_preserving_tool_errors(guest, call)
-            .await;
+        // As preadv2: a flagged current-offset pty write runs its
+        // original call through the nonblockable route, never a
+        // direct in-turn kernel wait.
+        let result = if fd_type == FdType::Pty {
+            self.execute_nonblockable_fd_syscall(guest, call).await
+        } else {
+            self.record_or_replay_preserving_tool_errors(guest, call)
+                .await
+        };
 
         if guest.config().virtualize_metadata && matches!(&result, Ok(written) if *written > 0) {
             let inode = raw_ino.expect("virtualized metadata requires stat data for tracked fds");
@@ -15719,6 +15939,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 FdType::Socket if internal_socket => {
                     !self.cfg.recordreplay_modes || physically_nonblocking
                 }
+                // A pty end Detcore made physically nonblocking at its
+                // open stays so, as a pipe does: clearing it would let a
+                // blocking transfer wait in the kernel holding the turn.
+                FdType::Pty => !self.cfg.recordreplay_modes || physically_nonblocking,
                 FdType::Socket | FdType::Eventfd | FdType::Inotify => !self.cfg.recordreplay_modes,
                 _ => false,
             }
@@ -19384,10 +19608,47 @@ impl<T: RecordOrReplay> Detcore<T> {
                     unrecoverable_shutdown(guest, detcore_model::HERMIT_POLICY_REFUSAL_EXIT).await;
                 }
             }
-            self.add_fd(guest, fds[0], call.flags(), FdType::Pipe)
-                .await?;
-            self.add_fd(guest, fds[1], call.flags(), FdType::Pipe)
-                .await?;
+            // A registration that fails releases its own end (`Self::add_fd`).
+            // The other end goes too: the write end, which nothing registered,
+            // as `Self::close_if_unregistered` allows, or the read end, dropped
+            // from the table and closed only while the table still holds the
+            // description this call registered for it
+            // (`ThreadState::tracked_open_file_id`, which never discovers).
+            // Then the run is refused, as for a pipe that cannot be pinned
+            // above: `pipe2` has written `pipefd`, so failing it with an errno
+            // would show a result Linux never gives (it allocates before it
+            // writes the descriptors), and the buffer cannot be put back
+            // without the pre-call read this handler must never make.
+            let flags = call.flags();
+            let failure = match self.add_fd(guest, fds[0], flags, FdType::Pipe).await {
+                Err(errno) => {
+                    self.close_if_unregistered(guest, fds[1]).await;
+                    Some(errno)
+                }
+                Ok(()) => {
+                    let read_end = guest.thread_state().tracked_open_file_id(fds[0]);
+                    match self.add_fd(guest, fds[1], flags, FdType::Pipe).await {
+                        Ok(()) => None,
+                        Err(errno) => {
+                            if read_end.is_some()
+                                && guest.thread_state().tracked_open_file_id(fds[0]) == read_end
+                            {
+                                guest.thread_state().remove_fd(fds[0]);
+                                let _ = guest.inject(syscalls::Close::new().with_fd(fds[0])).await;
+                            }
+                            Some(errno)
+                        }
+                    }
+                }
+            };
+            if let Some(errno) = failure {
+                error!(
+                    "[detcore] cannot register the new pipe's ends (fds {:?}): {}. \
+                     Determinism is unavailable for this run.",
+                    fds, errno
+                );
+                unrecoverable_shutdown(guest, detcore_model::HERMIT_POLICY_REFUSAL_EXIT).await;
+            }
             // The guest holds both ends (`DetFd::is_guest_held`).
             for fd in fds {
                 guest
@@ -23444,22 +23705,18 @@ mod guest_proc_visibility_tests {
 
     use reverie::BackendCapabilities;
 
-    use super::reopens_scheduler_managed_pipe;
     use super::resolved_open_path;
 
-    /// The open-path helpers read `/proc/<pid>/fd/<fd>` wherever guest
+    /// The open-path helper reads `/proc/<pid>/fd/<fd>` wherever guest
     /// threads are host tasks: ptrace (whose facts a DBT run without its
     /// configuration keeps), in-guest LiteInst, DBT and SaBRe.
-    /// With this process's own pipe and file, those read the links. KVM, whose
-    /// guest is not a host task, never consults them and gives the helpers'
-    /// "unknown" answers.
+    /// With this process's own file, it reads the link. KVM, whose guest is
+    /// not a host task, never consults it and gives the helper's "unknown"
+    /// answer.
     #[tokio::test]
     async fn host_proc_links_are_read_except_under_kvm() {
         let pid = std::process::id() as i32;
-        let (reader, _writer) = nix::unistd::pipe().unwrap();
-        let alias = nix::unistd::dup(&reader).unwrap();
         let file = std::fs::File::open("/proc/self/exe").unwrap();
-        let (pipe_fd, alias_fd) = (reader.as_raw_fd(), alias.as_raw_fd());
         let file_fd = file.as_raw_fd();
 
         for backend in [
@@ -23469,21 +23726,11 @@ mod guest_proc_visibility_tests {
             BackendCapabilities::SABRE,
         ] {
             assert!(
-                reopens_scheduler_managed_pipe(&backend, pid, alias_fd, &[pipe_fd]),
-                "{backend:?}"
-            );
-            assert!(
                 resolved_open_path(&backend, pid, file_fd).is_some(),
                 "{backend:?}"
             );
         }
         let kvm = BackendCapabilities::KVM;
-        assert!(!reopens_scheduler_managed_pipe(
-            &kvm,
-            pid,
-            alias_fd,
-            &[pipe_fd]
-        ));
         assert_eq!(resolved_open_path(&kvm, pid, file_fd), None);
 
         // Runtime ownership is exact: ordinary high application descriptors
@@ -23528,6 +23775,89 @@ mod guest_proc_visibility_tests {
             Some("/proc/self")
         ));
         super::inject_fstat_scratch::raw_directory_projection().await;
+    }
+}
+
+#[cfg(test)]
+mod reopened_pipe_identity_tests {
+    use std::os::fd::AsRawFd;
+    use std::os::fd::RawFd;
+
+    use super::reopens_scheduler_managed_pipe;
+
+    fn fstat(fd: RawFd) -> libc::stat {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `stat` is writable and `fd` is a live descriptor of this test.
+        assert_eq!(unsafe { libc::fstat(fd, stat.as_mut_ptr()) }, 0);
+        // SAFETY: fstat succeeded, so it initialized `stat`.
+        unsafe { stat.assume_init() }
+    }
+
+    fn identity(fd: RawFd) -> (u64, u64) {
+        let stat = fstat(fd);
+        (stat.st_dev, stat.st_ino)
+    }
+
+    /// A pipe reopened through a descriptor link is a new open file
+    /// description of the same pipe: the kernel's `fstat` gives it the pipe's
+    /// device and inode, so it matches either managed end.
+    #[test]
+    fn a_descriptor_link_reopen_names_the_managed_pipe() {
+        let (reader, writer) = nix::unistd::pipe().unwrap();
+        let (read_end, write_end) = (reader.as_raw_fd(), writer.as_raw_fd());
+        let reopened = std::fs::File::open(format!("/proc/self/fd/{read_end}")).unwrap();
+        let fd = reopened.as_raw_fd();
+        let opened = fstat(fd);
+        let managed = [
+            (read_end, identity(read_end)),
+            (write_end, identity(write_end)),
+        ];
+        assert!(reopens_scheduler_managed_pipe(fd, &opened, &managed));
+        assert!(reopens_scheduler_managed_pipe(fd, &opened, &managed[..1]));
+        assert!(reopens_scheduler_managed_pipe(fd, &opened, &managed[1..]));
+    }
+
+    /// Another pipe, a regular file, another file type at the pipe's device
+    /// and inode, and the managed end itself never match, nor does anything
+    /// when no pipe is managed.
+    #[test]
+    fn other_objects_do_not_name_the_managed_pipe() {
+        let (reader, writer) = nix::unistd::pipe().unwrap();
+        let (other_reader, _other_writer) = nix::unistd::pipe().unwrap();
+        let file = std::fs::File::open("/proc/self/exe").unwrap();
+        let (read_end, write_end) = (reader.as_raw_fd(), writer.as_raw_fd());
+        let managed = [
+            (read_end, identity(read_end)),
+            (write_end, identity(write_end)),
+        ];
+        let other = other_reader.as_raw_fd();
+        assert!(!reopens_scheduler_managed_pipe(
+            other,
+            &fstat(other),
+            &managed
+        ));
+        assert!(!reopens_scheduler_managed_pipe(
+            file.as_raw_fd(),
+            &fstat(file.as_raw_fd()),
+            &managed
+        ));
+        let mut not_a_pipe = fstat(read_end);
+        not_a_pipe.st_mode = (not_a_pipe.st_mode & !libc::S_IFMT) | libc::S_IFREG;
+        assert!(!reopens_scheduler_managed_pipe(
+            file.as_raw_fd(),
+            &not_a_pipe,
+            &managed
+        ));
+        assert!(!reopens_scheduler_managed_pipe(
+            read_end,
+            &fstat(read_end),
+            &managed[..1]
+        ));
+        assert!(!reopens_scheduler_managed_pipe(
+            other,
+            &fstat(read_end),
+            &[]
+        ));
     }
 }
 
@@ -25646,6 +25976,7 @@ fn exit_report_missing_reason(fd: RawFd, missing: DetTid, valve: std::time::Dura
 
 #[cfg(test)]
 mod inject_fstat_scratch {
+    use std::os::fd::AsRawFd;
     use std::os::fd::IntoRawFd;
     use std::os::fd::RawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -25756,6 +26087,20 @@ mod inject_fstat_scratch {
         }
     }
 
+    /// What a scripted guest signal handler does just before the first
+    /// injected `fstat` of a descriptor (`ScriptedGuest::before_fstat`).
+    enum BeforeFstat {
+        /// Closes each of these descriptors.
+        Close(Vec<RawFd>),
+        /// Duplicates the first descriptor onto the second.
+        Dup2(RawFd, RawFd),
+        /// Duplicates this descriptor onto the `fstat`'s own and registers it
+        /// there as a guest's open would be (`ScriptedGuest::reopened_id`):
+        /// a handler that closed the descriptor and opened a file of its own
+        /// in its number.
+        Reopen(RawFd),
+    }
+
     struct ScriptedGuest {
         config: Config,
         thread: ThreadState<()>,
@@ -25798,6 +26143,12 @@ mod inject_fstat_scratch {
         /// Scripted errors of injected fstats, in order, before any real
         /// fstat.
         fstat_errors: std::collections::VecDeque<Errno>,
+        /// How many injected fstats run for real before the scripted errors
+        /// apply, so that a later fstat can fail where an earlier succeeds.
+        fstat_errors_after: usize,
+        /// The open file description a `BeforeFstat::Reopen` handler
+        /// registered in the descriptor's number.
+        reopened_id: Option<crate::types::OpenFileId>,
         /// The effective set an injected capget reports (the permitted set is
         /// every capability).
         capget_effective: u64,
@@ -25831,6 +26182,16 @@ mod inject_fstat_scratch {
         /// The descriptor of every injected `fcntl(F_SETPIPE_SZ)`, a
         /// scripted failure included.
         pipe_pin_attempts: Vec<RawFd>,
+        /// Before the first injected `fcntl` of the first descriptor, the
+        /// second is duplicated onto it, as a guest signal handler that runs
+        /// during an injection (SaBRe, in-guest LiteInst) can replace a
+        /// descriptor; the `fcntl` then runs as it would have.
+        replace_before_fcntl: Option<(RawFd, RawFd)>,
+        /// Before the first injected `fstat` of the descriptor, the action
+        /// runs, as a guest signal handler that runs during an injection
+        /// (SaBRe, in-guest LiteInst) can act; the `fstat` then runs as it
+        /// would have.
+        before_fstat: Option<(RawFd, BeforeFstat)>,
         /// Whether an injected syscall that nothing here scripts runs in this
         /// process, on the test's own descriptors, as the probes of a
         /// received descriptor (`fcntl`, `fstatfs`, ...) do; otherwise it is
@@ -25902,6 +26263,8 @@ mod inject_fstat_scratch {
                 close_errors: Default::default(),
                 close_attempts: Vec::new(),
                 fstat_errors: Default::default(),
+                fstat_errors_after: 0,
+                reopened_id: None,
                 capget_effective: (1 << 41) - 1,
                 scratch_page: None,
                 commit_partial: false,
@@ -25916,6 +26279,8 @@ mod inject_fstat_scratch {
                 fcntl_ebadf: false,
                 pipe_pin_errors: Default::default(),
                 pipe_pin_attempts: Vec::new(),
+                replace_before_fcntl: None,
+                before_fstat: None,
                 unscripted_real: false,
                 counts_memory_reads: false,
                 binder_read_fault: None,
@@ -26181,6 +26546,44 @@ mod inject_fstat_scratch {
                     return Err(errno);
                 }
             }
+            if let Syscall::Fcntl(call) = Syscall::from_raw(number, args)
+                && let Some((target, replacement)) = self.replace_before_fcntl
+                && call.fd() == target
+            {
+                self.replace_before_fcntl = None;
+                // SAFETY: both are the test's own descriptors.
+                assert_eq!(unsafe { libc::dup2(replacement, target) }, target);
+            }
+            if let Syscall::Fstat(call) = Syscall::from_raw(number, args)
+                && self
+                    .before_fstat
+                    .as_ref()
+                    .is_some_and(|(target, _)| *target == call.fd())
+            {
+                match self.before_fstat.take().map(|(_, action)| action) {
+                    Some(BeforeFstat::Close(fds)) => {
+                        for fd in fds {
+                            // SAFETY: the test's own descriptors.
+                            assert_eq!(unsafe { libc::close(fd) }, 0);
+                        }
+                    }
+                    Some(BeforeFstat::Dup2(from, onto)) => {
+                        // SAFETY: both are the test's own descriptors.
+                        assert_eq!(unsafe { libc::dup2(from, onto) }, onto);
+                    }
+                    Some(BeforeFstat::Reopen(file)) => {
+                        let fd = call.fd();
+                        // SAFETY: both are the test's own descriptors.
+                        assert_eq!(unsafe { libc::dup2(file, fd) }, fd);
+                        self.thread
+                            .add_fd(fd, OFlag::O_RDWR, FdType::Regular, None)
+                            .unwrap();
+                        let id = self.thread.with_detfd(fd, |detfd| detfd.open_file_id());
+                        self.reopened_id = id.ok();
+                    }
+                    None => {}
+                }
+            }
             // SAFETY: each arm runs the syscall Detcore asked for against this
             // process, on addresses Detcore obtained from this guest.
             let raw = match Syscall::from_raw(number, args) {
@@ -26261,7 +26664,9 @@ mod inject_fstat_scratch {
                     self.fstat_buffers.push(buffer);
                     self.fstat_guard_live
                         .push(self.guard_live.load(Ordering::SeqCst));
-                    if let Some(errno) = self.fstat_errors.pop_front() {
+                    if self.fstat_errors_after > 0 {
+                        self.fstat_errors_after -= 1;
+                    } else if let Some(errno) = self.fstat_errors.pop_front() {
                         return Err(errno);
                     }
                     i64::from(unsafe { libc::fstat(call.fd(), buffer as *mut libc::stat) })
@@ -29526,6 +29931,525 @@ mod inject_fstat_scratch {
         let (fds, guest) = refused_pipe_pin(&[Errno::EINTR]).await;
         assert_eq!(guest.pipe_pin_attempts, [fds[0]]);
         assert_eq!(guest.close_attempts, fds);
+    }
+
+    /// A pipe this process holds as scheduler-managed (`handle_pipe2` made
+    /// it) and a new descriptor that reopens its read end, as an open of
+    /// `/proc/self/fd/N` does: the pipe's two descriptors, the reopen, and
+    /// the reopen's flags.
+    async fn managed_pipe_and_reopen(
+        tool: &Detcore,
+        guest: &mut ScriptedGuest,
+    ) -> ([RawFd; 2], RawFd, OFlag) {
+        let mut fds = [-1i32; 2];
+        let call = syscalls::Pipe2::new()
+            .with_pipefd(AddrMut::from_raw(fds.as_mut_ptr() as usize))
+            .with_flags(OFlag::O_CLOEXEC);
+        assert_eq!(tool.handle_pipe2(guest, call).await.unwrap(), 0);
+        let link = format!("/proc/self/fd/{}", fds[0]);
+        let reopened = std::fs::File::open(&link).unwrap().into_raw_fd();
+        (fds, reopened, OFlag::O_RDONLY | OFlag::O_CLOEXEC)
+    }
+
+    /// The host device and inode of the test's own descriptor `fd`.
+    fn identity_of(fd: RawFd) -> (u64, u64) {
+        // SAFETY: an all-zero `stat` is valid, and `fstat` only writes it.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: the test's own descriptor and a `stat` it owns.
+        assert_eq!(unsafe { libc::fstat(fd, &mut stat) }, 0, "fstat of {fd}");
+        (stat.st_dev, stat.st_ino)
+    }
+
+    /// The host device and inode Detcore recorded for `fd`, from its stat.
+    fn recorded_identity(guest: &ScriptedGuest, fd: RawFd) -> Option<(u64, u64)> {
+        guest
+            .thread
+            .with_detfd(fd, |detfd| detfd.stat().map(|stat| (stat.dev, stat.inode)))
+            .unwrap()
+    }
+
+    /// The physical nonblocking bit Detcore's model holds for `fd`, and the
+    /// I/O action a read that would wait takes on it.
+    fn model_state(
+        guest: &mut ScriptedGuest,
+        fd: RawFd,
+    ) -> (bool, Result<crate::syscalls::helpers::IOAction, Errno>) {
+        let physical = guest
+            .thread
+            .with_detfd(fd, |detfd| detfd.physically_nonblocking())
+            .unwrap();
+        let action = crate::syscalls::helpers::ioaction_based_on_fd(guest, fd);
+        (physical, action)
+    }
+
+    /// The two steps `handle_openat` runs for a blocking reopen of a managed
+    /// pipe, `Detcore::add_opened_fd` and then, after its other steps,
+    /// `Detcore::complete_opened_fd`, and what each leaves. After the first: a
+    /// Pipe, nonblocking in the kernel (a successful `F_GETFL` says so) and
+    /// still blocking in Detcore's model, so until handle_openat completes it
+    /// a read takes `Blocking`, as in r8. After the second: nonblocking in the
+    /// model too, so a read that would wait nonblockizes and retries in
+    /// Detcore's turns (InternalIOPolling) rather than blocking in the kernel
+    /// while it holds the turn (https://github.com/rrnewton/hermit/issues/1850).
+    async fn reopen_then_complete(tool: &Detcore, guest: &mut ScriptedGuest, fd: RawFd) {
+        let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC;
+        let added = tool.add_opened_fd(guest, fd, flags, FdType::Regular).await;
+        let (ty, _) = added.unwrap();
+        assert_eq!(ty, FdType::Pipe, "a reopen of a managed pipe is a Pipe");
+        let registered = guest.thread.with_detfd(fd, |detfd| detfd.ty()).unwrap();
+        assert_eq!(registered, FdType::Pipe, "it is registered as a Pipe");
+        // SAFETY: F_GETFL only reads the test's own descriptor.
+        let status = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(status >= 0, "F_GETFL failed");
+        assert_ne!(status & libc::O_NONBLOCK, 0, "blocking in the kernel");
+        let logical = guest
+            .thread
+            .with_detfd(fd, |detfd| detfd.is_nonblocking())
+            .unwrap();
+        assert!(!logical, "the guest's blocking reopen reads as nonblocking");
+        let blocking = crate::syscalls::helpers::IOAction::Blocking;
+        let (physical, action) = model_state(guest, fd);
+        assert!(!physical, "nonblocking in the model before the completion");
+        assert_eq!(action, Ok(blocking), "not Blocking before the completion");
+        tool.complete_opened_fd(guest, fd, ty);
+        let retry = crate::syscalls::helpers::IOAction::NonblockizeRetry;
+        let (physical, action) = model_state(guest, fd);
+        assert!(physical, "blocking in Detcore's model after the completion");
+        assert_eq!(action, Ok(retry), "a read that would wait does not retry");
+    }
+
+    /// The read end of a new pipe of the test's own, registered as a
+    /// scheduler-managed pipe end with no identity at all (no stat), as an
+    /// end registered other than through `Detcore::add_fd` could be; and its
+    /// write end, unregistered.
+    fn unidentified_managed_end(guest: &mut ScriptedGuest) -> (RawFd, RawFd) {
+        let (reader, writer) = nix::unistd::pipe().unwrap();
+        let (reader, writer) = (reader.into_raw_fd(), writer.into_raw_fd());
+        guest
+            .thread
+            .add_fd(reader, OFlag::O_RDONLY, FdType::Pipe, None)
+            .unwrap();
+        guest
+            .thread
+            .with_detfd(reader, |detfd| detfd.set_physically_nonblocking())
+            .unwrap();
+        (reader, writer)
+    }
+
+    /// On SaBRe and in-guest LiteInst a guest signal handler can run during an
+    /// injection and replace a descriptor. Here one replaces the reopen with a
+    /// regular file at the open's first `fcntl` (the physical O_NONBLOCK's
+    /// `F_GETFL`), after the `fstat` the reopen check used. The identity
+    /// Detcore records must be the descriptor's after the open's last
+    /// injection, the file's device and inode, as a fresh `fstat` after the
+    /// `fcntl` gives it; reusing the check's earlier `fstat` records the
+    /// pipe's.
+    ///
+    /// It asserts the identity only. The Pipe type and the physical
+    /// O_NONBLOCK follow the reopen check, made before the `fcntl`s, as they
+    /// did when the check read `/proc` links: a descriptor replaced after the
+    /// check keeps them, an older window that this test does not cover
+    /// (follow-up bead dh-2p9bw0).
+    #[tokio::test]
+    async fn a_reopened_pipe_records_its_identity_after_the_last_injection() {
+        let (tool, mut guest) = pipe_pin_guest(&[]);
+        let (fds, reopened, flags) = managed_pipe_and_reopen(&tool, &mut guest).await;
+        let pipe = identity_of(reopened);
+        let (replacement, _) = open_file();
+        let file = identity_of(replacement);
+        assert_ne!(file, pipe, "the file has the pipe's identity");
+        guest.replace_before_fcntl = Some((reopened, replacement));
+        tool.add_opened_fd(&mut guest, reopened, flags, FdType::Regular)
+            .await
+            .unwrap();
+        assert_eq!(
+            guest.replace_before_fcntl, None,
+            "no fcntl was injected for the reopen, so nothing replaced it"
+        );
+        assert_eq!(
+            recorded_identity(&guest, reopened),
+            Some(file),
+            "the identity recorded is not the descriptor's after the last \
+             injection (the pipe's is {pipe:?})"
+        );
+        for fd in [fds[0], fds[1], reopened, replacement] {
+            // SAFETY: the test's own descriptors, each closed once.
+            assert_eq!(unsafe { libc::close(fd) }, 0);
+        }
+    }
+
+    /// The control of the test above, with nothing replaced, through the two
+    /// steps `handle_openat` runs (`reopen_then_complete`): a Pipe with the
+    /// pipe's identity recorded, still blocking in the model until its
+    /// completion and nonblocking after it, before the fix and after it alike.
+    /// An extraction of the check that lost its type at the caller skipped the
+    /// completion, so the model stayed blocking and a read took `Blocking`.
+    #[tokio::test]
+    async fn a_reopened_pipe_with_nothing_replaced_records_the_pipe() {
+        let (tool, mut guest) = pipe_pin_guest(&[]);
+        let (fds, reopened, _) = managed_pipe_and_reopen(&tool, &mut guest).await;
+        let pipe = identity_of(reopened);
+        reopen_then_complete(&tool, &mut guest, reopened).await;
+        assert_eq!(recorded_identity(&guest, reopened), Some(pipe));
+        for fd in [fds[0], fds[1], reopened] {
+            // SAFETY: the test's own descriptors, each closed once.
+            assert_eq!(unsafe { libc::close(fd) }, 0);
+        }
+    }
+
+    /// A guest that sequentializes threads, with metadata virtualization as
+    /// `metadata` says, whose tool shares the guest's descriptor table where
+    /// `shared` says (SaBRe, DBT): the thread's flag that makes
+    /// `ThreadState::with_detfd` discover an untracked descriptor. Tests of
+    /// such a table observe it only through `ThreadState::open_fds`, which
+    /// never discovers.
+    fn pipe_guest(metadata: bool, shared: bool) -> (Detcore, ScriptedGuest) {
+        assert!(
+            host_pipe_floor(),
+            "this host's pipe-max-size is below two pages, so no pipe is pinned"
+        );
+        let (_, mut guest) = ScriptedGuest::new(true, false);
+        guest.config.sequentialize_threads = true;
+        guest.config.virtualize_metadata = metadata;
+        guest.thread.tool_shares_guest_descriptor_table = shared;
+        guest.unscripted_real = true;
+        let tool = <Detcore as Tool>::new(Pid::from_raw(1), &guest.config);
+        (tool, guest)
+    }
+
+    /// A guest run with metadata virtualization off.
+    fn metadata_off_pipe_guest() -> (Detcore, ScriptedGuest) {
+        pipe_guest(false, false)
+    }
+
+    /// With metadata off, a guest signal handler closes both held ends of the
+    /// managed pipe during the reopen check's `fstat` of the new descriptor.
+    /// The new descriptor still reopens the guest's pipe and must be a Pipe.
+    /// Asking each held end for its `fstat` after that finds them gone and
+    /// leaves the reopen Regular, so its read would block in the kernel; the
+    /// identity the pipe kept at `pipe2` does not depend on them.
+    #[tokio::test]
+    async fn a_reopen_stays_a_pipe_when_its_held_ends_close_during_the_check() {
+        let (tool, mut guest) = metadata_off_pipe_guest();
+        let (fds, reopened, flags) = managed_pipe_and_reopen(&tool, &mut guest).await;
+        guest.before_fstat = Some((reopened, BeforeFstat::Close(fds.to_vec())));
+        tool.add_opened_fd(&mut guest, reopened, flags, FdType::Regular)
+            .await
+            .unwrap();
+        assert!(guest.before_fstat.is_none(), "no fstat of the reopen");
+        let ty = guest
+            .thread
+            .with_detfd(reopened, |detfd| detfd.ty())
+            .unwrap();
+        assert_eq!(ty, FdType::Pipe, "the guest's pipe is not a Pipe");
+        // SAFETY: the test's own descriptor; the handler closed the pipe's ends.
+        assert_eq!(unsafe { libc::close(reopened) }, 0);
+    }
+
+    /// With metadata off, a guest signal handler replaces a held end of the
+    /// managed pipe with the read end of a pipe the guest did not make (a host
+    /// pipe) during the reopen check's `fstat`, and the new descriptor reopens
+    /// that host pipe. It must stay Regular: a host writer is outside the
+    /// scheduler. Asking the held end for its `fstat` after the replacement
+    /// names the host pipe and makes the reopen a Pipe; the identity the
+    /// guest's pipe kept at `pipe2` does not.
+    #[tokio::test]
+    async fn a_held_end_replaced_during_the_check_leaves_a_host_pipe_regular() {
+        let (tool, mut guest) = metadata_off_pipe_guest();
+        let (fds, reopened, flags) = managed_pipe_and_reopen(&tool, &mut guest).await;
+        let (host_reader, _host_writer) = nix::unistd::pipe().unwrap();
+        let host_read_end = host_reader.as_raw_fd();
+        let link = format!("/proc/self/fd/{host_read_end}");
+        let host_reopen = std::fs::File::open(&link).unwrap().into_raw_fd();
+        guest.before_fstat = Some((host_reopen, BeforeFstat::Dup2(host_read_end, fds[0])));
+        tool.add_opened_fd(&mut guest, host_reopen, flags, FdType::Regular)
+            .await
+            .unwrap();
+        assert!(guest.before_fstat.is_none(), "no fstat of the reopen");
+        let ty = guest
+            .thread
+            .with_detfd(host_reopen, |detfd| detfd.ty())
+            .unwrap();
+        assert_eq!(ty, FdType::Regular, "a reopen of a host pipe is a Pipe");
+        for fd in [fds[0], fds[1], reopened, host_reopen] {
+            // SAFETY: the test's own descriptors, each closed once.
+            assert_eq!(unsafe { libc::close(fd) }, 0);
+        }
+    }
+
+    /// With metadata virtualization off or on, a reopen check injects nothing
+    /// between its `fstat` of the new descriptor and the physical
+    /// O_NONBLOCK's two `fcntl`s, and asks no held end: its decision window is
+    /// the `fcntl`s alone, as with the `/proc` check. The identity Detcore keeps
+    /// is then a fresh `fstat` of the new descriptor, the last injection.
+    #[tokio::test]
+    async fn a_reopen_check_injects_only_the_new_descriptors_fstats_and_fcntls() {
+        for metadata in [false, true] {
+            let (tool, mut guest) = if metadata {
+                pipe_pin_guest(&[])
+            } else {
+                metadata_off_pipe_guest()
+            };
+            let (fds, reopened, flags) = managed_pipe_and_reopen(&tool, &mut guest).await;
+            let start = guest.injected.len();
+            tool.add_opened_fd(&mut guest, reopened, flags, FdType::Regular)
+                .await
+                .unwrap();
+            assert_eq!(
+                guest.injected[start..],
+                [Sysno::fstat, Sysno::fcntl, Sysno::fcntl, Sysno::fstat],
+                "metadata virtualization {metadata}"
+            );
+            for fd in [fds[0], fds[1], reopened] {
+                // SAFETY: the test's own descriptors, each closed once.
+                assert_eq!(unsafe { libc::close(fd) }, 0);
+            }
+        }
+    }
+
+    /// With metadata off, an open that is not a FIFO injects only its own
+    /// `fstat`, though one held end has no identity Detcore could compare
+    /// without asking it: only a FIFO can reopen a pipe, so no held end is
+    /// asked.
+    #[tokio::test]
+    async fn a_non_fifo_open_asks_no_held_pipe_end() {
+        let (tool, mut guest) = metadata_off_pipe_guest();
+        let (fds, reopened, _) = managed_pipe_and_reopen(&tool, &mut guest).await;
+        let (lone_end, lone_writer) = unidentified_managed_end(&mut guest);
+        let (file, _) = open_file();
+        let start = guest.injected.len();
+        tool.add_opened_fd(&mut guest, file, OFlag::O_RDWR, FdType::Regular)
+            .await
+            .unwrap();
+        assert_eq!(
+            guest.injected[start..],
+            [Sysno::fstat],
+            "only the new descriptor's own fstat"
+        );
+        for fd in [fds[0], fds[1], reopened, lone_end, lone_writer, file] {
+            // SAFETY: the test's own descriptors, each closed once.
+            assert_eq!(unsafe { libc::close(fd) }, 0);
+        }
+    }
+
+    /// The control of the metadata-off tests above, with no handler, through
+    /// the two steps `handle_openat` runs (`reopen_then_complete`), before the
+    /// fix and after it alike.
+    #[tokio::test]
+    async fn a_metadata_off_reopen_of_a_managed_pipe_is_a_pipe() {
+        let (tool, mut guest) = metadata_off_pipe_guest();
+        let (fds, reopened, _) = managed_pipe_and_reopen(&tool, &mut guest).await;
+        reopen_then_complete(&tool, &mut guest, reopened).await;
+        for fd in [fds[0], fds[1], reopened] {
+            // SAFETY: the test's own descriptors, each closed once.
+            assert_eq!(unsafe { libc::close(fd) }, 0);
+        }
+    }
+
+    /// With metadata off, a pipe end whose identity `fstat` fails (ENOMEM) is
+    /// not registered: the call fails with that error and the end is closed,
+    /// as a failed metadata `fstat` closes it with metadata on, so no
+    /// scheduler-managed pipe end is left without an identity. Where the tool
+    /// shares the guest's descriptor table, the cleanup must not discover the
+    /// very end it is to close.
+    async fn identity_fstat_failure(shared: bool) {
+        let (tool, mut guest) = pipe_guest(false, shared);
+        let (end, writer) = nix::unistd::pipe().unwrap();
+        let (end, writer) = (end.into_raw_fd(), writer.into_raw_fd());
+        guest.fstat_errors.push_back(Errno::ENOMEM);
+        let flags = OFlag::O_RDONLY;
+        let result = tool.add_fd(&mut guest, end, flags, FdType::Pipe).await;
+        assert_eq!(result, Err(Errno::ENOMEM), "the registration succeeded");
+        assert!(guest.fstat_errors.is_empty(), "no identity fstat was taken");
+        assert!(guest.closed.contains(&end), "the end was left open");
+        let tracked = guest.thread.open_fds();
+        assert!(!tracked.contains(&end), "the end is in the table");
+        // SAFETY: the test's own write end, closed once.
+        assert_eq!(unsafe { libc::close(writer) }, 0);
+    }
+
+    #[tokio::test]
+    async fn a_metadata_off_pipe_whose_identity_fstat_fails_is_not_registered() {
+        identity_fstat_failure(false).await;
+    }
+
+    /// `identity_fstat_failure` where the tool shares the guest's table.
+    #[tokio::test]
+    async fn a_failed_identity_fstat_registers_nothing_on_a_shared_table() {
+        identity_fstat_failure(true).await;
+    }
+
+    /// With metadata off, a pipe end that its identity `fstat` finds gone
+    /// (EBADF: a guest signal handler on SaBRe or in-guest LiteInst closed
+    /// it) is not registered, and nothing closes its number, which by then
+    /// only a later open could hold: the call fails with EBADF.
+    async fn gone_end(shared: bool) {
+        let (tool, mut guest) = pipe_guest(false, shared);
+        let (end, writer) = nix::unistd::pipe().unwrap();
+        let (end, writer) = (end.into_raw_fd(), writer.into_raw_fd());
+        guest.fstat_errors.push_back(Errno::EBADF);
+        let flags = OFlag::O_RDONLY;
+        let result = tool.add_fd(&mut guest, end, flags, FdType::Pipe).await;
+        assert_eq!(result, Err(Errno::EBADF), "the registration succeeded");
+        assert!(guest.fstat_errors.is_empty(), "no identity fstat was taken");
+        assert!(guest.close_attempts.is_empty(), "a close was injected");
+        let tracked = guest.thread.open_fds();
+        assert!(!tracked.contains(&end), "the end is in the table");
+        for fd in [end, writer] {
+            // SAFETY: the test's own descriptors, each closed once.
+            assert_eq!(unsafe { libc::close(fd) }, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pipe_end_gone_at_its_identity_fstat_is_not_closed_again() {
+        gone_end(false).await;
+    }
+
+    /// `gone_end` where the tool shares the guest's table.
+    #[tokio::test]
+    async fn a_gone_end_is_not_closed_again_on_a_shared_table() {
+        gone_end(true).await;
+    }
+
+    /// With metadata off, a guest signal handler closes a new pipe end during
+    /// its identity `fstat` and opens a file of its own in that number, which
+    /// Detcore registers, and then the `fstat` fails. The pipe end is not
+    /// registered and the call fails with the `fstat`'s error, but the number
+    /// keeps the description the handler registered, the very one: a close
+    /// would take the handler's descriptor and leave that registration naming
+    /// nothing.
+    async fn reused_number(shared: bool) {
+        let (tool, mut guest) = pipe_guest(false, shared);
+        let (end, writer) = nix::unistd::pipe().unwrap();
+        let (end, writer) = (end.into_raw_fd(), writer.into_raw_fd());
+        let (file, _) = open_file();
+        guest.before_fstat = Some((end, BeforeFstat::Reopen(file)));
+        guest.fstat_errors.push_back(Errno::ENOMEM);
+        let flags = OFlag::O_RDONLY;
+        let result = tool.add_fd(&mut guest, end, flags, FdType::Pipe).await;
+        assert_eq!(result, Err(Errno::ENOMEM), "the registration succeeded");
+        assert!(guest.before_fstat.is_none(), "no identity fstat was taken");
+        let closed = guest.close_attempts.contains(&end);
+        assert!(!closed, "the handler's descriptor was closed");
+        let tracked = guest.thread.open_fds();
+        assert!(tracked.contains(&end), "the number is not tracked");
+        assert!(guest.reopened_id.is_some(), "no handler registration");
+        let id = guest.thread.with_detfd(end, |detfd| detfd.open_file_id());
+        assert_eq!(id.ok(), guest.reopened_id, "not the handler's description");
+        let ty = guest.thread.with_detfd(end, |detfd| detfd.ty()).unwrap();
+        assert_eq!(ty, FdType::Regular, "the handler's file is not registered");
+        for fd in [end, writer, file] {
+            // SAFETY: the test's own descriptors, each closed once.
+            assert_eq!(unsafe { libc::close(fd) }, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_number_reused_during_the_identity_fstat_keeps_its_new_file() {
+        reused_number(false).await;
+    }
+
+    /// `reused_number` where the tool shares the guest's table.
+    #[tokio::test]
+    async fn a_reused_number_keeps_its_new_file_on_a_shared_table() {
+        reused_number(true).await;
+    }
+
+    /// A held end with no identity is never asked for one. Here a guest
+    /// signal handler replaces it with a host pipe's read end during the
+    /// reopen check's `fstat` of the new descriptor, which reopens that host
+    /// pipe: asking the held end after that finds the host pipe there and
+    /// makes the reopen a Pipe, though a host writer is outside the
+    /// scheduler. Left out, the end cannot.
+    #[tokio::test]
+    async fn a_held_end_without_an_identity_is_never_asked() {
+        let (tool, mut guest) = metadata_off_pipe_guest();
+        let (lone_end, lone_writer) = unidentified_managed_end(&mut guest);
+        let (host_reader, _host_writer) = nix::unistd::pipe().unwrap();
+        let host_read_end = host_reader.as_raw_fd();
+        let link = format!("/proc/self/fd/{host_read_end}");
+        let host_reopen = std::fs::File::open(&link).unwrap().into_raw_fd();
+        guest.before_fstat = Some((host_reopen, BeforeFstat::Dup2(host_read_end, lone_end)));
+        let start = guest.injected.len();
+        let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC;
+        tool.add_opened_fd(&mut guest, host_reopen, flags, FdType::Regular)
+            .await
+            .unwrap();
+        assert!(guest.before_fstat.is_none(), "no fstat of the reopen");
+        assert_eq!(
+            guest.injected[start..],
+            [Sysno::fstat],
+            "a held end was asked for its fstat"
+        );
+        let ty = guest
+            .thread
+            .with_detfd(host_reopen, |detfd| detfd.ty())
+            .unwrap();
+        assert_eq!(ty, FdType::Regular, "a reopen of a host pipe is a Pipe");
+        for fd in [lone_end, lone_writer, host_reopen] {
+            // SAFETY: the test's own descriptors, each closed once.
+            assert_eq!(unsafe { libc::close(fd) }, 0);
+        }
+    }
+
+    /// A `pipe2` whose read end (or, where `write_end`, whose write end, after
+    /// the read end registered) fails to register, its stat or with metadata
+    /// off its identity `fstat` failing, refuses the run, with metadata on and
+    /// off; an errno returned to the guest instead, as the parent returned the
+    /// failed stat's with metadata on, fails this test (`expect_err`). The
+    /// kernel has written the guest's buffer, so failing the call with an
+    /// errno would show a result Linux never gives (it allocates before it
+    /// writes the descriptors); the run is refused as for a pipe that cannot
+    /// be pinned, with both ends closed and in no table. The buffer starts as
+    /// [-1, -1]; since the run ends, no `pipe2` result with the kernel's
+    /// numbers reaches the guest.
+    async fn refused_pipe2(shared: bool, write_end: bool) {
+        use futures::FutureExt;
+        for metadata in [false, true] {
+            let (tool, mut guest) = pipe_guest(metadata, shared);
+            // The read end's registration takes the first fstat.
+            guest.fstat_errors_after = usize::from(write_end);
+            guest.fstat_errors.push_back(Errno::ENOMEM);
+            let mut fds = [-1i32; 2];
+            let call = syscalls::Pipe2::new()
+                .with_pipefd(AddrMut::from_raw(fds.as_mut_ptr() as usize))
+                .with_flags(OFlag::O_CLOEXEC);
+            let outcome = std::panic::AssertUnwindSafe(tool.handle_pipe2(&mut guest, call))
+                .catch_unwind()
+                .await;
+            let panic = outcome.expect_err("the run was not refused");
+            let message = panic.downcast_ref::<String>().map_or("", String::as_str);
+            assert!(message.contains("UnrecoverableShutdown"), "{message}");
+            assert!(guest.fstat_errors.is_empty(), "no failing fstat was taken");
+            let tracked = guest.thread.open_fds();
+            for fd in fds {
+                assert!(guest.closed.contains(&fd), "end {fd} was left open");
+                assert!(!tracked.contains(&fd), "end {fd} is in the table");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pipe2_whose_read_end_fails_to_register_is_refused() {
+        refused_pipe2(false, false).await;
+    }
+
+    /// `refused_pipe2` for the read end, where the tool shares the guest's table.
+    #[tokio::test]
+    async fn a_pipe2_whose_read_end_fails_is_refused_on_a_shared_table() {
+        refused_pipe2(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_pipe2_whose_write_end_fails_to_register_is_refused() {
+        refused_pipe2(false, true).await;
+    }
+
+    /// `refused_pipe2` for the write end, where the tool shares the guest's table.
+    #[tokio::test]
+    async fn a_pipe2_whose_write_end_fails_is_refused_on_a_shared_table() {
+        refused_pipe2(true, true).await;
     }
 }
 

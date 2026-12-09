@@ -618,6 +618,23 @@ pub struct Config {
     #[clap(skip)]
     pub launch_namespace_mounts: crate::host_input::LaunchNamespaceMounts,
 
+    /// The host's binder view, captured by the launcher in its own mount
+    /// namespace before it creates a run's container
+    /// (`crate::host_input::BinderHostView`): which binder modules
+    /// `/sys/module` listed there, and what their `devices` parameter
+    /// said. Detcore's strict KVM binder admission runs again inside the
+    /// image root, which mounts no sysfs, so it decides the sysfs half of
+    /// its check from this capture. `None` where nothing was carried: a
+    /// library caller, whose own namespace's sysfs Detcore reads instead.
+    ///
+    /// The host sets it, not a flag. In-process only, as
+    /// `launch_namespace_mounts` is: never serialized, so neither a
+    /// recording nor DBT's legacy form carries it, and a replay never
+    /// reads another host's binder view.
+    #[serde(skip)]
+    #[clap(skip)]
+    pub binder_host_view: Option<crate::host_input::BinderHostView>,
+
     /// aarch64: the files the run's `--rewrite-exclusives` left unchanged,
     /// wholly or in part, because no mapping symbol it accepts marks their
     /// code: none, or one that is neither `$x` nor `$d`. The CLI sets it; the
@@ -1095,6 +1112,9 @@ pub struct Config {
     pub strict_schedule_boundaries: bool,
 
     /// File to write the record of preemptions (in JSON).  Implies `--record-preemptions`.
+    /// Under `--image` the path names a host file opened before the container starts; it is
+    /// created empty at launch, so a flush refusal leaves that empty file where the by-path
+    /// writer created nothing.
     #[clap(long, value_name = "filepath")]
     pub record_preemptions_to: Option<PathBuf>,
 
@@ -1211,9 +1231,11 @@ pub struct Config {
     /// beside the schedule for inspection and comparison. An observer: it adds no scheduler request and
     /// moves no virtual time, so the schedule and the guest's results are those of a run without
     /// it, except that Hermit's own command line, which a guest can read as PID 1's, shows the
-    /// option, and that the trace file itself is inside the container: it exists from before the
-    /// guest's first instruction and grows during the run, so a guest that lists or watches its
-    /// directory sees it. Needs a recorded schedule (`--record-preemptions-to` or `--record-preemptions`),
+    /// option, and that on a host-filesystem run the trace file itself is inside the container: it
+    /// exists from before the guest's first instruction and grows during the run, so a guest that
+    /// lists or watches its directory sees it. Under `--image` the path names a host file, opened
+    /// before the image replaces the root, which the guest's filesystem does not contain. Needs a
+    /// recorded schedule (`--record-preemptions-to` or `--record-preemptions`),
     /// whose positions the records name, sequentialized threads and the ptrace backend. The format
     /// is `detcore_model::access_trace`.
     #[serde(default)]
@@ -1322,6 +1344,27 @@ pub struct Config {
     #[serde(default)]
     #[clap(skip)]
     pub unsupported_syscall_report_fd: Option<i32>,
+
+    /// An inherited descriptor the access trace is written to, opened
+    /// by the launcher on the host side before an `--image` run
+    /// replaces its root. In-process only: descriptor numbers mean
+    /// nothing outside this host and process tree, so the field is
+    /// skipped by serde and never reaches a recording or a backend.
+    /// When set, the scheduler writes the trace through it
+    /// (duplicated `CLOEXEC` at adoption) instead of creating
+    /// `access_trace` by path inside the container.
+    #[serde(skip)]
+    #[clap(skip)]
+    pub access_trace_fd: Option<i32>,
+
+    /// An inherited descriptor the schedule recording is written to,
+    /// opened host-side like `access_trace_fd`. When set, the
+    /// preemption writer streams the recording to it at flush
+    /// instead of opening `record_preemptions_to` by path inside the
+    /// container.
+    #[serde(skip)]
+    #[clap(skip)]
+    pub record_preemptions_fd: Option<i32>,
 
     /// Panic when a precise PMU timer overshoots its expected RCB target instead of logging an
     /// error and continuing through normal timer handling. Intended for Detcore debugging.
@@ -6473,6 +6516,40 @@ mod tests {
     /// form nor the configuration's own (which recordings keep) carries it,
     /// both read back with an empty table, and the run-start log line shows
     /// only its size.
+    /// `binder_host_view` is never serialized, for the same reason: a
+    /// replay must not read another host's captured binder view.
+    #[test]
+    fn binder_host_view_never_enters_the_legacy_form() {
+        let off = Config {
+            backend: BackendCapabilities::DBT,
+            ..Config::default()
+        };
+        let on = Config {
+            binder_host_view: Some(crate::host_input::BinderHostView {
+                sys_module_binder_modules: Ok(vec!["binder".to_owned()]),
+                devices: crate::host_input::CapturedBinderDevices::Present("binder".to_owned()),
+            }),
+            ..off.clone()
+        };
+        let json = to_legacy_backend_json(&on).unwrap();
+        assert_eq!(json, to_legacy_backend_json(&off).unwrap());
+        assert!(!json.contains("binder_host_view"), "{json}");
+        assert!(
+            from_legacy_backend_json(&json)
+                .unwrap()
+                .binder_host_view
+                .is_none()
+        );
+        let full = serde_json::to_string(&on).unwrap();
+        assert!(!full.contains("binder_host_view"), "{full}");
+        assert!(
+            serde_json::from_str::<Config>(&full)
+                .unwrap()
+                .binder_host_view
+                .is_none()
+        );
+    }
+
     #[test]
     fn launch_namespace_mounts_never_enters_the_legacy_form() {
         let off = Config {

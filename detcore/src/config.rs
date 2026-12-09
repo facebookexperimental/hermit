@@ -476,6 +476,20 @@ mod tests {
         // 63 digested none of them, so the two refuse each other.
         // after(63); digest measured at this head.
         (64, "3b3fb004a092d7b3", "878bf500cb907b38"),
+        // Adds `pipe_identity` to the open file description the shared
+        // open-file model encodes (`OPEN_FILE_MODEL_WIRE`): with metadata
+        // virtualization off, a scheduler-managed pipe end keeps its host
+        // identity there for the reopen check. Bincode encodes it by position
+        // in a `SharedOpenFile` model, so a build at 64 and this one refuse
+        // each other. after(64); digest computed at this head.
+        (65, "00de14fceff36d40", "878bf500cb907b38"),
+        // Adds `GlobalRequest::PtyReader` and its response, a pseudoterminal's
+        // reader lock, with its payload `PtyReaderKey` and `PtyReaderControl`
+        // (`PTY_READER_WIRE`), which a logically blocking pty read holds across
+        // turns as `n_tty_read` holds `atomic_read_lock`. dh-gxmvo reserves row
+        // 80 for it in landing order; after(65) at this base, digest computed at
+        // this head.
+        (66, "ad0d553ff9158ff6", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
@@ -594,6 +608,10 @@ mod tests {
     /// `procfs_selector_opener` this revision adds.
     const OPEN_FILE_MODEL_WIRE: [&str; 1] = ["struct OpenFileDescription {"];
 
+    /// The pseudoterminal reader-lock payload `GlobalRequest::PtyReader`
+    /// carries, in tool_global.rs (revision 66).
+    const PTY_READER_WIRE: [&str; 2] = ["pub enum PtyReaderKey {", "pub enum PtyReaderControl {"];
+
     /// The lines of code of the item `source` declares, unindented, on the
     /// line `header`: the attributes just above it (its derives and serde
     /// attributes decide its encoding), the header, and its body through
@@ -677,6 +695,7 @@ mod tests {
         let procfs_locks = wire_items(include_str!("procfs/locks.rs"), &PROCFS_LOCKS_WIRE);
         let procfs_file = wire_items(include_str!("procfs.rs"), &PROCFS_FILE_WIRE);
         let open_file_model = wire_items(include_str!("fd.rs"), &OPEN_FILE_MODEL_WIRE);
+        let pty_reader = wire_items(source, &PTY_READER_WIRE);
         fnv_domains(&[
             (0, request.as_bytes()),
             (1, response.as_bytes()),
@@ -690,6 +709,7 @@ mod tests {
             (12, procfs_locks.as_bytes()),
             (13, procfs_file.as_bytes()),
             (14, open_file_model.as_bytes()),
+            (15, pty_reader.as_bytes()),
         ])
     }
 

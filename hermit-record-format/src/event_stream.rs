@@ -785,4 +785,108 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("identity mismatch"));
     }
+
+    /// A real recording's root event stream, written by Hermit before
+    /// `MmapEvent.buf` became a byte string, keeps its exact bytes both ways:
+    /// the new reader decodes every recorded event, writing those events again
+    /// gives the recorded bytes, and the old field form (a plain `Vec<u8>`
+    /// sequence) reads what the new form writes and writes the same bytes.
+    /// bincode writes a byte string as it writes a byte sequence, a u64 length
+    /// and then the bytes, so recordings need no format change; reading it as a
+    /// byte string takes one read for the whole buffer instead of one per byte.
+    ///
+    /// The fixture, `testdata/mmap_one_file.stream` (544 bytes), is the root
+    /// stream of one real recording: a static C guest that opens a 16-byte file
+    /// holding "hermit-mmap-fix\n", maps it with `PROT_READ` and `MAP_PRIVATE`,
+    /// and compares the mapped bytes. It was recorded by a Hermit build from
+    /// before this change, as `hermit --backend=ptrace record start --strict
+    /// --cpu-profile x86-64-v2 --mount=type=bind,source=<guest dir>,target=/srv
+    /// --workdir=/srv -- ./mmapone data16.txt`, so the only paths it holds are
+    /// /srv/mmapone and /srv/data16.txt. `hermit replay --autopilot` of that
+    /// recording ran to the end and exited 0, after the guest's own
+    /// `exit_group(0)` (the guest exits 0 only when the mapped bytes match).
+    #[test]
+    fn mmap_buffers_keep_their_recorded_encoding() {
+        use serde::Deserialize;
+        use serde::Serialize;
+
+        use super::EventReader;
+        use super::EventWriter;
+        use crate::event::Event;
+        use crate::event::MmapEvent;
+        use crate::event::SharedMapping;
+        use crate::event::SyscallEvent;
+
+        const RECORDED: &[u8] = include_bytes!("testdata/mmap_one_file.stream");
+        const MAPPED: &[u8] = b"hermit-mmap-fix\n";
+
+        // The old form of the struct, as recordings before this change wrote it.
+        #[derive(Serialize, Deserialize)]
+        struct OldMmapEvent {
+            addr: usize,
+            buf: Vec<u8>,
+            shared: Option<SharedMapping>,
+        }
+
+        let id = EventStreamId::root();
+        let recorded = tempfile::tempdir().unwrap();
+        let thread = recorded.path().join("thread");
+        fs::create_dir_all(&thread).unwrap();
+        fs::write(thread.join(id.file_name()), RECORDED).unwrap();
+        let debug_path = thread.join(format!("{}.debug", id.file_name()));
+        let mut debug = io::BufWriter::new(fs::File::create(debug_path).unwrap());
+        super::encode_stream_header(&mut debug, &id).unwrap();
+        debug.into_inner().unwrap();
+
+        // Old writer, new reader: every recorded event decodes, up to the end.
+        let mut reader = EventReader::open(recorded.path(), &id).unwrap();
+        let mut events: Vec<Event> = Vec::new();
+        loop {
+            match reader.next_event() {
+                Ok(event) => events.push(event),
+                Err(bincode::error::DecodeError::Io { inner, .. })
+                    if inner.kind() == io::ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
+                Err(error) => panic!("event {} of the recording: {error}", events.len()),
+            }
+        }
+        let mmaps: Vec<&MmapEvent> = events
+            .iter()
+            .filter_map(|event| match &event.event {
+                Ok(SyscallEvent::Mmap(mmap)) => Some(mmap),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            mmaps.iter().any(|mmap| mmap.buf == MAPPED),
+            "the recording holds the guest's file mapping"
+        );
+
+        // New writer, old reader, per mmap event: the old form reads the new
+        // bytes to the same buffer and writes them back unchanged.
+        let config = bincode::config::legacy();
+        for mmap in &mmaps {
+            let new = bincode::serde::encode_to_vec(mmap, config).unwrap();
+            let (old, read): (OldMmapEvent, usize) =
+                bincode::serde::decode_from_slice(&new, config).unwrap();
+            assert_eq!(read, new.len());
+            assert_eq!((old.addr, &old.buf), (mmap.addr, &mmap.buf));
+            assert_eq!(bincode::serde::encode_to_vec(&old, config).unwrap(), new);
+        }
+
+        // New writer, whole stream: writing the decoded events again gives the
+        // recorded bytes exactly (which also proves every event was read).
+        let written = tempfile::tempdir().unwrap();
+        let mut writer = EventWriter::create(written.path(), &id).unwrap();
+        for event in events {
+            writer.push_event(event).unwrap();
+        }
+        writer.finish().unwrap();
+        assert_eq!(
+            fs::read(written.path().join("thread").join(id.file_name())).unwrap(),
+            RECORDED
+        );
+    }
 }

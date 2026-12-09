@@ -13,8 +13,9 @@
 # (the L2 shape in AGENTS.md). The guest exits 1 on the
 # antagonistic schedule and 0 otherwise; either guest exit is admitted to
 # comparison (see relaxations), Hermit propagates it, and this wrapper
-# passes only on Hermit's determinism verdict. It never passes on the raw
-# guest exit.
+# passes only on Hermit's determinism verdict cross-checked against the
+# exact guest outcome lines for the JSON-reported guest exit (dh-56nn56).
+# It never passes on the raw guest exit or on a substituted guest.
 #
 # Backend and log level: ptrace (Hermit's default; no backend flag is
 # passed), default log level (no --log is passed; --verify requires info).
@@ -126,7 +127,7 @@ echo "--- verify json ---"
 cat "$json_file"
 echo
 
-if ! python3 -I - "$json_file" <<'PY'
+guest_exit="$(python3 -I - "$json_file" <<'PY'
 import json
 import sys
 
@@ -141,13 +142,47 @@ if report.get("bitwise_parity") is not True:
     raise SystemExit(1)
 compared = report.get("compared_log_messages") or {}
 left, right = compared.get("left"), compared.get("right")
-if not isinstance(left, int) or not isinstance(right, int) or left <= 0 or left != right:
+if type(left) is not int or type(right) is not int or left <= 0 or left != right:
     print(f"FAIL: verify json INFO comparison vacuous or uneven: left={left!r} right={right!r}", file=sys.stderr)
     raise SystemExit(1)
+guest_exit, guest_signal = report.get("guest_exit_code"), report.get("guest_signal")
+if type(guest_exit) is not int or guest_exit not in (0, 1) or guest_signal is not None:
+    print(f"FAIL: verify json guest outcome is not a clean exit: exit={guest_exit!r} signal={guest_signal!r}", file=sys.stderr)
+    raise SystemExit(1)
+print(guest_exit)
 PY
-then
+)" || { echo "FAIL: verify json rejected (see above)" >&2; exit 1; }
+
+if [ "$guest_exit" != "$hermit_status" ]; then
+    echo "FAIL: verify json guest exit $guest_exit != hermit status $hermit_status" >&2
     exit 1
 fi
 
-echo "PASS: hello_race deterministic under Hermit strict chaos-verify (ptrace backend, default log level; guest exit $hermit_status admitted, bitwise parity)"
+# The exit code alone could come from any guest (even /bin/true):
+# the guest's own Final value and outcome sentence must name the
+# same schedule the exit code claims (hello_race.rs run_test():
+# Final 1/11 prints the antagonistic sentence and exits 1;
+# Final 2/22 prints the succeeding sentence and exits 0).
+# A broken copy flips the expected value for the outcome the
+# run observed, and must fail by name; each run exercises only
+# its observed outcome's branch below.
+if [ "$guest_exit" -eq 1 ]; then
+    expected_sentence="Antagonistic schedule reached, failing."
+    if ! grep -qxF "Final value: 1" "$out_file" && ! grep -qxF "Final value: 11" "$out_file"; then
+        echo "FAIL: guest stdout lacks 'Final value: 1' or 'Final value: 11' for guest exit 1" >&2
+        exit 1
+    fi
+else
+    expected_sentence="Did not find antagonistic schedule. Succeeding."
+    if ! grep -qxF "Final value: 2" "$out_file" && ! grep -qxF "Final value: 22" "$out_file"; then
+        echo "FAIL: guest stdout lacks 'Final value: 2' or 'Final value: 22' for guest exit 0" >&2
+        exit 1
+    fi
+fi
+if ! grep -qxF "$expected_sentence" "$out_file"; then
+    echo "FAIL: guest stdout lacks '$expected_sentence' for guest exit $guest_exit" >&2
+    exit 1
+fi
+
+echo "PASS: hello_race deterministic under Hermit strict chaos-verify (ptrace backend, default log level; guest exit $guest_exit with its exact Final-value and outcome lines, bitwise parity)"
 exit 0
