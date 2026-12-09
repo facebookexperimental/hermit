@@ -18266,6 +18266,57 @@ fn run_ptrace_an_nsfs_descriptor_stats_as_its_link_shows() {
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-nslinks): the nsfs ioctls that make
+// another namespace's descriptor.
+/// NS_GET_USERNS and NS_GET_PARENT on a namespace file are refused by name:
+/// each makes a descriptor for another namespace (the user namespace that
+/// owns it, its parent), which Detcore's record does not number, so that
+/// descriptor's link and inode would show the host's number. Before, the
+/// NS_GET_USERNS descriptor's link read user:[4026539146] in one run of a
+/// `--verify` and user:[4026539747] in the other. Ptrace (KVM cannot open the
+/// file).
+#[test]
+fn run_ptrace_nsfs_ioctls_for_another_namespace_are_refused_by_name() {
+    let _guard = hermit_run_guard();
+    for (name, path, command) in [
+        ("NS_GET_USERNS", "/proc/self/ns/net", "0xb701"),
+        ("NS_GET_PARENT", "/proc/self/ns/pid", "0xb702"),
+    ] {
+        let program = format!(
+            "import fcntl, os\nfd = os.open('{path}', os.O_RDONLY)\n\
+             print('made', fcntl.ioctl(fd, {command}))\n"
+        );
+        let args = [
+            "--backend=ptrace",
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--",
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            &program,
+        ];
+        let output = hermit(&args);
+        let stderr = stderr(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(HERMIT_POLICY_REFUSAL_EXIT),
+            "{name} must end the run on a refusal\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("ioctl({name})")),
+            "the refusal must name {name}\nstderr:\n{stderr}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("made"),
+            "{name}: no descriptor may be made"
+        );
+    }
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(nested-containers-nslinks): another process's nsfs
 // descriptor link.
 /// A readlink of another process's descriptor link to an nsfs file is refused

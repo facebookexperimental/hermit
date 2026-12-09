@@ -758,6 +758,23 @@ pub(crate) struct AnonymousObjectDevices {
     socket: u64,
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-nslinks): the nsfs filesystem's device.
+/// The device of Linux's nsfs filesystem, which every namespace's file is on
+/// (one internal mount, `nsfs_init`), read once from a namespace link of
+/// Detcore's own process; `None` where that cannot be read. A regular file on
+/// this device is a namespace's nsfs file. Read through `host_fs::stat`, a
+/// raw `newfstatat` that opens nothing, as under in-guest LiteInst this runs
+/// inside the guest.
+pub(crate) fn nsfs_device() -> Option<u64> {
+    static DEVICE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *DEVICE.get_or_init(|| {
+        crate::host_fs::stat("/proc/self/ns/user")
+            .ok()
+            .map(|stat| stat.st_dev)
+    })
+}
+
 /// The [`AnonymousObjectDevices`], read once per process, or why they could
 /// not be read. Detcore reads them when it starts in a process
 /// ([`crate::Detcore`]'s `Tool::new`), before any guest syscall, so a guest's
@@ -993,19 +1010,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         // cannot read. Refused by name, rather than shown a number another
         // run would not show.
         if names_nsfs_file(raw_target) {
-            let reason = "unsupported: a readlink of another process's descriptor link to a \
-                          namespace file (nsfs), whose number Detcore keeps with the descriptor \
-                          in that process's table";
-            crate::syscalls::helpers::report_refusal_reason(
-                self.cfg.panic_on_unsupported_syscalls,
-                &format!("[dtid {}] readlink: {reason}", guest.thread_state().dettid),
-            );
             return self
-                .refuse_unserviceable_operation_because(
+                .refuse_nsfs_descriptor_link(
                     guest,
-                    reverie::syscalls::Sysno::readlink,
-                    Errno::EOPNOTSUPP,
-                    reason,
+                    "a readlink of another process's descriptor link to a namespace file \
+                     (nsfs), whose number Detcore keeps with the descriptor in that process's \
+                     table",
                 )
                 .await
                 .map(Some);
@@ -1048,6 +1058,31 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// Canonicalize a pipe/socket link belonging to another virtual process.
     /// The target descriptor is not in the caller's table, so its raw readlink
     /// bytes are the only safe identity evidence available here.
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-nslinks): an nsfs descriptor link
+    // Detcore cannot name.
+    /// Refuse by name a readlink of a descriptor link to an nsfs file whose
+    /// number Detcore cannot show (`what`): the kernel's text carries the
+    /// host's number for the namespace, which another run would not show.
+    async fn refuse_nsfs_descriptor_link<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        what: &str,
+    ) -> Result<i64, Error> {
+        let reason = format!("unsupported: {what}");
+        crate::syscalls::helpers::report_refusal_reason(
+            self.cfg.panic_on_unsupported_syscalls,
+            &format!("[dtid {}] readlink: {reason}", guest.thread_state().dettid),
+        );
+        self.refuse_unserviceable_operation_because(
+            guest,
+            reverie::syscalls::Sysno::readlink,
+            Errno::EOPNOTSUPP,
+            &reason,
+        )
+        .await
+    }
+
     async fn canonicalize_other_proc_fd_readlink<G>(
         &self,
         guest: &mut G,
@@ -1332,6 +1367,20 @@ impl<T: RecordOrReplay> Detcore<T> {
                 let kind = match stat.st_mode & libc::S_IFMT {
                     libc::S_IFIFO => "pipe",
                     libc::S_IFSOCK => "socket",
+                    // An nsfs file the guest did not open by a namespace link
+                    // (received, or opened through a bind mount): Detcore has
+                    // no number for its namespace, and the kernel's text
+                    // carries the host's.
+                    libc::S_IFREG if Some(stat.st_dev) == nsfs_device() => {
+                        return self
+                            .refuse_nsfs_descriptor_link(
+                                guest,
+                                "a readlink of the caller's descriptor link to a namespace file \
+                                 (nsfs) it did not open by a namespace link, whose namespace \
+                                 Detcore does not number",
+                            )
+                            .await;
+                    }
                     _ => return Ok(result),
                 };
                 let inode_override = guest

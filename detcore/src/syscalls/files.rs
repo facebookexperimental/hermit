@@ -16985,6 +16985,29 @@ impl<T: RecordOrReplay> Detcore<T> {
         }
     }
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-nslinks): whether a descriptor is
+    // an nsfs file.
+    /// Whether `fd` is open on a namespace's nsfs file: one the guest opened
+    /// by a namespace link (`DetFd::nsfs_target`), or any regular file on
+    /// nsfs's device (`namespace::nsfs_device`), which the kernel's `fstat`
+    /// of the descriptor shows. `false` for a descriptor `fstat` refuses.
+    async fn is_nsfs_descriptor<G: Guest<Self>>(&self, guest: &mut G, fd: RawFd) -> bool {
+        let opened_by_link = guest
+            .thread_state()
+            .with_detfd(fd, |detfd| detfd.nsfs_target().is_some())
+            .unwrap_or(false);
+        if opened_by_link {
+            return true;
+        }
+        let Some(nsfs) = crate::syscalls::namespace::nsfs_device() else {
+            return false;
+        };
+        self.inject_fstat(guest, fd)
+            .await
+            .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFREG && stat.st_dev == nsfs)
+    }
+
     /// Handles all stat syscalls.
     pub async fn handle_stat_family<G: Guest<Self>>(
         &self,
@@ -20134,6 +20157,45 @@ impl<T: RecordOrReplay> Detcore<T> {
                 "ioctl(TUNSETIFF) on fd {fd}: creating or attaching {what}, which Hermit does not \
                  determinize (named refusal; with --allow-unsupported-syscalls the guest receives \
                  EOPNOTSUPP)"
+            );
+            let dettid = guest.thread_state().dettid;
+            crate::syscalls::helpers::report_refusal_reason(
+                self.cfg.panic_on_unsupported_syscalls,
+                &format!("[dtid {dettid}] {reason}"),
+            );
+            return self
+                .refuse_unserviceable_operation_because(
+                    guest,
+                    syscalls::Sysno::ioctl,
+                    Errno::EOPNOTSUPP,
+                    &reason,
+                )
+                .await;
+        }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-nslinks): NS_GET_USERNS and
+        // NS_GET_PARENT refused by name.
+        // On an nsfs file they make a descriptor for another namespace (the
+        // user namespace that owns its namespace, or its namespace's parent),
+        // which Detcore's record does not number, so that descriptor's link,
+        // inode and fdinfo would show the host's number.
+        const NS_GET_USERNS: u32 = 0xb701;
+        const NS_GET_PARENT: u32 = 0xb702;
+        if matches!(command, NS_GET_USERNS | NS_GET_PARENT)
+            && self.is_nsfs_descriptor(guest, fd).await
+        {
+            let (name, what) = if command == NS_GET_USERNS {
+                (
+                    "NS_GET_USERNS",
+                    "the user namespace that owns its namespace",
+                )
+            } else {
+                ("NS_GET_PARENT", "its namespace's parent")
+            };
+            let reason = format!(
+                "ioctl({name}) on fd {fd}, a namespace file (nsfs): a new descriptor for {what}, \
+                 whose number Detcore does not keep, so the host's would show (named refusal; \
+                 with --allow-unsupported-syscalls the guest receives EOPNOTSUPP)"
             );
             let dettid = guest.thread_state().dettid;
             crate::syscalls::helpers::report_refusal_reason(
