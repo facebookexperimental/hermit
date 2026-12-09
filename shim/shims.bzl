@@ -298,8 +298,10 @@ def rust_library(
     rustc_flags = [],
     deps = [],
     named_deps = None,
+    compile_env = None,
     test_deps = None,
     test_env = None,
+    test_compile_env = None,
     autocargo = None,
     unittests = None,
     mapped_srcs = {},
@@ -323,6 +325,8 @@ def rust_library(
         # the argument would drop the dependency itself.
         kwargs["named_deps"] = _maybe_select_map(named_deps, _fix_named_deps)
     _fix_compatible_with(kwargs)
+    if compile_env:
+        kwargs["env"] = compile_env
 
     # Reset visibility because internal and external paths are different.
     visibility = ["PUBLIC"]
@@ -344,7 +348,7 @@ def rust_library(
             edition or _default_rust_edition(),
             rustc_flags + [_CFG_BUCK_BUILD],
             test_deps,
-            test_env,
+            test_compile_env or test_env,
             test_rustc_flags,
             test_srcs,
             test_labels,
@@ -403,12 +407,14 @@ def rust_binary(
             named_deps = kwargs.get("named_deps"),
         )
 
-def rust_unittest(name, edition = None, rustc_flags = [], deps = [], visibility = ["PUBLIC"], autocargo = None, allocator = None, **kwargs):
+def rust_unittest(name, edition = None, rustc_flags = [], deps = [], visibility = ["PUBLIC"], autocargo = None, allocator = None, compile_env = None, **kwargs):
     # As in rust_binary: autocargo describes an internal Cargo manifest, and
     # allocator = "malloc" asks fbcode for the system allocator, which is the
     # only one here.
     _unused = (autocargo, allocator)  # @unused
     deps = _fix_deps(deps or [])
+    if compile_env:
+        kwargs["env"] = compile_env
 
     prelude.rust_test(
         name = name,
