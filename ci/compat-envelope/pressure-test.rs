@@ -27351,6 +27351,8 @@ fn self_test(root: &Path) -> Result<(), String> {
             syscalls: Some(6),
             dispatch: None,
             syscall_histogram: None,
+            initial_signals: None,
+            host_mounts_followed: Vec::new(),
         }),
         run2: None,
     };
