@@ -2309,6 +2309,16 @@ pub struct Scheduler {
     /// once none is pending. Bounded by `child_exit_publication_backstop`.
     child_exit_publication_wait_since: Option<std::time::Instant>,
 
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-init-exit-reapers)
+    /// While every exit in `child_exit_publications_pending` is a PID
+    /// namespace init's that Linux completes only once members of its
+    /// namespace whose parents are outside it are reaped
+    /// (`pid_namespace_end_waiting_reaps`): those parents, the only processes
+    /// whose threads take turns until the reaping is done (`step3_peek`).
+    /// `None` otherwise (`step2_drain_prefix`).
+    publication_hold_admits: Option<BTreeSet<DetPid>>,
+
     /// Each pending process's own CPU time when the current wait first saw
     /// it (`process_cpu_time`); reset with the wait. Bounded by
     /// `child_exit_publication_cpu_cap`.
@@ -6805,6 +6815,7 @@ impl Scheduler {
             completed_physical_process_exits: Default::default(),
             child_exit_publications_pending: Default::default(),
             child_exit_publication_wait_since: None,
+            publication_hold_admits: None,
             child_exit_publication_cpu_at_wait: Default::default(),
             child_exit_publication_cpu_cap: Self::CHILD_EXIT_PUBLICATION_CPU_CAP,
             child_exit_publication_backstop: Self::CHILD_EXIT_PUBLICATION_BACKSTOP,
@@ -9236,23 +9247,66 @@ impl Scheduler {
     /// Hold every turn until the backend reports that the kernel published
     /// `process`'s exit to its parent (`child_exit_publications_pending`),
     /// unless that report already came: the process was consumed before its
-    /// exit was granted (`child_exit_publications_completed`, taken here). An
-    /// exit that Linux completes only once another guest acts would hold
-    /// every turn for good, since that guest could never run: such an exit
-    /// is refused by name here, at its grant, in the turn that would hold
-    /// (`pid_namespace_end_waits_for_a_reap`). No guest serves FUSE under
-    /// this hold today (`crate::exit_dependencies`), and anything else that
-    /// keeps the report away ends at the hold's livelock cap or wall
-    /// backstop (`publication_wait_stop`).
+    /// exit was granted (`child_exit_publications_completed`, taken here).
+    ///
+    /// A PID namespace init's exit that Linux completes only once members of
+    /// its namespace are reaped by their parents outside it
+    /// (`pid_namespace_end_waiting_reaps`) admits those parents to the hold:
+    /// they alone take turns until they have reaped (`step2_drain_prefix`,
+    /// `step3_peek`), and the hold is whole again until the publication. One
+    /// such parent that is also the init's own parent would see the init's
+    /// exit in its waits before the kernel publishes it, so that exit is
+    /// still refused by name here, at its grant
+    /// (`refuse_exit_waiting_for_a_reap`). No guest serves FUSE under this
+    /// hold today (`crate::exit_dependencies`), and anything else that keeps
+    /// the report away ends at the hold's livelock cap or wall backstop
+    /// (`publication_wait_stop`).
     fn hold_turns_until_published(&mut self, process: DetPid) {
         if self.child_exit_publications_completed.remove(&process) {
             return;
         }
-        if let Some((member, parent)) = self.pid_namespace_end_waits_for_a_reap(process) {
+        if let Some((member, parent)) = self.init_parent_reaps_a_member(process) {
             self.refuse_exit_waiting_for_a_reap(process, member, parent);
             return;
         }
         self.child_exit_publications_pending.insert(process);
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-init-exit-reapers)
+    /// A member whose reaping the exit of the PID namespace init `init`
+    /// waits for (`pid_namespace_end_waiting_reaps`) by the init's own
+    /// parent, with that parent: such a parent's waits would see the init's
+    /// exit before the kernel publishes it, so the publication hold cannot
+    /// admit it, and the exit is refused by name (at its grant,
+    /// `hold_turns_until_published`, or at the SIGKILL that would grant it,
+    /// `reserve_sigkill_processes`).
+    pub(crate) fn init_parent_reaps_a_member(&self, init: DetPid) -> Option<(DetPid, DetPid)> {
+        let init_parent = self.thread_tree.parent_process(&init)?;
+        self.pid_namespace_end_waiting_reaps(init)
+            .into_iter()
+            .find(|(_, parent)| *parent == init_parent)
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-init-exit-reapers)
+    /// The processes the publication hold admits
+    /// (`publication_hold_admits`): `Some` only while every pending exit is a
+    /// PID namespace init's waiting for reaps outside its namespace
+    /// (`pid_namespace_end_waiting_reaps`), with the parents that owe them.
+    /// Once one such init's members are reaped, or any other exit is
+    /// pending, the kernel owes the publications and the hold is whole:
+    /// `None`. Every input is Detcore's record at a committed turn.
+    fn publication_hold_reapers(&self) -> Option<BTreeSet<DetPid>> {
+        let mut reapers = BTreeSet::new();
+        for process in &self.child_exit_publications_pending {
+            let waiting = self.pid_namespace_end_waiting_reaps(*process);
+            if waiting.is_empty() {
+                return None;
+            }
+            reapers.extend(waiting.into_iter().map(|(_, parent)| parent));
+        }
+        (!reapers.is_empty()).then_some(reapers)
     }
 
     /// A process whose reaping by a guest the exit of `exiting` would wait
@@ -9265,13 +9319,13 @@ impl Scheduler {
     /// parent reaps children automatically never stays a zombie. One whose
     /// parent is outside the namespace (a process its creator forked after
     /// `unshare(CLONE_NEWPID)`) is gone only once that parent reaps it, or
-    /// exits. The first such member in DetPid order, if any. Every input is
-    /// Detcore's record at a committed turn, so the answer is the same in
-    /// every run.
-    fn pid_namespace_end_waits_for_a_reap(&self, exiting: DetPid) -> Option<(DetPid, DetPid)> {
+    /// exits. Every such member, in DetPid order, with its parent. Every
+    /// input is Detcore's record at a committed turn, so the answer is the
+    /// same in every run.
+    fn pid_namespace_end_waiting_reaps(&self, exiting: DetPid) -> Vec<(DetPid, DetPid)> {
         let namespaces = &self.thread_tree.pid_namespaces;
         if namespaces.namespace_of(exiting) != Some(exiting) {
-            return None;
+            return Vec::new();
         }
         let mut members: Vec<DetPid> = namespaces
             .members(exiting)
@@ -9281,42 +9335,69 @@ impl Scheduler {
             .collect();
         members.sort();
         members.dedup();
-        members.into_iter().find_map(|member| {
-            // A reaped member has no parent left in the record.
-            let parent = self.thread_tree.parent_process(&member)?;
-            if parent == exiting || namespaces.chain_of(parent).contains(&exiting) {
-                return None;
-            }
-            let waits = if self.live_process_threads(member).next().is_some() {
-                // The kill makes it a zombie, unless its parent reaps it
-                // automatically or it is the container's init's to reap.
-                !self.thread_tree.is_init_orphan(member)
-                    && !(self.thread_tree.notification_signal(member) == Some(libc::SIGCHLD)
-                        && self.thread_tree.reaps_children_automatically(parent))
-            } else {
-                self.exited_process_is_zombie(member) == Some(true)
-            };
-            waits.then_some((member, parent))
-        })
+        members
+            .into_iter()
+            .filter_map(|member| {
+                // A reaped member has no parent left in the record.
+                let parent = self.thread_tree.parent_process(&member)?;
+                if parent == exiting || namespaces.chain_of(parent).contains(&exiting) {
+                    return None;
+                }
+                let waits = if self.live_process_threads(member).next().is_some() {
+                    // The kill makes it a zombie, unless its parent reaps it
+                    // automatically or it is the container's init's to reap.
+                    !self.thread_tree.is_init_orphan(member)
+                        && !(self.thread_tree.notification_signal(member) == Some(libc::SIGCHLD)
+                            && self.thread_tree.reaps_children_automatically(parent))
+                } else {
+                    self.exited_process_is_zombie(member) == Some(true)
+                };
+                waits.then_some((member, parent))
+            })
+            .collect()
+    }
+
+    /// The first member, in DetPid order, whose reaping by its parent outside
+    /// the namespace the exit of `exiting` waits for
+    /// (`pid_namespace_end_waiting_reaps`), with that parent.
+    fn pid_namespace_end_waits_for_a_reap(&self, exiting: DetPid) -> Option<(DetPid, DetPid)> {
+        self.pid_namespace_end_waiting_reaps(exiting)
+            .into_iter()
+            .next()
     }
 
     /// End the run, by name, instead of holding every turn from the exit of
-    /// `exiting`, which `pid_namespace_end_waits_for_a_reap` found waiting
-    /// for `parent` to reap `member`: the hold would keep `parent` from ever
-    /// running. A policy refusal, decided at a committed turn from Detcore's
-    /// record, so it is the same in every run. An earlier verdict is kept.
+    /// `exiting`, which `pid_namespace_end_waiting_reaps` found waiting for
+    /// `parent` to reap `member`: at the grant where `parent` is also the
+    /// init's own parent (`hold_turns_until_published`), whose waits would
+    /// see the init's exit before the kernel publishes it; and where no
+    /// admitted parent has a thread to run or one anything but another guest
+    /// or virtual time can wake (`select_admitted_turn`). Decided at a pass
+    /// from Detcore's record, so it is the same in every run. An earlier
+    /// verdict is kept.
     fn refuse_exit_waiting_for_a_reap(&mut self, exiting: DetPid, member: DetPid, parent: DetPid) {
         if self.terminal_deadlock.is_some() {
             return;
         }
+        let why = if self.thread_tree.parent_process(&exiting) == Some(parent) {
+            format!(
+                "{parent} is also the init's parent, whose waits would see the init's exit \
+                 before the kernel publishes it"
+            )
+        } else {
+            format!(
+                "{parent} has no thread to run, and none that anything but another guest, \
+                 which Hermit does not run until then, or virtual time, which does not advance \
+                 meanwhile, can wake"
+            )
+        };
         let reason = format!(
             "hermit: refusing the exit of process {exiting}, the init of a PID namespace that \
              still holds process {member}, whose parent {parent} is outside that namespace: \
              Linux completes the init's exit only once {member} is gone, that is once {parent} \
-             reaps it (zap_pid_ns_processes, kernel/pid_namespace.c), and Hermit runs no other \
-             guest from a child's exit until the kernel publishes it \
-             (https://github.com/facebookexperimental/hermit/issues/579), so {parent} could \
-             never run to reap it"
+             reaps it (zap_pid_ns_processes, kernel/pid_namespace.c), and until the kernel \
+             publishes a child's exit Hermit runs only such parents \
+             (https://github.com/facebookexperimental/hermit/issues/579), but {why}"
         );
         tracing::error!("[scheduler] {reason}");
         self.terminal_deadlock = Some(reason);
@@ -12452,29 +12533,49 @@ impl Scheduler {
             return Err(SkipTurn);
         }
         if !self.child_exit_publications_pending.is_empty() {
-            // A child's exit grant holds the schedule until the kernel has
-            // published the exit to the parent: for a None or Discard
-            // notification, which the grant leaves to the kernel, and for a
-            // Deliver or Undecided one, whose synthetic SIGCHLD then fires
-            // only after the exit's teardown has closed the process's
-            // descriptors (https://github.com/facebookexperimental/hermit/issues/579).
-            // Select no turn until the backend reports the publication; the
-            // report's host timing decides only how long this lasts, never
-            // which turn is next. A livelocked teardown, or one blocked past
-            // the generous backstop, stops the run by name instead of
-            // hanging (`publication_wait_stop`).
-            let since = *self
-                .child_exit_publication_wait_since
-                .get_or_insert_with(std::time::Instant::now);
-            if let Some(stop) = self.publication_wait_stop(since) {
-                self.stop_unpublished_child_exits(stop);
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(nested-containers-init-exit-reapers)
+            // Where every pending exit is a PID namespace init's that Linux
+            // completes only once its members are reaped by their parents
+            // outside the namespace (zap_pid_ns_processes waits for them
+            // inside the init's exit_notify), those parents run, and only
+            // they (`step3_peek`): the kernel owes no publication yet, and
+            // nobody else may see one before it comes. Once they have
+            // reaped, the hold below is whole until the publication.
+            if let Some(reapers) = self.publication_hold_reapers() {
+                // The rest of the prefix drains as without a hold; the
+                // selection admits only these parents (`step3_peek`).
+                self.publication_hold_admits = Some(reapers);
+                self.child_exit_publication_wait_since = None;
+                self.child_exit_publication_cpu_at_wait.clear();
+            } else {
+                self.publication_hold_admits = None;
+                // A child's exit grant holds the schedule until the kernel has
+                // published the exit to the parent: for a None or Discard
+                // notification, which the grant leaves to the kernel, and for a
+                // Deliver or Undecided one, whose synthetic SIGCHLD then fires
+                // only after the exit's teardown has closed the process's
+                // descriptors (https://github.com/facebookexperimental/hermit/issues/579).
+                // Select no turn until the backend reports the publication; the
+                // report's host timing decides only how long this lasts, never
+                // which turn is next. A livelocked teardown, or one blocked past
+                // the generous backstop, stops the run by name instead of
+                // hanging (`publication_wait_stop`).
+                let since = *self
+                    .child_exit_publication_wait_since
+                    .get_or_insert_with(std::time::Instant::now);
+                if let Some(stop) = self.publication_wait_stop(since) {
+                    self.stop_unpublished_child_exits(stop);
+                    return Err(SkipTurn);
+                }
+                std::thread::yield_now();
                 return Err(SkipTurn);
             }
-            std::thread::yield_now();
-            return Err(SkipTurn);
+        } else {
+            self.publication_hold_admits = None;
+            self.child_exit_publication_wait_since = None;
+            self.child_exit_publication_cpu_at_wait.clear();
         }
-        self.child_exit_publication_wait_since = None;
-        self.child_exit_publication_cpu_at_wait.clear();
         if self
             .blocked
             .physical_child_waiters
@@ -13604,6 +13705,48 @@ impl Scheduler {
             .retain(|dtid, _| deferred.contains(dtid));
         if self.blocked.sigchld_deferred.is_empty() {
             return;
+        }
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-init-exit-reapers)
+        // While the publication hold admits only the outside parents of a
+        // PID namespace's members (`publication_hold_admits`), no other
+        // guest's queued work can commit a turn until they have reaped: a
+        // delivery to one of their threads waits behind none of it, and is
+        // readmitted, in DetTid order, once none of their threads is queued
+        // as work. The hold's state is Detcore's record at committed turns.
+        if let Some(admits) = self.publication_hold_admits.clone() {
+            let admitted = |tid: &DetTid| {
+                self.thread_tree
+                    .process_of(*tid)
+                    .is_some_and(|process| admits.contains(&process))
+            };
+            let admitted_work = self
+                .run_queue
+                .tids()
+                .any(|tid| admitted(tid) && self.run_queue.contains_non_polling_tid(*tid));
+            if !admitted_work {
+                let ready: Vec<DetTid> = self
+                    .blocked
+                    .sigchld_deferred
+                    .iter()
+                    .copied()
+                    .filter(|tid| admitted(tid))
+                    .collect();
+                for dtid in ready {
+                    self.blocked.sigchld_deferred.remove(&dtid);
+                    self.blocked.sigchld_deferred_behind.remove(&dtid);
+                    info!(
+                        "[step2] Re-admit deferred SIGCHLD for dtid {:?}, which the publication \
+                         hold admits",
+                        dtid
+                    );
+                    self.blocked.sigchld_ready.insert(dtid);
+                    self.readmit_ready_thread(dtid);
+                }
+                if self.blocked.sigchld_deferred.is_empty() {
+                    return;
+                }
+            }
         }
         let only_pollers = self.run_queue.only_pollers() && !self.vfork_child_runs_turn();
         if self.run_queue.is_empty() || only_pollers {
@@ -20456,6 +20599,9 @@ impl Scheduler {
             }
         }
 
+        if let Some(admits) = self.publication_hold_admits.clone() {
+            return self.select_admitted_turn(&admits);
+        }
         if self.run_queue.is_empty() {
             None
         } else {
@@ -20599,6 +20745,128 @@ impl Scheduler {
             });
             Some((next_dtid, nextturn.req.clone(), nextturn.resp.clone()))
         }
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-init-exit-reapers)
+    /// [`Self::step3_peek`] while the publication hold admits only the
+    /// processes `admits` (`publication_hold_admits`): the first queued
+    /// thread, in the run queue's order, of one of them. The order is the
+    /// queue's, not a heuristic's, so the choice is the same in every run, and
+    /// an admitted thread that is queued always takes the turn.
+    ///
+    /// With none of theirs queued, no turn: one may be between turns, in a
+    /// call, or waiting for something other than another guest (the member's
+    /// death that the namespace's end causes, a call completing outside the
+    /// guest), which the pass prefix delivers (`step2_drain_prefix`). Where
+    /// every thread of theirs waits for another guest, which Hermit does not
+    /// run until the publication, or on a timer, whose virtual time does not
+    /// advance while every other guest waits (`admitted_reapers_wait_on_guests`),
+    /// the init's exit is refused by name at that pass
+    /// (`refuse_exit_waiting_for_a_reap`), from Detcore's record alone.
+    fn select_admitted_turn(
+        &mut self,
+        admits: &BTreeSet<DetPid>,
+    ) -> Option<(DetTid, Ivar<SchedRequest>, Ivar<SchedResponse>)> {
+        let next = self.run_queue.tids().copied().find(|tid| {
+            self.thread_tree
+                .process_of(*tid)
+                .is_some_and(|process| admits.contains(&process))
+        });
+        let Some(next) = next else {
+            debug!(
+                "[sched-step3] the publication hold admits {:?}: none of their threads is queued \
+                 (queue {:?}, child waiters {:?})",
+                admits,
+                self.run_queue.tids().collect::<Vec<_>>(),
+                self.blocked.child_waiters.keys().collect::<Vec<_>>()
+            );
+            if self.admitted_reapers_wait_on_guests(admits) {
+                let waiting = self
+                    .child_exit_publications_pending
+                    .iter()
+                    .find_map(|init| {
+                        self.pid_namespace_end_waits_for_a_reap(*init)
+                            .map(|(member, parent)| (*init, member, parent))
+                    });
+                if let Some((init, member, parent)) = waiting {
+                    self.refuse_exit_waiting_for_a_reap(init, member, parent);
+                }
+            }
+            std::thread::yield_now();
+            return None;
+        };
+        let next_dtid = self
+            .run_queue
+            .tentative_pop_tid(next)
+            .expect("selected thread disappeared from run queue");
+        self.replay_prehook_callers.remove(&next_dtid);
+        self.parked.alarm_woken.remove(&next_dtid);
+        let nextturn = self.next_turns.get(&next_dtid).unwrap_or_else(|| {
+            panic!(
+                "[sched-step3] internal error: dettid {} queued but missing entry in next_turns",
+                next_dtid
+            )
+        });
+        Some((next_dtid, nextturn.req.clone(), nextturn.resp.clone()))
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-init-exit-reapers)
+    /// Whether every live thread of the processes in `admits`, none of which
+    /// is queued, waits for something only another guest or virtual time can
+    /// give, with no signal pending for it and no work left in the pass
+    /// prefix besides the publication hold
+    /// (`pass_has_pending_work_besides_publications`): parked on a futex,
+    /// suspended in `rt_sigsuspend`, waiting for a child that is not one of
+    /// the members the namespace's end kills (`pid_namespace_end_waiting_reaps`),
+    /// or only in a timed wait. A thread between turns, in a call, polling,
+    /// or waiting for a member's death or a call completing outside the
+    /// guest does not, and neither does a process none of whose threads
+    /// waits for a turn (one is in the middle of its turn).
+    fn admitted_reapers_wait_on_guests(&self, admits: &BTreeSet<DetPid>) -> bool {
+        if self.pass_has_pending_work_besides_publications() {
+            return false;
+        }
+        let members: Vec<(DetPid, DetPid)> = self
+            .child_exit_publications_pending
+            .iter()
+            .flat_map(|init| self.pid_namespace_end_waiting_reaps(*init))
+            .collect();
+        admits.iter().all(|process| {
+            // A process with no thread waiting for a turn has one in the
+            // middle of its turn: it is not waiting.
+            let mut threads = self.live_process_threads(*process).peekable();
+            threads.peek().is_some()
+                && threads.all(|tid| {
+                    let parked_futex = self.next_turns.get(&tid).is_some_and(is_futex_request)
+                        && self
+                            .blocked
+                            .futex_waiters
+                            .values()
+                            .any(|waiters| waiters.iter().any(|waiter| waiter.dettid == tid));
+                    let waits_for_another_child =
+                        self.blocked
+                            .child_waiters
+                            .get(&tid)
+                            .is_some_and(|(parent, spec)| {
+                                !members.iter().any(|(member, member_parent)| {
+                                    member_parent == parent
+                                        && self.child_matches_wait(*parent, *member, *spec)
+                                })
+                            });
+                    let timed_only = self
+                        .blocked
+                        .timed_waiters
+                        .iter()
+                        .any(|(_, event)| event == TimedEvent::ThreadEvt(tid));
+                    (parked_futex
+                        || waits_for_another_child
+                        || self.blocked.rt_sigsuspend_blockers.contains_key(&tid)
+                        || timed_only)
+                        && self.inbound_signals(tid).is_empty()
+                })
+        })
     }
 
     /// Deschedule, but do not clear request/response. This should be used when
@@ -22636,6 +22904,14 @@ impl Scheduler {
     /// timed-out waiters, woken sleeps). A queue added to that prefix belongs
     /// here too.
     fn pass_has_pending_work(&self) -> bool {
+        !self.child_exit_publications_pending.is_empty()
+            || self.pass_has_pending_work_besides_publications()
+    }
+
+    /// [`Self::pass_has_pending_work`] without the publication hold
+    /// (`child_exit_publications_pending`): what a pass would act on while
+    /// the hold admits only some processes (`admitted_reapers_wait_on_guests`).
+    fn pass_has_pending_work_besides_publications(&self) -> bool {
         !self.pending_parent_death_signals.is_empty()
             || self.sigkill_fence_holds()
             || self.has_retained_sigkill_wakes()
@@ -22643,7 +22919,6 @@ impl Scheduler {
             || !self.pending_cross_task_signals.is_empty()
             || !self.pending_run_queue_admissions.is_empty()
             || !self.pending_physical_process_exits.is_empty()
-            || !self.child_exit_publications_pending.is_empty()
             || !self.vfork_barriers.is_empty()
             || !self.background_entry_barriers.is_empty()
             || !self.exited_leader_barriers.is_empty()
@@ -54181,6 +54456,89 @@ mod test {
             );
             assert!(scheduler.step2_drain_prefix().is_err(), "{case}");
         }
+    }
+
+    /// [`pid_namespace_with_an_outside_parented_member`], but the member's
+    /// parent is another process outside the namespace, 400 (a child of the
+    /// init's parent), as `podman exec -d` leaves a process in a container
+    /// under an exec session's conmon, not under the container init's parent.
+    /// Returns that parent and the member.
+    fn pid_namespace_with_a_member_parented_by_another(
+        scheduler: &mut Scheduler,
+        parent: DetPid,
+        init: DetPid,
+    ) -> (DetPid, DetPid) {
+        let reaper = DetPid::from_raw(400);
+        let member = DetPid::from_raw(300);
+        scheduler.thread_tree.add_child_with_wait_metadata(
+            parent,
+            reaper,
+            true,
+            false,
+            libc::SIGCHLD,
+        );
+        register_known_thread(scheduler, reaper);
+        scheduler.thread_tree.enter_new_pid_namespace(init);
+        scheduler.thread_tree.mark_pid_namespace_init(init);
+        scheduler.thread_tree.add_child_with_wait_metadata(
+            reaper,
+            member,
+            true,
+            false,
+            libc::SIGCHLD,
+        );
+        register_known_thread(scheduler, member);
+        let namespaces = &mut scheduler.thread_tree.pid_namespaces;
+        namespaces.record(init, &[init], &[200, 1]).unwrap();
+        namespaces.record(member, &[init], &[300, 2]).unwrap();
+        (reaper, member)
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-init-exit-reapers)
+    /// A PID namespace's init whose namespace still holds a member that
+    /// another process outside it, not the init's parent, has to reap (the
+    /// shape of podman's exec leak check): the exit is not refused, and the
+    /// publication hold admits that process. Only its threads take turns,
+    /// first in the run queue's order, while the init's parent, queued ahead,
+    /// waits. Once the member is reaped the kernel owes the publication, and
+    /// the hold is whole until it comes.
+    #[test]
+    fn an_init_exit_waiting_for_another_processs_reap_admits_that_process() {
+        let (mut scheduler, parent, init) = child_exit_fixture(
+            true,
+            libc::SIGCHLD,
+            Some("read"),
+            Some((false, true, false)),
+        );
+        let (reaper, member) =
+            pid_namespace_with_a_member_parented_by_another(&mut scheduler, parent, init);
+        grant_group_exit(&mut scheduler, init);
+        assert!(scheduler.terminal_deadlock.is_none());
+        assert!(scheduler.child_exit_publications_pending.contains(&init));
+        assert!(scheduler.step2_drain_prefix().is_ok());
+        assert_eq!(
+            scheduler.publication_hold_admits,
+            Some(BTreeSet::from([reaper]))
+        );
+        scheduler.run_queue.push_back(parent, DEFAULT_PRIORITY);
+        scheduler.run_queue.push_back(reaper, DEFAULT_PRIORITY);
+        let (selected, _, _) = scheduler
+            .step3_peek()
+            .expect("the admitted process's thread runs");
+        assert_eq!(selected, reaper);
+        scheduler.run_queue.undo_tentative_pop();
+        assert!(scheduler.run_queue.remove_tid(reaper));
+        assert!(
+            scheduler.step3_peek().is_none(),
+            "no other guest runs while the hold admits only the reaper"
+        );
+
+        // The reaper reaps the member: the kernel owes the publication, and
+        // the hold is whole again.
+        scheduler.logically_kill_thread(&member, &member, MmId::initial(member));
+        assert!(scheduler.consume_child_wait(reaper, member));
+        assert_eq!(scheduler.publication_hold_reapers(), None);
     }
 
     /// Where nothing outside the namespace has to act, the init's exit holds

@@ -322,9 +322,14 @@ impl Scheduler {
                 match self.namespace_init_sigkill(sender, *target) {
                     NamespaceInitSigkill::Spared => continue,
                     NamespaceInitSigkill::Killed { members } => {
-                        if let Some((member, parent)) =
-                            self.pid_namespace_end_waits_for_a_reap(*target)
-                        {
+                        // AUTONOMOUS-BOT-IMPLEMENTED
+                        // TODO-HUMAN-REVIEW(nested-containers-init-exit-reapers)
+                        // Members whose parents outside the namespace must
+                        // reap them are reaped while the publication hold
+                        // admits those parents (`hold_turns_until_published`);
+                        // only a reaper that is also the init's own parent
+                        // is refused, as there.
+                        if let Some((member, parent)) = self.init_parent_reaps_a_member(*target) {
                             self.refuse_exit_waiting_for_a_reap(*target, member, parent);
                             return Err(SigkillRefusal::NamespaceInit(*target));
                         }
@@ -911,14 +916,21 @@ impl Scheduler {
     }
 
     /// Whether a committed victim's physical exit is still unaccounted, so no
-    /// turn may be selected yet.
+    /// turn may be selected yet. A PID namespace init whose exit waits for
+    /// reaps outside its namespace (`exit_waits_for_outside_reaps`) does not
+    /// hold the fence: its exit's publication holds every other guest
+    /// instead, while the members' parents reap
+    /// (`Scheduler::publication_hold_reapers`).
     pub(crate) fn sigkill_fence_holds(&self) -> bool {
-        !self.sigkill.unaccounted.is_empty()
-            || self
-                .sigkill
-                .unpublished
-                .iter()
-                .any(|process| self.child_exit_publications_pending.contains(process))
+        self.sigkill.unaccounted.iter().any(|tid| {
+            !self
+                .thread_tree
+                .process_of(*tid)
+                .is_some_and(|process| self.exit_waits_for_outside_reaps(process))
+        }) || self.sigkill.unpublished.iter().any(|process| {
+            self.child_exit_publications_pending.contains(process)
+                && !self.exit_waits_for_outside_reaps(*process)
+        })
     }
 
     /// The kernel published `process`'s exit: a victim's publication no
@@ -938,14 +950,35 @@ impl Scheduler {
 
     /// Whether a committed send's `victims` are settled: each one's physical
     /// exit is accounted and each one's exit is published to its parent, so
-    /// the sender's `kill` may return.
+    /// the sender's `kill` may return. A PID namespace init whose exit waits
+    /// for members' parents outside the namespace to reap them
+    /// (`exit_waits_for_outside_reaps`) counts as settled: Linux completes
+    /// its exit only after those reaps, which the publication hold admits
+    /// once the `kill` has returned, and the sender may be one of the
+    /// parents.
     pub(crate) fn sigkill_settled(&self, victims: &[SigkillVictim]) -> bool {
         victims.iter().all(|victim| {
-            !self.sigkill.unaccounted.contains(&victim.tid)
-                && !self
-                    .child_exit_publications_pending
-                    .contains(&victim.process)
+            self.exit_waits_for_outside_reaps(victim.process)
+                || (!self.sigkill.unaccounted.contains(&victim.tid)
+                    && !self
+                        .child_exit_publications_pending
+                        .contains(&victim.process))
         })
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-init-exit-reapers)
+    /// Whether `process` is a PID namespace init whose exit waits for members
+    /// of its namespace to be reaped by their parents outside it, none of
+    /// them the init's own parent (`Scheduler::pid_namespace_end_waiting_reaps`,
+    /// `Scheduler::init_parent_reaps_a_member`): its physical exit and its
+    /// publication come only after those reaps, which the publication hold
+    /// admits (`Scheduler::publication_hold_reapers`). Neither the fence
+    /// (`sigkill_fence_holds`) nor a sender's `kill` (`sigkill_settled`)
+    /// waits for them, so those parents can run.
+    pub(crate) fn exit_waits_for_outside_reaps(&self, process: DetPid) -> bool {
+        !self.pid_namespace_end_waiting_reaps(process).is_empty()
+            && self.init_parent_reaps_a_member(process).is_none()
     }
 
     /// Record that the SIGKILL fence, or a sender's `kill`, waited `waited`

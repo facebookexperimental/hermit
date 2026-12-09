@@ -308,6 +308,7 @@ static VFORK_CHILD_WAITS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GET_MEMPOLICY_ONE_NODE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PID_NAMESPACE_NESTED_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static SUPERBLOCK_DEVICE_IDENTITY_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static PID_NAMESPACE_OUTSIDE_REAPER_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static DETERMINISM_LOSS_THEN_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RENDERED_PROCFS_FILES_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RENDERED_PROCESS_FILES_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -32472,6 +32473,66 @@ fn run_ptrace_a_kept_descriptor_for_the_runs_proc_is_named_after_a_pivot() {
     let output = hermit(&args);
     assert_success(&output, &args);
     assert_bitwise_parity(report_arg, "kept /proc descriptor");
+    assert_eq!(stdout(&output), expected, "{}", stderr(&output));
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-init-exit-reapers)
+/// tests/c/pid_namespace_outside_reaper.c: a PID namespace's init dies while
+/// a member whose parent is outside the namespace (forked after a setns into
+/// it, as `podman exec -d` leaves one in a container) is alive. Linux kills
+/// the member (zap_pid_ns_processes, from the init's exit_notify) and
+/// completes the init's exit only once the member's parent has reaped it, so
+/// the parent reaps the member killed by SIGKILL and then the init's own
+/// parent sees it killed by SIGKILL. Natively, as root in new user and PID
+/// namespaces, and on ptrace at L2. Before, Hermit refused the init's exit
+/// (exit 122): it ran no guest until the kernel published that exit, so the
+/// member's parent could never reap. Now the publication hold admits that
+/// parent alone until it has reaped.
+#[test]
+fn run_ptrace_a_pid_namespace_inits_death_waits_for_an_outside_reap_as_on_linux() {
+    let _guard = hermit_run_guard();
+    let guest = futex_c_guest(
+        &PID_NAMESPACE_OUTSIDE_REAPER_GUEST,
+        "pid_namespace_outside_reaper",
+    )
+    .to_str()
+    .expect("guest path should be UTF-8");
+    let expected = "member forked into the namespace\nmember killed by signal 9\n\
+                    init killed by signal 9\na exited 0\n";
+    let native = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "--",
+        ])
+        .arg(guest)
+        .output()
+        .expect("run pid_namespace_outside_reaper natively");
+    assert!(native.status.success(), "natively: {native:?}");
+    assert_eq!(stdout(&native), expected, "natively");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let args = [
+        "--backend=ptrace",
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--verify",
+        "--verify-strict",
+        "--verify-json",
+        report_arg,
+        "--",
+        guest,
+    ];
+    let output = hermit(&args);
+    assert_success(&output, &args);
+    assert_bitwise_parity(report_arg, "outside reaper");
     assert_eq!(stdout(&output), expected, "{}", stderr(&output));
 }
 
