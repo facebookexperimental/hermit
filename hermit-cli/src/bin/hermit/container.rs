@@ -5920,9 +5920,11 @@ pub(super) mod declared_inputs {
 /// held until after `Container::run` returns.
 pub(super) fn deterministic_container() -> Result<(Container, IdentityGuard), Error> {
     let mut container = default_container(true)?;
-    let (mounts, mut identity_guard) = identity_hardening_mounts(None)?;
-    container.lock_mounts();
-    identity_guard.set_mounts_locked();
+    let (mounts, identity_guard) = identity_hardening_mounts(None)?;
+    // Not locked ([`GUEST_MOUNTS_LOCKED`]): replay mounts a fresh `proc` of
+    // the container's PID namespace into its chroot once the setup is done,
+    // which a user namespace nested in the container's could not do (EPERM:
+    // the PID namespace stays owned by the container's user namespace).
     container.mounts(mounts.iter().map(|planned| planned.mount.clone()));
     Ok((container, identity_guard))
 }

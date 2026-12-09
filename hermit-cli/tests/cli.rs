@@ -65118,6 +65118,64 @@ fn a_recorded_guest_deadlock_replays_to_the_same_outcome() {
     );
 }
 
+/// A recording never performs a guest mount call, so no replay can answer
+/// one differently. Detcore's guest-mount model, the only path that performs
+/// one, runs only in `hermit run`'s container (`DetConfig::in_hermit_container`),
+/// and a recording refuses fail-closed what Detcore does not model
+/// (`record_or_replay_config`'s `panic_on_unsupported_syscalls`; `record start`
+/// has no `--allow-unsupported-syscalls`). The guest's `umount2` of the
+/// `/proc` Hermit placed, which the recording's container locks for the
+/// guest, therefore stops the recording by name before the kernel answers it,
+/// and leaves no recording to replay, although the replay's container keeps
+/// its mounts unlocked.
+#[test]
+fn a_guest_umount_of_a_mount_hermit_locked_stops_its_recording_by_name() {
+    let _guard = hermit_run_guard();
+    let data = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let directory = data.path().to_str().unwrap();
+    let guest = "import ctypes\n\
+                 print('before', flush=True)\n\
+                 ctypes.CDLL(None, use_errno=True).umount2(b'/proc', 0)\n\
+                 print('after', ctypes.get_errno())\n";
+    let record = hermit(&[
+        "record",
+        "start",
+        "--strict",
+        "--base-env=minimal",
+        "--data-dir",
+        directory,
+        "--",
+        "/usr/bin/python3",
+        "-c",
+        guest,
+    ]);
+    let log = stderr(&record);
+    assert_eq!(
+        record.status.code(),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "{log}"
+    );
+    assert_eq!(stdout(&record), "before\n", "{log}");
+    assert!(
+        log.contains(
+            r#"umount2(target="/proc", flags=0): Hermit does not model this mount operation yet"#
+        ),
+        "{log}"
+    );
+    assert!(!log.contains("RECORDING COMPLETE!"), "{log}");
+    let replay = hermit(&["replay", "--autopilot", "--data-dir", directory]);
+    let replay_log = stderr(&replay);
+    assert_eq!(
+        replay.status.code(),
+        Some(HERMIT_INTERNAL_FAILURE_EXIT),
+        "{replay_log}"
+    );
+    assert!(
+        replay_log.contains(&format!("{directory} has no recordings yet")),
+        "{replay_log}"
+    );
+}
+
 /// The `--virtual-timeout` the virtual-timeout tests give the sleeping
 /// `tests/c/virtual_timeout_loop.c`, in virtual nanoseconds: three and a half
 /// of its one-second sleeps.
