@@ -20363,11 +20363,14 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// What `--strict` can tell of the file the calling thread's descriptor
     /// `fd` refers to (`binder::identity_of` on `/proc/<tid>/fd/<fd>`): the
     /// thread's own table, which a thread made without `CLONE_FILES`, or
-    /// after `unshare(CLONE_FILES)`, does not share with its leader. On a
-    /// backend whose guest descriptors are not host descriptors Detcore can
-    /// name (`procfs_inode::tool_can_name_guest_descriptors`, KVM) it cannot
-    /// be told (<https://github.com/rrnewton/hermit/issues/5129>): there a
-    /// strict run is admitted only on a host that offers binder no way in
+    /// after `unshare(CLONE_FILES)`, does not share with its leader. Where
+    /// Detcore runs on that thread (the in-guest backends), the table is its
+    /// own: it reads the descriptor itself (`binder::identity_of_own_descriptor`),
+    /// which takes no free slot of a table the guest may have filled. On a backend
+    /// whose guest descriptors are not host descriptors Detcore can name
+    /// (`procfs_inode::tool_can_name_guest_descriptors`, KVM) it cannot be
+    /// told (<https://github.com/rrnewton/hermit/issues/5129>): there a strict
+    /// run is admitted only on a host that offers binder no way in
     /// (`binder::kvm_strict_binder_admission`).
     pub(crate) fn binder_identity<G: Guest<Self>>(
         &self,
@@ -20379,6 +20382,9 @@ impl<T: RecordOrReplay> Detcore<T> {
             return binder::Identity::Unknown(
                 "this backend's guest descriptors are not host descriptors".into(),
             );
+        }
+        if binder::runs_on_thread(guest.tid().as_raw()) {
+            return binder::identity_of_own_descriptor(fd);
         }
         binder::identity_of(Path::new(&format!(
             "/proc/{}/fd/{fd}",

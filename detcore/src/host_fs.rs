@@ -244,9 +244,9 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
 
 /// Whether the host path `path` exists, following a final link, as
 /// [`Path::try_exists`] answers: `Ok(false)` only for a path that is not
-/// there.
+/// there. A raw `newfstatat` answers, which opens nothing ([`Metadata`]).
 pub fn try_exists(path: impl AsRef<Path>) -> io::Result<bool> {
-    match open(path, libc::O_PATH) {
+    match stat(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
@@ -344,15 +344,158 @@ pub fn lstat(path: impl AsRef<Path>) -> io::Result<libc::stat> {
     stat_with(path.as_ref(), libc::AT_SYMLINK_NOFOLLOW)
 }
 
-/// [`std::fs::metadata`] of the host path `path`, following a final link.
-pub fn metadata(path: impl AsRef<Path>) -> io::Result<std::fs::Metadata> {
-    open_file(path, libc::O_PATH, 0)?.metadata()
+/// A host file's status, as [`std::fs::Metadata`] and
+/// [`std::os::unix::fs::MetadataExt`] answer it, from a raw `newfstatat`
+/// that opens nothing ([`metadata`], [`symlink_metadata`]). Opening the file
+/// to read it would cost a descriptor, and where Detcore runs in the guest's
+/// own process (SaBRe, in-guest LiteInst) it shares the guest's descriptor
+/// table, which a guest at its descriptor limit has filled: every such read
+/// would fail with `EMFILE`.
+#[derive(Clone, Copy)]
+pub struct Metadata(libc::stat);
+
+impl Metadata {
+    /// The file's size in bytes (`st_size`).
+    pub fn len(&self) -> u64 {
+        self.0.st_size as u64
+    }
+
+    /// Whether the file is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The file's type.
+    pub fn file_type(&self) -> FileType {
+        FileType(self.0.st_mode & libc::S_IFMT)
+    }
+
+    /// Whether the file is a directory.
+    pub fn is_dir(&self) -> bool {
+        self.file_type().is_dir()
+    }
+
+    /// Whether the file is a regular file.
+    pub fn is_file(&self) -> bool {
+        self.file_type().is_file()
+    }
+
+    /// The file's last modification time (`st_mtime`, `st_mtime_nsec`), as
+    /// [`std::fs::Metadata::modified`] gives it.
+    pub fn modified(&self) -> io::Result<std::time::SystemTime> {
+        let nanos = u32::try_from(self.0.st_mtime_nsec)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        let since = std::time::Duration::new(self.0.st_mtime.unsigned_abs(), 0);
+        let whole = if self.0.st_mtime >= 0 {
+            std::time::UNIX_EPOCH.checked_add(since)
+        } else {
+            std::time::UNIX_EPOCH.checked_sub(since)
+        };
+        whole
+            .and_then(|time| time.checked_add(std::time::Duration::new(0, nanos)))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+    }
+}
+
+impl std::os::unix::fs::MetadataExt for Metadata {
+    fn dev(&self) -> u64 {
+        self.0.st_dev
+    }
+    fn ino(&self) -> u64 {
+        self.0.st_ino
+    }
+    fn mode(&self) -> u32 {
+        self.0.st_mode
+    }
+    fn nlink(&self) -> u64 {
+        self.0.st_nlink
+    }
+    fn uid(&self) -> u32 {
+        self.0.st_uid
+    }
+    fn gid(&self) -> u32 {
+        self.0.st_gid
+    }
+    fn rdev(&self) -> u64 {
+        self.0.st_rdev
+    }
+    fn size(&self) -> u64 {
+        self.0.st_size as u64
+    }
+    fn atime(&self) -> i64 {
+        self.0.st_atime
+    }
+    fn atime_nsec(&self) -> i64 {
+        self.0.st_atime_nsec
+    }
+    fn mtime(&self) -> i64 {
+        self.0.st_mtime
+    }
+    fn mtime_nsec(&self) -> i64 {
+        self.0.st_mtime_nsec
+    }
+    fn ctime(&self) -> i64 {
+        self.0.st_ctime
+    }
+    fn ctime_nsec(&self) -> i64 {
+        self.0.st_ctime_nsec
+    }
+    fn blksize(&self) -> u64 {
+        self.0.st_blksize as u64
+    }
+    fn blocks(&self) -> u64 {
+        self.0.st_blocks as u64
+    }
+}
+
+/// A [`Metadata`]'s file type, as [`std::fs::FileType`] and
+/// [`std::os::unix::fs::FileTypeExt`] answer it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FileType(libc::mode_t);
+
+impl FileType {
+    /// A directory.
+    pub fn is_dir(&self) -> bool {
+        self.0 == libc::S_IFDIR
+    }
+
+    /// A regular file.
+    pub fn is_file(&self) -> bool {
+        self.0 == libc::S_IFREG
+    }
+
+    /// A symbolic link.
+    pub fn is_symlink(&self) -> bool {
+        self.0 == libc::S_IFLNK
+    }
+}
+
+impl std::os::unix::fs::FileTypeExt for FileType {
+    fn is_block_device(&self) -> bool {
+        self.0 == libc::S_IFBLK
+    }
+    fn is_char_device(&self) -> bool {
+        self.0 == libc::S_IFCHR
+    }
+    fn is_fifo(&self) -> bool {
+        self.0 == libc::S_IFIFO
+    }
+    fn is_socket(&self) -> bool {
+        self.0 == libc::S_IFSOCK
+    }
+}
+
+/// [`std::fs::metadata`] of the host path `path`, following a final link,
+/// read by a raw `newfstatat`: no file is opened ([`Metadata`]).
+pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
+    stat(path).map(Metadata)
 }
 
 /// [`std::fs::symlink_metadata`] of the host path `path`, not following a
-/// final link.
-pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<std::fs::Metadata> {
-    open_file(path, libc::O_PATH | libc::O_NOFOLLOW, 0)?.metadata()
+/// final link, read by a raw `newfstatat`: no file is opened
+/// ([`Metadata`]).
+pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
+    lstat(path).map(Metadata)
 }
 
 /// The `statfs` of the file system holding the host path `path`, following
