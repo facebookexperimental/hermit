@@ -828,6 +828,10 @@ impl LogicalProgress {
         self.owners.contains_key(&tid)
     }
 
+    pub(super) fn owns_files(&self) -> bool {
+        self.owned_files
+    }
+
     pub(super) fn live_tids(&self) -> impl Iterator<Item = DetTid> + '_ {
         self.owners.keys().copied()
     }

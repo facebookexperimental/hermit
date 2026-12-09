@@ -24202,7 +24202,12 @@ impl Scheduler {
         preemptions_to: Option<&PathBuf>,
         end: RunEnd,
     ) -> anyhow::Result<(RunSummary, Option<String>)> {
-        if end == RunEnd::Finished && self.cfg.parallel_owned_files() {
+        if end == RunEnd::Finished
+            && self
+                .parallel_runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.owns_files())
+        {
             self.finish_parallel_owned().map_err(anyhow::Error::msg)?;
         }
         if end == RunEnd::Finished

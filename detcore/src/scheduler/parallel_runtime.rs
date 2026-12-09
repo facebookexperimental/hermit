@@ -142,6 +142,12 @@ pub(crate) struct ParallelRuntime {
 }
 
 impl ParallelRuntime {
+    pub(super) fn owns_files(&self) -> bool {
+        self.logical
+            .as_ref()
+            .is_some_and(|logical| logical.owns_files())
+    }
+
     pub(super) fn new(width: usize, spawn_burst_enabled: bool) -> Self {
         Self {
             width: width.max(1),
