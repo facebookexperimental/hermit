@@ -31949,18 +31949,67 @@ fn sysv_shared_memory_answers_as_linux() {
     }
 }
 
+static POSIX_MQ_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// What `tests/c/posix_mq.c` prints on Linux in its modes that Hermit serves.
+const POSIX_MQ_LINES: [(&str, &str); 4] = [
+    (
+        "exchange",
+        "child received 6 bytes: hello (priority 3)\nqueue holds 0 messages\n",
+    ),
+    (
+        "restart",
+        "SA_RESTART: mq_receive restarted and got after\nno SA_RESTART: mq_receive EINTR\n",
+    ),
+    ("timeout", "mq_timedreceive of 200 ms: ETIMEDOUT after it\n"),
+    (
+        "notify",
+        "notified: si_code is SI_MESGQ: yes, si_pid is the sender's: yes\n",
+    ),
+];
+
+/// POSIX message queues answer as on Linux, natively and at L2 on ptrace
+/// (tests/c/posix_mq.c): a child's blocking mq_receive waits in Detcore's
+/// turns for its parent's mq_send; one interrupted by a handler with
+/// SA_RESTART is restarted (-ERESTARTSYS, ipc/mqueue.c; signal(7)) and gets
+/// the message sent after, one without SA_RESTART fails with EINTR; an
+/// mq_timedreceive times out on virtual time with ETIMEDOUT; a SIGEV_SIGNAL
+/// notification reaches the child with si_code SI_MESGQ and the sender's pid.
+/// Before, every call failed with ENOSYS.
+#[test]
+fn posix_message_queues_answer_as_linux() {
+    let guest = POSIX_MQ_GUEST.get_or_init(|| compile_c_guest("posix_mq"));
+    for (mode, expected) in POSIX_MQ_LINES {
+        let native = Command::new(guest)
+            .arg(mode)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the POSIX message queue guest natively");
+        assert!(native.status.success(), "native {mode}: {native:?}");
+        assert_eq!(stdout(&native), expected, "native {mode}");
+        assert_eq!(
+            guest_transcript_at_l2("ptrace", guest, &[mode]),
+            expected,
+            "ptrace {mode}"
+        );
+    }
+}
+
 /// System V IPC is refused by name where Hermit does not serve it: under
 /// `--no-namespace`, where the guest shares its launcher's IPC namespace and
 /// would see the host's objects; on KVM, whose guest tasks are no host
-/// tasks; and for a huge-page segment and SHM_LOCK, which the host's pools
-/// and accounting decide. Each run stops with the policy's exit and its
-/// reason on stderr.
+/// tasks; for a huge-page segment and SHM_LOCK, which the host's pools and
+/// accounting decide; and for an mq_notify with SIGEV_THREAD, whose netlink
+/// socket Detcore does not model. Each run stops with the policy's exit and
+/// its reason on stderr.
 #[test]
 fn sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it() {
     let guest = SYSV_MSG_GUEST.get_or_init(|| compile_c_guest("sysv_msg"));
     let guest = guest.to_str().expect("guest path is UTF-8");
     let shm = SYSV_SHM_GUEST.get_or_init(|| compile_c_guest("sysv_shm"));
     let shm = shm.to_str().expect("guest path is UTF-8");
+    let mq = POSIX_MQ_GUEST.get_or_init(|| compile_c_guest("posix_mq"));
+    let mq = mq.to_str().expect("guest path is UTF-8");
     let strict = |mode| {
         vec![
             "run",
@@ -31983,7 +32032,7 @@ fn sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it() {
                 "nowait",
             ],
             "msgget: System V IPC is not served here: the guest runs in its launcher's IPC \
-             namespace (--no-namespace), whose System V IPC objects the host shares",
+             namespace (--no-namespace), whose IPC objects the host shares",
         ),
         (
             strict("hugetlb"),
@@ -31994,6 +32043,33 @@ fn sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it() {
             strict("lock"),
             "shmctl: SHM_LOCK and SHM_UNLOCK are not served: whether a segment may be locked in \
              memory is the host's locked-memory accounting (RLIMIT_MEMLOCK, CAP_IPC_LOCK)",
+        ),
+        (
+            vec![
+                "run",
+                "--strict",
+                "--epoch=2026-01-01T00:00:00Z",
+                "--base-env=minimal",
+                "--",
+                mq,
+                "thread",
+            ],
+            "mq_notify: a SIGEV_THREAD notification is not served: the C library's helper \
+             thread waits for it on a netlink socket, which Detcore does not model",
+        ),
+        (
+            vec![
+                "run",
+                "--no-namespace",
+                "--base-env=minimal",
+                "--",
+                mq,
+                "exchange",
+            ],
+            // The guest's first call of the family: it unlinks a stale queue
+            // before it opens its own.
+            "mq_unlink: POSIX message queues are not served here: the guest runs in its \
+             launcher's IPC namespace (--no-namespace), whose IPC objects the host shares",
         ),
     ];
     if !kvm_unavailable("sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it") {
@@ -32010,7 +32086,7 @@ fn sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it() {
                 "nowait",
             ],
             "msgget: System V IPC is not served here: the backend's guest tasks are no host \
-             tasks, so no host kernel holds their System V IPC objects (KVM)",
+             tasks, so no host kernel holds their IPC objects (KVM)",
         ));
     }
     for (args, reason) in cases {

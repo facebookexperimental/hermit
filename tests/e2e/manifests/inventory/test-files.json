@@ -2114,6 +2114,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/posix_mq.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/posix_mq.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration tests posix_message_queues_answer_as_linux and sysv_ipc_is_refused_by_name_where_hermit_does_not_serve_it compile this guest, which exchanges POSIX messages between a process and its child (a blocking mq_receive, its restart under SA_RESTART and EINTR without, an mq_timedreceive timeout, a SIGEV_SIGNAL notification) and asks for SIGEV_THREAD; the first requires the native transcript natively and at L2 on ptrace, the second the named refusals."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/post_crash_worker_exec.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/post_crash_worker_exec.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration test a_thread_that_execs_from_its_crash_handler_takes_the_post_crash_switch compiles this guest, whose worker or leader thread catches SIGABRT and execs /bin/true from its handler, and requires the exec survivor to take the post-crash switch under the leader's identity in both cases (PR #4867); it remains a guest fixture because its CLI test checks the exact post-crash behaviour of strict runs."

@@ -11,7 +11,9 @@
 //! `ai_docs/plans/2026-12-08-deterministic-sysv-ipc.md` in dev-hermit, approved
 //! by the lead as b36b6dd8). Message queues (`msgget`, `msgsnd`, `msgrcv`,
 //! `msgctl`), semaphores (`semget`, `semop`, `semtimedop`, `semctl`) and
-//! shared memory (`shmget`, `shmat`, `shmdt`, `shmctl`).
+//! shared memory (`shmget`, `shmat`, `shmdt`, `shmctl`); and POSIX message
+//! queues (`mq_open`, `mq_unlink`, `mq_timedsend`, `mq_timedreceive`,
+//! `mq_notify`, `mq_getsetattr`), which live in the same IPC namespace.
 //!
 //! The container's IPC namespace is empty at the start of every run
 //! (`GUEST_NAMESPACES`, hermit-cli/src/bin/hermit/container.rs), and only
@@ -107,6 +109,24 @@
 //!   are counted (and a removed segment destroyed at its last).
 //! - **Refused by name:** `SHM_HUGETLB`, and `shmctl` `SHM_LOCK` and
 //!   `SHM_UNLOCK`, which the host's pools and accounting decide.
+//!
+//! POSIX message queues, besides:
+//!
+//! - **A waiting send or receive** is made as attempts with an absolute
+//!   timeout long past, which time out at once with `ETIMEDOUT` where the
+//!   call would wait (`wq_sleep`), in the caller's turns; the call's own
+//!   timeout, an absolute `CLOCK_REALTIME`, runs on the guest's virtual
+//!   clock. A descriptor's `O_NONBLOCK` stays the guest's own, so the
+//!   kernel's `EAGAIN` answers a nonblocking one. A signal ends the wait
+//!   with `-ERESTARTSYS` (ipc/mqueue.c:745 at v6.12), which `SA_RESTART`
+//!   restarts, as signal(7) lists these calls.
+//! - **`SIGEV_SIGNAL`**: the kernel sends the notification in the
+//!   `mq_timedsend` that makes a registered queue non-empty (`__do_notify`),
+//!   which runs in the sender's turn, so the signal is pending for its
+//!   receiver from that turn on, with the sender's pid as the receiver's PID
+//!   namespace numbers it.
+//! - **Refused by name:** `SIGEV_THREAD`, which the C library serves with a
+//!   netlink socket and a helper thread Detcore does not model.
 //!
 //! A waiter whose object is removed while it waits fails with `EIDRM`, as
 //! Linux's waiters do (`freeque`, `freeary`); its attempts find the id gone
@@ -557,18 +577,115 @@ where
     }
 }
 
+/// The address of a zero `struct timespec` on the guest's stack scratch: the
+/// absolute timeout, long past, of a POSIX message queue call's attempt.
+async fn expired_timeout<'stack, T, G>(
+    guest: &mut G,
+) -> (
+    reverie::syscalls::Addr<'stack, Timespec>,
+    <G::Stack as Stack>::StackGuard,
+)
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    let mut stack = guest.stack().await;
+    let zero = stack.push(Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    });
+    let guard = stack.commit().expect("stack.commit to succeed");
+    (zero, guard)
+}
+
+#[async_trait]
+impl NonblockableSyscall for syscalls::MqTimedreceive {
+    /// The same receive with an absolute timeout long past: on an empty
+    /// queue, on a descriptor the guest left blocking, it times out at once
+    /// with `ETIMEDOUT` (`wq_sleep`, ipc/mqueue.c), having taken nothing.
+    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+        self,
+        guest: &mut G,
+    ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
+        let (expired, guard) = expired_timeout(guest).await;
+        (self.with_timeout(Some(expired)), Some(guard))
+    }
+
+    fn syscall_would_have_blocked(&self, res: Result<i64, Errno>) -> bool {
+        res == Err(Errno::ETIMEDOUT)
+    }
+    // A signal ends the wait with -ERESTARTSYS (ipc/mqueue.c:745 at v6.12):
+    // the default, restarted under SA_RESTART, as signal(7) lists
+    // mq_timedreceive.
+}
+
+impl TimeoutableSyscall for syscalls::MqTimedreceive {
+    fn timeout_return_val(&self) -> Result<i64, Errno> {
+        Err(Errno::ETIMEDOUT)
+    }
+}
+
+#[async_trait]
+impl NonblockableSyscall for syscalls::MqTimedsend {
+    /// As for `mq_timedreceive`: on a full queue it times out at once.
+    async fn into_nonblocking<T: RecordOrReplay, G: Guest<Detcore<T>>>(
+        self,
+        guest: &mut G,
+    ) -> (Self, Option<<G::Stack as Stack>::StackGuard>) {
+        let (expired, guard) = expired_timeout(guest).await;
+        (self.with_timeout(Some(expired)), Some(guard))
+    }
+
+    fn syscall_would_have_blocked(&self, res: Result<i64, Errno>) -> bool {
+        res == Err(Errno::ETIMEDOUT)
+    }
+}
+
+impl TimeoutableSyscall for syscalls::MqTimedsend {
+    fn timeout_return_val(&self) -> Result<i64, Errno> {
+        Err(Errno::ETIMEDOUT)
+    }
+}
+
+/// The absolute deadline a POSIX message queue call's timeout names, on the
+/// guest's virtual `CLOCK_REALTIME`: `Ok(None)` for no timeout, `Err(())`
+/// where the kernel would refuse the timeout itself (a timespec it cannot
+/// read, or out of range: `EFAULT`, `EINVAL`, before any wait).
+fn absolute_deadline<T, G>(
+    guest: &G,
+    timeout: Option<reverie::syscalls::Addr<'_, Timespec>>,
+) -> Result<Option<LogicalTime>, ()>
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    let Some(address) = timeout else {
+        return Ok(None);
+    };
+    match guest.memory().read_value(address) {
+        Ok(Timespec { tv_sec, tv_nsec })
+            if tv_sec >= 0 && (0..1_000_000_000).contains(&tv_nsec) =>
+        {
+            Ok(Some(
+                LogicalTime::from_secs(tv_sec as u64) + LogicalTime::from_nanos(tv_nsec as u64),
+            ))
+        }
+        _ => Err(()),
+    }
+}
+
 impl<T: RecordOrReplay> Detcore<T> {
     /// Why this run cannot serve System V IPC, if it cannot.
     pub(crate) fn sysv_ipc_refusal(&self) -> Option<&'static str> {
         if !crate::procfs_inode::tool_can_name_guest_descriptors(&self.cfg.backend) {
             Some(
-                "the backend's guest tasks are no host tasks, so no host kernel holds their \
-                 System V IPC objects (KVM)",
+                "the backend's guest tasks are no host tasks, so no host kernel holds their IPC \
+                 objects (KVM)",
             )
         } else if !self.cfg.in_hermit_container {
             Some(
-                "the guest runs in its launcher's IPC namespace (--no-namespace), whose System V \
-                 IPC objects the host shares",
+                "the guest runs in its launcher's IPC namespace (--no-namespace), whose IPC \
+                 objects the host shares",
             )
         } else if self.cfg.backend.tool_shares_guest_descriptor_table {
             Some(
@@ -616,10 +733,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         if self.cfg.recordreplay_modes {
             return Some(Err(Errno::ENOSYS.into()));
         }
-        let reason = format!(
-            "System V IPC is not served here: {}",
-            self.sysv_ipc_refusal()?
-        );
+        let family = if sysno.name().starts_with("mq_") {
+            "POSIX message queues are"
+        } else {
+            "System V IPC is"
+        };
+        let reason = format!("{family} not served here: {}", self.sysv_ipc_refusal()?);
         Some(self.refuse_sysv_ipc(guest, sysno, &reason).await)
     }
 
@@ -1133,6 +1252,138 @@ impl<T: RecordOrReplay> Detcore<T> {
             _ => {}
         }
         Ok(value)
+    }
+
+    /// `mq_open(2)`: the kernel's, in the container's IPC namespace, whose
+    /// queues only guests reach; the descriptor is a file of the mqueue
+    /// filesystem, as an `open` of `/dev/mqueue/NAME` gives.
+    pub async fn handle_mq_open<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::MqOpen,
+    ) -> Result<i64, Error> {
+        if let Some(answer) = self.sysv_ipc_unserved(guest, Sysno::mq_open).await {
+            return answer;
+        }
+        let fd = self.record_or_replay(guest, call).await?;
+        self.add_fd(
+            guest,
+            fd as i32,
+            nix::fcntl::OFlag::from_bits_truncate(call.oflag()),
+            crate::fd::FdType::Regular,
+        )
+        .await?;
+        Ok(fd)
+    }
+
+    /// `mq_unlink(2)`: the kernel's.
+    pub async fn handle_mq_unlink<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::MqUnlink,
+    ) -> Result<i64, Error> {
+        if let Some(answer) = self.sysv_ipc_unserved(guest, Sysno::mq_unlink).await {
+            return answer;
+        }
+        Ok(self.record_or_replay(guest, call).await?)
+    }
+
+    /// `mq_getsetattr(2)`: the kernel's. The descriptor's `O_NONBLOCK` is the
+    /// guest's own, as Detcore makes its attempts with an expired timeout
+    /// instead of a nonblocking descriptor.
+    pub async fn handle_mq_getsetattr<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::MqGetsetattr,
+    ) -> Result<i64, Error> {
+        if let Some(answer) = self.sysv_ipc_unserved(guest, Sysno::mq_getsetattr).await {
+            return answer;
+        }
+        Ok(self.record_or_replay(guest, call).await?)
+    }
+
+    /// `mq_notify(2)`: the kernel's, but `SIGEV_THREAD`, refused by name: its
+    /// notification arrives on a netlink socket a helper thread of the C
+    /// library waits on, which Detcore does not model. A `SIGEV_SIGNAL`
+    /// notification is sent by the kernel in the `mq_timedsend` that makes the
+    /// queue non-empty, which runs in its caller's turn (`__do_notify`,
+    /// ipc/mqueue.c), so it is pending for its receiver from that turn on.
+    pub async fn handle_mq_notify<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::MqNotify,
+    ) -> Result<i64, Error> {
+        if let Some(answer) = self.sysv_ipc_unserved(guest, Sysno::mq_notify).await {
+            return answer;
+        }
+        if let Some(address) = call.sevp()
+            && let Ok(event) = guest.memory().read_value(address)
+            && event.sigev_notify == libc::SIGEV_THREAD
+        {
+            let reason = "a SIGEV_THREAD notification is not served: the C library's helper \
+                          thread waits for it on a netlink socket, which Detcore does not model";
+            return self.refuse_sysv_ipc(guest, Sysno::mq_notify, reason).await;
+        }
+        Ok(self.record_or_replay(guest, call).await?)
+    }
+
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-sysv-ipc): a POSIX message queue call
+    // that would wait is made as attempts with an expired timeout in Detcore's
+    // turns, its own timeout on virtual time (a scheduling change).
+    /// `mq_timedsend(2)` and `mq_send(3)`: on a full queue, a blocking
+    /// descriptor waits in Detcore's turns, each attempt with an absolute
+    /// timeout long past, until the queue has room or the call's own
+    /// timeout passes on virtual time (`ETIMEDOUT`). A signal ends it with
+    /// `-ERESTARTSYS`, restarted under `SA_RESTART`.
+    pub async fn handle_mq_timedsend<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::MqTimedsend,
+    ) -> Result<i64, Error> {
+        if let Some(answer) = self.sysv_ipc_unserved(guest, Sysno::mq_timedsend).await {
+            return answer;
+        }
+        let Ok(deadline) = absolute_deadline(guest, call.timeout()) else {
+            return Ok(self.record_or_replay(guest, call).await?);
+        };
+        let (attempt, guard) = call.into_nonblocking(guest).await;
+        let first = self.record_or_replay(guest, attempt).await;
+        drop(guard);
+        if first != Err(Errno::ETIMEDOUT) {
+            return Ok(first?);
+        }
+        let rsrc = Self::sysv_ipc_wait_resources(guest, "mq_timedsend");
+        crate::syscalls::helpers::retry_nonblocking_syscall_with_timeout(
+            guest, call, rsrc, deadline,
+        )
+        .await
+    }
+
+    /// `mq_timedreceive(2)` and `mq_receive(3)`: as `mq_timedsend`, on an
+    /// empty queue.
+    pub async fn handle_mq_timedreceive<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::MqTimedreceive,
+    ) -> Result<i64, Error> {
+        if let Some(answer) = self.sysv_ipc_unserved(guest, Sysno::mq_timedreceive).await {
+            return answer;
+        }
+        let Ok(deadline) = absolute_deadline(guest, call.timeout()) else {
+            return Ok(self.record_or_replay(guest, call).await?);
+        };
+        let (attempt, guard) = call.into_nonblocking(guest).await;
+        let first = self.record_or_replay(guest, attempt).await;
+        drop(guard);
+        if first != Err(Errno::ETIMEDOUT) {
+            return Ok(first?);
+        }
+        let rsrc = Self::sysv_ipc_wait_resources(guest, "mq_timedreceive");
+        crate::syscalls::helpers::retry_nonblocking_syscall_with_timeout(
+            guest, call, rsrc, deadline,
+        )
+        .await
     }
 
     /// `msgctl(2)`: the kernel's, with Detcore's virtual times written over

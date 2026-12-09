@@ -8658,10 +8658,9 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                 // TODO-HUMAN-REVIEW(#731): Deterministic ENOSYS for the
                 // asynchronous and message-passing I/O and IPC interfaces Detcore
                 // does not model: Linux native AIO (io_setup/io_destroy/io_submit/
-                // io_cancel/io_getevents/io_pgetevents), POSIX message queues
-                // (mq_*); System V message queues, semaphores and shared
-                // memory are served below (handle_msg*, handle_sem*,
-                // handle_shm*). AIO completion is
+                // io_cancel/io_getevents/io_pgetevents); System V IPC and POSIX
+                // message queues are served below (handle_msg*, handle_sem*,
+                // handle_shm*, handle_mq_*). AIO completion is
                 // kernel-driven and lives outside logical time; the message-queue
                 // families operate on global, key/name-addressed kernel objects
                 // shared with the whole host. A fixed -ENOSYS is the errno a kernel
@@ -9410,6 +9409,14 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     Syscall::Shmat(s) => self.handle_shmat(guest, s).await,
                     Syscall::Shmdt(s) => self.handle_shmdt(guest, s).await,
                     Syscall::Shmctl(s) => self.handle_shmctl(guest, s).await,
+                    // AUTONOMOUS-BOT-IMPLEMENTED
+                    // POSIX message queues, likewise (`syscalls::sysv_ipc`).
+                    Syscall::MqOpen(s) => self.handle_mq_open(guest, s).await,
+                    Syscall::MqUnlink(s) => self.handle_mq_unlink(guest, s).await,
+                    Syscall::MqTimedsend(s) => self.handle_mq_timedsend(guest, s).await,
+                    Syscall::MqTimedreceive(s) => self.handle_mq_timedreceive(guest, s).await,
+                    Syscall::MqNotify(s) => self.handle_mq_notify(guest, s).await,
+                    Syscall::MqGetsetattr(s) => self.handle_mq_getsetattr(guest, s).await,
 
                     // TODO-HUMAN-REVIEW(PR-1064): recvfrom/read/readv/recvmmsg reach
                     // a NETLINK_SOCK_DIAG dump exactly as recvmsg does. Until they
