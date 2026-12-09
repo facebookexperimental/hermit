@@ -307,6 +307,7 @@ static NESTED_VFORK_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static VFORK_CHILD_WAITS_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static GET_MEMPOLICY_ONE_NODE_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PID_NAMESPACE_NESTED_GUEST: OnceLock<PathBuf> = OnceLock::new();
+static SUPERBLOCK_DEVICE_IDENTITY_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static DETERMINISM_LOSS_THEN_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RENDERED_PROCFS_FILES_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static RENDERED_PROCESS_FILES_GUEST: OnceLock<PathBuf> = OnceLock::new();
@@ -32047,6 +32048,84 @@ fn run_ptrace_an_overlay_spanning_file_systems_without_xino_stops_by_name() {
         "{}",
         stderr(&output)
     );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-C)
+/// tests/c/superblock_device_identity.c, in a network namespace of the
+/// guest's own, on ptrace at L2. reuse: a second mount of the namespace's
+/// sysfs reuses its superblock (`get_tree_keyed`), and the directory a kept
+/// descriptor names keeps its st_dev, st_ino and st_mtime through it, as
+/// natively. keyed: the namespace's sysfs, mounted after a tmpfs that was
+/// unmounted, is a new superblock. Linux usually hands it the tmpfs's freed
+/// anonymous device, so natively whether the two roots (both inode 1) share
+/// an identity depends on what else the host mounted meanwhile; under Hermit
+/// the new superblock takes a fresh device, whatever the host reused, and
+/// the roots never share one. Before, a keyed type's new superblock took
+/// the raw device's old number and the gone tmpfs root's inode entry
+/// (dac582c8's type list): the sysfs root had the tmpfs root's identity.
+#[test]
+fn run_ptrace_a_new_keyed_superblock_takes_a_fresh_device() {
+    let _guard = hermit_run_guard();
+    let guest = futex_c_guest(
+        &SUPERBLOCK_DEVICE_IDENTITY_GUEST,
+        "superblock_device_identity",
+    )
+    .to_str()
+    .expect("guest path should be UTF-8");
+    for (mode, expected) in [
+        (
+            "reuse",
+            Some(
+                "through the second mount: same identity\n\
+                 through the kept descriptor: same identity\n",
+            ),
+        ),
+        ("keyed", None),
+    ] {
+        let native_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let native = Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--pid",
+                "--fork",
+                "--mount-proc",
+                "--",
+            ])
+            .arg(guest)
+            .arg(mode)
+            .arg(native_dir.path().join("dir"))
+            .output()
+            .expect("run superblock_device_identity natively");
+        assert!(native.status.success(), "{mode} natively: {native:?}");
+        if let Some(expected) = expected {
+            assert_eq!(stdout(&native), expected, "{mode} natively");
+        }
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let report = directory.path().join("verify.json");
+        let report_arg = report.to_str().expect("report path should be UTF-8");
+        let args = [
+            "--backend=ptrace",
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            report_arg,
+            "--",
+            guest,
+            mode,
+            "/tmp/superblock",
+        ];
+        let output = hermit(&args);
+        assert_success(&output, &args);
+        assert_bitwise_parity(report_arg, mode);
+        let expected = expected.unwrap_or("sysfs root has the gone tmpfs root's identity: no\n");
+        assert_eq!(stdout(&output), expected, "{mode}: {}", stderr(&output));
+    }
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
