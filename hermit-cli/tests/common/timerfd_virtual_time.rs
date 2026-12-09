@@ -36,9 +36,30 @@ const MIB: u64 = 1024 * 1024;
 /// so the guard sits well above the loaded observation, inside the owner's
 /// 60 CPU-s cap. A genuinely stuck compile still fails, by name, on this
 /// guard; the wall backstop remains the harness-level hang backstop.
+///
+/// Each budget counts the whole command, every process it starts included,
+/// read from the command's own cgroup. Measured that way on devbig449 at
+/// a80265e6, host load 30-100, with the run budget raised for the
+/// measurement so that no run was stopped:
+/// - the compile took 0.18-0.20 CPU-s (10 alone, and 10 beside 30 other
+///   Hermit runs at a time);
+/// - `RUN_CPU`, one verified run: the heaviest mode is the SIGCHLD storm.
+///   Liteinst took 5.89-6.09 CPU-s alone (3 runs), 6.02-6.15 with 3 at
+///   once and 7.85-10.49 with 30 at once; KVM took 4.18-4.25, 4.46-4.49
+///   and 6.37-7.80; ptrace 1.94-2.04, 2.21-2.28 and 4.91-6.07.
+/// - every other mode took at most 4.13 CPU-s alone or with 3 at once on
+///   any backend (each mode 3 times each way), and at most 7.32 with 30 at
+///   once (liteinst `dup_fork`; also measured 30 at once: liteinst
+///   `catchup`, KVM `exec` and `epollet`, ptrace `masked_ppoll_expired`).
+///
+/// The CPU grows with the runs beside it because each run mirrors /etc into
+/// TMPDIR and the runs contend on the btrfs filesystem TMPDIR is on
+/// (`run_kvm_awk_mincore_probe_terminates` in cli.rs): with TMPDIR on a
+/// tmpfs, 30 storms at once took 6.53-7.22 CPU-s (liteinst) and 4.21-5.11
+/// (KVM). `RUN_CPU` is about 1.5 times the worst run.
 const COMPILE_CPU: Duration = Duration::from_secs(30);
 const COMPILE_WALL_BACKSTOP: Duration = Duration::from_secs(160);
-const RUN_CPU: Duration = Duration::from_secs(6);
+const RUN_CPU: Duration = Duration::from_secs(16);
 const RUN_WALL_BACKSTOP: Duration = Duration::from_secs(456);
 
 /// The fixture, compiled once per test-binary run: the binary is cached

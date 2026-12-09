@@ -25848,18 +25848,24 @@ fn run_kvm_awk_mincore_probe_terminates() {
     ];
     // A CPU-time budget is the hang check: a run that loops burns CPU and
     // meets it, and the wall backstop is there only for a hang that burns
-    // none. The command takes 2.5-3.3 CPU-s and, at host load 136, up to
-    // 15.4 s of wall time (66 runs on three binaries), and failed the 20 s
-    // wall bound this test had at heavier load; 1.5 CPU-s and 1.6 s on a
-    // loaded devbig449 at 8014c187. The budget is about 1.5 times the worst
-    // CPU, and the backstop 8 times the worst wall.
+    // none. The budget counts the whole command, Hermit and the guest, read
+    // from the command's own cgroup. Measured on devbig449 at a80265e6, host
+    // load 30-80, with the budget raised for the measurement so that no run
+    // was stopped: 10 runs alone took 1.21-1.33 CPU-s (1.3-1.5 s of wall
+    // time), 10 at once 2.76-2.87 CPU-s (3.4-3.5 s), and 30 at once
+    // 4.48-5.24 CPU-s (11.9-13.2 s). The CPU grows with the runs beside it
+    // because each run mirrors /etc into TMPDIR (4,191 entries, 38 MB, for
+    // each of the two runs of --verify), and the runs contend on the btrfs
+    // filesystem TMPDIR is on: with TMPDIR on a tmpfs, 30 at once took
+    // 1.08-1.27 CPU-s. The budget is about 1.5 times the worst CPU, and the
+    // backstop about 8 times the worst wall.
     let mut command = hermit_command(&args);
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let evidence = directory.path().join("awk-mincore");
     let status = kvm_cancellation::bounded_command_with_budgets(
         &mut command,
         &evidence,
-        Duration::from_secs(5),
+        Duration::from_secs(8),
         Duration::from_secs(120),
         "KVM awk mincore probe CPU budget",
     );
@@ -35547,9 +35553,17 @@ fn restarted_poll_under_network_recording(backend: &[&str], mode: &str, port: Op
         let mut command = hermit_command(&args);
         command.env("HERMIT_DATA_DIR", &data);
         // A CPU-time budget is the hang check, with a wall backstop only for
-        // a hang that burns no CPU: each leg is one short guest run. Both
-        // legs together took 1.4 CPU-s (ptrace) and 4.0 CPU-s (KVM), 1.6 s
-        // and 4.2 s of wall time, on a loaded devbig449 at 8014c187.
+        // a hang that burns no CPU: each leg is one short guest run. The
+        // budget counts the whole leg, Hermit and the guest, read from the
+        // leg's own cgroup. Measured per leg on devbig449 at a80265e6, host
+        // load 30-80, with the budget raised for the measurement so that no
+        // leg was stopped: ptrace took 0.41-0.96 CPU-s alone (3 tests),
+        // 0.52-0.94 with 3 at once and 2.35-4.70 with 30 at once (60 legs);
+        // KVM took 0.62-1.50, 0.69-1.52 and 1.71-4.69 (120 legs). The slowest
+        // whole test took 20.9 s (ptrace, 2 legs) and 43.1 s (KVM, 4 legs)
+        // of wall time with 30 at once. The CPU grows with the runs beside
+        // it, as `run_kvm_awk_mincore_probe_terminates` describes. The budget
+        // is about 1.5 times the worst leg.
         let evidence = directory.path().join(format!(
             "{mode}-{}",
             if networking.len() == 1 {
@@ -35561,7 +35575,7 @@ fn restarted_poll_under_network_recording(backend: &[&str], mode: &str, port: Op
         let status = kvm_cancellation::bounded_command_with_budgets(
             &mut command,
             &evidence,
-            Duration::from_secs(6),
+            Duration::from_secs(8),
             Duration::from_secs(120),
             "network-recording restart CPU budget",
         );
