@@ -52,6 +52,8 @@ use tracing::trace;
 use tracing::warn;
 
 use super::deterministic_stdio_inode_for_resource;
+use super::inherited_terminal_inode;
+use super::inherited_terminal_of_stream;
 use crate::config::SchedHeuristic;
 use crate::detlog;
 use crate::dirents::*;
@@ -12948,7 +12950,8 @@ impl<T: RecordOrReplay> Detcore<T> {
 
     /// The inode number a descriptor's fdinfo shows for descriptor
     /// `target_fd`, whose raw stat is `stat`: keyed as `fstat` keys the
-    /// descriptor, so the two numbers agree. A standard stream's fixed number
+    /// descriptor, so the two numbers agree. An inherited terminal's identity
+    /// (`inherited_terminal_inode`); a standard stream's fixed number
     /// (`deterministic_stdio_inode_for_resource`); an nsfs file the guest
     /// opened by a namespace link, the number that link showed
     /// ([`nsfs_descriptor_inode`]); a procfs file Detcore
@@ -12964,6 +12967,27 @@ impl<T: RecordOrReplay> Detcore<T> {
         rendered: Option<&'static Path>,
         placeholder_inode: Option<u64>,
     ) -> DetInode {
+        // AUTONOMOUS-BOT-IMPLEMENTED
+        // TODO-HUMAN-REVIEW(nested-containers-inherited-terminal): an
+        // inherited terminal's fdinfo shows the inode its `fstat` shows.
+        // An inherited terminal's one identity, which its `fstat` shows,
+        // before a standard stream's own number. Where metadata is
+        // virtualized, Detcore's fixed number for it, found by the file's
+        // host identity (`inherited_terminal_inode`). Where it is not (record,
+        // replay), `fstat` shows the host's number, which the run's record of
+        // the terminal keeps; a standard stream on it, or a copy of one, shows
+        // that, found by the stream alone (`inherited_terminal_of_stream`),
+        // so the replay, whose descriptors stand in for the recording's,
+        // shows what the recording showed.
+        if guest.config().virtualize_metadata {
+            if let Some(inode) = inherited_terminal_inode(guest.config(), stat.raw_inode()) {
+                return inode;
+            }
+        } else if let Some(terminal) =
+            inherited_terminal_of_stream(guest.config(), resource.as_ref())
+        {
+            return DetInode::mint(terminal.ino);
+        }
         match deterministic_stdio_inode_for_resource(target_fd, resource) {
             Some(inode) => inode,
             // AUTONOMOUS-BOT-IMPLEMENTED
@@ -17250,12 +17274,21 @@ impl<T: RecordOrReplay> Detcore<T> {
                     guest.memory().read_value(statptr.0)?
                 }
             };
-            // A namespace's nsfs file shows the number its link shows.
-            let inode_override = inode_override.or_else(|| {
-                nsfs_inode
-                    .filter(|_| stat.st_mode & libc::S_IFMT == libc::S_IFREG)
-                    .map(DetInode::mint)
-            });
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(nested-containers-inherited-terminal): an
+            // inherited terminal's one identity in every stat.
+            // An inherited terminal shows its one identity, whatever path or
+            // descriptor reached it, so the stat of its name is its standard
+            // stream's fstat (`inherited_terminal_inode`). A namespace's nsfs
+            // file shows the number its link shows.
+            let inode_override =
+                inherited_terminal_inode(guest.config(), DetStat::from(&stat).raw_inode())
+                    .or(inode_override)
+                    .or_else(|| {
+                        nsfs_inode
+                            .filter(|_| stat.st_mode & libc::S_IFMT == libc::S_IFREG)
+                            .map(DetInode::mint)
+                    });
             let mut memory = guest.memory();
             // A placeholder another process made, or an earlier image of this
             // one, becomes known by its identity (`determinize_stat`).
@@ -17387,13 +17420,19 @@ impl<T: RecordOrReplay> Detcore<T> {
                     guest.memory().read_value(statptr.0)?
                 }
             };
-            // A namespace's nsfs file shows the number its link shows
-            // (`handle_stat_family`).
-            let inode_override = inode_override.or_else(|| {
-                nsfs_inode
-                    .filter(|_| u32::from(stat.stx_mode) & libc::S_IFMT == libc::S_IFREG)
-                    .map(DetInode::mint)
-            });
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(nested-containers-inherited-terminal): an
+            // inherited terminal's one identity in every stat.
+            // An inherited terminal shows its one identity, and a namespace's
+            // nsfs file the number its link shows (`handle_stat_family`).
+            let inode_override =
+                inherited_terminal_inode(guest.config(), DetStat::from(&stat).raw_inode())
+                    .or(inode_override)
+                    .or_else(|| {
+                        nsfs_inode
+                            .filter(|_| u32::from(stat.stx_mode) & libc::S_IFMT == libc::S_IFREG)
+                            .map(DetInode::mint)
+                    });
             let mut memory = guest.memory();
             // A placeholder another process made, or an earlier image of this
             // one, becomes known by its identity (`determinize_stat`).
@@ -20185,16 +20224,20 @@ impl<T: RecordOrReplay> Detcore<T> {
     }
 
     /// The number descriptor `fd`'s `fstat` shows for the file whose host stat
-    /// is `stat`, numbered as `Self::determinize_stat` numbers it (a standard
-    /// stream's fixed number, else the run's pool, sighted by name when the
-    /// file has a link), without observing its mtime.
+    /// is `stat`, numbered as `Self::determinize_stat` numbers it (an
+    /// inherited terminal's identity, a standard stream's fixed number, else
+    /// the run's pool, sighted by name when the file has a link), without
+    /// observing its mtime.
     async fn inode_generation_number<G: Guest<Self>>(
         &self,
         guest: &mut G,
         fd: RawFd,
         stat: &libc::stat,
     ) -> DetInode {
-        if let Some(inode) = stdio_inode_override(guest, fd) {
+        if let Some(inode) =
+            inherited_terminal_inode(guest.config(), DetStat::from(stat).raw_inode())
+                .or_else(|| stdio_inode_override(guest, fd))
+        {
             return inode;
         }
         let sighting = if stat.st_nlink > 0 {
@@ -25244,6 +25287,14 @@ impl<T: RecordOrReplay> Detcore<T> {
                         .await?
                     {
                         Some(inode) => DetInode::mint(inode),
+                        // An inherited terminal's node, listed where no mount
+                        // covers it, shows the one identity its stat shows
+                        // (`inherited_terminal_inode`).
+                        None if let Some(inode) =
+                            inherited_terminal_inode(guest.config(), host) =>
+                        {
+                            inode
+                        }
                         None => determinize_listed_inode(guest, host, path, mark).await.0,
                     };
                     let d_off = i64::try_from(start + index as u64 + 1).unwrap_or(i64::MAX);
@@ -26013,6 +26064,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .await?
             {
                 Some(inode) => DetInode::mint(inode),
+                // An inherited terminal's node, listed where no mount covers
+                // it (the host's devpts, with no container), shows the one
+                // identity its stat shows (`inherited_terminal_inode`).
+                None if let Some(inode) = inherited_terminal_inode(guest.config(), host) => inode,
                 None => determinize_named_inode(guest, host, path).await.0,
             };
             call.format

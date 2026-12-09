@@ -1283,6 +1283,14 @@ pub struct Metadata {
     /// Absent means the default scheduler.
     #[serde(default)]
     pub schedule: RecordedSchedule,
+    /// The terminals the recording's guest inherited on its standard
+    /// streams, with their host identities (`crate::inherited_terminals`):
+    /// the recording's own record of them, from which its replay, run with
+    /// no terminal, presents what the recording presented
+    /// (`DetConfig::inherited_terminals`). Empty in a recording made before
+    /// it was recorded, or with no terminal.
+    #[serde(default)]
+    pub inherited_terminals: Vec<detcore_model::config::InheritedTerminal>,
 }
 
 impl Metadata {
@@ -1350,6 +1358,7 @@ impl Metadata {
             cpu_table_digest: None,
             cpu_profile_residual: None,
             schedule: RecordedSchedule::Default,
+            inherited_terminals: Vec::new(),
         })
     }
 
@@ -1684,6 +1693,9 @@ fn record_or_replay_config_with_timer_support(
         host_input_log: None,
         host_input_snapshots: Vec::new(),
         property_snapshot: None,
+        // The recorder sets it from the terminals the guest inherits, and a
+        // replay from the recording's record of them (`Metadata`).
+        inherited_terminals: Vec::new(),
         untraced_code_range: None,
         fatal_core_capture: None,
         fuzz_futexes: false,

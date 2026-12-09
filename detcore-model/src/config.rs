@@ -315,6 +315,34 @@ pub struct PropertyFile {
     pub name: String,
 }
 
+/// A terminal the guest inherits on one or more of its standard streams
+/// ([`Config::inherited_terminals`]). Detcore presents one identity for it
+/// wherever the guest reaches it: the `fstat` of a descriptor on it and the
+/// `stat` of a path to it (its `/dev/pts/N` node, which a plain run's
+/// container binds into its own devpts at the host's name) show the same
+/// device and inode. glibc's `ttyname` takes a name only when the name's stat
+/// is the descriptor's (`is_mytty`: device, inode, mode and rdev), so it then
+/// finds the name, as it does natively.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InheritedTerminal {
+    /// The terminal's host `st_dev`, by which Detcore recognizes it in a stat
+    /// result, whatever path or descriptor reached it. Never shown.
+    pub dev: u64,
+    /// The terminal's host `st_ino`. Never shown.
+    pub ino: u64,
+    /// The standard streams that are this terminal: bit `n` for descriptor
+    /// `n`, 0 to 2.
+    pub streams: u8,
+}
+
+impl InheritedTerminal {
+    /// The lowest standard stream that is this terminal, whose fixed inode
+    /// Detcore presents for it. 8 for none, which no stream has.
+    pub fn lowest_stream(&self) -> u8 {
+        self.streams.trailing_zeros() as u8
+    }
+}
+
 /// The largest `--chaos-timed-wait-spread`: factors from 1/1000 to 1000. A
 /// larger spread would only push overslept wake times toward the end of the
 /// virtual clock's range (a long sleep times a huge factor), where the
@@ -1997,6 +2025,21 @@ pub struct Config {
     #[serde(default)]
     #[clap(skip)]
     pub property_snapshot: Option<PropertySnapshot>,
+
+    /// The terminals the guest inherits on its standard streams, each with
+    /// the host identity of its node and the streams that are it
+    /// ([`InheritedTerminal`]). hermit-cli sets it where it completes the
+    /// configuration, in the container's init (in its own process where there
+    /// is no container), from the standard descriptors the guest inherits;
+    /// never a CLI flag. Empty where no standard stream is a terminal, as in
+    /// each run of `--verify`, which gets `/dev/null` for a terminal stdin
+    /// and a capture of its output. Serialized, because Detcore's stat
+    /// handlers read it in each guest process's tool, which receives this
+    /// `Config` encoded; it came after the legacy form froze, so it never
+    /// enters that form and reads as empty there.
+    #[serde(default)]
+    #[clap(skip)]
+    pub inherited_terminals: Vec<InheritedTerminal>,
 
     /// A guest address range, `[start, end)`, holding code whose syscalls
     /// the backend lets through without Detcore seeing them, which the guest
@@ -3803,7 +3846,10 @@ impl Default for Config {
 /// which has no effect without a PMU timer and reads back as false. So is
 /// [`Config::standard_stream_aliases`], added after this form froze, set only for KVM, which
 /// reads back as unset. So is [`Config::stacktrace_at_schedule_positions`], also added later,
-/// which reads back as false: the DBT runtime takes no stack traces. Every
+/// which reads back as false: the DBT runtime takes no stack traces. So is
+/// [`Config::inherited_terminals`], added later too, which reads back as empty:
+/// only hermit-cli sets it, and it hands a runtime it launches the typed
+/// configuration. Every
 /// other field is serialized exactly as `serde_json::to_string(config)`
 /// serializes it.
 ///
@@ -4465,6 +4511,10 @@ mod legacy_backend_json {
     /// `property_snapshot` came after it too, and only hermit-cli sets it, on
     /// Android, where DBT does not run; it is never written and reads as
     /// unset.
+    /// `inherited_terminals` came after it too: only hermit-cli sets it,
+    /// when it completes a run's configuration, and a run it launches hands
+    /// its runtime the typed configuration, not this form, so it is never
+    /// written and reads as empty.
     /// `rewrite_exclusives_overlay` likewise: the run's global state names the
     /// files the overlay rewrite left, so it is never written and reads as
     /// empty.
@@ -4481,7 +4531,7 @@ mod legacy_backend_json {
     /// `allow_unresolved_restart_codes` came after it too: only the ptrace
     /// backend on aarch64 asks Detcore about restart codes, so it is never
     /// written and reads as false.
-    const FIELDS_WITHOUT_A_LEGACY_KEY: [&str; 68] = [
+    const FIELDS_WITHOUT_A_LEGACY_KEY: [&str; 69] = [
         "backend",
         "strict_schedule_boundaries",
         "record_host_inputs",
@@ -4545,6 +4595,7 @@ mod legacy_backend_json {
         "count_store_exclusives",
         "stacktrace_at_schedule_positions",
         "property_snapshot",
+        "inherited_terminals",
         "watch",
         "watch_from",
         "chaos_instruction_offset",
@@ -4711,7 +4762,10 @@ mod legacy_backend_json {
                 ) => seed.deserialize(BoolDeserializer::new(false)).map(Some),
                 // Empty, as its serde default is.
                 Some(
-                    "rewrite_exclusives_overlay" | "rewrite_exclusives_unmarked" | "autofs_roots",
+                    "rewrite_exclusives_overlay"
+                    | "rewrite_exclusives_unmarked"
+                    | "autofs_roots"
+                    | "inherited_terminals",
                 ) => seed
                     .deserialize(serde_json::Value::Array(Vec::new()))
                     .map(Some)
@@ -5099,6 +5153,7 @@ mod legacy_backend_json {
                 | "count_store_exclusives"
                 | "stacktrace_at_schedule_positions"
                 | "property_snapshot"
+                | "inherited_terminals"
                 | "watch"
                 | "watch_from"
                 | "chaos_instruction_offset"
@@ -6197,6 +6252,7 @@ mod tests {
                 | "count_store_exclusives"
                 | "stacktrace_at_schedule_positions"
                 | "property_snapshot"
+                | "inherited_terminals"
                 | "watch"
                 | "watch_from"
                 | "chaos_instruction_offset"
@@ -6241,17 +6297,18 @@ mod tests {
         // `standard_stream_aliases`, `sleep_registration`, `strict_binder`,
         // `post_crash_timeslice`, `rewrite_exclusives_in_memory`,
         // `stacktrace_at_schedule_positions`, `count_store_exclusives`,
-        // `property_snapshot`, `watch`, `watch_from`, `rewrite_exclusives_overlay`,
+        // `property_snapshot`, `inherited_terminals`, `watch`, `watch_from`,
+        // `rewrite_exclusives_overlay`,
         // `chaos_instruction_offset`, `rewrite_exclusives_overlay_requested`,
         // `rewrite_exclusives_unmarked`, `untrap_passthrough_syscalls`,
         // `allow_unresolved_restart_codes` and `strict_schedule_boundaries`
-        // none: fourteen more keys and sixty-seven fewer (lenient_replay joined
+        // none: fourteen more keys and sixty-eight fewer (lenient_replay joined
         // them in dh-mvz7y, chaos_timed_wait_spread later, `autofs_roots` and
         // `notice_autofs_eloop` later still, then
-        // `ephemeral_port_range_override`, then `startup_unmonitored`), so
-        // fifty-three keys fewer than fields.
+        // `ephemeral_port_range_override`, then `startup_unmonitored`, then
+        // `inherited_terminals`), so fifty-four keys fewer than fields.
         assert!(!fields.iter().any(|field| field == "shared_dequeue_timers"));
-        assert_eq!(fields.len(), keys.len() + 53);
+        assert_eq!(fields.len(), keys.len() + 54);
     }
 
     /// `record_host_inputs` never enters the legacy form, whatever its value:
@@ -7156,6 +7213,50 @@ mod tests {
                 .unwrap()
                 .untrap_passthrough_syscalls
         );
+    }
+
+    /// `inherited_terminals` never enters the legacy form, whatever its
+    /// value: the legacy string keeps its bytes, and it reads back as empty
+    /// from both the object and the array form. The typed configuration a
+    /// runtime receives keeps it.
+    #[test]
+    fn inherited_terminals_never_enter_the_legacy_form() {
+        let none = Config {
+            backend: BackendCapabilities::DBT,
+            ..Config::default()
+        };
+        let terminal = InheritedTerminal {
+            dev: 25,
+            ino: 35,
+            streams: 0b111,
+        };
+        let one = Config {
+            inherited_terminals: vec![terminal],
+            ..none.clone()
+        };
+        let json = to_legacy_backend_json(&one).unwrap();
+        assert_eq!(json, to_legacy_backend_json(&none).unwrap());
+        assert!(!json.contains("inherited_terminals"), "{json}");
+        assert!(
+            from_legacy_backend_json(&json)
+                .unwrap()
+                .inherited_terminals
+                .is_empty()
+        );
+        let values: Vec<serde_json::Value> = ordered_entries(&json)
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect();
+        let array = serde_json::to_string(&values).unwrap();
+        assert!(
+            from_legacy_backend_json(&array)
+                .unwrap()
+                .inherited_terminals
+                .is_empty()
+        );
+        let typed: Config = serde_json::from_str(&serde_json::to_string(&one).unwrap()).unwrap();
+        assert_eq!(typed.inherited_terminals, vec![terminal]);
+        assert_eq!(terminal.lowest_stream(), 0);
     }
 
     /// `allow_unresolved_restart_codes` never enters the legacy form,

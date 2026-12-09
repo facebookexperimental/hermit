@@ -801,6 +801,48 @@ fn standard_stream_aliases(fds: [Option<std::os::fd::RawFd>; 3]) -> Option<[u8; 
     Some(aliases)
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-inherited-terminal): the record of the
+// terminals a guest inherits, from which Detcore presents one identity each.
+/// The terminals a guest launched from this process inherits on its standard
+/// streams (`DetConfig::inherited_terminals`): each of descriptors 0 to 2 that
+/// is a character device and a terminal (`isatty`), with the host identity of
+/// its node, the streams on one node being one terminal. A closed descriptor,
+/// or one that is not a terminal, is none. Detcore recognizes each terminal by
+/// that identity and presents one device and inode for it, in the `fstat` of
+/// its streams and the `stat` of its name alike, so `ttyname` finds the name.
+pub fn inherited_terminals() -> Vec<detcore_model::config::InheritedTerminal> {
+    let mut terminals: Vec<detcore_model::config::InheritedTerminal> = Vec::new();
+    for fd in libc::STDIN_FILENO..=libc::STDERR_FILENO {
+        // SAFETY: an all-zero stat is a valid value for fstat to overwrite.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fstat writes only the live `stat`; a closed descriptor
+        // fails with EBADF.
+        if unsafe { libc::fstat(fd, &mut stat) } != 0
+            || stat.st_mode & libc::S_IFMT != libc::S_IFCHR
+        {
+            continue;
+        }
+        // SAFETY: isatty only queries the descriptor.
+        if unsafe { libc::isatty(fd) } != 1 {
+            continue;
+        }
+        let stream = 1u8 << fd;
+        match terminals
+            .iter_mut()
+            .find(|terminal| (terminal.dev, terminal.ino) == (stat.st_dev, stat.st_ino))
+        {
+            Some(terminal) => terminal.streams |= stream,
+            None => terminals.push(detcore_model::config::InheritedTerminal {
+                dev: stat.st_dev,
+                ino: stat.st_ino,
+                streams: stream,
+            }),
+        }
+    }
+    terminals
+}
+
 fn ensure_kvm_stdin_reserved() -> io::Result<()> {
     let mut reservation = KVM_STDIN_RESERVATION
         .lock()

@@ -136,11 +136,13 @@ pub(crate) use threads::thread_is_gone;
 pub(crate) mod time;
 pub(crate) mod timerfd;
 
+use crate::config::Config;
 use crate::consts::DET_SPECIAL_INODE_OFFSET;
 use crate::resources::Device;
 use crate::resources::ResourceID;
 use crate::types::DetInode;
 use crate::types::RawFd;
+use crate::types::RawInode;
 
 /// Give inherited standard streams identities that do not depend on backend
 /// loader activity observed before the guest reaches its entry point.
@@ -152,10 +154,51 @@ fn deterministic_stdio_inode(fd: RawFd) -> Option<DetInode> {
         ))
 }
 
+// AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-inherited-terminal): one identity for
+// an inherited terminal, whatever path or descriptor reaches it.
+/// The inode Detcore presents for an inherited terminal
+/// (`Config::inherited_terminals`) whose node has host identity `raw`: the
+/// fixed number of the lowest standard stream that is it
+/// ([`deterministic_stdio_inode`]), in the `fstat` of any descriptor on it
+/// and the `stat` of any path to it alike, so glibc's `ttyname`, which takes
+/// a name only when its stat is the descriptor's, finds the terminal's name.
+/// The terminal is recognized by its host identity alone, which no guest
+/// sees; the number shown comes from the run's record of the terminal, never
+/// from the host's numbers. `None` for any other file.
+pub(crate) fn inherited_terminal_inode(cfg: &Config, raw: RawInode) -> Option<DetInode> {
+    cfg.inherited_terminals
+        .iter()
+        .find(|terminal| (terminal.dev, terminal.ino) == (raw.dev, raw.ino))
+        .and_then(|terminal| deterministic_stdio_inode(RawFd::from(terminal.lowest_stream())))
+}
+
+/// The inherited terminal (`Config::inherited_terminals`) that a descriptor
+/// whose resource is `resource` is on, where the descriptor is one of the
+/// container's standard streams or a copy of one: the terminal whose streams
+/// include that stream. Known from the run's record alone, without the
+/// descriptor's host identity, so a replay, whose descriptors stand in for
+/// its recording's, answers as its recording did.
+pub(crate) fn inherited_terminal_of_stream(
+    cfg: &Config,
+    resource: Option<&ResourceID>,
+) -> Option<crate::config::InheritedTerminal> {
+    let stream = match resource? {
+        ResourceID::Device(Device::ContainerStdin) => 0,
+        ResourceID::Device(Device::ContainerStdout) => 1,
+        ResourceID::Device(Device::ContainerStderr) => 2,
+        _ => return None,
+    };
+    cfg.inherited_terminals
+        .iter()
+        .copied()
+        .find(|terminal| terminal.streams & (1 << stream) != 0)
+}
+
 /// Preserve the existing inherited-stdio slot identities, but do not assign one
 /// to an ordinary file or pipe that has replaced that slot. Aliases above fd 2
-/// retain their existing pooled identity; extending the fixed namespace to
-/// aliases requires consistent path-stat behavior too.
+/// retain their existing pooled identity, except an inherited terminal's
+/// ([`inherited_terminal_inode`]), whose path stat agrees with its streams.
 pub(crate) fn deterministic_stdio_inode_for_resource(
     fd: RawFd,
     resource: Option<ResourceID>,
@@ -171,6 +214,77 @@ pub(crate) fn deterministic_stdio_inode_for_resource(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An inherited terminal presents the fixed number of the lowest
+    /// standard stream that is it, for its node's host identity alone.
+    #[test]
+    fn an_inherited_terminal_presents_its_lowest_streams_number() {
+        let terminal = |streams| crate::config::InheritedTerminal {
+            dev: 25,
+            ino: 35,
+            streams,
+        };
+        let presented = |terminals: Vec<crate::config::InheritedTerminal>, raw| {
+            let cfg = Config {
+                inherited_terminals: terminals,
+                ..Default::default()
+            };
+            inherited_terminal_inode(&cfg, raw)
+        };
+        let node = RawInode::new(25, 35);
+        assert_eq!(
+            presented(vec![terminal(0b111)], node),
+            Some(DetInode::mint(1000))
+        );
+        assert_eq!(
+            presented(vec![terminal(0b110)], node),
+            Some(DetInode::mint(1001))
+        );
+        assert_eq!(
+            presented(vec![terminal(0b100)], node),
+            Some(DetInode::mint(1002))
+        );
+        // Another node, the same inode number on another device, or no
+        // terminal: none.
+        assert_eq!(
+            presented(vec![terminal(0b001)], RawInode::new(25, 36)),
+            None
+        );
+        assert_eq!(
+            presented(vec![terminal(0b001)], RawInode::new(26, 35)),
+            None
+        );
+        assert_eq!(presented(Vec::new(), node), None);
+        // A record naming no stream presents nothing.
+        assert_eq!(presented(vec![terminal(0)], node), None);
+    }
+
+    /// A standard stream, or a copy of one, is on the inherited terminal
+    /// whose streams include it, known from its resource alone.
+    #[test]
+    fn a_standard_stream_names_its_inherited_terminal() {
+        let terminal = crate::config::InheritedTerminal {
+            dev: 25,
+            ino: 35,
+            streams: 0b101,
+        };
+        let cfg = Config {
+            inherited_terminals: vec![terminal],
+            ..Default::default()
+        };
+        let of = |device| inherited_terminal_of_stream(&cfg, Some(&ResourceID::Device(device)));
+        assert_eq!(of(Device::ContainerStdin), Some(terminal));
+        assert_eq!(of(Device::ContainerStdout), None);
+        assert_eq!(of(Device::ContainerStderr), Some(terminal));
+        assert_eq!(inherited_terminal_of_stream(&cfg, None), None);
+        assert_eq!(
+            inherited_terminal_of_stream(
+                &cfg,
+                Some(&ResourceID::FileContents(DetInode::mint(1000)))
+            ),
+            None
+        );
+    }
 
     #[test]
     fn stdio_inode_namespace_is_fixed() {

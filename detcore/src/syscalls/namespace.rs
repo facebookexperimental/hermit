@@ -34,6 +34,7 @@ use reverie::syscalls::Syscall;
 
 use super::deterministic_stdio_inode;
 use super::deterministic_stdio_inode_for_resource;
+use super::inherited_terminal_of_stream;
 use crate::detlog;
 use crate::record_or_replay::RecordOrReplay;
 use crate::tool_global::determinize_inode;
@@ -1547,6 +1548,25 @@ impl<T: RecordOrReplay> Detcore<T> {
                 }
             }
 
+            // AUTONOMOUS-BOT-IMPLEMENTED
+            // TODO-HUMAN-REVIEW(nested-containers-inherited-terminal): a
+            // standard stream on a recorded terminal keeps its name's link.
+            // A standard stream on an inherited terminal, or a copy of one
+            // (`inherited_terminal_of_stream`), links to the terminal's name:
+            // the kernel's text, or in a replay the recording's. Its live
+            // descriptor is not asked, since in a replay it stands in for the
+            // terminal (a pipe that captures the output, say), and a link
+            // made from it would send `ttyname` elsewhere than the recording.
+            let config = guest.config();
+            if guest
+                .thread_state()
+                .with_detfd(fd, |detfd| {
+                    inherited_terminal_of_stream(config, detfd.resource().as_ref()).is_some()
+                })
+                .unwrap_or(false)
+            {
+                return Ok(result);
+            }
             // An nsfs file the guest opened by a namespace link: named as
             // that link named it (`nsfs_descriptor_link`), never by the
             // kernel's text, which carries the host's number.

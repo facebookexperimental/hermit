@@ -4028,6 +4028,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/tty_identity.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/tty_identity.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration tests ttyname_and_tty_name_an_inherited_terminal_under_run_record_and_replay, run_kvm_ttyname_and_tty_name_an_inherited_terminal, an_inherited_terminal_on_every_standard_stream_is_one_file_in_every_mode, an_inherited_terminal_presents_the_same_identity_on_any_host_terminal, without_a_container_an_inherited_terminals_node_is_listed_as_itself and with_no_inherited_terminal_ttyname_and_tty_answer_as_linux compile this guest, which prints what ttyname names on each standard stream, whether the name's stat and the descriptor's fdinfo show the descriptor's fstat (glibc's is_mytty) and, asked, the device and inode that fstat presents or how the name's directory lists it; they require the native names on a pseudo-terminal the test opens under hermit run (ptrace and KVM), record and its replay, one file for a terminal on all three streams under hermit run, record and its replay, the same presented identity on two host terminals, the node listed as itself without a container, and ENOTTY with no terminal, natively, under hermit run and at L2. It remains a guest fixture because a generic manifest cannot give the guest a terminal."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/two_child_after_handler.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/two_child_after_handler.c is owned by hermit-cli/tests/cli.rs: two_children_after_a_handler_return_choose_the_creator compiles this guest, in which two children are created before the creator's ppoll, the first exits while it waits, its SIGCHLD handler returns and the ppoll returns EINTR, and only then is the second child released with no new wait or mask change; it prints which thread each handler ran on and requires the creator twice natively, on KVM and on ptrace at bitwise parity, so a delivery frame that survives the first handler (remembering SIGCHLD's automatic handler block) is caught giving the second exit to the worker."

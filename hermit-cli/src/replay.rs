@@ -175,6 +175,9 @@ impl Replay {
         // The recording container's mount table: the guest's mountinfo and
         // mounts read the bytes they read at recording.
         config.container_mount_table = metadata.container_mount_table.clone();
+        // The terminals the recording's guest inherited, which this replay,
+        // run with no terminal, presents as the recording did.
+        config.inherited_terminals = metadata.inherited_terminals.clone();
         // The recording's `/proc` level: a replay sees the names its recording
         // saw.
         config.proc_level = metadata.proc_level.unwrap_or_default();

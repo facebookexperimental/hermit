@@ -23160,13 +23160,18 @@ impl Tmpfs {
 /// `identity_sources`, or, with none (`--no-namespace`), in this process's own
 /// namespace, on every backend. Either way the config gets a container mount
 /// table, so Detcore renders the guest's mount files. The guest inherits this thread's
-/// seccomp filters, as Hermit installs none besides the backend's own.
+/// seccomp filters, as Hermit installs none besides the backend's own, and this
+/// process's standard descriptors, whose terminals the config records.
 pub(super) fn complete_container_config(
     mut config: DetConfig,
     identity_sources: Option<&IdentityGuard>,
     launch_workdir: Option<&Path>,
 ) -> Result<DetConfig, Error> {
     config.inherited_seccomp = detcore::InheritedSeccomp::measure();
+    // The terminals on the standard descriptors the guest inherits from this
+    // process: each run of `--verify` gets `/dev/null` and captured output
+    // there, so none (`hermit::inherited_terminals`).
+    config.inherited_terminals = hermit::inherited_terminals();
     // Each run of `--verify` is its own container, whose namespace numbers
     // its mounts afresh, so each builds its own table, from the same plan and
     // the same host facts. The table, the identity order and the namespace

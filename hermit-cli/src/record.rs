@@ -79,6 +79,9 @@ impl Record {
         metadata.container_mount_table = mountinfo.container_mount_table;
         metadata.mountinfo_mount_ids_captured = mountinfo_mount_ids.is_some();
         metadata.mountinfo_mount_ids = mountinfo_mount_ids.unwrap_or_default();
+        // The terminals the guest inherits from this process, which the
+        // replay, run with no terminal, takes from the recording.
+        metadata.inherited_terminals = crate::inherited_terminals();
 
         let exe = dir.join(EXE_NAME);
 
@@ -116,6 +119,7 @@ impl Record {
         config.mountinfo_mount_ids_captured = metadata.mountinfo_mount_ids_captured;
         config.mount_id_assignment_order = metadata.mount_id_assignment_order.clone();
         config.container_mount_table = metadata.container_mount_table.clone();
+        config.inherited_terminals = metadata.inherited_terminals.clone();
         config.proc_level = metadata.proc_level.unwrap_or_default();
         metadata.schedule.apply(&mut config);
 
