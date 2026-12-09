@@ -24,6 +24,7 @@ use super::settle_logical_progress;
 use crate::Detcore;
 use crate::parallel_files::DescriptorBinding;
 use crate::parallel_files::FreshFileProof;
+use crate::parallel_files::LeaseOwner;
 use crate::parallel_info::PendingInfo;
 use crate::parallel_owned::LocalWrite;
 use crate::parallel_owned::Request;
@@ -35,6 +36,42 @@ use crate::types::OpenFileId;
 // This first profile is x86-64 only. A raw number never proves its ABI, and
 // the x32 syscall bit is deliberately not removed before comparison.
 const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+
+/// The actual local table stays local, including in ptrace's debug RPC
+/// serialization roundtrip. Never serialize a copy or a caller's boolean as
+/// proof of its holders. Check both sides of the await while the scheduler
+/// separately retains exclusive effect custody and validates task/MM facts.
+struct CreatorTable {
+    owner: LeaseOwner,
+    table: std::sync::Arc<std::sync::Mutex<crate::tool_local::FileMetadata>>,
+}
+
+impl CreatorTable {
+    fn capture<T>(state: &crate::ThreadState<T>) -> Result<Self, reverie::Error> {
+        let retained = Self {
+            owner: LeaseOwner::from_thread_state(state)?,
+            table: std::sync::Arc::clone(&state.file_metadata),
+        };
+        retained.check(state)?;
+        Ok(retained)
+    }
+
+    fn check<T>(&self, state: &crate::ThreadState<T>) -> Result<(), reverie::Error> {
+        if LeaseOwner::from_thread_state(state)? != self.owner
+            || !std::sync::Arc::ptr_eq(&self.table, &state.file_metadata)
+        {
+            return Err(anyhow::anyhow!("logical-owned-file-create-owner-changed").into());
+        }
+        let table = self.table.lock().unwrap();
+        if table.native_exec_files_id() != self.owner.files
+            || self.owner.files.creator() != self.owner.thread
+            || !table.held_only_by(self.owner.process)
+        {
+            return Err(anyhow::anyhow!("logical-owned-file-shared-or-stale-files").into());
+        }
+        Ok(())
+    }
+}
 
 fn require_policy<G, T>(guest: &G) -> Result<(), reverie::Error>
 where
@@ -104,8 +141,9 @@ where
     {
         return Err(anyhow::anyhow!("logical-owned-file-mint-state-mismatch").into());
     }
-    let table = super::HeldTable::new(std::sync::Arc::clone(&state.file_metadata));
-    require_done(request(guest, Request::Mint { proof, table }).await?)?;
+    let table = CreatorTable::capture(state)?;
+    require_done(request(guest, Request::Mint { proof }).await?)?;
+    table.check(guest.thread_state())?;
     let state = guest.thread_state_mut();
     if DescriptorBinding::from_thread_state(state, binding.slot.fd)? != binding
         || state
@@ -135,25 +173,9 @@ where
     if state.parallel_local_write.is_some() {
         return Err(anyhow::anyhow!("logical-owned-file-create-during-native-custody").into());
     }
-    let owner = crate::parallel_files::LeaseOwner::from_thread_state(state)?;
-    let table = std::sync::Arc::clone(&state.file_metadata);
-    require_done(
-        request(
-            guest,
-            Request::PrepareCreate {
-                owner,
-                table: super::HeldTable::new(std::sync::Arc::clone(&table)),
-            },
-        )
-        .await?,
-    )?;
-    let state = guest.thread_state();
-    if crate::parallel_files::LeaseOwner::from_thread_state(state)? != owner
-        || !std::sync::Arc::ptr_eq(&state.file_metadata, &table)
-    {
-        return Err(anyhow::anyhow!("logical-owned-file-create-owner-changed").into());
-    }
-    Ok(())
+    let table = CreatorTable::capture(state)?;
+    require_done(request(guest, Request::PrepareCreate { owner: table.owner }).await?)?;
+    table.check(guest.thread_state())
 }
 
 pub(crate) async fn owned_file_close<G, T>(
@@ -476,6 +498,87 @@ mod tests {
     use reverie::syscalls::SyscallArgs;
 
     use super::*;
+
+    fn creator_state() -> crate::ThreadState<()> {
+        let (config, _scheduler, proof) =
+            crate::scheduler::parallel_runtime::owned_file_test_support::creator();
+        let owner = proof.binding().owner;
+        let mut state = crate::ThreadState::new(owner.thread, &config, ());
+        state.detpid = Some(owner.process);
+        state.mm_id = owner.mm;
+        state.parallel_owned_task = Some(owner.lifetime);
+        assert_eq!(LeaseOwner::from_thread_state(&state).unwrap(), owner);
+        state
+    }
+
+    fn change_creator(state: &mut crate::ThreadState<()>, case: &str) {
+        let other = crate::types::DetPid::from_raw(5);
+        match case {
+            "shared-thread" => state
+                .file_metadata
+                .lock()
+                .unwrap()
+                .join_holder(state.dettid),
+            "shared-process" => state.file_metadata.lock().unwrap().join_holder(other),
+            "unknown-holders" => {
+                // An older/snapshot table without holder inventory is real
+                // representable state, but never evidence of exclusivity.
+                let mut value =
+                    serde_json::to_value(&*state.file_metadata.lock().unwrap()).unwrap();
+                assert!(value.as_object_mut().unwrap().remove("holders").is_some());
+                *state.file_metadata.lock().unwrap() = serde_json::from_value(value).unwrap();
+            }
+            "wrong-files" => {
+                state.file_metadata.lock().unwrap().files_id = crate::types::FilesId::initial(other)
+            }
+            "wrong-owner" => state.detpid = Some(other),
+            "missing-owner" => state.parallel_owned_task = None,
+            "replaced-table" => {
+                let table = state.file_metadata.lock().unwrap().clone();
+                state.file_metadata = std::sync::Arc::new(std::sync::Mutex::new(table));
+            }
+            _ => panic!("unknown test case {case}"),
+        }
+    }
+
+    #[test]
+    fn creator_table_requires_live_private_metadata_before_rpc() {
+        let state = creator_state();
+        CreatorTable::capture(&state).unwrap();
+        for case in [
+            "shared-thread",
+            "shared-process",
+            "unknown-holders",
+            "wrong-files",
+            "wrong-owner",
+            "missing-owner",
+        ] {
+            let mut state = creator_state();
+            change_creator(&mut state, case);
+            assert!(CreatorTable::capture(&state).is_err(), "before RPC: {case}");
+        }
+    }
+
+    #[test]
+    fn creator_table_rechecks_owner_table_and_holders_after_rpc() {
+        for case in [
+            "shared-thread",
+            "shared-process",
+            "unknown-holders",
+            "wrong-files",
+            "wrong-owner",
+            "missing-owner",
+            "replaced-table",
+        ] {
+            let mut state = creator_state();
+            let before = CreatorTable::capture(&state).unwrap();
+            before.check(&state).unwrap();
+            // These are the actual two checker calls used around each await,
+            // including a changed holder inventory in the same Arc.
+            change_creator(&mut state, case);
+            assert!(before.check(&state).is_err(), "after RPC: {case}");
+        }
+    }
 
     #[test]
     fn local_write_keeps_all_original_operands_and_native_abi() {

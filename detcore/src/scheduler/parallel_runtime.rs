@@ -1023,15 +1023,15 @@ impl Scheduler {
             .is_some_and(|runtime| runtime.local_native.contains_key(&tid))
     }
 
-    /// Derive creator eligibility from the live registration and the actual
-    /// retained descriptor table, before open can mutate the namespace. Mint
-    /// repeats this check after the native open; this is not a reusable permit.
+    /// Derive scheduler creator eligibility before open can mutate the
+    /// namespace. The frontend checks the actual local descriptor table on
+    /// both sides of this RPC; its Arc never crosses the transport. Mint
+    /// repeats the scheduler check after open, without a reusable permit.
     fn owned_file_create_eligibility(
         &self,
         tid: DetTid,
         mm: MmId,
         owner: crate::parallel_files::LeaseOwner,
-        table: &crate::tool_global::HeldTable,
     ) -> Result<DetPid, String> {
         self.logical_effect_is_exclusive(tid)?;
         let process = self
@@ -1077,7 +1077,9 @@ impl Scheduler {
         {
             return Err("logical-owned-file-parent-not-live".into());
         }
-        table.check_owned_file_creator(owner)?;
+        if owner.files.creator() != tid {
+            return Err("logical-owned-file-shared-or-stale-files".into());
+        }
         Ok(parent)
     }
 
@@ -1119,11 +1121,11 @@ impl Scheduler {
             self.logical_effect_is_exclusive(tid)?;
         }
         let create_parent = match &request {
-            Request::PrepareCreate { owner, table } => {
-                Some(self.owned_file_create_eligibility(tid, mm, *owner, table)?)
+            Request::PrepareCreate { owner } => {
+                Some(self.owned_file_create_eligibility(tid, mm, *owner)?)
             }
-            Request::Mint { proof, table } => {
-                Some(self.owned_file_create_eligibility(tid, mm, proof.binding().owner, table)?)
+            Request::Mint { proof } => {
+                Some(self.owned_file_create_eligibility(tid, mm, proof.binding().owner)?)
             }
             _ => None,
         };
@@ -1754,13 +1756,13 @@ pub(crate) mod owned_file_test_support {
     use crate::parallel_files::DescriptorBinding;
     use crate::parallel_files::FreshFileProof;
     use crate::parallel_files::LeaseOwner;
-    use crate::tool_global::HeldTable;
 
     /// Model inputs, not Linux file-creation evidence. Custody and registry
     /// transitions below use the production methods; real guest tests must
     /// independently establish the successful O_EXCL/open facts.
-    pub(crate) fn creator() -> (Config, Scheduler, FreshFileProof, HeldTable) {
+    pub(crate) fn creator() -> (Config, Scheduler, FreshFileProof) {
         let config = Config {
+            sequentialize_threads: true,
             experimental_parallel_processes: 2,
             experimental_parallel_policy:
                 detcore_model::config::ExperimentalParallelPolicy::LogicalOwnedFiles,
@@ -1806,19 +1808,13 @@ pub(crate) mod owned_file_test_support {
             "binding": binding, "inode": crate::types::DetInode::mint(41),
         }))
         .unwrap();
-        (
-            config,
-            scheduler,
-            proof,
-            HeldTable::new(Arc::new(Mutex::new(metadata))),
-        )
+        (config, scheduler, proof)
     }
 
     pub(crate) fn computing(
         config: &Config,
         scheduler: &mut Scheduler,
         proof: FreshFileProof,
-        table: HeldTable,
     ) -> (DescriptorBinding, u64) {
         let binding = proof.binding();
         let tid = binding.owner.thread;
@@ -1826,7 +1822,7 @@ pub(crate) mod owned_file_test_support {
             .owned_file_request(
                 tid,
                 binding.owner.mm,
-                crate::parallel_owned::Request::Mint { proof, table },
+                crate::parallel_owned::Request::Mint { proof },
             )
             .unwrap();
         let runtime = scheduler.parallel_runtime.as_mut().unwrap();
@@ -1857,8 +1853,8 @@ pub(crate) mod owned_file_test_support {
     }
 
     pub(crate) fn native() -> (Config, Scheduler, DescriptorBinding) {
-        let (config, mut scheduler, proof, table) = creator();
-        let (binding, region) = computing(&config, &mut scheduler, proof, table);
+        let (config, mut scheduler, proof) = creator();
+        let (binding, region) = computing(&config, &mut scheduler, proof);
         scheduler
             .owned_file_request(
                 binding.owner.thread,
@@ -1996,8 +1992,10 @@ mod tests {
     fn fresh_create_eligibility_is_derived_and_mint_rechecks_it() {
         use crate::parallel_owned::Request;
         use crate::parallel_owned::Response;
-        use crate::tool_global::HeldTable;
 
+        // Shared/unknown local tables are checked by the production frontend
+        // CreatorTable controls; a lost serialized HeldTable is replaced by
+        // the full-envelope roundtrip control. No caller boolean replaces it.
         for case in [
             "private",
             "root",
@@ -2005,11 +2003,9 @@ mod tests {
             "child",
             "thread",
             "shared-mm",
-            "shared-files",
-            "missing-table",
             "stale-owner",
         ] {
-            let (_config, mut scheduler, proof, mut table) = owned_file_test_support::creator();
+            let (_config, mut scheduler, proof) = owned_file_test_support::creator();
             let mut owner = proof.binding().owner;
             let child = owner.thread;
             let parent = tid(1);
@@ -2025,14 +2021,6 @@ mod tests {
                 "shared-mm" => {
                     scheduler.record_thread_mm(parent, owner.mm);
                 }
-                "shared-files" => {
-                    let mut metadata = crate::tool_local::FileMetadata::new(child);
-                    metadata.join_holder(parent);
-                    table = HeldTable::new(Arc::new(Mutex::new(metadata)));
-                }
-                "missing-table" => {
-                    table = serde_json::from_str("null").unwrap();
-                }
                 "stale-owner" => {
                     owner.mm = MmId::initial(parent);
                 }
@@ -2042,10 +2030,7 @@ mod tests {
             let result = scheduler.owned_file_request(
                 child,
                 proof.binding().owner.mm,
-                Request::PrepareCreate {
-                    owner,
-                    table: table.clone(),
-                },
+                Request::PrepareCreate { owner },
             );
             if case == "private" {
                 assert_eq!(result, Ok(Response::Done));
@@ -2053,7 +2038,7 @@ mod tests {
                 // actual child inventory changes before Mint.
                 scheduler.thread_tree.add_child(child, tid(5), true);
                 assert_eq!(
-                    scheduler.owned_file_request(child, owner.mm, Request::Mint { proof, table }),
+                    scheduler.owned_file_request(child, owner.mm, Request::Mint { proof }),
                     Err("logical-owned-file-child-notification-obligation".into())
                 );
             } else {
@@ -2074,9 +2059,8 @@ mod tests {
 
     #[test]
     fn failed_local_begin_keeps_ticket_custody_and_cannot_continue() {
-        let (config, mut scheduler, proof, table) = owned_file_test_support::creator();
-        let (binding, region) =
-            owned_file_test_support::computing(&config, &mut scheduler, proof, table);
+        let (config, mut scheduler, proof) = owned_file_test_support::creator();
+        let (binding, region) = owned_file_test_support::computing(&config, &mut scheduler, proof);
         let runtime = scheduler.parallel_runtime.as_mut().unwrap();
         // The boundary is stale only after the real registry reservation and
         // stopped-owner check. This deliberately exercises a partial failure.

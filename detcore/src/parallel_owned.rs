@@ -35,11 +35,9 @@ pub(crate) struct LocalWrite {
 pub enum Request {
     PrepareCreate {
         owner: LeaseOwner,
-        table: crate::tool_global::HeldTable,
     },
     Mint {
         proof: FreshFileProof,
-        table: crate::tool_global::HeldTable,
     },
     Status(Option<OpenFileId>),
     Begin {

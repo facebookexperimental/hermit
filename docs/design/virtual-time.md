@@ -499,12 +499,15 @@ prototype for independent files, not general filesystem concurrency.
 
 Before a fresh create can change the namespace, the scheduler checks the live
 task incarnation, exclusive effect custody, private MM, single-threaded process,
-absence of children, live parent and the actual descriptor table's sole holder.
-The successful-open Mint repeats these checks; the earlier answer is not a
-reusable grant. An initial/root process therefore refuses before `O_EXCL`, not
-after creating an unleased file. These checks derive retained state, not
-caller-supplied independence assertions. Direct decision-table controls and
-real refusal guests are separate evidence requirements.
+absence of children and live parent. The frontend checks the actual descriptor
+table's sole holder and native identity before and after that RPC, retaining
+the same local Arc and owner while custody remains exclusive. The live table
+does not cross the transport: ptrace's debug RPC serialization deliberately
+cannot carry an Arc. The successful-open Mint repeats both sets of checks;
+the earlier answer is not a reusable grant. An initial/root process therefore
+refuses before `O_EXCL`, not after creating an unleased file. These checks derive
+retained state, not caller-supplied independence assertions. Direct table
+controls and real refusal guests are separate evidence requirements.
 
 The write count is an explicit profile admission rule: `0..=65536` bytes,
 including the unchanged one-byte case. The stopped original syscall's exact

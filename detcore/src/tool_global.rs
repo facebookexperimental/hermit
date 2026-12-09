@@ -9376,8 +9376,9 @@ pub enum SignalScope {
 /// but the declared domain-16 payload type changes.
 /// 70 binds FileWriteTicket's exact native write length.
 /// 71 binds pre-create ownership checks and Mint's retained table.
-/// 71 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 71;
+/// 72 keeps actual table checks local; owned RPCs carry owner/proof values.
+/// 72 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 72;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -9404,24 +9405,6 @@ impl HeldTable {
     /// `table`, to hold.
     pub(crate) fn new(table: Arc<Mutex<crate::tool_local::FileMetadata>>) -> Self {
         Self(Some(table))
-    }
-
-    pub(crate) fn check_owned_file_creator(
-        &self,
-        owner: crate::parallel_files::LeaseOwner,
-    ) -> Result<(), String> {
-        let table = self
-            .0
-            .as_ref()
-            .ok_or("logical-owned-file-live-table-required")?;
-        let table = table.lock().unwrap();
-        if table.native_exec_files_id() != owner.files
-            || owner.files.creator() != owner.thread
-            || !table.held_only_by(owner.process)
-        {
-            return Err("logical-owned-file-shared-or-stale-files".into());
-        }
-        Ok(())
     }
 }
 
@@ -23539,9 +23522,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fresh_create_and_mint_survive_the_debug_rpc_roundtrip() {
+        use crate::parallel_owned::Request;
+        use crate::parallel_owned::Response;
+
+        let (config, scheduler, proof) =
+            crate::scheduler::parallel_runtime::owned_file_test_support::creator();
+        let mut state = GlobalState::initialize(&config, false);
+        state.sched = std::sync::Arc::new(Mutex::new(scheduler));
+        let owner = proof.binding().owner;
+        let before = serde_json::to_value(&*state.global_time.lock().unwrap()).unwrap();
+        // This is the complete production envelope and exactly the ptrace
+        // WrappedFrom::send_rpc debug codec. The fixture's creation proof is
+        // model input, not a claim that this test executes native O_EXCL.
+        for request in [Request::PrepareCreate { owner }, Request::Mint { proof }] {
+            let envelope = (
+                DetTime::new(&config),
+                owner.mm,
+                GlobalRequest::OwnedFile(request),
+            );
+            let encoded =
+                bincode::serde::encode_to_vec(&envelope, bincode::config::legacy()).unwrap();
+            let (decoded, used): ((DetTime, MmId, GlobalRequest), usize) =
+                bincode::serde::decode_from_slice(&encoded, bincode::config::legacy()).unwrap();
+            assert_eq!(used, encoded.len());
+            assert!(decoded.0.same_history(&envelope.0));
+            assert_eq!(decoded.1, envelope.1);
+            assert_eq!(
+                state
+                    .receive_rpc(Tid::from_raw(owner.thread.as_raw()), decoded)
+                    .await,
+                (None, GlobalResponse::OwnedFile(Ok(Response::Done))),
+                "a private creator must survive the actual debug RPC roundtrip"
+            );
+            assert_eq!(
+                serde_json::to_value(&*state.global_time.lock().unwrap()).unwrap(),
+                before
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn fresh_create_rpc_rejects_record_and_replay_configuration() {
         for replay in [false, true] {
-            let (config, scheduler, proof, table) =
+            let (config, scheduler, proof) =
                 crate::scheduler::parallel_runtime::owned_file_test_support::creator();
             let mut state = GlobalState::initialize(&config, false);
             state.cfg.recordreplay_modes = !replay;
@@ -23556,7 +23580,7 @@ mod tests {
                             DetTime::new(&config),
                             owner.mm,
                             GlobalRequest::OwnedFile(
-                                crate::parallel_owned::Request::PrepareCreate { owner, table }
+                                crate::parallel_owned::Request::PrepareCreate { owner }
                             )
                         )
                     )
@@ -24902,6 +24926,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn fresh_create_helper_checks_live_table_before_and_after_rpc() {
+        for phase in ["private", "before", "after"] {
+            let (config, _scheduler, proof) =
+                crate::scheduler::parallel_runtime::owned_file_test_support::creator();
+            let owner = proof.binding().owner;
+            let mut thread = crate::ThreadState::new(owner.thread, &config, ());
+            thread.detpid = Some(owner.process);
+            thread.mm_id = owner.mm;
+            thread.parallel_owned_task = Some(owner.lifetime);
+            let other = DetPid::from_raw(5);
+            if phase == "before" {
+                thread.file_metadata.lock().unwrap().join_holder(other);
+            }
+            let history = thread.thread_logical_time.clone();
+            let mut guest = CannedAnswerGuest {
+                config: &config,
+                thread,
+                answer: GlobalResponse::OwnedFile(Ok(crate::parallel_owned::Response::Done)),
+                requests: Mutex::new(Vec::new()),
+                share_files_on_rpc: (phase == "after").then_some(other),
+            };
+            let result = super::owned_file_prepare_create(&mut guest).await;
+            assert_eq!(result.is_ok(), phase == "private", "{phase}");
+            assert_eq!(
+                guest.requests.lock().unwrap().len(),
+                usize::from(phase != "before"),
+                "an already shared table must refuse before sending any request"
+            );
+            assert!(guest.thread.thread_logical_time.same_history(&history));
+        }
+    }
+
     /// A guest whose scheduler answers every request with `answer`, for the
     /// checks `send_and_update_time` makes on an answer. Every other guest
     /// operation fails.
@@ -24910,6 +24967,7 @@ mod tests {
         thread: crate::ThreadState<()>,
         answer: GlobalResponse,
         requests: Mutex<Vec<GlobalRequest>>,
+        share_files_on_rpc: Option<DetPid>,
     }
 
     #[reverie::tool]
@@ -24919,6 +24977,9 @@ mod tests {
             message: <GlobalState as GlobalTool>::Request,
         ) -> <GlobalState as GlobalTool>::Response {
             self.requests.lock().unwrap().push(message.2);
+            if let Some(peer) = self.share_files_on_rpc {
+                self.thread.file_metadata.lock().unwrap().join_holder(peer);
+            }
             (None, self.answer.clone())
         }
 
@@ -25012,6 +25073,7 @@ mod tests {
         // A boundary adapter control, not a forged backend custody proof.
         // CannedAnswerGuest panics if the adapter tries another clock read.
         let mut guest = CannedAnswerGuest {
+            share_files_on_rpc: None,
             config: &config,
             thread,
             answer: GlobalResponse::LogicalEffect(Err("endpoint-probe".into())),
@@ -25082,6 +25144,7 @@ mod tests {
                     .install(crate::preemptions::callback_history::Startup::default());
             }
             let mut guest = CannedAnswerGuest {
+                share_files_on_rpc: None,
                 config: &config,
                 thread,
                 answer: answer.clone(),

@@ -506,6 +506,7 @@ mod tests {
         // the compiled Rust revision guard; all prior tuples remain intact.
         (70, "fe0bb42741925862", "878bf500cb907b38"),
         (71, "feccf4b95dc0c826", "878bf500cb907b38"),
+        (72, "8b8d729d951ae729", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
