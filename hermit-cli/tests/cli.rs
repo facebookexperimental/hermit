@@ -67239,6 +67239,425 @@ fn a_claimed_sigchld_survives_another_signal_and_a_dropped_copy() {
     }
 }
 
+static SIGNALFD_WAKE_SOURCES_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// The guest of the signalfd wake-source tests
+/// ([`a_signalfd_read_wakes_for_a_childs_stop_and_continue_as_on_linux`] and
+/// the tests after it).
+fn signalfd_wake_sources_guest() -> &'static Path {
+    SIGNALFD_WAKE_SOURCES_GUEST.get_or_init(|| {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("hermit-cli should be inside the repository");
+        let build_root = process_build_root("signalfd-wake-sources");
+        fs::create_dir_all(&build_root).expect("failed to create signalfd-wake-sources directory");
+        let guest = build_root.join("signalfd_wake_sources");
+        let output = Command::new("cc")
+            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(repository.join("tests/c/signalfd_wake_sources.c"))
+            .arg("-o")
+            .arg(&guest)
+            .output()
+            .expect("failed to compile signalfd-wake-sources guest");
+        assert!(
+            output.status.success(),
+            "signalfd-wake-sources guest compilation failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        guest
+    })
+}
+
+/// `mode` of the wake-source guest natively, then under
+/// `hermit run --strict --verify --verify-strict`: the native line, and at
+/// bitwise parity with nonzero compared INFO messages.
+fn assert_signalfd_wake_matches_linux_at_parity(mode: &str, native_line: &str) {
+    let guest = signalfd_wake_sources_guest();
+    let native = Command::new(guest)
+        .arg(mode)
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run the signalfd-wake-sources guest natively");
+    assert!(native.status.success(), "{mode} native: {native:?}");
+    assert_eq!(stdout(&native), native_line, "{mode} native");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let verdict = directory.path().join("verify.json");
+    let (status, log) = run_with_deadline(
+        hermit_command(&[
+            "--log=info",
+            "run",
+            "--strict",
+            "--verify",
+            "--verify-strict",
+            "--verify-json",
+            verdict.to_str().unwrap(),
+            "--timeout",
+            "60",
+            "--",
+            guest.to_str().unwrap(),
+            mode,
+        ]),
+        directory.path(),
+        Duration::from_secs(180),
+        false,
+    );
+    let out = fs::read_to_string(directory.path().join("deadline-run.stdout"))
+        .expect("failed to read the guest's stdout");
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(0),
+        "{mode}: stdout:\n{out}\nstderr:\n{log}"
+    );
+    assert_eq!(out, native_line, "{mode}: stderr:\n{log}");
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(&verdict).expect("read verify.json")).unwrap();
+    let compared = &report["compared_log_messages"];
+    assert!(
+        report["bitwise_parity"] == true
+            && compared["left"].as_u64().is_some_and(|count| count > 0)
+            && compared["left"] == compared["right"],
+        "{mode}: not at bitwise parity: {report}"
+    );
+}
+
+/// A blocking signalfd read wakes for a child's stop and continue as it does
+/// for its exit, as on Linux, deterministically (milestone seat A, item D1:
+/// the turn-based wait of d59c9ef0 covered child exits by #579's
+/// exit-publication hold, and these other SIGCHLD codes were not shown). The
+/// child stops itself with SIGTSTP (Reverie's ptrace backend never delivers a
+/// SIGSTOP to a guest) and main continues it with SIGCONT: the reads give
+/// CLD_STOPPED by SIGTSTP, CLD_CONTINUED by SIGCONT and CLD_EXITED with 7
+/// (`do_notify_parent_cldstop`, kernel/signal.c:2163 at v6.12, sent from
+/// `ptrace_stop` :2323 for a traced child whose tracer is not its parent, and
+/// for CLD_CONTINUED from `get_signal` :2735), at bitwise parity.
+#[test]
+fn a_signalfd_read_wakes_for_a_childs_stop_and_continue_as_on_linux() {
+    assert_signalfd_wake_matches_linux_at_parity("cldstop", "cldstop: 5/20 6/18 1/7\n");
+}
+
+/// A blocking signalfd read wakes for SIGIO from a pipe the guest made, as on
+/// Linux, deterministically: the write that makes the pipe readable is a
+/// guest call, made in its writer's turn, and Linux sends the owner SIGIO in
+/// that call (`pipe_write` calls `kill_fasync`, fs/pipe.c at v6.12), so the
+/// waiting read finds it at a turn the schedule decides.
+#[test]
+fn a_signalfd_read_wakes_for_sigio_from_a_guest_pipe_as_on_linux() {
+    assert_signalfd_wake_matches_linux_at_parity("sigio-int", "sigio-int: signal 29 code 128\n");
+}
+
+/// Arming SIGIO on a descriptor that the outside feeds is refused by name on
+/// the ptrace backend: Linux would send the owner SIGIO when data arrives, at
+/// a moment host timing decides (`kill_fasync`, fs/fcntl.c), and a signalfd
+/// read waiting in Detcore's turns, or any other wait for SIGIO, would end at
+/// a turn that timing chose (milestone seat A, item D1). Here fd 0 is a pipe
+/// whose writer, this test, stays open. Natively both calls succeed
+/// (`sigio-ext: setown 0, setfl 0`); under Hermit the one that would complete
+/// the producer, `F_SETFL` with `O_ASYNC` once main is the owner, fails with
+/// EPERM and a WARN that names it, and nothing is armed.
+#[test]
+fn arming_sigio_on_a_descriptor_the_outside_feeds_is_refused_by_name() {
+    let guest = signalfd_wake_sources_guest();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (status, log) = run_with_deadline(
+        hermit_command(&[
+            "run",
+            "--strict",
+            "--timeout",
+            "60",
+            "--",
+            guest.to_str().unwrap(),
+            "sigio-ext",
+        ]),
+        directory.path(),
+        Duration::from_secs(180),
+        true,
+    );
+    let out = fs::read_to_string(directory.path().join("deadline-run.stdout"))
+        .expect("failed to read the guest's stdout");
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(0),
+        "stdout:\n{out}\nstderr:\n{log}"
+    );
+    assert_eq!(
+        out, "sigio-ext: setown 0, setfl -1 EPERM\n",
+        "stderr:\n{log}"
+    );
+    assert!(
+        log.contains("HERMIT_HOST_TIMED_PRODUCER_REFUSED call=fcntl(F_SETFL) fd=0"),
+        "the refusal is not named:\n{log}"
+    );
+}
+
+/// `command` started from a shell that first runs `ulimit {limit}`, as the
+/// validation envelope bounds each run by CPU time
+/// (`(ulimit -t {SMOKE_CPU_S}; timeout ... hermit run --strict --verify ...)`,
+/// scripts/lib/validate_envelope.rs).
+fn under_ulimit(command: &Command, limit: &str) -> Command {
+    let mut shell = Command::new("bash");
+    shell
+        .arg("-c")
+        .arg(format!("ulimit {limit} && exec \"$@\""))
+        .arg("bash")
+        .arg(command.get_program())
+        .args(command.get_args());
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => shell.env(key, value),
+            None => shell.env_remove(key),
+        };
+    }
+    if let Some(directory) = command.get_current_dir() {
+        shell.current_dir(directory);
+    }
+    shell
+}
+
+/// A CPU-time limit that hermit inherits, as the validation envelope's
+/// `ulimit -t` sets one around `hermit run --strict --verify`, is an input of
+/// the run, not a refusal, and is left as it is: a run that never reaches it
+/// is untouched, here at bitwise parity with nonzero compared INFO messages,
+/// and the guest's first image declares it in the compared log, both limits
+/// at the 600 s `ulimit -t 600` set (milestone seat A, item D1).
+#[test]
+fn a_strict_verify_run_under_the_envelopes_cpu_bound_stays_at_bitwise_parity() {
+    let guest = signalfd_wake_sources_guest();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let verdict = directory.path().join("verify.json");
+    let logs = directory.path().join("verify-logs");
+    let (status, log) = run_with_deadline(
+        under_ulimit(
+            &hermit_command(&[
+                "--log=info",
+                "run",
+                "--strict",
+                "--verify",
+                "--verify-strict",
+                "--verify-json",
+                verdict.to_str().unwrap(),
+                "--keep-logs",
+                "--verify-log-dir",
+                logs.to_str().unwrap(),
+                "--",
+                guest.to_str().unwrap(),
+                "sigio-int",
+            ]),
+            "-t 600",
+        ),
+        directory.path(),
+        Duration::from_secs(180),
+        false,
+    );
+    let out = fs::read_to_string(directory.path().join("deadline-run.stdout"))
+        .expect("failed to read the guest's stdout");
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(0),
+        "stdout:\n{out}\nstderr:\n{log}"
+    );
+    assert_eq!(out, "sigio-int: signal 29 code 128\n", "stderr:\n{log}");
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(&verdict).expect("read verify.json")).unwrap();
+    let compared = &report["compared_log_messages"];
+    assert!(
+        report["bitwise_parity"] == true
+            && compared["left"].as_u64().is_some_and(|count| count > 0)
+            && compared["left"] == compared["right"],
+        "not at bitwise parity: {report}"
+    );
+    let kept = fs::read_dir(&logs)
+        .expect("read the kept verify logs")
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert!(
+        !kept.is_empty()
+            && kept.iter().all(|run_log| {
+                run_log.contains(
+                    "the guest starts under the CPU-time limits RLIMIT_CPU soft 600 s hard 600 s \
+                     (a declared input)",
+                )
+            }),
+        "a kept log does not declare the limit ({} kept)",
+        kept.len()
+    );
+}
+
+/// A signalfd read takes the SIGXCPU the kernel sends when the process's CPU
+/// time reaches its soft `RLIMIT_CPU` (`check_process_timers`,
+/// kernel/time/posix-cpu-timers.c:937, the send at :990, at v6.12): natively
+/// "xcpu: signal 24 code 128" (SI_KERNEL). That moment is one host CPU time
+/// decides, so under Hermit the read that finds it ends the run by name,
+/// with determinism lost, and no guest output (milestone seat A, item D1).
+/// The guest spins alone until the signal is pending, so hermit's own
+/// process, which spends under two seconds of CPU on such a run, stays short
+/// of the 4 s limit; a guest that waits in a signalfd read while another of
+/// its threads spins makes hermit spend as much as the spinner, and hermit
+/// then ends the run for its own SIGXCPU (`hermits_own_sigxcpu_ends_the_run_by_name`).
+#[test]
+fn a_signalfd_read_of_the_kernels_sigxcpu_ends_the_run_by_name() {
+    let guest = signalfd_wake_sources_guest();
+    let mut native = under_ulimit(Command::new(guest).arg("xcpu"), "-S -t 4");
+    let native = native
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run the signalfd-wake-sources guest natively");
+    assert!(native.status.success(), "xcpu native: {native:?}");
+    assert_eq!(stdout(&native), "xcpu: signal 24 code 128\n", "xcpu native");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (status, log) = run_with_deadline(
+        under_ulimit(
+            &hermit_command(&["run", "--strict", "--", guest.to_str().unwrap(), "xcpu"]),
+            "-S -t 4",
+        ),
+        directory.path(),
+        Duration::from_secs(180),
+        false,
+    );
+    let out = fs::read_to_string(directory.path().join("deadline-run.stdout"))
+        .expect("failed to read the guest's stdout");
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "stdout:\n{out}\nstderr:\n{log}"
+    );
+    assert_eq!(out, "", "stderr:\n{log}");
+    assert!(
+        log.contains("HERMIT_HOST_TIMED_SIGNAL_REFUSED signum=24 (SIGXCPU) dtid=")
+            && log.contains("determinism lost"),
+        "the run did not end by name for the guest's SIGXCPU:\n{log}"
+    );
+}
+
+/// The kernel's SIGXCPU delivered to a guest, whose default action would
+/// kill it at the limit with a core dump (signal(7); seen natively with
+/// `ulimit -S -t 2`, not run here to keep the host's core handler out of
+/// the test), ends the run by name, with determinism lost, before it is
+/// delivered (milestone seat A, item D1).
+#[test]
+fn the_kernels_sigxcpu_delivered_to_a_guest_ends_the_run_by_name() {
+    let guest = signalfd_wake_sources_guest();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (status, log) = run_with_deadline(
+        under_ulimit(
+            &hermit_command(&[
+                "run",
+                "--strict",
+                "--",
+                guest.to_str().unwrap(),
+                "xcpu-deliver",
+            ]),
+            "-S -t 4",
+        ),
+        directory.path(),
+        Duration::from_secs(180),
+        false,
+    );
+    let out = fs::read_to_string(directory.path().join("deadline-run.stdout"))
+        .expect("failed to read the guest's stdout");
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "stdout:\n{out}\nstderr:\n{log}"
+    );
+    assert_eq!(out, "", "stderr:\n{log}");
+    assert!(
+        log.contains("HERMIT_HOST_TIMED_SIGNAL_REFUSED signum=24 (SIGXCPU) dtid=")
+            && log.contains("determinism lost"),
+        "the run did not end by name for the guest's SIGXCPU:\n{log}"
+    );
+}
+
+/// Hermit's own process ends the run by name for the kernel's SIGXCPU too:
+/// under a soft `RLIMIT_CPU` of a second, a guest's two million system calls
+/// cost the process that runs the scheduler, the container's init, far more
+/// CPU than the guest, so it reaches the limit first, and the handler hermit
+/// installed before it cloned that process exits with the policy-refusal
+/// status and the reason (milestone seat A, item D1). Hermit's own SIGKILL at
+/// a hard limit stays its launcher's to see.
+#[test]
+fn hermits_own_sigxcpu_ends_the_run_by_name() {
+    let guest = signalfd_wake_sources_guest();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (status, log) = run_with_deadline(
+        under_ulimit(
+            &hermit_command(&["run", "--strict", "--", guest.to_str().unwrap(), "syscalls"]),
+            "-S -t 1",
+        ),
+        directory.path(),
+        Duration::from_secs(180),
+        false,
+    );
+    let out = fs::read_to_string(directory.path().join("deadline-run.stdout"))
+        .expect("failed to read the guest's stdout");
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "stdout:\n{out}\nstderr:\n{log}"
+    );
+    assert!(
+        log.contains(
+            "HERMIT_HOST_TIMED_SIGNAL_REFUSED signum=24 (SIGXCPU) process=hermit: the kernel \
+             sent hermit SIGXCPU"
+        ) && log.contains("RLIMIT_CPU soft 1 s hard unlimited"),
+        "hermit did not end the run by name for its own SIGXCPU:\nstdout:\n{out}\nstderr:\n{log}"
+    );
+}
+
+/// A guest process killed by the SIGKILL the kernel sends at a hard
+/// `RLIMIT_CPU` ends the run by name, with determinism lost: `ulimit -t 4`
+/// sets both limits to 4 s, and the kernel checks the hard one first and
+/// sends SIGKILL alone (`check_process_timers`,
+/// kernel/time/posix-cpu-timers.c:985-986 at v6.12; natively the spinning
+/// guest is killed). No guest and no part of Hermit sent that SIGKILL, so
+/// the scheduler names it when the death is reported (milestone seat A, item
+/// D1). Hermit's own process, which spends under two seconds of CPU on such
+/// a run, stays short of the limit while the guest spins.
+#[test]
+fn a_guests_death_by_a_hard_cpu_limit_ends_the_run_by_name() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let guest = signalfd_wake_sources_guest();
+    let native = under_ulimit(Command::new(guest).arg("xcpu-deliver"), "-t 4")
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run the signalfd-wake-sources guest natively");
+    assert_eq!(
+        native.status.signal(),
+        Some(libc::SIGKILL),
+        "xcpu-deliver native under ulimit -t 4: {native:?}"
+    );
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (status, log) = run_with_deadline(
+        under_ulimit(
+            &hermit_command(&[
+                "run",
+                "--strict",
+                "--",
+                guest.to_str().unwrap(),
+                "xcpu-deliver",
+            ]),
+            "-t 4",
+        ),
+        directory.path(),
+        Duration::from_secs(180),
+        false,
+    );
+    let out = fs::read_to_string(directory.path().join("deadline-run.stdout"))
+        .expect("failed to read the guest's stdout");
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "stdout:\n{out}\nstderr:\n{log}"
+    );
+    assert_eq!(out, "", "stderr:\n{log}");
+    assert!(
+        log.contains("HERMIT_HOST_TIMED_SIGNAL_REFUSED signum=9 (SIGKILL) process=")
+            && log.contains("RLIMIT_CPU soft 4 s hard 4 s")
+            && log.contains("determinism lost"),
+        "the run did not end by name for the guest's SIGKILL:\n{log}"
+    );
+}
+
 /// Each SIGCHLD copy is accounted for as Linux does (the re-checks of
 /// https://github.com/rrnewton/hermit/pull/4131): a sibling in `sigsuspend`
 /// whose mask blocks SIGCHLD cannot take the child's copy, so the main

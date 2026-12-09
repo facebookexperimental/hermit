@@ -95,6 +95,30 @@ use crate::tool_local::finish_partial_record_or_replay_write;
 use crate::types::*;
 
 pub(crate) mod descriptor_directory;
+
+/// Whether descriptor `fd` of the calling thread may be one the outside
+/// feeds (milestone seat A, item D1): a pipe, a socket, or another file (a
+/// terminal or another device, a FIFO opened by name) that is not guest-held
+/// (`DetFd::is_guest_held`: only guests hold its other end, so only a guest
+/// action can change its readiness, the proof a poll's
+/// `polls_guest_state_only` rests on). Its SIGIO or SIGURG would come when
+/// the outside acts, at a moment host timing decides. A regular file or a
+/// directory has no `fasync` and signals nothing; the kernel's file type
+/// tells it apart afterwards (`Detcore::refuse_host_timed_producer`). Of
+/// Detcore's own descriptors, eventfd, signalfd, timerfd, epoll, memfd and
+/// pidfd signal nothing either, and inotify signals in the guest call that
+/// changes the filesystem (Hermit assumes a stable filesystem). A descriptor
+/// the thread does not hold is left to the kernel, which answers EBADF.
+fn outside_may_feed<G: Guest<Detcore<T>>, T: RecordOrReplay>(guest: &mut G, fd: RawFd) -> bool {
+    guest
+        .thread_state()
+        .with_detfd(fd, |detfd| {
+            matches!(detfd.ty(), FdType::Pipe | FdType::Socket | FdType::Regular)
+                && !detfd.is_guest_held()
+        })
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod determinize_stat_tests;
 pub(crate) mod entry_mtime;
@@ -16739,16 +16763,19 @@ impl<T: RecordOrReplay> Detcore<T> {
                 signal.into(),
             )?;
         }
-        // On an in-guest run's default route, the one operation that would
-        // complete a host-timed signal producer (D28), before the call reaches
-        // the kernel. It comes before the owner screen below, so that its own
-        // reads of the descriptor's state finish before the screen takes its
-        // copy of an `F_SETOWN_EX` owner on the scratch stack: one scratch
-        // frame at a time. It reads that owner from guest memory itself; the
-        // screen's later copy is the same value, since only a thread of the
-        // caller's process could change it in between, and the in-guest
-        // backends, the only ones that refuse producers, run no second thread
-        // (they refuse thread creation).
+        // The one operation that would complete a host-timed signal producer
+        // (D28), refused before the call reaches the kernel: any on an
+        // in-guest run's default route, and on every backend one on a
+        // descriptor the outside feeds (`Self::refuse_host_timed_producer`).
+        // It comes before the owner screen below, so that its own reads of the
+        // descriptor's state finish before the screen takes its copy of an
+        // `F_SETOWN_EX` owner on the scratch stack: one scratch frame at a
+        // time. It reads that owner from guest memory itself; the screen's
+        // later copy is the same value, since only a thread of the caller's
+        // process could change it in between, and none runs: the in-guest
+        // backends refuse thread creation, and elsewhere threads are
+        // sequentialized, so the caller holds the turn for the whole call (a
+        // run without sequentialization claims no determinism).
         if let Some((arming, owner)) = self.fcntl_producer_arming(guest, call) {
             self.refuse_host_timed_producer(guest, fd, arming, owner)
                 .await?;
@@ -18402,13 +18429,15 @@ impl<T: RecordOrReplay> Detcore<T> {
 
     /// The operation `call`, an `fcntl` as the kernel will receive it, would
     /// perform that can complete a host-timed signal producer
-    /// ([`crate::host_timed_producers`]), where the run refuses them
+    /// ([`crate::host_timed_producers`]): an owner or `O_ASYNC` on every
+    /// backend (refused only for a descriptor the outside feeds off the
+    /// in-guest route, `Self::refuse_host_timed_producer`), and a lease or a
+    /// directory notification where the run refuses every producer
     /// (`Config::in_guest_refuses_host_timed_producers`); `None` for every
     /// other call, for every disarm (an owner of 0, `F_SETLEASE` with
-    /// `F_UNLCK`, `F_NOTIFY` with no event bit, `F_SETFL` without `O_ASYNC`), for
+    /// `F_UNLCK`, `F_NOTIFY` with no event bit, `F_SETFL` without `O_ASYNC`), and for
     /// arguments the kernel refuses before it arms anything (`F_SETOWN` of
-    /// `INT_MIN`, an unknown `F_SETOWN_EX` type or lease type), and always
-    /// where the run does not refuse them. `F_SETSIG` alone completes nothing:
+    /// `INT_MIN`, an unknown `F_SETOWN_EX` type or lease type). `F_SETSIG` alone completes nothing:
     /// it changes which signal an owner gets. With an owner-setting command
     /// comes the pid number the kernel looks up for the owner (`find_vpid`):
     /// `F_SETOWN`'s owner, negated for a process group, and `F_SETOWN_EX`'s
@@ -18429,9 +18458,11 @@ impl<T: RecordOrReplay> Detcore<T> {
         // `convert_arg` turns into events (`fs/notify/dnotify/dnotify.c:201-221`);
         // every other bit (`DN_MULTISHOT`, an unknown one) makes none.
         const DN_EVENTS: libc::c_int = 0x3f;
-        if !guest.config().in_guest_refuses_host_timed_producers {
-            return None;
-        }
+        // Leases and directory notifications are refused only on the in-guest
+        // route; an owner or `O_ASYNC` is screened on every backend, where
+        // `Self::refuse_host_timed_producer` refuses it for a descriptor the
+        // outside feeds (`outside_may_feed`).
+        let in_guest = guest.config().in_guest_refuses_host_timed_producers;
         match call.cmd() {
             F_SETOWN => {
                 let owner = call.into_parts().1.arg2 as libc::c_int;
@@ -18453,10 +18484,11 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             F_SETFL(flags) => (flags & libc::O_ASYNC != 0)
                 .then_some((ProducerArming::SetAsync("fcntl(F_SETFL)"), None)),
-            F_SETLEASE(lease) => [libc::F_RDLCK, libc::F_WRLCK]
-                .contains(&lease)
+            F_SETLEASE(lease) => (in_guest && [libc::F_RDLCK, libc::F_WRLCK].contains(&lease))
                 .then_some((ProducerArming::Lease, None)),
-            F_NOTIFY(mask) => (mask & DN_EVENTS != 0).then_some((ProducerArming::Notify, None)),
+            F_NOTIFY(mask) => {
+                (in_guest && mask & DN_EVENTS != 0).then_some((ProducerArming::Notify, None))
+            }
             _ => None,
         }
     }
@@ -18475,9 +18507,6 @@ impl<T: RecordOrReplay> Detcore<T> {
         Option<crate::host_timed_producers::OwnerLookup>,
     )> {
         use crate::host_timed_producers::ProducerArming;
-        if !guest.config().in_guest_refuses_host_timed_producers {
-            return None;
-        }
         let (call_name, owner) = match call.request() {
             syscalls::ioctl::Request::FIOASYNC(on) => {
                 let on: libc::c_int = guest.memory().read_value(on?).ok()?;
@@ -18507,8 +18536,14 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// no signal can reach (`owner`, [`Self::owner_can_be_signalled`])
     /// completes nothing, and is left to the kernel, which answers ESRCH for
     /// one that does not exist, as `f_setown` and `f_setown_ex` do, and sets
-    /// one that exists but can never be signalled. Called only where the run
-    /// refuses producers.
+    /// one that exists but can never be signalled. On the in-guest route
+    /// every producer is refused; on every other backend, in a run that
+    /// sequentializes threads, only one on a descriptor the outside feeds
+    /// (`outside_may_feed`), whose signal the kernel sends when data arrives
+    /// from outside the guest, at a moment host timing decides (milestone
+    /// seat A, item D1). A guest-held
+    /// descriptor (`DetFd::is_guest_held`) signals in the guest call that
+    /// makes it ready, in its caller's turn, so it is left to the kernel.
     async fn refuse_host_timed_producer<G: Guest<Self>>(
         &self,
         guest: &mut G,
@@ -18517,7 +18552,18 @@ impl<T: RecordOrReplay> Detcore<T> {
         owner: Option<crate::host_timed_producers::OwnerLookup>,
     ) -> Result<(), Error> {
         use crate::host_timed_producers::ProducerArming;
+        let in_guest = guest.config().in_guest_refuses_host_timed_producers;
+        // Off the in-guest route, a run that does not sequentialize threads
+        // claims no determinism, and a host-timed producer costs it nothing.
+        if !in_guest && (!self.cfg.sequentialize_threads || !outside_may_feed(guest, fd)) {
+            return Ok(());
+        }
         let (state, file_type) = self.descriptor_producer_state(guest, fd).await?;
+        // Off the in-guest route only an owner or `O_ASYNC` comes here, and a
+        // regular file or a directory, with no `fasync`, signals for neither.
+        if !in_guest && matches!(file_type, libc::S_IFREG | libc::S_IFDIR) {
+            return Ok(());
+        }
         match arming {
             ProducerArming::Notify if file_type != libc::S_IFDIR => {
                 return Err(Errno::ENOTDIR.into());
@@ -18535,15 +18581,15 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             return Ok(());
         }
-        tracing::warn!(
-            "{}",
-            crate::host_timed_producers::producer_refused_warning(
-                arming,
-                state,
-                fd,
-                guest.thread_state().dettid.as_raw(),
+        let caller = guest.thread_state().dettid.as_raw();
+        let warning = if in_guest {
+            crate::host_timed_producers::producer_refused_warning(arming, state, fd, caller)
+        } else {
+            crate::host_timed_producers::outside_fed_producer_refused_warning(
+                arming, state, fd, caller,
             )
-        );
+        };
+        tracing::warn!("{warning}");
         Err(Errno::EPERM.into())
     }
 

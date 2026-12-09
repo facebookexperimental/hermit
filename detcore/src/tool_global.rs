@@ -8498,6 +8498,25 @@ impl GlobalState {
         // The process as the scheduler registered the thread, as the retire
         // path reads it (`logically_kill_thread`), not the backend's report.
         let process = sched.registered_process(dettid).unwrap_or(detpid);
+        // A guest process that died of a SIGKILL no guest and no part of
+        // Hermit sent, while it ran under a finite hard CPU-time limit, most
+        // likely met that limit, at a moment host CPU time decided: the run
+        // ends here, by name, with determinism lost (milestone seat A, item
+        // D1; `Scheduler::sigkill_has_an_accounted_sender`). Before the death
+        // retires the process, which clears the victim sets that account for
+        // a sender. Hermit's own death by such a limit is its launcher's to
+        // see, as it always was.
+        if killed_by_group_signal
+            && wait_status & 0x7f == libc::SIGKILL
+            && !sched.sigkill_has_an_accounted_sender(process)
+            && let Some(limits) = crate::host_timed_producers::inherited_cpu_hard_limits()
+        {
+            let refusal =
+                crate::host_timed_producers::unsent_sigkill_refusal(process.as_raw(), &limits);
+            crate::detlog::record_determinism_loss(&refusal);
+            tracing::error!("[scheduler] {refusal}");
+            crate::scheduler::exit_on_scheduler_refusal(&refusal);
+        }
         // A death by a signal that ends the group, reported on the ordinary
         // path (a fault, an abort, a host's kill), is the group's exit: its
         // wait status, the signal with `0x80` where the death dumped core as

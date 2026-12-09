@@ -19,6 +19,16 @@
 //! one operation that completes such a producer, and Hermit refuses a launch
 //! whose guest would inherit one already complete.
 //!
+//! On every other backend the guest's descriptors are host descriptors, and
+//! a SIGIO or SIGURG producer signals at a moment host timing decides only on
+//! a descriptor the outside feeds: a pipe, a socket, a terminal or another
+//! device whose other end the outside may hold (one that is not guest-held,
+//! `DetFd::is_guest_held`). There, in a run that sequentializes threads,
+//! Detcore refuses the owner or `O_ASYNC` that would complete one (milestone
+//! seat A, item D1; `outside_may_feed` in `syscalls/files.rs`). A guest-held
+//! descriptor signals in the guest call that makes it ready, in that caller's
+//! turn, and is left to the kernel.
+//!
 //! A descriptor's SIGIO and SIGURG producers (Linux v6.12):
 //! - SIGIO reaches a descriptor's owner only through the descriptor's fasync
 //!   list (`kill_fasync_rcu`, `fs/fcntl.c:1116-1142`, sends it with `send_sigio`),
@@ -243,6 +253,26 @@ pub(crate) fn producer_refused_warning(
     )
 }
 
+/// The WARN for an operation that would complete a SIGIO or SIGURG producer
+/// on descriptor `fd`, one the outside feeds, which Detcore refused with EPERM
+/// on a backend whose guest descriptors are host descriptors (ptrace, KVM).
+pub(crate) fn outside_fed_producer_refused_warning(
+    arming: ProducerArming,
+    state: ProducerState,
+    fd: RawFd,
+    caller: i32,
+) -> String {
+    format!(
+        "HERMIT_HOST_TIMED_PRODUCER_REFUSED call={} fd={fd} caller={caller}: received EPERM and \
+         nothing was armed: {}, and the descriptor is fed from outside the guest, so that would \
+         happen at a moment host timing decides and end any wait for the signal at a turn the \
+         timing chose. A named refusal, not Linux's behaviour (host-timed producers, \
+         https://github.com/rrnewton/hermit/issues/4485).",
+        arming.call(),
+        arming.producer(state),
+    )
+}
+
 /// The WARN for a parent-death signal Detcore cannot hold, which it refused
 /// with EPERM: a stop signal, SIGALRM or a realtime signal.
 pub(crate) fn parent_death_signal_refused_warning(signum: i32, caller: i32) -> String {
@@ -264,6 +294,127 @@ pub(crate) fn rlimit_cpu_refused_warning(call: &str, caller: i32) -> String {
          EPERM and nothing was changed: the CPU-time limit is virtual and stays unlimited, \
          because a physical one would send SIGXCPU at a moment host CPU time decides \
          (A5 step 3c, https://github.com/rrnewton/hermit/issues/4485)."
+    )
+}
+
+/// Whether `siginfo`, the bytes of a delivered signal's `siginfo_t`, says the
+/// kernel sent it (`si_code` `SI_KERNEL`): as it sends SIGXCPU for a
+/// CPU-time limit (`check_rlimit`, kernel/time/posix-cpu-timers.c:841-852 at
+/// v6.12, with `SEND_SIG_PRIV`). A send by a process, inside the guest or
+/// outside it, carries `SI_USER`, `SI_TKILL` or `SI_QUEUE`.
+pub(crate) fn sent_by_the_kernel(siginfo: &[u8]) -> bool {
+    const SI_KERNEL: i32 = 0x80;
+    siginfo
+        .get(8..12)
+        .and_then(|code| code.try_into().ok())
+        .is_some_and(|code| i32::from_ne_bytes(code) == SI_KERNEL)
+}
+
+/// The refusal that ends a run whose guest the kernel sent SIGXCPU
+/// ([`sent_by_the_kernel`]): its CPU time reached a CPU-time limit inherited
+/// from whatever launched hermit ([`inherited_cpu_limits`]), at a moment host
+/// CPU time decided (milestone seat A, item D1).
+pub(crate) fn guest_sigxcpu_refusal(dettid: i32) -> String {
+    format!(
+        "HERMIT_HOST_TIMED_SIGNAL_REFUSED signum=24 (SIGXCPU) dtid={dettid}: the kernel sent \
+         the guest SIGXCPU (si_code SI_KERNEL), so its CPU time reached a limit inherited from \
+         whatever launched hermit (RLIMIT_CPU, or RLIMIT_RTTIME under a realtime policy), at a \
+         moment host CPU time decided. The run ends here, with determinism lost. Run hermit \
+         with a larger CPU-time limit, or none (ulimit -t)."
+    )
+}
+
+/// The CPU-time limits this process, and so the guest it runs, inherited
+/// from whatever launched hermit: the `RLIMIT_CPU`, and the `RLIMIT_RTTIME`
+/// under a realtime policy a fork keeps (`SCHED_FIFO` or `SCHED_RR` without
+/// `SCHED_RESET_ON_FORK`, which `sched_getscheduler` ORs in). A limit that
+/// cannot be read counts as unlimited.
+struct InheritedCpuLimits {
+    cpu: Option<libc::rlimit>,
+    rttime: Option<libc::rlimit>,
+}
+
+impl InheritedCpuLimits {
+    fn read() -> Self {
+        let read = |resource| {
+            let mut limit = libc::rlimit {
+                rlim_cur: libc::RLIM_INFINITY,
+                rlim_max: libc::RLIM_INFINITY,
+            };
+            // SAFETY: getrlimit writes only to `limit`.
+            (unsafe { libc::getrlimit(resource, &mut limit) } == 0).then_some(limit)
+        };
+        // SAFETY: sched_getscheduler only reads the caller's policy.
+        let policy = unsafe { libc::sched_getscheduler(0) };
+        let realtime = matches!(policy, libc::SCHED_FIFO | libc::SCHED_RR);
+        Self {
+            cpu: read(libc::RLIMIT_CPU),
+            rttime: if realtime {
+                read(libc::RLIMIT_RTTIME)
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Each limit `counts` keeps, described with both its values.
+    fn described(&self, counts: impl Fn(&libc::rlimit) -> bool) -> Option<String> {
+        let shown = |value: libc::rlim_t, unit: &str| {
+            if value == libc::RLIM_INFINITY {
+                "unlimited".to_owned()
+            } else {
+                format!("{value} {unit}")
+            }
+        };
+        let mut finite = Vec::new();
+        if let Some(cpu) = self.cpu.filter(&counts) {
+            finite.push(format!(
+                "RLIMIT_CPU soft {} hard {}",
+                shown(cpu.rlim_cur, "s"),
+                shown(cpu.rlim_max, "s")
+            ));
+        }
+        if let Some(rttime) = self.rttime.filter(&counts) {
+            finite.push(format!(
+                "RLIMIT_RTTIME soft {} hard {} under a realtime policy",
+                shown(rttime.rlim_cur, "us"),
+                shown(rttime.rlim_max, "us")
+            ));
+        }
+        (!finite.is_empty()).then(|| finite.join(", "))
+    }
+}
+
+/// The CPU-time limits this process, and so the guest it runs, inherited
+/// from whatever launched hermit ([`InheritedCpuLimits`]) with a finite soft
+/// limit, as Detcore declares them; `None` when every one is unlimited.
+pub(crate) fn inherited_cpu_limits() -> Option<String> {
+    InheritedCpuLimits::read().described(|limit| limit.rlim_cur != libc::RLIM_INFINITY)
+}
+
+/// The inherited CPU-time limits ([`InheritedCpuLimits`]) with a finite hard
+/// limit, which Linux enforces with SIGKILL (`check_process_timers`,
+/// kernel/time/posix-cpu-timers.c:985-986 at v6.12, and
+/// `check_thread_timers` for `RLIMIT_RTTIME`); `None` when there is none.
+pub(crate) fn inherited_cpu_hard_limits() -> Option<String> {
+    InheritedCpuLimits::read().described(|limit| limit.rlim_max != libc::RLIM_INFINITY)
+}
+
+/// The refusal that ends a run whose guest process `process` died of a
+/// SIGKILL that no guest and no part of Hermit sent
+/// (`Scheduler::sigkill_has_an_accounted_sender`), while it ran under the
+/// finite hard limits `limits` ([`inherited_cpu_hard_limits`]), which Linux
+/// enforces with that signal at a moment host CPU time decides (milestone
+/// seat A, item D1).
+pub(crate) fn unsent_sigkill_refusal(process: i32, limits: &str) -> String {
+    format!(
+        "HERMIT_HOST_TIMED_SIGNAL_REFUSED signum=9 (SIGKILL) process={process}: guest process \
+         {process} died of a SIGKILL that no guest and no part of Hermit sent, while it ran \
+         under a hard limit inherited from whatever launched hermit ({limits}), which Linux \
+         enforces with SIGKILL when the process's CPU time reaches it, at a moment host CPU \
+         time decides; a kill from the host, such as the OOM killer's, would come at a moment \
+         the host chose too. The run ends here, with determinism lost. Run hermit with a \
+         larger CPU-time limit, or none (ulimit -t)."
     )
 }
 
@@ -423,6 +574,49 @@ mod tests {
         );
     }
 
+    /// Only `si_code` `SI_KERNEL`, at bytes 8 to 12 of a `siginfo_t` and of
+    /// a `signalfd_siginfo` alike, is the kernel's; a send by a process
+    /// (`SI_USER` 0, `SI_TKILL` -6, `SI_QUEUE` -1) is not, and neither is a
+    /// record too short to hold a code.
+    #[test]
+    fn only_si_kernel_is_a_send_by_the_kernel() {
+        let mut info = [0u8; 128];
+        info[0..4].copy_from_slice(&libc::SIGXCPU.to_ne_bytes());
+        for (code, kernel) in [(0x80_i32, true), (0, false), (-6, false), (-1, false)] {
+            info[8..12].copy_from_slice(&code.to_ne_bytes());
+            assert_eq!(sent_by_the_kernel(&info), kernel, "si_code {code}");
+        }
+        assert!(!sent_by_the_kernel(&info[..10]));
+        let refusal = guest_sigxcpu_refusal(3);
+        assert!(
+            refusal.starts_with("HERMIT_HOST_TIMED_SIGNAL_REFUSED signum=24 (SIGXCPU) dtid=3:")
+                && refusal.contains("determinism lost"),
+            "{refusal}"
+        );
+        let killed = unsent_sigkill_refusal(7, "RLIMIT_CPU soft 4 s hard 4 s");
+        assert!(
+            killed.starts_with("HERMIT_HOST_TIMED_SIGNAL_REFUSED signum=9 (SIGKILL) process=7:")
+                && killed.contains("(RLIMIT_CPU soft 4 s hard 4 s)")
+                && killed.contains("determinism lost"),
+            "{killed}"
+        );
+        let limits = InheritedCpuLimits {
+            cpu: Some(libc::rlimit {
+                rlim_cur: 600,
+                rlim_max: libc::RLIM_INFINITY,
+            }),
+            rttime: None,
+        };
+        assert_eq!(
+            limits.described(|limit| limit.rlim_cur != libc::RLIM_INFINITY),
+            Some("RLIMIT_CPU soft 600 s hard unlimited".to_owned())
+        );
+        assert_eq!(
+            limits.described(|limit| limit.rlim_max != libc::RLIM_INFINITY),
+            None
+        );
+    }
+
     /// The WARNs name the call, the descriptor or signal, EPERM and the
     /// issue, and never a backend.
     #[test]
@@ -465,7 +659,28 @@ mod tests {
             ),
             "{cpu}"
         );
-        for text in [&text, &lease, &notify, &pdeath, &cpu] {
+        let owned = ProducerState {
+            owner: true,
+            ..ProducerState::default()
+        };
+        let outside = outside_fed_producer_refused_warning(
+            ProducerArming::SetAsync("fcntl(F_SETFL)"),
+            owned,
+            0,
+            3,
+        );
+        assert!(
+            outside.starts_with(
+                "HERMIT_HOST_TIMED_PRODUCER_REFUSED call=fcntl(F_SETFL) fd=0 caller=3: received \
+                 EPERM"
+            ),
+            "{outside}"
+        );
+        assert!(
+            outside.contains("SIGIO") && outside.contains("fed from outside the guest"),
+            "{outside}"
+        );
+        for text in [&text, &lease, &notify, &pdeath, &cpu, &outside] {
             assert!(
                 text.contains("https://github.com/rrnewton/hermit/issues/4485"),
                 "{text}"
