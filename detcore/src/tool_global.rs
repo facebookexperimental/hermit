@@ -20,6 +20,7 @@ pub(crate) use owned_file::owned_file_access;
 pub(crate) use owned_file::owned_file_close;
 pub(crate) use owned_file::owned_file_metadata;
 pub(crate) use owned_file::owned_file_mint;
+pub(crate) use owned_file::owned_file_permission;
 pub(crate) use owned_file::owned_file_prepare_create;
 pub(crate) use owned_file::owned_file_status;
 pub(crate) use owned_file::owned_file_write;
@@ -9380,7 +9381,7 @@ pub enum SignalScope {
 /// 71 binds pre-create ownership checks and Mint's retained table.
 /// 72 keeps actual table checks local; owned RPCs carry owner/proof values.
 /// 72 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 73;
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 74;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -24950,6 +24951,34 @@ mod tests {
         assert!(
             matches!(result, Ok(None)),
             "OFF metadata must return before any proof or policy RPC"
+        );
+        assert!(guest.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn permission_off_does_not_probe_or_send_an_rpc() {
+        let config = Config::default();
+        assert!(!config.parallel_owned_files());
+        let thread = crate::ThreadState::new(DetTid::from_raw(3), &config, ());
+        let mut guest = CannedAnswerGuest {
+            config: &config,
+            thread,
+            answer: GlobalResponse::OwnedFile(Ok(crate::parallel_owned::Response::Done)),
+            requests: Mutex::new(Vec::new()),
+            share_files_on_rpc: None,
+        };
+        let tool = <crate::Detcore as reverie::Tool>::new(reverie::Pid::from_raw(3), &config);
+        let result = crate::parallel_permission::prepare(
+            &tool,
+            &mut guest,
+            reverie::syscalls::Syscall::from(reverie::syscalls::Fstat::new()),
+        )
+        .await;
+        assert!(
+            result.err().is_some_and(
+                |error| error.to_string() == "logical-owned-file-access-feature-disabled"
+            ),
+            "OFF permission must return before any proof or policy RPC"
         );
         assert!(guest.requests.lock().unwrap().is_empty());
     }

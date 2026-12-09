@@ -513,6 +513,8 @@ mod tests {
         (72, "8b8d729d951ae729", "878bf500cb907b38"),
         // Ordered regular-object metadata in the existing OwnedFile protocol.
         (73, "c9ef0d1e67b4c152", "878bf500cb907b38"),
+        // Distinct ordered permission-query request; existing payload shape reused.
+        (74, "c6b0627643aa58b0", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

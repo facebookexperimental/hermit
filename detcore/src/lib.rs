@@ -88,6 +88,7 @@ mod parallel_files;
 mod parallel_inputs;
 mod parallel_metadata;
 mod parallel_owned;
+mod parallel_permission;
 mod parallel_profile;
 
 #[doc(hidden)]
@@ -9114,9 +9115,16 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     if self.cfg.parallel_owned_files()
                         && crate::parallel_access::is_query(call.number()) =>
                 {
-                    match Box::pin(crate::parallel_access::answer(guest, &call)).await? {
-                        Some(result) => result.map_err(Error::Errno),
-                        None => self.passthrough(guest, call).await,
+                    match Box::pin(crate::parallel_access::answer(self, guest, &call)).await? {
+                        crate::parallel_access::Answer::Value(result) => {
+                            result.map_err(Error::Errno)
+                        }
+                        crate::parallel_access::Answer::ExistingNative => {
+                            self.passthrough(guest, call).await
+                        }
+                        crate::parallel_access::Answer::GrantedNative(grant) => {
+                            Box::pin(grant.run(self, guest, call)).await
+                        }
                     }
                 }
                 // faccessat2 and fchmodat2 are untyped in the pinned Reverie revision; the

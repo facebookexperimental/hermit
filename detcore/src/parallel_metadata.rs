@@ -33,10 +33,10 @@ use crate::types::OpenFileId;
 use crate::types::RawInode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Shape {
-    dirfd: i32,
-    path_address: Option<usize>,
-    flags: u32,
+pub(crate) struct Shape {
+    pub(crate) dirfd: i32,
+    pub(crate) path_address: Option<usize>,
+    pub(crate) flags: u32,
 }
 
 pub(crate) fn is_query(number: Sysno) -> bool {
@@ -58,7 +58,7 @@ fn raw_args(a: [usize; 6]) -> SyscallArgs {
     }
 }
 
-fn parts(call: Syscall) -> (u64, [usize; 6]) {
+pub(crate) fn parts(call: Syscall) -> (u64, [usize; 6]) {
     let (number, a) = call.into_parts();
     (
         number as u64,
@@ -139,7 +139,7 @@ pub(crate) struct Grant {
     observed: bool,
 }
 
-fn require_regular(stat: DetStat) -> Result<RawInode, &'static str> {
+pub(crate) fn require_regular(stat: DetStat) -> Result<RawInode, &'static str> {
     if stat.mode & libc::S_IFMT != libc::S_IFREG {
         Err("object-not-regular")
     } else {
@@ -158,7 +158,7 @@ pub(crate) fn check_shape(call: Syscall) -> Result<(), Error> {
 /// Retain a real kernel description. Path probes use a copied pathname and
 /// reject symlinks, magic links and unknown lookups. Scratch is unmapped BEFORE
 /// the original syscall, so an invalid guest output pointer cannot become valid.
-async fn pin<G, T>(guest: &mut G, shape: Shape, path: &[u8]) -> Result<i32, Error>
+pub(crate) async fn pin<G, T>(guest: &mut G, shape: Shape, path: &[u8]) -> Result<i32, Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
@@ -342,7 +342,7 @@ where
     }
 }
 
-fn current<G, T>(guest: &G, query: &Query) -> Result<(), Error>
+pub(crate) fn current<G, T>(guest: &G, query: &Query) -> Result<(), Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
@@ -802,6 +802,21 @@ mod tests {
             registry.metadata(&query(observer)).err().as_deref(),
             Some("logical-owned-file-metadata-foreign-or-aliased-object"),
             "a real bind cannot hide a foreign lease"
+        );
+        let mut permission_query = query(observer);
+        permission_query.number = Sysno::faccessat2 as u64;
+        permission_query.args = [
+            observer.slot.fd as usize,
+            0x9000,
+            1,
+            libc::AT_EMPTY_PATH as usize,
+            0,
+            0,
+        ];
+        assert_eq!(
+            registry.permission(&permission_query).err().as_deref(),
+            Some("logical-owned-file-access-object-not-disjoint"),
+            "permission observation cannot borrow a real bind alias"
         );
     }
 

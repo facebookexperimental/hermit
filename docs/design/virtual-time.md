@@ -589,7 +589,53 @@ strict captures have pairwise complete-INFO parity. This establishes only that
 narrow path: metadata syscalls are still serialized, not concurrent kernel
 operations. GCC reaches a successful stat of its `cc1` executable, then refuses
 an execute-permission query on that outside file while a lease remains. General
-outside-file permission observations and compiler completion remain unsupported.
+outside-file permission observations were unsupported at that metadata milestone;
+compiler completion remains unproved.
+
+### Ordered permission observations on disjoint regular files
+
+The prototype adds a distinct one-use permission grant for `access`, raw
+`faccessat` and `faccessat2` while a file lease remains. The accounted handler
+retains a no-symlink kernel lookup and an ordinary regular object, then asks the
+scheduler to reject any physical alias of every retained lease, including a
+closed or unjoined exited owner's object. A classification requiring that proof
+cannot use the old native fallback. Failed private-directory proofs still fail;
+ordinary no-outstanding-work queries keep their old allowlist.
+
+The original task executes the original Linux query under uninterrupted
+exclusive effect custody. This preserves its actual credentials, including the
+kernel's real/effective-ID selection, without substituting task IDs or inferring
+a result from file mode bits. The closed handler sequence contains only
+credential-neutral scratch, pin and stat operations plus that original query;
+no guest signal handler, exec or credential-changing instruction may intervene.
+Before publication it repeats the owner, descriptor-generation, retained-object,
+lookup and permission-state checks. Linux success or errno is returned unchanged.
+This grants no file contents, execution, aliases or concurrent kernel operations.
+
+The shared payload has distinct metadata and permission RPC variants; revision
+74 binds the new permission variant. There is no clock synchronization change.
+Record/replay keeps the existing named refusal policy for this new observation.
+External filesystem and security-policy stability remain admission assumptions;
+before/after checks do not make hostile intermediate host mutations deterministic.
+
+The new runtime control is `tests/c/parallel_external_permissions.c`: it retains
+a fresh write lease while querying a frozen disjoint regular file, covering all
+mode combinations, the valid flag combinations and an inherited tracked
+descriptor. Three captures match native stdout and all three complete
+BitwiseInfoV1 pairs match (1,080 INFO records per side; elapsed virtual time
+6,426,720 ns). This is the narrow ptrace permission fixture, not a completed
+compiler build or a speedup. Both GCC drivers now pass the cc1 X_OK query;
+the next named refusal is vfork outside the private-process profile.
+
+The fixture leaves the inherited input fd for exit to close. Explicitly closing
+an unrelated ordinary fd while any lease is unjoined is still refused; its
+negative test is retained. GCC has not reached cc1 execution, so that potential
+later input-close frontier remains unmeasured.
+
+Separate mutation builds and Clippy are **deferred to integration, UNRUN**; one
+combined mutation campaign and one full workspace Clippy must cover the
+prototype increments at integration. These deferrals are not passing results.
+
 The binary recorder/replayer policy remains the same named refusal; the OFF
 path keeps its original handlers. Integration still owes the full lint checks.
 

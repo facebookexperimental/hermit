@@ -463,6 +463,28 @@ impl OwnedFileRegistry {
         Ok(())
     }
 
+    /// A permission grant for an outside file confers no creator/alias rights.
+    /// Check every retained lease, including closed and unjoined exited owners.
+    pub(crate) fn permission(&self, query: &crate::parallel_metadata::Query) -> Result<(), String> {
+        crate::parallel_permission::validate_query_shape(query)?;
+        for lease in self.leases.values() {
+            let binding = lease.proof.binding;
+            let original_path = binding.owner == query.owner
+                && lease
+                    .proof
+                    .permission
+                    .as_ref()
+                    .is_some_and(|p| p.metadata_lookup(&query.path, query.base.as_ref()));
+            if original_path && binding.inode != query.inode {
+                return Err("logical-owned-file-access-original-lookup-replaced".into());
+            }
+            if binding.inode == query.inode {
+                return Err("logical-owned-file-access-object-not-disjoint".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Apply to every unclassified observer/aliasing operation before effects.
     /// This does not classify syscalls; that total policy belongs at dispatch.
     pub(crate) fn guard_observer(&self) -> Result<(), OwnedFileError> {

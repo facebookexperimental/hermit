@@ -1182,6 +1182,12 @@ impl Scheduler {
                 runtime.owned_files.metadata(&query)?;
                 Ok(Response::Done)
             }
+            Request::Permission(query) => {
+                owner_matches(query.owner)?;
+                runtime.metadata_native_ready()?;
+                runtime.owned_files.permission(&query)?;
+                Ok(Response::Done)
+            }
             Request::Status(open_file) => Ok(Response::Status {
                 outstanding: runtime.owned_files.guard_observer().is_err(),
                 owns: runtime.owned_files.owns_process(process),

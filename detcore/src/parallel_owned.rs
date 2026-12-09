@@ -59,6 +59,8 @@ pub enum Request {
     Status(Option<OpenFileId>),
     Access(crate::parallel_access::Query),
     Metadata(MetadataQuery),
+    /// Distinct authority: an original permission query on a disjoint regular object.
+    Permission(MetadataQuery),
     Begin {
         region: u64,
         boundary: u64,

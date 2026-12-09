@@ -159,7 +159,7 @@ pub(crate) fn lookup_base<T>(
     }
 }
 
-fn read_path<G, T>(guest: &G, address: usize) -> Result<Vec<u8>, Errno>
+pub(crate) fn read_path<G, T>(guest: &G, address: usize) -> Result<Vec<u8>, Errno>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
@@ -387,9 +387,26 @@ where
     }
 }
 
+enum Selection {
+    Existing(Decision),
+    /// Classification only. The handler still needs the retained object grant.
+    RegularProof,
+}
+
+fn regular_candidate(decision: &Decision) -> bool {
+    matches!(decision, Decision::Refuse(reason)
+        if reason == "outside-logical-set" || reason == "descriptor-unproven")
+}
+
+pub(crate) enum Answer {
+    Value(Result<i64, Errno>),
+    ExistingNative,
+    GrantedNative(crate::parallel_permission::Grant),
+}
+
 /// Select a permission fact or authenticate an ordered directory query. No
 /// native permission query runs here; the accounted handler executes it once.
-async fn decision<G, T>(guest: &mut G, syscall: &Syscall) -> Result<Decision, Error>
+async fn decision<G, T>(guest: &mut G, syscall: &Syscall) -> Result<Selection, Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
@@ -399,14 +416,14 @@ where
     let (number, args) = (*syscall).into_parts();
     let call = AccessCall::parse(number, args).ok_or_else(|| refusal("wrong-dispatch"))?;
     if let Some(errno) = call.args_error() {
-        return Ok(Decision::Answer(errno));
+        return Ok(Selection::Existing(Decision::Answer(errno)));
     }
     let path = match read_path(guest, call.path_address) {
         Ok(path) => path,
-        Err(errno) => return Ok(Decision::Answer(errno.into_raw())),
+        Err(errno) => return Ok(Selection::Existing(Decision::Answer(errno.into_raw()))),
     };
     if path.is_empty() && call.flags & libc::AT_EMPTY_PATH as u32 == 0 {
-        return Ok(Decision::Answer(libc::ENOENT));
+        return Ok(Selection::Existing(Decision::Answer(libc::ENOENT)));
     }
     let state = guest.thread_state();
     let owner = LeaseOwner::from_thread_state(state)?;
@@ -424,7 +441,7 @@ where
     };
     let decision = crate::tool_global::owned_file_access(guest, query).await?;
     if let Decision::Answer(_) = decision {
-        return Ok(decision);
+        return Ok(Selection::Existing(decision));
     }
     let selected = retain_native_profile(
         number,
@@ -433,8 +450,11 @@ where
             crate::parallel_directory::validate(guest, &path).await,
         )?,
     );
+    if regular_candidate(&selected) {
+        return Ok(Selection::RegularProof);
+    }
     let Decision::Refuse(reason) = selected else {
-        return Ok(selected);
+        return Ok(Selection::Existing(selected));
     };
     use std::os::unix::ffi::OsStrExt;
     Err(anyhow::anyhow!(
@@ -485,18 +505,26 @@ where
     decision(guest, syscall).await.map(|_| ())
 }
 
-/// The accounted handler repeats authentication. None means a proved directory
-/// or the already-permitted native profile; the caller retains ordered custody
-/// and runs the original syscall.
+/// Repeat selection in the accounted handler. Only the private grant permits
+/// the new native route; an unproved candidate cannot become plain passthrough.
 pub(crate) async fn answer<G, T>(
+    tool: &Detcore<T>,
     guest: &mut G,
     syscall: &Syscall,
-) -> Result<Option<Result<i64, Errno>>, Error>
+) -> Result<Answer, Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
 {
-    answer_selected(syscall.number(), decision(guest, syscall).await?)
+    match decision(guest, syscall).await? {
+        Selection::RegularProof => Ok(Answer::GrantedNative(
+            crate::parallel_permission::prepare(tool, guest, *syscall).await?,
+        )),
+        Selection::Existing(decision) => match answer_selected(syscall.number(), decision)? {
+            Some(value) => Ok(Answer::Value(value)),
+            None => Ok(Answer::ExistingNative),
+        },
+    }
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -561,6 +589,41 @@ mod tests {
             base: Some(AccessBase::Absolute),
             descriptor: None,
         }
+    }
+
+    #[test]
+    fn regular_permission_candidate_never_grants_plain_passthrough() {
+        for reason in ["outside-logical-set", "descriptor-unproven"] {
+            let candidate = Decision::Refuse(reason.into());
+            assert!(regular_candidate(&candidate));
+            assert!(
+                answer_selected(Sysno::access, candidate).is_err(),
+                "classification alone cannot grant native execution"
+            );
+        }
+        for decision in [
+            Decision::CurrentPath,
+            Decision::OrderedDirectory,
+            Decision::Answer(0),
+            Decision::Refuse("outside-existing-native-profile".into()),
+            Decision::Refuse("unrecognized-proof-failure".into()),
+        ] {
+            assert!(
+                !regular_candidate(&decision),
+                "only the two unproved-object outcomes are candidates"
+            );
+        }
+        assert!(
+            select_directory(
+                Decision::Refuse("outside-logical-set".into()),
+                Err(
+                    anyhow::anyhow!("logical-private-directory-mount-root-or-metadata-changed")
+                        .into()
+                )
+            )
+            .is_err(),
+            "failed directory proof cannot become a regular-file candidate"
+        );
     }
 
     #[test]
