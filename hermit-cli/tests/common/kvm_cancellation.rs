@@ -52,7 +52,7 @@ impl Drop for ProcessGroup {
 /// included, for one small file read per sample (lead-449's ruling,
 /// 2026-12-08). The command joins it itself before it executes
 /// ([`Self::join_before_exec`]), so no descendant starts outside it.
-struct BudgetCgroup {
+pub(super) struct BudgetCgroup {
     path: PathBuf,
 }
 
@@ -155,6 +155,74 @@ impl CpuSource {
             Self::ProcTree if proc_children_files() => "process tree (children files)",
             Self::ProcTree => "process tree (full /proc scan, stopgap)",
         }
+    }
+}
+
+/// The CPU time a command and every process it starts have used, read from
+/// the command's own cgroup where one can be made and from its process tree
+/// otherwise ([`CpuSource`]). [`Self::prepare`] readies the command before it
+/// is spawned, and [`Self::of`] makes the meter once it runs. Dropping a
+/// meter that read a cgroup kills what is left in it and removes it.
+pub(super) struct CpuMeter {
+    source: CpuSource,
+    root: u32,
+    clk_tck: u64,
+}
+
+impl CpuMeter {
+    /// A new cgroup that `command`'s process joins just before it executes
+    /// ([`BudgetCgroup::join_before_exec`]), or `None` where none can be made.
+    pub(super) fn prepare(command: &mut Command) -> Option<BudgetCgroup> {
+        let cgroup = BudgetCgroup::create()?;
+        cgroup.join_before_exec(command);
+        Some(cgroup)
+    }
+
+    /// The meter of the process `root`, spawned from a command `cgroup` was
+    /// prepared for: that cgroup if `root` joined it, `root`'s process tree
+    /// otherwise.
+    pub(super) fn of(cgroup: Option<BudgetCgroup>, root: u32) -> Self {
+        let source = match cgroup {
+            Some(cgroup) if cgroup.holds(root) => CpuSource::Cgroup(cgroup),
+            _ => CpuSource::ProcTree,
+        };
+        Self {
+            source,
+            root,
+            clk_tck: clk_tck(),
+        }
+    }
+
+    /// The CPU time used so far. A cgroup keeps counting the work of
+    /// processes that have ended, so a last read after the command exits
+    /// covers the whole run.
+    pub(super) fn read(&self) -> Duration {
+        match &self.source {
+            CpuSource::Cgroup(cgroup) => cgroup.usage().unwrap_or_default(),
+            CpuSource::ProcTree => process_group_cpu(self.root, self.clk_tck),
+        }
+    }
+
+    /// How often to read: every 50 ms, except once a second for the full
+    /// /proc pass, the stopgap where neither a cgroup nor the `children`
+    /// files exist, which is too costly to repeat every 50 ms
+    /// (`scanned_tree_cpu`).
+    pub(super) fn sample_interval(&self) -> Duration {
+        match self.source {
+            CpuSource::ProcTree if !proc_children_files() => Duration::from_secs(1),
+            _ => Duration::from_millis(50),
+        }
+    }
+
+    /// Where the reads come from, as a failure names it.
+    pub(super) fn source_name(&self) -> &'static str {
+        self.source.name()
+    }
+
+    /// Whether the reads come from the command's own cgroup, which counts
+    /// every process it started, those that ended included.
+    pub(super) fn reads_a_cgroup(&self) -> bool {
+        matches!(self.source, CpuSource::Cgroup(_))
     }
 }
 
@@ -503,19 +571,13 @@ pub(super) fn bounded_command_polling(
     // KVM_GUEST_MEMORY_BYTES window).
     let start = Instant::now();
     // The budget reads the command's own cgroup where one can be made, and
-    // its process tree otherwise (`CpuSource`).
-    let cgroup = cpu_limit.and_then(|_| BudgetCgroup::create());
-    if let Some(cgroup) = &cgroup {
-        cgroup.join_before_exec(command);
-    }
+    // its process tree otherwise (`CpuMeter`).
+    let cgroup = cpu_limit.and_then(|_| CpuMeter::prepare(command));
     let mut child = ProcessGroup {
         child: command.spawn().expect("start bounded command"),
         reaped: false,
     };
-    let source = match cgroup {
-        Some(cgroup) if cgroup.holds(child.child.id()) => CpuSource::Cgroup(cgroup),
-        _ => CpuSource::ProcTree,
-    };
+    let meter = CpuMeter::of(cgroup, child.child.id());
     let mut stdout = CapturedStream::new(
         child.child.stdout.take().expect("stdout pipe"),
         directory,
@@ -528,19 +590,7 @@ pub(super) fn bounded_command_polling(
         "stderr",
         16 * MIB,
     );
-    let clk_tck = clk_tck();
-    // A full /proc pass, the stopgap where neither a cgroup nor the
-    // `children` files exist, is too costly to repeat every 50 ms
-    // (`scanned_tree_cpu`).
-    let cpu_sample_interval = match source {
-        CpuSource::ProcTree if !proc_children_files() => Duration::from_secs(1),
-        _ => Duration::from_millis(50),
-    };
-    let root = child.child.id();
-    let read_cpu = |source: &CpuSource| match source {
-        CpuSource::Cgroup(cgroup) => cgroup.usage().unwrap_or_default(),
-        CpuSource::ProcTree => process_group_cpu(root, clk_tck),
-    };
+    let cpu_sample_interval = meter.sample_interval();
     let mut last_cpu_sample = Instant::now()
         .checked_sub(Duration::from_millis(100))
         .unwrap_or_else(Instant::now);
@@ -553,7 +603,7 @@ pub(super) fn bounded_command_polling(
             && last_cpu_sample.elapsed() >= cpu_sample_interval
         {
             last_cpu_sample = Instant::now();
-            let cpu = read_cpu(&source);
+            let cpu = meter.read();
             assert!(
                 cpu < cpu_limit,
                 "{limit_name} exceeded: {:.1}-second CPU limit exceeded \
@@ -561,7 +611,7 @@ pub(super) fn bounded_command_polling(
                 cpu_limit.as_secs_f64(),
                 cpu.as_secs_f64(),
                 start.elapsed().as_secs_f64(),
-                source.name(),
+                meter.source_name(),
                 directory.display()
             );
         }
@@ -590,14 +640,16 @@ pub(super) fn bounded_command_polling(
     fs::write(directory.join("status.txt"), format!("{status}\n")).expect("retain actual status");
     // The cgroup still holds the whole run's CPU after its processes ended,
     // so the budget also holds for the work done after the last sample.
-    if let (Some(cpu_limit), CpuSource::Cgroup(cgroup)) = (cpu_limit, &source) {
-        let cpu = cgroup.usage().unwrap_or_default();
+    if let Some(cpu_limit) = cpu_limit
+        && meter.reads_a_cgroup()
+    {
+        let cpu = meter.read();
         fs::write(
             directory.join("cpu.txt"),
             format!(
                 "{:.3} s CPU, read from the {}\n",
                 cpu.as_secs_f64(),
-                source.name()
+                meter.source_name()
             ),
         )
         .expect("retain the measured CPU");
@@ -607,7 +659,7 @@ pub(super) fn bounded_command_polling(
              run, read from the {}); evidence at {}",
             cpu_limit.as_secs_f64(),
             cpu.as_secs_f64(),
-            source.name(),
+            meter.source_name(),
             directory.display()
         );
     }
