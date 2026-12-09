@@ -65898,6 +65898,56 @@ fn a_replay_shows_its_recordings_user_namespace_maps_capabilities_and_proc_flags
     assert_eq!(stdout(&replay), recorded, "{replay_log}");
 }
 
+/// The guest's first process killed by a signal makes no `exit_group`, so its
+/// mount namespace is not read at its end: the run says so on stderr
+/// (`HERMIT_EXIT_RECONCILE_NOT_TAKEN`) and in its summary
+/// (`exit_reconcile_not_taken`), which an L2 claim requires to be absent
+/// (delta review, seat A M1 and seat B F7). The same guest ending with an
+/// ordinary exit records nothing.
+#[test]
+fn a_first_process_killed_by_a_signal_records_its_exit_reconcile_as_not_taken() {
+    let _guard = hermit_run_guard();
+    for (end, killed) in [("kill -9 $$", true), ("exit 0", false)] {
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let summary = directory.path().join("summary.json");
+        let summary_arg = format!("--summary-json={}", summary.display());
+        let guest = format!("mkdir -p /tmp/m && mount -t tmpfs none /tmp/m && {end}");
+        let output = hermit(&[
+            "run",
+            "--strict",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--base-env=minimal",
+            &summary_arg,
+            "--",
+            "/bin/sh",
+            "-c",
+            &guest,
+        ]);
+        let log = stderr(&output);
+        let summary = fs::read_to_string(&summary)
+            .unwrap_or_else(|error| panic!("{end}: no summary ({error}): {log}"));
+        let summary: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        let reason = summary["exit_reconcile_not_taken"].as_str();
+        if killed {
+            assert!(
+                log.contains("HERMIT_EXIT_RECONCILE_NOT_TAKEN"),
+                "{end}: {log}"
+            );
+            assert!(
+                reason.is_some_and(|reason| reason.contains("exit_group")),
+                "{end}: {summary}"
+            );
+        } else {
+            assert!(output.status.success(), "{end}: {log}");
+            assert!(
+                !log.contains("HERMIT_EXIT_RECONCILE_NOT_TAKEN"),
+                "{end}: {log}"
+            );
+            assert_eq!(reason, None, "{end}: {summary}");
+        }
+    }
+}
+
 /// The `--virtual-timeout` the virtual-timeout tests give the sleeping
 /// `tests/c/virtual_timeout_loop.c`, in virtual nanoseconds: three and a half
 /// of its one-second sleeps.

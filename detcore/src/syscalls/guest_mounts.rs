@@ -3817,6 +3817,10 @@ mod tests {
         /// (`false` once they run out), and how many were asked.
         teardowns: std::sync::Mutex<std::collections::VecDeque<bool>>,
         teardown_queries: std::sync::atomic::AtomicUsize,
+        /// Where set, the guest-mount model's requests are kept (their debug
+        /// form) and answered `Seeded`, and an injected `mmap` or `munmap`
+        /// is this process's own: for the exit reconcile's reading.
+        mount_requests: Option<std::sync::Mutex<Vec<String>>>,
     }
 
     impl RenameGuest {
@@ -3835,6 +3839,7 @@ mod tests {
                 refusal: None,
                 teardowns: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 teardown_queries: std::sync::atomic::AtomicUsize::new(0),
+                mount_requests: None,
             }
         }
     }
@@ -3865,6 +3870,22 @@ mod tests {
                     (
                         None,
                         crate::tool_global::GlobalResponse::ExitTeardownsPending(pending),
+                    )
+                }
+                crate::tool_global::GlobalRequest::GuestMounts(rpc)
+                    if self.mount_requests.is_some() =>
+                {
+                    self.mount_requests
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .push(format!("{rpc:?}"));
+                    (
+                        None,
+                        crate::tool_global::GlobalResponse::GuestMounts(Box::new(
+                            MountReply::Seeded,
+                        )),
                     )
                 }
                 other => panic!("an unexpected RPC: {other:?}"),
@@ -3938,6 +3959,21 @@ mod tests {
                     Err(self.rename)
                 }
                 Sysno::statx => Err(self.statx),
+                // SAFETY: an anonymous mapping, and its unmapping, of this
+                // process's own memory, standing for the guest's.
+                Sysno::mmap if self.mount_requests.is_some() => Errno::result(unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        args.arg1,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    ) as i64
+                }),
+                Sysno::munmap if self.mount_requests.is_some() => Errno::result(unsafe {
+                    libc::munmap(args.arg0 as *mut libc::c_void, args.arg1) as i64
+                }),
                 other => panic!("an unexpected injection: {other:?}"),
             }
         }
@@ -4145,6 +4181,7 @@ mod tests {
                 refusal,
                 teardowns: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 teardown_queries: std::sync::atomic::AtomicUsize::new(0),
+                mount_requests: None,
             };
             let memory = vec![0_u8; SCRATCH_LEN];
             let scratch = Scratch {
@@ -4165,6 +4202,37 @@ mod tests {
                 (other, _) => panic!("declined={declined}: {other:?}"),
             }
         }
+    }
+
+    /// The exit reconcile of the guest's first process, whose reading of its
+    /// mount namespace fails (fault injected: the `statx` of its root
+    /// answers `EPERM`), tells the model why it was not taken, which the
+    /// run's summary then records (delta review, seat A M1): never a
+    /// reading passed over in silence.
+    #[test]
+    fn an_exit_reconcile_whose_reading_fails_is_recorded_as_not_taken() {
+        let config = crate::Config {
+            in_hermit_container: true,
+            ..Default::default()
+        };
+        let mut guest = RenameGuest {
+            statx: Errno::EPERM,
+            mount_requests: Some(std::sync::Mutex::new(Vec::new())),
+            ..RenameGuest::new(config.clone())
+        };
+        let tool: Detcore<crate::record_or_replay::NoopTool> =
+            <Detcore<crate::record_or_replay::NoopTool> as reverie::Tool>::new(
+                reverie::Pid::from_raw(4343),
+                &config,
+            );
+        futures::executor::block_on(tool.reconcile_mounts_at_exit(&mut guest)).unwrap();
+        let requests = guest.mount_requests.unwrap().into_inner().unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.contains("ExitReconciled") && request.contains("statx")),
+            "{requests:?}"
+        );
     }
 
     /// A rename of a released overlay's temporary file that fails (fault
