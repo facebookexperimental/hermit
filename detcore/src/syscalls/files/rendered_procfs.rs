@@ -2656,7 +2656,7 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// Whether Detcore renders procfs files for this guest thread now: not
     /// under record and replay, and after a `chroot` or `pivot_root` changed
     /// its root, only while its `/proc` is still the run's own procfs
-    /// ([`Self::changed_root_keeps_run_procfs`]), whose `/proc` spellings
+    /// ([`Self::proc_is_run_procfs`]), whose `/proc` spellings
     /// name the files the tool's do.
     pub(crate) fn renders_procfs<G: Guest<Self>>(&self, guest: &G) -> bool {
         !self.cfg.recordreplay_modes
@@ -2664,7 +2664,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .thread_state()
                 .changed_root
                 .load(std::sync::atomic::Ordering::SeqCst)
-                || Self::changed_root_keeps_run_procfs(guest))
+                || Self::proc_is_run_procfs(guest))
     }
 
     /// What Detcore's process table says now of the task the rendered

@@ -1563,13 +1563,20 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// DBT refuses record and replay, the one mode that would leave its
     /// numbers untranslated). So nothing is injected to learn them.
     ///
-    /// `None` in a nested PID namespace, whose numbers are its own; a caller
-    /// that needs the namespace's pid there asks the kernel. Detcore's pid is
-    /// the thread's own record of it, as at thread exit: a DBT fork child
-    /// keeps its parent's tool.
+    /// In a nested PID namespace the guest's `getpid` and `gettid` are its
+    /// own namespace's, but the run's procfs numbers the caller in the run's
+    /// PID namespace (`proc_self_get_link` takes the number in the
+    /// superblock's namespace, fs/proc/self.c), as Detcore does: these
+    /// numbers there, where the caller's `/proc` is still the run's procfs
+    /// (`Detcore::proc_is_run_procfs`; crun's container process opens it
+    /// before it mounts the container's). `None` in a nested PID namespace
+    /// whose `/proc` is anything else (a procfs it mounted itself numbers its
+    /// own tasks); a caller that needs the namespace's pid there asks the
+    /// kernel. Detcore's pid is the thread's own record of it, as at thread
+    /// exit: a DBT fork child keeps its parent's tool.
     pub(crate) fn procfs_caller_ids<G: Guest<Self>>(&self, guest: &G) -> Option<(i32, i32)> {
         let state = guest.thread_state();
-        (!state.nested_pid_namespace)
+        (!state.nested_pid_namespace || Self::proc_is_run_procfs(guest))
             .then(|| (self.own_detpid(guest).as_raw(), state.dettid.as_raw()))
     }
 

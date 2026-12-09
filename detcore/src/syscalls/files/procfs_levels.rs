@@ -1469,12 +1469,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         if self.cfg.recordreplay_modes {
             return None;
         }
-        Self::changed_root_in_view(guest)
+        Self::root_in_tool_view(guest)
     }
 
-    /// [`Self::guest_root_in_view`] for a thread whose root changed, outside
-    /// record and replay: `/` as `Some(None)`.
-    fn changed_root_in_view<G: Guest<Self>>(guest: &G) -> Option<Option<PathBuf>> {
+    /// The calling thread's root in the tool's view, outside record and
+    /// replay, read as [`Self::guest_root_in_view`] reads a changed root:
+    /// `/` as `Some(None)`.
+    fn root_in_tool_view<G: Guest<Self>>(guest: &G) -> Option<Option<PathBuf>> {
         let config = guest.config();
         let root = if crate::procfs_inode::tool_can_read_guest_cwd(&config.backend) {
             let directory = Self::proc_directory_of(guest);
@@ -1489,14 +1490,21 @@ impl<T: RecordOrReplay> Detcore<T> {
         Some((root != Path::new("/")).then_some(root))
     }
 
-    /// Whether the calling thread, whose root `chroot` or `pivot_root`
-    /// changed, still has the run's own procfs as its `/proc`: the root of a
-    /// mount of the run's procfs (`procfs_inode::run_procfs_device`, procfs's
-    /// root inode), as after `mount --rbind / R` and `chroot R`, or a
-    /// `pivot_root` into a root that holds a bind of `/proc`. Its `/proc`
-    /// spellings then name the files the tool's own `/proc` spellings name,
-    /// and Detcore serves them by those spellings as before the root changed
-    /// ([`Self::renders_procfs`], [`Self::descriptor_directory_caller`]).
+    /// Whether the calling thread's `/proc` is the run's own procfs: the root
+    /// of a mount of it (`procfs_inode::run_procfs_device`, procfs's root
+    /// inode). Asked where Detcore cannot assume it:
+    /// - after `chroot` or `pivot_root` changed the thread's root (an rbind of
+    ///   `/` keeps it, and so does a `pivot_root` into a root that holds a
+    ///   bind of `/proc`);
+    /// - in a nested PID namespace, which can mount a procfs of its own on
+    ///   `/proc` (crun's container process opens `/proc` before it does).
+    ///
+    /// The run's procfs numbers every task in the run's PID namespace, whatever
+    /// namespace the reader is in (`proc_self_get_link` takes the reader's
+    /// number in the superblock's namespace, fs/proc/self.c), and those are
+    /// Detcore's numbers. So Detcore serves its `/proc` spellings as at the
+    /// run's root ([`Self::renders_procfs`],
+    /// [`Self::descriptor_directory_caller`], [`Self::procfs_caller_ids`]).
     /// `false` where its `/proc` is anything else (no `/proc`, another procfs
     /// instance a `mount -t proc` made, a bind of a directory below `/proc`),
     /// and where Detcore cannot tell, outside record and replay.
@@ -1509,9 +1517,10 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// ([`Self::guest_root_in_view`]).
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(nested-containers-procfs-identity): Detcore serves
-    // the guest's /proc after a chroot or pivot_root where it is the run's
-    // own procfs, decided by the object, not by the spelling.
-    pub(crate) fn changed_root_keeps_run_procfs<G: Guest<Self>>(guest: &G) -> bool {
+    // the guest's /proc after a chroot or pivot_root, and in a nested PID
+    // namespace, where it is the run's own procfs, decided by the object,
+    // not by the spelling.
+    pub(crate) fn proc_is_run_procfs<G: Guest<Self>>(guest: &G) -> bool {
         let config = guest.config();
         if config.recordreplay_modes {
             return false;
@@ -1525,7 +1534,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .ok()
                 .map(|metadata| (metadata.dev(), metadata.ino()))
         } else {
-            let Some(root) = Self::changed_root_in_view(guest) else {
+            let Some(root) = Self::root_in_tool_view(guest) else {
                 return false;
             };
             let proc = root.unwrap_or_else(|| PathBuf::from("/")).join("proc");
