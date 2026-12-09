@@ -35,6 +35,7 @@ use clap::Parser;
 mod audited;
 #[cfg(test)]
 mod preemption_tests;
+mod trace_sinks;
 use colored::Colorize;
 use detcore_model::backend_engagement::BackendEngagement;
 use detcore_model::backend_engagement::BackendEngagementReport;
@@ -2449,7 +2450,9 @@ pub struct RunOpts {
     /// created there if missing (a target Hermit cannot install there
     /// refuses by name; a target under an earlier caller mount must
     /// exist in that mount's content, and symlinks there are followed),
-    /// while the image itself stays read-only.
+    /// while the image itself stays read-only. The trace and schedule
+    /// options (`--record-access-trace-to`, `--record-preemptions-to`)
+    /// name host files, opened before the image replaces the root.
     #[clap(long, value_name = "OCI-REFERENCE")]
     image: Option<String>,
 
@@ -2467,20 +2470,31 @@ pub struct RunOpts {
     /// `execution.json` (this execution's start time and host) and
     /// `objects/sha256/` (stdout, stderr and the kept files, by SHA-256). The
     /// guest's stdout and stderr are printed after it exits, stdout then stderr.
-    /// Refused with `--audit`, each by name: anything that would give the guest
-    /// a host input the record cannot pin (`--bind`, a bind `--mount`, `--tmp`,
-    /// `--env NAME` without a value, `--network=host`, `--record-networking`,
-    /// `--replay-networking`, `--happens-before`, an input drawn from the host),
-    /// a stdin other than `/dev/null` or a closed one, `--verify` and
-    /// `--verify-run` (check an audited command at L2 with a separate
-    /// `--verify --verify-strict` run), `--no-namespace`, `--namespace-only`, a
-    /// debugger, a backend other than ptrace, a replayed schedule or preemption
-    /// record (`--replay-schedule-from`, `--replay-preemptions-from`), a file
-    /// Hermit would write from inside the image (`--record-preemptions-to`,
-    /// `--stacktrace-event` with a path, `--preemption-stacktrace-log-file`,
-    /// `--record-access-trace-to`, `--summary-json`, `--work-span-report`),
-    /// `--backend-engagement-json`, the global `--unsafe-ignore-host-seccomp`,
-    /// and a `--mount` target the image lacks outside `/tmp` and `/outbox`.
+    /// With `--record-access-trace-to=DIR/access-trace.jsonl` the run also
+    /// writes its access trace and schedule (`DIR/schedule.json`, implied by
+    /// the trace) into DIR, outside `step.json`. The step keeps only the
+    /// recording input (`record-preemptions: true`), so a traced step is the
+    /// untraced step plus that one input, the same step as a schedule-only
+    /// (`--record-preemptions`) run's; audited trace and schedule
+    /// destinations must name those fixed paths. (PID 1's command line still shows the trace
+    /// options and the host record path; canonical PID 1 command lines
+    /// are Diff B.) Refused with `--audit`, each by name: anything
+    /// that would give the guest a host input the record cannot pin
+    /// (`--bind`, a bind `--mount`, `--tmp`, `--env NAME` without a value,
+    /// `--network=host`, `--record-networking`, `--replay-networking`,
+    /// `--happens-before`, an input drawn from the host), a stdin other
+    /// than `/dev/null` or a closed one, `--verify` and `--verify-run`
+    /// (check an audited command at L2 with a separate
+    /// `--verify --verify-strict` run), `--no-namespace`, `--namespace-only`,
+    /// a debugger, a backend other than ptrace, a replayed schedule or
+    /// preemption record (`--replay-schedule-from`,
+    /// `--replay-preemptions-from`), a file Hermit would write from inside
+    /// the image (`--stacktrace-event` with a path,
+    /// `--preemption-stacktrace-log-file`, `--summary-json`,
+    /// `--work-span-report`), a trace or schedule destination other than
+    /// the fixed names above, `--backend-engagement-json`, the global
+    /// `--unsafe-ignore-host-seccomp`, and a `--mount` target the image
+    /// lacks outside `/tmp` and `/outbox`.
     #[clap(long, value_name = "DIR")]
     audit: Option<PathBuf>,
 
@@ -9161,6 +9175,33 @@ fn access_trace_is_refused_where_its_records_would_name_nothing() {
         "prog",
     ]);
     accepted.validate_args_with_perf_support(true).unwrap();
+    // An image run traces through the host-side sinks, so it is
+    // admitted like the host-filesystem run above.
+    let mut accepted_image = run_opts_for(&[
+        "hermit",
+        "run",
+        "--image=busybox",
+        "--record-preemptions-to=/var/run.events",
+        "--record-access-trace-to=/var/run.access",
+        "prog",
+    ]);
+    accepted_image
+        .validate_args_with_perf_support(true)
+        .unwrap();
+    // Host-side sinks: an image run's trace path resolves on the
+    // host, so a `..` component and a guest-hidden directory are
+    // the arm's canonical-parent business, not a refusal.
+    let mut accepted_image_dotdot = run_opts_for(&[
+        "hermit",
+        "run",
+        "--image=busybox",
+        "--record-preemptions-to=/tmp/../var/run.events",
+        "--record-access-trace-to=/tmp/../var/run.access",
+        "prog",
+    ]);
+    accepted_image_dotdot
+        .validate_args_with_perf_support(true)
+        .unwrap();
     for (argv, expected) in [
         (
             vec!["hermit", "run", "--record-access-trace-to=/var/a", "prog"],
@@ -9187,17 +9228,6 @@ fn access_trace_is_refused_where_its_records_would_name_nothing() {
                 "prog",
             ],
             "drop --strace-only, or drop --record-access-trace-to",
-        ),
-        (
-            vec![
-                "hermit",
-                "run",
-                "--image=busybox",
-                "--record-preemptions-to=/var/e",
-                "--record-access-trace-to=/var/a",
-                "prog",
-            ],
-            "drop --image, or drop --record-access-trace-to",
         ),
         (
             vec![
@@ -9251,6 +9281,44 @@ fn access_trace_is_refused_where_its_records_would_name_nothing() {
     ]);
     let error = hidden
         .validate_access_trace_visibility()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("`..` component"), "{error}");
+    // Under --image the trace sink is opened on the host before the root
+    // is replaced, so a host /tmp path, which the run container hides, is
+    // admitted. The same path without --image is refused, so the admission
+    // is the image rule and not a dead check; and a work-span report, which
+    // the container writes, keeps its `..` refusal under --image.
+    let image_tmp = run_opts_for(&[
+        "hermit",
+        "run",
+        "--image=busybox",
+        "--record-preemptions-to=/var/e",
+        "--record-access-trace-to=/tmp/hermit-trace-sink/a",
+        "prog",
+    ]);
+    image_tmp.validate_access_trace_visibility().unwrap();
+    let plain_tmp = run_opts_for(&[
+        "hermit",
+        "run",
+        "--record-preemptions-to=/var/e",
+        "--record-access-trace-to=/tmp/hermit-trace-sink/a",
+        "prog",
+    ]);
+    let error = plain_tmp
+        .validate_access_trace_visibility()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("/tmp/hermit-trace-sink/a"), "{error}");
+    let image_work_span = run_opts_for(&[
+        "hermit",
+        "run",
+        "--image=busybox",
+        "--work-span-report=/var/../tmp/w",
+        "prog",
+    ]);
+    let error = image_work_span
+        .validate_work_span_report_visibility()
         .unwrap_err()
         .to_string();
     assert!(error.contains("`..` component"), "{error}");
@@ -10206,6 +10274,99 @@ fn virtual_timeout_with_debugger_is_refused_before_raw_container_launch() {
     assert!(
         error.is::<detcore_model::virtual_timeout::VirtualTimeoutWithDebugger>(),
         "{error}"
+    );
+}
+
+/// The launch's own call site decides its sinks' fate through
+/// `trace_sinks::finish_launch` (the Muse seat's D4; seats A and B, F1): run
+/// through the real `launch_in_container`, container work that ends in a plain
+/// error, a Hermit internal failure by the exit mapping, removes the sink files
+/// that launch created. Replacing the call with `clear()` keeps them, and this
+/// test fails. `--no-namespace` keeps the launch from materializing an image,
+/// so the work runs in a real container child with real armed sinks;
+/// validation refuses that combination, and this test bypasses it on purpose.
+/// Without a private PID namespace, owned_container retains every failed
+/// launch and hides the primary's type behind the retained owner, so a
+/// typed outcome cannot be shown kept here. The call site's keep side is
+/// shown end to end by the audit test `a_timed_out_traced_run_leaves_no_record`
+/// (a virtual timeout's partial trace is kept), and the rule's every class by
+/// `trace_sinks`'s unit test.
+#[test]
+fn a_launch_ending_in_an_internal_failure_removes_its_sinks() {
+    if crate::app::test_isolation::rerun_alone() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("trace.jsonl");
+    let schedule = dir.path().join("schedule.json");
+    let trace_arg = format!("--record-access-trace-to={}", trace.display());
+    let schedule_arg = format!("--record-preemptions-to={}", schedule.display());
+    let options = run_opts_for(&[
+        "hermit",
+        "run",
+        "--no-namespace",
+        "--image=oci-dir:/img",
+        trace_arg.as_str(),
+        schedule_arg.as_str(),
+        "--",
+        "/bin/true",
+    ]);
+    let error = options
+        .launch_in_container(
+            (),
+            "sink fate: internal failure",
+            None,
+            |_, _, _| -> Result<(), Error> { Err(Error::msg("the container work failed")) },
+        )
+        .unwrap_err();
+    assert_eq!(
+        super::failure_exit_code(&error),
+        hermit::HERMIT_INTERNAL_FAILURE_EXIT,
+        "{error:#}"
+    );
+    assert!(
+        !trace.exists() && !schedule.exists(),
+        "an internal failure removes the launch's sinks"
+    );
+}
+
+/// A run that records only because its destination implies it saves the
+/// recording input as given (seat B's F7 residual): validation sets
+/// `record_preemptions` from `--record-preemptions-to`, and `saved_run_config`
+/// then carries `record-preemptions: true` beside the destination, so a rerun
+/// records too. Parsing alone sets nothing extra.
+#[test]
+fn a_record_preemptions_to_run_saves_its_recording_input() {
+    let argv = [
+        "hermit",
+        "run",
+        "--record-preemptions-to=/var/e",
+        "/bin/true",
+    ];
+    let matches = <crate::app::Args as clap::CommandFactory>::command()
+        .try_get_matches_from(argv)
+        .unwrap();
+    let args = crate::app::args_from_matches_with_clock(&matches, SystemTime::now).unwrap();
+    let crate::app::Subcommand::Run(mut ro) = args.command else {
+        panic!("{argv:?} is not a `run` command");
+    };
+    assert!(
+        !ro.saved_run_config()
+            .unwrap()
+            .run
+            .contains_key("record-preemptions"),
+        "parsing alone saves no recording input"
+    );
+    ro.validate_args_with_perf_support(true).unwrap();
+    assert!(
+        ro.det_opts.det_config.record_preemptions,
+        "validation implies recording from the destination"
+    );
+    let saved = ro.saved_run_config().unwrap();
+    assert_eq!(saved.run["record-preemptions"], true, "{saved:#?}");
+    assert!(
+        saved.run.contains_key("record-preemptions-to"),
+        "{saved:#?}"
     );
 }
 
@@ -16244,13 +16405,6 @@ impl RunOpts {
                      --record-preemptions-to=PATH"
                 );
             }
-            if self.image.is_some() {
-                anyhow::bail!(
-                    "--record-access-trace-to={trace} is written from inside the run container, \
-                     and --image replaces its root, so the trace would be lost; drop \
-                     --image, or drop --record-access-trace-to"
-                );
-            }
             if self.application_backend.is_some() || !matches!(backend, Backend::Ptrace) {
                 anyhow::bail!(
                     "--record-access-trace-to has been checked on the ptrace backend only; \
@@ -16697,8 +16851,10 @@ impl RunOpts {
     /// Four of the run options that make Detcore write a file at a path given
     /// on the command line, from the process that runs the guest, each with
     /// whether it is given. Every `hermit analyze` trial would write that same
-    /// path, and in an `--image` run the path resolves inside the image's
-    /// root. Read by [`Self::options_trials_refuse`] and by `--audit`'s
+    /// path. In an `--image` run the schedule (`--record-preemptions-to`) and
+    /// the access trace are opened host-side before the root is replaced
+    /// (`trace_sinks`), so their paths resolve on the host; the other two still
+    /// resolve inside the image's root. Read by [`Self::options_trials_refuse`] and by `--audit`'s
     /// refusals, which also refuse the others, `--summary-json` and
     /// `--work-span-report`, by name.
     pub(crate) fn options_detcore_writes_to_a_path(&self) -> [(bool, &'static str); 4] {
@@ -17514,6 +17670,15 @@ impl RunOpts {
     /// from inside the container too, and every mode that would not write it
     /// is refused earlier.
     fn validate_access_trace_visibility(&self) -> Result<(), Error> {
+        // Under `--image` the trace sink is opened host-side before the
+        // root is replaced (`trace_sinks::arm`): the guest never resolves
+        // its path, so guest-visibility and `..` checks do not apply. The
+        // arm canonicalizes the parent, so the file lands at the kernel
+        // path. (A `--work-span-report` is written from inside the
+        // container, and `--image` with it is refused earlier.)
+        if self.image.is_some() {
+            return Ok(());
+        }
         self.validate_scheduler_output(
             "--record-access-trace-to",
             "trace",
@@ -18618,7 +18783,7 @@ impl RunOpts {
         guards: G,
         resources: &str,
         timeout: Option<Duration>,
-        mut work: F,
+        work: F,
     ) -> Result<(T, G), Error>
     where
         G: 'static,
@@ -18645,6 +18810,38 @@ impl RunOpts {
             Vec::new()
         };
         let gdbserver_port = self.bind_gdbserver_port()?;
+        // Open an `--image` run's trace and schedule sinks here, on the
+        // host side before the image replaces the root; the child
+        // inherits the descriptors at the clone (`trace_sinks`).
+        trace_sinks::arm(self)?;
+        // Guard the armed state for the whole launch: a failure before
+        // the container runs disarms the sinks and removes the files this
+        // launch created, whatever its class, instead of leaving empty
+        // outputs and an armed slot behind. Once the container has run,
+        // `trace_sinks::finish_launch` decides by the exit class (an end
+        // Hermit reports with its own class keeps them), and the slot it
+        // clears leaves this backstop nothing to remove.
+        let launched = self.launch_armed(work, timeout, resources, guards, gdbserver_port);
+        if launched.is_err() {
+            trace_sinks::disarm_on_failure();
+        }
+        launched
+    }
+
+    fn launch_armed<T, G, F>(
+        &self,
+        mut work: F,
+        timeout: Option<Duration>,
+        resources: &str,
+        guards: G,
+        gdbserver_port: Option<hermit::gdbserver::GdbPort>,
+    ) -> Result<(T, G), Error>
+    where
+        G: 'static,
+        F: FnMut(&mut G, Option<&IdentityGuard>, Option<NativeContainerRun>) -> Result<T, Error>
+            + 'static,
+        T: serde::Serialize + serde::de::DeserializeOwned + 'static,
+    {
         super::pinned_cpu::set_settings(self.pinned_cpu_settings());
         let (mut container, tmpfs, identity, resources) = if self.no_namespace {
             let mut container = Container::new();
@@ -18697,7 +18894,7 @@ impl RunOpts {
         if self.runtime_backend() == Backend::Kvm {
             super::vm_teardown_helper::ensure_installed();
         }
-        super::owned_container::run(
+        let result = super::owned_container::run(
             &mut container,
             (tmpfs, identity, guards, native_plan, gdbserver_port),
             resources,
@@ -18728,8 +18925,13 @@ impl RunOpts {
                 let native = native_plan.take();
                 work(guards, identity.as_ref(), native)
             },
-        )
-        .map(|(value, (_, _, guards, _, _))| (value, guards))
+        );
+        // The child has exited. The sinks' fate follows Hermit's own exit
+        // mapping (`trace_sinks::finish_launch`): kept unless the launch
+        // ended in a Hermit internal failure, which removes the files this
+        // launch created, as a setup failure before the clone does.
+        trace_sinks::finish_launch(&result);
+        result.map(|(value, (_, _, guards, _, _))| (value, guards))
     }
 
     /// For a `--gdbserver` run on the ptrace tracer, the one that serves gdb,
@@ -21286,6 +21488,14 @@ impl RunOpts {
                 .run
                 .insert(EPOCH_KEY.to_owned(), self.epoch_rfc3339().into());
         }
+        // Recording is a semantic input: a run that records
+        // (given, or implied by a trace or schedule destination)
+        // saves it as given, so a manifest rerun records too.
+        if self.det_opts.det_config.record_preemptions {
+            config
+                .run
+                .insert("record-preemptions".to_owned(), true.into());
+        }
         if let Some(seed) = self.seed_from_resolved {
             config.run.remove(SEED_FROM_KEY);
             config.run.insert(SEED_KEY.to_owned(), seed.into());
@@ -23112,6 +23322,11 @@ pub(super) fn complete_container_config(
     config.host_input_snapshots = identity_sources
         .map(IdentityGuard::host_input_snapshots)
         .unwrap_or_default();
+    // The trace and schedule sinks the launcher armed host-side for
+    // this launch (`trace_sinks`), inherited at the clone.
+    let (trace_fd, schedule_fd) = trace_sinks::armed_fds();
+    config.access_trace_fd = trace_fd;
+    config.record_preemptions_fd = schedule_fd;
     match view {
         Some(view) => {
             config.mountinfo_root_rewrites = view.root_rewrites;

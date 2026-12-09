@@ -159,6 +159,35 @@ pub(super) fn write_record(path: &Path, record: &PreemptionRecord) -> anyhow::Re
     }
 }
 
+/// Streams `record` alone to `writer` as [`write_record`] writes it
+/// to a path.
+pub(super) fn write_record_to_writer(
+    writer: &mut std::fs::File,
+    record: &PreemptionRecord,
+) -> anyhow::Result<()> {
+    match record.identity() {
+        None => super::streaming::write_to_writer(writer, record),
+        Some(identity) => {
+            super::streaming::write_to_writer(writer, &identity_envelope(identity, record))
+        }
+    }
+}
+
+/// Streams a borrowed boundary recording to `writer`, in the identity
+/// envelope when its record states `identity`.
+pub(super) fn write_borrowed_to_writer(
+    writer: &mut std::fs::File,
+    identity: Option<&HistoryIdentity>,
+    output: &BorrowedEnvelope<'_>,
+) -> anyhow::Result<()> {
+    match identity {
+        None => super::streaming::write_to_writer(writer, output),
+        Some(identity) => {
+            super::streaming::write_to_writer(writer, &identity_envelope(identity, output))
+        }
+    }
+}
+
 /// Streams a borrowed boundary recording to `path`, in the identity
 /// envelope when its record states `identity`.
 pub(super) fn write_borrowed(
@@ -2206,6 +2235,66 @@ pub(super) mod tests {
                 Record::Event(last),
             ]
         );
+    }
+
+    /// `read_recorded_event_count` counts every stored row, in every format
+    /// the writer produces: a legacy record's global events, the same record
+    /// behind an identity envelope, and a boundary recording's events and
+    /// boundaries together. That is the count the scheduler's
+    /// `recorded_event_count` keeps while writing, which an access trace's
+    /// end line carries. A file that is not a recording is refused.
+    #[test]
+    fn the_recorded_event_count_counts_stored_rows_in_every_format() {
+        let directory = tempfile::tempdir().unwrap();
+        let tid = DetTid::from_raw(3);
+        let prio = crate::scheduler::runqueue::DEFAULT_PRIORITY;
+        let count = |path: &Path| super::super::read_recorded_event_count(path);
+
+        let legacy_path = directory.path().join("legacy.json");
+        let mut legacy = PreemptionWriter::new(Some(legacy_path.clone()));
+        legacy.register_thread(tid, prio);
+        legacy.insert_schedevent(SchedEvent::branches(tid, 10));
+        legacy.insert_schedevent(SchedEvent::branches(tid, 20));
+        legacy.flush().unwrap();
+        assert_eq!(count(&legacy_path), Ok(2));
+
+        let identity_path = directory.path().join("identity.json");
+        let mut identity = PreemptionWriter::new(Some(identity_path.clone())).with_identity(
+            super::super::HistoryIdentity::BackendLocal("test-token".to_owned()),
+        );
+        identity.register_thread(tid, prio);
+        identity.insert_schedevent(SchedEvent::branches(tid, 10));
+        identity.insert_schedevent(SchedEvent::branches(tid, 20));
+        identity.flush().unwrap();
+        let identity_bytes = std::fs::read(&identity_path).unwrap();
+        assert!(
+            identity_bytes
+                .windows(b"rcb_history".len())
+                .any(|w| w == b"rcb_history"),
+            "the identity envelope was written"
+        );
+        assert_eq!(count(&identity_path), Ok(2));
+
+        let Recording::Boundaries(sample) = sample(true) else {
+            unreachable!()
+        };
+        let Record::TimesliceEnd(boundary) = sample.schedule.records()[0].clone() else {
+            unreachable!()
+        };
+        let boundary_path = directory.path().join("boundaries.json");
+        let mut boundaries = PreemptionWriter::new(Some(boundary_path.clone()))
+            .with_slice_boundaries()
+            .unwrap();
+        boundaries.register_thread(tid, prio);
+        boundaries.insert_schedevent(SchedEvent::branches(tid, 17));
+        boundaries.insert_slice_boundary(boundary).unwrap();
+        boundaries.insert_schedevent(SchedEvent::branches(tid, 9));
+        boundaries.flush().unwrap();
+        assert_eq!(count(&boundary_path), Ok(3), "events and the boundary");
+
+        let not_a_recording = directory.path().join("not-a-recording.json");
+        std::fs::write(&not_a_recording, b"{}").unwrap();
+        assert!(count(&not_a_recording).is_err());
     }
 
     #[test]

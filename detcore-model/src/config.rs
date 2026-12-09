@@ -1112,6 +1112,9 @@ pub struct Config {
     pub strict_schedule_boundaries: bool,
 
     /// File to write the record of preemptions (in JSON).  Implies `--record-preemptions`.
+    /// Under `--image` the path names a host file opened before the container starts; it is
+    /// created empty at launch, so a flush refusal leaves that empty file where the by-path
+    /// writer created nothing.
     #[clap(long, value_name = "filepath")]
     pub record_preemptions_to: Option<PathBuf>,
 
@@ -1228,9 +1231,11 @@ pub struct Config {
     /// beside the schedule for inspection and comparison. An observer: it adds no scheduler request and
     /// moves no virtual time, so the schedule and the guest's results are those of a run without
     /// it, except that Hermit's own command line, which a guest can read as PID 1's, shows the
-    /// option, and that the trace file itself is inside the container: it exists from before the
-    /// guest's first instruction and grows during the run, so a guest that lists or watches its
-    /// directory sees it. Needs a recorded schedule (`--record-preemptions-to` or `--record-preemptions`),
+    /// option, and that on a host-filesystem run the trace file itself is inside the container: it
+    /// exists from before the guest's first instruction and grows during the run, so a guest that
+    /// lists or watches its directory sees it. Under `--image` the path names a host file, opened
+    /// before the image replaces the root, which the guest's filesystem does not contain. Needs a
+    /// recorded schedule (`--record-preemptions-to` or `--record-preemptions`),
     /// whose positions the records name, sequentialized threads and the ptrace backend. The format
     /// is `detcore_model::access_trace`.
     #[serde(default)]
@@ -1339,6 +1344,27 @@ pub struct Config {
     #[serde(default)]
     #[clap(skip)]
     pub unsupported_syscall_report_fd: Option<i32>,
+
+    /// An inherited descriptor the access trace is written to, opened
+    /// by the launcher on the host side before an `--image` run
+    /// replaces its root. In-process only: descriptor numbers mean
+    /// nothing outside this host and process tree, so the field is
+    /// skipped by serde and never reaches a recording or a backend.
+    /// When set, the scheduler writes the trace through it
+    /// (duplicated `CLOEXEC` at adoption) instead of creating
+    /// `access_trace` by path inside the container.
+    #[serde(skip)]
+    #[clap(skip)]
+    pub access_trace_fd: Option<i32>,
+
+    /// An inherited descriptor the schedule recording is written to,
+    /// opened host-side like `access_trace_fd`. When set, the
+    /// preemption writer streams the recording to it at flush
+    /// instead of opening `record_preemptions_to` by path inside the
+    /// container.
+    #[serde(skip)]
+    #[clap(skip)]
+    pub record_preemptions_fd: Option<i32>,
 
     /// Panic when a precise PMU timer overshoots its expected RCB target instead of logging an
     /// error and continuing through normal timer handling. Intended for Detcore debugging.

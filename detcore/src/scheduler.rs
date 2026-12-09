@@ -210,7 +210,7 @@ pub enum SchedResponse {
     /// (`Resources::waits_until_nothing_else_can_run`). The payload is `Go`'s.
     GoAlone(Option<SchedValue>),
 
-    /// The guest was interupted by a signal while waiting on the scheduler, and will now execute
+    /// The guest was interrupted by a signal while waiting on the scheduler, and will now execute
     /// the handler.
     Signaled(Option<Vec<SigWrapper>>),
     ObserveSignal(Box<parked::AlarmControl>),
@@ -4709,6 +4709,23 @@ pub(crate) fn exit_on_scheduler_refusal(refusal: &dyn std::fmt::Display) -> ! {
     std::process::exit(detcore_model::HERMIT_POLICY_REFUSAL_EXIT);
 }
 
+/// Adopt a launcher-opened sink descriptor (trace or schedule): duplicate
+/// it `CLOEXEC` at or above its own number, so the writer owns its copy
+/// and the number stays in the high band the launcher chose. The shape
+/// mirrors the unsupported-syscall report adoption in `GlobalState::new`.
+fn dup_sink_fd(fd: i32) -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+
+    // SAFETY: fcntl with F_DUPFD_CLOEXEC duplicates a valid open
+    // descriptor; the result is a new descriptor this process owns.
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, fd) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `dup` is a fresh descriptor returned by fcntl above.
+    Ok(unsafe { std::fs::File::from_raw_fd(dup) })
+}
+
 /// What a process does with the number of late precise timer events it
 /// recorded (Reverie's skid-overshoot witness, `reverie::skid_overshoot_count`)
 /// just before a replay refusal exits it with `HERMIT_POLICY_REFUSAL_EXIT`
@@ -5570,7 +5587,7 @@ pub fn immediate_fatal_exit() {
 /// decisions about what to do next, but are actions which we cannot implement inside
 /// `consume_schedevent`.
 pub struct ConsumeResult {
-    /// Should we keep runnning this thread, if false we background the current thread after this schedevent to let the next thread run.
+    /// Should we keep running this thread, if false we background the current thread after this schedevent to let the next thread run.
     pub keep_running: bool,
     /// A remaining (delta) timeslice this thread is required to run according to the replay
     /// schedule, and whether the thread may take its end without a stop (only when it is
@@ -6180,6 +6197,25 @@ impl Scheduler {
             } else {
                 writer
             };
+            // An `--image` run's schedule sink: the launcher opened the
+            // destination host-side, so the writer streams to that file
+            // instead of opening the path inside the container.
+            let writer = match cfg.record_preemptions_fd {
+                Some(fd) => writer
+                    .with_dest_file(dup_sink_fd(fd).unwrap_or_else(|error| {
+                        exit_on_scheduler_refusal(&format!(
+                            "hermit: cannot adopt the schedule file {}: {error}. Pass \
+                             --record-preemptions-to a path in an existing directory the \
+                             run can write.",
+                            cfg.record_preemptions_to
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default()
+                        ))
+                    }))
+                    .unwrap_or_else(|error| exit_on_scheduler_refusal(&format!("hermit: {error}"))),
+                None => writer,
+            };
             if boundaries {
                 writer
                     .with_slice_boundaries()
@@ -6203,14 +6239,29 @@ impl Scheduler {
                 cfg.record_preemptions,
                 "an access trace needs a recorded schedule"
             );
-            crate::access_trace::AccessTraceWriter::create(
-                path,
-                cfg.access_trace_from,
-                cfg.untyped_descriptor_settings(),
-                cfg.access_trace_max_records,
-                cfg.access_trace_max_bytes,
-            )
-            .unwrap_or_else(|error| {
+            // An `--image` run's trace sink: the launcher opened the
+            // destination host-side, so the writer writes through that
+            // descriptor instead of creating the path in the container.
+            let created = match cfg.access_trace_fd {
+                Some(fd) => dup_sink_fd(fd).and_then(|file| {
+                    crate::access_trace::AccessTraceWriter::create_from_file(
+                        file,
+                        path.display().to_string(),
+                        cfg.access_trace_from,
+                        cfg.untyped_descriptor_settings(),
+                        cfg.access_trace_max_records,
+                        cfg.access_trace_max_bytes,
+                    )
+                }),
+                None => crate::access_trace::AccessTraceWriter::create(
+                    path,
+                    cfg.access_trace_from,
+                    cfg.untyped_descriptor_settings(),
+                    cfg.access_trace_max_records,
+                    cfg.access_trace_max_bytes,
+                ),
+            };
+            created.unwrap_or_else(|error| {
                 exit_on_scheduler_refusal(&format!(
                     "hermit: cannot create the access trace {}: {error}. Pass \
                          --record-access-trace-to a path in an existing directory the run \
@@ -24635,6 +24686,8 @@ impl Scheduler {
                 seed_reproducible: None,
                 // GlobalState takes it from the access trace.
                 watch: None,
+                // GlobalState records the trace outcome at finish.
+                access_trace_error: None,
                 stdio_changed: Vec::new(),
                 // GlobalState names the files the exclusive rewrite left
                 // unchanged for want of mapping symbols (aarch64).
@@ -25090,6 +25143,71 @@ mod test {
     use crate::tool_local::RobustListExit;
     use crate::tool_local::RobustListWake;
     use crate::tool_local::ThreadState;
+
+    /// With launcher sink descriptors set, the scheduler writes the
+    /// trace and the schedule through them and never opens the path
+    /// fields: both paths name a directory that does not exist, so
+    /// the by-path writers would refuse the run before this test
+    /// could assert anything.
+    #[test]
+    fn scheduler_writers_use_launcher_sink_descriptors() {
+        use std::io::Read;
+        use std::io::Seek;
+        use std::os::fd::AsRawFd;
+
+        let trace_sink = tempfile::tempfile().unwrap();
+        let schedule_sink = tempfile::tempfile().unwrap();
+        // Strict boundaries need sequentialized threads: without them the
+        // cfg(test) constructor refuses the configuration by exiting the
+        // process (`refuse_invalid_strict_boundary_config`).
+        let config = Config {
+            record_preemptions: true,
+            strict_schedule_boundaries: true,
+            sequentialize_threads: true,
+            record_preemptions_to: Some(PathBuf::from("/nonexistent-dir/schedule.json")),
+            record_preemptions_fd: Some(schedule_sink.as_raw_fd()),
+            access_trace: Some(PathBuf::from("/nonexistent-dir/trace.jsonl")),
+            access_trace_fd: Some(trace_sink.as_raw_fd()),
+            ..Default::default()
+        };
+        // Asserted before construction: an invalid strict-boundary
+        // configuration would otherwise end this test process by exit.
+        validate_strict_boundary_config(&config)
+            .expect("strict boundaries need sequentialized threads");
+        let mut sched = Scheduler::new(&config);
+        let trace_writer = sched.access_trace.take().expect("trace writer");
+        trace_writer.finish(0).unwrap();
+        let schedule_writer = sched.preemption_writer.take().expect("schedule writer");
+        schedule_writer.flush().unwrap();
+
+        let mut trace_bytes = Vec::new();
+        let mut trace_sink = trace_sink;
+        trace_sink.seek(std::io::SeekFrom::Start(0)).unwrap();
+        trace_sink.read_to_end(&mut trace_bytes).unwrap();
+        let trace = detcore_model::access_trace::read_access_trace(&trace_bytes[..]).unwrap();
+        assert!(trace.end.is_some(), "the sink trace ends whole");
+
+        let mut schedule_bytes = Vec::new();
+        let mut schedule_sink = schedule_sink;
+        schedule_sink.seek(std::io::SeekFrom::Start(0)).unwrap();
+        schedule_sink.read_to_end(&mut schedule_bytes).unwrap();
+        assert!(!schedule_bytes.is_empty(), "the sink schedule was written");
+        let recording =
+            crate::preemptions::boundary_recording::Recording::decode(&schedule_bytes).unwrap();
+        assert!(
+            matches!(
+                recording,
+                crate::preemptions::boundary_recording::Recording::Boundaries(_)
+            ),
+            "strict boundaries survive the sink adoption: {}",
+            String::from_utf8_lossy(&schedule_bytes)
+        );
+        assert!(
+            !std::path::Path::new("/nonexistent-dir/trace.jsonl").exists()
+                && !std::path::Path::new("/nonexistent-dir/schedule.json").exists(),
+            "the path fields were never opened"
+        );
+    }
 
     /// The backstop for an uncapped record outlasts every recorded slice: it
     /// runs from a thread's start past the latest logical time the record

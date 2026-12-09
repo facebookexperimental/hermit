@@ -2941,6 +2941,92 @@ impl Iterator for ThreadHistoryIterator {
 #[cfg(test)]
 mod tests {
 
+    /// A writer handed a launcher-created file streams the same bytes
+    /// the by-path writer writes (legacy and boundary formats), a
+    /// non-empty handed-over file is refused by name, and `Drop`
+    /// without an explicit flush still writes through the file.
+    #[test]
+    fn a_writer_with_a_dest_file_streams_the_path_writers_bytes() {
+        use std::io::Read;
+        use std::io::Seek;
+        use std::io::Write;
+
+        let fill = |writer: &mut PreemptionWriter| {
+            let tid = DetTid::from_raw(3);
+            writer.register_thread(tid, DEFAULT_PRIORITY);
+            writer.insert_reprioritization(
+                tid,
+                LogicalTime::from_nanos(10),
+                18,
+                DEFAULT_PRIORITY,
+                5,
+                None,
+            );
+        };
+        // Production order and identity, as the scheduler builds
+        // its writer: identity first, the destination file next,
+        // slice boundaries last.
+        let identity = || HistoryIdentity::BackendLocal("test-token".to_owned());
+        for boundaries in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path_dest = dir.path().join("by-path.json");
+            let mut by_path =
+                PreemptionWriter::new(Some(path_dest.clone())).with_identity(identity());
+            fill(&mut by_path);
+            let mut by_file = PreemptionWriter::new(Some(dir.path().join("by-file.json")))
+                .with_identity(identity());
+            fill(&mut by_file);
+            let sink = tempfile::tempfile().unwrap();
+            by_file = by_file.with_dest_file(sink.try_clone().unwrap()).unwrap();
+            if boundaries {
+                by_path = by_path.with_slice_boundaries().unwrap();
+                by_file = by_file.with_slice_boundaries().unwrap();
+            }
+            by_path.flush().unwrap();
+            by_file.flush().unwrap();
+            let mut sink_bytes = Vec::new();
+            let mut sink = sink;
+            sink.seek(std::io::SeekFrom::Start(0)).unwrap();
+            sink.read_to_end(&mut sink_bytes).unwrap();
+            assert_eq!(
+                sink_bytes,
+                std::fs::read(&path_dest).unwrap(),
+                "boundaries={boundaries}"
+            );
+        }
+
+        let fallback_dir = tempfile::tempdir().unwrap();
+        let fallback = fallback_dir.path().join("fallback.json");
+        let mut nonempty = tempfile::tempfile().unwrap();
+        nonempty.write_all(b"x").unwrap();
+        let refused = PreemptionWriter::new(Some(fallback.clone())).with_dest_file(nonempty);
+        let refusal = refused.unwrap_err();
+        assert!(
+            refusal.contains("is not empty") && refusal.contains(&fallback.display().to_string()),
+            "a non-empty handed-over schedule file is refused naming its destination: {refusal}"
+        );
+        assert!(
+            !fallback.exists(),
+            "a refused adoption writes no fallback schedule on drop"
+        );
+
+        let sink = tempfile::tempfile().unwrap();
+        {
+            let mut writer = PreemptionWriter::new(Some(PathBuf::from("/tmp/sched.json")))
+                .with_dest_file(sink.try_clone().unwrap())
+                .unwrap();
+            fill(&mut writer);
+        }
+        let mut dropped = sink;
+        dropped.seek(std::io::SeekFrom::Start(0)).unwrap();
+        let mut bytes = Vec::new();
+        dropped.read_to_end(&mut bytes).unwrap();
+        assert!(
+            !bytes.is_empty(),
+            "Drop wrote the recording through the file"
+        );
+    }
+
     /// A slice-boundary recording holds no instruction offset
     /// (`BoundaryRecording::new` refuses one in its events and in its rows,
     /// built or read), so a writer that noted an offset in a thread's rows,
@@ -7469,6 +7555,11 @@ pub struct PreemptionWriter {
     reserved_input_qualification: reserved_input::ProducerQualification,
     boundary_records: Option<Vec<detcore_model::schedule::boundary::Record>>,
     dest: Option<PathBuf>,
+    /// A file the launcher already created host-side (an `--image`
+    /// run's schedule sink): when set, `write_to_disk` streams the
+    /// recording to it instead of opening `dest` by path inside the
+    /// container. `dest` stays set for naming and flush gating.
+    dest_file: Option<std::fs::File>,
     flushed: bool,
     /// Whether the run ends its slices without the `--max-timeslice` bound
     /// (`with_uncapped_slices`).
@@ -7501,8 +7592,40 @@ impl PreemptionWriter {
             max_timeslice: None,
             slice_past_bound: false,
             dest: path,
+            dest_file: None,
             flushed: false,
         }
+    }
+
+    /// Write the recording to a file the launcher already created
+    /// host-side instead of opening `dest` by path at flush. The
+    /// file must be empty and at offset 0, as for the access trace:
+    /// bytes already in it would corrupt the recording's one-record
+    /// shape, so a non-empty handed-over file is refused by name.
+    pub fn with_dest_file(mut self, file: std::fs::File) -> Result<Self, String> {
+        use std::io::Seek;
+
+        // Disarm the Drop flush before any fallible check: a
+        // refused adoption must neither fall back to writing the
+        // by-path destination nor panic in Drop. The destination
+        // is restored only once the file is accepted.
+        let dest = self.dest.take();
+        self.flushed = true;
+        let mut file = file;
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        let pos = file.stream_position().map_err(|e| e.to_string())?;
+        if len != 0 || pos != 0 {
+            return Err(format!(
+                "schedule file {} handed over by the launcher is not empty",
+                dest.as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "the schedule".to_string())
+            ));
+        }
+        self.dest = dest;
+        self.flushed = false;
+        self.dest_file = Some(file);
+        Ok(self)
     }
 
     /// Observe the actual authenticated target-image setup through the local
@@ -8193,31 +8316,48 @@ impl PreemptionWriter {
 
     fn write_to_disk(&mut self) -> Result<(), String> {
         self.mark_uncapped_slices();
-        if self.dest.is_some() {
-            if self.boundary_records.is_none() {
-                self.finalize()?;
-                let path = self.dest.clone().unwrap();
-                return self.inner.write_to_disk(&path);
-            }
-            let path = self.dest.clone().unwrap();
+        if self.dest.is_some() || self.dest_file.is_some() {
             // Lower and refuse stopless marks as the legacy path does,
             // before validating/serializing the complete stream:
             // BorrowedEnvelope validation alone neither drops the marks
             // lowering may drop nor is it the writer's ordering, and
-            // write_file preflights serialization before it opens the
-            // destination, so no refusal here creates or truncates it.
+            // the writers preflight serialization before they write,
+            // so no refusal here creates or truncates the destination.
             self.finalize()?;
+            let name = self
+                .dest
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "the schedule".to_string());
+            if self.boundary_records.is_none() {
+                return match &mut self.dest_file {
+                    Some(file) => boundary_recording::write_record_to_writer(file, &self.inner)
+                        .map_err(|error| {
+                            format!(
+                                "Failed to write preemption record to file {name}, error: {error:#}"
+                            )
+                        }),
+                    None => self.inner.write_to_disk(self.dest.as_ref().unwrap()),
+                };
+            }
             let output = boundary_recording::BorrowedEnvelope::new(
                 &self.inner,
                 self.boundary_records.as_ref().unwrap(),
             )
             .map_err(|error| error.to_string())?;
-            boundary_recording::write_borrowed(&path, self.inner.identity(), &output).map_err(|e| {
-                format!(
-                    "Failed to write boundary recording {}: {e:#}",
-                    path.display()
-                )
-            })
+            let written = match &mut self.dest_file {
+                Some(file) => boundary_recording::write_borrowed_to_writer(
+                    file,
+                    self.inner.identity(),
+                    &output,
+                ),
+                None => boundary_recording::write_borrowed(
+                    self.dest.as_ref().unwrap(),
+                    self.inner.identity(),
+                    &output,
+                ),
+            };
+            written.map_err(|e| format!("Failed to write boundary recording {name}: {e:#}"))
         } else {
             Err(
                 "Cannot write_to_disk because this PreemptionWriter was created without a backing file.".to_string()
@@ -8247,7 +8387,7 @@ impl PreemptionWriter {
 impl Drop for PreemptionWriter {
     fn drop(&mut self) {
         if !self.flushed
-            && self.dest.is_some()
+            && (self.dest.is_some() || self.dest_file.is_some())
             && let Err(e) = self.write_to_disk()
         {
             panic!("Error while dropping PreemptionWriter: {}", e);
@@ -8264,6 +8404,22 @@ pub fn read_recorded_replay_departure(path: &Path) -> Result<Option<u64>, String
         replay_departed_at: Option<u64>,
     }
     Ok(boundary_recording::read_settings::<DepartureOnly>(path)?.replay_departed_at)
+}
+
+/// Read the number of schedule rows a recording stores, in every recording
+/// format (legacy, identity-enveloped, slice-boundary). This is the count the
+/// scheduler's `recorded_event_count` kept while writing it: every recorded
+/// event, plus every slice boundary of a boundary recording. An access trace's
+/// end line carries the same count (`TraceEnd::events`), so a complete trace and
+/// its schedule agree on it. In a legacy record (the default, audited runs
+/// included) the two agree because no zero-count event reaches the writer: the
+/// legacy writer drops such an event while the scheduler would count it, so if
+/// one ever did, a completeness check comparing the two would refuse the trace,
+/// the safe direction.
+pub fn read_recorded_event_count(path: &Path) -> Result<u64, String> {
+    let recording = boundary_recording::Recording::read(path).map_err(|e| format!("{e:#}"))?;
+    let inspection = recording.inspect().map_err(|e| format!("{e:#}"))?;
+    u64::try_from(inspection.stored_global_rows).map_err(|e| e.to_string())
 }
 
 /// A reader for a stream of preemption events.

@@ -1421,6 +1421,8 @@ fn record_or_replay_config_with_timer_support(
         // an unsupported syscall is.
         allow_unresolved_restart_codes: false,
         unsupported_syscall_report_fd: None,
+        access_trace_fd: None,
+        record_preemptions_fd: None,
         panic_on_rcb_overshoot: false,
         sequentialize_threads: true,
         runs_post_fork: default_config.runs_post_fork,

@@ -1418,6 +1418,7 @@ pub struct GlobalState {
     /// `--watch`: the run summary's watch part, taken from the access trace
     /// when it is finished.
     watch_summary: Option<detcore_model::summary::WatchRunSummary>,
+    access_trace_error: Option<String>,
 }
 
 /// The stores a process's physical exit must clean up, shared with the
@@ -2126,6 +2127,7 @@ impl GlobalState {
             preemptions_to_replay,
             network,
             watch_summary: None,
+            access_trace_error: None,
         }
     }
 
@@ -2180,14 +2182,25 @@ impl GlobalState {
             );
         }
         // Output I/O runs without the scheduler mutex.
-        if let Some(writer) = writer
-            && let Err(error) = writer.finish(events)
-        {
-            let path = self.cfg.access_trace.as_ref().map(|p| p.display());
-            warn!(
-                "hermit: the access trace {} is incomplete: {error}",
-                path.map_or_else(String::new, |p| p.to_string())
-            );
+        if let Some(writer) = writer {
+            let capped = writer.capped();
+            match writer.finish(events) {
+                Err(error) => {
+                    let path = self.cfg.access_trace.as_ref().map(|p| p.display());
+                    warn!(
+                        "hermit: the access trace {} is incomplete: {error}",
+                        path.map_or_else(String::new, |p| p.to_string())
+                    );
+                    self.access_trace_error = Some(error.to_string());
+                }
+                Ok(()) if capped => {
+                    self.access_trace_error = Some(
+                        "the access trace stopped at its record or byte cap without its end line"
+                            .to_owned(),
+                    );
+                }
+                Ok(()) => {}
+            }
         }
     }
 
@@ -2681,6 +2694,7 @@ impl GlobalState {
                 let (reasons, total) = crate::detlog::determinism_losses();
                 summary.record_determinism_losses(reasons, total);
                 summary.watch = watch_summary;
+                summary.access_trace_error = self.access_trace_error.take();
                 // No summary is published unless terminal validation and recording
                 // output both succeeded. Output errors retain their ordinary class.
                 if let Some(path) = print_summary_to_json_file {

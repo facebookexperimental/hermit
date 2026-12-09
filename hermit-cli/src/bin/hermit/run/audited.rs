@@ -41,9 +41,11 @@ use crate::app::audit::record::Blob;
 use crate::app::audit::record::Execution;
 use crate::app::audit::record::ExecutionHermit;
 use crate::app::audit::record::ListingRef;
+use crate::app::audit::record::SCHEDULE_FILE;
 use crate::app::audit::record::StepHermit;
 use crate::app::audit::record::StepRecord;
 use crate::app::audit::record::StepResult;
+use crate::app::audit::record::TRACE_FILE;
 use crate::app::audit::record::whole_output_digest;
 use crate::app::image::OUTBOX_DIR;
 use crate::app::image::RootfsVariant;
@@ -63,12 +65,32 @@ impl RunOpts {
     }
 
     /// What `--audit` implies, applied once by the top-level parser before
-    /// anything reads the options: `--strict`. Its other implication, the
-    /// fixed default epoch, is the parser's not taking the host clock for an
-    /// omitted `--epoch` (`crate::app::args_from_matches_with_schema`).
+    /// anything reads the options: `--strict`, and the fixed schedule
+    /// destination below. Its other implication, the fixed default epoch,
+    /// is the parser's not taking the host clock for an omitted `--epoch`
+    /// (`crate::app::args_from_matches_with_schema`).
     pub(crate) fn apply_audit_implications(&mut self) {
-        if self.audit.is_some() {
-            self.strict = true;
+        let Some(dir) = self.audit.clone() else {
+            return;
+        };
+        self.strict = true;
+        // A traced audited run implies its schedule at the fixed name
+        // in the record directory (the trace's records name schedule
+        // positions, and the record should hold the schedule they
+        // name). The trigger is exactly: a trace, `--record-preemptions`
+        // or `--record-preemptions-to` was given. The implication
+        // mutates the parsed options after the parser captured the
+        // given ones, so the captured inputs (and the step record)
+        // never see it.
+        let config = &mut self.det_opts.det_config;
+        if config.access_trace.is_some()
+            || config.record_preemptions
+            || config.record_preemptions_to.is_some()
+        {
+            config.record_preemptions = true;
+            if config.record_preemptions_to.is_none() {
+                config.record_preemptions_to = Some(dir.join(SCHEDULE_FILE));
+            }
         }
     }
 
@@ -198,13 +220,65 @@ impl RunOpts {
                 "Drop the option; record the run without a replayed schedule.",
             );
         }
+        // The trace and its schedule are opened host-side before the
+        // image replaces the root (`trace_sinks`), so they are not
+        // written from inside the image; their destinations must name
+        // the fixed files in the record directory, so every traced
+        // record looks the same and tracing never moves the step
+        // identity.
+        for (given, fixed) in [
+            (config.access_trace.as_ref(), TRACE_FILE),
+            (config.record_preemptions_to.as_ref(), SCHEDULE_FILE),
+        ] {
+            let Some(given) = given else { continue };
+            let option = if fixed == TRACE_FILE {
+                "--record-access-trace-to"
+            } else {
+                "--record-preemptions-to"
+            };
+            let resolved = match super::trace_sinks::absolutize(given) {
+                Ok(path) => path,
+                Err(err) => {
+                    return refuse(
+                        &format!("{option}={}: {err}", given.display()),
+                        "Pass an absolute path.",
+                    );
+                }
+            };
+            let expected = match super::trace_sinks::absolutize(dir) {
+                Ok(path) => path.join(fixed),
+                Err(err) => {
+                    return refuse(
+                        &format!("--audit={}: {err}", dir.display()),
+                        "Pass an absolute record directory.",
+                    );
+                }
+            };
+            if resolved != expected {
+                return refuse(
+                    &format!(
+                        "{option}={}: an audited run's trace and schedule live at fixed \
+                         names in the record directory, outside step.json",
+                        given.display()
+                    ),
+                    &format!("Pass {option}={}.", expected.display()),
+                );
+            }
+        }
         // An image run's container chroots into the image, so a file Hermit
         // writes there fails after the guest ran, or lands among the guest's
         // own files, where the record would list it as the guest's output.
+        // The trace and schedule options are filtered out locally: their
+        // sinks are host-side (above), while `options_trials_refuse`
+        // keeps refusing both for analyze trials, which share one
+        // destination across trials.
         let mut inside: Vec<&str> = self
             .options_detcore_writes_to_a_path()
             .into_iter()
             .filter_map(|(given, option)| given.then_some(option))
+            .filter(|option| {
+                *option != "--record-preemptions-to" && *option != "--record-access-trace-to"
+            })
             .collect();
         if self.summary_json.is_some() {
             inside.push("--summary-json");
@@ -390,6 +464,15 @@ impl RunOpts {
         let config = self.saved_run_config()?;
         let (mut global, mut run) = crate::app::run_config::to_manifest_parts(&config)?;
         crate::app::manifest::drop_outputs(&mut global, &mut run);
+        // Recording is a semantic input, not an output: a run
+        // that records (given, or implied by a trace or schedule
+        // destination) states it in the step inputs, so traced
+        // and schedule-only steps bind to the same effective
+        // recording inputs and an untraced step differs by
+        // exactly this input. Destinations stay outputs.
+        if self.det_opts.det_config.record_preemptions {
+            run.insert("record-preemptions".to_owned(), true.into());
+        }
         run.insert("strict".to_owned(), true.into());
         run.insert(EPOCH_KEY.to_owned(), self.epoch_rfc3339().into());
         if let Some(serde_json::Value::String(image)) = run.get("image").cloned()
@@ -465,6 +548,10 @@ impl RunOpts {
                 record::LISTING_FILE,
                 record::STEP_FILE,
                 record::EXECUTION_FILE,
+                // A traced run's sinks are this run's too: a failed or
+                // refused run leaves no partial trace beside no record.
+                record::TRACE_FILE,
+                record::SCHEDULE_FILE,
             ] {
                 let _ = std::fs::remove_file(dir.join(file));
             }
@@ -555,6 +642,15 @@ impl RunOpts {
         };
         let output =
             output.ok_or_else(|| Error::msg("the audited run returned no guest output"))?;
+
+        // A traced audited run records only a complete trace: the
+        // end line present, its event count matching the schedule
+        // beside it. A write failure or a cap stop leaves no end
+        // line (the run summary says why); the record is refused
+        // and the failure cleanup removes record and sinks.
+        if self.det_opts.det_config.access_trace.is_some() {
+            verify_trace_complete(dir)?;
+        }
 
         // The record, written once the guest's bytes are all in hand.
         let (stdout_digest, stdout_size) = objects.store(&output.stdout[..])?;
@@ -664,8 +760,64 @@ impl RunOpts {
             dir.display(),
             dir.display()
         );
+        if self.det_opts.det_config.access_trace.is_some() {
+            let _ = writeln!(
+                err,
+                "hermit: access trace written to {}; schedule written to {}",
+                dir.join(record::TRACE_FILE).display(),
+                dir.join(record::SCHEDULE_FILE).display()
+            );
+        }
         Ok(status)
     }
+}
+
+/// Refuse an audited record whose access trace is incomplete. The trace is
+/// read whole by the access-trace reader: it must have its end line, the end
+/// line's record count must equal the records between header and end, and
+/// its event count must equal the stored rows of the schedule beside it,
+/// counted by Detcore's recording reader in every schedule format.
+fn verify_trace_complete(dir: &Path) -> Result<(), Error> {
+    let incomplete = |why: String| {
+        refused(format!(
+            "--audit records no run whose access trace is incomplete: {why}"
+        ))
+    };
+    let trace_path = dir.join(record::TRACE_FILE);
+    let file = std::fs::File::open(&trace_path)
+        .map_err(|error| incomplete(format!("cannot read {}: {error}", trace_path.display())))?;
+    let trace = detcore_model::access_trace::read_access_trace(std::io::BufReader::new(file))
+        .map_err(|error| {
+            incomplete(format!(
+                "{} is not a readable access trace: {error}",
+                trace_path.display()
+            ))
+        })?;
+    let Some(end) = trace.end else {
+        return Err(incomplete("the trace has no end line".to_owned()));
+    };
+    let records = trace.records.len() as u64;
+    if end.records != records {
+        return Err(incomplete(format!(
+            "its end line counts {} records, but the trace holds {records}",
+            end.records
+        )));
+    }
+    let schedule_path = dir.join(record::SCHEDULE_FILE);
+    let events =
+        detcore::preemptions::read_recorded_event_count(&schedule_path).map_err(|error| {
+            incomplete(format!(
+                "cannot count the events of the schedule {}: {error}",
+                schedule_path.display()
+            ))
+        })?;
+    if end.events != events {
+        return Err(incomplete(format!(
+            "its end line covers {} events, the schedule {events}",
+            end.events
+        )));
+    }
+    Ok(())
 }
 
 /// Prints the guest's stdout and stderr on this process's own, returning
@@ -952,6 +1104,164 @@ mod tests {
         audited(&["--stacktrace-event=1"])
             .refuse_unauditable_options()
             .unwrap();
+    }
+
+    /// Swapped fixed names inside the record directory itself refuse by
+    /// name: the trace option naming DIR/schedule.json, the schedule option
+    /// naming DIR/access-trace.jsonl. The directory is the record directory,
+    /// so the swapped name is the only reason, and the remedy names the
+    /// right fixed file there.
+    #[test]
+    fn swapped_fixed_names_in_the_record_directory_refuse() {
+        let dir =
+            std::env::temp_dir().join(format!("hermit-audit-unit-swap-{}", std::process::id()));
+        let audit = format!("--audit={}", dir.display());
+        for (given, option, fixed) in [
+            (
+                dir.join(SCHEDULE_FILE),
+                "--record-access-trace-to",
+                TRACE_FILE,
+            ),
+            (
+                dir.join(TRACE_FILE),
+                "--record-preemptions-to",
+                SCHEDULE_FILE,
+            ),
+        ] {
+            let flag = format!("{option}={}", given.display());
+            let mut opts = super::super::run_opts_for(&[
+                "hermit",
+                "run",
+                "--image=oci-dir:/nonexistent/image",
+                audit.as_str(),
+                flag.as_str(),
+                "--",
+                "/bin/true",
+            ]);
+            opts.apply_audit_implications();
+            let error = opts.refuse_unauditable_options().unwrap_err();
+            assert!(
+                error.downcast_ref::<PolicyRefusal>().is_some(),
+                "{flag}: not a policy refusal: {error:#}"
+            );
+            let message = format!("{error:#}");
+            let remedy = format!("Pass {option}={}.", dir.join(fixed).display());
+            assert!(message.contains(&remedy), "{flag}: {message}");
+        }
+    }
+
+    /// `verify_trace_complete` reads the trace with the access-trace reader
+    /// and counts the schedule with Detcore's recording reader: a complete
+    /// trace whose end line covers the schedule's stored rows passes; a
+    /// missing end line, a record count or an event count that disagrees,
+    /// and a schedule that is not a recording each refuse by name.
+    #[test]
+    fn trace_completeness_is_read_through_the_typed_readers() {
+        use detcore_model::access_trace::TraceEnd;
+        use detcore_model::access_trace::TraceHeader;
+        use detcore_model::access_trace::TraceRecord;
+        let dir = tempfile::tempdir().unwrap();
+        let schedule = dir.path().join(SCHEDULE_FILE);
+        let tid = detcore::DetTid::from_raw(3);
+        let mut writer = detcore::preemptions::PreemptionWriter::new(Some(schedule.clone()));
+        writer.register_thread(tid, 1000);
+        writer.insert_schedevent(detcore_model::schedule::SchedEvent::branches(tid, 10));
+        writer.insert_schedevent(detcore_model::schedule::SchedEvent::branches(tid, 20));
+        writer.flush().unwrap();
+        let write_trace = |end: Option<TraceEnd>| {
+            let mut text =
+                serde_json::to_string(&TraceRecord::Header(TraceHeader::new(0))).unwrap();
+            text.push('\n');
+            if let Some(end) = end {
+                text.push_str(&serde_json::to_string(&TraceRecord::End(end)).unwrap());
+                text.push('\n');
+            }
+            std::fs::write(dir.path().join(TRACE_FILE), text).unwrap();
+        };
+        let verdict = || verify_trace_complete(dir.path()).map_err(|e| format!("{e:#}"));
+        write_trace(Some(TraceEnd {
+            events: 2,
+            records: 0,
+        }));
+        assert_eq!(verdict(), Ok(()));
+        write_trace(None);
+        let refusal = verdict().unwrap_err();
+        assert!(refusal.contains("the trace has no end line"), "{refusal}");
+        write_trace(Some(TraceEnd {
+            events: 2,
+            records: 1,
+        }));
+        let refusal = verdict().unwrap_err();
+        assert!(
+            refusal.contains("counts 1 records, but the trace holds 0"),
+            "{refusal}"
+        );
+        write_trace(Some(TraceEnd {
+            events: 3,
+            records: 0,
+        }));
+        let refusal = verdict().unwrap_err();
+        assert!(
+            refusal.contains("covers 3 events, the schedule 2"),
+            "{refusal}"
+        );
+        std::fs::write(&schedule, b"not a recording").unwrap();
+        write_trace(Some(TraceEnd {
+            events: 2,
+            records: 0,
+        }));
+        let refusal = verdict().unwrap_err();
+        assert!(
+            refusal.contains("cannot count the events of the schedule"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn a_traced_audited_run_implies_its_fixed_schedule() {
+        // No trace, no schedule options: nothing is implied.
+        let plain = audited(&[]);
+        assert!(!plain.det_opts.det_config.record_preemptions);
+        assert!(plain.det_opts.det_config.record_preemptions_to.is_none());
+
+        // A trace at the fixed name is admitted and implies the
+        // schedule at its fixed name.
+        let dir =
+            std::env::temp_dir().join(format!("hermit-audit-unit-traced-{}", std::process::id()));
+        let trace = format!(
+            "--record-access-trace-to={}",
+            dir.join(TRACE_FILE).display()
+        );
+        let mut argv = [
+            "hermit".to_owned(),
+            "run".to_owned(),
+            "--image=oci-dir:/nonexistent/image".to_owned(),
+            format!("--audit={}", dir.display()),
+            trace,
+            "--".to_owned(),
+            "/bin/true".to_owned(),
+        ];
+        let mut opts =
+            super::super::run_opts_for(&argv.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+        opts.apply_audit_implications();
+        opts.refuse_unauditable_options().unwrap();
+        assert!(opts.det_opts.det_config.record_preemptions);
+        assert_eq!(
+            opts.det_opts.det_config.record_preemptions_to.as_deref(),
+            Some(dir.join(SCHEDULE_FILE).as_path())
+        );
+
+        // A bare --record-preemptions implies the fixed destination
+        // too, and the schedule alone is admitted.
+        argv[4] = "--record-preemptions".to_owned();
+        let mut opts =
+            super::super::run_opts_for(&argv.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+        opts.apply_audit_implications();
+        opts.refuse_unauditable_options().unwrap();
+        assert_eq!(
+            opts.det_opts.det_config.record_preemptions_to.as_deref(),
+            Some(dir.join(SCHEDULE_FILE).as_path())
+        );
     }
 
     #[test]
