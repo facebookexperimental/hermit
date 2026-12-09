@@ -50,6 +50,7 @@ pub struct MetadataQuery {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(missing_docs)]
 pub enum Request {
+    Process(crate::parallel_process::CreationRequest),
     PrepareCreate {
         owner: LeaseOwner,
     },
@@ -83,6 +84,7 @@ pub enum Request {
 #[allow(missing_docs)]
 pub enum Response {
     Done,
+    ProcessJoin(crate::types::LogicalTime),
     Access(crate::parallel_access::Decision),
     Status {
         outstanding: bool,

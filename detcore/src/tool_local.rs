@@ -6473,6 +6473,17 @@ pub struct ThreadState<T> {
     pub(crate) parallel_compute_wave: Option<u64>,
     #[serde(skip)]
     pub(crate) parallel_local_write: Option<crate::parallel_owned::LocalWrite>,
+    /// Native entry retained until its actual creation return.
+    #[serde(skip)]
+    pub(crate) parallel_creation: Option<crate::parallel_process::CreationEntry>,
+    #[serde(skip)]
+    pub(crate) parallel_exec: Option<Arc<crate::parallel_exec::Proof>>,
+    /// Causal origin inherited only by the new child's Tool state.
+    #[serde(skip)]
+    pub(crate) parallel_birth: Option<crate::parallel_process::CreationEntry>,
+    /// Real birth matched before scheduler registration; not a shared-MM grant.
+    #[serde(skip)]
+    pub(crate) parallel_native_birth: Option<reverie::NativeProcessCreation>,
     /// Issued by the actual scheduler startup grant. Separate from backend
     /// signal capabilities; retained across same-thread exec, never inherited.
     #[serde(skip)]
@@ -8180,6 +8191,10 @@ impl<T> ThreadState<T> {
             thread_start_entered: false,
             parallel_compute_wave: None,
             parallel_local_write: None,
+            parallel_creation: None,
+            parallel_exec: None,
+            parallel_birth: None,
+            parallel_native_birth: None,
             parallel_owned_task: None,
             parallel_owned_file_owner: None,
             parallel_owned_descriptors: BTreeMap::new(),

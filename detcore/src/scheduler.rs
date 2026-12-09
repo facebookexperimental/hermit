@@ -8000,6 +8000,15 @@ impl Scheduler {
     /// This is IDEMPOTENT, and it may indeed be called twice, both to proactively remove a thread,
     /// and then reactively in response to an exit hook.
     pub fn logically_kill_thread(&mut self, dtid: &DetTid, detpid: &DetPid, mm: MmId) {
+        // The open vfork relation is authority only while its parent lives.
+        // Revoke before retirement drops the relation or wakes any callback.
+        // Remaining barriers/tombstones provide cleanup, never a new grant.
+        if let Some(runtime) = &mut self.parallel_runtime
+            && runtime.logical_frontiers()
+            && self.vfork_barriers.contains_key(dtid)
+        {
+            runtime.fail("parallel-process-vfork-parent-killed");
+        }
         // Before removing blocking ownership, pending-vfork state, a turn or
         // its receiver: callback cancellation is not native access retirement.
         self.freeze_reserved_input_thread(*dtid);
@@ -9085,13 +9094,21 @@ impl Scheduler {
                 || self.dead_parent_vfork_barriers.contains(&parent),
             "dettid {parent} began a vfork while its own live barrier stands"
         );
-        self.drop_vfork_barrier(parent);
+        // These records belong to an earlier incarnation. The new creation
+        // reservation already exists, so this is not its completion edge.
+        self.clear_vfork_barrier_records(parent);
         self.dead_vfork_parents.remove(&parent);
         self.vfork_barriers.insert(parent, None);
     }
 
     /// Remove `parent`'s barrier and every record about it.
     fn drop_vfork_barrier(&mut self, parent: DetTid) {
+        self.process_close_vfork(parent);
+        self.clear_vfork_barrier_records(parent);
+    }
+
+    /// Discard old records without publishing a current creation's join.
+    fn clear_vfork_barrier_records(&mut self, parent: DetTid) {
         self.vfork_barriers.remove(&parent);
         self.vfork_registration_origins.remove(&parent);
         self.dead_parent_vfork_barriers.remove(&parent);
@@ -9099,6 +9116,9 @@ impl Scheduler {
         self.vfork_rejoin_edges.remove(&parent);
         self.unregistered_vfork_child_exits.remove(&parent);
         self.vfork_barrier_ops.remove(&parent);
+        if let Some(runtime) = &self.parallel_runtime {
+            runtime.changed.notify_one();
+        }
     }
 
     /// `parent` is being logically killed. With no child registered yet, its
@@ -9132,6 +9152,7 @@ impl Scheduler {
     /// retirement, then drops it. `resumes_parent` marks an exec or `Exit`
     /// edge, after which step2a readmits the parent (`vfork_rejoin_edges`).
     pub(crate) fn release_vfork_child(&mut self, child: DetTid, resumes_parent: bool) {
+        self.process_release(child, resumes_parent);
         let parents: Vec<DetTid> = self
             .vfork_barriers
             .iter()
@@ -9147,6 +9168,9 @@ impl Scheduler {
                     self.vfork_rejoin_edges.insert(parent);
                 }
             }
+        }
+        if let Some(runtime) = &self.parallel_runtime {
+            runtime.changed.notify_one();
         }
     }
 
@@ -13063,6 +13087,10 @@ impl Scheduler {
     /// barriers instead would let other threads be selected at a moment the
     /// host chose.
     fn step2a_wait_for_vfork_barrier(&mut self) -> Result<(), SkipTurn> {
+        let logical_controller = self
+            .parallel_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.logical_frontiers());
         // AUTONOMOUS-BOT-IMPLEMENTED
         // TODO-HUMAN-REVIEW(PR-1152): Review deferred vfork child registration.
         let completed_parents: Vec<_> = self
@@ -13091,6 +13119,8 @@ impl Scheduler {
                         // its child unless the child was torn down before it could register.
                         vfork_failed
                             || (at_continue
+                                && (!logical_controller
+                                    || self.vfork_rejoin_edges.contains(parent))
                                 && (child_registered
                                     || self.unregistered_vfork_child_exits.contains(parent)))
                     }
@@ -13166,6 +13196,12 @@ impl Scheduler {
         if waits.is_empty() {
             self.vfork_barrier_wait_since = None;
             return Ok(());
+        }
+        if logical_controller {
+            // The controller waits on published lifecycle events. Host delay
+            // cannot convert a live obligation into either a grant or a policy
+            // verdict. The outer bounded run retains cancellation authority.
+            return Err(SkipTurn);
         }
         let since = *self
             .vfork_barrier_wait_since
@@ -20789,6 +20825,9 @@ impl Scheduler {
             return;
         }
         self.unregistered_vfork_child_exits.insert(parent);
+        if let Some(runtime) = &self.parallel_runtime {
+            runtime.changed.notify_one();
+        }
     }
 
     // TODO-HUMAN-REVIEW(PR-868): Review the vfork registration scheduler barrier.
@@ -20805,6 +20844,9 @@ impl Scheduler {
             .unwrap_or_else(|| panic!("vfork child registered without a pending parent {parent}"));
         assert!(registered_child.replace(child).is_none());
         self.vfork_registration_origins.remove(&parent);
+        if let Some(runtime) = &self.parallel_runtime {
+            runtime.changed.notify_one();
+        }
     }
 
     /// Authenticate the child address space against the exact parent grant,

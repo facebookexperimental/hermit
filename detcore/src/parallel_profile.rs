@@ -368,6 +368,23 @@ where
             Box::pin(crate::parallel_access::check(guest, call)).await?;
             return Ok(());
         }
+        if guest.config().backend.provides_native_process_lifecycle
+            && matches!(
+                number,
+                Sysno::fork | Sysno::vfork | Sysno::clone | Sysno::execve
+            )
+        {
+            // AUTONOMOUS-BOT-IMPLEMENTED: causal creation / retained exec grant.
+            // TODO-HUMAN-REVIEW(PR-pending): native birth and mapped-image binding.
+            // No permission is minted here. The unchanged syscall dispatch
+            // must enter parallel_process / parallel_exec before native effects.
+            if guest.thread_state().nested_pid_namespace
+                || matches!(guest.config().guest_ids, detcore_model::pid::GuestIds::Host)
+            {
+                return Err(refusal(number, "parallel-process-id-mode-unproven"));
+            }
+            return Ok(());
+        }
         match classify_owned_effect(number, &args, access) {
             OwnedEffect::Allow => return Ok(()),
             OwnedEffect::Refuse => return Err(owned_effect_refusal(number)),

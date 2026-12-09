@@ -3673,6 +3673,20 @@ impl GlobalTool for GlobalState {
         // closes physical compute only; normal prehooks account exact progress
         // once the complete cohort has stopped and effect order is established.
         let gr = match gr {
+            (_, mm, GlobalRequest::OwnedFile(crate::parallel_owned::Request::Process(request))) => {
+                let mut sched = self.sched.lock().unwrap();
+                let tid = DetTid::from_raw(from.as_raw());
+                let result = if !self.cfg.parallel_owned_files()
+                    || self.cfg.recordreplay_modes
+                    || self.cfg.replaying
+                    || !self.cfg.backend.provides_native_process_lifecycle
+                {
+                    Err("parallel-process-backend-evidence-unavailable".to_owned())
+                } else {
+                    sched.process_creation_request(tid, mm, request)
+                };
+                return (None, GlobalResponse::OwnedFile(result));
+            }
             (_, mm, GlobalRequest::OwnedFile(crate::parallel_owned::Request::Ready(ready))) => {
                 let wait = {
                     let mut sched = self.sched.lock().unwrap();
@@ -3805,23 +3819,17 @@ impl GlobalTool for GlobalState {
                     {
                         Err("parallel-frontier-ready-stale-incarnation".to_owned())
                     } else {
-                        sched
-                            .parallel_runtime
-                            .as_mut()
-                            .ok_or_else(|| "parallel-compute-not-enabled".to_owned())
-                            .and_then(|runtime| {
-                                runtime.logical_ready(
-                                    tid,
-                                    crate::scheduler::parallel_runtime::LogicalReady {
-                                        process,
-                                        mm,
-                                        memory_map,
-                                        time,
-                                        accounted_counter,
-                                        actual_counter,
-                                    },
-                                )
-                            })
+                        sched.logical_compute_ready(
+                            tid,
+                            crate::scheduler::parallel_runtime::LogicalReady {
+                                process,
+                                mm,
+                                memory_map,
+                                time,
+                                accounted_counter,
+                                actual_counter,
+                            },
+                        )
                     }
                 };
                 let result = match wait {
@@ -5097,6 +5105,7 @@ impl GlobalState {
                 // asynchronously, but may not raise this policy's committed
                 // effect floor. A private physical poll never reaches here.
                 clock.update_global_time(dtid, time_from_guest, guest_time.inherited_nanos());
+                sched.process_observe_clock(dtid, time_from_guest);
             }
         }
         if let Some(deregistration) = tombstoned_deregistration {
@@ -7915,6 +7924,16 @@ impl GlobalState {
                 }
             }
 
+            if self.cfg.parallel_owned_files()
+                && self.cfg.backend.provides_native_process_lifecycle
+                && flags.is_some()
+            {
+                if let Err(reason) =
+                    sched.process_child_registered(parent_dettid, child_dettid, child_mm)
+                {
+                    crate::scheduler::exit_on_scheduler_refusal(&reason);
+                }
+            }
             sched.register_preemption_thread(child_dettid, initial_priority);
 
             // Describe *how* the admission side is chosen, but do not resolve it
@@ -9381,7 +9400,7 @@ pub enum SignalScope {
 /// 71 binds pre-create ownership checks and Mint's retained table.
 /// 72 keeps actual table checks local; owned RPCs carry owner/proof values.
 /// 72 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 74;
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 75;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a

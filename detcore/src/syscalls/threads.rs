@@ -2494,6 +2494,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 clone_family.child_tid(&guest.memory()),
             ),
         };
+        let parallel_creation = crate::parallel_process::entry(guest, flags, exit_signal).await?;
         let ctid = child_tid_clear_address(flags, child_tid);
         // Without sequentialized threads a sibling can run while this call
         // does, and rewrite the clone's arguments after they are read here or
@@ -2541,6 +2542,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         assert_eq!(ts.clone_flags, None);
         assert!(ts.pending_vfork.is_none());
         ts.clone_flags = Some(flags);
+        ts.parallel_creation = parallel_creation;
 
         let parent_dettid = ts.dettid;
         let child_priority_entropy = if is_vfork
@@ -2640,6 +2642,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             None
         };
 
+        crate::parallel_process::returned(guest, maybe_res).await?;
+
         if is_vfork && self.cfg.sequentialize_threads {
             let mut resources = Resources::new(parent_dettid);
             if maybe_res.is_err() {
@@ -2662,6 +2666,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             }
             resource_request(guest, resources).await;
         }
+
+        crate::parallel_process::joined(guest).await?;
 
         let ts = guest.thread_state_mut();
         ts.clone_flags = None; // Unset, now that it has been read by the child.
@@ -5198,6 +5204,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &mut G,
         call: syscalls::Execveat,
     ) -> Result<i64, Error> {
+        crate::parallel_exec::prepare(guest, call).await?;
         self.promote_before_native_lifecycle(guest);
         let (old_metadata, old_memory_metadata, table_is_shared, dettid, detpid, old_mm_id) = {
             let thread_state = guest.thread_state();
@@ -5369,6 +5376,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             self.refuse_failed_committed_exec(guest, errno).await;
         }
 
+        crate::parallel_exec::failed(guest, errno).await?;
         cancel_exec(guest).await;
         // The old image runs on: no new image will compare the decision.
         guest.thread_state_mut().exec_effective_ids = None;

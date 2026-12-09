@@ -84,11 +84,13 @@ pub mod nonwaiting_write;
 mod page;
 mod parallel_access;
 mod parallel_directory;
+mod parallel_exec;
 mod parallel_files;
 mod parallel_inputs;
 mod parallel_metadata;
 mod parallel_owned;
 mod parallel_permission;
+mod parallel_process;
 mod parallel_profile;
 
 #[doc(hidden)]
@@ -5118,6 +5120,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         T::stream_role()
     }
 
+    fn observes_process_lifecycle(config: &Config) -> bool {
+        config.parallel_owned_files()
+    }
+
     fn observes_native_syscalls(config: &Config) -> bool {
         matches!(
             config.guest_ids,
@@ -5872,6 +5878,13 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         guest: &mut G,
         signal: Signal,
     ) -> Result<Option<Signal>, Errno> {
+        if self.cfg.parallel_owned_files() && signal == Signal::SIGCHLD {
+            match crate::parallel_process::child_signal(guest).await {
+                Ok(true) => return Ok(None),
+                Ok(false) => {}
+                Err(reason) => crate::scheduler::exit_on_scheduler_refusal(&reason),
+            }
+        }
         if self.cfg.logical_parallel_frontiers() {
             if let Err(error) = Box::pin(parallel_profile::signal(guest, signal as i32)).await {
                 crate::scheduler::exit_on_scheduler_refusal(&error);
@@ -6478,6 +6491,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     thread_start_entered: false,
                     parallel_compute_wave: None,
                     parallel_local_write: None,
+                    parallel_creation: None,
+                    parallel_exec: None,
+                    parallel_birth: pts.1.parallel_creation.clone(),
+                    parallel_native_birth: None,
                     parallel_owned_task: None,
                     parallel_owned_descriptors: Default::default(),
                     parallel_input_descriptors: Default::default(),
@@ -6812,6 +6829,8 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
             );
         }
 
+        crate::parallel_process::birth(guest).await?;
+
         if let Some(vfork) = guest.thread_state_mut().pending_vfork.take() {
             // The vfork that made this process made a user namespace whose
             // creator's effective ID may differ from its real one: noted for
@@ -6911,6 +6930,14 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
     }
 
     async fn handle_post_exec<G: Guest<Self>>(&self, guest: &mut G) -> Result<(), Errno> {
+        if self.cfg.parallel_owned_files()
+            && let Err(error) = crate::parallel_exec::arrived(guest).await
+        {
+            error!("{error}");
+            let _ = writeln!(crate::util::RetryingStderr, "{error}");
+            tool_global::unrecoverable_shutdown(guest, detcore_model::HERMIT_POLICY_REFUSAL_EXIT)
+                .await;
+        }
         if self.cfg.parallel_owned_files() {
             // An inherited descriptor is not a normal open by the new mm.
             guest.thread_state_mut().parallel_input_descriptors.clear();

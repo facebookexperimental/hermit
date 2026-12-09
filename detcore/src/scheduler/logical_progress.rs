@@ -455,6 +455,12 @@ pub(super) struct LogicalProgress {
 }
 
 impl LogicalProgress {
+    /// Changes physical dispatch capacity only; never membership, targets,
+    /// branch accounting, the logical floor or a task's continuous clock.
+    pub(super) fn set_dispatch_width(&mut self, width: usize) {
+        self.width = width.max(1);
+    }
+
     /// Diagnostic identity only: physical transport must not advance rounds.
     pub(super) fn round_sequence(&self) -> u64 {
         self.round_sequence
@@ -494,11 +500,22 @@ impl LogicalProgress {
         }
     }
 
-    pub(super) fn ready(
+    #[cfg(test)]
+    fn ready(
         &mut self,
         tid: DetTid,
         input: LogicalReady,
         bootstrap: bool,
+    ) -> Result<ComputeReply, String> {
+        self.ready_with_suspension(tid, input, bootstrap, None)
+    }
+
+    pub(super) fn ready_with_suspension(
+        &mut self,
+        tid: DetTid,
+        input: LogicalReady,
+        bootstrap: bool,
+        suspended: Option<&super::SuspendedVforkWitness>,
     ) -> Result<ComputeReply, String> {
         if self.computing() || self.round.is_some() {
             return Err("logical-ready-during-compute-round".into());
@@ -538,7 +555,10 @@ impl LogicalProgress {
             return Err("logical-ready-without-bootstrap-grant".into());
         }
         if self.owners.iter().any(|(other, owner)| {
-            *other != tid && (owner.process == input.process || owner.mm == input.mm)
+            *other != tid
+                && (owner.process == input.process
+                    || (owner.mm == input.mm
+                        && !self.permits_suspended_mm(suspended, tid, *other, input.mm)))
         }) {
             return Err("logical-frontier-shared-process-or-mm".into());
         }
@@ -1112,12 +1132,50 @@ impl LogicalProgress {
         Ok(())
     }
 
-    pub(super) fn private_inventory(&self) -> Result<(), String> {
+    pub(super) fn retains_suspended_parent(&self, parent: DetTid, mm: MmId) -> bool {
+        self.width == 1
+            && self.owners.get(&parent).is_some_and(|owner| {
+                owner.process == parent && owner.mm == mm && matches!(owner.stage, Stage::Parked)
+            })
+    }
+
+    fn permits_suspended_mm(
+        &self,
+        suspended: Option<&super::SuspendedVforkWitness>,
+        tid: DetTid,
+        other: DetTid,
+        mm: MmId,
+    ) -> bool {
+        suspended.is_some_and(|witness| {
+            self.retains_suspended_parent(witness.parent, witness.mm)
+                && mm == witness.mm
+                && ((tid == witness.parent && other == witness.child)
+                    || (tid == witness.child && other == witness.parent))
+        })
+    }
+
+    pub(super) fn private_inventory(
+        &self,
+        suspended: Option<&super::SuspendedVforkWitness>,
+    ) -> Result<(), String> {
+        if let Some(witness) = suspended {
+            if !self.retains_suspended_parent(witness.parent, witness.mm)
+                || witness.parent == witness.child
+            {
+                return Err("parallel-process-parent-not-suspended".into());
+            }
+        }
         let mut processes = BTreeSet::new();
-        let mut mms = BTreeSet::new();
-        for owner in self.owners.values() {
+        let mut mms = Vec::new();
+        for (&tid, owner) in &self.owners {
+            let duplicate = mms
+                .iter()
+                .find_map(|&(mm, other)| (mm == owner.mm).then_some(other));
+            mms.push((owner.mm, tid));
+            let admitted_shared = duplicate
+                .is_some_and(|other| self.permits_suspended_mm(suspended, tid, other, owner.mm));
             if !processes.insert(owner.process)
-                || !mms.insert((owner.mm.creator(), owner.mm.generation()))
+                || (duplicate.is_some() && !admitted_shared)
                 || !owner.memory_map.complete
                 || owner.memory_map.validate().is_err()
             {

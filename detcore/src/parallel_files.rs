@@ -391,6 +391,22 @@ impl OwnedFileRegistry {
             .any(|lease| lease.proof.binding.owner.process == process)
     }
 
+    pub(crate) fn creation(&self, owner: LeaseOwner) -> Result<(), String> {
+        for lease in self
+            .leases
+            .values()
+            .filter(|lease| lease.proof.binding.owner.process == owner.process)
+        {
+            if lease.proof.binding.owner != owner {
+                return Err("parallel-process-creation-stale-lease-owner".into());
+            }
+            if lease.life != Life::Closed || lease.pending.is_some() {
+                return Err("parallel-process-open-lease-inheritance".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn contains_open_file(&self, open_file: OpenFileId) -> bool {
         self.leases.contains_key(&open_file)
     }
@@ -481,6 +497,19 @@ impl OwnedFileRegistry {
             if binding.inode == query.inode {
                 return Err("logical-owned-file-access-object-not-disjoint".into());
             }
+        }
+        Ok(())
+    }
+
+    /// Exec may read only distinct retained regular ELF inputs; closed output
+    /// leases still fence the same object, including hard-link aliases.
+    pub(crate) fn exec_inputs(&self, objects: &[RawInode]) -> Result<(), String> {
+        if objects.iter().any(|object| {
+            self.leases
+                .values()
+                .any(|lease| lease.proof.binding.inode == *object)
+        }) {
+            return Err("parallel-process-exec-input-alias-or-changed".into());
         }
         Ok(())
     }

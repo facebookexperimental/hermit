@@ -120,6 +120,17 @@ struct LogicalIgnoredChild {
     consumed: bool,
 }
 
+/// Scheduler-only evidence for the one suspended vfork pair. It is derived
+/// and consumed under the scheduler lock, never sent by a guest or an RPC.
+/// The retained birth remains historical evidence after child exec/exit; only
+/// the exact old MM can use the sharing exception before whole-set rejoin.
+#[derive(Debug)]
+struct SuspendedVforkWitness {
+    parent: DetTid,
+    child: DetTid,
+    mm: MmId,
+}
+
 /// Owned by the same scheduler as all ordinary resource grants. Dropping an
 /// RPC future does not remove its member or release a compute/effect turn.
 #[derive(Debug)]
@@ -138,11 +149,26 @@ pub(crate) struct ParallelRuntime {
     logical_ignored_children: BTreeMap<(DetPid, i32), LogicalIgnoredChild>,
     owned_file_tasks: crate::parallel_files::TaskRegistrations,
     pub(crate) owned_files: crate::parallel_files::OwnedFileRegistry,
+    process_window: Option<crate::parallel_process::CreationWindow>,
+    process_execs: BTreeMap<DetTid, crate::parallel_exec::Token>,
+    process_joins: BTreeMap<DetTid, (crate::parallel_process::CreationEntry, LogicalTime)>,
+    process_births: BTreeMap<
+        DetTid,
+        (
+            crate::parallel_process::CreationEntry,
+            reverie::NativeProcessCreation,
+            bool,
+        ),
+    >,
     local_native: BTreeMap<DetTid, (crate::parallel_files::FileWriteTicket, bool)>,
     pub(super) changed: Arc<ControllerWake>,
 }
 
 impl ParallelRuntime {
+    pub(super) fn logical_frontiers(&self) -> bool {
+        self.logical.is_some()
+    }
+
     fn metadata_native_ready(&self) -> Result<(), String> {
         if self.local_native.is_empty() {
             Ok(())
@@ -173,6 +199,10 @@ impl ParallelRuntime {
             logical_ignored_children: BTreeMap::new(),
             owned_file_tasks: crate::parallel_files::TaskRegistrations::default(),
             owned_files: crate::parallel_files::OwnedFileRegistry::default(),
+            process_window: None,
+            process_execs: BTreeMap::new(),
+            process_joins: BTreeMap::new(),
+            process_births: BTreeMap::new(),
             local_native: BTreeMap::new(),
             changed: Arc::new(ControllerWake::default()),
         }
@@ -189,10 +219,20 @@ impl ParallelRuntime {
         runtime
     }
 
-    pub(crate) fn logical_ready(
+    #[cfg(test)]
+    fn logical_ready(
         &mut self,
         tid: DetTid,
         ready: LogicalReady,
+    ) -> Result<Ivar<Result<LogicalComputeGrant, String>>, String> {
+        self.logical_ready_with_suspension(tid, ready, None)
+    }
+
+    fn logical_ready_with_suspension(
+        &mut self,
+        tid: DetTid,
+        ready: LogicalReady,
+        suspended: Option<&SuspendedVforkWitness>,
     ) -> Result<Ivar<Result<LogicalComputeGrant, String>>, String> {
         if let Some(reason) = &self.failed {
             return Err(reason.clone());
@@ -202,7 +242,7 @@ impl ParallelRuntime {
             .logical
             .as_mut()
             .ok_or("logical-frontier-policy-not-enabled")?
-            .ready(tid, ready, bootstrap)?;
+            .ready_with_suspension(tid, ready, bootstrap, suspended)?;
         self.serial_owner = None;
         // Only a completed ordered effect can make a failed internal poll
         // worth retrying. Physical progress reports never clear this set.
@@ -260,6 +300,9 @@ impl ParallelRuntime {
     ) -> Result<crate::parallel_owned::Response, String> {
         if let Some(reason) = &self.failed {
             return Err(reason.clone());
+        }
+        if self.process_window.is_some() {
+            return Err("parallel-process-local-write-during-creation".into());
         }
         if binding.owner.thread != tid {
             return Err("logical-owned-file-wrong-task".into());
@@ -670,6 +713,409 @@ enum Action {
 }
 
 impl Scheduler {
+    /// Authenticate native creation facts before ordinary queue/clock work.
+    /// Child registration may precede the parent's native return, so it uses
+    /// the retained creator operation rather than a child-selected effect.
+    pub(crate) fn process_creation_request(
+        &mut self,
+        tid: DetTid,
+        mm: MmId,
+        request: crate::parallel_process::CreationRequest,
+    ) -> Result<crate::parallel_owned::Response, String> {
+        use crate::parallel_process::CreationRequest;
+        use crate::parallel_process::CreationWindow;
+        let result = (|| {
+            let runtime = self
+                .parallel_runtime
+                .as_ref()
+                .ok_or("parallel-process-controller-unavailable")?;
+            if !runtime.owns_files() {
+                return Err("parallel-process-policy-not-enabled".into());
+            }
+            if let Some(reason) = &runtime.failed {
+                return Err(reason.clone());
+            }
+            match request {
+                CreationRequest::ExecReserve(token) => {
+                    self.logical_effect_is_exclusive(tid)?;
+                    if token.owner.thread != tid
+                        || token.owner.process != tid
+                        || token.owner.mm != mm
+                        || token.operation.tid != tid
+                        || token.before.tid.as_raw() != tid.as_raw()
+                        || self.thread_tree.my_thread_group(&tid).len() != 1
+                        || runtime.owned_file_tasks.current(tid)
+                            != Some((tid, token.owner.lifetime))
+                        || (token.objects.is_empty() && token.failure.is_none())
+                        || token.objects.len() > 2
+                        || token
+                            .failure
+                            .is_some_and(|errno| !matches!(errno, libc::ENOENT | libc::ENOTDIR))
+                    {
+                        return Err("parallel-process-exec-stale-owner".into());
+                    }
+                    runtime.owned_files.creation(token.owner)?;
+                    runtime.owned_files.exec_inputs(&token.objects)?;
+                    if runtime.owned_files.owns_process(tid) {
+                        return Err("parallel-process-exec-own-lease-rebinding-unproven".into());
+                    }
+                    let runtime = self.parallel_runtime.as_mut().unwrap();
+                    if runtime.process_execs.contains_key(&tid) {
+                        return Err("parallel-process-exec-already-reserved".into());
+                    }
+                    runtime.process_execs.insert(tid, token);
+                }
+                CreationRequest::ExecCancel(token) => {
+                    self.logical_effect_is_exclusive(tid)?;
+                    let runtime = self.parallel_runtime.as_mut().unwrap();
+                    if token.owner.thread != tid
+                        || token.owner.mm != mm
+                        || runtime.process_execs.get(&tid) != Some(&token)
+                    {
+                        return Err("parallel-process-exec-cancel-stale".into());
+                    }
+                    runtime.process_execs.remove(&tid);
+                }
+                CreationRequest::ExecAuthenticated { token, after } => {
+                    self.logical_effect_is_exclusive(tid)?;
+                    let runtime = self.parallel_runtime.as_mut().unwrap();
+                    if token.failure.is_some()
+                        || token.owner.thread != tid
+                        || token.owner.mm.for_exec(tid) != mm
+                        || token.before.owner != after.owner
+                        || token.before.tid != after.tid
+                        || token.before.exec_epoch.checked_add(1) != Some(after.exec_epoch)
+                        || runtime.process_execs.get(&tid) != Some(&token)
+                    {
+                        return Err("parallel-process-exec-receipt-stale".into());
+                    }
+                    runtime.process_execs.remove(&tid);
+                }
+                CreationRequest::ChildSignal {
+                    entry,
+                    facts,
+                    code,
+                    child,
+                    status,
+                } => {
+                    if entry.owner.thread != tid
+                        || entry.owner.mm != mm
+                        || facts.owner != entry.before.owner
+                        || !self.process_parent_suspended(tid)
+                    {
+                        return Err("parallel-process-vfork-notification-stale-owner".into());
+                    }
+                    let event = facts
+                        .last_creation
+                        .as_ref()
+                        .ok_or("parallel-process-vfork-notification-without-birth")?;
+                    entry
+                        .check_event(event)
+                        .map_err(|reason| format!("parallel-process-{reason}"))?;
+                    let window = runtime.process_window.as_ref().unwrap();
+                    if window.entry != entry
+                        || !window
+                            .child
+                            .as_ref()
+                            .is_some_and(|(_, _, birth)| birth == event)
+                        || facts
+                            .vfork_done
+                            .is_some_and(|sequence| sequence != event.sequence)
+                    {
+                        return Err("parallel-process-vfork-notification-wrong-operation".into());
+                    }
+                    let parent = self.logical_ignored_child_witness(tid, code, child, status)?;
+                    let answer = self.child_exit_sigchld_control_for_receiver(
+                        tid,
+                        child_exit_sigchld::ChildExitSigchldControl::Taken {
+                            code,
+                            pid: child,
+                            value: 0,
+                            admits: true,
+                        },
+                    );
+                    if answer != child_exit_sigchld::ChildExitSigchldAnswer::Claimed(false) {
+                        return Err("parallel-process-vfork-notification-ledger-answer".into());
+                    }
+                    self.logical_consume_child_signal(tid, parent, child)?;
+                }
+                CreationRequest::Join(entry) => {
+                    self.logical_effect_is_exclusive(tid)?;
+                    let runtime = self.parallel_runtime.as_mut().unwrap();
+                    let (retained, floor) = runtime
+                        .process_joins
+                        .get(&tid)
+                        .ok_or("parallel-process-join-without-release")?;
+                    if *retained != entry || entry.owner.thread != tid || entry.owner.mm != mm {
+                        return Err("parallel-process-join-stale-operation".into());
+                    }
+                    let floor = *floor;
+                    runtime.process_joins.remove(&tid);
+                    return Ok(crate::parallel_owned::Response::ProcessJoin(floor));
+                }
+                CreationRequest::Reserve(entry) => {
+                    self.logical_effect_is_exclusive(tid)?;
+                    entry.shape().map_err(|e| format!("parallel-process-{e}"))?;
+                    if entry.owner.thread != tid
+                        || entry.owner.mm != mm
+                        || self.registered_process(tid) != Some(tid)
+                        || self.thread_mm(tid) != Some(mm)
+                        || self.thread_tree.my_thread_group(&tid).len() != 1
+                        || runtime.owned_file_tasks.current(tid)
+                            != Some((tid, entry.owner.lifetime))
+                    {
+                        return Err("parallel-process-creation-stale-owner".into());
+                    }
+                    if runtime.process_window.is_some() || !self.vfork_barriers.is_empty() {
+                        return Err("parallel-process-window-active".into());
+                    }
+                    if !runtime.local_native.is_empty() {
+                        return Err("parallel-process-native-work-outstanding".into());
+                    }
+                    runtime.owned_files.creation(entry.owner)?;
+                    let runtime = self.parallel_runtime.as_mut().unwrap();
+                    if entry.is_vfork() {
+                        runtime.logical.as_mut().unwrap().set_dispatch_width(1);
+                    }
+                    runtime.process_window = Some(CreationWindow {
+                        entry,
+                        child: None,
+                        registered: false,
+                        returned: false,
+                        child_clock: None,
+                        release_clock: None,
+                    });
+                }
+                CreationRequest::Child { entry, facts } => {
+                    let event = entry
+                        .check_birth(&facts, tid, mm)
+                        .map_err(|e| format!("parallel-process-{e}"))?;
+                    let runtime = self.parallel_runtime.as_mut().unwrap();
+                    if let Some((retained, birth, seen)) = runtime.process_births.get_mut(&tid) {
+                        if *retained != entry || *birth != event || *seen {
+                            return Err("parallel-process-birth-reused-or-stale".into());
+                        }
+                        *seen = true;
+                    } else {
+                        let window = runtime
+                            .process_window
+                            .as_mut()
+                            .ok_or("parallel-process-birth-without-reservation")?;
+                        if window.entry != entry || window.child.is_some() {
+                            return Err("parallel-process-birth-wrong-operation".into());
+                        }
+                        window.child = Some((tid, mm, event.clone()));
+                        runtime.process_births.insert(tid, (entry, event, true));
+                    }
+                }
+                CreationRequest::Returned {
+                    entry,
+                    facts,
+                    result,
+                } => {
+                    if entry.owner.thread != tid
+                        || entry.owner.mm != mm
+                        || !self.rpc_incarnation_matches(tid, mm)
+                    {
+                        return Err("parallel-process-return-stale-owner".into());
+                    }
+                    let native_result = result.map_err(reverie::syscalls::Errno::new);
+                    entry
+                        .check_return(&facts, native_result)
+                        .map_err(|e| format!("parallel-process-{e}"))?;
+                    let runtime = self.parallel_runtime.as_mut().unwrap();
+                    let window = runtime
+                        .process_window
+                        .as_mut()
+                        .ok_or("parallel-process-return-without-reservation")?;
+                    if window.entry != entry || window.returned {
+                        return Err("parallel-process-return-reused-or-stale".into());
+                    }
+                    if let Ok(child) = native_result {
+                        let child = DetTid::from_raw(child as i32);
+                        let event = facts.last_creation.as_ref().unwrap().clone();
+                        let child_mm =
+                            MmId::for_clone(mm, child, entry.flags & libc::CLONE_VM as u64 != 0);
+                        match &window.child {
+                            Some((known, known_mm, known_event))
+                                if *known == child
+                                    && *known_mm == child_mm
+                                    && *known_event == event => {}
+                            Some(_) => return Err("parallel-process-return-child-mismatch".into()),
+                            None => window.child = Some((child, child_mm, event.clone())),
+                        }
+                        if let Some((retained, birth, _)) = runtime.process_births.get(&child) {
+                            if *retained != entry || *birth != event {
+                                return Err("parallel-process-return-birth-mismatch".into());
+                            }
+                        } else {
+                            runtime.process_births.insert(child, (entry, event, false));
+                        }
+                        window.returned = true;
+                    } else {
+                        if window.child.is_some() {
+                            return Err("parallel-process-failure-with-registered-child".into());
+                        }
+                        runtime.process_window = None;
+                        runtime
+                            .logical
+                            .as_mut()
+                            .unwrap()
+                            .set_dispatch_width(runtime.width);
+                    }
+                }
+            }
+            self.close_completed_fork();
+            self.parallel_runtime.as_ref().unwrap().changed.notify_one();
+            Ok(crate::parallel_owned::Response::Done)
+        })();
+        if let Err(reason) = &result
+            && let Some(runtime) = &mut self.parallel_runtime
+        {
+            runtime.fail(reason);
+        }
+        result
+    }
+
+    fn close_completed_fork(&mut self) {
+        let Some(runtime) = &mut self.parallel_runtime else {
+            return;
+        };
+        if runtime
+            .process_window
+            .as_ref()
+            .is_some_and(|window| !window.entry.is_vfork() && window.registered && window.returned)
+        {
+            runtime.process_window = None;
+            runtime.changed.notify_one();
+        }
+    }
+
+    pub(crate) fn process_child_registered(
+        &mut self,
+        parent: DetTid,
+        child: DetTid,
+        mm: MmId,
+    ) -> Result<(), String> {
+        let Some(runtime) = &mut self.parallel_runtime else {
+            return Ok(());
+        };
+        if !runtime.owns_files() {
+            return Ok(());
+        }
+        let result = (|| {
+            let window = runtime
+                .process_window
+                .as_mut()
+                .ok_or("parallel-process-registration-without-reservation")?;
+            if window.entry.owner.thread != parent
+                || window.registered
+                || !window
+                    .child
+                    .as_ref()
+                    .is_some_and(|(known, known_mm, _)| *known == child && *known_mm == mm)
+            {
+                return Err("parallel-process-registration-wrong-origin".to_owned());
+            }
+            window.registered = true;
+            Ok(())
+        })();
+        if let Err(reason) = &result {
+            runtime.fail(reason);
+        }
+        self.close_completed_fork();
+        result
+    }
+
+    /// Called only after ordinary clock publication authenticated the sender.
+    pub(crate) fn process_observe_clock(&mut self, child: DetTid, time: LogicalTime) {
+        let Some(runtime) = &mut self.parallel_runtime else {
+            return;
+        };
+        let Some(window) = &mut runtime.process_window else {
+            return;
+        };
+        if !window
+            .child
+            .as_ref()
+            .is_some_and(|(tid, _, _)| *tid == child)
+            || window.release_clock.is_some()
+        {
+            return;
+        }
+        if window.child_clock.is_some_and(|previous| time < previous) {
+            runtime.fail("parallel-process-child-clock-regressed");
+        } else {
+            window.child_clock = Some(time);
+        }
+    }
+
+    /// Freeze the child's own last published clock plus the already committed
+    /// floor at the release transition; never at physical VFORK_DONE arrival.
+    pub(super) fn process_release(&mut self, child: DetTid, normal: bool) {
+        let Some(runtime) = &mut self.parallel_runtime else {
+            return;
+        };
+        let Some(window) = &mut runtime.process_window else {
+            return;
+        };
+        if !window.entry.is_vfork()
+            || !window
+                .child
+                .as_ref()
+                .is_some_and(|(tid, _, _)| *tid == child)
+        {
+            return;
+        }
+        if !normal {
+            if window.release_clock.is_none() {
+                runtime.fail("parallel-process-vfork-child-killed");
+            }
+            return;
+        }
+        if window.release_clock.is_none() {
+            match window.child_clock {
+                Some(clock) => window.release_clock = Some(clock.max(self.committed_time)),
+                None => runtime.fail("parallel-process-release-clock-unproven"),
+            }
+        }
+    }
+
+    /// Called at the existing whole-set continuation cut, before any admission
+    /// drain or new round. Failed runs retain only cleanup obligations.
+    pub(super) fn process_close_vfork(&mut self, parent: DetTid) {
+        let Some(runtime) = &mut self.parallel_runtime else {
+            return;
+        };
+        let Some(window) = &runtime.process_window else {
+            return;
+        };
+        if !window.entry.is_vfork() || window.entry.owner.thread != parent {
+            return;
+        }
+        if runtime.failed.is_some() {
+            runtime.process_window = None;
+            return;
+        }
+        let Some(clock) = window
+            .release_clock
+            .filter(|_| window.returned && window.registered)
+        else {
+            runtime.fail("parallel-process-incomplete-rejoin");
+            return;
+        };
+        if runtime.process_joins.contains_key(&parent) {
+            runtime.fail("parallel-process-join-already-pending");
+            return;
+        }
+        runtime
+            .process_joins
+            .insert(parent, (window.entry.clone(), clock));
+        runtime.process_window = None;
+        let logical = runtime.logical.as_mut().unwrap();
+        logical.set_dispatch_width(runtime.width);
+    }
+
     /// Normal owned-file completion requires actual scheduler retirement and
     /// an already drained journal. Do not turn shutdown into an effect or read
     /// a clock here: all successful publication cuts preceded the final exit.
@@ -698,6 +1144,12 @@ impl Scheduler {
         if let Some(reason) = &runtime.failed {
             return Err(reason.clone());
         }
+        if runtime.process_window.is_some()
+            || !runtime.process_execs.is_empty()
+            || !runtime.process_joins.is_empty()
+        {
+            return Err("parallel-process-unsettled-lifecycle-at-exit".into());
+        }
         if !runtime.owned_file_tasks.is_empty() {
             return Err("logical-owned-file-live-task-registration-at-exit".into());
         }
@@ -714,12 +1166,88 @@ impl Scheduler {
             .finish_owned()
     }
 
+    /// A reservation alone proves no suspension. Only native birth followed
+    /// by registration and the still-parked, live parent can mint this witness.
+    /// Missing newborn registration yields no exception; the existing pending
+    /// vfork gate prevents census/round progress until that registration arrives.
+    fn suspended_vfork_witness(
+        &self,
+        runtime: &ParallelRuntime,
+    ) -> Result<Option<SuspendedVforkWitness>, String> {
+        let Some(window) = runtime
+            .process_window
+            .as_ref()
+            .filter(|window| window.entry.is_vfork())
+        else {
+            return Ok(None);
+        };
+        if !window.registered {
+            return Ok(None);
+        }
+        let parent = window.entry.owner.thread;
+        let Some((child, child_mm, event)) = &window.child else {
+            return Err("parallel-process-suspension-unproven".into());
+        };
+        if runtime.failed.is_some()
+            || window.entry.shape().is_err()
+            || window.entry.check_event(event).is_err()
+            || event.child.tid.as_raw() != child.as_raw()
+            || *child == parent
+            || *child_mm != window.entry.owner.mm
+            || self.vfork_barriers.get(&parent) != Some(&Some(*child))
+            || self.vfork_barrier_ops.get(&parent) != Some(&window.entry.operation)
+            || self.blocked.external_io_blockers.get(&parent) != Some(&window.entry.operation)
+            || !self.next_turns.contains_key(&parent)
+            || self.dead_parent_vfork_barriers.contains(&parent)
+            || self.thread_is_logically_killed(parent)
+            || self.registered_process(parent) != Some(parent)
+            || self.thread_tree.my_thread_group(&parent).len() != 1
+            || self.thread_mm(parent) != Some(window.entry.owner.mm)
+            || !self.rpc_incarnation_matches(parent, window.entry.owner.mm)
+            || runtime.owned_file_tasks.current(parent)
+                != Some((parent, window.entry.owner.lifetime))
+            || !runtime.logical.as_ref().is_some_and(|logical| {
+                logical.retains_suspended_parent(parent, window.entry.owner.mm)
+            })
+        {
+            return Err("parallel-process-suspension-unproven".into());
+        }
+        Ok(Some(SuspendedVforkWitness {
+            parent,
+            child: *child,
+            mm: window.entry.owner.mm,
+        }))
+    }
+
+    pub(crate) fn logical_compute_ready(
+        &mut self,
+        tid: DetTid,
+        ready: LogicalReady,
+    ) -> Result<Ivar<Result<LogicalComputeGrant, String>>, String> {
+        let runtime = self
+            .parallel_runtime
+            .as_ref()
+            .ok_or("parallel-compute-not-enabled")?;
+        let suspended = self.suspended_vfork_witness(runtime)?;
+        self.parallel_runtime
+            .as_mut()
+            .unwrap()
+            .logical_ready_with_suspension(tid, ready, suspended.as_ref())
+    }
+
+    fn process_parent_suspended(&self, parent: DetTid) -> bool {
+        self.parallel_runtime.as_ref().is_some_and(|runtime| {
+            self.suspended_vfork_witness(runtime)
+                .is_ok_and(|witness| witness.is_some_and(|witness| witness.parent == parent))
+        })
+    }
+
     /// Extend the stable-mask classification only to backend stops actually
     /// retained by this controller during the child's exclusive effect.
     pub(super) fn logical_parent_held_for_child_exit(&self, parent: DetTid, child: DetTid) -> bool {
         self.parallel_runtime.as_ref().is_some_and(|runtime| {
             runtime.logical.is_some()
-                && runtime.holds_compute_stop(parent)
+                && (runtime.holds_compute_stop(parent) || self.process_parent_suspended(parent))
                 && self.logical_effect_is_exclusive(child).is_ok()
         })
     }
@@ -1099,10 +1627,17 @@ impl Scheduler {
         identity: Option<crate::parallel_files::OwnedTaskId>,
     ) -> Result<(), String> {
         match self.parallel_runtime.as_mut() {
-            Some(runtime) => runtime
-                .owned_file_tasks
-                .retire(tid, identity)
-                .map_err(|error| error.to_string()),
+            Some(runtime) => {
+                runtime
+                    .owned_file_tasks
+                    .retire(tid, identity)
+                    .map_err(|error| error.to_string())?;
+                runtime.process_births.remove(&tid);
+                if runtime.process_execs.contains_key(&tid) && runtime.failed.is_none() {
+                    runtime.fail("parallel-process-exec-died-before-receipt");
+                }
+                Ok(())
+            }
             None if identity.is_none() => Ok(()),
             None => Err("logical-owned-file-owner-unavailable".into()),
         }
@@ -1241,6 +1776,7 @@ impl Scheduler {
                 Ok(Response::Done)
             }
             Request::Ready(_) => Err("logical-owned-file-ready-wrong-dispatch".into()),
+            Request::Process(_) => Err("parallel-process-wrong-dispatch".into()),
         }
     }
 
@@ -1286,11 +1822,20 @@ impl Scheduler {
 
     /// Derive the first logical policy's exclusions from this scheduler's
     /// actual inventory. A fresh Ready is not an assertion of eligibility.
-    fn logical_frontier_admission(
-        &self,
-        logical: &logical_progress::LogicalProgress,
-    ) -> Result<(), String> {
-        logical.private_inventory()?;
+    fn logical_frontier_admission(&self, runtime: &ParallelRuntime) -> Result<(), String> {
+        let logical = runtime
+            .logical
+            .as_ref()
+            .ok_or("logical-frontier-policy-not-enabled")?;
+        if runtime
+            .process_window
+            .as_ref()
+            .is_some_and(|window| window.entry.is_vfork() && !window.registered)
+        {
+            return Err("parallel-process-unregistered-window".into());
+        }
+        let suspended = self.suspended_vfork_witness(runtime)?;
+        logical.private_inventory(suspended.as_ref())?;
         if !self.blocked.timed_waiters.holds_nothing()
             || !self.poll_deadlines.is_empty()
             || self.virtual_timeout.is_some()
@@ -1299,7 +1844,11 @@ impl Scheduler {
         }
         for (present, reason) in [
             (
-                !self.blocked.external_io_blockers.is_empty(),
+                self.blocked.external_io_blockers.keys().any(|tid| {
+                    !suspended
+                        .as_ref()
+                        .is_some_and(|witness| *tid == witness.parent)
+                }),
                 "logical-frontier-external-io-obligation",
             ),
             (
@@ -1360,6 +1909,23 @@ impl Scheduler {
         last: &Result<Resources, SkipTurn>,
         prepared: &mut bool,
     ) -> Action {
+        // A revoked lifecycle cannot wait for a continuation which may never
+        // arrive (a dead parent need not receive VFORK_DONE). Publish failure
+        // before the gate can drain, wait, charge, or select another task.
+        if let Some(reason) = &self.parallel_runtime.as_ref().unwrap().failed {
+            return Action::Failed(reason.clone());
+        }
+        // An already charged turn is not permission to bypass a lifecycle
+        // dependency. Check before taking the runtime away from the scheduler,
+        // and before any prefix admission, startup grant or round can advance.
+        if self
+            .vfork_barriers
+            .iter()
+            .any(|(parent, child)| child.is_none() || self.released_vfork_barriers.contains(parent))
+            && self.step2a_wait_for_vfork_barrier().is_err()
+        {
+            return Action::Wait(self.parallel_runtime.as_ref().unwrap().changed.clone());
+        }
         let mut detached = self.parallel_runtime.take();
         let result = (|| {
             let runtime = detached.as_mut().unwrap();
@@ -1519,8 +2085,7 @@ impl Scheduler {
             if self.pass_has_pending_work() {
                 return Action::Skipped;
             }
-            if let Err(reason) = self.logical_frontier_admission(runtime.logical.as_ref().unwrap())
-            {
+            if let Err(reason) = self.logical_frontier_admission(runtime) {
                 return Action::Failed(reason);
             }
             let runnable_parked = queued
@@ -3438,5 +4003,608 @@ mod tests {
         let mut queued = vec![tid(3), tid(5)];
         disabled.choose_cohort(&mut queued);
         assert_eq!(queued, [tid(3), tid(5)]);
+    }
+    // This is a scheduler-state control, not a claim that the base CLI admits
+    // vfork. It invokes the existing background, registration and release
+    // transitions. `prepared` is the controller's already-charged-turn input;
+    // both values must obey the release barrier, independently of receipt time.
+    #[test]
+    fn release_pending_parent_cannot_be_overtaken() {
+        let mut violations = Vec::new();
+        for prepared_at_entry in [false, true] {
+            for continuation_early in [false, true] {
+                let config = Config {
+                    experimental_parallel_processes: 2,
+                    experimental_parallel_policy:
+                        detcore_model::config::ExperimentalParallelPolicy::LogicalOwnedFiles,
+                    max_timeslice: std::num::NonZeroU64::new(100),
+                    scheduler_turn_cost: std::num::NonZeroU64::new(7),
+                    ..Config::default()
+                };
+                let mut scheduler = Scheduler::new(&config);
+                let time = Arc::new(Mutex::new(GlobalTime::new(&config)));
+                let (parent, child, peer) = (tid(3), tid(5), tid(9));
+                let operation = ExternalOpId::new(parent, 7);
+                let request = register(&mut scheduler, parent, true);
+                let mut blocking = Resources::new(parent);
+                blocking.insert(ResourceID::BlockingVfork(operation), Permission::RW);
+                request.put(Ok(blocking));
+                let response = scheduler.next_turns[&parent].resp.clone();
+                assert!(scheduler.run_queue.tentative_pop_tid(parent).is_some());
+                assert!(
+                    scheduler
+                        .block_for_one_resource(
+                            parent,
+                            &ResourceID::BlockingVfork(operation),
+                            &Permission::RW,
+                            None,
+                            None,
+                            &response,
+                        )
+                        .is_err(),
+                    "fixture must background the vfork through the scheduler"
+                );
+                assert_eq!(scheduler.blocked.external_io_blockers[&parent], operation);
+                assert!(!scheduler.run_queue.contains_tid(parent));
+                register(&mut scheduler, child, false);
+                scheduler.complete_vfork_registration(parent, child);
+                // The real committed exec/Exit path calls this transition.
+                // No backend evidence or new admission permit is fabricated.
+                scheduler.release_vfork_child(child, true);
+                assert!(scheduler.released_vfork_barriers.contains(&parent));
+                assert!(scheduler.vfork_rejoin_edges.contains(&parent));
+                register(&mut scheduler, peer, true).put(Ok(Resources::new(peer)));
+                if continuation_early {
+                    let mut continuation = Resources::new(parent);
+                    continuation.insert(
+                        ResourceID::BlockedExternalContinue(operation),
+                        Permission::RW,
+                    );
+                    let parent_request = scheduler.next_turns[&parent].req.clone();
+                    scheduler.request_put(&parent_request, continuation, &time);
+                }
+                let before_round = scheduler
+                    .parallel_runtime
+                    .as_ref()
+                    .unwrap()
+                    .logical
+                    .as_ref()
+                    .unwrap()
+                    .round_sequence();
+                let mut prepared = prepared_at_entry;
+                let action = scheduler.parallel_action(&time, &Err(SkipTurn), &mut prepared);
+                let action_text = match &action {
+                    Action::Selected(owner, _, _) => format!("Selected({owner})"),
+                    Action::Wait(_) => "Wait".to_owned(),
+                    Action::Skipped => "Skipped".to_owned(),
+                    Action::Failed(reason) => panic!("fixture refusal is not the C1 RED: {reason}"),
+                };
+                let after_round = scheduler
+                    .parallel_runtime
+                    .as_ref()
+                    .unwrap()
+                    .logical
+                    .as_ref()
+                    .unwrap()
+                    .round_sequence();
+                let release_pending = scheduler.released_vfork_barriers.contains(&parent);
+                eprintln!(
+                    "C1 prepared={prepared_at_entry} continuation_early={continuation_early} \
+                     action={action_text} release_pending={release_pending} \
+                     rounds={before_round}->{after_round}"
+                );
+                if release_pending
+                    && (matches!(action, Action::Selected(_, _, _)) || after_round != before_round)
+                {
+                    violations.push((prepared_at_entry, continuation_early, action_text.clone()));
+                }
+                if continuation_early
+                    && !release_pending
+                    && !matches!(action, Action::Selected(owner, _, _) if owner == parent)
+                {
+                    violations.push((prepared_at_entry, continuation_early, action_text));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "released parent must block peer selection and round formation until its causal \
+             continuation set settles: {violations:?}"
+        );
+    }
+    // This is a scheduler retirement control, not native vfork admission.
+    // It drives the production death transition without supplying a Tool
+    // error. The later kill-only runtime control must establish reachability.
+    #[test]
+    fn parent_death_revokes_a_parallel_vfork_window_without_explicit_cancellation() {
+        let mut violations = Vec::new();
+        for width in [1, 2] {
+            for phase in ["pending", "registered", "released"] {
+                let config = Config {
+                    experimental_parallel_processes: width,
+                    experimental_parallel_policy:
+                        detcore_model::config::ExperimentalParallelPolicy::LogicalOwnedFiles,
+                    max_timeslice: std::num::NonZeroU64::new(100),
+                    ..Config::default()
+                };
+                let mut scheduler = Scheduler::new(&config);
+                let time = Arc::new(Mutex::new(GlobalTime::new(&config)));
+                let (parent, child, peer) = (tid(3), tid(5), tid(9));
+                let operation = ExternalOpId::new(parent, 7);
+                let request = register(&mut scheduler, parent, true);
+                let mut blocking = Resources::new(parent);
+                blocking.insert(ResourceID::BlockingVfork(operation), Permission::RW);
+                request.put(Ok(blocking));
+                let response = scheduler.next_turns[&parent].resp.clone();
+                assert!(scheduler.run_queue.tentative_pop_tid(parent).is_some());
+                assert!(
+                    scheduler
+                        .block_for_one_resource(
+                            parent,
+                            &ResourceID::BlockingVfork(operation),
+                            &Permission::RW,
+                            None,
+                            None,
+                            &response,
+                        )
+                        .is_err(),
+                    "fixture must background a real scheduler vfork request"
+                );
+                if phase != "pending" {
+                    register(&mut scheduler, child, false);
+                    scheduler.complete_vfork_registration(parent, child);
+                }
+                if phase == "released" {
+                    scheduler.release_vfork_child(child, true);
+                }
+                register(&mut scheduler, peer, true).put(Ok(Resources::new(peer)));
+                assert!(scheduler.vfork_barriers.contains_key(&parent));
+
+                // No explicit cancellation, test-supplied error, or failure
+                // notification: the production terminal path must revoke.
+                scheduler.logically_kill_thread(&parent, &parent, MmId::initial(parent));
+                let reason = scheduler.parallel_runtime.as_ref().unwrap().failed.clone();
+                let mut prepared = true;
+                let action = scheduler.parallel_action(&time, &Err(SkipTurn), &mut prepared);
+                let action_reason = match action {
+                    Action::Failed(reason) => Some(reason),
+                    Action::Wait(_) | Action::Skipped | Action::Selected(_, _, _) => None,
+                };
+                eprintln!(
+                    "parent death width={width} phase={phase}: reason={reason:?}, action={action_reason:?}"
+                );
+                let expected = Some("parallel-process-vfork-parent-killed");
+                if reason.as_deref() != expected || action_reason.as_deref() != expected {
+                    violations.push((width, phase, reason, action_reason));
+                }
+            }
+        }
+        assert_eq!(
+            violations,
+            Vec::new(),
+            "parent death must revoke the active vfork window by name before any further grant, without explicit cancellation"
+        );
+    }
+    // Constructed native facts exercise the scheduler's real reservation and
+    // barrier methods. The retained runtime failure supplies kernel reachability.
+    fn scheduler_with_new_vfork_reservation() -> (Scheduler, crate::parallel_process::CreationEntry)
+    {
+        let config = Config {
+            experimental_parallel_processes: 2,
+            experimental_parallel_policy:
+                detcore_model::config::ExperimentalParallelPolicy::LogicalOwnedFiles,
+            ..Config::default()
+        };
+        let mut scheduler = Scheduler::new(&config);
+        let time = Arc::new(Mutex::new(GlobalTime::new(&config)));
+        let parent = tid(3);
+        let mm = MmId::initial(parent);
+        let request = register(&mut scheduler, parent, true);
+        scheduler.record_thread_mm(parent, mm);
+        let mut resources = Resources::new(parent);
+        resources.insert(ResourceID::MemAddrSpace(parent), Permission::RW);
+        scheduler.request_put(&request, resources, &time);
+        let mut prepared = false;
+        assert!(matches!(
+            scheduler.parallel_action(&time, &Err(SkipTurn), &mut prepared),
+            Action::Selected(selected, _, _) if selected == parent
+        ));
+        let lifetime = scheduler
+            .register_owned_file_task(parent, parent, mm)
+            .unwrap();
+        let (mut entry, _, _) = crate::parallel_process::tests::inputs(true);
+        entry.owner.lifetime = lifetime;
+        scheduler
+            .process_creation_request(
+                parent,
+                mm,
+                crate::parallel_process::CreationRequest::Reserve(entry.clone()),
+            )
+            .unwrap();
+        (scheduler, entry)
+    }
+
+    fn vfork_ready_input(thread: DetTid, mm: MmId) -> LogicalReady {
+        LogicalReady {
+            process: thread,
+            mm,
+            memory_map: Some(
+                MemoryMap::from_maps(b"00001000-00002000 rw-p 00000000 00:00 0 \n").unwrap(),
+            ),
+            time: DetTime::zero(),
+            accounted_counter: 0,
+            actual_counter: 0,
+        }
+    }
+
+    // Scheduler-level: real reservation, Ready/Arrived, background and child
+    // registration transitions, with constructed native facts. Kernel
+    // reachability is tested separately by the unchanged retained fixture.
+    fn scheduler_with_suspended_vfork() -> (Scheduler, DetTid, DetTid, MmId) {
+        let (mut scheduler, entry) = scheduler_with_new_vfork_reservation();
+        let parent = entry.owner.thread;
+        let child = tid(5);
+        let mm = entry.owner.mm;
+        let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+        let ready = runtime
+            .logical_ready(parent, vfork_ready_input(parent, mm))
+            .unwrap();
+        let logical = runtime.logical.as_mut().unwrap();
+        assert_eq!(
+            logical
+                .step(DetTime::zero().as_nanos(), &BTreeSet::new())
+                .unwrap(),
+            logical_progress::Step::Waiting
+        );
+        let grant = ready.try_read().unwrap().unwrap();
+        let effect = logical.arrived(parent, mm, grant.region, 0).unwrap();
+        assert_eq!(
+            logical
+                .step(DetTime::zero().as_nanos(), &BTreeSet::new())
+                .unwrap(),
+            logical_progress::Step::Effect(parent)
+        );
+        assert!(effect.try_read().unwrap().is_ok());
+        let response = scheduler.next_turns[&parent].resp.clone();
+        assert!(
+            scheduler
+                .block_for_one_resource(
+                    parent,
+                    &ResourceID::BlockingVfork(entry.operation),
+                    &Permission::RW,
+                    None,
+                    None,
+                    &response,
+                )
+                .is_err()
+        );
+        let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+        runtime
+            .logical
+            .as_mut()
+            .unwrap()
+            .retire_or_park(parent, false)
+            .unwrap();
+        runtime.serial_owner = None;
+        let (_, facts, _) = crate::parallel_process::tests::inputs(true);
+        scheduler
+            .process_creation_request(
+                child,
+                mm,
+                crate::parallel_process::CreationRequest::Child { entry, facts },
+            )
+            .unwrap();
+        register(&mut scheduler, child, true);
+        scheduler.record_thread_mm(child, mm);
+        scheduler
+            .register_owned_file_task(child, child, mm)
+            .unwrap();
+        scheduler.complete_vfork_registration(parent, child);
+        scheduler
+            .process_child_registered(parent, child, mm)
+            .unwrap();
+        scheduler.parallel_runtime.as_mut().unwrap().serial_owner = Some(child);
+        (scheduler, parent, child, mm)
+    }
+
+    #[test]
+    fn suspended_vfork_witness_admits_only_the_exact_ready_and_census_pair() {
+        let (mut scheduler, parent, child, mm) = scheduler_with_suspended_vfork();
+        let runtime = scheduler.parallel_runtime.as_ref().unwrap();
+        let proof = scheduler.suspended_vfork_witness(runtime).unwrap().unwrap();
+        assert_eq!((proof.parent, proof.child, proof.mm), (parent, child, mm));
+        scheduler
+            .logical_compute_ready(child, vfork_ready_input(child, mm))
+            .unwrap();
+        let runtime = scheduler.parallel_runtime.as_ref().unwrap();
+        assert_eq!(
+            scheduler.logical_frontier_admission(runtime),
+            Ok(()),
+            "the same retained vfork witness must admit Ready and census"
+        );
+        assert!(
+            runtime
+                .logical
+                .as_ref()
+                .unwrap()
+                .retains_suspended_parent(parent, mm)
+        );
+        assert!(
+            runtime.process_joins.is_empty(),
+            "sharing never publishes a join"
+        );
+        assert!(!runtime.process_window.as_ref().unwrap().returned);
+    }
+
+    #[test]
+    fn suspended_vfork_witness_refuses_missing_or_changed_evidence_at_ready() {
+        for case in [
+            "no-window",
+            "unregistered",
+            "native-owner",
+            "native-operation",
+            "barrier-operation",
+            "child-mm",
+            "parent-mm",
+            "wrong-child",
+            "unparked-parent",
+            "retired-parent",
+            "width",
+        ] {
+            let (mut scheduler, parent, child, mm) = scheduler_with_suspended_vfork();
+            match case {
+                "no-window" => scheduler.parallel_runtime.as_mut().unwrap().process_window = None,
+                "unregistered" => {
+                    scheduler
+                        .parallel_runtime
+                        .as_mut()
+                        .unwrap()
+                        .process_window
+                        .as_mut()
+                        .unwrap()
+                        .registered = false
+                }
+                "native-owner" => {
+                    scheduler
+                        .parallel_runtime
+                        .as_mut()
+                        .unwrap()
+                        .process_window
+                        .as_mut()
+                        .unwrap()
+                        .child
+                        .as_mut()
+                        .unwrap()
+                        .2
+                        .parent
+                        .owner += 1
+                }
+                "native-operation" => {
+                    scheduler
+                        .parallel_runtime
+                        .as_mut()
+                        .unwrap()
+                        .process_window
+                        .as_mut()
+                        .unwrap()
+                        .child
+                        .as_mut()
+                        .unwrap()
+                        .2
+                        .sequence += 1
+                }
+                "barrier-operation" => {
+                    scheduler
+                        .blocked
+                        .external_io_blockers
+                        .insert(parent, ExternalOpId::new(parent, 999));
+                }
+                "child-mm" => {
+                    scheduler
+                        .parallel_runtime
+                        .as_mut()
+                        .unwrap()
+                        .process_window
+                        .as_mut()
+                        .unwrap()
+                        .child
+                        .as_mut()
+                        .unwrap()
+                        .1 = MmId::initial(child)
+                }
+                "parent-mm" => scheduler.record_thread_mm(parent, mm.for_exec(parent)),
+                "wrong-child" => {
+                    scheduler
+                        .parallel_runtime
+                        .as_mut()
+                        .unwrap()
+                        .process_window
+                        .as_mut()
+                        .unwrap()
+                        .child
+                        .as_mut()
+                        .unwrap()
+                        .0 = tid(9)
+                }
+                "unparked-parent" => scheduler
+                    .parallel_runtime
+                    .as_mut()
+                    .unwrap()
+                    .logical
+                    .as_mut()
+                    .unwrap()
+                    .resume_parked(parent)
+                    .unwrap(),
+                "retired-parent" => {
+                    scheduler.next_turns.remove(&parent);
+                }
+                "width" => scheduler
+                    .parallel_runtime
+                    .as_mut()
+                    .unwrap()
+                    .logical
+                    .as_mut()
+                    .unwrap()
+                    .set_dispatch_width(2),
+                _ => unreachable!(),
+            }
+            let expected = if matches!(case, "no-window" | "unregistered") {
+                "logical-frontier-shared-process-or-mm"
+            } else {
+                "parallel-process-suspension-unproven"
+            };
+            assert_eq!(
+                scheduler
+                    .logical_compute_ready(child, vfork_ready_input(child, mm))
+                    .err()
+                    .as_deref(),
+                Some(expected),
+                "{case}: only the authenticated suspended vfork pair may share an MM at Ready"
+            );
+        }
+    }
+
+    #[test]
+    fn suspended_vfork_witness_refuses_changed_custody_at_census() {
+        for case in ["operation", "unparked-parent", "retired-parent", "width"] {
+            let (mut scheduler, parent, child, mm) = scheduler_with_suspended_vfork();
+            scheduler
+                .logical_compute_ready(child, vfork_ready_input(child, mm))
+                .unwrap();
+            match case {
+                "operation" => {
+                    scheduler
+                        .vfork_barrier_ops
+                        .insert(parent, ExternalOpId::new(parent, 999));
+                }
+                "unparked-parent" => scheduler
+                    .parallel_runtime
+                    .as_mut()
+                    .unwrap()
+                    .logical
+                    .as_mut()
+                    .unwrap()
+                    .resume_parked(parent)
+                    .unwrap(),
+                "retired-parent" => {
+                    scheduler.next_turns.remove(&parent);
+                }
+                "width" => scheduler
+                    .parallel_runtime
+                    .as_mut()
+                    .unwrap()
+                    .logical
+                    .as_mut()
+                    .unwrap()
+                    .set_dispatch_width(2),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                scheduler
+                    .logical_frontier_admission(scheduler.parallel_runtime.as_ref().unwrap())
+                    .err()
+                    .as_deref(),
+                Some("parallel-process-suspension-unproven"),
+                "{case}: census must rederive retained suspension"
+            );
+        }
+    }
+
+    #[test]
+    fn suspended_vfork_witness_never_admits_a_third_shared_owner() {
+        let (mut scheduler, parent, child, mm) = scheduler_with_suspended_vfork();
+        scheduler
+            .logical_compute_ready(child, vfork_ready_input(child, mm))
+            .unwrap();
+        let third = tid(9);
+        register(&mut scheduler, third, true);
+        scheduler.record_thread_mm(third, mm);
+        scheduler.parallel_runtime.as_mut().unwrap().serial_owner = Some(third);
+        assert_eq!(
+            scheduler
+                .logical_compute_ready(third, vfork_ready_input(third, mm))
+                .err()
+                .as_deref(),
+            Some("logical-frontier-shared-process-or-mm"),
+            "vfork suspension never admits a third shared owner"
+        );
+        let runtime = scheduler.parallel_runtime.as_ref().unwrap();
+        assert_eq!(
+            runtime
+                .logical
+                .as_ref()
+                .unwrap()
+                .live_tids()
+                .collect::<Vec<_>>(),
+            [parent, child]
+        );
+    }
+
+    #[test]
+    fn suspended_vfork_notification_witness_keeps_the_retained_birth_after_child_exec_or_exit() {
+        let (mut scheduler, parent, child, mm) = scheduler_with_suspended_vfork();
+        scheduler.record_thread_mm(child, mm.for_exec(child));
+        assert!(
+            scheduler.process_parent_suspended(parent),
+            "child exec does not release the parent's whole-set wait"
+        );
+        scheduler.next_turns.remove(&child);
+        scheduler.thread_mms.remove(&child);
+        scheduler
+            .parallel_runtime
+            .as_mut()
+            .unwrap()
+            .process_births
+            .remove(&child);
+        assert!(
+            scheduler.process_parent_suspended(parent),
+            "child retirement does not replace the retained native birth"
+        );
+    }
+
+    #[test]
+    fn new_vfork_reservation_installs_barrier_without_publishing_join() {
+        let (mut scheduler, entry) = scheduler_with_new_vfork_reservation();
+        let parent = entry.owner.thread;
+        scheduler.begin_vfork_barrier(parent);
+        let runtime = scheduler.parallel_runtime.as_ref().unwrap();
+        assert_eq!(
+            runtime.failed, None,
+            "installing a vfork barrier must not complete the newly reserved operation"
+        );
+        assert_eq!(scheduler.vfork_barriers.get(&parent), Some(&None));
+        let window = runtime
+            .process_window
+            .as_ref()
+            .expect("reservation retained at begin");
+        assert_eq!(window.entry, entry);
+        assert!(!window.registered && !window.returned && window.release_clock.is_none());
+        assert!(
+            runtime.process_joins.is_empty(),
+            "barrier installation must not publish a join"
+        );
+    }
+
+    #[test]
+    fn incomplete_vfork_close_still_refuses_before_publishing_join() {
+        let (mut scheduler, entry) = scheduler_with_new_vfork_reservation();
+        let parent = entry.owner.thread;
+        scheduler.begin_vfork_barrier(parent);
+        assert_eq!(scheduler.parallel_runtime.as_ref().unwrap().failed, None);
+        scheduler.drop_vfork_barrier(parent);
+        let runtime = scheduler.parallel_runtime.as_ref().unwrap();
+        assert_eq!(
+            runtime.failed.as_deref(),
+            Some("parallel-process-incomplete-rejoin"),
+            "a real incomplete close must still fail the unchanged release gate"
+        );
+        assert!(
+            runtime.process_joins.is_empty(),
+            "an incomplete close grants no join"
+        );
+        assert!(
+            runtime.process_window.is_some(),
+            "failed closure retains its operation"
+        );
     }
 }

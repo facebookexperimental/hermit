@@ -515,6 +515,9 @@ mod tests {
         (73, "c9ef0d1e67b4c152", "878bf500cb907b38"),
         // Distinct ordered permission-query request; existing payload shape reused.
         (74, "c6b0627643aa58b0", "878bf500cb907b38"),
+        // Native creation/exec operation bindings and frozen vfork joins.
+        // Independent prototype numbering; renumber after nested's RPC range.
+        (75, "cfc6c90b3a69c70e", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
@@ -725,6 +728,19 @@ mod tests {
             wire_items(rpc, &OWNED_RPC_WIRE),
             wire_items(files, &OWNED_FILE_WIRE),
             wire_items(progress, &OWNED_PROGRESS_WIRE),
+            wire_items(
+                include_str!("parallel_process.rs"),
+                &["pub struct CreationEntry {", "pub enum CreationRequest {"],
+            ),
+            wire_items(include_str!("parallel_exec.rs"), &["pub struct Token {"]),
+            wire_items(
+                include_str!("../../reverie/reverie/src/process_lifecycle.rs"),
+                &[
+                    "pub struct NativeProcessIdentity {",
+                    "pub struct NativeProcessCreation {",
+                    "pub struct ProcessLifecycleSnapshot {",
+                ],
+            ),
         ]
         .join("\n")
     }
