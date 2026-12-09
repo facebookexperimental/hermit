@@ -653,6 +653,16 @@ pub(super) fn bounded_command_polling(
             ),
         )
         .expect("retain the measured CPU");
+        // Also on stderr, with the test's own output (shown for a failure, or
+        // for every test under --nocapture): budgets are set from these
+        // lines, at about 1.5 times a command's worst case (the testing
+        // principles).
+        eprintln!(
+            "{limit_name}: {:.3} s CPU of a {:.1} s budget, read from the {}",
+            cpu.as_secs_f64(),
+            cpu_limit.as_secs_f64(),
+            meter.source_name()
+        );
         assert!(
             cpu < cpu_limit,
             "{limit_name} exceeded: {:.1}-second CPU limit exceeded ({:.2}s CPU for the whole \

@@ -26421,18 +26421,24 @@ fn run_kvm_awk_mincore_probe_terminates() {
     ];
     // A CPU-time budget is the hang check: a run that loops burns CPU and
     // meets it, and the wall backstop is there only for a hang that burns
-    // none. The command takes 2.5-3.3 CPU-s and, at host load 136, up to
-    // 15.4 s of wall time (66 runs on three binaries), and failed the 20 s
-    // wall bound this test had at heavier load; 1.5 CPU-s and 1.6 s on a
-    // loaded devbig449 at 8014c187. The budget is about 1.5 times the worst
-    // CPU, and the backstop 8 times the worst wall.
+    // none. The budget counts the whole command, Hermit and the guest, read
+    // from the command's own cgroup. Measured on devbig449 at a80265e6, host
+    // load 30-80, with the budget raised for the measurement so that no run
+    // was stopped: 10 runs alone took 1.21-1.33 CPU-s (1.3-1.5 s of wall
+    // time), 10 at once 2.76-2.87 CPU-s (3.4-3.5 s), and 30 at once
+    // 4.48-5.24 CPU-s (11.9-13.2 s). The CPU grows with the runs beside it
+    // because each run mirrors /etc into TMPDIR (4,191 entries, 38 MB, for
+    // each of the two runs of --verify), and the runs contend on the btrfs
+    // filesystem TMPDIR is on: with TMPDIR on a tmpfs, 30 at once took
+    // 1.08-1.27 CPU-s. The budget is about 1.5 times the worst CPU, and the
+    // backstop about 8 times the worst wall.
     let mut command = hermit_command(&args);
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let evidence = directory.path().join("awk-mincore");
     let status = kvm_cancellation::bounded_command_with_budgets(
         &mut command,
         &evidence,
-        Duration::from_secs(5),
+        Duration::from_secs(8),
         Duration::from_secs(120),
         "KVM awk mincore probe CPU budget",
     );
@@ -37449,9 +37455,17 @@ fn restarted_poll_under_network_recording(backend: &[&str], mode: &str, port: Op
         let mut command = hermit_command(&args);
         command.env("HERMIT_DATA_DIR", &data);
         // A CPU-time budget is the hang check, with a wall backstop only for
-        // a hang that burns no CPU: each leg is one short guest run. Both
-        // legs together took 1.4 CPU-s (ptrace) and 4.0 CPU-s (KVM), 1.6 s
-        // and 4.2 s of wall time, on a loaded devbig449 at 8014c187.
+        // a hang that burns no CPU: each leg is one short guest run. The
+        // budget counts the whole leg, Hermit and the guest, read from the
+        // leg's own cgroup. Measured per leg on devbig449 at a80265e6, host
+        // load 30-80, with the budget raised for the measurement so that no
+        // leg was stopped: ptrace took 0.41-0.96 CPU-s alone (3 tests),
+        // 0.52-0.94 with 3 at once and 2.35-4.70 with 30 at once (60 legs);
+        // KVM took 0.62-1.50, 0.69-1.52 and 1.71-4.69 (120 legs). The slowest
+        // whole test took 20.9 s (ptrace, 2 legs) and 43.1 s (KVM, 4 legs)
+        // of wall time with 30 at once. The CPU grows with the runs beside
+        // it, as `run_kvm_awk_mincore_probe_terminates` describes. The budget
+        // is about 1.5 times the worst leg.
         let evidence = directory.path().join(format!(
             "{mode}-{}",
             if networking.len() == 1 {
@@ -37463,7 +37477,7 @@ fn restarted_poll_under_network_recording(backend: &[&str], mode: &str, port: Op
         let status = kvm_cancellation::bounded_command_with_budgets(
             &mut command,
             &evidence,
-            Duration::from_secs(6),
+            Duration::from_secs(8),
             Duration::from_secs(120),
             "network-recording restart CPU budget",
         );
@@ -49833,6 +49847,10 @@ const GDBSERVER_PORT_TAKEN: &str = "Address already in use (os error 98)";
 /// test like any other exit.
 const GDBSERVER_PORT_ATTEMPTS: usize = 5;
 
+/// The cause a retried attempt of [`spawn_gdbserver_run`] is recorded with
+/// (`RetryRecordV1::attempt_signatures`).
+const GDBSERVER_PORT_TAKEN_SIGNATURE: &str = "gdbserver_port_taken";
+
 /// A background `hermit run` with its own gdbserver port, started by
 /// [`spawn_gdbserver_run`] and ready by the caller's measure.
 struct GdbserverRun {
@@ -49852,13 +49870,119 @@ struct GdbserverRun {
 /// `ready`, is retried, on a fresh port, at most [`GDBSERVER_PORT_ATTEMPTS`]
 /// times. Every other exit, and the deadline, fails with `context` and the
 /// run's stderr, exactly as a single attempt would.
+///
+/// A retry is counted, never silent: each one prints a `FLAKY-RETRY` line,
+/// and a run that needed one is recorded as a `RetryRecordV1` line in the
+/// counted runner's retry record (`HERMIT_RETRY_RECORD_FILE`), a FLAKY pass,
+/// or a FAIL when every port was taken. Every caller runs `hermit run
+/// --dap-listen`, which needs a fixed gdbserver port and refuses 0, so the
+/// port-0 fix the managed replay has is not open to these runs.
 fn spawn_gdbserver_run(
+    stderr_path: &Path,
+    deadline: Instant,
+    command: impl FnMut(u16) -> Command,
+    ready: impl Fn(&str) -> bool,
+    context: &str,
+) -> GdbserverRun {
+    let record = std::env::var_os(skid_overshoot::RETRY_RECORD_ENV)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    spawn_gdbserver_run_recording(
+        stderr_path,
+        deadline,
+        command,
+        ready,
+        context,
+        record.as_deref(),
+    )
+}
+
+/// One `RetryRecordV1` JSON line for a test whose harness retried an
+/// understood infrastructure failure, named by `signature` (for example
+/// `gdbserver_port_taken`), and finished with `final_outcome`, `PASS` or
+/// `FAIL`, after `attempts` attempts. Every attempt before the last is an
+/// `ERROR` of class `understood_infrastructure_failure`; a `FAIL` finish is
+/// one more of the same failure, the retries having run out.
+fn infrastructure_retry_record_json(
+    name: &str,
+    attempts: u64,
+    final_outcome: &str,
+    signature: &str,
+) -> String {
+    let retries = attempts.saturating_sub(1);
+    let failed = |last: bool| !last || final_outcome != "PASS";
+    let attempt = |index: u64| index + 1 == attempts;
+    let outcomes = (0..attempts)
+        .map(|index| {
+            if attempt(index) {
+                final_outcome
+            } else {
+                "ERROR"
+            }
+        })
+        .collect::<Vec<_>>();
+    let classes = (0..attempts)
+        .map(|index| failed(attempt(index)).then_some("understood_infrastructure_failure"))
+        .collect::<Vec<_>>();
+    let kinds = (0..attempts)
+        .map(|index| failed(attempt(index)).then_some("infrastructure"))
+        .collect::<Vec<_>>();
+    let signatures = (0..attempts)
+        .map(|index| failed(attempt(index)).then_some(signature))
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "test": name, "mode": "nextest", "backend": null,
+        "attempts": attempts, "retries": retries,
+        "attempt_outcomes": outcomes, "attempt_classes": classes,
+        "attempt_error_kinds": kinds, "attempt_signatures": signatures,
+        "final_outcome": final_outcome,
+        "flaky_pass": final_outcome == "PASS" && retries > 0,
+    })
+    .to_string()
+}
+
+/// Append [`infrastructure_retry_record_json`] to `record`, the retry-record
+/// file (the counted runner's `HERMIT_RETRY_RECORD_FILE`), when the harness retried
+/// at all. A line that cannot be written fails the test, so the count never
+/// under-reports silently.
+fn record_infrastructure_retry(
+    record: Option<&std::path::Path>,
+    name: &str,
+    attempts: u64,
+    final_outcome: &str,
+    signature: &str,
+) {
+    use std::io::Write;
+    let Some(path) = record else {
+        return;
+    };
+    if attempts <= 1 {
+        return;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .unwrap_or_else(|error| panic!("cannot open the retry record {path:?}: {error}"));
+    let line = format!(
+        "{}\n",
+        infrastructure_retry_record_json(name, attempts, final_outcome, signature)
+    );
+    // One write per line keeps concurrent tests' records whole (O_APPEND).
+    file.write_all(line.as_bytes())
+        .unwrap_or_else(|error| panic!("cannot write the retry record {path:?}: {error}"));
+}
+
+/// [`spawn_gdbserver_run`], recording its retries in `record`.
+fn spawn_gdbserver_run_recording(
     stderr_path: &Path,
     deadline: Instant,
     mut command: impl FnMut(u16) -> Command,
     ready: impl Fn(&str) -> bool,
     context: &str,
+    record: Option<&Path>,
 ) -> GdbserverRun {
+    let test = thread::current().name().unwrap_or("unnamed").to_owned();
     for attempt in 1..=GDBSERVER_PORT_ATTEMPTS {
         let port = unused_local_port();
         let mut run = KillOnDrop(
@@ -49872,6 +49996,13 @@ fn spawn_gdbserver_run(
         loop {
             let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
             if ready(&stderr) {
+                record_infrastructure_retry(
+                    record,
+                    &test,
+                    attempt as u64,
+                    "PASS",
+                    GDBSERVER_PORT_TAKEN_SIGNATURE,
+                );
                 return GdbserverRun { run, port, stderr };
             }
             let exited = run.0.try_wait().ok().flatten().is_some();
@@ -49881,13 +50012,23 @@ fn spawn_gdbserver_run(
             } else {
                 stderr
             };
-            if exited && attempt < GDBSERVER_PORT_ATTEMPTS && stderr.contains(GDBSERVER_PORT_TAKEN)
-            {
-                eprintln!(
-                    "gdbserver port {port} was taken before hermit bound it \
-                     (attempt {attempt} of {GDBSERVER_PORT_ATTEMPTS}); trying another"
+            if exited && stderr.contains(GDBSERVER_PORT_TAKEN) {
+                if attempt < GDBSERVER_PORT_ATTEMPTS {
+                    eprintln!(
+                        "FLAKY-RETRY {test}: gdbserver port {port} was taken before hermit bound \
+                         it (attempt {attempt} of {GDBSERVER_PORT_ATTEMPTS}); trying another, \
+                         recorded in {}",
+                        skid_overshoot::RETRY_RECORD_ENV
+                    );
+                    break;
+                }
+                record_infrastructure_retry(
+                    record,
+                    &test,
+                    attempt as u64,
+                    "FAIL",
+                    GDBSERVER_PORT_TAKEN_SIGNATURE,
                 );
-                break;
             }
             assert!(Instant::now() < deadline && !exited, "{context}:\n{stderr}");
             thread::sleep(Duration::from_millis(20));
@@ -49910,6 +50051,81 @@ fn tcp_port_is_listening(port: u16) -> bool {
             })
         })
     })
+}
+
+/// [`spawn_gdbserver_run`]'s retry is counted, never silent. A run whose
+/// gdbserver port was taken (a stand-in that exits naming
+/// [`GDBSERVER_PORT_TAKEN`], as `hermit run` does) is retried on another port,
+/// and the run that needed it is recorded as a FLAKY pass, a `RetryRecordV1`
+/// line naming the cause. A run whose every port is taken fails with that
+/// stderr and is recorded as a FAIL.
+#[test]
+fn a_taken_gdbserver_port_is_retried_and_recorded_as_flaky() {
+    let work = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let taken = format!("echo 'failed to start GDB server: {GDBSERVER_PORT_TAKEN}' >&2; exit 1");
+    let record = work.path().join("retries.jsonl");
+    let mut attempts = 0;
+    let run = spawn_gdbserver_run_recording(
+        &work.path().join("stderr-1"),
+        Instant::now() + Duration::from_secs(60),
+        |_| {
+            attempts += 1;
+            let mut command = Command::new("sh");
+            if attempts == 1 {
+                command.args(["-c", &taken]);
+            } else {
+                command.args(["-c", "echo STAND-IN-LISTENING >&2; exec sleep 60"]);
+            }
+            command
+        },
+        |stderr| stderr.contains("STAND-IN-LISTENING"),
+        "a stand-in run that listens on its second port",
+        Some(&record),
+    );
+    drop(run);
+    assert_eq!(attempts, 2);
+    let line: serde_json::Value =
+        serde_json::from_str(fs::read_to_string(&record).unwrap().trim()).unwrap();
+    assert_eq!(line["attempts"], 2, "{line}");
+    assert_eq!(line["flaky_pass"], true, "{line}");
+    assert_eq!(
+        line["attempt_outcomes"],
+        serde_json::json!(["ERROR", "PASS"]),
+        "{line}"
+    );
+    assert_eq!(
+        line["attempt_signatures"][0], GDBSERVER_PORT_TAKEN_SIGNATURE,
+        "{line}"
+    );
+
+    let record = work.path().join("retries-exhausted.jsonl");
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        spawn_gdbserver_run_recording(
+            &work.path().join("stderr-2"),
+            Instant::now() + Duration::from_secs(60),
+            |_| {
+                let mut command = Command::new("sh");
+                command.args(["-c", &taken]);
+                command
+            },
+            |stderr| stderr.contains("STAND-IN-LISTENING"),
+            "a stand-in run whose every port is taken",
+            Some(&record),
+        )
+    }))
+    .err()
+    .expect("a run whose every port is taken must fail");
+    let message = caught_panic_text(failure.as_ref());
+    assert!(
+        message.starts_with("a stand-in run whose every port is taken")
+            && message.contains(GDBSERVER_PORT_TAKEN),
+        "{message}"
+    );
+    let line: serde_json::Value =
+        serde_json::from_str(fs::read_to_string(&record).unwrap().trim()).unwrap();
+    assert_eq!(line["attempts"], GDBSERVER_PORT_ATTEMPTS, "{line}");
+    assert_eq!(line["final_outcome"], "FAIL", "{line}");
+    assert_eq!(line["flaky_pass"], false, "{line}");
 }
 
 /// Kills and reaps the child when dropped, so a failed assertion cannot leave a
