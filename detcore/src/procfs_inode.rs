@@ -396,7 +396,7 @@ fn respelled_through_mounts(path: &Path, mounts: &[ProcfsMount]) -> Option<PathB
 /// mount namespace and root, which the tool shares
 /// (`rendered_procfs::GuestProcfs`), following every link and triggering no
 /// automount.
-fn kernel_stat_followed(path: &Path) -> io::Result<libc::stat> {
+pub(crate) fn kernel_stat_followed(path: &Path) -> io::Result<libc::stat> {
     let path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();

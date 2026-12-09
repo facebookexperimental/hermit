@@ -2251,7 +2251,8 @@ impl<T: RecordOrReplay> Detcore<T> {
 
     /// Refuse, by name, a call whose lookup the backend refused on procfs for a
     /// task Detcore renders no procfs file for (`renders_procfs` false): one
-    /// that changed its root with chroot, or a run under record and replay.
+    /// that changed its root with chroot or pivot_root to a root whose `/proc`
+    /// is not the run's own procfs, or a run under record and replay.
     /// Nothing serves that lookup, so the backend's errno is not Linux's
     /// answer (`claims_backend_refusal`). The message says why no procfs is
     /// rendered, after the backend's own diagnostic.
@@ -2267,8 +2268,8 @@ impl<T: RecordOrReplay> Detcore<T> {
             .changed_root
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            "the task changed its root with chroot, and Detcore renders no procfs file under a \
-             changed root"
+            "the task changed its root with chroot or pivot_root, and Detcore renders no procfs \
+             file under a changed root whose /proc is not the run's own procfs"
         } else {
             "Detcore renders no procfs file under record and replay"
         };
@@ -10418,6 +10419,14 @@ fn signal_ends_thread_group(status: &ExitStatus) -> bool {
 ///   `/proc/sys/kernel/cap_last_cap` and exited 1). A refusal that names no
 ///   object is claimed there too, as no procfs is served.
 ///
+/// - `Procfs` at ELOOP: a procfs link the backend does not follow (a task's
+///   `cwd`, `root` or descriptor link that a lookup goes on through), where
+///   Linux follows it into the file it names. Detcore follows no such link
+///   either, so nothing serves the lookup, and the backend's ELOOP would
+///   stand in for Linux's file. A refusal at EACCES whose object is a link
+///   (an `lstat` of `/proc/mounts`, whose object is the link itself) is not
+///   one: it keeps the backend's answer, as below.
+///
 /// A `Procfs` refusal on the run's own procfs keeps the backend's answer
 /// otherwise.
 /// That procfs includes its bind mounts and its copies in other mount
@@ -10439,6 +10448,7 @@ fn claims_backend_refusal(
         reverie::UnsupportedOperation::Procfs => {
             through_bind
                 || !renders_procfs
+                || refusal.errno == Errno::ELOOP
                 || refusal
                     .object
                     .is_some_and(|reached| run_procfs != Some(reached.device))
@@ -10588,6 +10598,42 @@ mod backend_refusal_claim_tests {
             &Ok(0),
             Some(RUN_PROCFS),
             true,
+            true
+        ));
+    }
+
+    /// A procfs refusal at ELOOP, a link of the run's own procfs the backend
+    /// does not follow where Linux does, is claimed at that errno; a refusal
+    /// at EACCES naming a link there (an `lstat` of `/proc/mounts`, whose
+    /// object is the link itself) is not.
+    #[test]
+    fn a_procfs_refusal_of_an_unfollowed_link_is_claimed() {
+        let link = reverie::RefusedObject::new(RUN_PROCFS, libc::S_IFLNK | 0o777, Some(7), false);
+        let unfollowed = reverie::UnsupportedRefusal::new(
+            reverie::UnsupportedOperation::Procfs,
+            Errno::ELOOP,
+            "the backend's diagnostic",
+        )
+        .with_object(link);
+        assert!(claims_backend_refusal(
+            &unfollowed,
+            &Err(Error::Errno(Errno::ELOOP)),
+            Some(RUN_PROCFS),
+            false,
+            true
+        ));
+        assert!(!claims_backend_refusal(
+            &unfollowed,
+            &eacces(),
+            Some(RUN_PROCFS),
+            false,
+            true
+        ));
+        assert!(!claims_backend_refusal(
+            &refusal(reverie::UnsupportedOperation::Procfs).with_object(link),
+            &eacces(),
+            Some(RUN_PROCFS),
+            false,
             true
         ));
     }

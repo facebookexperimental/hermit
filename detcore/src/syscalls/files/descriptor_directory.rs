@@ -1011,15 +1011,18 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// serves a new placeholder directory to the caller now
     /// ([`Self::serves_placeholders`]), and classifies the caller's spellings
     /// of the directories and of its descriptor links: where it knows which
-    /// `/proc` its absolute paths reach (not after a guest `chroot`) and the
-    /// caller's numbers (not in a nested PID namespace, nor before its
-    /// process is known). Read from the thread's state alone, so that each
-    /// injection can ask ([`Self::respelled_below_descriptor_directory`]).
+    /// `/proc` its absolute paths reach (after a guest `chroot` or
+    /// `pivot_root`, only where that `/proc` is still the run's own procfs,
+    /// [`Self::changed_root_keeps_run_procfs`]) and the caller's numbers (not
+    /// in a nested PID namespace, nor before its process is known). Read from
+    /// the thread's state and the root it reaches, so that each injection
+    /// can ask ([`Self::respelled_below_descriptor_directory`]).
     fn descriptor_directory_caller<G: Guest<Self>>(guest: &G) -> Option<(i32, i32)> {
         let state = guest.thread_state();
         if !Self::serves_placeholders(guest)
-            || state.changed_root.load(Ordering::SeqCst)
             || state.nested_pid_namespace
+            || (state.changed_root.load(Ordering::SeqCst)
+                && !Self::changed_root_keeps_run_procfs(guest))
         {
             return None;
         }

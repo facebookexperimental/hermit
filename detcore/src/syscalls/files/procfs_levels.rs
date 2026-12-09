@@ -733,9 +733,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             Self::observed_path(guest, dirfd, &spelling)
                 .ok()
                 .filter(|observed| observed.is_absolute())
-                .is_some_and(|observed| {
-                    crate::procfs_inode::respelled_below_procfs_bind(&observed).is_some()
-                })
+                .is_some_and(|observed| Self::procfs_bind_spelling(guest, &observed).is_some())
         })
     }
 
@@ -1061,7 +1059,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // as its `/proc` spelling, and an omitted name there is dashed in that
         // spelling, which the kernel answers as it answers at `/proc`.
         let observed = match root {
-            None => crate::procfs_inode::respelled_below_procfs_bind(&observed).unwrap_or(observed),
+            None => Self::procfs_bind_spelling(guest, &observed).unwrap_or(observed),
             Some(_) => observed,
         };
         // The path Linux's walk reaches: through the caller's descriptor
@@ -1454,6 +1452,12 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// where it cannot be known alike in record and replay (a `chroot` under
     /// record or replay, whose replay root is the replayer's own), or at all
     /// (the tool's `/proc` unreadable from inside the new root).
+    ///
+    /// Where guest thread IDs name no host task (KVM,
+    /// `procfs_inode::tool_can_read_guest_cwd`), the root is the backend's
+    /// `link_path` fact for the thread's root link, in the tool's view: the
+    /// tool runs on the guest task's own host thread, whose root a
+    /// `pivot_root` moved with the guest's, so `/` there is the same root.
     pub(crate) fn guest_root_in_view<G: Guest<Self>>(&self, guest: &G) -> Option<Option<PathBuf>> {
         if !guest
             .thread_state()
@@ -1465,9 +1469,88 @@ impl<T: RecordOrReplay> Detcore<T> {
         if self.cfg.recordreplay_modes {
             return None;
         }
-        crate::host_fs::read_link(format!("{}/root", self.caller_proc_directory(guest)))
-            .ok()
-            .map(Some)
+        Self::changed_root_in_view(guest)
+    }
+
+    /// [`Self::guest_root_in_view`] for a thread whose root changed, outside
+    /// record and replay: `/` as `Some(None)`.
+    fn changed_root_in_view<G: Guest<Self>>(guest: &G) -> Option<Option<PathBuf>> {
+        let config = guest.config();
+        let root = if crate::procfs_inode::tool_can_read_guest_cwd(&config.backend) {
+            let directory = Self::proc_directory_of(guest);
+            crate::host_fs::read_link(format!("{directory}/root")).ok()?
+        } else {
+            let text = guest.link_path(guest.tid(), reverie::PathLink::Root).ok()?;
+            PathBuf::from(std::ffi::OsStr::from_bytes(text.as_bytes()))
+        };
+        if !root.is_absolute() {
+            return None;
+        }
+        Some((root != Path::new("/")).then_some(root))
+    }
+
+    /// Whether the calling thread, whose root `chroot` or `pivot_root`
+    /// changed, still has the run's own procfs as its `/proc`: the root of a
+    /// mount of the run's procfs (`procfs_inode::run_procfs_device`, procfs's
+    /// root inode), as after `mount --rbind / R` and `chroot R`, or a
+    /// `pivot_root` into a root that holds a bind of `/proc`. Its `/proc`
+    /// spellings then name the files the tool's own `/proc` spellings name,
+    /// and Detcore serves them by those spellings as before the root changed
+    /// ([`Self::renders_procfs`], [`Self::descriptor_directory_caller`]).
+    /// `false` where its `/proc` is anything else (no `/proc`, another procfs
+    /// instance a `mount -t proc` made, a bind of a directory below `/proc`),
+    /// and where Detcore cannot tell, outside record and replay.
+    ///
+    /// The object is looked up where the tool sees the guest's root: through
+    /// the thread's `root` link (`/proc/<tid>/root/proc`, a host path into
+    /// the guest's root and mount namespace) where guest thread IDs name host
+    /// tasks; else below the root the backend's `link_path` fact names, from
+    /// the calling thread, which is the guest task's own host thread
+    /// ([`Self::guest_root_in_view`]).
+    // AUTONOMOUS-BOT-IMPLEMENTED
+    // TODO-HUMAN-REVIEW(nested-containers-procfs-identity): Detcore serves
+    // the guest's /proc after a chroot or pivot_root where it is the run's
+    // own procfs, decided by the object, not by the spelling.
+    pub(crate) fn changed_root_keeps_run_procfs<G: Guest<Self>>(guest: &G) -> bool {
+        let config = guest.config();
+        if config.recordreplay_modes {
+            return false;
+        }
+        let Some(run_procfs) = crate::procfs_inode::run_procfs_device() else {
+            return false;
+        };
+        let stat = if crate::procfs_inode::tool_can_read_guest_cwd(&config.backend) {
+            let directory = Self::proc_directory_of(guest);
+            crate::host_fs::metadata(format!("{directory}/root/proc"))
+                .ok()
+                .map(|metadata| (metadata.dev(), metadata.ino()))
+        } else {
+            let Some(root) = Self::changed_root_in_view(guest) else {
+                return false;
+            };
+            let proc = root.unwrap_or_else(|| PathBuf::from("/")).join("proc");
+            crate::procfs_inode::kernel_stat_followed(&proc)
+                .ok()
+                .map(|stat| (stat.st_dev, stat.st_ino))
+        };
+        stat.is_some_and(|(device, inode)| {
+            device == run_procfs && inode == crate::procfs_inode::PROC_ROOT_INO
+        })
+    }
+
+    /// [`crate::procfs_inode::respelled_below_procfs_bind`] for the calling
+    /// thread, only while its root is the tool's, where its absolute paths
+    /// name what the tool's name: none after `chroot` or `pivot_root`
+    /// changed it.
+    pub(crate) fn procfs_bind_spelling<G: Guest<Self>>(guest: &G, path: &Path) -> Option<PathBuf> {
+        if guest
+            .thread_state()
+            .changed_root
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
+        crate::procfs_inode::respelled_below_procfs_bind(path)
     }
 
     /// The tool's `/proc` directory for the calling guest thread, whose
@@ -1476,7 +1559,12 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// the guest's own thread (DBT, which knows the thread by Detcore's
     /// identities rather than the kernel's), `/proc/thread-self`.
     pub(crate) fn caller_proc_directory<G: Guest<Self>>(&self, guest: &G) -> String {
-        if self.cfg.backend.tool_shares_guest_descriptor_table {
+        Self::proc_directory_of(guest)
+    }
+
+    /// [`Self::caller_proc_directory`], from the guest's configuration.
+    fn proc_directory_of<G: Guest<Self>>(guest: &G) -> String {
+        if guest.config().backend.tool_shares_guest_descriptor_table {
             String::from("/proc/thread-self")
         } else {
             format!("/proc/{}", guest.tid().as_raw())
