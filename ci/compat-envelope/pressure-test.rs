@@ -27353,6 +27353,7 @@ fn self_test(root: &Path) -> Result<(), String> {
             syscall_histogram: None,
             initial_signals: None,
             host_mounts_followed: Vec::new(),
+            exit_reconcile_not_taken: None,
         }),
         run2: None,
     };
