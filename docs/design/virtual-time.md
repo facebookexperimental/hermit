@@ -485,14 +485,40 @@ or a retained-poll backend test alone do not establish this runtime capability.
 #### Initial implementation profile and changed assumptions
 
 The additional experimental policy `logical-owned-files` uses the same compute
-controller but admits one-byte native writes under retained, exclusive file
+controller but admits bounded native writes under retained, exclusive file
 leases. It is restricted to single-threaded, childless writers that themselves
 created a regular file with `O_CREAT|O_EXCL|O_WRONLY`. The actual successful open,
 fresh fstat, descriptor incarnation, file table, open-file description and
-device/inode identity establish each lease. Other observers and alias-producing
-operations refuse before their effects while leases remain outstanding.
+device/inode identity establish each lease. The dispatch table is intended to
+refuse other observers and alias-producing operations before their effects
+while leases remain outstanding. **READ-IN-CODE:** the milestone review found
+that this table lacked direct row/negative-guest coverage; its observer/alias
+fence claim is not yet supported by those tests.
 Creation, close, exit and successful parent join remain ordered. This is a
 prototype for independent files, not general filesystem concurrency.
+
+Before a fresh create can change the namespace, the scheduler checks the live
+task incarnation, exclusive effect custody, private MM, single-threaded process,
+absence of children, live parent and the actual descriptor table's sole holder.
+The successful-open Mint repeats these checks; the earlier answer is not a
+reusable grant. An initial/root process therefore refuses before `O_EXCL`, not
+after creating an unleased file. These checks derive retained state, not
+caller-supplied independence assertions. Direct decision-table controls and
+real refusal guests are separate evidence requirements.
+
+The write count is an explicit profile admission rule: `0..=65536` bytes,
+including the unchanged one-byte case. The stopped original syscall's exact
+count is retained in its single-use ticket together with its descriptor and
+operation identity; all six original register operands are checked before one
+native injection. Counts outside this range refuse before that injection.
+Zero still executes Linux's write and succeeds only on an actual zero result;
+it charges the ordinary local operation but does not advance the file's virtual
+mtime. Every admitted write must return its exact requested count. A short,
+failed or overreported result quarantines the owner's leases with their pending
+tickets retained, without retry or fabricated success; native partial bytes
+are not rolled back. This expands the original one-byte admission, not its
+ownership or completion guarantees. The original one-byte qualification stays
+separate, and variable-length runtime qualification remains required.
 
 The ordered-input bridge authenticates a normal `O_RDONLY` open with an
 `O_PATH` probe, actual `fstat`/`fstatfs`, its original kernel result and its
@@ -513,6 +539,33 @@ not a backing-file snapshot. This bridge does not establish full compiler
 support. Feature-off retains an empty per-task map and configuration/Option
 checks, but performs none of these probes; its host code is not byte-identical.
 
+The startup terminal queries `TCGETS` and `TIOCGPGRP` are admitted only
+under an ordered effect grant after actual injected `fstat` and `F_GETFL`.
+They retain the original ioctl and argument pointer: Linux supplies `EBADF`
+for an invalid or `O_PATH` descriptor, or `ENOTTY` for a proved FIFO or an
+ordinary local regular file (also checked by actual `fstatfs`). Synthetic
+stdio metadata is never evidence. Real terminals, character devices including
+`/dev/null`, sockets and unknown backings refuse; other commands name the
+exact descriptor, raw request and kernel-sized request before any ioctl. These
+negative queries neither inspect output bytes nor publish file contents, so
+they do not discharge the outstanding-output observer fence. Native end-to-end
+query coverage is separate from the pure classifier controls.
+
+Compiler startup may also install dispositions for `HUP`, `INT`, `TERM`,
+`PIPE`, `SEGV`, `ILL`, `BUS`, `ABRT` and `FPE`. Installation is an ordered
+private-state operation, not permission to execute a handler: delivery of
+these nine signals refuses in both the ordinary callback and the backend
+hook for held/syscall-skip signals, before resume. The existing action parser
+checks size and readable input first; a new `CHLD` action must remain default
+and omit `SA_NOCLDWAIT`. Mask changes, other action targets and signal/timer
+producers remain excluded. Native held-signal/fault controls are still needed;
+the classifier tests alone do not establish every transport path. External
+signals remain outside the successful-run profile. Self `RLIMIT_STACK` updates
+reuse the existing virtual limit handler; they change compatibility state,
+not a host-enforced resource limit or a physical CPU timer. No other new limit
+mutation is admitted. OFF adds conditional checks at the disposition and
+unreported-signal hooks, so its host cost must be measured at the new head.
+
 The successful scheduler startup grant issues a checked, nonreused task
 incarnation. Every lease request is checked against that live registration;
 consuming deregistration carries the same identity so delayed cleanup cannot
@@ -529,17 +582,37 @@ lasts through the actual stopped Ready callback; issuing or returning from an
 RPC alone does not release it. Reverie authenticates the stopped syscall entry
 and operands again after the Arrived callback, before dispatch. Unsupported
 injection, signals or a short/failed write refuse; there is no retry policy.
+An ordinary global RPC from a task with retained native-write custody refuses
+before envelope accounting or generic dispatch and wakes backend cancellation.
+Only consuming terminal cleanup after a sticky backend failure may cross that
+fence. OFF adds an early policy check, without a ledger lookup or new lock.
+If reserving a write ticket succeeds but the following logical transition
+fails, both ticket and native custody remain quarantined and the controller
+fails. This is terminal containment, not atomic rollback or recoverable retry.
 
 INFO from each local handler is retained as complete formatted records and
 published in deterministic operation-group order at subsequent ordered effect
 cuts. This preserves payloads and spans, but is **not** the proposed per-line
 streaming normalizer: lines within groups cannot interleave. Memory is bounded;
 missing completion, capacity exhaustion, formatter/writer errors and unpublished
-records at terminal retirement refuse the run. Final clock/summary publication
+records at terminal retirement refuse the run. The owned-policy checkpoint INFO
+schema deliberately omits physical `round=`: timer skid can change which
+transport round settles an already valid owner prefix. Logical checkpoint
+identity, continuous time and every remaining payload are still compared.
+The compute-only schema retains that field. Non-INFO DEBUG/WARN/ERROR records
+bypass retention and remain in host arrival order; retained INFO keeps its
+formatting-time timestamp, so published timestamps can go backward and a
+warning may precede its handler's INFO. Verification uses the unchanged
+INFO-scope BitwiseInfoV1 canonical comparator, including its existing wall-
+prefix removal and address ordinals; it is not a raw whole-log byte diff. Final clock/summary publication
 also checks the selected sink. The policy does not weaken strict verification.
 `tests/c/parallel_owned_file_writes.c` exercises two fresh files, one-byte writes,
-parent joins, full-byte reads and repeated clocks; runtime qualification is
-separate from compiling this experimental policy.
+parent joins, full-byte reads and repeated clocks. The companion
+`tests/c/parallel_owned_bounded_writes.c` checks a real zero-count write and
+two 4096-byte writes per child, then all 16384 bytes and EOF after joins.
+It does not inspect mtime while a lease is held; that integration check remains
+open. Runtime qualification is separate from compiling this experimental
+policy.
 
 The opt-in `--experimental-parallel-policy=logical-frontiers` implementation
 uses the existing process-parallelism controller and leaves `precise` as the

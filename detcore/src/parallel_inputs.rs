@@ -66,6 +66,98 @@ fn ordinary_filesystem(kind: u64) -> bool {
     )
 }
 
+/// The two admitted terminal queries return through their original handler;
+/// this decision never manufactures ENOTTY or EBADF. `mode`/`flags` must come
+/// from actual injected fstat/F_GETFL, never synthetic inherited stdio stats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IoctlBacking {
+    NativeBadFd,
+    NativeNonTerminal,
+    ProbeFilesystem,
+    Refuse,
+}
+
+fn ioctl_backing(mode: u32, flags: i32) -> IoctlBacking {
+    if flags & libc::O_PATH != 0 {
+        return IoctlBacking::NativeBadFd;
+    }
+    match mode & libc::S_IFMT {
+        libc::S_IFIFO => IoctlBacking::NativeNonTerminal,
+        libc::S_IFREG => IoctlBacking::ProbeFilesystem,
+        _ => IoctlBacking::Refuse,
+    }
+}
+
+fn check_ioctl_owner<T>(
+    state: &ThreadState<T>,
+    fd: i32,
+    owner: LeaseOwner,
+    description: Option<OpenFileId>,
+) -> Result<(), Error> {
+    if LeaseOwner::from_thread_state(state)? != owner
+        || state.tracked_open_file_id(fd) != description
+    {
+        Err(refuse("ioctl-owner-or-descriptor-changed"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Caller has obtained logical_effect_check's exclusive effect grant and
+/// restricted the raw ioctl command to TCGETS/TIOCGPGRP. All peers, including
+/// native writers, remain stopped; these probes cannot release that grant.
+/// No guest argument pointer is read or rewritten. On success the caller
+/// invokes the original ioctl with all original arguments through its normal
+/// handler, preserving kernel error precedence and ordinary accounting.
+pub(crate) async fn nonterminal_ioctl<G, T>(
+    tool: &Detcore<T>,
+    guest: &mut G,
+    fd: i32,
+) -> Result<(), Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let owner = LeaseOwner::from_thread_state(guest.thread_state())?;
+    let description = guest.thread_state().tracked_open_file_id(fd);
+    let result = tool.inject_fstat(guest, fd).await;
+    check_ioctl_owner(guest.thread_state(), fd, owner, description)?;
+    let stat = match result {
+        // Kernel-authenticated invalid fd. The original ioctl, not this probe,
+        // supplies its native EBADF, without touching the argument buffer.
+        Err(Errno::EBADF) => return Ok(()),
+        Err(error) => return Err(refuse(&format!("ioctl-fstat-probe: {error}"))),
+        Ok(stat) => stat,
+    };
+    if description.is_none() {
+        return Err(refuse("ioctl-valid-fd-untracked"));
+    }
+    let result = guest
+        .inject(Fcntl::new().with_fd(fd).with_cmd(F_GETFL))
+        .await;
+    check_ioctl_owner(guest.thread_state(), fd, owner, description)?;
+    let flags =
+        i32::try_from(result.map_err(|error| refuse(&format!("ioctl-flags-probe: {error}")))?)
+            .map_err(|_| refuse("ioctl-flags-out-of-range"))?;
+    match ioctl_backing(stat.st_mode, flags) {
+        // O_PATH is not a terminal operation: fdget rejects it before any
+        // ioctl dispatch. Preserve the original call's native EBADF.
+        IoctlBacking::NativeBadFd | IoctlBacking::NativeNonTerminal => Ok(()),
+        IoctlBacking::ProbeFilesystem => {
+            let result = filesystem(guest, fd).await;
+            check_ioctl_owner(guest.thread_state(), fd, owner, description)?;
+            if ordinary_filesystem(result?) {
+                Ok(())
+            } else {
+                Err(refuse("ioctl-filesystem-unsupported"))
+            }
+        }
+        // Includes real terminals, /dev/null, other CHAR/BLK, sockets, procfs
+        // special objects and unknown backing. No tty settings/pgrp escape.
+        IoctlBacking::Refuse => Err(refuse("ioctl-backing-not-proven-nonterminal")),
+    }
+}
+
 fn regular(stat: DetStat) -> Result<RawInode, Error> {
     if stat.mode & libc::S_IFMT != libc::S_IFREG {
         return Err(refuse("nonregular-object"));
@@ -397,6 +489,46 @@ mod tests {
             },
             open_file: OpenFileId::new(tid, 1),
             inode: RawInode::new(8, 27),
+        }
+    }
+
+    #[test]
+    fn ioctl_backing_requires_actual_nonterminal_or_path_shape() {
+        assert_eq!(
+            ioctl_backing(libc::S_IFIFO | 0o600, libc::O_WRONLY),
+            IoctlBacking::NativeNonTerminal
+        );
+        assert_eq!(
+            ioctl_backing(libc::S_IFREG | 0o600, libc::O_RDONLY),
+            IoctlBacking::ProbeFilesystem
+        );
+        for mode in [
+            libc::S_IFCHR,
+            libc::S_IFBLK,
+            libc::S_IFSOCK,
+            libc::S_IFDIR,
+            0,
+        ] {
+            assert_eq!(ioctl_backing(mode, libc::O_RDONLY), IoctlBacking::Refuse);
+            assert_eq!(ioctl_backing(mode, libc::O_PATH), IoctlBacking::NativeBadFd);
+        }
+    }
+
+    #[test]
+    fn ioctl_regular_backing_requires_known_local_filesystem() {
+        for kind in [
+            0xef53,
+            0x5846_5342,
+            0x9123_683e,
+            0x0102_1994,
+            0x7371_7368,
+            0xe0f5_e1e2,
+        ] {
+            assert!(ordinary_filesystem(kind));
+        }
+        // proc, sysfs, FUSE, NFS and unknown are not ordinary ioctl backings.
+        for kind in [0x9fa0, 0x6265_6572, 0x6573_5546, 0x6969, 0, u64::MAX] {
+            assert!(!ordinary_filesystem(kind));
         }
     }
 

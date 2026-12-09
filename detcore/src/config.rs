@@ -502,6 +502,10 @@ mod tests {
         // while domain 16 deliberately binds the declared type as well.
         // Measured from these patched source strings; prior rows are intact.
         (69, "07f094a607065679", "878bf500cb907b38"),
+        // Binds the exact native write length in FileWriteTicket. Measured by
+        // the compiled Rust revision guard; all prior tuples remain intact.
+        (70, "fe0bb42741925862", "878bf500cb907b38"),
+        (71, "feccf4b95dc0c826", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

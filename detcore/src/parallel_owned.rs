@@ -33,7 +33,14 @@ pub(crate) struct LocalWrite {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(missing_docs)]
 pub enum Request {
-    Mint(FreshFileProof),
+    PrepareCreate {
+        owner: LeaseOwner,
+        table: crate::tool_global::HeldTable,
+    },
+    Mint {
+        proof: FreshFileProof,
+        table: crate::tool_global::HeldTable,
+    },
     Status(Option<OpenFileId>),
     Begin {
         region: u64,

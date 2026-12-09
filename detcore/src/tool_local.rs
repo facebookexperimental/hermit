@@ -1412,6 +1412,12 @@ impl FileMetadata {
         }
     }
 
+    /// One live guest task, of this process, owns the actual retained table.
+    /// Unknown holders and either thread or process sharing fail closed.
+    pub(crate) fn held_only_by(&self, process: DetPid) -> bool {
+        self.holders.len() == 1 && self.holders.get(&process) == Some(&1)
+    }
+
     /// One thread of `process` holds this table, and nothing else does
     /// ([`Self::holders`]): a copy made for it, by a `clone` without
     /// `CLONE_FILES` or by an `exec`.
@@ -2743,6 +2749,25 @@ mod file_metadata_tests {
     use super::*;
     use crate::pipe_wake::ChannelEnd;
     use crate::pipe_wake::ChannelId;
+
+    #[test]
+    fn owned_file_creator_requires_one_known_table_holder() {
+        let owner = DetPid::from_raw(3);
+        let peer = DetPid::from_raw(5);
+        let mut table = FileMetadata::new(owner);
+        assert!(table.held_only_by(owner));
+        assert!(!table.held_only_by(peer));
+        table.join_holder(owner);
+        assert!(!table.held_only_by(owner), "a second thread shares files");
+        table.hold_alone(owner);
+        table.join_holder(peer);
+        assert!(!table.held_only_by(owner), "a second process shares files");
+        table.holders.clear();
+        assert!(
+            !table.held_only_by(owner),
+            "unknown holders are not exclusive"
+        );
+    }
 
     /// Run the test named `case` in an isolated child process, returning
     /// true when this invocation is the parent and the caller must return

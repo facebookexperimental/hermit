@@ -4,7 +4,7 @@
  */
 
 //! Authority for the first owned-file logical profile: fresh, unaliased regular
-//! files, one-byte writes, and publication only after an ordered child join.
+//! files, bounded native writes, and publication only after an ordered child join.
 //!
 //! This registry does not establish stopped-task custody, private memory/files
 //! tables, a syscall's backend receipt, or stable external filesystem contents.
@@ -320,6 +320,10 @@ enum Life {
     Revoked,
 }
 
+/// An explicit profile bound, not a Linux write limit. Counts beyond it refuse
+/// before injection; zero still executes the original native write.
+pub(crate) const MAX_OWNED_WRITE_LENGTH: usize = 64 * 1024;
+
 /// A ticket binds one write, not compute permission or a backend continuation.
 /// The controller additionally binds its authenticated stopped-syscall receipt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -327,6 +331,13 @@ pub struct FileWriteTicket {
     pub(crate) binding: DescriptorBinding,
     pub(crate) inode: DetInode,
     pub(crate) sequence: u64,
+    pub(crate) length: usize,
+}
+
+impl FileWriteTicket {
+    pub(crate) fn result_is_complete(self, raw_result: i64) -> bool {
+        self.length <= MAX_OWNED_WRITE_LENGTH && i64::try_from(self.length).ok() == Some(raw_result)
+    }
 }
 
 #[derive(Debug)]
@@ -443,7 +454,7 @@ impl OwnedFileRegistry {
         binding: DescriptorBinding,
         length: usize,
     ) -> Result<FileWriteTicket, OwnedFileError> {
-        if length != 1 {
+        if length > MAX_OWNED_WRITE_LENGTH {
             return Err(OwnedFileError::WriteLength);
         }
         let lease = self.lease(binding)?;
@@ -461,6 +472,7 @@ impl OwnedFileRegistry {
             binding,
             inode: lease.proof.inode,
             sequence,
+            length,
         };
         lease.next_write = sequence;
         lease.pending = Some(ticket);
@@ -468,7 +480,9 @@ impl OwnedFileRegistry {
     }
 
     /// Use the actual returning native write result, after backend completion.
-    /// Failure quarantines all leases of this owner and retains every pending
+    /// Only the exact requested count completes. A native short write is not
+    /// retried or reported as full success, even though it may have changed the
+    /// file. Failure quarantines all leases of this owner and retains every pending
     /// ticket. No lease can be retried, closed, or joined as if it succeeded.
     pub(crate) fn complete_write(
         &mut self,
@@ -481,7 +495,7 @@ impl OwnedFileRegistry {
             if lease.pending != Some(ticket) || ticket.binding != binding {
                 return Err(OwnedFileError::WrongCompletion);
             }
-            if raw_result == 1 {
+            if ticket.result_is_complete(raw_result) {
                 lease.pending = None;
                 return Ok(());
             }
@@ -777,17 +791,95 @@ mod tests {
     }
 
     #[test]
+    fn bounded_counts_bind_the_exact_native_result() {
+        let mut registry = OwnedFileRegistry::default();
+        let file = proof(2, 0, 10);
+        let binding = file.binding;
+        registry.mint(file, parent()).unwrap();
+        for (index, length) in [0, 1, 2, 4096, MAX_OWNED_WRITE_LENGTH]
+            .into_iter()
+            .enumerate()
+        {
+            let ticket = registry.begin_write(binding, length).unwrap();
+            assert_eq!(ticket.length, length);
+            assert_eq!(ticket.sequence, index as u64 + 1);
+            assert_eq!(registry.leases[&binding.open_file].pending, Some(ticket));
+            registry
+                .complete_write(ticket, binding, length as i64)
+                .unwrap();
+            assert_eq!(registry.leases[&binding.open_file].pending, None);
+        }
+    }
+
+    #[test]
+    fn altered_count_cannot_complete_the_original_ticket() {
+        let mut registry = OwnedFileRegistry::default();
+        let file = proof(2, 0, 10);
+        let binding = file.binding;
+        registry.mint(file, parent()).unwrap();
+        let ticket = registry.begin_write(binding, 4096).unwrap();
+        for length in [0, 1, 4095, 4097, MAX_OWNED_WRITE_LENGTH + 1] {
+            let mut changed = ticket;
+            changed.length = length;
+            assert_eq!(
+                registry.complete_write(changed, binding, length as i64),
+                Err(OwnedFileError::WrongCompletion)
+            );
+            assert_eq!(registry.leases[&binding.open_file].pending, Some(ticket));
+        }
+        registry.complete_write(ticket, binding, 4096).unwrap();
+    }
+
+    #[test]
+    fn short_failed_and_overreported_writes_quarantine_without_retry() {
+        for (length, results) in [
+            (0, vec![-i64::from(libc::ENOSPC), 1]),
+            (1, vec![-i64::from(libc::ENOSPC), 0, 2]),
+            (4096, vec![-i64::from(libc::ENOSPC), 0, 1, 4095, 4097]),
+            (MAX_OWNED_WRITE_LENGTH, vec![65535, 65537]),
+        ] {
+            for raw_result in results {
+                let mut registry = OwnedFileRegistry::default();
+                let file = proof(2, 0, 10);
+                let binding = file.binding;
+                registry.mint(file, parent()).unwrap();
+                let ticket = registry.begin_write(binding, length).unwrap();
+                assert_eq!(
+                    registry.complete_write(ticket, binding, raw_result),
+                    Err(OwnedFileError::NativeWriteFailed),
+                    "count={length} result={raw_result}"
+                );
+                assert_eq!(registry.leases[&binding.open_file].pending, Some(ticket));
+                assert_eq!(
+                    registry.begin_write(binding, length),
+                    Err(OwnedFileError::Revoked)
+                );
+                assert_eq!(
+                    registry.complete_write(ticket, binding, length as i64),
+                    Err(OwnedFileError::Revoked)
+                );
+                assert_eq!(registry.close(binding), Err(OwnedFileError::Revoked));
+                assert_eq!(
+                    registry.join(parent(), binding.owner.process),
+                    Err(OwnedFileError::Revoked)
+                );
+                assert!(registry.has_outstanding());
+            }
+        }
+    }
+
+    #[test]
     fn tickets_are_single_use_and_native_failure_quarantines() {
         let mut registry = OwnedFileRegistry::default();
         let file = proof(2, 0, 10);
         let binding = file.binding;
         registry.mint(file, parent()).unwrap();
         assert_eq!(
-            registry.begin_write(binding, 0),
+            registry.begin_write(binding, MAX_OWNED_WRITE_LENGTH + 1),
             Err(OwnedFileError::WriteLength)
         );
         assert_eq!(
-            registry.begin_write(binding, 2),
+            registry.begin_write(binding, usize::MAX),
             Err(OwnedFileError::WriteLength)
         );
         let ticket = registry.begin_write(binding, 1).unwrap();

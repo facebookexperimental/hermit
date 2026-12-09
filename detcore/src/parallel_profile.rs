@@ -10,9 +10,11 @@
 
 use reverie::Guest;
 use reverie::syscalls::Syscall;
+use reverie::syscalls::SyscallArgs;
 use reverie::syscalls::SyscallInfo;
 use reverie::syscalls::Sysno;
 
+use crate::Config;
 use crate::Detcore;
 use crate::fd::FdType;
 use crate::record_or_replay::RecordOrReplay;
@@ -36,6 +38,81 @@ fn startup_arch_prctl(command: usize) -> Result<(), reverie::Error> {
             &format!("unsupported opcode=0x{command:x}"),
         )),
     }
+}
+
+// Linux consumes unsigned int cmd, but retain the raw register in refusals.
+fn startup_ioctl_command(raw: usize) -> bool {
+    matches!(raw as u32, 0x5401 | 0x540f) // TCGETS, TIOCGPGRP only.
+}
+
+fn ioctl_refusal(fd: i32, raw: usize, reason: &str) -> reverie::Error {
+    refusal(
+        Sysno::ioctl,
+        &format!(
+            "fd={fd} request=0x{:08x} raw-request=0x{raw:x}: {reason}",
+            raw as u32
+        ),
+    )
+}
+
+fn startup_install_only_signal(signal: i32) -> bool {
+    matches!(
+        signal,
+        libc::SIGHUP
+            | libc::SIGINT
+            | libc::SIGTERM
+            | libc::SIGPIPE
+            | libc::SIGSEGV
+            | libc::SIGILL
+            | libc::SIGBUS
+            | libc::SIGABRT
+            | libc::SIGFPE
+    )
+}
+
+fn startup_sigaction_target(signal: i32) -> bool {
+    startup_install_only_signal(signal) || signal == libc::SIGCHLD
+}
+
+/// The backend can pass a held signal or a syscall-skip interruption through
+/// its unreported hook instead of the ordinary delivery callback. The targets
+/// whose actions this profile admits must still refuse before that resume.
+/// CHLD and the backend's reserved transport signals keep their existing path.
+pub(crate) fn validate_unreported_startup_signal(signal: i32) -> Result<(), reverie::Error> {
+    if startup_install_only_signal(signal) {
+        Err(anyhow::anyhow!("logical-frontier-signal-unsupported: {signal}").into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Called only after handle_rt_sigaction's existing size validation and actual
+/// kernel-action copy, before any disposition change or pending-signal work.
+/// Installation does not authorize delivery: these nine non-CHLD targets
+/// refuse in both signal() and validate_unreported_startup_signal() before
+/// the backend resumes them. Other signal routes are not broadened here.
+pub(crate) fn validate_startup_sigaction(
+    signal: i32,
+    handler: u64,
+    flags: u64,
+) -> Result<(), reverie::Error> {
+    if startup_sigaction_target(signal)
+        && (signal != libc::SIGCHLD
+            || (handler == libc::SIG_DFL as u64 && flags & libc::SA_NOCLDWAIT as u64 == 0))
+    {
+        Ok(())
+    } else {
+        Err(refusal(
+            Sysno::rt_sigaction,
+            &format!(
+                "signal={signal} handler=0x{handler:x} flags=0x{flags:x}: outside startup disposition profile"
+            ),
+        ))
+    }
+}
+
+fn startup_stack_limit(pid: i32, resource: u32) -> bool {
+    pid == 0 && resource == reverie::syscalls::linux_abi::RLIMIT_STACK
 }
 
 pub(crate) fn default_child_signal<T>(state: &crate::ThreadState<T>) -> bool {
@@ -98,6 +175,129 @@ fn output_after_join<T>(
     joined_output(resource, &tasks, state.dettid, sole_scheduler_owner)
 }
 
+/// Registry facts are supplied by the scheduler while the caller has the
+/// exclusive effect grant. Descriptor type is only model metadata: Regular
+/// is the default and is never accepted as an input proof by this classifier.
+#[derive(Clone, Copy, Debug)]
+struct OwnedAccess {
+    outstanding: bool,
+    owns: bool,
+    leased: bool,
+    fd_type: Option<FdType>,
+    guest_held: bool,
+}
+
+impl OwnedAccess {
+    fn from_state<T>(
+        state: &crate::ThreadState<T>,
+        fd: i32,
+        outstanding: bool,
+        owns: bool,
+        leased: bool,
+    ) -> Self {
+        let (fd_type, guest_held) = state
+            .with_detfd(fd, |fd| {
+                let kind = fd.ty();
+                (Some(kind), kind == FdType::Pipe && fd.is_guest_held())
+            })
+            .unwrap_or((None, false));
+        Self {
+            outstanding,
+            owns,
+            leased,
+            fd_type,
+            guest_held,
+        }
+    }
+
+    fn pipe(self, reading: bool) -> bool {
+        self.fd_type == Some(FdType::Pipe) && (!reading || self.guest_held)
+    }
+}
+
+/// A classifier result is not an execution grant. Proof outcomes must reach
+/// their real runtime checks, and BaseProfile must still pass the ordinary
+/// capability profile; it does not mean an unknown alias is allowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnedEffect {
+    Allow,
+    Refuse,
+    RequireInputFd(i32),
+    RequireReadOnlyOpenProof,
+    RequireFreshCreateEligibility,
+    BaseProfile,
+}
+
+fn classify_owned_effect(number: Sysno, args: &SyscallArgs, access: OwnedAccess) -> OwnedEffect {
+    use OwnedEffect::*;
+    match number {
+        // This remains an ordered permission lookup under the existing
+        // stable-filesystem/credential assumptions, not local file access.
+        #[cfg(target_arch = "x86_64")]
+        Sysno::access => {
+            if access.outstanding {
+                Refuse
+            } else {
+                Allow
+            }
+        }
+        Sysno::openat => {
+            if crate::parallel_files::fresh_create_flags(args.arg2 as i32) {
+                RequireFreshCreateEligibility
+            } else if !access.outstanding && crate::parallel_inputs::open_flags(args.arg2 as i32) {
+                RequireReadOnlyOpenProof
+            } else {
+                Refuse
+            }
+        }
+        Sysno::read if access.pipe(true) => Allow,
+        Sysno::read | Sysno::pread64 => {
+            if access.outstanding {
+                Refuse
+            } else {
+                RequireInputFd(args.arg0 as i32)
+            }
+        }
+        Sysno::mmap if args.arg3 as i32 & libc::MAP_ANONYMOUS == 0 => {
+            let flags = args.arg3 as i32;
+            if access.outstanding || flags & libc::MAP_PRIVATE == 0 || flags & libc::MAP_SHARED != 0
+            {
+                Refuse
+            } else {
+                // MAP_PRIVATE is not a snapshot: authenticate the real input.
+                RequireInputFd(args.arg4 as i32)
+            }
+        }
+        Sysno::close => {
+            if access.leased
+                || (!access.outstanding && access.fd_type == Some(FdType::Regular))
+                || access.pipe(false)
+            {
+                Allow
+            } else {
+                Refuse
+            }
+        }
+        // A backend entry grant is mandatory; syscall dispatch cannot mint it.
+        Sysno::write if access.leased => Refuse,
+        Sysno::execve if access.outstanding => Refuse,
+        Sysno::fork | Sysno::clone if access.owns => Refuse,
+        Sysno::readlink | Sysno::readlinkat | Sysno::fstat | Sysno::newfstatat | Sysno::statx
+            if access.outstanding =>
+        {
+            Refuse
+        }
+        _ => BaseProfile,
+    }
+}
+
+fn owned_effect_refusal(number: Sysno) -> reverie::Error {
+    refusal(
+        number,
+        "logical-owned-file-observer-alias-or-ungranted-effect",
+    )
+}
+
 pub(crate) async fn syscall<G, T>(
     tool: &Detcore<T>,
     guest: &mut G,
@@ -118,87 +318,87 @@ where
             && !local.completed
             && number == Sysno::write
             && args.arg0 as i32 == local.ticket.binding.slot.fd
-            && args.arg2 == 1
+            && args.arg2 == local.ticket.length
         {
             Ok(())
         } else {
-            Err(refusal(number, "logical-owned-file-wrong-local-dispatch"))
+            Err(if number == Sysno::ioctl {
+                ioctl_refusal(
+                    args.arg0 as i32,
+                    args.arg1,
+                    "logical-owned-file-wrong-local-dispatch",
+                )
+            } else {
+                refusal(number, "logical-owned-file-wrong-local-dispatch")
+            })
         };
     }
     let sole_scheduler_owner = crate::tool_global::logical_effect_check(guest).await?;
+    // Extend only the prototype classifier: admit native negative terminal
+    // queries after real backing/owner probes. The existing ioctl handler and
+    // its Linux result remain unchanged.
+    if number == Sysno::ioctl {
+        let fd = args.arg0 as i32;
+        if !guest.config().parallel_owned_files() || !startup_ioctl_command(args.arg1) {
+            return Err(ioctl_refusal(
+                fd,
+                args.arg1,
+                "outside the negative terminal-query profile",
+            ));
+        }
+        return Box::pin(crate::parallel_inputs::nonterminal_ioctl(tool, guest, fd))
+            .await
+            .map_err(|error| ioctl_refusal(fd, args.arg1, &error.to_string()));
+    }
     if guest.config().parallel_owned_files() {
         let open_file = guest.thread_state().tracked_open_file_id(args.arg0 as i32);
         let (outstanding, owns, leased) =
             crate::tool_global::owned_file_status(guest, open_file).await?;
-        let regular = guest
-            .thread_state()
-            .with_detfd(args.arg0 as i32, |fd| fd.ty() == FdType::Regular)
-            .unwrap_or(false);
-        let decision = match number {
-            // Startup-only ordered permission lookup. Preserve the ordinary
-            // procfs/name guards and Linux result under the run's existing
-            // stable-filesystem/credential assumptions. Any retained output
-            // keeps the observer fence; this does not grant local access.
-            #[cfg(target_arch = "x86_64")]
-            Sysno::access => Some(!outstanding),
-            Sysno::openat => Some(
-                crate::parallel_files::fresh_create_flags(args.arg2 as i32)
-                    || (!outstanding
-                        && args.arg2 as i32
-                            & !(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_LARGEFILE)
-                            == libc::O_RDONLY),
-            ),
-            Sysno::read if pipe(guest.thread_state(), args.arg0 as i32, true) => Some(true),
-            Sysno::read | Sysno::pread64 => {
-                if outstanding {
-                    Some(false)
-                } else {
-                    crate::parallel_inputs::check(tool, guest, args.arg0 as i32).await?;
-                    Some(true)
-                }
+        let access = OwnedAccess::from_state(
+            guest.thread_state(),
+            args.arg0 as i32,
+            outstanding,
+            owns,
+            leased,
+        );
+        match classify_owned_effect(number, &args, access) {
+            OwnedEffect::Allow => return Ok(()),
+            OwnedEffect::Refuse => return Err(owned_effect_refusal(number)),
+            OwnedEffect::RequireInputFd(fd) => {
+                return crate::parallel_inputs::check(tool, guest, fd).await;
             }
-            Sysno::mmap if args.arg3 as i32 & libc::MAP_ANONYMOUS == 0 => {
-                let flags = args.arg3 as i32;
-                if outstanding || flags & libc::MAP_PRIVATE == 0 || flags & libc::MAP_SHARED != 0 {
-                    Some(false)
-                } else {
-                    // MAP_PRIVATE is not a content snapshot. The proof binds
-                    // an actual read-only regular input, while the retained
-                    // output fence forbids admitting an output as input.
-                    crate::parallel_inputs::check(tool, guest, args.arg4 as i32).await?;
-                    Some(true)
-                }
+            OwnedEffect::RequireReadOnlyOpenProof => {
+                // This is only the allowed argument shape. The normal open
+                // handler must authenticate the actual object/filesystem;
+                // no path or catch-all descriptor type is proof here.
+                return Ok(());
             }
-            Sysno::close => Some(
-                leased
-                    || (!outstanding && regular)
-                    || pipe(guest.thread_state(), args.arg0 as i32, false),
-            ),
-            Sysno::write if leased => Some(false), // A real backend entry grant is mandatory.
-            Sysno::execve if outstanding => Some(false),
-            Sysno::fork | Sysno::clone if owns => Some(false),
-            Sysno::readlink
-            | Sysno::readlinkat
-            | Sysno::fstat
-            | Sysno::newfstatat
-            | Sysno::statx
-                if outstanding =>
-            {
-                Some(false)
+            OwnedEffect::RequireFreshCreateEligibility => {
+                // Derived from the real scheduler/task/file-table state,
+                // before the native O_EXCL create; Mint checks it again.
+                return crate::tool_global::owned_file_prepare_create(guest).await;
             }
-            _ => None,
-        };
-        if let Some(allowed) = decision {
-            return if allowed {
-                Ok(())
-            } else {
-                Err(refusal(
-                    number,
-                    "logical-owned-file-observer-alias-or-ungranted-effect",
-                ))
-            };
+            OwnedEffect::BaseProfile => {}
         }
     }
+    base_profile(
+        guest.thread_state(),
+        guest.config(),
+        number,
+        &args,
+        sole_scheduler_owner,
+    )
+}
+
+/// The existing private-process profile, shared by production dispatch and
+/// row controls. Falling through the owned fence still executes this check.
+fn base_profile<T>(
+    state: &crate::ThreadState<T>,
+    config: &Config,
+    number: Sysno,
+    args: &SyscallArgs,
+    sole_scheduler_owner: bool,
+) -> Result<(), reverie::Error> {
     let allowed = match number {
         // Own private address space and read-only/emulated identity queries.
         Sysno::brk
@@ -227,8 +427,14 @@ where
             args.arg3 as i32 & libc::MAP_SHARED == 0 && args.arg3 as i32 & libc::MAP_ANONYMOUS != 0
         }
         Sysno::arch_prctl => return startup_arch_prctl(args.arg0),
-        Sysno::prlimit64 => args.arg2 == 0,
-        Sysno::rseq => guest.config().panic_on_unsupported_syscalls,
+        // The existing handler keeps self STACK changes entirely virtual;
+        // this does not authorize physical CPU timers or another process.
+        Sysno::prlimit64 => {
+            args.arg2 == 0
+                || (config.parallel_owned_files()
+                    && startup_stack_limit(args.arg0 as i32, args.arg1 as u32))
+        }
+        Sysno::rseq => config.panic_on_unsupported_syscalls,
         Sysno::clock_gettime => matches!(
             args.arg0 as i32,
             libc::CLOCK_MONOTONIC | libc::CLOCK_REALTIME
@@ -236,24 +442,30 @@ where
         Sysno::gettimeofday | Sysno::time => true,
         Sysno::pipe => true,
         Sysno::pipe2 => args.arg1 as i32 & !libc::O_CLOEXEC == 0,
-        Sysno::read | Sysno::readv => pipe(guest.thread_state(), args.arg0 as i32, true),
+        Sysno::read | Sysno::readv => pipe(state, args.arg0 as i32, true),
         Sysno::write | Sysno::writev => {
-            pipe(guest.thread_state(), args.arg0 as i32, false)
-                || output_after_join(guest.thread_state(), args.arg0 as i32, sole_scheduler_owner)
+            pipe(state, args.arg0 as i32, false)
+                || output_after_join(state, args.arg0 as i32, sole_scheduler_owner)
         }
-        Sysno::close => pipe(guest.thread_state(), args.arg0 as i32, false),
-        Sysno::fork => default_child_signal(guest.thread_state()),
+        Sysno::close => pipe(state, args.arg0 as i32, false),
+        Sysno::fork => default_child_signal(state),
         Sysno::clone => {
             let flags = args.arg0 as u64;
             let allowed =
                 libc::CLONE_CHILD_SETTID as u64 | libc::CLONE_CHILD_CLEARTID as u64 | 0xff;
             flags & !allowed == 0
                 && flags & 0xff == libc::SIGCHLD as u64
-                && default_child_signal(guest.thread_state())
+                && default_child_signal(state)
         }
-        Sysno::wait4 => args.arg2 == 0 && default_child_signal(guest.thread_state()),
-        // Queries install neither a handler nor a pending signal/deadline.
-        Sysno::rt_sigaction | Sysno::rt_sigprocmask => args.arg1 == 0,
+        Sysno::wait4 => args.arg2 == 0 && default_child_signal(state),
+        // Candidate action targets only. The real copied action is checked
+        // in handle_rt_sigaction, preserving size/pointer error precedence.
+        Sysno::rt_sigaction => {
+            args.arg1 == 0
+                || (config.parallel_owned_files() && startup_sigaction_target(args.arg0 as i32))
+        }
+        // Mask mutations remain excluded; these are queries only.
+        Sysno::rt_sigprocmask => args.arg1 == 0,
         // All file mutation, shared-memory creation, futexes, asynchronous
         // producers, affinity/PMU changes and unknown operations stop here.
         _ => false,
@@ -287,6 +499,360 @@ where
 mod tests {
     use super::*;
 
+    fn effect_args(values: [usize; 6]) -> SyscallArgs {
+        SyscallArgs::new(
+            values[0], values[1], values[2], values[3], values[4], values[5],
+        )
+    }
+
+    fn owned_access(outstanding: bool) -> OwnedAccess {
+        OwnedAccess {
+            outstanding,
+            owns: false,
+            leased: false,
+            fd_type: Some(FdType::Regular),
+            guest_held: false,
+        }
+    }
+
+    fn profile_state() -> (Config, crate::ThreadState<()>) {
+        let config = Config::default();
+        let mut state = crate::ThreadState::new(DetTid::from_raw(3), &config, ());
+        state.signal_shadow = Some(crate::signal_state::SignalShadow::seeded(0, 0));
+        state
+            .add_fd(10, reverie::syscalls::OFlag::O_RDWR, FdType::Regular, None)
+            .unwrap();
+        state
+            .add_fd(11, reverie::syscalls::OFlag::O_RDWR, FdType::Pipe, None)
+            .unwrap();
+        state.with_detfd(11, |fd| fd.set_guest_held()).unwrap();
+        (config, state)
+    }
+
+    fn assert_owned_refused(number: Sysno, args: &SyscallArgs, access: OwnedAccess) {
+        assert_eq!(
+            classify_owned_effect(number, args, access),
+            OwnedEffect::Refuse,
+            "{number}"
+        );
+        assert_eq!(
+            owned_effect_refusal(number).to_string(),
+            format!(
+                "logical-frontier-effect-unsupported: {number}: logical-owned-file-observer-alias-or-ungranted-effect"
+            )
+        );
+    }
+
+    #[test]
+    fn owned_readonly_open_requires_proof_and_no_outstanding_lease() {
+        for flags in [
+            libc::O_RDONLY,
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_LARGEFILE,
+        ] {
+            let args = effect_args([libc::AT_FDCWD as usize, 0x1234, flags as usize, 0, 0, 0]);
+            assert_eq!(
+                classify_owned_effect(Sysno::openat, &args, owned_access(false)),
+                OwnedEffect::RequireReadOnlyOpenProof
+            );
+            assert_owned_refused(Sysno::openat, &args, owned_access(true));
+        }
+        for flags in [
+            libc::O_RDWR,
+            libc::O_WRONLY,
+            libc::O_RDONLY | libc::O_PATH,
+            libc::O_RDONLY | libc::O_CREAT,
+            libc::O_RDONLY | libc::O_TRUNC,
+        ] {
+            let args = effect_args([libc::AT_FDCWD as usize, 0x1234, flags as usize, 0, 0, 0]);
+            for outstanding in [false, true] {
+                assert_owned_refused(Sysno::openat, &args, owned_access(outstanding));
+            }
+        }
+    }
+
+    #[test]
+    fn owned_fresh_create_requires_runtime_eligibility_before_effect() {
+        let flags = libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY;
+        let args = effect_args([libc::AT_FDCWD as usize, 0x1234, flags as usize, 0o600, 0, 0]);
+        for outstanding in [false, true] {
+            // This result is deliberately not Allow. The production caller
+            // must obtain eligibility from the actual scheduler before open.
+            assert_eq!(
+                classify_owned_effect(Sysno::openat, &args, owned_access(outstanding)),
+                OwnedEffect::RequireFreshCreateEligibility
+            );
+        }
+        let nonexclusive = SyscallArgs {
+            arg2: (flags & !libc::O_EXCL) as usize,
+            ..args
+        };
+        assert_owned_refused(Sysno::openat, &nonexclusive, owned_access(false));
+    }
+
+    #[test]
+    fn owned_reads_require_actual_input_proof_except_guest_held_pipe() {
+        let args = effect_args([10, 0x1234, 32, 0, 0, 0]);
+        for number in [Sysno::read, Sysno::pread64] {
+            for fd_type in [Some(FdType::Regular), Some(FdType::Socket), None] {
+                let access = OwnedAccess {
+                    fd_type,
+                    ..owned_access(false)
+                };
+                assert_eq!(
+                    classify_owned_effect(number, &args, access),
+                    OwnedEffect::RequireInputFd(10)
+                );
+                assert_owned_refused(
+                    number,
+                    &args,
+                    OwnedAccess {
+                        outstanding: true,
+                        ..access
+                    },
+                );
+            }
+        }
+        let (_, state) = profile_state();
+        let pipe_args = SyscallArgs { arg0: 11, ..args };
+        for outstanding in [false, true] {
+            let access = OwnedAccess::from_state(&state, 11, outstanding, false, false);
+            assert_eq!(
+                classify_owned_effect(Sysno::read, &pipe_args, access),
+                OwnedEffect::Allow
+            );
+        }
+        state.with_detfd(11, |fd| fd.clear_guest_held()).unwrap();
+        assert_eq!(
+            classify_owned_effect(
+                Sysno::read,
+                &pipe_args,
+                OwnedAccess::from_state(&state, 11, false, false, false)
+            ),
+            OwnedEffect::RequireInputFd(11)
+        );
+        assert_owned_refused(
+            Sysno::read,
+            &pipe_args,
+            OwnedAccess::from_state(&state, 11, true, false, false),
+        );
+    }
+
+    #[test]
+    fn owned_file_mmap_requires_private_input_proof_and_no_lease() {
+        let args = effect_args([
+            0,
+            4096,
+            libc::PROT_READ as usize,
+            libc::MAP_PRIVATE as usize,
+            10,
+            0,
+        ]);
+        assert_eq!(
+            classify_owned_effect(Sysno::mmap, &args, owned_access(false)),
+            OwnedEffect::RequireInputFd(10)
+        );
+        assert_owned_refused(Sysno::mmap, &args, owned_access(true));
+        for flags in [0, libc::MAP_SHARED, libc::MAP_SHARED | libc::MAP_PRIVATE] {
+            let args = SyscallArgs {
+                arg3: flags as usize,
+                ..args
+            };
+            for outstanding in [false, true] {
+                assert_owned_refused(Sysno::mmap, &args, owned_access(outstanding));
+            }
+        }
+        let (config, state) = profile_state();
+        for outstanding in [false, true] {
+            let private = SyscallArgs {
+                arg3: (libc::MAP_ANONYMOUS | libc::MAP_PRIVATE) as usize,
+                ..args
+            };
+            assert_eq!(
+                classify_owned_effect(Sysno::mmap, &private, owned_access(outstanding)),
+                OwnedEffect::BaseProfile
+            );
+            base_profile(&state, &config, Sysno::mmap, &private, false).unwrap();
+            let shared = SyscallArgs {
+                arg3: (libc::MAP_ANONYMOUS | libc::MAP_SHARED) as usize,
+                ..args
+            };
+            assert_eq!(
+                classify_owned_effect(Sysno::mmap, &shared, owned_access(outstanding)),
+                OwnedEffect::BaseProfile
+            );
+            assert!(base_profile(&state, &config, Sysno::mmap, &shared, false).is_err());
+        }
+    }
+
+    #[test]
+    fn owned_close_distinguishes_leases_inputs_pipes_and_unknown_fds() {
+        let args = effect_args([10, 0, 0, 0, 0, 0]);
+        let (_, state) = profile_state();
+        assert_eq!(
+            classify_owned_effect(
+                Sysno::close,
+                &args,
+                OwnedAccess::from_state(&state, 10, false, false, false)
+            ),
+            OwnedEffect::Allow
+        );
+        assert_owned_refused(
+            Sysno::close,
+            &args,
+            OwnedAccess::from_state(&state, 10, true, false, false),
+        );
+        assert_eq!(
+            classify_owned_effect(
+                Sysno::close,
+                &args,
+                OwnedAccess::from_state(&state, 10, true, true, true)
+            ),
+            OwnedEffect::Allow
+        );
+        for outstanding in [false, true] {
+            let pipe_args = SyscallArgs { arg0: 11, ..args };
+            assert_eq!(
+                classify_owned_effect(
+                    Sysno::close,
+                    &pipe_args,
+                    OwnedAccess::from_state(&state, 11, outstanding, false, false)
+                ),
+                OwnedEffect::Allow
+            );
+            let unknown_args = SyscallArgs { arg0: 99, ..args };
+            assert_owned_refused(
+                Sysno::close,
+                &unknown_args,
+                OwnedAccess::from_state(&state, 99, outstanding, false, false),
+            );
+        }
+    }
+
+    #[test]
+    fn owned_metadata_and_readlink_refuse_while_any_lease_remains() {
+        let args = effect_args([10, 0x1234, 32, 0, 0, 0]);
+        let (config, state) = profile_state();
+        for number in [
+            Sysno::readlink,
+            Sysno::readlinkat,
+            Sysno::fstat,
+            Sysno::newfstatat,
+            Sysno::statx,
+        ] {
+            assert_eq!(
+                classify_owned_effect(number, &args, owned_access(false)),
+                OwnedEffect::BaseProfile
+            );
+            base_profile(&state, &config, number, &args, false).unwrap();
+            assert_owned_refused(number, &args, owned_access(true));
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                classify_owned_effect(Sysno::access, &args, owned_access(false)),
+                OwnedEffect::Allow
+            );
+            assert_owned_refused(Sysno::access, &args, owned_access(true));
+        }
+    }
+
+    #[test]
+    fn owned_fork_and_clone_refuse_the_owner_but_keep_base_child_policy() {
+        let (config, mut state) = profile_state();
+        for number in [Sysno::fork, Sysno::clone] {
+            let args = effect_args([libc::SIGCHLD as usize, 0, 0, 0, 0, 0]);
+            for outstanding in [false, true] {
+                assert_eq!(
+                    classify_owned_effect(number, &args, owned_access(outstanding)),
+                    OwnedEffect::BaseProfile
+                );
+                base_profile(&state, &config, number, &args, false).unwrap();
+            }
+            assert_owned_refused(
+                number,
+                &args,
+                OwnedAccess {
+                    owns: true,
+                    ..owned_access(true)
+                },
+            );
+        }
+        let args = effect_args([(libc::SIGCHLD | libc::CLONE_VM) as usize, 0, 0, 0, 0, 0]);
+        assert!(base_profile(&state, &config, Sysno::clone, &args, false).is_err());
+        state.signal_shadow = None;
+        assert!(base_profile(&state, &config, Sysno::fork, &args, false).is_err());
+    }
+
+    #[test]
+    fn owned_exec_refuses_outstanding_lease_before_base_allow() {
+        let args = effect_args([0x1234, 0x5678, 0, 0, 0, 0]);
+        let (config, state) = profile_state();
+        assert_eq!(
+            classify_owned_effect(Sysno::execve, &args, owned_access(false)),
+            OwnedEffect::BaseProfile
+        );
+        base_profile(&state, &config, Sysno::execve, &args, false).unwrap();
+        assert_owned_refused(Sysno::execve, &args, owned_access(true));
+    }
+
+    #[test]
+    fn owned_ungranted_writes_and_unknown_aliases_reach_named_refusals() {
+        let args = effect_args([10, 0x1234, 32, 0, 0, 0]);
+        let (config, state) = profile_state();
+        for leased in [false, true] {
+            let access = OwnedAccess::from_state(&state, 10, leased, leased, leased);
+            if leased {
+                assert_owned_refused(Sysno::write, &args, access);
+            } else {
+                assert_eq!(
+                    classify_owned_effect(Sysno::write, &args, access),
+                    OwnedEffect::BaseProfile
+                );
+                assert_eq!(
+                    base_profile(&state, &config, Sysno::write, &args, false)
+                        .unwrap_err()
+                        .to_string(),
+                    "logical-frontier-effect-unsupported: write: outside the initial private-process capability profile"
+                );
+            }
+            for number in [
+                Sysno::writev,
+                Sysno::pwrite64,
+                Sysno::dup,
+                Sysno::dup2,
+                Sysno::dup3,
+                Sysno::fcntl,
+                Sysno::lseek,
+                Sysno::sendfile,
+            ] {
+                assert_eq!(
+                    classify_owned_effect(number, &args, access),
+                    OwnedEffect::BaseProfile,
+                    "{number}"
+                );
+                assert_eq!(
+                    base_profile(&state, &config, number, &args, false)
+                        .unwrap_err()
+                        .to_string(),
+                    format!(
+                        "logical-frontier-effect-unsupported: {number}: outside the initial private-process capability profile"
+                    )
+                );
+            }
+        }
+        let pipe_args = SyscallArgs { arg0: 11, ..args };
+        for outstanding in [false, true] {
+            let access = OwnedAccess::from_state(&state, 11, outstanding, false, false);
+            for number in [Sysno::write, Sysno::writev] {
+                assert_eq!(
+                    classify_owned_effect(number, &pipe_args, access),
+                    OwnedEffect::BaseProfile
+                );
+                base_profile(&state, &config, number, &pipe_args, false).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn startup_arch_prctl_keeps_other_commands_named_and_refused() {
         for command in [0x1001, 0x1002, 0x1003, 0x1004, 0x3001] {
@@ -300,6 +866,138 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn startup_sigaction_admits_only_install_targets_and_default_child() {
+        for signal in [
+            libc::SIGHUP,
+            libc::SIGINT,
+            libc::SIGTERM,
+            libc::SIGPIPE,
+            libc::SIGSEGV,
+            libc::SIGILL,
+            libc::SIGBUS,
+            libc::SIGABRT,
+            libc::SIGFPE,
+        ] {
+            assert!(startup_sigaction_target(signal));
+            for handler in [libc::SIG_DFL as u64, libc::SIG_IGN as u64, 0x401000] {
+                validate_startup_sigaction(signal, handler, libc::SA_RESTART as u64).unwrap();
+            }
+        }
+        assert!(startup_sigaction_target(libc::SIGCHLD));
+        for signal in [
+            0,
+            libc::SIGKILL,
+            libc::SIGSTOP,
+            libc::SIGTRAP,
+            libc::SIGSTKFLT,
+            libc::SIGALRM,
+            libc::SIGIO,
+            libc::SIGURG,
+            libc::SIGUSR1,
+            64,
+            65,
+        ] {
+            assert!(!startup_sigaction_target(signal));
+            assert!(validate_startup_sigaction(signal, libc::SIG_DFL as u64, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn startup_unreported_install_targets_refuse_before_delivery() {
+        for signal in [
+            libc::SIGHUP,
+            libc::SIGINT,
+            libc::SIGTERM,
+            libc::SIGPIPE,
+            libc::SIGSEGV,
+            libc::SIGILL,
+            libc::SIGBUS,
+            libc::SIGABRT,
+            libc::SIGFPE,
+        ] {
+            assert_eq!(
+                validate_unreported_startup_signal(signal)
+                    .unwrap_err()
+                    .to_string(),
+                format!("logical-frontier-signal-unsupported: {signal}")
+            );
+        }
+        for signal in [
+            libc::SIGCHLD,
+            libc::SIGTRAP,
+            libc::SIGSTKFLT,
+            libc::SIGSTOP,
+            libc::SIGALRM,
+            libc::SIGIO,
+            libc::SIGURG,
+        ] {
+            // This hook adds no new policy for excluded or reserved targets.
+            validate_unreported_startup_signal(signal).unwrap();
+        }
+    }
+
+    #[test]
+    fn startup_sigchld_keeps_default_and_forbids_auto_reap() {
+        validate_startup_sigaction(libc::SIGCHLD, libc::SIG_DFL as u64, 0).unwrap();
+        validate_startup_sigaction(
+            libc::SIGCHLD,
+            libc::SIG_DFL as u64,
+            libc::SA_NOCLDSTOP as u64,
+        )
+        .unwrap();
+        for (handler, flags) in [
+            (libc::SIG_IGN as u64, 0),
+            (0x401000, 0),
+            (libc::SIG_DFL as u64, libc::SA_NOCLDWAIT as u64),
+        ] {
+            assert_eq!(
+                validate_startup_sigaction(libc::SIGCHLD, handler, flags)
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "logical-frontier-effect-unsupported: rt_sigaction: signal={} handler=0x{handler:x} flags=0x{flags:x}: outside startup disposition profile",
+                    libc::SIGCHLD
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn startup_prlimit_mutation_is_only_self_stack() {
+        let stack = reverie::syscalls::linux_abi::RLIMIT_STACK;
+        assert!(startup_stack_limit(0, stack));
+        for pid in [-1, 1, 5] {
+            assert!(!startup_stack_limit(pid, stack));
+        }
+        for resource in [
+            reverie::syscalls::linux_abi::RLIMIT_CPU,
+            reverie::syscalls::linux_abi::RLIMIT_NOFILE,
+            reverie::syscalls::linux_abi::RLIMIT_CORE,
+            u32::MAX,
+        ] {
+            assert!(!startup_stack_limit(0, resource));
+        }
+    }
+
+    #[test]
+    fn startup_ioctl_requests_are_narrow_and_kernel_sized() {
+        for command in [0x5401, 0x540f, 0xdead_beef_0000_5401usize] {
+            assert!(startup_ioctl_command(command));
+        }
+        for command in [0, 0x5402, 0x5405, 0x5410, 0x5413, 0x541b, usize::MAX] {
+            assert!(!startup_ioctl_command(command));
+        }
+    }
+
+    #[test]
+    fn ioctl_refusal_keeps_exact_fd_and_request() {
+        assert_eq!(
+            ioctl_refusal(-7, 0xdead_beef_0000_5413, "unknown").to_string(),
+            "logical-frontier-effect-unsupported: ioctl: fd=-7 request=0x00005413 raw-request=0xdeadbeef00005413: unknown"
+        );
     }
 
     #[test]

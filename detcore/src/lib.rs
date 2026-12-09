@@ -6221,6 +6221,16 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         rpc: &R,
         unreported: reverie::UnreportedSignal,
     ) -> bool {
+        // Owned mode admits installing these actions, not running them.
+        // A held signal or syscall-skip interruption can bypass the ordinary
+        // signal callback, so refuse here before bookkeeping or any await.
+        // CHLD and reserved backend transport keep their existing path.
+        if self.cfg.parallel_owned_files()
+            && let Err(error) =
+                parallel_profile::validate_unreported_startup_signal(unreported.number())
+        {
+            crate::scheduler::exit_on_scheduler_refusal(&error);
+        }
         if unreported.signal() == Some(Signal::SIGALRM)
             && scheduler::discarded_at_send::records(&self.cfg)
         {

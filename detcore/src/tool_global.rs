@@ -18,6 +18,7 @@ mod owned_file;
 mod parked;
 pub(crate) use owned_file::owned_file_close;
 pub(crate) use owned_file::owned_file_mint;
+pub(crate) use owned_file::owned_file_prepare_create;
 pub(crate) use owned_file::owned_file_status;
 pub(crate) use owned_file::owned_file_write;
 pub(crate) mod replay_departure;
@@ -1882,6 +1883,48 @@ impl GlobalState {
         .await
     }
 
+    /// A returning local native write has no ordinary scheduler grant. Fence
+    /// its sender before either RPC envelope accounting or generic dispatch.
+    /// The backend failure subscription cancels the losing callback; only
+    /// consuming cleanup after that sticky failure may cross this fence.
+    fn refuse_rpc_during_local_native(&self, from: Tid, request: &GlobalRequest) -> bool {
+        if !self.cfg.parallel_owned_files() || matches!(request, GlobalRequest::OwnedFile(_)) {
+            return false;
+        }
+        let thread = DetTid::from_raw(from.as_raw());
+        let failure = {
+            let sched = self.sched.lock().unwrap();
+            if !sched.has_pending_local_native(thread) {
+                return false;
+            }
+            let mut inner = request;
+            while let GlobalRequest::WithCpuTime(_, nested)
+            | GlobalRequest::WithForwardedCount(_, nested) = inner
+            {
+                inner = nested;
+            }
+            if sched.backend_failed()
+                && matches!(
+                    inner,
+                    GlobalRequest::DeregisterThread(..)
+                        | GlobalRequest::DeregisterOwnedTask(..)
+                        | GlobalRequest::RobustListWakes(..)
+                )
+            {
+                return false;
+            }
+            reverie::BackendFailure {
+                pid: reverie::Pid::from_raw(
+                    sched.registered_process(thread).unwrap_or(thread).as_raw(),
+                ),
+                tid: from,
+                phase: "logical-owned-file-rpc-during-native-custody",
+            }
+        };
+        self.report_backend_failure(failure);
+        true
+    }
+
     /// The deterministic numbers of the files whose last name the run removed
     /// while they were numbered and that no later name showed to be reused
     /// (see `InodePool::retire`), in increasing order. Diagnostic, for tests
@@ -3619,6 +3662,9 @@ impl GlobalTool for GlobalState {
     }
 
     async fn receive_rpc(&self, from: Tid, gr: Self::Request) -> Self::Response {
+        if self.refuse_rpc_during_local_native(from, &gr.2) {
+            return std::future::pending().await;
+        }
         // Compute control is deliberately outside ordinary time/CPU publication.
         // The first PMU stop can precede precise alignment. Its raw counter
         // closes physical compute only; normal prehooks account exact progress
@@ -3649,7 +3695,11 @@ impl GlobalTool for GlobalState {
             }
             (local_time, mm, GlobalRequest::OwnedFile(request)) => {
                 let mtime = match &request {
-                    crate::parallel_owned::Request::Complete { binding, .. } => {
+                    crate::parallel_owned::Request::Complete {
+                        binding, result, ..
+                    } if *result > 0 => {
+                        // An empty native write does not modify file timestamps.
+                        // This candidate update still requires registry success below.
                         Some((binding.inode, local_time.checked_as_nanos()))
                     }
                     _ => None,
@@ -3657,9 +3707,11 @@ impl GlobalTool for GlobalState {
                 let mut sched = self.sched.lock().unwrap();
                 let tid = DetTid::from_raw(from.as_raw());
                 let result = if !self.cfg.parallel_owned_files()
-                    || sched.backend_failed()
-                    || !sched.rpc_incarnation_matches(tid, mm)
+                    || self.cfg.recordreplay_modes
+                    || self.cfg.replaying
                 {
+                    Err("logical-owned-file-native-stream-required".to_owned())
+                } else if sched.backend_failed() || !sched.rpc_incarnation_matches(tid, mm) {
                     Err("logical-owned-file-stale-incarnation".to_owned())
                 } else {
                     sched.owned_file_request(tid, mm, request)
@@ -4370,6 +4422,9 @@ impl GlobalState {
         from: Tid,
         gr: <Self as GlobalTool>::Request,
     ) -> <Self as GlobalTool>::Response {
+        if self.refuse_rpc_during_local_native(from, &gr.2) {
+            return std::future::pending().await;
+        }
         if replay_departure::is_report(&gr.2) {
             return self.accept_replay_departure(from, gr);
         }
@@ -9319,8 +9374,10 @@ pub enum SignalScope {
 /// scheduler-issued task identities at startup and consuming deregistration.
 /// 69 boxes the owned-file Begin grant; its encoded fields are unchanged,
 /// but the declared domain-16 payload type changes.
-/// 69 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 69;
+/// 70 binds FileWriteTicket's exact native write length.
+/// 71 binds pre-create ownership checks and Mint's retained table.
+/// 71 is current.
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 71;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -9347,6 +9404,24 @@ impl HeldTable {
     /// `table`, to hold.
     pub(crate) fn new(table: Arc<Mutex<crate::tool_local::FileMetadata>>) -> Self {
         Self(Some(table))
+    }
+
+    pub(crate) fn check_owned_file_creator(
+        &self,
+        owner: crate::parallel_files::LeaseOwner,
+    ) -> Result<(), String> {
+        let table = self
+            .0
+            .as_ref()
+            .ok_or("logical-owned-file-live-table-required")?;
+        let table = table.lock().unwrap();
+        if table.native_exec_files_id() != owner.files
+            || owner.files.creator() != owner.thread
+            || !table.held_only_by(owner.process)
+        {
+            return Err("logical-owned-file-shared-or-stale-files".into());
+        }
+        Ok(())
     }
 }
 
@@ -23306,6 +23381,205 @@ mod tests {
                     futures::poll!(std::pin::pin!(state.wait_for_backend_failure())).is_ready()
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_native_rpc_fence_precedes_accounting_and_wakes_backend_failure() {
+        use crate::scheduler::parallel_runtime::owned_file_test_support;
+
+        for direct in [false, true] {
+            let (config, scheduler, binding) = owned_file_test_support::native();
+            let mut state = GlobalState::initialize(&config, false);
+            state.sched = std::sync::Arc::new(Mutex::new(scheduler));
+            let tid = binding.owner.thread;
+            let raw = Tid::from_raw(tid.as_raw());
+            let before_clock = serde_json::to_value(&*state.global_time.lock().unwrap()).unwrap();
+            let before_cpu = state
+                .sched
+                .lock()
+                .unwrap()
+                .task_stat_facts(tid, Some(tid))
+                .cpu;
+            let mut failure = Box::pin(state.wait_for_backend_failure());
+            assert!(futures::poll!(&mut failure).is_pending());
+            let request = GlobalRequest::ReportAdmittedRestartCode("must-not-be-recorded".into());
+            let mut call = Box::pin(async {
+                if direct {
+                    state
+                        .dispatch_rpc(raw, (DetTime::new(&config), binding.owner.mm, request))
+                        .await
+                } else {
+                    state
+                        .receive_rpc(
+                            raw,
+                            (
+                                DetTime::new(&config),
+                                binding.owner.mm,
+                                GlobalRequest::WithCpuTime(
+                                    Box::new(super::CpuPublication {
+                                        process: tid,
+                                        own: (
+                                            LogicalTime::from_nanos(73),
+                                            LogicalTime::from_nanos(17),
+                                        ),
+                                        total: crate::procfs::task_stat::TaskCpuTimes {
+                                            user: LogicalTime::from_nanos(73),
+                                            system: LogicalTime::from_nanos(17),
+                                            ..Default::default()
+                                        },
+                                    }),
+                                    Box::new(request),
+                                ),
+                            ),
+                        )
+                        .await
+                }
+            });
+            assert!(
+                futures::poll!(&mut call).is_pending(),
+                "unowned RPC must not receive a normal answer"
+            );
+            assert!(
+                futures::poll!(&mut failure).is_ready(),
+                "backend cancellation must be awakened"
+            );
+            assert_eq!(
+                state
+                    .sched
+                    .lock()
+                    .unwrap()
+                    .task_stat_facts(tid, Some(tid))
+                    .cpu,
+                before_cpu,
+                "CPU envelope publication must not run before the native-custody fence"
+            );
+            assert_eq!(
+                serde_json::to_value(&*state.global_time.lock().unwrap()).unwrap(),
+                before_clock
+            );
+            assert!(
+                state.unsupported_syscalls.lock().unwrap().is_empty(),
+                "early dispatch must not mutate its summary"
+            );
+            assert!(state.sched.lock().unwrap().backend_failed());
+            // This same production predicate only opens consuming cleanup
+            // after sticky failure; ordinary RPCs stay fenced afterwards.
+            assert!(
+                !state.refuse_rpc_during_local_native(
+                    raw,
+                    &GlobalRequest::RobustListWakes(Vec::new())
+                )
+            );
+            assert!(
+                state.refuse_rpc_during_local_native(raw, &GlobalRequest::GlobalTimeLowerBound)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_native_failed_cleanup_consumes_identity_without_publishing_time() {
+        let (config, scheduler, binding) =
+            crate::scheduler::parallel_runtime::owned_file_test_support::native();
+        let mut state = GlobalState::initialize(&config, false);
+        state.sched = std::sync::Arc::new(Mutex::new(scheduler));
+        let tid = binding.owner.thread;
+        let mm = binding.owner.mm;
+        let published = DetTime::new(&config);
+        state.global_time.lock().unwrap().update_global_time(
+            tid,
+            published.as_nanos(),
+            published.inherited_nanos(),
+        );
+        let before = serde_json::to_value(&*state.global_time.lock().unwrap()).unwrap();
+        let raw = Tid::from_raw(tid.as_raw());
+        state.report_backend_failure(reverie::BackendFailure {
+            pid: raw,
+            tid: raw,
+            phase: "original native tail failure",
+        });
+        let mut final_time = published.clone();
+        final_time.add_syscall_with_cost(37);
+        let cleanup = ThreadDeregistration {
+            dettid: tid,
+            detpid: tid,
+            mm,
+            thread_start_entered: true,
+            vfork_origin: None,
+            timeslice_stats: Default::default(),
+            slice_ran_past_bound: false,
+            syscall_count: 0,
+            syscall_histogram: Default::default(),
+            chaos_epochs: Vec::new(),
+            killed_by_group_signal: true,
+            passed_descriptors_out: false,
+            wait_status: libc::SIGKILL,
+        };
+        assert_eq!(
+            state
+                .receive_rpc(
+                    raw,
+                    (
+                        final_time,
+                        mm,
+                        GlobalRequest::DeregisterOwnedTask(binding.owner.lifetime, cleanup)
+                    )
+                )
+                .await,
+            (None, GlobalResponse::DeregisterThread(()))
+        );
+        assert_eq!(
+            serde_json::to_value(&*state.global_time.lock().unwrap()).unwrap(),
+            before
+        );
+        let scheduler = state.sched.lock().unwrap();
+        assert!(scheduler.backend_failed());
+        assert!(scheduler.owned_file_task_matches(tid, None));
+        assert!(!scheduler.next_turns.contains_key(&tid));
+    }
+
+    #[tokio::test]
+    async fn fresh_create_rpc_rejects_record_and_replay_configuration() {
+        for replay in [false, true] {
+            let (config, scheduler, proof, table) =
+                crate::scheduler::parallel_runtime::owned_file_test_support::creator();
+            let mut state = GlobalState::initialize(&config, false);
+            state.cfg.recordreplay_modes = !replay;
+            state.cfg.replaying = replay;
+            state.sched = std::sync::Arc::new(Mutex::new(scheduler));
+            let owner = proof.binding().owner;
+            assert_eq!(
+                state
+                    .receive_rpc(
+                        Tid::from_raw(owner.thread.as_raw()),
+                        (
+                            DetTime::new(&config),
+                            owner.mm,
+                            GlobalRequest::OwnedFile(
+                                crate::parallel_owned::Request::PrepareCreate { owner, table }
+                            )
+                        )
+                    )
+                    .await,
+                (
+                    None,
+                    GlobalResponse::OwnedFile(Err(
+                        "logical-owned-file-native-stream-required".into()
+                    ))
+                )
+            );
+            assert!(
+                state
+                    .sched
+                    .lock()
+                    .unwrap()
+                    .parallel_runtime
+                    .as_ref()
+                    .unwrap()
+                    .owned_files
+                    .guard_observer()
+                    .is_ok()
+            );
         }
     }
 

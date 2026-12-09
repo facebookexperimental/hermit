@@ -3,7 +3,7 @@
  * Licensed under the BSD-style license in the root LICENSE file.
  */
 
-//! Frontend of a controller-owned, returning one-byte file write.
+//! Frontend of a controller-owned, returning bounded file write.
 //!
 //! None of these RPCs publishes a global clock or creates a ReservedInput
 //! grant. The backend's retained syscall receipt selects the local path; the
@@ -104,7 +104,8 @@ where
     {
         return Err(anyhow::anyhow!("logical-owned-file-mint-state-mismatch").into());
     }
-    require_done(request(guest, Request::Mint(proof)).await?)?;
+    let table = super::HeldTable::new(std::sync::Arc::clone(&state.file_metadata));
+    require_done(request(guest, Request::Mint { proof, table }).await?)?;
     let state = guest.thread_state_mut();
     if DescriptorBinding::from_thread_state(state, binding.slot.fd)? != binding
         || state
@@ -119,6 +120,39 @@ where
     // Close does not erase this owner: its registry tombstones survive until
     // actual owner exit and the parent's ordered successful join.
     state.parallel_owned_file_owner = Some(binding.owner);
+    Ok(())
+}
+
+/// Check actual creator custody and retained ownership before O_EXCL can
+/// create a file. This is not a grant to bypass Mint's post-open recheck.
+pub(crate) async fn owned_file_prepare_create<G, T>(guest: &mut G) -> Result<(), reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    require_policy(guest)?;
+    let state = guest.thread_state();
+    if state.parallel_local_write.is_some() {
+        return Err(anyhow::anyhow!("logical-owned-file-create-during-native-custody").into());
+    }
+    let owner = crate::parallel_files::LeaseOwner::from_thread_state(state)?;
+    let table = std::sync::Arc::clone(&state.file_metadata);
+    require_done(
+        request(
+            guest,
+            Request::PrepareCreate {
+                owner,
+                table: super::HeldTable::new(std::sync::Arc::clone(&table)),
+            },
+        )
+        .await?,
+    )?;
+    let state = guest.thread_state();
+    if crate::parallel_files::LeaseOwner::from_thread_state(state)? != owner
+        || !std::sync::Arc::ptr_eq(&state.file_metadata, &table)
+    {
+        return Err(anyhow::anyhow!("logical-owned-file-create-owner-changed").into());
+    }
     Ok(())
 }
 
@@ -205,9 +239,10 @@ where
     let Some(binding) = state.parallel_owned_descriptors.get(&fd).copied() else {
         return Ok(false);
     };
-    if original.args[2] != 1 {
-        return Err(anyhow::anyhow!("logical-owned-file-write-length").into());
-    }
+    let length = usize::try_from(original.args[2])
+        .ok()
+        .filter(|length| *length <= crate::parallel_files::MAX_OWNED_WRITE_LENGTH)
+        .ok_or_else(|| anyhow::anyhow!("logical-owned-file-write-length"))?;
     if state.parallel_compute_wave != Some(region)
         || state.parallel_local_write.is_some()
         || seccomp.boundary() == 0
@@ -225,7 +260,7 @@ where
             boundary: seccomp.boundary(),
             actual: endpoint.clock(),
             binding,
-            length: 1,
+            length,
         },
     )
     .await?;
@@ -239,6 +274,7 @@ where
         || grant.boundary != seccomp.boundary()
         || grant.settlement.accounted_counter != endpoint.clock()
         || ticket.binding != binding
+        || ticket.length != length
         || guest.thread_state().parallel_compute_wave != Some(region)
         || DescriptorBinding::from_thread_state(guest.thread_state(), fd)? != binding
     {
@@ -259,7 +295,7 @@ where
     Ok(true)
 }
 
-fn write_matches(original: NativeSyscallRequest, call: Write) -> bool {
+fn write_matches(original: NativeSyscallRequest, length: usize, call: Write) -> bool {
     let (number, args) = call.into_parts();
     original.abi
         == (NativeSyscallAbi::Linux {
@@ -275,7 +311,8 @@ fn write_matches(original: NativeSyscallRequest, call: Write) -> bool {
                 args.arg4 as u64,
                 args.arg5 as u64,
             ]
-        && original.args[2] == 1
+        && length <= crate::parallel_files::MAX_OWNED_WRITE_LENGTH
+        && usize::try_from(original.args[2]).ok() == Some(length)
 }
 
 pub(crate) async fn owned_file_write<G, T>(
@@ -297,7 +334,7 @@ where
         || local.attempted
         || local.completed
         || state.parallel_compute_wave.is_some()
-        || !write_matches(local.request, call)
+        || !write_matches(local.request, local.ticket.length, call)
         || local.ticket.binding != binding
         || state.parallel_owned_descriptors.get(&call.fd()) != Some(&binding)
     {
@@ -339,7 +376,7 @@ where
         )
         .await?,
     )?;
-    if raw_result != 1 {
+    if !ticket.result_is_complete(raw_result) {
         return Err(anyhow::anyhow!("logical-owned-file-native-write-failed: {raw_result}").into());
     }
     let local = guest
@@ -351,7 +388,7 @@ where
         return Err(anyhow::anyhow!("logical-owned-file-completion-mismatch").into());
     }
     local.completed = true;
-    Ok(1)
+    Ok(raw_result)
 }
 
 /// Called at the backend's real post-handler stopped boundary. The capture
@@ -459,26 +496,56 @@ mod tests {
                 args[5] as usize,
             ))
         };
-        assert!(write_matches(original, call(original.args)));
+        assert!(write_matches(original, 1, call(original.args)));
         for index in 0..6 {
             let mut changed = original.args;
             changed[index] += 1;
-            assert!(!write_matches(original, call(changed)), "operand {index}");
+            assert!(
+                !write_matches(original, 1, call(changed)),
+                "operand {index}"
+            );
         }
         let mut changed = original;
         changed.abi = NativeSyscallAbi::Unverified;
-        assert!(!write_matches(changed, call(original.args)));
+        assert!(!write_matches(changed, 1, call(original.args)));
         changed.abi = NativeSyscallAbi::Linux {
             audit_arch: 0x4000_0003,
         };
-        assert!(!write_matches(changed, call(original.args)));
+        assert!(!write_matches(changed, 1, call(original.args)));
         changed = original;
         changed.number |= 0x4000_0000;
-        assert!(!write_matches(changed, call(original.args)));
-        for length in [0, 2, u64::MAX] {
+        assert!(!write_matches(changed, 1, call(original.args)));
+        // Changing the retained ticket count is not an admission expansion.
+        for length in [0, 2, 4096, u64::MAX] {
             changed = original;
             changed.args[2] = length;
-            assert!(!write_matches(changed, call(changed.args)));
+            assert!(!write_matches(changed, 1, call(changed.args)));
         }
+        for length in [0, 1, 2, 4096, crate::parallel_files::MAX_OWNED_WRITE_LENGTH] {
+            changed = original;
+            changed.args[2] = length as u64;
+            assert!(write_matches(changed, length, call(changed.args)));
+            for index in 0..6 {
+                let mut altered = changed.args;
+                altered[index] += 1;
+                assert!(
+                    !write_matches(changed, length, call(altered)),
+                    "count={length} operand={index}"
+                );
+            }
+        }
+        for length in [
+            crate::parallel_files::MAX_OWNED_WRITE_LENGTH + 1,
+            usize::MAX,
+        ] {
+            changed = original;
+            changed.args[2] = length as u64;
+            assert!(!write_matches(changed, length, call(changed.args)));
+        }
+        // Linux, not a pre-read of a null buffer, decides a zero-count write.
+        changed = original;
+        changed.args[1] = 0;
+        changed.args[2] = 0;
+        assert!(write_matches(changed, 0, call(changed.args)));
     }
 }

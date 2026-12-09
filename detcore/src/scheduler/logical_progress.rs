@@ -1377,6 +1377,106 @@ mod tests {
     }
 
     #[test]
+    fn compute_only_round_clamp_is_inert_after_effect_tails_and_skid() {
+        let mut runtime = controller(1);
+        assert!(!runtime.owned_files);
+        let thread = tid(3);
+        let ready = runtime
+            .ready(thread, input(thread, DetTime::zero(), 0, 0), true)
+            .unwrap();
+        runtime.step(LogicalTime::ZERO, &BTreeSet::new()).unwrap();
+        let first = ready.try_read().unwrap().unwrap();
+        let arrived = runtime
+            .arrived(thread, MmId::initial(thread), first.region, 8)
+            .unwrap();
+        assert_eq!(
+            runtime.step(LogicalTime::ZERO, &BTreeSet::new()).unwrap(),
+            Step::Effect(thread)
+        );
+
+        // A real ordinary effect tail crosses two checkpoints before Ready.
+        // Ready must settle them before freezing another round, rather than
+        // relying on settle_round's local-effect clamp to conceal an old cut.
+        let mut expected = arrived.try_read().unwrap().unwrap().settlement.time;
+        expected.add_syscall_with_cost(23);
+        expected.add_rcbs(17);
+        let ready = runtime
+            .ready(thread, input(thread, expected.clone(), 25, 25), false)
+            .unwrap();
+        assert_eq!(runtime.owners[&thread].phase.settled, 2);
+        assert_eq!(runtime.owners[&thread].visible_counter, 25);
+        assert!(runtime.freeze_round().unwrap());
+        let grant = ready.try_read().unwrap().unwrap();
+        assert_eq!(grant.poll_after_rcbs, 5);
+        let settled = grant.settlement.unwrap();
+        advance(&mut expected, 14).unwrap();
+        assert!(settled.time.same_history(&expected));
+        assert_eq!(settled.checkpoint_count, 2);
+        assert_eq!(settled.checkpoint_charge_ns, 14);
+
+        // Physical delivery is late. Only the frozen prefix becomes visible;
+        // neither the actual stop nor a stale pre-effect target may replace it.
+        let progress = runtime
+            .progress(thread, MmId::initial(thread), grant.region, 35)
+            .unwrap();
+        assert!(runtime.round_complete());
+        let target = runtime.round.as_ref().unwrap().targets[&thread];
+        let owner = &runtime.owners[&thread];
+        assert_eq!(
+            (target, owner.actual_counter, owner.visible_counter),
+            (30, 35, 25)
+        );
+        assert!(target.min(owner.actual_counter) >= owner.visible_counter);
+        runtime.settle_round().unwrap();
+        expected.add_rcbs(5);
+        advance(&mut expected, 7).unwrap();
+        let owner = &runtime.owners[&thread];
+        assert_eq!(owner.visible_counter, 30);
+        assert_eq!(owner.actual_counter, 35);
+        assert_eq!(owner.phase.settled, 3);
+        assert!(owner.project(30, 7).unwrap().same_history(&expected));
+
+        // The next syscall arrives before its target. This takes the other
+        // min branch, without any local write or synthetic owner-state edit.
+        assert!(runtime.freeze_round().unwrap());
+        let grant = progress.try_read().unwrap().unwrap();
+        assert_eq!(grant.poll_after_rcbs, 5);
+        let arrived = runtime
+            .arrived(thread, MmId::initial(thread), grant.region, 37)
+            .unwrap();
+        assert!(runtime.round_complete());
+        let target = runtime.round.as_ref().unwrap().targets[&thread];
+        let owner = &runtime.owners[&thread];
+        assert_eq!(
+            (target, owner.actual_counter, owner.visible_counter),
+            (40, 37, 30)
+        );
+        assert!(target.min(owner.actual_counter) >= owner.visible_counter);
+        runtime.settle_round().unwrap();
+        expected.add_rcbs(7);
+        let owner = runtime.owners.get_mut(&thread).unwrap();
+        assert_eq!(owner.visible_counter, 37);
+        assert_eq!(owner.phase.settled, 3);
+        assert!(owner.project(37, 7).unwrap().same_history(&expected));
+        assert_eq!(
+            owner
+                .settle_checkpoints(thread, 36, 7, 0, None)
+                .unwrap_err(),
+            "logical-frontier-visible-prefix-regressed"
+        );
+        assert_eq!(owner.visible_counter, 37);
+        assert_eq!(
+            runtime.step(LogicalTime::ZERO, &BTreeSet::new()).unwrap(),
+            Step::Effect(thread)
+        );
+        let final_settlement = arrived.try_read().unwrap().unwrap().settlement;
+        assert!(final_settlement.time.same_history(&expected));
+        assert_eq!(final_settlement.accounted_counter, 37);
+        assert_eq!(final_settlement.checkpoint_count, 1);
+        assert_eq!(final_settlement.checkpoint_charge_ns, 7);
+    }
+
+    #[test]
     fn shared_or_missing_mapping_evidence_and_stale_reports_refuse() {
         let mut runtime = controller(2);
         let thread = tid(3);

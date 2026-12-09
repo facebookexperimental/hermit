@@ -1730,6 +1730,20 @@ impl<T: RecordOrReplay> Detcore<T> {
             None => None,
         };
 
+        // The profile admitted only candidate startup targets. Reuse the
+        // actual action copy above: never infer it from its guest pointer or
+        // run a second probe. Refuse before warnings, pending-signal settlement
+        // or native disposition changes. Ordinary/off behavior stays below.
+        if self.cfg.parallel_owned_files()
+            && let Some(action) = kernel_action
+        {
+            crate::parallel_profile::validate_startup_sigaction(
+                call.signum(),
+                action.handler,
+                action.flags,
+            )?;
+        }
+
         // SIGTRAP is reported here, at the one point where the guest states its
         // expectation: it falls through to the ordinary path below (its handler
         // really is installed; ptrace just eats the signal).
