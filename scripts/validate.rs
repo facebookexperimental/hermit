@@ -1137,7 +1137,7 @@ struct Args {
     keep_going: bool,
     /// Explicit spelling of the early-exit default: the first confirmed
     /// red eager-cancels everything else. `-k` opts out. Adds no
-    /// dependency edges. See [`apply_fail_fast`].
+    /// dependency edges. See [`FailurePolicy::FailFast`].
     fail_fast: bool,
     allow_cgroup_failure: bool,
     /// Wall budget for the whole validate invocation, across lanes and retries.
@@ -10837,14 +10837,20 @@ struct RawCensusAuthority {
     normal_launches: DagConfig,
 }
 
-/// The same generated graph and admitted pin substitution used by the normal
-/// driver, compiled with this producer. A caller's custom graph cannot define
-/// its own set of trusted non-writers merely by committing that graph.
+/// The same generated graph, execution-policy transformation and admitted pin
+/// substitution used by the normal driver, compiled with this producer, in
+/// the driver's order: the run's resolved [`FailurePolicy`] (as
+/// [`finish_selection_for`] applies it), then the pin binding. A caller's
+/// custom graph cannot define its own set of trusted non-writers merely by
+/// committing that graph, and the policy comes from the driver's own
+/// resolution, never from an observed step environment.
 fn normal_census_launches(
     admission: Option<&validate_admission::AuthenticatedValidationAdmission>,
+    policy: FailurePolicy,
 ) -> Result<DagConfig, String> {
-    let normal = dag_from_json(include_str!("../ci/dag/validate.json"))
+    let mut normal = dag_from_json(include_str!("../ci/dag/validate.json"))
         .map_err(|error| format!("compiled normal DAG is invalid: {error}"))?;
+    policy.apply_to(&mut normal);
     Ok(validate_admission::BoundExecutionPlan::bind(&normal, None, admission)?.cfg)
 }
 
@@ -11177,8 +11183,9 @@ impl RawCensusAuthority {
         result_root: validate_cell_results::HeldInput,
         log_path: &Path,
         admission: Option<&validate_admission::AuthenticatedValidationAdmission>,
+        policy: FailurePolicy,
     ) -> Result<Self, String> {
-        let normal_launches = normal_census_launches(admission)?;
+        let normal_launches = normal_census_launches(admission, policy)?;
         if std::env::var("DAGRUN_NO_LOGS").as_deref() == Ok("1") {
             return Err("raw census requires scheduler evidence logs".into());
         }
@@ -16058,29 +16065,7 @@ fn frozen_run_withheld_lines(withheld: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Early-exit graph shape, applied to the selected graph before it is
-/// sealed as the committed scheduler input. This is the DEFAULT shape;
-/// only a keep-going run skips it.
-///
-/// The committed DAG isolates every step in its own `fail_fast_family`, so
-/// one red node cancels nothing but itself and a run still pays for the
-/// whole matrix (4742: a 7 s static-check red known at t+309 s, then 542 s
-/// of unrelated nodes). Collapsed, every family shares the scheduler's
-/// global eager-exit scope (`None`): the first confirmed failure stops
-/// launches and cancels in-flight peers.
-///
-/// Nothing else changes. No dependency edge is added, removed, or
-/// reordered: the owner forbids artificial sequential dependencies, so
-/// preferring cheap checks early is a scheduler priority hint among ready
-/// steps, never a barrier other nodes wait behind. A green fail-fast run
-/// therefore measures exactly what the ordinary run measures.
-fn apply_fail_fast(plan: &mut Plan) {
-    for cfg in std::iter::once(&mut plan.cfg).chain(plan.second.iter_mut()) {
-        collapse_fail_fast_families(cfg);
-    }
-}
-
-/// The one-graph half of [`apply_fail_fast`], shared with the self-test
+/// The one-graph half of [`FailurePolicy::FailFast`], shared with the self-test
 /// brackets that reconstruct the expected selection from the committed
 /// DAG: the expectation must be shaped by the same default step, so the
 /// byte comparison still catches every other selection change.
@@ -16090,19 +16075,76 @@ fn collapse_fail_fast_families(cfg: &mut DagConfig) {
     }
 }
 
-/// Record the run-everything opt-in on every step: the counted nextest
-/// wrapper reads `HERMIT_NEXTEST_FAIL_FAST=0` and keeps its batch running
-/// past the first failing test, and the e2e test-harness reads
-/// `HERMIT_E2E_FAIL_FAST=0` and keeps dispatching cells past the first
-/// failed one. Harmless on steps that never read them, and inserted
-/// before the selection is sealed so the committed bytes carry them.
-fn apply_keep_going_nextest_env(plan: &mut Plan) {
-    for cfg in std::iter::once(&mut plan.cfg).chain(plan.second.iter_mut()) {
-        for step in &mut cfg.steps {
-            step.env
-                .insert("HERMIT_NEXTEST_FAIL_FAST".to_string(), "0".to_string());
-            step.env
-                .insert("HERMIT_E2E_FAIL_FAST".to_string(), "0".to_string());
+/// The one-graph half of [`FailurePolicy::KeepGoing`]: record the
+/// run-everything opt-in on every step. The counted nextest wrapper reads
+/// `HERMIT_NEXTEST_FAIL_FAST=0` and keeps its batch running past the first
+/// failing test, and the e2e test-harness reads `HERMIT_E2E_FAIL_FAST=0` and
+/// keeps dispatching cells past the first failed one. Harmless on steps that
+/// never read them, and inserted before the selection is sealed so the
+/// committed bytes carry them; the raw census's expected normal graph
+/// ([`normal_census_launches`]) gets the same entries.
+fn mark_keep_going_steps(cfg: &mut DagConfig) {
+    for step in &mut cfg.steps {
+        step.env
+            .insert("HERMIT_NEXTEST_FAIL_FAST".to_string(), "0".to_string());
+        step.env
+            .insert("HERMIT_E2E_FAIL_FAST".to_string(), "0".to_string());
+    }
+}
+
+/// How this invocation treats a failure: `-k`/`--keep-going` or a profile
+/// that forces keep-going (the envelope measurement) keeps going, everything
+/// else exits early. One resolver ([`FailurePolicy::resolve`]) decides it;
+/// [`finish_selection_for`] and `run` both call it with the same `args` and
+/// `plan`. One transformation ([`FailurePolicy::apply_to`]) applies it: to
+/// the selection the run executes, and to the compiled normal graph the raw
+/// census compares that selection with ([`normal_census_launches`]), so the
+/// census compares like with like instead of refusing a supported
+/// keep-going run (dh-5prxch: `pre.submodules changes the source-defined
+/// normal launch shape`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailurePolicy {
+    /// The DEFAULT early-exit graph shape, applied to the selected graph
+    /// before it is sealed as the committed scheduler input; only a
+    /// keep-going run skips it.
+    ///
+    /// The committed DAG isolates every step in its own `fail_fast_family`,
+    /// so one red node cancels nothing but itself and a run still pays for
+    /// the whole matrix (4742: a 7 s static-check red known at t+309 s, then
+    /// 542 s of unrelated nodes). Collapsed, every family shares the
+    /// scheduler's global eager-exit scope (`None`): the first confirmed
+    /// failure stops launches and cancels in-flight peers.
+    ///
+    /// Nothing else changes. No dependency edge is added, removed, or
+    /// reordered: the owner forbids artificial sequential dependencies, so
+    /// preferring cheap checks early is a scheduler priority hint among ready
+    /// steps, never a barrier other nodes wait behind. A green fail-fast run
+    /// therefore measures exactly what the ordinary run measures.
+    FailFast,
+    /// Run everything: every step carries the keep-going markers
+    /// ([`mark_keep_going_steps`]).
+    KeepGoing,
+}
+
+impl FailurePolicy {
+    fn resolve(args: &Args, plan: &Plan) -> Self {
+        if args.keep_going || plan.force_keep_going {
+            FailurePolicy::KeepGoing
+        } else {
+            FailurePolicy::FailFast
+        }
+    }
+
+    fn apply_to(self, cfg: &mut DagConfig) {
+        match self {
+            FailurePolicy::FailFast => collapse_fail_fast_families(cfg),
+            FailurePolicy::KeepGoing => mark_keep_going_steps(cfg),
+        }
+    }
+
+    fn apply_to_plan(self, plan: &mut Plan) {
+        for cfg in std::iter::once(&mut plan.cfg).chain(plan.second.iter_mut()) {
+            self.apply_to(cfg);
         }
     }
 }
@@ -16127,11 +16169,7 @@ fn finish_selection_for(
     if args.frozen_run {
         withhold_frozen_run_nodes(&mut plan)?;
     }
-    if args.keep_going || plan.force_keep_going {
-        apply_keep_going_nextest_env(&mut plan);
-    } else {
-        apply_fail_fast(&mut plan);
-    }
+    FailurePolicy::resolve(args, &plan).apply_to_plan(&mut plan);
     Ok(finish_committed_selection(plan, source_path, source_bytes))
 }
 
@@ -35537,8 +35575,10 @@ fn run(
         }
     };
     eprintln!("validate: per-cell results: {}", e2e_result_root.display());
-    let mut raw_census = fresh_result_root
-        .and_then(|held| RawCensusAuthority::prepare(held, &log_path, admitted_context.as_ref()));
+    let failure_policy = FailurePolicy::resolve(&args, &plan);
+    let mut raw_census = fresh_result_root.and_then(|held| {
+        RawCensusAuthority::prepare(held, &log_path, admitted_context.as_ref(), failure_policy)
+    });
 
     let prepared_evidence = match cumulative_selection {
         Some(selected) => {
@@ -35737,7 +35777,7 @@ fn run(
     let verbosity = args.verbosity;
     // The envelope profile is a MEASUREMENT: an eager exit on the first probe
     // failure would truncate the very vector it exists to produce.
-    let keep_going = args.keep_going || plan.force_keep_going;
+    let keep_going = failure_policy == FailurePolicy::KeepGoing;
 
     let mut outcomes: Vec<StepOutcome> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
@@ -38129,7 +38169,7 @@ mod committed_selection_preservation_tests {
         let mut hosted =
             dagrun::select_steps_by_labels(&committed, &["hosted-portable".into()]).unwrap();
         // build_plan applies the default early-exit shape before sealing
-        // (apply_fail_fast). Shape the committed expectation the same way
+        // (FailurePolicy::FailFast). Shape the committed expectation the same way
         // so the per-step byte comparison still proves the exact nodes
         // changed nothing else; the collapse itself is pinned below.
         collapse_fail_fast_families(&mut hosted);
@@ -41362,7 +41402,7 @@ mod scorecard_cutover_tests {
         let (committed, _, _) = load_committed_validation_dag(&source).unwrap();
         let mut complete = dagrun::select_steps_by_labels(&committed, &["full".into()]).unwrap();
         // build_plan applies the default early-exit shape before sealing
-        // (apply_fail_fast). Shape the committed expectation the same way
+        // (FailurePolicy::FailFast). Shape the committed expectation the same way
         // so the byte comparison still proves full scope changed nothing
         // else; the collapse itself is pinned on the plan below.
         collapse_fail_fast_families(&mut complete);
@@ -42087,7 +42127,7 @@ mod scorecard_cutover_tests {
             assert!(!plan.suite_complete, "{argv:?}");
             if argv.get(2) == Some(&all_tags.as_str()) {
                 // build_plan applies the default early-exit shape before
-                // sealing (apply_fail_fast, itself under direct test in
+                // sealing (FailurePolicy::FailFast, itself under direct test in
                 // fail_fast_tests). Shape the committed expectation the
                 // same way so the byte comparison still proves the
                 // explicit selection changed nothing else, and keep the
@@ -42606,7 +42646,8 @@ raise SystemExit(0 if result.wasSuccessful() else 1)
             std::env::remove_var("DAGRUN_LOG_DIR");
             let log_path = root.join("scheduler.log");
             std::fs::write(&log_path, "selected package fixture\n").unwrap();
-            let mut authority = RawCensusAuthority::prepare(held, &log_path, None);
+            let mut authority =
+                RawCensusAuthority::prepare(held, &log_path, None, FailurePolicy::FailFast);
             let custom_error =
                 verify_census_launches(&plan.cfg, &authority.as_ref().unwrap().normal_launches)
                     .unwrap_err();
@@ -42863,7 +42904,9 @@ mod raw_census_publication_tests {
             assert!(should_capture_cumulative_evidence(&plan, false, false));
             assert!(!should_capture_cumulative_evidence(&plan, true, false));
             assert!(!should_capture_cumulative_evidence(&plan, false, true));
-            verify_census_launches(&plan.cfg, &normal_census_launches(None).unwrap()).unwrap();
+            let policy = FailurePolicy::resolve(&args, &plan);
+            verify_census_launches(&plan.cfg, &normal_census_launches(None, policy).unwrap())
+                .unwrap();
             let selected = validate_evidence::SelectedEvidence::capture(&root, &plan).unwrap();
             drop(selected);
             let mut changed = plan;
@@ -42880,7 +42923,7 @@ mod raw_census_publication_tests {
 
     #[test]
     fn normal_selected_package_routes_refuse_unknown_launch_shapes() {
-        let normal = normal_census_launches(None).unwrap();
+        let normal = normal_census_launches(None, FailurePolicy::FailFast).unwrap();
         for (label, tag) in [
             ("quick", "quick.detcore_unit"),
             ("full", "test.regular_crates"),
@@ -42929,6 +42972,154 @@ mod raw_census_publication_tests {
                 );
             }
         }
+    }
+
+    /// dh-5prxch: the real FULL and SUPER selections, sealed by
+    /// [`finish_selection_for`] in the default early exit and under `-k`, pass
+    /// the raw census, because the census compiles its expected normal graph
+    /// through the same resolved [`FailurePolicy`]. The literal
+    /// `pre.submodules` environment pins what each policy means, independently
+    /// of the helper under test. Before this fix the `-k` case refused at its
+    /// first step, `pre.submodules changes the source-defined normal launch
+    /// shape`, the refusal of FULL run 151 and SUPER run 155.
+    #[test]
+    fn full_and_super_selections_pass_the_census_in_either_failure_policy() {
+        let root = test_source_root();
+        let keep_going_env: BTreeMap<String, String> = [
+            ("HERMIT_E2E_FAIL_FAST".to_string(), "0".to_string()),
+            ("HERMIT_NEXTEST_FAIL_FAST".to_string(), "0".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let mut checked = 0;
+        for level in ["full", "super"] {
+            for keep_going in [false, true] {
+                let mut argv = vec![level.to_string(), "--no-label-pr".to_string()];
+                if keep_going {
+                    argv.push("-k".to_string());
+                }
+                let args = parse_argv(&argv).unwrap();
+                let plan = build_plan(&root, &args, &root.join("ignored")).unwrap();
+                let case = format!("{level} keep_going={keep_going}");
+                let policy = FailurePolicy::resolve(&args, &plan);
+                assert_eq!(policy == FailurePolicy::KeepGoing, keep_going, "{case}");
+                let submodules = plan
+                    .cfg
+                    .steps
+                    .iter()
+                    .find(|step| step.tag() == "pre.submodules")
+                    .unwrap_or_else(|| panic!("{case}: pre.submodules is selected"));
+                let expected_env = if keep_going {
+                    keep_going_env.clone()
+                } else {
+                    BTreeMap::new()
+                };
+                assert_eq!(submodules.env, expected_env, "{case}");
+                let normal = normal_census_launches(None, policy).unwrap();
+                assert_eq!(verify_census_launches(&plan.cfg, &normal), Ok(()), "{case}");
+                // The policy is part of the comparison: the other policy's
+                // graph still refuses this selection at its first step.
+                let other = match policy {
+                    FailurePolicy::FailFast => FailurePolicy::KeepGoing,
+                    FailurePolicy::KeepGoing => FailurePolicy::FailFast,
+                };
+                let first = plan.cfg.steps[0].tag();
+                assert_eq!(
+                    verify_census_launches(
+                        &plan.cfg,
+                        &normal_census_launches(None, other).unwrap()
+                    ),
+                    Err(format!(
+                        "{first} changes the source-defined normal launch shape"
+                    )),
+                    "{case}"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 4);
+    }
+
+    /// dh-5prxch: a keep-going FULL selection whose `pre.submodules` differs
+    /// from the source-defined keep-going shape in any one of these ways is
+    /// still refused, by name: each required marker changed or deleted, an
+    /// unrelated entry added, its command altered; and the keep-going
+    /// markers added to a fail-fast selection's `pre.submodules` alone.
+    #[test]
+    fn keep_going_census_refuses_every_other_pre_submodules_shape() {
+        let root = test_source_root();
+        let refusal =
+            Err("pre.submodules changes the source-defined normal launch shape".to_string());
+        let select = |keep_going: bool| {
+            let mut argv = vec!["full".to_string(), "--no-label-pr".to_string()];
+            if keep_going {
+                argv.push("-k".to_string());
+            }
+            build_plan(&root, &parse_argv(&argv).unwrap(), &root.join("ignored")).unwrap()
+        };
+        let keep_going = select(true);
+        let normal = normal_census_launches(None, FailurePolicy::KeepGoing).unwrap();
+        assert_eq!(verify_census_launches(&keep_going.cfg, &normal), Ok(()));
+        let index = keep_going
+            .cfg
+            .steps
+            .iter()
+            .position(|step| step.tag() == "pre.submodules")
+            .unwrap();
+        let mutations = [
+            "nextest-value",
+            "e2e-value",
+            "nextest-deleted",
+            "e2e-deleted",
+            "unrelated-added",
+            "command",
+        ];
+        for mutation in mutations {
+            let mut changed = keep_going.cfg.clone();
+            let step = &mut changed.steps[index];
+            match mutation {
+                "nextest-value" => {
+                    step.env
+                        .insert("HERMIT_NEXTEST_FAIL_FAST".into(), "1".into());
+                }
+                "e2e-value" => {
+                    step.env.insert("HERMIT_E2E_FAIL_FAST".into(), "1".into());
+                }
+                "nextest-deleted" => {
+                    step.env.remove("HERMIT_NEXTEST_FAIL_FAST");
+                }
+                "e2e-deleted" => {
+                    step.env.remove("HERMIT_E2E_FAIL_FAST");
+                }
+                "unrelated-added" => {
+                    step.env.insert("UNRELATED_CENSUS_PROBE".into(), "1".into());
+                }
+                "command" => step.cmd.push_str(" && true"),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                verify_census_launches(&changed, &normal),
+                refusal,
+                "{mutation}"
+            );
+        }
+        let fail_fast = select(false);
+        let normal = normal_census_launches(None, FailurePolicy::FailFast).unwrap();
+        assert_eq!(verify_census_launches(&fail_fast.cfg, &normal), Ok(()));
+        let mut marked = fail_fast.cfg.clone();
+        let step = marked
+            .steps
+            .iter_mut()
+            .find(|step| step.tag() == "pre.submodules")
+            .unwrap();
+        step.env
+            .insert("HERMIT_NEXTEST_FAIL_FAST".into(), "0".into());
+        step.env.insert("HERMIT_E2E_FAIL_FAST".into(), "0".into());
+        assert_eq!(
+            verify_census_launches(&marked, &normal),
+            refusal,
+            "markers on fail-fast"
+        );
     }
 
     #[test]
@@ -43797,7 +43988,7 @@ mod fail_fast_tests {
         };
         let before = deps_of(&plan.cfg);
         let before_second = plan.second.as_ref().map(|cfg| deps_of(cfg));
-        apply_fail_fast(&mut plan);
+        FailurePolicy::FailFast.apply_to_plan(&mut plan);
         assert!(
             plan.cfg
                 .steps
