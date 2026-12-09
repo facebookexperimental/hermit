@@ -19184,7 +19184,14 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// ([`outside_may_feed`]) and, as the kernel now reads it, is a complete
     /// producer, records the signal its owner gets
     /// (`HostTimedSignalScope::OutsideFed`): SIGIO or the `F_SETSIG` signal for
-    /// an owner with `O_ASYNC`, and SIGURG for an owner of a socket. A copy of
+    /// an owner with `O_ASYNC`, and SIGURG for an owner of a socket. A realtime
+    /// `F_SETSIG` signal comes with SIGIO: when the kernel cannot queue it (the
+    /// target is at its `RLIMIT_SIGPENDING`, so `__send_signal_locked` refuses
+    /// a realtime signal with `-EAGAIN`, kernel/signal.c), `send_sigio_to_task`
+    /// falls back to a plain SIGIO (fs/fcntl.c, at v6.12), and that SIGIO is
+    /// just as host-timed. A standard `F_SETSIG` signal is always queued (its
+    /// positive `POLL_*` code overrides the limit), so it has no fallback. A
+    /// copy of
     /// one the kernel later sends a guest came when outside data arrived, at a
     /// moment host timing decided, and ends the run by name
     /// (`Detcore::host_timed_signal_refusal`); a producer that never fires
@@ -19232,6 +19239,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 libc::SIGIO
             };
             signals |= kernel_sigset_bit(signal);
+            // A realtime signal the kernel cannot queue falls back to SIGIO.
+            if signal >= crate::host_timed_producers::KERNEL_SIGRTMIN {
+                signals |= kernel_sigset_bit(libc::SIGIO);
+            }
         }
         if state.socket {
             signals |= kernel_sigset_bit(libc::SIGURG);

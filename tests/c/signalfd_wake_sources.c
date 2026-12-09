@@ -39,6 +39,16 @@
  *               or the caller), so its input sends SIGIO with no F_SETOWN.
  *               Main prints "tty-async: armed" and waits as sigio-ext-wait
  *               does; a failed F_SETFL prints "tty-async: setfl failed: E".
+ *   sigio-rt-fallback  As sigio-ext-wait, with F_SETSIG choosing realtime
+ *               signal 40. Run under a soft RLIMIT_SIGPENDING of 0
+ *               (ulimit -S -i 0), the kernel cannot queue it and sends a
+ *               plain SIGIO instead (send_sigio_to_task's fallback). The
+ *               guest cannot lower the limit itself under Hermit, which
+ *               keeps resource limits virtual. Handlers print
+ *               "sigio-rt-fallback: SIGIO" or "sigio-rt-fallback: signal 40"
+ *               and exit 0; whoever runs it writes to fd 0 after the "armed"
+ *               line. With neither, main prints "sigio-rt-fallback: no
+ *               signal" and exits 1.
  *   ip-setown   Main sets itself as the owner of a new TCP socket, then
  *               O_ASYNC on it, and prints both results: no data ever arrives,
  *               so no signal does.
@@ -124,6 +134,14 @@ static void on_sigio(int signal) {
     _exit(2);
   }
   _exit(0);
+}
+
+static void on_fallback_signal(int signal) {
+  static const char sigio[] = "sigio-rt-fallback: SIGIO\n";
+  static const char rt[] = "sigio-rt-fallback: signal 40\n";
+  int failed = signal == SIGIO ? write(1, sigio, sizeof(sigio) - 1) < 0
+                               : write(1, rt, sizeof(rt) - 1) < 0;
+  _exit(failed ? 2 : 0);
 }
 
 static void on_tty_sigio(int signal) {
@@ -223,6 +241,21 @@ int main(int argc, char **argv) {
       getppid();
     }
     printf("tty-async: no SIGIO\n");
+    return 1;
+  } else if (!strcmp(mode, "sigio-rt-fallback")) {
+    signal(SIGIO, on_fallback_signal);
+    signal(40, on_fallback_signal);
+    if (fcntl(0, F_SETOWN, getpid()) != 0 || fcntl(0, F_SETSIG, 40) != 0 ||
+        fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_ASYNC) != 0) {
+      printf("sigio-rt-fallback: arming failed: %s\n", strerrorname_np(errno));
+      return 1;
+    }
+    printf("sigio-rt-fallback: armed\n");
+    fflush(stdout);
+    for (int i = 0; i < 2000000; i++) {
+      getppid();
+    }
+    printf("sigio-rt-fallback: no signal\n");
     return 1;
   } else if (!strcmp(mode, "ip-setown")) {
     int socket_fd = socket(AF_INET, SOCK_STREAM, 0);

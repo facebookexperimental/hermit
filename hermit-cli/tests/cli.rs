@@ -25865,24 +25865,33 @@ fn run_kvm_awk_mincore_probe_terminates() {
         "/usr/bin/awk",
         "BEGIN { print 42 }",
     ];
-    let mut command = Command::new("timeout");
-    command
-        .args(["--kill-after", "2s", "20s"])
-        .arg(env!("CARGO_BIN_EXE_hermit"));
-    append_hermit_args(&mut command, &args);
-    let output = hermit_test::hermit_output(&format!("{command:?}"), &mut command);
-
-    assert_ne!(
-        output.status.code(),
-        Some(124),
-        "KVM awk mincore probe hung"
+    // A CPU-time budget is the hang check: a run that loops burns CPU and
+    // meets it, and the wall backstop is there only for a hang that burns
+    // none. The command takes 2.5-3.3 CPU-s and, at host load 136, up to
+    // 15.4 s of wall time (66 runs on three binaries), and failed the 20 s
+    // wall bound this test had at heavier load; 1.5 CPU-s and 1.6 s on a
+    // loaded devbig449 at 8014c187. The budget is about 1.5 times the worst
+    // CPU, and the backstop 8 times the worst wall.
+    let mut command = hermit_command(&args);
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let evidence = directory.path().join("awk-mincore");
+    let status = kvm_cancellation::bounded_command_with_budgets(
+        &mut command,
+        &evidence,
+        Duration::from_secs(5),
+        Duration::from_secs(120),
+        "KVM awk mincore probe CPU budget",
     );
-    assert_success(&output, &args);
-    assert_eq!(stdout(&output), "42\n");
+    let out = fs::read_to_string(evidence.join("stdout")).unwrap_or_default();
+    let err = fs::read_to_string(evidence.join("stderr")).unwrap_or_default();
     assert!(
-        stderr(&output).contains(":: Success: deterministic. Determinism verified."),
-        "KVM determinism confirmation missing:\n{}",
-        stderr(&output),
+        status.success(),
+        "{args:?}: {status:?}\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    assert_eq!(out, "42\n", "stderr:\n{err}");
+    assert!(
+        err.contains(":: Success: deterministic. Determinism verified."),
+        "KVM determinism confirmation missing:\n{err}"
     );
 }
 
@@ -33700,6 +33709,9 @@ echo "exit=$?"
 /// signal). The call is refused by name instead. In a mount namespace of
 /// the guest's own, as crun makes one, the same sequence is followed (route
 /// 5 of [`hermits_covers_are_locked_for_the_guest_as_in_a_rootless_container`]).
+/// A second task keeps its working directory inside the old root, as there,
+/// waiting in a read of python's output; it once spun polling for a file
+/// beside python's start-up, which took about 176 CPU-s under the scheduler.
 #[test]
 fn a_pivot_root_from_the_launch_root_is_refused_by_name_not_an_internal_failure() {
     let _guard = hermit_run_guard();
@@ -33717,16 +33729,13 @@ fn a_pivot_root_from_the_launch_root_is_refused_by_name_not_an_internal_failure(
             "-c",
             r#"
             d=$1; mkdir "$d/nr" && mount -t tmpfs none "$d/nr" && cd "$d/nr" || exit 1
-            sh -c 'cd /usr; while [ ! -e /flag ]; do :; done; echo after' &
             python3 -c '
 import ctypes
 libc = ctypes.CDLL(None, use_errno=True)
 p = libc.syscall(155, b".", b".")
 print("pivot", 0 if p == 0 else ctypes.get_errno(), flush=True)
 print("detach", libc.umount2(b".", 2), flush=True)
-open("/flag", "w").close()
-'
-            wait
+' | sh -c 'cd /usr; while read -r line; do echo "$line"; done; echo after'
             "#,
             "guest",
         ])
@@ -34182,19 +34191,19 @@ r = libc.umount2(sys.argv[1].encode(), 0)
 print(0 if r == 0 else ctypes.get_errno(), "revealed" if os.path.exists(sys.argv[1] + "/x/hidden") else "covered")
 ' "$d")"
 # crun: pivot_root(".", ".") and a lazy detach of the old root, in a copy,
-# while a process keeps its working directory inside the old root.
+# while a process keeps its working directory inside the old root. It waits
+# for the detach in a read of python's output: a loop polling for a file
+# there spun beside python's start-up and cost more CPU than the whole test
+# may use.
 echo "r5-pivot-detach $(unshare -m sh -c '
     d=$1; mount -t tmpfs none "$d/nr" || exit 1
-    sh -c "cd /usr; while [ ! -e /flag ]; do :; done; if [ -e ../${d#/}/x/hidden ]; then echo revealed; else echo covered; fi" &
     cd "$d/nr" && python3 -c "
 import ctypes
 libc = ctypes.CDLL(None, use_errno=True)
 p = libc.syscall(155, b\".\", b\".\")
 q = libc.umount2(b\".\", 2)
-print(\"pivot=%d detach=%d\" % (p, q), end=\" \", flush=True)
-open(\"/flag\", \"w\").close()
-"
-    wait' sh "$d")"
+print(\"pivot=%d detach=%d\" % (p, q), flush=True)
+" | sh -c "cd /usr; read -r line; if [ -e ../${d#/}/x/hidden ]; then echo \"\$line revealed\"; else echo \"\$line covered\"; fi"' sh "$d")"
 # The end of a namespace whose only task kept a descriptor on its root.
 echo "r6-teardown $(unshare -m sh -c 'exec 3< /; exec nsenter -t "$2" -m sh -c "if [ -e /proc/self/fd/3$1/x/hidden ]; then echo revealed; else echo covered; fi"' sh "$d" "$outer")"
 "#;
@@ -35748,22 +35757,38 @@ fn run_kvm_a_restarted_poll_keeps_its_deadline_under_network_recording() {
     listener
         .set_nonblocking(true)
         .expect("make the loopback listener nonblocking");
-    let peer = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => return Some(stream),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    if std::time::Instant::now() > deadline {
-                        return None;
+    // The peer accepts until the recording has run, not for a wall-clock
+    // window: under host load the recording's connect came after the 60 s
+    // window this peer once had, and the guest saw ECONNREFUSED. The Hermit
+    // runs keep their own CPU budget (`restarted_poll_under_network_recording`).
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let peer = {
+        let done = std::sync::Arc::clone(&done);
+        std::thread::spawn(move || {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => return Some(stream),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if done.load(std::sync::atomic::Ordering::Acquire) {
+                            return None;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    Err(_) => return None,
                 }
-                Err(_) => return None,
             }
+        })
+    };
+    // Stops the peer once the recording returns, also when it panics.
+    struct StopPeer(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for StopPeer {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
         }
-    });
+    }
+    let stop = StopPeer(std::sync::Arc::clone(&done));
     restarted_poll_under_network_recording(&["--backend=kvm"], "igntchannel", Some(&port));
+    drop(stop);
     let accepted = peer.join().expect("the loopback peer panicked");
     assert!(accepted.is_some(), "the recording never connected");
 }
@@ -35814,12 +35839,35 @@ fn restarted_poll_under_network_recording(backend: &[&str], mode: &str, port: Op
         args.extend(port);
         let mut command = hermit_command(&args);
         command.env("HERMIT_DATA_DIR", &data);
-        let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
-        assert_success(&output, &args);
+        // A CPU-time budget is the hang check, with a wall backstop only for
+        // a hang that burns no CPU: each leg is one short guest run. Both
+        // legs together took 1.4 CPU-s (ptrace) and 4.0 CPU-s (KVM), 1.6 s
+        // and 4.2 s of wall time, on a loaded devbig449 at 8014c187.
+        let evidence = directory.path().join(format!(
+            "{mode}-{}",
+            if networking.len() == 1 {
+                "record"
+            } else {
+                "replay"
+            }
+        ));
+        let status = kvm_cancellation::bounded_command_with_budgets(
+            &mut command,
+            &evidence,
+            Duration::from_secs(6),
+            Duration::from_secs(120),
+            "network-recording restart CPU budget",
+        );
+        let out = fs::read_to_string(evidence.join("stdout")).unwrap_or_default();
+        let err = fs::read_to_string(evidence.join("stderr")).unwrap_or_default();
+        assert!(
+            status.success(),
+            "hermit {args:?}: {status:?}\nstdout:\n{out}\nstderr:\n{err}"
+        );
         assert_eq!(
-            stdout(&output),
+            out,
             format!("mode={mode} eintr=0 n=0 within_timeout=1\n"),
-            "{args:?}"
+            "{args:?}\nstderr:\n{err}"
         );
     }
     let verdict: serde_json::Value =
@@ -68846,6 +68894,82 @@ fn a_sigio_delivered_from_outside_the_guest_ends_the_run_by_name() {
             && log.contains("si_code 128")
             && log.contains("determinism lost"),
         "the run did not end by name for the outside SIGIO:\n{log}"
+    );
+}
+
+/// A realtime `F_SETSIG` signal that the kernel cannot queue falls back to a
+/// plain SIGIO: `send_sigio_to_task` sends SIGIO when the queued signal fails
+/// (fs/fcntl.c, at v6.12), and `__send_signal_locked` fails a realtime signal
+/// with `-EAGAIN` past the target's `RLIMIT_SIGPENDING` (kernel/signal.c).
+/// Under a soft `RLIMIT_SIGPENDING` of 0, inherited from the launcher (Hermit
+/// keeps a guest's own limit changes virtual), an outside write to a pipe
+/// whose owner chose signal 40 sends that SIGIO. Natively the guest's handler
+/// takes it; under Hermit the run ends there by name, with the policy-refusal
+/// status, and no SIGIO reaches the guest unnamed. Before, Detcore recorded
+/// only signal 40 for the producer, and the fallback SIGIO reached the guest's
+/// handler (delta-2 review seat cx).
+#[test]
+fn a_realtime_fasync_signals_sigio_fallback_from_outside_ends_the_run_by_name() {
+    use std::io::BufRead as _;
+    use std::io::Read as _;
+    use std::io::Write as _;
+    let guest = signalfd_wake_sources_guest();
+    let drive = |command: Command| -> (Option<i32>, String, String) {
+        let mut command = under_ulimit(&command, "-S -i 0");
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to start the sigio-rt-fallback run");
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut stderr = child.stderr.take().unwrap();
+        let errors = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+        let mut first = String::new();
+        let _ = stdout.read_line(&mut first);
+        let mut stdin = child.stdin.take().unwrap();
+        if first.contains("armed") {
+            stdin.write_all(b"x").expect("write to the guest's stdin");
+            stdin.flush().expect("flush the guest's stdin");
+        }
+        let mut rest = String::new();
+        let _ = stdout.read_to_string(&mut rest);
+        drop(stdin);
+        let status = child.wait().expect("wait for the sigio-rt-fallback run");
+        (status.code(), first + &rest, errors.join().unwrap())
+    };
+    let mut native = Command::new(guest);
+    native.arg("sigio-rt-fallback");
+    let (code, out, _) = drive(native);
+    assert_eq!(code, Some(0), "native: {out}");
+    assert_eq!(
+        out, "sigio-rt-fallback: armed\nsigio-rt-fallback: SIGIO\n",
+        "native: the kernel did not fall back to SIGIO"
+    );
+    let (code, out, log) = drive(hermit_command(&[
+        "run",
+        "--strict",
+        "--timeout",
+        "120",
+        "--",
+        guest.to_str().unwrap(),
+        "sigio-rt-fallback",
+    ]));
+    assert_eq!(
+        code,
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "stdout:\n{out}\nstderr:\n{log}"
+    );
+    assert_eq!(out, "sigio-rt-fallback: armed\n", "stderr:\n{log}");
+    assert!(
+        log.contains("HERMIT_HOST_TIMED_SIGNAL_REFUSED signum=29 (SIGIO) dtid=")
+            && log.contains("si_code 128")
+            && log.contains("determinism lost"),
+        "the run did not end by name for the fallback SIGIO:\n{log}"
     );
 }
 
