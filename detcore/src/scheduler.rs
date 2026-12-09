@@ -3854,7 +3854,11 @@ impl ThreadTree {
     /// names the processes whose wait record outlived them: an automatically
     /// reaped child, an orphan the namespace's init reaped
     /// (`Scheduler::process_exists`).
-    fn process_group_exists(&self, group: DetPid, gone: &dyn Fn(DetPid) -> bool) -> bool {
+    pub(crate) fn process_group_exists(
+        &self,
+        group: DetPid,
+        gone: &dyn Fn(DetPid) -> bool,
+    ) -> bool {
         self.process_wait
             .iter()
             .any(|(pid, metadata)| metadata.process_group == group && !gone(*pid))
@@ -15944,6 +15948,13 @@ impl Scheduler {
             cpu,
             exit_code,
         }
+    }
+
+    /// Whether process group `group` exists in Detcore's model: whether any
+    /// process Linux still has belongs to it (`ThreadTree::process_group_exists`).
+    pub fn process_group_exists(&self, group: DetPid) -> bool {
+        self.thread_tree
+            .process_group_exists(group, &|pid| !self.process_exists(pid))
     }
 
     /// Linux's answer to `setsid()` by `process` (`ThreadTree::setsid_decision`),

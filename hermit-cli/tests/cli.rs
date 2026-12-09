@@ -76816,6 +76816,56 @@ fn a_nested_namespace_init_exiting_beside_a_live_process_ends_its_namespace_as_o
 }
 
 // AUTONOMOUS-BOT-IMPLEMENTED
+// TODO-HUMAN-REVIEW(nested-containers-group-sigkill): a SIGKILL to a process
+// group the backend cannot resolve, refused by name.
+/// tests/c/pid_namespace_nested.c `pgid_sigkill` on KVM: the init puts a
+/// child in a group of its own (Detcore's model answers the setpgid, as KVM
+/// keeps no process groups), and the outer process sends that group SIGKILL.
+/// KVM's provider resolves the group from its own records, which keep no
+/// group a guest made: it answered ESRCH, the child lived on, and the init's
+/// wait for it never ended, so the run hit its wall deadline (124). Detcore
+/// now refuses the send by name, since its model holds the group: the run
+/// ends at once with the policy-refusal status (122). Ending each member by
+/// name lifts it (stage X1 slice G).
+#[test]
+fn run_kvm_a_sigkill_to_a_process_group_kvm_cannot_resolve_is_refused_by_name() {
+    if kvm_unavailable("run_kvm_a_sigkill_to_a_process_group_kvm_cannot_resolve_is_refused_by_name")
+    {
+        eprintln!("skipping the KVM group SIGKILL refusal: /dev/kvm is unavailable");
+        return;
+    }
+    let guest = pid_namespace_nested_guest().to_str().unwrap().to_owned();
+    let _guard = hermit_run_guard();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (status, log) = run_with_deadline(
+        hermit_command(&[
+            "--backend=kvm",
+            "run",
+            "--strict",
+            "--base-env=minimal",
+            "--epoch=2026-01-01T00:00:00Z",
+            "--",
+            guest.as_str(),
+            "pgid_sigkill",
+        ]),
+        directory.path(),
+        Duration::from_secs(180),
+        false,
+    );
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(HERMIT_POLICY_REFUSAL_EXIT),
+        "the group SIGKILL must end the run on a refusal, not a deadline (None)\nstderr:\n{log}"
+    );
+    assert!(
+        log.contains("HERMIT_POLICY_REFUSAL class=policy-refusal")
+            && log.contains("kill: unsupported: a SIGKILL to process group ")
+            && log.contains("the backend could not resolve (ESRCH)"),
+        "the refusal must name the group SIGKILL\nstderr:\n{log}"
+    );
+}
+
+// AUTONOMOUS-BOT-IMPLEMENTED
 // TODO-HUMAN-REVIEW(nested-containers-setsid): a nested caller's setsid and
 // setpgid from the model where the backend keeps no process groups.
 /// `setsid` and `setpgid` in a nested PID namespace (tests/c/pid_namespace_nested.c

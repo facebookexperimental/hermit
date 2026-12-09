@@ -661,6 +661,11 @@ mod tests {
         // (`ThreadTree::nsfs_related`; KVM-B, on 46cfe01d). A build at 91 and
         // this one refuse each other.
         (92, "8d9f042cc6a31770", "5281b09240644c36"),
+        // 93: ProcessGroupExists and its response, whether Detcore's model
+        // holds a process group, which a SIGKILL to a group the backend could
+        // not resolve asks before it is refused by name (KVM-B, on 0d72c785).
+        // A build at 92 and this one refuse each other.
+        (93, "5ce1ad91630d43f5", "5281b09240644c36"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
