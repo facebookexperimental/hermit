@@ -5315,10 +5315,13 @@ fn set_cpu_limit(command: &mut Command, soft: libc::rlim_t, hard: libc::rlim_t) 
 /// guest's physical limit to unlimited (the value Detcore reports) as the
 /// guest starts, so it burns to the end and exits 0; Hermit logs the old and
 /// the new value at INFO, and logs the unchanged value on a launch with no
-/// limit. ptrace leaves the physical limit alone, as before: the kernel ends
-/// the guest with SIGXCPU as natively, and Hermit logs nothing about it. A
-/// finite hard limit, which Hermit cannot raise from its container, refuses
-/// an in-guest run by name before launch; ptrace runs it.
+/// limit. ptrace leaves the physical limit alone, a declared input of the
+/// run, and the kernel's SIGXCPU at it, to the guest or to hermit, came at a
+/// moment host CPU time decided: it ends the run by name with the
+/// policy-refusal status (milestone seat A, item D1, 362ef991), where Linux
+/// ends the program with SIGXCPU. A finite hard limit, which Hermit cannot
+/// raise from its container, refuses an in-guest run by name before launch;
+/// ptrace runs it.
 #[test]
 fn liteinst_in_guest_launch_raises_a_soft_cpu_limit_and_refuses_a_hard_one() {
     let _guard = hermit_run_guard();
@@ -5353,10 +5356,16 @@ fn liteinst_in_guest_launch_raises_a_soft_cpu_limit_and_refuses_a_hard_one() {
             assert_eq!(stdout, "burned\n", "{backend} soft: {stderr}");
         } else {
             assert_eq!(
-                output.status.signal(),
-                Some(libc::SIGXCPU),
+                output.status.code(),
+                Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
                 "{backend} soft: status={:?}\n{stderr}",
                 output.status
+            );
+            assert!(
+                stderr.lines().any(|line| line
+                    .starts_with("HERMIT_HOST_TIMED_SIGNAL_REFUSED signum=24 (SIGXCPU)")
+                    && line.contains("determinism lost")),
+                "{backend} soft: the run did not end by name for the SIGXCPU:\n{stderr}"
             );
             assert_eq!(stdout, "", "{backend} soft: {stderr}");
         }
@@ -5390,7 +5399,16 @@ fn liteinst_in_guest_launch_raises_a_soft_cpu_limit_and_refuses_a_hard_one() {
                 "{backend} hard: status={:?}\n{stderr}",
                 output.status
             );
-            assert!(!stderr.contains("RLIMIT_CPU"), "{backend} hard: {stderr}");
+            // ptrace runs it under the limit it inherited, which Detcore
+            // declares as an input of the run (362ef991), with no in-guest
+            // launch line.
+            assert!(
+                stderr.contains(
+                    "the guest starts under the CPU-time limits RLIMIT_CPU soft 3600 s hard \
+                     3600 s (a declared input)"
+                ) && !stderr.contains("HERMIT_IN_GUEST_RLIMIT_CPU"),
+                "{backend} hard: {stderr}"
+            );
             continue;
         }
         assert_eq!(
