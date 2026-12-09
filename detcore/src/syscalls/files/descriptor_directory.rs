@@ -3367,6 +3367,12 @@ impl<T: RecordOrReplay> Detcore<T> {
             b"fd" => binding.kind == TaskDirectoryKind::Process || binding.tid == reader,
             b"task" => binding.kind == TaskDirectoryKind::Process,
             b"smaps_rollup" if !rollup_readable => false,
+            // Linux lists `oom_score`, but Detcore refuses its every read by
+            // name (`oom_score_adj::render`: Linux computes it from the
+            // host's memory), so a listing that named it would advertise a
+            // file whose read refuses (dh-62azc,
+            // https://github.com/rrnewton/hermit/issues/5063).
+            b"oom_score" => false,
             name => {
                 let path = proc
                     .join(within.strip_prefix("/").unwrap_or(&within))

@@ -1638,6 +1638,13 @@ fn ioaction_for_fd_status(fd: i32, virt: bool, phys: bool, flags_forbid_waiting:
 /// the receiver's record knows, so a blocking read through it can return EAGAIN
 /// where Linux would wait.
 ///
+/// A signalfd `Detcore::handle_signalfd4` made physically nonblocking is one
+/// too: its blocking read waits in Detcore's turns, each attempt a
+/// nonblocking read, under record and replay as in a run, where every
+/// attempt is a recorded call that replay answers in order. On the blocking
+/// external path it would return the physically nonblocking description's
+/// EAGAIN, or run outside the schedule.
+///
 /// Syscalls whose fd is not directly extractable (e.g. poll/ppoll, which carry a
 /// pointer to an fd array) return false and keep their existing handling.
 pub fn syscall_targets_internal_fd<G: Guest<Detcore<T>>, T: RecordOrReplay>(
@@ -1663,7 +1670,9 @@ pub fn syscall_targets_internal_fd<G: Guest<Detcore<T>>, T: RecordOrReplay>(
                 {
                     return false;
                 }
-                matches!(detfd.ty(), FdType::Pipe | FdType::Tty) || detfd.is_internal_socket()
+                matches!(detfd.ty(), FdType::Pipe | FdType::Tty)
+                    || detfd.is_internal_socket()
+                    || (detfd.ty() == FdType::Signalfd && detfd.physically_nonblocking())
             })
             .unwrap_or(false),
         None => false,

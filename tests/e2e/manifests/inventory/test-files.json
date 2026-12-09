@@ -1975,6 +1975,12 @@
       "why": "tests/c/pid_probe.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/pidfd_getfd_other_process.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/pidfd_getfd_other_process.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration test pidfd_getfd_of_another_process_duplicates_its_descriptor_as_on_linux compiles this guest, which duplicates a child's open file with pidfd_getfd, checks close-on-exec, the file's identity and the shared offset, then asks for a number the child does not hold (EBADF) and for the child's descriptor after the child is reaped (ESRCH); the test requires Linux's output natively and the same output at L2 on ptrace."
+    },
+    {
       "disposition": "manifest-test",
       "path": "tests/c/pidfd_open_self.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
@@ -3341,6 +3347,12 @@
       "path": "tests/c/signalfd_create.c",
       "runner": "target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false)",
       "why": "tests/c/signalfd_create.c is owned by target/debug/test-harness via tests/e2e/manifests/c-programs.yaml (explicit mode selection; ci=false): Direct C guest is centrally discoverable with ptrace verification enabled for explicit runs; it remains outside blocking CI until its standalone build and output contract are calibrated"
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/signalfd_received_flags.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/signalfd_received_flags.c is owned by hermit-cli/tests/cli.rs: the Rust CLI integration test a_received_signalfd_keeps_its_senders_status_flags compiles this guest, which sends a blocking signalfd over SCM_RIGHTS (a socketpair, or a connection to a listening path socket), reads the received end's status flags as the sender sets and clears O_NONBLOCK, and reads a queued SIGUSR1 through it; the test requires Linux's output natively, the same output at L2 on ptrace over the socketpair, and a named refusal over the unpaired connection."
     },
     {
       "disposition": "manifest-test",

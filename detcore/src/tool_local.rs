@@ -2259,6 +2259,10 @@ impl FileMetadata {
         {
             // Its reads renumber rename cookies (`crate::syscalls::inotify`).
             FdType::Inotify
+        } else if raw_stat.st_mode & libc::S_IFMT == 0 && link == Some(crate::fd::SIGNALFD_LINK) {
+            // Its reads go through the child-exit ledger, and a blocking one
+            // waits in Detcore's turns (`Detcore::read_signalfd`).
+            FdType::Signalfd
         } else if file_type.contains(stat::SFlag::S_IFIFO) {
             FdType::Pipe
         } else if file_type.contains(stat::SFlag::S_IFSOCK) {
@@ -2288,7 +2292,7 @@ impl FileMetadata {
             let stream = crate::fd::RandomDeviceStream::discovered(owner, fd);
             self.with_detfd(fd, |detfd| detfd.set_random_device(stream))?;
         }
-        if ty == FdType::Pipe && physically_nonblocking {
+        if matches!(ty, FdType::Pipe | FdType::Signalfd) && physically_nonblocking {
             self.with_detfd(fd, |detfd| detfd.set_physically_nonblocking())?;
         }
         Ok(())
