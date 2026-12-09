@@ -16692,7 +16692,8 @@ impl RunOpts {
             && self.application_backend.is_none()
             && matches!(backend, Backend::Ptrace);
         // Detcore's notice for a guest lookup that loops to ELOOP under an
-        // autofs mount the container made unbindable: same conditions as
+        // autofs mount the container cut from the host's propagation (made
+        // shared, a slave of the container's under the lock): same conditions as
         // the abstract-bind notice (Detcore in Hermit's own process, where
         // its stderr is Hermit's), on the default container path whose
         // mounts the notice explains.
@@ -18590,8 +18591,9 @@ impl RunOpts {
     /// mounts already made; holding the descriptors for the whole run
     /// also keeps the host mounts busy, so the daemon cannot expire them
     /// (and detach the guest's copies) mid-run. Keys beyond this set are
-    /// not pre-triggered: under the container's unbindable autofs mounts
-    /// their lookups reach the daemon, mount only host-side, and loop to
+    /// not pre-triggered: under the container's autofs mounts, cut from the
+    /// host's propagation, their lookups reach the daemon, mount only
+    /// host-side, and loop to
     /// `ELOOP` in the guest (Detcore explains that once, see
     /// `DetConfig::notice_autofs_eloop`). A hold that fails (a home that
     /// does not exist, say) holds nothing and never fails the launch: the
@@ -23210,7 +23212,7 @@ pub(super) fn complete_container_config(
             config.container_mount_table = Some(table);
             // No autofs_roots: the guest runs in this process's own
             // namespace, where autofs lookups are native and there is
-            // no unbindable-loop outcome to explain.
+            // no autofs-loop outcome to explain.
         }
     }
     Ok(config)

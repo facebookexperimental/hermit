@@ -33776,10 +33776,9 @@ fn a_host_detach_after_the_last_mount_call_is_counted_at_exit() {
 /// churn.
 #[test]
 fn a_host_detach_below_a_copy_of_hermits_cover_in_a_chrooted_rbind_is_applied() {
-    // The guest binds the fixture's directory recursively (a bind of `/`
-    // meets the host's autofs mounts, unbindable and locked, which Linux
-    // refuses to copy: EPERM, `copy_tree`), then chroots into the copy and
-    // waits there on the fixture's fifos.
+    // The guest binds the fixture's directory recursively (enough for the
+    // case; a bind of `/` is a_guest_recursive_bind_of_root_answers_as_linux),
+    // then chroots into the copy and waits there on the fixture's fifos.
     let (fixture, guest_out, err, summary) = host_detach_while_guest_waits(
         r#"mkdir -p /tmp/r && mount --rbind "$1" /tmp/r && exec /usr/bin/python3 -c '
 import os
