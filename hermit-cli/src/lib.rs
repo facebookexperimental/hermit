@@ -4165,30 +4165,47 @@ pub fn backend_delivers_preemption_timer(backend: Backend) -> bool {
 /// Why in-guest LiteInst `backend` refuses a maximum timeslice while its
 /// capability row claims no preemption timer
 /// ([`backend_delivers_preemption_timer`]): Detcore then arms no timer at
-/// all, so the maximum would not bound a thread that makes no syscall. Each
-/// route names what its runtime lacks: the trap route's paused guest clock
-/// delivers the imprecise `set_timer` on x86-64 (a timeslice keeps the
-/// signal-delivery gate, which excludes that clock, off:
-/// [`in_guest_signal_delivery_gate`]), and only `set_timer_precise` returns
-/// `ENOSYS`; with patched sites the runtime keeps no paused clock and
-/// returns `ENOSYS` for both. Shared by `hermit run`'s option check and
-/// `refuse_in_guest_liteinst_run`.
+/// all, so the maximum would not bound a thread that makes no syscall.
+///
+/// Both runtimes answer `set_timer_precise`, the timer Detcore arms for a
+/// slice end, with `ENOSYS`. Each route's clause then says what its runtime
+/// does with the imprecise `set_timer`, in words that hold for every runtime
+/// build and guest environment:
+///
+/// - `in-guest-trap` delivers it only through the paused guest clock (a
+///   timeslice keeps the signal-delivery gate, which excludes that clock,
+///   off: [`in_guest_signal_delivery_gate`]). Only an x86-64 runtime built
+///   without Reverie's `fixed-syscall-gates` feature can keep that clock, and
+///   the native-exec runtime, which runs only on this route, is built with it
+///   (through `exec-private-init`).
+/// - `liteinst` keeps no paused clock while syscall sites are patched, and
+///   then answers `set_timer` with `ENOSYS` too. Its clause is stated for
+///   patched sites only, because `liteinst` leaves
+///   `REVERIE_LITEINST_SITE_PATCHING` to the guest environment
+///   ([`forced_site_patching_value`]).
+///
+/// docs/running-in-containers.md quotes the clause both refusals share.
+/// Shared by `hermit run`'s option check and `refuse_in_guest_liteinst_run`,
+/// which ask only for an in-guest LiteInst backend
+/// ([`Backend::is_in_guest_liteinst`]); any other backend panics.
 pub fn in_guest_max_timeslice_refusal(backend: Backend) -> &'static str {
     match backend {
         Backend::InGuestTrap => {
-            "its runtime delivers only the imprecise set_timer (on x86-64) and answers \
-             set_timer_precise, the timer Detcore arms for a slice end, with ENOSYS; its \
+            "its runtime answers set_timer_precise, the timer Detcore arms for a slice end, with \
+             ENOSYS, and delivers the imprecise set_timer only through its paused guest clock, \
+             which needs x86-64 and a runtime built without the fixed-syscall-gates feature; its \
              capability row therefore claims no preemption timer, so Detcore arms none, and a \
              thread that makes no syscall would run past the maximum timeslice until its next \
              one; pass --max-timeslice=disabled"
         }
-        _ => {
-            "its runtime keeps no paused guest clock under patched syscall sites and answers \
-             both set_timer and set_timer_precise with ENOSYS; its capability row therefore \
-             claims no preemption timer, so Detcore arms none, and a thread that makes no \
-             syscall would run past the maximum timeslice until its next one; pass \
-             --max-timeslice=disabled"
+        Backend::Liteinst => {
+            "its runtime answers set_timer_precise, the timer Detcore arms for a slice end, with \
+             ENOSYS, and while syscall sites are patched it keeps no paused guest clock, so it \
+             answers set_timer with ENOSYS too; its capability row therefore claims no \
+             preemption timer, so Detcore arms none, and a thread that makes no syscall would \
+             run past the maximum timeslice until its next one; pass --max-timeslice=disabled"
         }
+        Backend::Ptrace | Backend::Kvm => unreachable!("{backend:?} is not in-guest LiteInst"),
     }
 }
 
@@ -9245,6 +9262,108 @@ mod tests {
                 super::backend_capabilities(Backend::InGuestTrap),
                 <reverie_liteinst::LiteinstBackend as reverie::Backend>::capabilities()
             );
+        }
+    }
+
+    /// The words of both in-guest routes' maximum-timeslice refusals that
+    /// docs/running-in-containers.md quotes.
+    const TIMESLICE_REFUSAL_EXCERPT: &str = "claims no preemption timer, so Detcore arms none";
+
+    /// Each in-guest route's maximum-timeslice refusal states the cause both
+    /// share, `set_timer_precise` answered with `ENOSYS`, then what its own
+    /// runtime does with the imprecise `set_timer`. The trap route delivers
+    /// it through the paused guest clock wherever a runtime can keep one, so
+    /// after the shared cause its refusal never mentions `ENOSYS`: whatever
+    /// the wording, it cannot say that `set_timer` is answered with `ENOSYS`.
+    /// LiteInst's says so for patched sites only. Both rows claim no
+    /// preemption timer, which is when the refusal is given. Both refusals
+    /// carry `TIMESLICE_REFUSAL_EXCERPT`, which the docs quote (pinned to the
+    /// file by `the_containers_guide_quotes_the_in_guest_timeslice_refusals`),
+    /// and end with the way out that `hermit_has_liteinst` in tests/cli.rs
+    /// looks for.
+    #[test]
+    fn each_in_guest_route_names_its_own_timer_gap_in_the_timeslice_refusal() {
+        let shared = "its runtime answers set_timer_precise, the timer Detcore arms for a slice \
+                      end, with ENOSYS, and ";
+        for backend in [Backend::InGuestTrap, Backend::Liteinst] {
+            let refusal = in_guest_max_timeslice_refusal(backend);
+            assert!(!backend_delivers_preemption_timer(backend), "{backend:?}");
+            assert!(refusal.starts_with(shared), "{refusal}");
+            assert!(refusal.contains(TIMESLICE_REFUSAL_EXCERPT), "{refusal}");
+            assert!(
+                refusal.ends_with("; pass --max-timeslice=disabled"),
+                "{refusal}"
+            );
+        }
+        let trap = in_guest_max_timeslice_refusal(Backend::InGuestTrap);
+        assert!(
+            trap.contains(
+                "delivers the imprecise set_timer only through its paused guest clock, which \
+                 needs x86-64 and a runtime built without the fixed-syscall-gates feature"
+            ),
+            "{trap}"
+        );
+        // Its own clause, after the shared cause, names no ENOSYS at all.
+        assert!(!trap[shared.len()..].contains("ENOSYS"), "{trap}");
+        let liteinst = in_guest_max_timeslice_refusal(Backend::Liteinst);
+        assert!(
+            liteinst.contains(
+                "while syscall sites are patched it keeps no paused guest clock, so it answers \
+                 set_timer with ENOSYS too"
+            ),
+            "{liteinst}"
+        );
+    }
+
+    /// The "Recognize failures" row of docs/running-in-containers.md for this
+    /// refusal quotes what the refusals print: `TIMESLICE_REFUSAL_EXCERPT`,
+    /// which both routes' refusals carry (checked above), and, for an
+    /// explicit `--max-timeslice`, the admission refusal's words, checked
+    /// here for both routes (`preemption_admission`). It also names both
+    /// backends and the way out. The file is read when the test runs, from
+    /// the tree that `CARGO_MANIFEST_DIR` names under Cargo, as bisect.rs
+    /// reads its schedule fixture, so no build target has to declare it. The
+    /// fbcode build ignores it, as it does that test: there
+    /// `CARGO_MANIFEST_DIR` names the unit tests' fixtures (hermit-cli/BUCK,
+    /// `LIBHERMIT_TEST_RUN_ENV`), which hold no docs.
+    #[allow(
+        unexpected_cfgs,
+        reason = "`fbcode_build` is supplied by the internal Buck build"
+    )]
+    #[cfg_attr(
+        fbcode_build,
+        ignore = "fbsource-disabled: docs/ is not among the fixtures CARGO_MANIFEST_DIR names"
+    )]
+    #[test]
+    fn the_containers_guide_quotes_the_in_guest_timeslice_refusals() {
+        use clap::Parser;
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
+        let guide = Path::new(&manifest_dir).join("../docs/running-in-containers.md");
+        let text = fs::read_to_string(&guide)
+            .unwrap_or_else(|error| panic!("{}: {error}", guide.display()));
+        let quoted_excerpt = format!("`{TIMESLICE_REFUSAL_EXCERPT}`");
+        let rows: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains(&quoted_excerpt))
+            .collect();
+        assert_eq!(rows.len(), 1, "{}: {rows:?}", guide.display());
+        let row = rows[0];
+        assert!(row.starts_with(&format!("| {quoted_excerpt}, ")), "{row}");
+        assert!(row.contains("`--max-timeslice=disabled`"), "{row}");
+        let explicit = "cannot deliver Detcore preemption timer events";
+        assert!(row.contains(&format!("`{explicit}`")), "{row}");
+        let config = DetConfig::parse_from(["hermit", "--max-timeslice=1000"]);
+        for backend in [Backend::InGuestTrap, Backend::Liteinst] {
+            assert!(row.contains(&format!("`{}`", backend.as_str())), "{row}");
+            let refusal = crate::preemption_admission::refuse_unsupported_preemption(
+                &config,
+                backend,
+                true,
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(refusal.contains(explicit), "{refusal}");
         }
     }
 
