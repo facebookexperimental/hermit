@@ -24448,6 +24448,63 @@ impl Scheduler {
                 message,
             });
         }
+        // Each call begun where the record starts none, in a note of its own
+        // placed where the replay was then, so that a tool can tell one inside
+        // a replayed prefix from one past it.
+        if let Some(replayer) = self.replayer.as_ref() {
+            for start in replayer.unrecorded_starts() {
+                let message = format!(
+                    "DESYNC thread {} began a call the record does not start, at event #{}, \
+                     record event #{}",
+                    start.thread, start.at.event, start.at.record_event
+                );
+                desync_descrip
+                    .get_or_insert_with(String::new)
+                    .push_str(&format!("{message}\n"));
+                desync_notes.push(detcore_model::summary::DesyncNote {
+                    kind: detcore_model::summary::DesyncKind::UnrecordedBackgroundStart,
+                    thread: Some(start.thread),
+                    record_event: Some(start.at.record_event),
+                    checkpoints: Vec::new(),
+                    background_starts: Vec::new(),
+                    reported_at: Some(start.at),
+                    message,
+                });
+            }
+        }
+        // What the desync count holds, by source: the schedule events that
+        // differed, the recorded background starts the replay passed, and the
+        // unrecorded calls. Every count is raised at one of those sites, so a
+        // count its sources do not add up to cannot be attributed: then there
+        // are no sources, and a DESYNC line says so with both sums.
+        let desync_sources =
+            self.replayer.as_ref().and_then(|replayer| {
+                let sources = detcore_model::summary::DesyncSources {
+                    schedule_events: replayer.schedule_event_desyncs(),
+                    passed_background_starts: replayer.passed_start_desyncs(),
+                    unrecorded_background_starts: replayer.unrecorded_starts().len() as u64,
+                };
+                // Summed with checked additions, as the analyzer sums them: a sum
+                // past `u64::MAX` is not the count, so it gives no sources and the
+                // DESYNC line below, never a wrap or a panic.
+                let attributed = sources
+                    .schedule_events
+                    .checked_add(sources.passed_background_starts)
+                    .and_then(|sum| sum.checked_add(sources.unrecorded_background_starts));
+                if attributed != Some(total_desyncs) {
+                    desync_descrip.get_or_insert_with(String::new).push_str(&format!(
+                    "DESYNC the desync count {total_desyncs} is not the sum of its sources ({} \
+                     schedule events, {} passed recorded background starts, {} unrecorded \
+                     background starts)\n",
+                    sources.schedule_events,
+                    sources.passed_background_starts,
+                    sources.unrecorded_background_starts,
+                ));
+                    None
+                } else {
+                    (total_desyncs > 0).then_some(sources)
+                }
+            });
         // Legacy EOF policy does not make an unconsumed suffix fatal. Name
         // incomplete callback metadata separately; do not invent guest events.
         // A stopped run's replay is unfinished by definition.
@@ -24630,6 +24687,7 @@ impl Scheduler {
                 // schedevent_desynced_at_context_switch: total_desyncs.at_context_switch,
                 desync_descrip,
                 desync_notes,
+                desync_sources,
                 reprio_descrip,
                 threads_descrip,
                 num_processes,
@@ -33548,6 +33606,154 @@ mod test {
         );
         assert!(!text.contains("call 10 "), "{text}");
         assert_eq!(summary.desync_notes[0].background_starts.len(), 12);
+    }
+
+    /// A schedule replay's summary says what its desync count holds: the
+    /// schedule events that differed, the recorded background starts the
+    /// replay passed, and the calls it began where the record starts none. It
+    /// places each unrecorded start where the replay was when the call began,
+    /// in a note of its own, so that `hermit analyze` can tell a departure
+    /// inside a prefix from one past it.
+    #[test]
+    fn the_summary_counts_and_places_an_unrecorded_background_start() {
+        let (a, b) = (DetTid::from_raw(3), DetTid::from_raw(5));
+        let events = [
+            SchedEvent::branches(a, 10).with_time(LogicalTime::from_nanos(100)),
+            SchedEvent::branches(a, 20).with_time(LogicalTime::from_nanos(200)),
+            SchedEvent::branches(a, 30).with_time(LogicalTime::from_nanos(300)),
+        ];
+        let mut scheduler = Scheduler::new(&Config::default());
+        let mut replayer = crate::scheduler::replayer::Replayer::new(events.clone());
+        // Summary accounting is studied leniently.
+        replayer.die_on_desync = false;
+        scheduler.replayer = Some(replayer);
+        let replayer = scheduler.replayer.as_mut().unwrap();
+        replayer.observe_event(&events[0]);
+        // Thread 5 begins a call where the record starts none, after the
+        // record's first event.
+        assert!(!replayer.note_unrecorded_background_start(b));
+        // Then thread 5 runs where the record has thread 3: a schedule event
+        // that differs.
+        replayer
+            .observe_event(&SchedEvent::branches(b, 20).with_time(LogicalTime::from_nanos(200)));
+        let summary = scheduler.generate_partial_run_summary(None).unwrap();
+        assert_eq!(summary.schedevent_desynced, 2);
+        let json = serde_json::to_value(&summary).unwrap();
+        assert_eq!(
+            json["desync_sources"],
+            serde_json::json!({
+                "schedule_events": 1,
+                "passed_background_starts": 0,
+                "unrecorded_background_starts": 1,
+            }),
+            "the summary does not say what its desync count holds: {json}"
+        );
+        let unrecorded: Vec<_> = json["desync_notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|note| note["kind"] == "unrecorded_background_start")
+            .collect();
+        assert_eq!(unrecorded.len(), 1, "{json}");
+        let note = unrecorded[0];
+        assert_eq!(note["thread"], 5, "{json}");
+        assert_eq!(note["record_event"], 1, "{json}");
+        assert_eq!(
+            note["reported_at"],
+            serde_json::json!({"event": 1, "record_event": 1}),
+            "{json}"
+        );
+    }
+
+    /// A desync count that its sources do not add up to cannot be attributed:
+    /// the summary then gives no sources, and says so in a DESYNC line naming
+    /// both sums, so that `hermit analyze` refuses by name rather than trust a
+    /// part of the count.
+    #[test]
+    fn the_summary_gives_no_sources_for_a_count_they_do_not_add_up_to() {
+        let a = DetTid::from_raw(3);
+        let events = [SchedEvent::branches(a, 10).with_time(LogicalTime::from_nanos(100))];
+        let mut scheduler = Scheduler::new(&Config::default());
+        let mut replayer = crate::scheduler::replayer::Replayer::new(events);
+        // A count raised outside the sites that attribute it.
+        replayer.desync_counts.entry(a).or_default().hard += 1;
+        scheduler.replayer = Some(replayer);
+        let summary = scheduler.generate_partial_run_summary(None).unwrap();
+        assert_eq!(summary.schedevent_desynced, 1);
+        let json = serde_json::to_value(&summary).unwrap();
+        let text = summary.desync_descrip.unwrap_or_default();
+        assert!(
+            text.contains(
+                "DESYNC the desync count 1 is not the sum of its sources (0 schedule events, 0 \
+                 passed recorded background starts, 0 unrecorded background starts)"
+            ),
+            "no DESYNC line for a count its sources do not add up to: {text}"
+        );
+        assert!(json["desync_sources"].is_null(), "{json}");
+    }
+
+    /// A recorded background start the replay passes without taking it is
+    /// counted in the summary's sources as a passed start.
+    #[test]
+    fn the_summary_counts_a_passed_background_start_in_its_sources() {
+        let (a, b) = (DetTid::from_raw(3), DetTid::from_raw(5));
+        let events = [
+            SchedEvent::branches(a, 10).with_time(LogicalTime::from_nanos(100)),
+            SchedEvent::branches(a, 20).with_time(LogicalTime::from_nanos(200)),
+            SchedEvent::branches(a, 30).with_time(LogicalTime::from_nanos(300)),
+        ];
+        let start = crate::preemptions::BackgroundStart {
+            after: 1,
+            thread: b,
+            call: 2,
+        };
+        let mut scheduler = Scheduler::new(&Config::default());
+        let mut replayer = crate::scheduler::replayer::Replayer::new(events.clone())
+            .with_background_starts(&[start], true);
+        // Summary accounting is studied leniently.
+        replayer.die_on_desync = false;
+        scheduler.replayer = Some(replayer);
+        let replayer = scheduler.replayer.as_mut().unwrap();
+        // The start falls due after the first event and is passed at the second.
+        replayer.observe_event(&events[0]);
+        replayer.observe_event(&events[1]);
+        let summary = scheduler.generate_partial_run_summary(None).unwrap();
+        assert_eq!(summary.schedevent_desynced, 1);
+        let json = serde_json::to_value(&summary).unwrap();
+        assert_eq!(
+            json["desync_sources"],
+            serde_json::json!({
+                "schedule_events": 0,
+                "passed_background_starts": 1,
+                "unrecorded_background_starts": 0,
+            }),
+            "the summary does not count the passed start in its sources: {json}"
+        );
+    }
+
+    /// A schedule replay that counts no departure writes a summary without
+    /// `desync_sources`, so a clean replay's summary is the same as before the
+    /// sources existed.
+    #[test]
+    fn a_clean_replay_writes_no_desync_sources() {
+        let a = DetTid::from_raw(3);
+        let events = [
+            SchedEvent::branches(a, 10).with_time(LogicalTime::from_nanos(100)),
+            SchedEvent::branches(a, 20).with_time(LogicalTime::from_nanos(200)),
+            SchedEvent::branches(a, 30).with_time(LogicalTime::from_nanos(300)),
+        ];
+        let mut scheduler = Scheduler::new(&Config::default());
+        scheduler.replayer = Some(crate::scheduler::replayer::Replayer::new(events.clone()));
+        let replayer = scheduler.replayer.as_mut().unwrap();
+        replayer.observe_event(&events[0]);
+        replayer.observe_event(&events[1]);
+        let summary = scheduler.generate_partial_run_summary(None).unwrap();
+        assert_eq!(summary.schedevent_desynced, 0);
+        let json = serde_json::to_value(&summary).unwrap();
+        assert!(
+            json.get("desync_sources").is_none(),
+            "a clean replay's summary carries desync_sources: {json}"
+        );
     }
 
     /// A schedule replay whose record notes background starts begins a

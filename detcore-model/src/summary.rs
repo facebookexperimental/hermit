@@ -498,6 +498,15 @@ pub struct RunSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub desync_notes: Vec<DesyncNote>,
 
+    /// **Trace replay:** what `schedevent_desynced` holds, by source, so that
+    /// a tool can tell which of the counted departures `desync_notes` places.
+    /// Present when a schedule replay counted departures and their sources add
+    /// up to the count. None when it counted none, without a schedule replay,
+    /// when the sources do not add up (`desync_descrip` then says so), and in
+    /// summaries written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desync_sources: Option<DesyncSources>,
+
     /// How many binder calls ran as external input: a call that waits for
     /// another process runs as a blocking external call, so when it finishes
     /// is this host's. Absent when there were none. Shown in the full report,
@@ -701,6 +710,9 @@ pub enum DesyncKind {
     /// (made otherwise than the recording, or not made), never reached, or
     /// still unconfirmed when it ended.
     GlobalTimeJumps,
+    /// A call the replay began where the record starts none, while the
+    /// schedule lasted (one note per call, where the replay was then).
+    UnrecordedBackgroundStart,
     /// A kind this build does not know, written by a later Hermit.
     #[serde(other)]
     Other,
@@ -793,6 +805,24 @@ pub struct DesyncNote {
     pub reported_at: Option<ReplayPosition>,
     /// The line `desync_descrip` carries for it.
     pub message: String,
+}
+
+/// What a schedule replay's `schedevent_desynced` holds, by the source that
+/// raised it, so that each counted departure can be matched with the note
+/// that places it (`RunSummary::desync_sources`).
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DesyncSources {
+    /// Replayed schedule events that differed from the record, soft or hard.
+    /// The earliest one is placed by the `schedule_event` note, and every
+    /// later one lies at or after it in the record.
+    pub schedule_events: u64,
+    /// Recorded background starts the replay passed without taking them, or
+    /// a fast-forward skipped: the entries of the
+    /// `untaken_background_starts` note that have `passed_at`.
+    pub passed_background_starts: u64,
+    /// Calls the replay began where the record starts none: one
+    /// `unrecorded_background_start` note each.
+    pub unrecorded_background_starts: u64,
 }
 
 /// The `--watch` part of a [`RunSummary`].
@@ -957,6 +987,7 @@ impl RunSummary {
             virtual_timeout_ns,
             replay_departure: _,
             desync_notes: _,
+            desync_sources: _,
             binder_external_calls,
             run_timeout_secs,
             skid_overshoots,
@@ -2173,5 +2204,44 @@ mod tests {
             baseline.info(None).to_string()
         );
         assert!(!baseline.to_string().contains("binder"));
+    }
+
+    /// A clean schedule replay's run summary, written by the Hermit before
+    /// `desync_sources` existed, reads into this `RunSummary` and writes back
+    /// byte for byte the way `--summary-json` writes a finished run's summary
+    /// (`serde_json::to_string_pretty` and a newline, in detcore's
+    /// `tool_global.rs`, `clean_up_with_backend_counts`). That the writer leaves
+    /// `desync_sources` out of a replay that counts no departure is detcore's
+    /// `a_clean_replay_writes_no_desync_sources`.
+    ///
+    /// The fixture is a real capture: a replay, by the pre-change Hermit, of a
+    /// static program that only returns 0. Its `host_inputs` holds that
+    /// program's own image by design, as Hermit records every exec image of a
+    /// schedule replay or `--summary-json` run: a neutral throwaway program,
+    /// not an image of the host. Its counters, times and file identity are that
+    /// run's, frozen by design.
+    #[test]
+    fn a_clean_replay_summary_round_trips_byte_equal() {
+        const CLEAN: &[u8] = include_bytes!("testdata/clean_replay_summary.json");
+        let text = std::str::from_utf8(CLEAN).expect("a clean replay's run summary is not UTF-8");
+        let summary: RunSummary = serde_json::from_slice(CLEAN)
+            .expect("a clean replay's run summary did not parse into RunSummary");
+        assert_eq!(
+            summary.schedevent_desynced, 0,
+            "the clean replay's run summary counts departures"
+        );
+        assert!(
+            summary.desync_sources.is_none(),
+            "a clean replay's run summary parsed with desync_sources"
+        );
+        assert!(
+            !text.contains("\"desync_sources\""),
+            "a clean replay's run summary holds a desync_sources key"
+        );
+        let written = serde_json::to_string_pretty(&summary).unwrap() + "\n";
+        assert_eq!(
+            written, text,
+            "a clean replay's run summary did not round-trip byte-equal through RunSummary"
+        );
     }
 }

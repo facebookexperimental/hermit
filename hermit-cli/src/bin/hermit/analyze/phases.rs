@@ -1035,6 +1035,196 @@ fn candidate_check_record(
         })
 }
 
+/// Refuse the search when `run`, a `--prefix-search` trial that replayed the
+/// first `len` events of the target schedule, cannot be shown to have followed
+/// them to their end.
+///
+/// The search bisects on whether each trial met the target, which tells about
+/// a prefix only if the trial's replay ran that prefix. Trials replay
+/// leniently, counting departures and going on (`RunData::with_schedule_replay_from`),
+/// so a trial that departed still completes with an outcome, from some other
+/// schedule. Its run summary counts the departures (`schedevent_desynced`),
+/// says what the count holds (`desync_sources`), and places them in the record
+/// (`desync_notes`, by `record_event`). The first of these steps that applies
+/// decides:
+///
+/// 0. no summary, or one that cannot be read or parsed: refuse;
+/// 1. a note placed before `len`, of any kind, a count-only (soft) one
+///    included, or a note the record gives no place: refuse, naming the first
+///    (placed notes by place, then unplaced ones);
+/// 2. no departure counted: the trial followed its prefix;
+/// 3. a count without its sources, as a summary written before them has none:
+///    refuse;
+/// 4. sources that do not add up to the count, or whose sum overflows: refuse;
+/// 5. a source whose counted departures its notes do not place: refuse,
+///    naming the source and both numbers. Schedule events are placed by the
+///    note of the first, every later one lying at or after it in the record;
+///    recorded background starts the replay passed, by the entries of the
+///    untaken-starts note that have `passed_at`; unrecorded background starts,
+///    by one note each;
+/// 6. otherwise every counted departure lies at or after `len` and concerns no
+///    event of the prefix: the trial followed it.
+///
+/// A refusal names what it found: a decision past a departure would name an
+/// event the trials did not reproduce.
+fn refuse_a_departed_prefix_trial(run: &RunData, len: usize) -> anyhow::Result<()> {
+    let path = run
+        .runopts
+        .summary_json
+        .clone()
+        .with_context(|| format!("prefix trial {} wrote no run summary", run.name()))?;
+    let summary: detcore_model::summary::RunSummary =
+        serde_json::from_slice(&std::fs::read(&path).with_context(|| {
+            format!(
+                "cannot read prefix trial {}'s run summary {}, so whether it followed its prefix \
+                 is unknown",
+                run.name(),
+                path.display()
+            )
+        })?)
+        .with_context(|| {
+            format!(
+                "cannot parse prefix trial {}'s run summary {}",
+                run.name(),
+                path.display()
+            )
+        })?;
+    let within = |event: u64| usize::try_from(event).is_ok_and(|event| event < len);
+    let first = summary
+        .desync_notes
+        .iter()
+        .filter(|note| note.record_event.is_none_or(within))
+        .min_by_key(|note| (note.record_event.is_none(), note.record_event));
+    let Some(note) = first else {
+        if summary.schedevent_desynced == 0 {
+            return Ok(());
+        }
+        return match unplaced_departures(&summary) {
+            Some(unplaced) => Err(AnalyzeFailure::ReplayNotReproducible(format!(
+                "prefix trial {} replayed the first {len} events of the target schedule, and its \
+                 summary {unplaced}, so it cannot be shown to have followed them. Its outcome is \
+                 not shown to be that prefix's, so no deciding event was established. The \
+                 trial's summary is kept at {}; stabilize replay (--selfcheck) before retrying \
+                 analysis.",
+                run.name(),
+                path.display()
+            ))
+            .into()),
+            None => Ok(()),
+        };
+    };
+    let departure = format!(
+        "{} ({:?}{}): {}",
+        note.record_event.map_or_else(
+            || "a place the record does not give".to_owned(),
+            |event| format!("record event #{event}")
+        ),
+        note.kind,
+        note.thread
+            .map_or_else(String::new, |thread| format!(", thread {thread}")),
+        note.message
+    );
+    Err(AnalyzeFailure::ReplayNotReproducible(format!(
+        "prefix trial {} replayed the first {len} events of the target schedule and left them \
+         at {departure}. Its outcome is not that prefix's, so no deciding event was established: \
+         a decision past the first departure would name an event the trials did not reproduce. \
+         Every departure before the prefix's end refuses, a count-only (soft) one included, so \
+         on a host whose branch counter is not exact the search refuses where it once named an \
+         event. The trial's summary is kept at {}; stabilize replay (--selfcheck) before \
+         retrying analysis.",
+        run.name(),
+        path.display()
+    ))
+    .into())
+}
+
+/// Why `summary`, which counts departures and places none before the prefix's
+/// end, still cannot show that its trial followed the prefix (steps 3 to 5 of
+/// [`refuse_a_departed_prefix_trial`]), as what follows "its summary"; `None`
+/// when its notes place every counted departure, all at or after the prefix's
+/// end (step 6).
+fn unplaced_departures(summary: &detcore_model::summary::RunSummary) -> Option<String> {
+    use detcore_model::summary::DesyncKind;
+    let count = summary.schedevent_desynced;
+    let Some(sources) = summary.desync_sources else {
+        return Some(format!(
+            "counts {count} departures but does not say what they were: it gives no desync \
+             sources, as a summary written before them does not"
+        ));
+    };
+    // Summed with checked additions: a sum past `u64::MAX` equals no count, and
+    // refuses by name rather than wrapping into a match or panicking.
+    let Some(attributed) = sources
+        .schedule_events
+        .checked_add(sources.passed_background_starts)
+        .and_then(|sum| sum.checked_add(sources.unrecorded_background_starts))
+    else {
+        return Some(format!(
+            "gives desync sources whose sum overflows ({} schedule events, {} passed recorded \
+             background starts, {} unrecorded background starts)",
+            sources.schedule_events,
+            sources.passed_background_starts,
+            sources.unrecorded_background_starts
+        ));
+    };
+    if attributed != count {
+        return Some(format!(
+            "gives a desync count of {count} that is not the sum of its sources ({} schedule \
+             events, {} passed recorded background starts, {} unrecorded background starts)",
+            sources.schedule_events,
+            sources.passed_background_starts,
+            sources.unrecorded_background_starts
+        ));
+    }
+    let schedule_noted = summary
+        .desync_notes
+        .iter()
+        .any(|note| note.kind == DesyncKind::ScheduleEvent);
+    let passed_noted = summary
+        .desync_notes
+        .iter()
+        .filter(|note| note.kind == DesyncKind::UntakenBackgroundStarts)
+        .flat_map(|note| &note.background_starts)
+        .filter(|start| start.passed_at.is_some())
+        .count() as u64;
+    let unrecorded_noted = summary
+        .desync_notes
+        .iter()
+        .filter(|note| note.kind == DesyncKind::UnrecordedBackgroundStart)
+        .count() as u64;
+    // The note of the first schedule event places every later one, which lies
+    // at or after it in the record.
+    for (source, counted, placed) in [
+        (
+            "schedule events",
+            sources.schedule_events,
+            if schedule_noted {
+                sources.schedule_events
+            } else {
+                0
+            },
+        ),
+        (
+            "passed recorded background starts",
+            sources.passed_background_starts,
+            passed_noted,
+        ),
+        (
+            "unrecorded background starts",
+            sources.unrecorded_background_starts,
+            unrecorded_noted,
+        ),
+    ] {
+        if counted != placed {
+            return Some(format!(
+                "does not place every departure it counts: {source} counted: {counted}, placed \
+                 by its notes: {placed}"
+            ));
+        }
+    }
+    None
+}
+
 /// The run of `thread`'s events in `schedule` from event `from` on.
 fn slice_from(schedule: &[SchedEvent], from: usize, thread: DetTid) -> Slice {
     let mut slice = Slice {
@@ -1641,7 +1831,9 @@ impl AnalyzeOpts {
 
     /// `--prefix-search`: find the shortest prefix of the target schedule that,
     /// replayed and then continued without chaos, still meets the target
-    /// criteria. Returns the index of that prefix's last event.
+    /// criteria. Returns the index of that prefix's last event. A trial
+    /// counts only if its replay followed its prefix
+    /// (`refuse_a_departed_prefix_trial`).
     pub fn phase5_prefix_search(
         &self,
         target_record: &PreemptionRecord,
@@ -1653,7 +1845,9 @@ impl AnalyzeOpts {
                 len,
                 continuation,
             )?;
-            self.launch_prefix_trial(&mut run, RunData::launch)
+            let met = self.launch_prefix_trial(&mut run, RunData::launch)?;
+            refuse_a_departed_prefix_trial(&run, len)?;
+            Ok(met)
         })
     }
 
@@ -9625,6 +9819,533 @@ mod tests {
         );
     }
 
+    /// A `--prefix-search` trial counts only if its replay followed its
+    /// prefix. Here every trial whose prefix reaches past record event 26
+    /// reports, in its run summary, that its replay left the schedule there
+    /// (a `schedule_event` departure, `desync_notes`), while the outcomes
+    /// alone would put the deciding event at #137. The search refuses at the
+    /// first such trial, as `AnalyzeFailure::ReplayNotReproducible`, naming
+    /// record event #26 and the trial, and establishes no deciding event: a
+    /// partner team's `--prefix-search` named event #37981 although its
+    /// replays had already desynced at #26084, #37836 and #37966. The control
+    /// search, whose trials follow their prefixes and whose only note lies at
+    /// the prefix's own end (where no event of the prefix is), still decides
+    /// #137.
+    #[test]
+    fn a_prefix_trial_that_left_its_prefix_refuses_the_search_and_names_where() {
+        use std::sync::Arc;
+
+        use detcore_model::summary::DesyncKind;
+        use detcore_model::summary::DesyncNote;
+        use detcore_model::summary::RunSummary;
+
+        use crate::app::analyze::rundata::TrialRunner;
+        let (len, deciding, departed) = (200, 137, 26);
+        let target = PreemptionRecord::from_sched_events(
+            (0..len)
+                .map(|i| SchedEvent::branches(DetTid::from_raw(3 + (i % 2)), 1))
+                .collect(),
+        );
+        let note = |kind, record_event: usize| DesyncNote {
+            kind,
+            thread: Some(DetTid::from_raw(4)),
+            record_event: Some(u64::try_from(record_event).unwrap()),
+            checkpoints: Vec::new(),
+            background_starts: Vec::new(),
+            reported_at: None,
+            message: format!("DESYNC first schedule event {record_event}"),
+        };
+        // A trial meets the target when its prefix holds the deciding event.
+        let runner = |departing: bool| {
+            TrialRunner(Some(Arc::new(move |run: &mut RunData| {
+                let replayed = run
+                    .runopts
+                    .det_opts
+                    .det_config
+                    .replay_schedule_from
+                    .clone()
+                    .unwrap();
+                let prefix = PreemptionReader::new(&replayed)
+                    .load_all()
+                    .schedevents()
+                    .len();
+                std::fs::copy(&replayed, run.sched_path_out()).unwrap();
+                run.finish_for_test(prefix > deciding, std::time::Duration::from_secs(1));
+                let summary = if departing && prefix > departed {
+                    RunSummary {
+                        schedevent_desynced: 1,
+                        desync_notes: vec![note(DesyncKind::ScheduleEvent, departed)],
+                        ..Default::default()
+                    }
+                } else {
+                    RunSummary {
+                        desync_notes: vec![note(DesyncKind::GlobalTimeJumps, prefix)],
+                        ..Default::default()
+                    }
+                };
+                let path = run.runopts.summary_json.clone().unwrap();
+                std::fs::write(path, serde_json::to_vec(&summary).unwrap()).unwrap();
+                Ok(())
+            })))
+        };
+        let parent = tempfile::tempdir().unwrap();
+        let search = ["--target-stdout=FAILED", "--prefix-search"];
+
+        let (mut departing, _departing_workspace) =
+            analysis_in(&parent.path().join("departing"), &search);
+        departing.trial_runner = runner(true);
+        let Err(error) = departing.phase5_prefix_search(&target) else {
+            panic!("the search took the outcome of a trial that left its prefix");
+        };
+        assert!(
+            matches!(
+                error.downcast_ref::<AnalyzeFailure>(),
+                Some(AnalyzeFailure::ReplayNotReproducible(_))
+            ),
+            "{error:#}"
+        );
+        let message = format!("{error:#}");
+        for expected in [
+            "prefix trial prefix_round_",
+            "left them at record event #26 (ScheduleEvent, thread 4)",
+            "no deciding event was established",
+            "a count-only (soft) one included",
+        ] {
+            assert!(message.contains(expected), "no {expected:?}: {message}");
+        }
+        assert!(!message.contains("#137"), "{message}");
+
+        let (mut following, _following_workspace) =
+            analysis_in(&parent.path().join("following"), &search);
+        following.trial_runner = runner(false);
+        assert_eq!(
+            following.phase5_prefix_search(&target).unwrap().decision,
+            deciding
+        );
+
+        // A trial whose summary is gone cannot show that it followed its
+        // prefix: the search refuses rather than take its outcome.
+        let (mut unsummarized, _unsummarized_workspace) =
+            analysis_in(&parent.path().join("unsummarized"), &search);
+        let follow = runner(false).0.unwrap();
+        unsummarized.trial_runner = TrialRunner(Some(Arc::new(move |run: &mut RunData| {
+            follow(run)?;
+            std::fs::remove_file(run.runopts.summary_json.as_ref().unwrap()).unwrap();
+            Ok(())
+        })));
+        let Err(error) = unsummarized.phase5_prefix_search(&target) else {
+            panic!("the search took the outcome of a trial whose summary is gone");
+        };
+        assert!(
+            format!("{error:#}").contains("whether it followed its prefix is unknown"),
+            "{error:#}"
+        );
+    }
+
+    /// A run summary as `--summary-json` writes it: `desynced` counted
+    /// departures, `notes`, and, when given, the count's sources (schedule
+    /// events, recorded background starts the replay passed, unrecorded
+    /// background starts). Written as JSON, so it can also hold what a summary
+    /// written before the count had sources lacks.
+    fn summary_with_sources(
+        desynced: u64,
+        sources: Option<[u64; 3]>,
+        notes: &[serde_json::Value],
+    ) -> Vec<u8> {
+        let mut summary = serde_json::to_value(detcore_model::summary::RunSummary {
+            schedevent_desynced: desynced,
+            ..Default::default()
+        })
+        .unwrap();
+        summary["desync_notes"] = serde_json::Value::Array(notes.to_vec());
+        if let Some([schedule_events, passed, unrecorded]) = sources {
+            summary["desync_sources"] = serde_json::json!({
+                "schedule_events": schedule_events,
+                "passed_background_starts": passed,
+                "unrecorded_background_starts": unrecorded,
+            });
+        }
+        serde_json::to_vec(&summary).unwrap()
+    }
+
+    /// A departure note of thread 4 of the kind serde names `kind`, placed at
+    /// record event `record_event`.
+    fn note_at(kind: &str, record_event: usize) -> serde_json::Value {
+        let mut note = serde_json::to_value(detcore_model::summary::DesyncNote {
+            kind: detcore_model::summary::DesyncKind::ScheduleEvent,
+            thread: Some(DetTid::from_raw(4)),
+            record_event: Some(u64::try_from(record_event).unwrap()),
+            checkpoints: Vec::new(),
+            background_starts: Vec::new(),
+            reported_at: None,
+            message: format!("DESYNC {kind} at record event #{record_event}"),
+        })
+        .unwrap();
+        note["kind"] = serde_json::json!(kind);
+        note
+    }
+
+    /// A trial runner for the 200-event target of the tests below, whose
+    /// deciding event is #137: a trial meets the target when its prefix holds
+    /// that event, and writes the run summary `summary` gives for its prefix
+    /// length.
+    fn summarizing_runner(
+        summary: fn(usize) -> Vec<u8>,
+    ) -> crate::app::analyze::rundata::TrialRunner {
+        use std::sync::Arc;
+        crate::app::analyze::rundata::TrialRunner(Some(Arc::new(move |run: &mut RunData| {
+            let replayed = run
+                .runopts
+                .det_opts
+                .det_config
+                .replay_schedule_from
+                .clone()
+                .unwrap();
+            let prefix = PreemptionReader::new(&replayed)
+                .load_all()
+                .schedevents()
+                .len();
+            std::fs::copy(&replayed, run.sched_path_out()).unwrap();
+            run.finish_for_test(prefix > 137, std::time::Duration::from_secs(1));
+            let path = run.runopts.summary_json.clone().unwrap();
+            std::fs::write(path, summary(prefix)).unwrap();
+            Ok(())
+        })))
+    }
+
+    /// A trial whose summary places every departure it counts at or after the
+    /// end of its prefix followed that prefix: such a departure concerns no
+    /// event of the prefix, so the search takes the trial's outcome and
+    /// decides, whether the departure lies at the prefix's end or past it.
+    #[test]
+    fn a_counted_departure_with_its_note_at_or_after_the_prefix_end_decides() {
+        let target = PreemptionRecord::from_sched_events(
+            (0..200)
+                .map(|i| SchedEvent::branches(DetTid::from_raw(3 + (i % 2)), 1))
+                .collect(),
+        );
+        let parent = tempfile::tempdir().unwrap();
+        let search = ["--target-stdout=FAILED", "--prefix-search"];
+        let at_the_end: fn(usize) -> Vec<u8> =
+            |prefix| summary_with_sources(1, Some([1, 0, 0]), &[note_at("schedule_event", prefix)]);
+        let past_the_end: fn(usize) -> Vec<u8> = |prefix| {
+            summary_with_sources(1, Some([1, 0, 0]), &[note_at("schedule_event", prefix + 1)])
+        };
+        for (name, summary) in [("at_the_end", at_the_end), ("past_the_end", past_the_end)] {
+            let (mut analysis, _workspace) = analysis_in(&parent.path().join(name), &search);
+            analysis.trial_runner = summarizing_runner(summary);
+            let decided = match analysis.phase5_prefix_search(&target) {
+                Ok(decided) => decided,
+                Err(error) => panic!(
+                    "{name}: the search refused a trial whose only departure lies at or after \
+                     its prefix's end: {error:#}"
+                ),
+            };
+            assert_eq!(decided.decision, 137, "{name}");
+        }
+    }
+
+    /// A trial that counts departures its summary does not attribute or place
+    /// cannot be shown to have followed its prefix, and the search refuses by
+    /// name: a summary that does not say what its count holds, as one written
+    /// before the count had sources does not; sources that do not add up to
+    /// the count; a source its notes do not place; and an unrecorded
+    /// background start placed in the prefix, named there as a departure.
+    #[test]
+    fn an_unexplained_departure_count_refuses_by_name() {
+        let target = PreemptionRecord::from_sched_events(
+            (0..200)
+                .map(|i| SchedEvent::branches(DetTid::from_raw(3 + (i % 2)), 1))
+                .collect(),
+        );
+        let parent = tempfile::tempdir().unwrap();
+        let search = ["--target-stdout=FAILED", "--prefix-search"];
+        let unattributed: fn(usize) -> Vec<u8> = |_| summary_with_sources(1, None, &[]);
+        let unsummed: fn(usize) -> Vec<u8> =
+            |prefix| summary_with_sources(2, Some([1, 0, 0]), &[note_at("schedule_event", prefix)]);
+        let unplaced: fn(usize) -> Vec<u8> = |_| summary_with_sources(1, Some([0, 0, 1]), &[]);
+        let in_the_prefix: fn(usize) -> Vec<u8> = |_| {
+            summary_with_sources(
+                1,
+                Some([0, 0, 1]),
+                &[note_at("unrecorded_background_start", 0)],
+            )
+        };
+        for (name, summary, expected) in [
+            (
+                "unattributed",
+                unattributed,
+                "but does not say what they were",
+            ),
+            ("unsummed", unsummed, "is not the sum of its sources"),
+            (
+                "unplaced",
+                unplaced,
+                "unrecorded background starts counted: 1, placed by its notes: 0",
+            ),
+            (
+                "in_the_prefix",
+                in_the_prefix,
+                "left them at record event #0 (UnrecordedBackgroundStart, thread 4)",
+            ),
+        ] {
+            let (mut analysis, _workspace) = analysis_in(&parent.path().join(name), &search);
+            analysis.trial_runner = summarizing_runner(summary);
+            let Err(error) = analysis.phase5_prefix_search(&target) else {
+                panic!(
+                    "{name}: the search took the outcome of a trial whose departures it cannot \
+                     place"
+                );
+            };
+            let message = format!("{error:#}");
+            assert!(
+                matches!(
+                    error.downcast_ref::<AnalyzeFailure>(),
+                    Some(AnalyzeFailure::ReplayNotReproducible(_))
+                ),
+                "{name}: {message}"
+            );
+            for fragment in [expected, "no deciding event was established"] {
+                assert!(
+                    message.contains(fragment),
+                    "{name}: no {fragment:?}: {message}"
+                );
+            }
+        }
+    }
+
+    /// A departure note the record gives no place cannot be shown to lie at or
+    /// after the prefix's end, so it refuses the search by name even when no
+    /// departure is counted.
+    #[test]
+    fn an_unplaced_departure_note_refuses_by_name() {
+        let target = PreemptionRecord::from_sched_events(
+            (0..200)
+                .map(|i| SchedEvent::branches(DetTid::from_raw(3 + (i % 2)), 1))
+                .collect(),
+        );
+        let parent = tempfile::tempdir().unwrap();
+        let search = ["--target-stdout=FAILED", "--prefix-search"];
+        let (mut analysis, _workspace) = analysis_in(&parent.path().join("unplaced"), &search);
+        analysis.trial_runner = summarizing_runner(|_| {
+            let mut note = note_at("schedule_event", 0);
+            note["record_event"] = serde_json::Value::Null;
+            summary_with_sources(0, None, &[note])
+        });
+        let Err(error) = analysis.phase5_prefix_search(&target) else {
+            panic!(
+                "the search took the outcome of a trial whose departure note has no place in the \
+                 record"
+            );
+        };
+        let message = format!("{error:#}");
+        assert!(
+            matches!(
+                error.downcast_ref::<AnalyzeFailure>(),
+                Some(AnalyzeFailure::ReplayNotReproducible(_))
+            ),
+            "{message}"
+        );
+        for fragment in [
+            "left them at a place the record does not give",
+            "no deciding event was established",
+        ] {
+            assert!(message.contains(fragment), "no {fragment:?}: {message}");
+        }
+    }
+
+    /// A trial whose run summary cannot be parsed cannot be shown to have
+    /// followed its prefix, so the search refuses with the parse error, naming
+    /// the trial and its summary.
+    #[test]
+    fn an_unparseable_run_summary_refuses_by_name() {
+        let target = PreemptionRecord::from_sched_events(
+            (0..200)
+                .map(|i| SchedEvent::branches(DetTid::from_raw(3 + (i % 2)), 1))
+                .collect(),
+        );
+        let parent = tempfile::tempdir().unwrap();
+        let search = ["--target-stdout=FAILED", "--prefix-search"];
+        let (mut analysis, _workspace) = analysis_in(&parent.path().join("unparseable"), &search);
+        analysis.trial_runner = summarizing_runner(|_| b"not a run summary".to_vec());
+        let Err(error) = analysis.phase5_prefix_search(&target) else {
+            panic!("the search took the outcome of a trial whose run summary cannot be parsed");
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("cannot parse prefix trial"), "{message}");
+        assert!(
+            error.chain().any(|cause| cause.is::<serde_json::Error>()),
+            "no JSON parse error in the chain: {message}"
+        );
+    }
+
+    /// An untaken-starts note placed at `record_event`, listing one recorded
+    /// background start there that the replay passed.
+    fn passed_start_note_at(record_event: usize) -> serde_json::Value {
+        let mut note = note_at("untaken_background_starts", record_event);
+        note["background_starts"] = serde_json::json!([{
+            "thread": 4,
+            "call": 1,
+            "after": record_event,
+            "passed_at": {"event": record_event, "record_event": record_event},
+        }]);
+        note
+    }
+
+    /// A trial whose one counted departure is a recorded background start the
+    /// replay passed, placed by its untaken-starts note at the prefix's end,
+    /// followed its prefix: the search decides.
+    #[test]
+    fn a_passed_start_placed_at_the_prefix_end_decides() {
+        let target = PreemptionRecord::from_sched_events(
+            (0..200)
+                .map(|i| SchedEvent::branches(DetTid::from_raw(3 + (i % 2)), 1))
+                .collect(),
+        );
+        let parent = tempfile::tempdir().unwrap();
+        let search = ["--target-stdout=FAILED", "--prefix-search"];
+        let (mut analysis, _workspace) = analysis_in(&parent.path().join("passed"), &search);
+        analysis.trial_runner = summarizing_runner(|prefix| {
+            summary_with_sources(1, Some([0, 1, 0]), &[passed_start_note_at(prefix)])
+        });
+        let decided = match analysis.phase5_prefix_search(&target) {
+            Ok(decided) => decided,
+            Err(error) => panic!(
+                "the search refused a trial whose only departure, a passed background start, lies \
+                 at the prefix's end: {error:#}"
+            ),
+        };
+        assert_eq!(decided.decision, 137);
+    }
+
+    /// A trial whose one counted departure is a call begun where the record
+    /// starts none, placed by its note at the prefix's end, followed its
+    /// prefix: the search decides.
+    #[test]
+    fn an_unrecorded_start_placed_at_the_prefix_end_decides() {
+        let target = PreemptionRecord::from_sched_events(
+            (0..200)
+                .map(|i| SchedEvent::branches(DetTid::from_raw(3 + (i % 2)), 1))
+                .collect(),
+        );
+        let parent = tempfile::tempdir().unwrap();
+        let search = ["--target-stdout=FAILED", "--prefix-search"];
+        let (mut analysis, _workspace) = analysis_in(&parent.path().join("unrecorded"), &search);
+        analysis.trial_runner = summarizing_runner(|prefix| {
+            summary_with_sources(
+                1,
+                Some([0, 0, 1]),
+                &[note_at("unrecorded_background_start", prefix)],
+            )
+        });
+        let decided = match analysis.phase5_prefix_search(&target) {
+            Ok(decided) => decided,
+            Err(error) => panic!(
+                "the search refused a trial whose only departure, an unrecorded background start, \
+                 lies at the prefix's end: {error:#}"
+            ),
+        };
+        assert_eq!(decided.decision, 137);
+    }
+
+    /// A source whose counted departures no note places refuses the search by
+    /// name: passed recorded background starts without an untaken-starts note,
+    /// and schedule events without the note of the first.
+    #[test]
+    fn a_source_its_notes_do_not_place_refuses_by_name() {
+        let target = PreemptionRecord::from_sched_events(
+            (0..200)
+                .map(|i| SchedEvent::branches(DetTid::from_raw(3 + (i % 2)), 1))
+                .collect(),
+        );
+        let parent = tempfile::tempdir().unwrap();
+        let search = ["--target-stdout=FAILED", "--prefix-search"];
+        let passed: fn(usize) -> Vec<u8> = |_| summary_with_sources(1, Some([0, 1, 0]), &[]);
+        let schedule: fn(usize) -> Vec<u8> = |_| summary_with_sources(1, Some([1, 0, 0]), &[]);
+        for (name, summary, expected) in [
+            (
+                "passed",
+                passed,
+                "passed recorded background starts counted: 1, placed by its notes: 0",
+            ),
+            (
+                "schedule",
+                schedule,
+                "schedule events counted: 1, placed by its notes: 0",
+            ),
+        ] {
+            let (mut analysis, _workspace) = analysis_in(&parent.path().join(name), &search);
+            analysis.trial_runner = summarizing_runner(summary);
+            let Err(error) = analysis.phase5_prefix_search(&target) else {
+                panic!(
+                    "{name}: the search took the outcome of a trial whose source its notes do not \
+                     place"
+                );
+            };
+            let message = format!("{error:#}");
+            assert!(
+                matches!(
+                    error.downcast_ref::<AnalyzeFailure>(),
+                    Some(AnalyzeFailure::ReplayNotReproducible(_))
+                ),
+                "{name}: {message}"
+            );
+            for fragment in [expected, "no deciding event was established"] {
+                assert!(
+                    message.contains(fragment),
+                    "{name}: no {fragment:?}: {message}"
+                );
+            }
+        }
+    }
+
+    /// Desync sources whose sum passes `u64::MAX` refuse the search by name,
+    /// naming the overflow, never wrapping the sum into a match or panicking on
+    /// it. The summary's notes, all at the prefix's end, would otherwise place
+    /// every source.
+    #[test]
+    fn an_overflowing_desync_source_sum_refuses_by_name() {
+        let target = PreemptionRecord::from_sched_events(
+            (0..200)
+                .map(|i| SchedEvent::branches(DetTid::from_raw(3 + (i % 2)), 1))
+                .collect(),
+        );
+        let parent = tempfile::tempdir().unwrap();
+        let search = ["--target-stdout=FAILED", "--prefix-search"];
+        let (mut analysis, _workspace) = analysis_in(&parent.path().join("overflow"), &search);
+        analysis.trial_runner = summarizing_runner(|prefix| {
+            summary_with_sources(
+                1,
+                Some([u64::MAX, 1, 1]),
+                &[
+                    note_at("schedule_event", prefix),
+                    passed_start_note_at(prefix),
+                    note_at("unrecorded_background_start", prefix),
+                ],
+            )
+        });
+        let Err(error) = analysis.phase5_prefix_search(&target) else {
+            panic!(
+                "the search took the outcome of a trial whose desync sources overflow their \
+                 sum"
+            );
+        };
+        let message = format!("{error:#}");
+        assert!(
+            matches!(
+                error.downcast_ref::<AnalyzeFailure>(),
+                Some(AnalyzeFailure::ReplayNotReproducible(_))
+            ),
+            "{message}"
+        );
+        for fragment in [
+            "gives desync sources whose sum overflows (18446744073709551615 schedule events",
+            "no deciding event was established",
+        ] {
+            assert!(message.contains(fragment), "no {fragment:?}: {message}");
+        }
+    }
+
     /// The options of an analysis of `/bin/true` in a fresh workspace under
     /// `parent`, with `extra` options.
     fn analysis_in(parent: &Path, extra: &[&str]) -> (AnalyzeOpts, Workspace) {
@@ -10448,6 +11169,130 @@ mod tests {
         assert_eq!(decided.decision, deciding);
         assert_eq!(resumed.journal.answered(), 4);
         assert_eq!(resumed_runs.load(Ordering::SeqCst), all - 4);
+        drop(resumed_workspace);
+        drop(workspace);
+    }
+
+    /// A resumed search takes a journaled trial's outcome only with the run
+    /// summary it was journaled with. A trial that left its prefix, whose
+    /// summary was since replaced with one that shows no departure, runs
+    /// again, and the search refuses at the departure the trial makes.
+    #[test]
+    fn a_resumed_search_reruns_a_trial_whose_summary_was_replaced() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+
+        use detcore_model::summary::DesyncKind;
+        use detcore_model::summary::DesyncNote;
+        use detcore_model::summary::RunSummary;
+
+        use crate::app::analyze::rundata::TrialRunner;
+        let (len, deciding) = (200, 137);
+        let target = PreemptionRecord::from_sched_events(
+            (0..len)
+                .map(|i| SchedEvent::branches(DetTid::from_raw(3 + (i % 2)), 1))
+                .collect(),
+        );
+        // The first trial whose prefix holds record event #26 leaves it there,
+        // and that prefix's trial leaves it whenever it runs; every other
+        // trial follows its prefix.
+        let departing: Arc<Mutex<Option<(usize, PathBuf)>>> = Arc::new(Mutex::new(None));
+        let runner = |ran: Arc<Mutex<Vec<usize>>>| {
+            let departing = departing.clone();
+            TrialRunner(Some(Arc::new(move |run: &mut RunData| {
+                let replayed = run
+                    .runopts
+                    .det_opts
+                    .det_config
+                    .replay_schedule_from
+                    .clone()
+                    .unwrap();
+                let prefix = PreemptionReader::new(&replayed)
+                    .load_all()
+                    .schedevents()
+                    .len();
+                ran.lock().unwrap().push(prefix);
+                std::fs::copy(&replayed, run.sched_path_out()).unwrap();
+                run.finish_for_test(prefix > deciding, std::time::Duration::from_secs(1));
+                let path = run.runopts.summary_json.clone().unwrap();
+                let departs = {
+                    let mut chosen = departing.lock().unwrap();
+                    if chosen.is_none() && prefix > 26 {
+                        *chosen = Some((prefix, path.clone()));
+                    }
+                    chosen.as_ref().is_some_and(|(at, _)| *at == prefix)
+                };
+                if departs {
+                    let summary = RunSummary {
+                        schedevent_desynced: 1,
+                        desync_notes: vec![DesyncNote {
+                            kind: DesyncKind::ScheduleEvent,
+                            thread: Some(DetTid::from_raw(4)),
+                            record_event: Some(26),
+                            checkpoints: Vec::new(),
+                            background_starts: Vec::new(),
+                            reported_at: None,
+                            message: "DESYNC first schedule event 26".to_owned(),
+                        }],
+                        ..Default::default()
+                    };
+                    std::fs::write(&path, serde_json::to_vec(&summary).unwrap()).unwrap();
+                }
+                Ok(())
+            })))
+        };
+        let search = ["--target-stdout=FAILED", "--prefix-search"];
+
+        let parent = tempfile::tempdir().unwrap();
+        let (mut first, mut workspace) = analysis_in(&parent.path().join("first"), &search);
+        workspace.keep("the resumed analysis owns it");
+        first.start_checkpoint().unwrap();
+        first.trial_runner = runner(Arc::new(Mutex::new(Vec::new())));
+        let Err(error) = first.phase5_prefix_search(&target) else {
+            panic!("the first search took the outcome of a trial that left its prefix");
+        };
+        assert!(
+            format!("{error:#}")
+                .contains("left them at record event #26 (ScheduleEvent, thread 4)"),
+            "{error:#}"
+        );
+        let (prefix, summary) = departing.lock().unwrap().clone().unwrap();
+        // The departed trial's summary, replaced with one of no departure.
+        std::fs::write(
+            &summary,
+            serde_json::to_vec(&RunSummary::default()).unwrap(),
+        )
+        .unwrap();
+
+        let path = workspace.path().to_path_buf();
+        let resume = format!("--resume={}", path.display());
+        let mut argv = vec!["analyze", resume.as_str()];
+        argv.extend(search);
+        argv.extend(["--", "--chaos", "/bin/true"]);
+        let mut resumed = AnalyzeOpts::try_parse_from(argv).unwrap();
+        let resumed_workspace = resumed.phase0_resume(&path).unwrap();
+        let resumed_ran = Arc::new(Mutex::new(Vec::new()));
+        resumed.trial_runner = runner(resumed_ran.clone());
+        let Err(error) = resumed.phase5_prefix_search(&target) else {
+            panic!("the resumed search took a cached outcome whose summary was replaced");
+        };
+        assert!(
+            matches!(
+                error.downcast_ref::<AnalyzeFailure>(),
+                Some(AnalyzeFailure::ReplayNotReproducible(_))
+            ),
+            "{error:#}"
+        );
+        assert!(
+            format!("{error:#}")
+                .contains("left them at record event #26 (ScheduleEvent, thread 4)"),
+            "{error:#}"
+        );
+        let resumed_ran = resumed_ran.lock().unwrap().clone();
+        assert!(
+            resumed_ran.contains(&prefix),
+            "the resumed search did not run prefix {prefix} again: {resumed_ran:?}"
+        );
         drop(resumed_workspace);
         drop(workspace);
     }

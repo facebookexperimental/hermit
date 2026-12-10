@@ -504,6 +504,26 @@ impl RunData {
         entry: &JournalEntry,
     ) -> anyhow::Result<Option<anyhow::Result<()>>> {
         let workspace = self.analyze_opts.get_tmp()?.to_path_buf();
+        // A finished run's outcome is taken only with the run summary it was
+        // journaled with, as the summary decides whether a prefix trial
+        // followed its prefix (`refuse_a_departed_prefix_trial`). A summary
+        // the entry lists must be unchanged (the outputs below). One it does
+        // not list, written since or before summaries were journaled, makes
+        // the run run again. A summary absent both then and now leaves the
+        // trial unable to show that it followed its prefix, which refuses.
+        if matches!(entry.end, RecordedEnd::Finished { .. })
+            && let Some(summary) = &self.runopts.summary_json
+        {
+            let listed = summary.strip_prefix(&workspace).unwrap_or(summary);
+            if summary.exists()
+                && !entry
+                    .outputs
+                    .iter()
+                    .any(|output| output.path.as_path() == listed)
+            {
+                return Ok(None);
+            }
+        }
         let mut restored = None;
         if let Some((recorded, replayed)) = &entry.recording_replays_input {
             let (recorded_path, replayed_path) =
@@ -591,6 +611,10 @@ impl RunData {
                 .iter()
                 .filter_map(|(_, path)| path.clone()),
         );
+        // Its summary too, which places the run's departures from a replayed
+        // schedule: a resumed run takes its outcome only with this summary
+        // (`answer_from_journal`).
+        written.extend(self.runopts.summary_json.clone());
         let mut outputs = Vec::new();
         for path in written {
             if let Ok(digest) = detcore::Digest::digest_path(&path) {
@@ -776,13 +800,19 @@ impl RunData {
     }
 
     /// A test's trial runner ([`TrialRunner`]) ends a run as `run_now`
-    /// would: its output written, whether it `matched` and its `wall` time.
+    /// would: its output written, its run summary (one of a replay that
+    /// followed its record, `--summary-json`) where the run writes one,
+    /// whether it `matched` and its `wall` time.
     #[cfg(test)]
     pub(crate) fn finish_for_test(&mut self, matched: bool, wall: Duration) {
         let root = self.root_path();
         let said = if matched { "FAILED\n" } else { "PASSED\n" };
         std::fs::write(root.with_extension("stdout"), said).unwrap();
         std::fs::write(root.with_extension("stderr"), "").unwrap();
+        if let Some(summary) = &self.runopts.summary_json {
+            let followed = detcore_model::summary::RunSummary::default();
+            std::fs::write(summary, serde_json::to_vec(&followed).unwrap()).unwrap();
+        }
         self.is_a_match = Some(matched);
         self.wall = Some(wall);
     }
@@ -5642,6 +5672,52 @@ mod tests {
         std::fs::write(&stdout, "PASSED\n").unwrap();
         let mut changed = RunData::new_baseline(&reopened, "prefix_round_007".into()).unwrap();
         assert!(changed.answer_from_journal(&entry).unwrap().is_none());
+    }
+
+    /// A run journaled without a run summary takes its recorded outcome only
+    /// while it still has none. A summary written at its path since, planted
+    /// before the resume, makes it run again, never the journal's answer: the
+    /// journal cannot vouch for a summary it did not hold.
+    #[test]
+    fn a_summary_planted_after_journaling_makes_the_run_run_again() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let options = journaled_options(dir.path());
+        let mut first = RunData::new_baseline(&options, "prefix_round_007".into()).unwrap();
+        std::fs::write(first.root_path().with_extension("stdout"), "FAILED\n").unwrap();
+        first.is_a_match = Some(true);
+        first.wall = Some(Duration::from_millis(2500));
+        let key = first.journal_key();
+        first
+            .journal_outcome(&options.journal, key.clone(), &Ok(()))
+            .unwrap();
+        let summary = first.runopts.summary_json.clone().unwrap();
+        assert!(!summary.exists(), "{}", summary.display());
+        let entry = options.journal.lookup(&key).unwrap();
+        assert_eq!(entry.end, RecordedEnd::Finished { matched: true });
+
+        // The planted summary, written at the run's path after it was journaled.
+        let planted = serde_json::to_vec(&detcore_model::summary::RunSummary::default()).unwrap();
+        std::fs::write(&summary, planted).unwrap();
+
+        let mut reopened = journaled_options(dir.path());
+        let runs = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        reopened.trial_runner = TrialRunner(Some(std::sync::Arc::new(move |run: &mut RunData| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            run.finish_for_test(false, Duration::from_millis(10));
+            Ok(())
+        })));
+        let mut again = RunData::new_baseline(&reopened, "prefix_round_007".into()).unwrap();
+        again.launch().unwrap();
+        let (answered, ran) = (reopened.journal.answered(), runs.load(Ordering::SeqCst));
+        assert!(
+            answered == 0 && ran == 1,
+            "the journal answered a run whose summary was planted after it was journaled: \
+             answered {answered}, ran {ran}"
+        );
+        assert!(!again.is_a_match());
     }
 
     /// A run its own bound stopped is journaled as such, and resumes as the

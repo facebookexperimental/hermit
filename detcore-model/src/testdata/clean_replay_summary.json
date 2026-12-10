@@ -1,0 +1,202 @@
+{
+  "sched_turns": 3,
+  "schedevent_replayed": 130,
+  "schedevent_recorded": 0,
+  "schedevent_desynced": 0,
+  "desync_descrip": null,
+  "reprio_descrip": null,
+  "threads_descrip": "[3]",
+  "num_processes": 1,
+  "num_threads": 1,
+  "syscalls": 17,
+  "virttime_elapsed": 2773380,
+  "virttime_final": 1796896528768317380,
+  "realtime_elapsed": {
+    "secs": 0,
+    "nanos": 179687235
+  },
+  "timeslice_stats": {
+    "count": 1,
+    "sum_ns": 1273380,
+    "min_ns": 1273380,
+    "max_ns": 1273380
+  },
+  "per_thread_timeslice": [
+    [
+      3,
+      {
+        "count": 1,
+        "sum_ns": 1273380,
+        "min_ns": 1273380,
+        "max_ns": 1273380
+      }
+    ]
+  ],
+  "preemption": {
+    "max_timeslice_ns": 200000000,
+    "timer_enabled": true,
+    "stopless_slice_ends": 0
+  },
+  "startup_unmonitored": false,
+  "dispatch_stats": {
+    "schema_version": 1,
+    "backend": "ptrace",
+    "counters": {
+      "signal_traps": 0,
+      "patched_direct_calls": 0,
+      "ptrace_seccomp_stops": 17,
+      "ptrace_sigtrap_stops": 0,
+      "sigill_marker_hits": 0,
+      "ptrace_syscall_entry_stops": null,
+      "ptrace_syscall_exit_stops": null,
+      "refusals": 0
+    },
+    "sites": {
+      "candidates": 0,
+      "patched": 0,
+      "fell_back": 0
+    },
+    "per_process": [
+      {
+        "process": 0,
+        "counters": {
+          "signal_traps": null,
+          "patched_direct_calls": null,
+          "ptrace_seccomp_stops": 17,
+          "ptrace_sigtrap_stops": null,
+          "sigill_marker_hits": null,
+          "ptrace_syscall_entry_stops": null,
+          "ptrace_syscall_exit_stops": null,
+          "refusals": null
+        }
+      }
+    ]
+  },
+  "syscall_histogram": {
+    "architecture": "x86_64",
+    "observation_scope": {
+      "kind": "complete"
+    },
+    "syscalls": [
+      {
+        "nr": 10,
+        "name": "mprotect",
+        "calls": 1,
+        "detcore": 0,
+        "backend": 1,
+        "refused": 0
+      },
+      {
+        "nr": 12,
+        "name": "brk",
+        "calls": 5,
+        "detcore": 0,
+        "backend": 5,
+        "refused": 0
+      },
+      {
+        "nr": 59,
+        "name": "execve",
+        "calls": 1,
+        "detcore": 0,
+        "backend": 0,
+        "refused": 0
+      },
+      {
+        "nr": 63,
+        "name": "uname",
+        "calls": 1,
+        "detcore": 0,
+        "backend": 1,
+        "refused": 0
+      },
+      {
+        "nr": 89,
+        "name": "readlink",
+        "calls": 1,
+        "detcore": 0,
+        "backend": 1,
+        "refused": 0
+      },
+      {
+        "nr": 158,
+        "name": "arch_prctl",
+        "calls": 2,
+        "detcore": 1,
+        "backend": 1,
+        "refused": 0
+      },
+      {
+        "nr": 218,
+        "name": "set_tid_address",
+        "calls": 1,
+        "detcore": 0,
+        "backend": 1,
+        "refused": 0
+      },
+      {
+        "nr": 231,
+        "name": "exit_group",
+        "calls": 1,
+        "detcore": 0,
+        "backend": 0,
+        "refused": 0
+      },
+      {
+        "nr": 273,
+        "name": "set_robust_list",
+        "calls": 1,
+        "detcore": 0,
+        "backend": 1,
+        "refused": 0
+      },
+      {
+        "nr": 302,
+        "name": "prlimit64",
+        "calls": 1,
+        "detcore": 1,
+        "backend": 0,
+        "refused": 0
+      },
+      {
+        "nr": 318,
+        "name": "getrandom",
+        "calls": 1,
+        "detcore": 1,
+        "backend": 0,
+        "refused": 0
+      },
+      {
+        "nr": 334,
+        "name": "rseq",
+        "calls": 1,
+        "detcore": 0,
+        "backend": 0,
+        "refused": 1
+      }
+    ]
+  },
+  "host_inputs": {
+    "digest": "e62305db423c0c68865d2f922a2458fc5d178378f3cfcaf16ae438db7be2e18b",
+    "files": [
+      {
+        "path": "/tmp/hermit-true-static",
+        "dev": 48,
+        "ino": 6478635484,
+        "size": 876184,
+        "mtime_sec": 1796896524,
+        "mtime_nsec": 88374449,
+        "snapshot_content": null,
+        "content": "77fd9043516febefcc01f2038339f5ee50afc51b69a2c596b15851a3ae0ff23b"
+      }
+    ],
+    "stdio": {
+      "stdin": "file",
+      "stdout": "file",
+      "stderr": "pipe"
+    }
+  },
+  "skid_overshoots": 0,
+  "skid_overshoot_reports": 0,
+  "determinism_loss": null
+}

@@ -123,6 +123,24 @@ pub struct Replayer {
     /// The first replayed event that differed from the record, for the run
     /// summary (<https://github.com/rrnewton/hermit/issues/4876>).
     pub first_desync: Option<FirstDesync>,
+    /// How many replayed schedule events differed from the record, soft or
+    /// hard: the part of `desync_counts` the schedule events raised, which
+    /// `first_desync` and the record positions after it place.
+    schedule_event_desyncs: u64,
+    /// The calls begun where the record starts none
+    /// (`note_unrecorded_background_start`), each with where the replay was:
+    /// the part of `desync_counts` they raised, one entry per count.
+    unrecorded_starts: Vec<UnrecordedStart>,
+}
+
+/// A call the scheduler began where the replayed record starts none
+/// (`Replayer::note_unrecorded_background_start`).
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+pub struct UnrecordedStart {
+    /// The thread whose call it began.
+    pub thread: DetTid,
+    /// Where the replay was when the call began.
+    pub at: ReplayPosition,
 }
 
 /// How many retry turns in a row a polling thread keeps
@@ -438,6 +456,8 @@ impl Replayer {
             notes_background_starts: false,
             skipped: 0,
             first_desync: None,
+            schedule_event_desyncs: 0,
+            unrecorded_starts: Vec::new(),
         }
     }
 
@@ -881,11 +901,31 @@ impl Replayer {
 
     /// The scheduler began `thread`'s call although no recorded start of it is
     /// due, in a replay of a record that notes every start, within the
-    /// schedule: a hard desync of `thread`. Whether the replay must stop
-    /// (`die_on_desync`).
+    /// schedule: a hard desync of `thread`, placed where the replay is now
+    /// (`unrecorded_starts`). Whether the replay must stop (`die_on_desync`).
     pub(super) fn note_unrecorded_background_start(&mut self, thread: DetTid) -> bool {
         self.desync_counts.entry(thread).or_default().hard += 1;
+        let at = self.position_now();
+        self.unrecorded_starts.push(UnrecordedStart { thread, at });
         self.die_on_desync
+    }
+
+    /// The calls begun where the record starts none, in the order they began,
+    /// each with where the replay was then.
+    pub(super) fn unrecorded_starts(&self) -> &[UnrecordedStart] {
+        &self.unrecorded_starts
+    }
+
+    /// How many replayed schedule events differed from the record, soft or
+    /// hard.
+    pub(super) fn schedule_event_desyncs(&self) -> u64 {
+        self.schedule_event_desyncs
+    }
+
+    /// How many recorded background starts the replay passed without taking
+    /// them, each counted as a hard desync of its thread.
+    pub(super) fn passed_start_desyncs(&self) -> u64 {
+        self.passed_starts.len() as u64
     }
 
     fn next_replay_matches(&self, observed: &SchedEvent) -> bool {
@@ -1052,6 +1092,7 @@ impl Replayer {
                         );
                     }
                     counts.hard += 1;
+                    self.schedule_event_desyncs += 1;
                     in_hard_desync_mode = true;
                 } else {
                     // A soft desync is still a desync: strict replay stops
@@ -1065,6 +1106,7 @@ impl Replayer {
                         );
                     }
                     counts.soft += 1;
+                    self.schedule_event_desyncs += 1;
                 }
             }
             self.counts_next_round(mytid, is_desync);
