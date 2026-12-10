@@ -218,10 +218,9 @@ where
 
 /// Ask the kernel about the retained UNIQUE mount ID. Do not read a mountinfo
 /// pathname: an operator bind could replace that file too. Linux 6.8+ statmount
-/// and 6.8+ STATX_MNT_ID_UNIQUE are required in this experimental permission
-/// proof; unsupported kernels refuse by name. No privileged fallback is used.
+/// and STATX_MNT_ID_UNIQUE are required; unsupported kernels refuse by name.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn retained_mount_type(mount: u64) -> Result<(u64, String), Error> {
+fn mount_receipt(mount: u64, mask: u64) -> Result<[u8; 4096], Error> {
     #[repr(C)]
     struct Request {
         size: u32,
@@ -233,10 +232,10 @@ fn retained_mount_type(mount: u64) -> Result<(u64, String), Error> {
         size: 24,
         spare: 0,
         mount,
-        mask: 0x23,
+        mask,
     };
     let mut buffer = [0_u8; 4096];
-    // SAFETY: the 24-byte mnt_id_req and complete writable result buffer match
+    // SAFETY: the 24-byte mnt_id_req and writable result buffer match
     // include/uapi/linux/mount.h. This reads only kernel mount metadata.
     let result = unsafe {
         libc::syscall(
@@ -253,17 +252,35 @@ fn retained_mount_type(mount: u64) -> Result<(u64, String), Error> {
             std::io::Error::last_os_error()
         )));
     }
-    parse_mount_type(&buffer, mount)
+    Ok(buffer)
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn retained_mount_type(_mount: u64) -> Result<(u64, String), Error> {
+fn mount_receipt(_mount: u64, _mask: u64) -> Result<[u8; 4096], Error> {
     Err(error("mount-type-architecture-unsupported"))
 }
 
+fn mount_string(buffer: &[u8], field: usize) -> Result<String, Error> {
+    // Callers first validate the fixed header and returned size.
+    let size = u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) as usize;
+    let relative = u32::from_ne_bytes(buffer[field..field + 4].try_into().unwrap());
+    let offset = 512_usize
+        .checked_add(relative as usize)
+        .filter(|offset| *offset < size)
+        .ok_or_else(|| error("mount-type-string-offset"))?;
+    let tail = &buffer[offset..size];
+    let end = tail
+        .iter()
+        .position(|b| *b == 0)
+        .filter(|end| *end != 0)
+        .ok_or_else(|| error("mount-type-string-unproven"))?;
+    std::str::from_utf8(&tail[..end])
+        .map(str::to_owned)
+        .map_err(|_| error("mount-type-string-encoding"))
+}
+
 fn parse_mount_type(buffer: &[u8], expected: u64) -> Result<(u64, String), Error> {
-    // statmount has a stable 512-byte fixed header, followed by strings. Decode
-    // bytes instead of imposing Rust alignment on the kernel result buffer.
+    // statmount has a stable 512-byte fixed header, followed by strings.
     if buffer.len() < 512 {
         return Err(error("mount-type-short-header"));
     }
@@ -273,25 +290,48 @@ fn parse_mount_type(buffer: &[u8], expected: u64) -> Result<(u64, String), Error
     if !(512..=buffer.len()).contains(&size) || u64_at(8) & 0x23 != 0x23 || u64_at(40) != expected {
         return Err(error("mount-type-receipt-mismatch"));
     }
-    let offset = 512_usize
-        .checked_add(u32_at(36) as usize)
-        .filter(|offset| *offset < size)
-        .ok_or_else(|| error("mount-type-string-offset"))?;
-    let tail = &buffer[offset..size];
-    let end = tail
-        .iter()
-        .position(|b| *b == 0)
-        .filter(|end| *end != 0)
-        .ok_or_else(|| error("mount-type-string-unproven"))?;
-    let kind =
-        std::str::from_utf8(&tail[..end]).map_err(|_| error("mount-type-string-encoding"))?;
-    Ok((u64_at(24), kind.to_owned()))
+    Ok((u64_at(24), mount_string(buffer, 36)?))
 }
 
-/// Only ancestry (never a selected object) may traverse autofs. `/home` is
-/// commonly an autofs parent of ordinary mounts: refusing it prevents all such
-/// inputs, while stopping there hides an outer procfs/device mount. Retain and
-/// recheck it, but keep walking to the root. It grants no autofs operation.
+fn retained_mount_type(mount: u64) -> Result<(u64, String), Error> {
+    parse_mount_type(&mount_receipt(mount, 0x23)?, mount)
+}
+
+fn parse_whole_procfs_mount(buffer: &[u8], mount: u64) -> Result<(), Error> {
+    let (magic, kind) = parse_mount_type(buffer, mount)?;
+    let mask = u64::from_ne_bytes(buffer[8..16].try_into().unwrap());
+    if mask & 0x08 == 0 {
+        return Err(error("mount-procfs-root-unreported"));
+    }
+    // mnt_root is the string offset at byte 104 in struct statmount.
+    if magic != 0x9fa0 || kind != "proc" || mount_string(buffer, 104)? != "/" {
+        return Err(error("mount-procfs-root-not-whole-filesystem"));
+    }
+    Ok(())
+}
+
+/// The path renderer may anchor only at an actual whole procfs root. A procfs
+/// subtree bound at /proc is not that root, even though its magic is procfs.
+pub(crate) fn require_whole_procfs_mount(mount: u64) -> Result<(), Error> {
+    parse_whole_procfs_mount(&mount_receipt(mount, 0x2b)?, mount)
+}
+
+fn ordinary_mount_type(magic: u64, kind: &str, ancestor: bool) -> bool {
+    matches!(
+        (magic, kind),
+        (0xef53, "ext2" | "ext3" | "ext4")
+            | (0x5846_5342, "xfs")
+            | (0x9123_683e, "btrfs")
+            | (0x0102_1994, "tmpfs")
+            | (0x7371_7368, "squashfs")
+            | (0xe0f5_e1e2, "erofs")
+    ) || ancestor && magic == 0x0187 && kind == "autofs"
+}
+
+/// Only ancestry (never a selected object) may traverse authenticated autofs.
+/// /home is commonly an autofs parent of ordinary mounts. Keep walking to the
+/// root: stopping at autofs would hide an outer procfs/device boundary. This
+/// grants no autofs operation. Unknown (magic, type) pairs always refuse.
 async fn check_mount_backing<G, T>(
     guest: &mut G,
     fd: i32,
@@ -303,16 +343,16 @@ where
     T: RecordOrReplay,
 {
     let filesystem = crate::parallel_inputs::filesystem(guest, fd).await?;
-    let autofs = filesystem == 0x0187;
-    if !(crate::parallel_inputs::ordinary_filesystem(filesystem) || ancestor && autofs) {
+    if !(crate::parallel_inputs::ordinary_filesystem(filesystem)
+        || ancestor && filesystem == 0x0187)
+    {
         return Err(error(format!("backing-unproven-{filesystem:#x}")));
     }
     let (mount_magic, kind) = retained_mount_type(mount)?;
     if mount_magic != filesystem {
         return Err(error("mount-type-object-mismatch"));
     }
-    // devtmpfs reports TMPFS_MAGIC: fstatfs alone cannot make it ordinary.
-    if kind == "devtmpfs" || (autofs && kind != "autofs") {
+    if !ordinary_mount_type(filesystem, &kind, ancestor) {
         return Err(error(format!("backing-unproven-{kind}")));
     }
     Ok(())
@@ -768,6 +808,66 @@ mod tests {
         bytes[36..40].copy_from_slice(&0_u32.to_ne_bytes());
         bytes[520] = b'x';
         assert!(parse_mount_type(&bytes, 77).is_err(), "unterminated type");
+    }
+
+    #[test]
+    fn procfs_root_receipt_authenticates_the_whole_tree() {
+        let mut bytes = vec![0_u8; 519];
+        bytes[0..4].copy_from_slice(&519_u32.to_ne_bytes());
+        bytes[8..16].copy_from_slice(&0x2b_u64.to_ne_bytes());
+        bytes[24..32].copy_from_slice(&0x9fa0_u64.to_ne_bytes());
+        bytes[40..48].copy_from_slice(&77_u64.to_ne_bytes());
+        bytes[104..108].copy_from_slice(&5_u32.to_ne_bytes());
+        bytes[512..].copy_from_slice(b"proc\0/\0");
+        assert!(parse_whole_procfs_mount(&bytes, 77).is_ok());
+        assert!(parse_whole_procfs_mount(&bytes, 78).is_err());
+        bytes[517] = b'x';
+        assert!(
+            parse_whole_procfs_mount(&bytes, 77).is_err(),
+            "a procfs subtree is not the procfs root"
+        );
+        bytes[517] = b'/';
+        bytes[8..16].copy_from_slice(&0x23_u64.to_ne_bytes());
+        assert!(
+            parse_whole_procfs_mount(&bytes, 77).is_err(),
+            "the kernel must report the mount root"
+        );
+    }
+
+    #[test]
+    fn autofs_is_admitted_only_as_an_authenticated_ancestor() {
+        assert!(ordinary_mount_type(0x0187, "autofs", true));
+        assert!(
+            !ordinary_mount_type(0x0187, "autofs", false),
+            "autofs must not be selected-object authority"
+        );
+        assert!(!ordinary_mount_type(0x0187, "tmpfs", true));
+        assert!(!ordinary_mount_type(0x0102_1994, "autofs", true));
+    }
+
+    #[test]
+    fn ordinary_mount_types_are_a_total_allowlist() {
+        for ancestor in [false, true] {
+            for (magic, kind) in [
+                (0xef53, "ext2"),
+                (0xef53, "ext3"),
+                (0xef53, "ext4"),
+                (0x5846_5342, "xfs"),
+                (0x9123_683e, "btrfs"),
+                (0x0102_1994, "tmpfs"),
+                (0x7371_7368, "squashfs"),
+                (0xe0f5_e1e2, "erofs"),
+            ] {
+                assert!(ordinary_mount_type(magic, kind, ancestor));
+                assert!(
+                    !ordinary_mount_type(magic, "future-filesystem", ancestor),
+                    "a known magic does not grant an unknown filesystem type"
+                );
+            }
+            assert!(!ordinary_mount_type(0x0102_1994, "devtmpfs", ancestor));
+            assert!(!ordinary_mount_type(0x794c_7630, "overlay", ancestor));
+            assert!(!ordinary_mount_type(0x9fa0, "proc", ancestor));
+        }
     }
 
     fn call(number: Sysno, a: [usize; 6]) -> Syscall {

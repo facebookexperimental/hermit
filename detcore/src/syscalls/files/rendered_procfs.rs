@@ -464,48 +464,142 @@ fn walk_open(dirfd: i32, name: &[u8]) -> Result<(WalkFd, WalkStat), Errno> {
     ))
 }
 
-/// Before publishing a path-rendered success OR errno in the parallel profile,
-/// authenticate the actual backing. A bind can replace both files and whole
-/// directories. Missing names are classified by their nearest existing kernel
-/// prefix; the kernel still resolves dots and symlinks, never lexical cleanup.
-/// This is a backing check, not permission authority or an errno oracle.
-fn require_procfs_backing(path: &Path) -> Result<(), Error> {
+/// Authenticate a rendered name as an entry in one whole procfs tree. Merely
+/// sharing procfs magic is insufficient: a bind of pty over random is still
+/// procfs, but its entries are not random's entries. Walk components from the
+/// retained /proc root and require the same UNIQUE mount ID at every step.
+/// Submounts and unresolved symlink/parent aliases refuse; no spelling bypass
+/// or path-selected native errno is substituted for the model's answer.
+fn require_procfs_entry(path: &Path, modeled_errno: Option<Errno>) -> Result<(), Error> {
+    let identity = |reason: String| -> Error {
+        anyhow::anyhow!("logical-rendered-procfs-entry-identity-unproven: path={path:?} {reason}")
+            .into()
+    };
+    let backing = |reason: String| -> Error {
+        anyhow::anyhow!("logical-rendered-procfs-backing-unproven: path={path:?} {reason}").into()
+    };
+    let mut pins = Vec::new();
+    let proof = (|| {
+        let bytes = path.as_os_str().as_bytes();
+        if !bytes.starts_with(b"/") {
+            return Err(identity("nonabsolute-name".into()));
+        }
+        let mut components = bytes.split(|byte| *byte == b'/').peekable();
+        while components.peek().is_some_and(|part| part.is_empty()) {
+            components.next();
+        }
+        if components.next() != Some(&b"proc"[..]) {
+            return Err(identity("name-outside-procfs-root".into()));
+        }
+        let (root, mut reached) = walk_open(libc::AT_FDCWD, b"/proc")
+            .map_err(|e| identity(format!("root-lookup={e}")))?;
+        pins.push(root);
+        let root_mount = procfs_entry_mount(pins.last().unwrap().0, path)?;
+        if reached.kind() != libc::S_IFDIR || reached.ino != PROC_ROOT_INO {
+            return Err(identity("root-is-not-procfs-root-inode".into()));
+        }
+        crate::parallel_permission::require_whole_procfs_mount(root_mount)
+            .map_err(|e| identity(format!("root-mount={e}")))?;
+        for component in components {
+            if reached.kind() != libc::S_IFDIR {
+                return if modeled_errno == Some(Errno::ENOTDIR) {
+                    Ok(())
+                } else {
+                    Err(identity("lookup-ENOTDIR-disagrees-with-model".into()))
+                };
+            }
+            if component.is_empty() || component == b"." {
+                continue;
+            }
+            if component == b".." {
+                return Err(identity("parent-alias-unproven".into()));
+            }
+            match walk_open(pins.last().unwrap().0, component) {
+                Ok((fd, stat)) => {
+                    pins.push(fd);
+                    let mount = procfs_entry_mount(pins.last().unwrap().0, path)?;
+                    if mount != root_mount {
+                        return Err(identity("entry-mount-substituted".into()));
+                    }
+                    if stat.kind() == libc::S_IFLNK {
+                        return Err(identity("symlink-alias-unproven".into()));
+                    }
+                    reached = stat;
+                }
+                Err(e) if matches!(e, Errno::ENOENT | Errno::ENOTDIR) => {
+                    return if modeled_errno == Some(e) {
+                        Ok(())
+                    } else {
+                        Err(identity(format!("lookup-{e}-disagrees-with-model")))
+                    };
+                }
+                Err(e) => return Err(identity(format!("entry-lookup={e}"))),
+            }
+        }
+        if reached.kind() != libc::S_IFREG {
+            return Err(backing("rendered-file-type-mismatch".into()));
+        }
+        Ok(())
+    })();
+    let mut cleanup_failure = None;
+    for fd in pins.into_iter().rev() {
+        let raw = fd.0;
+        std::mem::forget(fd);
+        // SAFETY: this proof owns each descriptor and closes it exactly once,
+        // including all earlier pins after any later lookup or close failure.
+        if let Err(e) =
+            raw_errno(unsafe { raw_syscall(libc::SYS_close, [raw as u64, 0, 0, 0, 0, 0]) })
+        {
+            cleanup_failure.get_or_insert(e);
+        }
+    }
+    match (proof, cleanup_failure) {
+        (Err(e), _) => Err(e),
+        (Ok(()), Some(e)) => Err(identity(format!("pin-close={e}"))),
+        (Ok(()), None) => Ok(()),
+    }
+}
+
+fn procfs_entry_mount(fd: i32, path: &Path) -> Result<u64, Error> {
     let refuse = |reason: String| -> Error {
         anyhow::anyhow!("logical-rendered-procfs-backing-unproven: path={path:?} {reason}").into()
     };
-    let mut prefix = path.as_os_str().as_bytes().to_vec();
-    loop {
-        match walk_open(libc::AT_FDCWD, &prefix) {
-            Ok((fd, _)) => {
-                let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
-                // SAFETY: fd stays retained through fstatfs and its checked close.
-                let result = raw_errno(unsafe {
-                    raw_syscall(
-                        libc::SYS_fstatfs,
-                        [fd.0 as u64, stat.as_mut_ptr() as u64, 0, 0, 0, 0],
-                    )
-                });
-                let raw = fd.0;
-                std::mem::forget(fd);
-                // SAFETY: this descriptor is owned here and closed exactly once.
-                raw_errno(unsafe { raw_syscall(libc::SYS_close, [raw as u64, 0, 0, 0, 0, 0]) })
-                    .map_err(|e| refuse(format!("pin-close={e}")))?;
-                result.map_err(|e| refuse(format!("fstatfs={e}")))?;
-                // SAFETY: successful fstatfs initialized the complete structure.
-                let kind = unsafe { stat.assume_init() }.f_type as u64;
-                return if kind == 0x9fa0 {
-                    Ok(())
-                } else {
-                    Err(refuse(format!("filesystem={kind:#x}")))
-                };
-            }
-            Err(Errno::ENOENT | Errno::ENOTDIR) => {
-                prefix = crate::parallel_permission::parent_prefix(&prefix)
-                    .ok_or_else(|| refuse("no-existing-prefix".into()))?;
-            }
-            Err(e) => return Err(refuse(format!("lookup={e}"))),
-        }
+    let mut fs = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: fd remains pinned by the caller and fs has space for statfs.
+    raw_errno(unsafe {
+        raw_syscall(
+            libc::SYS_fstatfs,
+            [fd as u64, fs.as_mut_ptr() as u64, 0, 0, 0, 0],
+        )
+    })
+    .map_err(|e| refuse(format!("fstatfs={e}")))?;
+    // SAFETY: the successful call initialized fs.
+    let kind = unsafe { fs.assume_init() }.f_type as u64;
+    if kind != 0x9fa0 {
+        return Err(refuse(format!("filesystem={kind:#x}")));
     }
+    let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: fd is open, the path is NUL-terminated and stat is writable.
+    raw_errno(unsafe {
+        raw_syscall(
+            libc::SYS_statx,
+            [
+                fd as u64,
+                c"".as_ptr() as u64,
+                (libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW) as u64,
+                0x4000, // STATX_MNT_ID_UNIQUE for statmount and bind identity.
+                stat.as_mut_ptr() as u64,
+                0,
+            ],
+        )
+    })
+    .map_err(|e| refuse(format!("mount-id={e}")))?;
+    // SAFETY: the successful call initialized stat.
+    let stat = unsafe { stat.assume_init() };
+    if stat.stx_mask & 0x4000 == 0 {
+        return Err(refuse("unique-mount-id-unreported".into()));
+    }
+    Ok(stat.stx_mnt_id)
 }
 
 /// `ST_NOSYMFOLLOW` in `statfs`'s `f_flags` (`MNT_NOSYMFOLLOW`).
@@ -2800,6 +2894,26 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// `/dev/fd/N` link to a descriptor Detcore rendered. A spelling that
     /// asks for a directory fails as Linux fails it.
     pub(super) async fn rendered_procfs_at<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        path: &Path,
+    ) -> Result<Option<RenderedTarget>, Error> {
+        let candidate = self.rendered_procfs_candidate_at(guest, path).await;
+        if guest.config().parallel_owned_files()
+            && matches!(&candidate, Ok(Some(_)) | Err(Error::Errno(_)))
+        {
+            let modeled_errno = match &candidate {
+                Err(Error::Errno(errno)) => Some(*errno),
+                _ => None,
+            };
+            // One gate for every caller: open, stat, readlink, path requests and
+            // statfs. Even an early modeled errno needs entry identity.
+            require_procfs_entry(path, modeled_errno)?;
+        }
+        candidate
+    }
+
+    async fn rendered_procfs_candidate_at<G: Guest<Self>>(
         &self,
         guest: &mut G,
         path: &Path,
@@ -8126,15 +8240,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             let files = self.rendered_files(guest);
             let lexical = if could_name_rendered(&text, files, renders_comm) {
                 let observed = self.procfs_spelling_at(guest, dirfd, &text).await?;
-                let candidate = self.rendered_procfs_at(guest, &observed).await;
-                if guest.config().parallel_owned_files()
-                    && matches!(&candidate, Ok(Some(_)) | Err(Error::Errno(_)))
-                {
-                    // Validate even an early modeled ENOENT/ENOTDIR, before
-                    // publishing it. An ordinary bind must never be rendered.
-                    require_procfs_backing(&observed)?;
-                }
-                match candidate? {
+                match self.rendered_procfs_at(guest, &observed).await? {
                     // A call that does not follow a descriptor link acts on
                     // the link itself, which the kernel has.
                     Some(target) if target.via_link && flags & nofollow() != 0 => return Ok(None),

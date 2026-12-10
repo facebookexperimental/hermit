@@ -1190,17 +1190,31 @@ incompatible with that proof and refuses as
 `logical-owned-input-ordinary-object-has-procfs-semantics`. This first repair
 refuses the ambiguous open; it does not claim native access through all procfs
 bind spellings. An unfinished placeholder still refuses at the common open
-completion seam.
+completion seam. Its pending-success refusal remains defense in depth: the
+unchanged completed_result unit test exercises it, but no authentic runtime
+trigger is currently known past the shared gate. Ordinary native opens still
+reach completed_result after finish_open consumes the opening, and the retained
+input captures exercise that normal completion path.
 
-Path-rendered success and error answers also check actual kernel backing before
-they are published in this profile. A same-type directory bind can replace a
-modeled file with a directory or remove it altogether. Ordinary backing refuses
-as `logical-rendered-procfs-backing-unproven`; plain kernel procfs keeps the
-existing rendered behavior. In particular, `/proc/version/` without a bind
-keeps its modeled, native-equal ENOTDIR. With an ordinary bind it now refuses:
-that is an intentional reduction in reach, even when the former answer happened
-to equal native. A later extension could derive ENOTDIR from a verified regular
-object; this increment does not return an internal lookup errno as the answer.
+Every path-rendered success and errno crosses the identity gate inside
+`rendered_procfs_at`, including create, stat, readlink and permission callers.
+The gate retains the actual `/proc` root, requires statmount to identify the
+whole procfs root (not a bound subtree), and walks each component while checking
+the same unique mount ID. Procfs magic alone is not identity: binding pty over
+random must not publish random's modeled boot_id or uuid answer. A mount
+substitution, unresolved symlink/parent alias, missing modeled entry or type
+mismatch refuses by name. A lookup failure can authenticate a modeled errno
+only when it agrees; the probe never supplies a replacement guest answer.
+
+Ordinary backing keeps `logical-rendered-procfs-backing-unproven`; procfs entry
+substitution refuses as `logical-rendered-procfs-entry-identity-unproven`.
+This conservative profile does not render through unproved aliases or procfs
+submounts, including an otherwise harmless same-entry bind. `/proc/version/`
+without a bind keeps its modeled, native-equal ENOTDIR. With an ordinary bind it
+refuses: an intentional reach reduction, even when the old answer equaled
+native. A later extension could derive ENOTDIR from a verified regular object.
+These proofs still assume stable external filesystem/namespace configuration;
+they are not snapshots against concurrent external mount mutations.
 
 Failure-only permission grants retain every physical parent through the namespace
 root, including every nested mount boundary. A relative lookup ascends from its
@@ -1213,8 +1227,13 @@ device boundary. No guest autofs operation is granted by that exception.
 
 Mount type comes directly from unprivileged `statmount` for the retained unique
 mount ID, and is cross-checked against the pinned object's filesystem magic.
-This distinguishes devtmpfs from tmpfs despite their identical magic and avoids
-trusting an operator-replaceable mountinfo pathname. Unsupported interfaces,
+A total allowlist of (magic, filesystem-type) pairs distinguishes devtmpfs from
+tmpfs despite their identical magic; an unknown type refuses. Ext2/3/4, XFS,
+btrfs, tmpfs, squashfs and erofs are ordinary. Authenticated autofs is allowed
+only as an ancestor, with explicit unit controls for both roles. An overlayfs
+container root is not admitted and therefore refuses every missing-path grant:
+this is a host-topology reach loss, not a claim of overlay-root compatibility.
+The proof never trusts an operator-replaceable mountinfo pathname. Unsupported interfaces,
 missing result masks or mismatched identities refuse by name. This experimental
 permission proof therefore requires Linux's `STATX_MNT_ID_UNIQUE` and `statmount`
 interfaces (Linux 6.8 or newer). Feature OFF does not use these checks.
