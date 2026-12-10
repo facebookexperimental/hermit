@@ -1076,8 +1076,19 @@ impl LogicalProgress {
                 continue;
             }
             let projected = owner.project(owner.visible_counter, self.checkpoint_charge)?;
-            let key = (clock(&projected)?.max(floor), tid, owner.next_effect);
-            bounds.insert(tid, key);
+            let local = clock(&projected)?;
+            let key = (local.max(floor), tid, owner.next_effect);
+            // An ordinary effect joins the committed floor, but a compute
+            // peer's future checkpoint or owned-file write does not. Keep
+            // that continuous prefix below the publication cut until it has
+            // actually advanced. Clamping this bound to the floor permits an
+            // effect to flush INFO ahead of a later, lower-key peer record.
+            let bound = if self.owned_files && !owner.exposed_effect() {
+                (local, tid, owner.next_effect)
+            } else {
+                key
+            };
+            bounds.insert(tid, bound);
             if owner.exposed_effect() {
                 proposals.insert(key, tid);
             }
@@ -1260,6 +1271,104 @@ mod tests {
             time,
             accounted_counter: accounted,
             actual_counter: actual,
+        }
+    }
+
+    #[test]
+    fn effect_publication_cannot_overtake_a_peers_next_continuous_checkpoint() {
+        crate::parallel_info::install_capture_for_tests();
+        for width in [1, 2] {
+            for skid in [0, 7, 70] {
+                for reverse in [false, true] {
+                    let mut runtime = controller(width);
+                    runtime.owned_files = true;
+                    let finite = tid(3);
+                    let computing = tid(5);
+                    let floor = LogicalTime::from_nanos(1000);
+                    let mut replies = BTreeMap::new();
+                    for thread in [finite, computing] {
+                        replies.insert(
+                            thread,
+                            runtime
+                                .ready(thread, input(thread, DetTime::zero(), 0, 0), true)
+                                .unwrap(),
+                        );
+                    }
+                    let mut effect: Option<EffectReply> = None;
+                    let mut finished = false;
+                    for _ in 0..64 {
+                        match runtime.step(floor, &BTreeSet::new()).unwrap() {
+                            Step::Effect(owner) => {
+                                assert_eq!(owner, finite);
+                                let peer = &runtime.owners[&computing];
+                                let sequence = peer.phase.settled + 1;
+                                let counter = peer
+                                    .backend_counter(peer.phase.boundary(sequence).unwrap())
+                                    .unwrap();
+                                let next = peer
+                                    .project_with_count(
+                                        counter,
+                                        sequence - 1,
+                                        runtime.checkpoint_charge,
+                                    )
+                                    .unwrap();
+                                assert!(
+                                    clock(&next).unwrap() >= floor,
+                                    "an effect must wait for the peer's continuous log frontier: width={width} skid={skid} reverse={reverse} next={:?} floor={floor:?}",
+                                    clock(&next).unwrap()
+                                );
+                                let grant: LogicalEffectGrant =
+                                    effect.take().unwrap().try_read().unwrap().unwrap();
+                                assert_eq!(grant.join_floor, floor);
+                                assert_eq!(
+                                    grant.settlement.time.rcbs(),
+                                    1,
+                                    "publication backpressure must not change the selected owner's computation"
+                                );
+                                finished = true;
+                                break;
+                            }
+                            Step::Empty => panic!("a runnable compute peer must make progress"),
+                            Step::Waiting => {}
+                        }
+                        let mut available: Vec<_> = replies
+                            .iter()
+                            .filter_map(|(&thread, reply)| {
+                                reply.try_read().map(|grant| (thread, grant.unwrap()))
+                            })
+                            .collect();
+                        if reverse {
+                            available.reverse();
+                        }
+                        let (thread, grant) = available
+                            .into_iter()
+                            .next()
+                            .expect("waiting must resume an owner");
+                        replies.remove(&thread);
+                        if thread == finite {
+                            effect = Some(
+                                runtime
+                                    .arrived(thread, MmId::initial(thread), grant.region, 1)
+                                    .unwrap(),
+                            );
+                        } else {
+                            let actual = runtime.owners[&thread].actual_counter
+                                + grant.poll_after_rcbs
+                                + skid;
+                            replies.insert(
+                                thread,
+                                runtime
+                                    .progress(thread, MmId::initial(thread), grant.region, actual)
+                                    .unwrap(),
+                            );
+                        }
+                    }
+                    assert!(
+                        finished,
+                        "the journal frontier cannot starve the finite effect"
+                    );
+                }
+            }
         }
     }
 
