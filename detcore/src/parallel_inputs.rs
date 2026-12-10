@@ -6,8 +6,8 @@
 //! Ordered inputs for the fresh-output-only logical profile.
 //!
 //! These are descriptor proofs, not permanent file seals. Their caller keeps
-//! every input operation globally ordered, refuses observers while any output
-//! lease remains, and permits mutation only of genuinely new O_EXCL objects.
+//! every input operation globally ordered, checks disjointness against every
+//! retained output lease, and permits mutation only of new O_EXCL objects.
 //! Reopen/truncate/unlink or concurrent readers of unjoined outputs would need
 //! a run-wide object seal before that policy could be relaxed. External file
 //! contents and the namespace must remain stable, as for ordinary Hermit run.
@@ -41,6 +41,17 @@ use crate::types::RawInode;
 
 fn refuse(reason: &str) -> Error {
     anyhow::anyhow!("logical-owned-input-{reason}").into()
+}
+
+/// Preserve native legacy errors; named proof refusals include the original
+/// lookup without permitting control bytes to masquerade as log records.
+pub(crate) fn open_error(error: Error, path: &std::path::Path, dirfd: i32, flags: i32) -> Error {
+    match error {
+        Error::Errno(_) => error,
+        _ => refuse(&format!(
+            "{error}: path={path:?} dirfd={dirfd} flags={flags:#x}"
+        )),
+    }
 }
 
 /// Only the existing profile's read-only open shape; no creation or flag edits.
@@ -221,6 +232,7 @@ pub(crate) struct Opening {
     inode: RawInode,
     original_fd: Option<i32>,
     installed: Option<Binding>,
+    retained_outputs: bool,
 }
 
 pub(crate) async fn filesystem<G, T>(guest: &mut G, fd: i32) -> Result<u64, Error>
@@ -296,11 +308,15 @@ where
         return Err(refuse("open-shape"));
     }
     let owner = LeaseOwner::from_thread_state(guest.thread_state())?;
+    let (retained_outputs, _, _) = crate::tool_global::owned_file_status(guest, None).await?;
     let probe =
         call.with_flags(OFlag::O_PATH | OFlag::O_CLOEXEC | (call.flags() & OFlag::O_NOFOLLOW));
     let opened = match guest.inject(probe).await {
         Ok(fd) => fd,
         Err(Errno::EINTR | Errno::ERESTARTSYS) => return Err(refuse("probe-interrupted")),
+        Err(errno) if retained_outputs => {
+            return Err(refuse(&format!("open-lookup-unproven: {errno}")));
+        }
         Err(errno) => return Err(errno.into()),
     };
     let fd = i32::try_from(opened).map_err(|_| refuse("probe-fd"))?;
@@ -317,6 +333,9 @@ where
         let kind = filesystem(guest, fd).await?;
         if !ordinary_filesystem(kind) {
             return Err(refuse(&format!("filesystem-unsupported-{kind:#x}")));
+        }
+        if retained_outputs {
+            crate::tool_global::owned_file_input(guest, owner, inode).await?;
         }
         Ok(inode)
     }
@@ -336,6 +355,7 @@ where
         inode,
         original_fd: None,
         installed: None,
+        retained_outputs,
     }))
 }
 
@@ -376,6 +396,9 @@ where
         || LeaseOwner::from_thread_state(guest.thread_state())? != opening.owner
     {
         return Err(refuse("original-open-object-changed"));
+    }
+    if opening.retained_outputs {
+        crate::tool_global::owned_file_input(guest, opening.owner, opening.inode).await?;
     }
     opening.original_fd = Some(fd);
     Ok(())
@@ -431,6 +454,9 @@ where
     let before = Binding::read(guest.thread_state(), fd)?;
     let inode = actual(tool, guest, fd).await?;
     validate(Some(&proof), before, inode)?;
+    if opening.retained_outputs {
+        crate::tool_global::owned_file_input(guest, before.owner, inode).await?;
+    }
     if Binding::read(guest.thread_state(), fd)? != before {
         return Err(refuse("descriptor-changed-during-proof"));
     }
@@ -442,7 +468,7 @@ where
 }
 
 /// Reauthenticate before an ordered read/pread/private file mmap. The profile
-/// must first hold its global effect turn and reject outstanding output leases.
+/// must first hold its global effect turn; retained outputs need check_retained.
 pub(crate) async fn check<G, T>(tool: &Detcore<T>, guest: &mut G, fd: i32) -> Result<(), Error>
 where
     G: Guest<Detcore<T>>,
@@ -458,6 +484,26 @@ where
     }
     let before = Binding::read(guest.thread_state(), fd)?;
     validate(proof.as_ref(), before, actual(tool, guest, fd).await?)?;
+    if Binding::read(guest.thread_state(), fd)? != before {
+        return Err(refuse("descriptor-changed-during-proof"));
+    }
+    Ok(())
+}
+
+/// The same actual descriptor proof plus current global output disjointness.
+/// A proof minted before another process created an output cannot bypass this.
+pub(crate) async fn check_retained<G, T>(
+    tool: &Detcore<T>,
+    guest: &mut G,
+    fd: i32,
+) -> Result<(), Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    check(tool, guest, fd).await?;
+    let before = Binding::read(guest.thread_state(), fd)?;
+    crate::tool_global::owned_file_input(guest, before.owner, before.inode).await?;
     if Binding::read(guest.thread_state(), fd)? != before {
         return Err(refuse("descriptor-changed-during-proof"));
     }
@@ -569,6 +615,7 @@ mod tests {
             inode: b.inode,
             original_fd: None,
             installed: None,
+            retained_outputs: false,
         };
         assert!(
             installed(&state, &mut opening, 3)

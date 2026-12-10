@@ -1076,3 +1076,39 @@ it is used for procfs, intermediate-symlink and alternate-spelling owned-prefix
 refusals. Native file-appearance testing currently covers the result classifier,
 not an external writer racing the live provider. Neither this scope nor its
 controls admit a successful read-only open while other output leases remain.
+
+### Ordered read-only inputs with retained output leases
+
+The input extension permits a read-only open of an authenticated ordinary
+regular object while unrelated fresh-file output leases remain unjoined.
+It does not make input effects concurrent. The scheduler still holds the
+exclusive ordered effect turn and requires every native write to have completed
+and reached Ready. An O_PATH probe classifies the actual inode and filesystem
+before the real open; the input registry check refuses that inode if any
+retained output lease names it, including the caller's own output, hard links,
+closed descriptors and exited but unjoined owners.
+
+Only O_RDONLY with the existing optional O_CLOEXEC/O_NOFOLLOW/O_LARGEFILE flags
+enters this proof path. The normal Linux open supplies the actual return, and
+the existing original-open and installed-description checks bind its real
+object, open-file description, fd slot, files table, MM and task incarnation.
+The disjointness check repeats at original completion and proof publication.
+A later ordered read, pread, private file mapping or close can use that proof
+only after rechecking its actual descriptor identity and current registry
+separation. An inherited catch-all Regular descriptor has no such authority;
+neither shared mappings nor reads of unjoined outputs are admitted. Unknown
+backing, devices and FIFOs refuse without executing their open hooks. External
+filesystem stability remains a premise, as with the earlier input profile.
+
+The general observer fallback stays closed; the new branch selects a mandatory
+proof, not Allow. Existing fresh-output read/pread/mmap and untracked-close
+negatives remain. Missing read-only-open targets while outputs remain are
+still refused by name; the failure-only access grant is not an open grant.
+Feature OFF does not call these paths. RPC revision 78 adds the input object
+check and must be renumbered at integration with the other prototype.
+
+`tests/c/parallel_retained_inputs.c` retains a created output, then opens a
+frozen independent regular input twice and checks read, pread, private mmap
+and close against fixed bytes. `parallel_retained_input_fences.c` supplies
+the open-only counterpart for owned aliases, procfs and FIFO targets. These
+checks establish ordered input authority, not parallel readers or build speedup.

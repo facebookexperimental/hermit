@@ -501,6 +501,19 @@ impl OwnedFileRegistry {
         Ok(())
     }
 
+    /// Read-only input authority never grants access to any unjoined output,
+    /// even to its own creator or through a hard link, closed fd or exited owner.
+    pub(crate) fn input(&self, inode: RawInode) -> Result<(), String> {
+        if self
+            .leases
+            .values()
+            .any(|lease| lease.proof.binding.inode == inode)
+        {
+            return Err("logical-owned-input-object-not-disjoint".into());
+        }
+        Ok(())
+    }
+
     /// Exec may read only distinct retained regular ELF inputs; closed output
     /// leases still fence the same object, including hard-link aliases.
     pub(crate) fn exec_inputs(&self, objects: &[RawInode]) -> Result<(), String> {
@@ -773,6 +786,54 @@ pub(crate) mod tests {
 
     fn parent() -> DetPid {
         DetPid::from_raw(1)
+    }
+
+    #[test]
+    fn inputs_fence_real_hardlinks_through_close_and_unjoined_exit() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output");
+        let held = std::fs::File::create(&path).unwrap();
+        let inode = RawInode::new(
+            held.metadata().unwrap().dev(),
+            held.metadata().unwrap().ino(),
+        );
+        let alias = dir.path().join("alias");
+        std::fs::hard_link(&path, &alias).unwrap();
+        let alias_file = std::fs::File::open(alias).unwrap();
+        let aliased = RawInode::new(
+            alias_file.metadata().unwrap().dev(),
+            alias_file.metadata().unwrap().ino(),
+        );
+        assert_eq!(aliased, inode, "authentic hardlink control");
+        let other = std::fs::File::create(dir.path().join("input")).unwrap();
+        let disjoint = RawInode::new(
+            other.metadata().unwrap().dev(),
+            other.metadata().unwrap().ino(),
+        );
+        assert_ne!(disjoint, inode);
+        let proof = metadata_proof(5, 1, inode);
+        let binding = proof.binding();
+        let mut registry = OwnedFileRegistry::default();
+        registry.mint(proof, parent()).unwrap();
+        for life in 0..3 {
+            if life == 1 {
+                registry.close(binding).unwrap();
+            }
+            if life == 2 {
+                registry.exit(binding.owner).unwrap();
+            }
+            assert_eq!(
+                registry.input(aliased).err().as_deref(),
+                Some("logical-owned-input-object-not-disjoint"),
+                "input aliases stay fenced through close and unjoined exit"
+            );
+            assert_eq!(
+                registry.input(disjoint),
+                Ok(()),
+                "independent input stays usable"
+            );
+        }
     }
 
     #[test]

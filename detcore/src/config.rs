@@ -522,6 +522,8 @@ mod tests {
         (76, "a16604431a905785", "878bf500cb907b38"),
         // Separate failure-only permission grant, anchored at an existing prefix.
         (77, "122c175d8ca988b8", "878bf500cb907b38"),
+        // Ordered actual-object input check against all unjoined output leases.
+        (78, "414dd21cea994a97", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that

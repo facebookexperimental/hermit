@@ -1792,6 +1792,12 @@ impl Scheduler {
                 runtime.owned_files.permission(&query)?;
                 Ok(Response::Done)
             }
+            Request::Input { owner, inode } => {
+                owner_matches(owner)?;
+                runtime.metadata_native_ready()?;
+                runtime.owned_files.input(inode)?;
+                Ok(Response::Done)
+            }
             Request::PermissionFailure(query) => {
                 owner_matches(query.owner)?;
                 runtime.metadata_native_ready()?;
@@ -2632,6 +2638,89 @@ mod tests {
     use futures::task::ArcWake;
 
     use super::*;
+
+    #[test]
+    fn input_request_requires_exclusive_owner_ready_and_disjoint_object() {
+        use crate::parallel_owned::Request;
+        use crate::parallel_owned::Response;
+        let (_, mut scheduler, proof) = owned_file_test_support::creator();
+        let binding = proof.binding();
+        let owner = binding.owner;
+        scheduler
+            .owned_file_request(owner.thread, owner.mm, Request::Mint { proof })
+            .unwrap();
+        let inode = crate::types::RawInode::new(8, 500);
+        let input = Request::Input { owner, inode };
+        assert_eq!(
+            scheduler.owned_file_request(owner.thread, owner.mm, input.clone()),
+            Ok(Response::Done)
+        );
+        assert_eq!(
+            scheduler
+                .owned_file_request(
+                    owner.thread,
+                    owner.mm,
+                    Request::Input {
+                        owner,
+                        inode: binding.inode
+                    }
+                )
+                .err()
+                .as_deref(),
+            Some("logical-owned-input-object-not-disjoint")
+        );
+        let mut wrong = owner;
+        wrong.files = crate::types::FilesId::initial(DetTid::from_raw(99));
+        // Files identity is retained/rechecked by the frontend; scheduler's
+        // owner check covers native thread/process/MM/incarnation.
+        wrong.process = DetTid::from_raw(99);
+        assert_eq!(
+            scheduler
+                .owned_file_request(
+                    owner.thread,
+                    owner.mm,
+                    Request::Input {
+                        owner: wrong,
+                        inode
+                    }
+                )
+                .err()
+                .as_deref(),
+            Some("logical-owned-file-wrong-owner")
+        );
+        let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+        let ticket = runtime.owned_files.begin_write(binding, 1).unwrap();
+        runtime
+            .owned_files
+            .complete_write(ticket, binding, 1)
+            .unwrap();
+        runtime.local_native.insert(owner.thread, (ticket, true));
+        assert_eq!(
+            scheduler
+                .owned_file_request(owner.thread, owner.mm, input.clone())
+                .err()
+                .as_deref(),
+            Some("logical-owned-file-metadata-native-not-ready"),
+            "completion without Ready cannot grant an input"
+        );
+        scheduler
+            .parallel_runtime
+            .as_mut()
+            .unwrap()
+            .local_native
+            .clear();
+        assert_eq!(
+            scheduler.owned_file_request(owner.thread, owner.mm, input.clone()),
+            Ok(Response::Done)
+        );
+        scheduler.parallel_runtime.as_mut().unwrap().serial_owner = None;
+        assert!(
+            scheduler
+                .owned_file_request(owner.thread, owner.mm, input)
+                .is_err(),
+            "no input grant outside exclusive custody"
+        );
+    }
 
     #[test]
     fn metadata_requires_ready_after_actual_completion() {

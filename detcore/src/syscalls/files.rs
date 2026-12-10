@@ -8107,7 +8107,18 @@ impl<T: RecordOrReplay> Detcore<T> {
         let mut parallel_input = if self.cfg.parallel_owned_files()
             && crate::parallel_inputs::open_flags(call.flags().bits())
         {
-            Some(Box::pin(crate::parallel_inputs::probe_open(self, guest, call)).await?)
+            Some(
+                Box::pin(crate::parallel_inputs::probe_open(self, guest, call))
+                    .await
+                    .map_err(|error| {
+                        crate::parallel_inputs::open_error(
+                            error,
+                            &path,
+                            call.dirfd(),
+                            call.flags().bits(),
+                        )
+                    })?,
+            )
         } else {
             None
         };

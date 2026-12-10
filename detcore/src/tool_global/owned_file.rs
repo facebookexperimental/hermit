@@ -251,6 +251,30 @@ where
     }
 }
 
+/// Internal actual-object check, under the scheduler's exclusive effect turn.
+/// The frontend obtains `inode` from injected fstat, never a guest assertion.
+pub(crate) async fn owned_file_input<G, T>(
+    guest: &mut G,
+    owner: LeaseOwner,
+    inode: crate::types::RawInode,
+) -> Result<(), reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    require_policy(guest)?;
+    if LeaseOwner::from_thread_state(guest.thread_state())? != owner
+        || guest.thread_state().parallel_local_write.is_some()
+    {
+        return Err(anyhow::anyhow!("logical-owned-input-unsettled-sender").into());
+    }
+    require_done(request(guest, Request::Input { owner, inode }).await?)?;
+    if LeaseOwner::from_thread_state(guest.thread_state())? != owner {
+        return Err(anyhow::anyhow!("logical-owned-input-owner-changed").into());
+    }
+    Ok(())
+}
+
 pub(crate) async fn owned_file_metadata<G, T>(
     guest: &mut G,
     query: crate::parallel_metadata::Query,

@@ -64,6 +64,11 @@ pub enum Request {
     Permission(MetadataQuery),
     /// Failure-only permission query, pinned at an ordinary disjoint lookup prefix.
     PermissionFailure(MetadataQuery),
+    /// Ordered read-only input; actual kernel identity must be disjoint from outputs.
+    Input {
+        owner: LeaseOwner,
+        inode: RawInode,
+    },
     Begin {
         region: u64,
         boundary: u64,

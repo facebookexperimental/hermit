@@ -291,6 +291,42 @@ fn classify_owned_effect(number: Sysno, args: &SyscallArgs, access: OwnedAccess)
     }
 }
 
+/// Only selects a proof path, never bypasses the ordinary unclassified fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetainedInput {
+    Opening,
+    Descriptor(i32),
+}
+
+fn retained_input(
+    number: Sysno,
+    args: &SyscallArgs,
+    access: OwnedAccess,
+    has_proof: bool,
+) -> Option<RetainedInput> {
+    if !access.outstanding {
+        return None;
+    }
+    if number == Sysno::openat && crate::parallel_inputs::open_flags(args.arg2 as i32) {
+        return Some(RetainedInput::Opening);
+    }
+    if access.leased || !has_proof || access.fd_type != Some(FdType::Regular) {
+        return None;
+    }
+    match number {
+        Sysno::read | Sysno::pread64 | Sysno::close => {
+            Some(RetainedInput::Descriptor(args.arg0 as i32))
+        }
+        Sysno::mmap
+            if args.arg3 as i32 & (libc::MAP_ANONYMOUS | libc::MAP_SHARED | libc::MAP_PRIVATE)
+                == libc::MAP_PRIVATE =>
+        {
+            Some(RetainedInput::Descriptor(args.arg4 as i32))
+        }
+        _ => None,
+    }
+}
+
 fn owned_effect_refusal(number: Sysno) -> reverie::Error {
     refusal(
         number,
@@ -385,9 +421,54 @@ where
             }
             return Ok(());
         }
+        // AUTONOMOUS-BOT-IMPLEMENTED: ordered disjoint regular-file inputs.
+        // TODO-HUMAN-REVIEW(parallel-hermit): no concurrent input-effect grant.
+        let input_fd = if number == Sysno::mmap {
+            args.arg4 as i32
+        } else {
+            args.arg0 as i32
+        };
+        let input_access = if number == Sysno::mmap {
+            let description = guest.thread_state().tracked_open_file_id(input_fd);
+            let (outstanding, owns, leased) =
+                crate::tool_global::owned_file_status(guest, description).await?;
+            OwnedAccess::from_state(guest.thread_state(), input_fd, outstanding, owns, leased)
+        } else {
+            access
+        };
+        let has_proof = guest
+            .thread_state()
+            .parallel_input_descriptors
+            .contains_key(&input_fd);
+        match retained_input(number, &args, input_access, has_proof) {
+            // The existing open handler is the only route to actual kernel
+            // probes, registry disjointness and the original-result binding.
+            Some(RetainedInput::Opening) => return Ok(()),
+            Some(RetainedInput::Descriptor(fd)) => {
+                return crate::parallel_inputs::check_retained(tool, guest, fd).await;
+            }
+            None => {}
+        }
         match classify_owned_effect(number, &args, access) {
             OwnedEffect::Allow => return Ok(()),
-            OwnedEffect::Refuse => return Err(owned_effect_refusal(number)),
+            OwnedEffect::Refuse => {
+                if number == Sysno::openat {
+                    use std::os::unix::ffi::OsStrExt;
+                    let path = crate::parallel_access::read_path(guest, args.arg1).ok();
+                    return Err(refusal(
+                        number,
+                        &format!(
+                            "logical-owned-file-observer-alias-or-ungranted-effect: path={} dirfd={} flags={:#x}",
+                            path.as_deref()
+                                .map(|p| format!("{:?}", std::ffi::OsStr::from_bytes(p)))
+                                .unwrap_or_else(|| "<unreadable>".to_owned()),
+                            args.arg0 as i32,
+                            args.arg2,
+                        ),
+                    ));
+                }
+                return Err(owned_effect_refusal(number));
+            }
             OwnedEffect::RequireInputFd(fd) => {
                 return crate::parallel_inputs::check(tool, guest, fd).await;
             }
@@ -568,6 +649,64 @@ mod tests {
             format!(
                 "logical-frontier-effect-unsupported: {number}: logical-owned-file-observer-alias-or-ungranted-effect"
             )
+        );
+    }
+
+    #[test]
+    fn retained_input_dispatch_never_admits_an_unproved_or_owned_descriptor() {
+        let args = effect_args([3, 0x1000, 8, 0, 0, 0]);
+        for number in [Sysno::read, Sysno::pread64, Sysno::close] {
+            assert_eq!(
+                retained_input(number, &args, owned_access(true), false),
+                None
+            );
+            assert_eq!(
+                retained_input(number, &args, owned_access(false), true),
+                None
+            );
+            let mut owned = owned_access(true);
+            owned.leased = true;
+            assert_eq!(retained_input(number, &args, owned, true), None);
+            assert_eq!(
+                retained_input(number, &args, owned_access(true), true),
+                Some(RetainedInput::Descriptor(3))
+            );
+        }
+        for flags in [
+            libc::MAP_SHARED,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            libc::MAP_PRIVATE | libc::MAP_SHARED,
+        ] {
+            let args = effect_args([0, 4096, 1, flags as usize, 3, 0]);
+            assert_eq!(
+                retained_input(Sysno::mmap, &args, owned_access(true), true),
+                None
+            );
+        }
+        let args = effect_args([0, 4096, 1, libc::MAP_PRIVATE as usize, 3, 0]);
+        assert_eq!(
+            retained_input(Sysno::mmap, &args, owned_access(true), true),
+            Some(RetainedInput::Descriptor(3))
+        );
+        let args = effect_args([
+            libc::AT_FDCWD as usize,
+            0x1000,
+            libc::O_CLOEXEC as usize,
+            0,
+            0,
+            0,
+        ]);
+        assert_eq!(
+            retained_input(Sysno::openat, &args, owned_access(true), false),
+            Some(RetainedInput::Opening)
+        );
+        let args = SyscallArgs {
+            arg2: libc::O_RDWR as usize,
+            ..args
+        };
+        assert_eq!(
+            retained_input(Sysno::openat, &args, owned_access(true), true),
+            None
         );
     }
 
