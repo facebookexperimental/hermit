@@ -302,7 +302,7 @@ podman run --rm --pull=never --network=none \
 | `e9tool was not found in PATH` | Package e9patch's tool/assets or set `HERMIT_E9TOOL`; its ptrace execution still needs namespace setup. |
 | `requires mount namespaces to overlay the rewritten ELF at its original guest path` | e9patch preprocessing cannot use Hermit's `--no-namespace` diagnostic. |
 | `/dev/kvm` missing or not readable/writable | Pass `--device /dev/kvm` and inspect the launching user's host device access and KVM support. |
-| `it cannot deliver Detcore's preemption timer yet` | LiteInst requires `--max-timeslice=disabled`; this is a backend limit. |
+| `claims no preemption timer, so Detcore arms none`, or for an explicit `--max-timeslice`, `cannot deliver Detcore preemption timer events` | In-guest LiteInst (`liteinst` and `in-guest-trap`) requires `--max-timeslice=disabled`; this is a backend limit. |
 | `--strict` rejects `--no-namespace` | Use the supported namespaced path for a strict run. Outer `--network=none` does not change this run-mode restriction. |
 
 For a supported backend and guest, stronger verification uses a fixed epoch

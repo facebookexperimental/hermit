@@ -14699,10 +14699,14 @@ impl RunOpts {
             return Ok(());
         }
         let config = &self.det_opts.det_config;
-        let reason = if cfg!(feature = "liteinst") && config.max_timeslice.is_some() {
-            "it cannot deliver Detcore's preemption timer yet (the in-guest Tool host refuses \
-             set_timer with ENOSYS), so the run would fail at its first timeslice; pass \
-             --max-timeslice=disabled"
+        // The timeslice refusal is keyed on the selected backend's stated
+        // capability, not on its name: a timeslice needs the preemption timer
+        // delivered.
+        let reason = if cfg!(feature = "liteinst")
+            && config.max_timeslice.is_some()
+            && !hermit::backend_delivers_preemption_timer(self.selected_backend())
+        {
+            hermit::in_guest_max_timeslice_refusal(self.selected_backend())
         } else if self.timeout.is_some() {
             "--timeout has not been qualified for the in-guest runtime, whose run future does \
              not kill the guest when it is dropped"

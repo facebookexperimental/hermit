@@ -48014,11 +48014,12 @@ fn run_timeout_refuses_backends_where_it_cannot_bound_the_run() {
 }
 
 /// In-guest LiteInst (https://github.com/rrnewton/hermit/issues/3520) cannot
-/// deliver Detcore's preemption timer yet: the in-guest Tool host refuses
-/// `set_timer` with `ENOSYS`, which Detcore treats as fatal. Both the inherited
-/// and an explicit maximum must be REFUSED before dispatch, not fail inside the
-/// guest. The inherited case retains the in-guest option refusal; the explicit
-/// case reaches the timer admission refusal before runtime discovery.
+/// deliver Detcore's preemption timer yet: its capability row claims none, so
+/// Detcore would arm no timer and the maximum would not bound a thread that
+/// makes no syscall (`hermit::in_guest_max_timeslice_refusal`). Both the
+/// inherited and an explicit maximum must be REFUSED before dispatch, not run
+/// unbounded. The inherited case retains the in-guest option refusal; the
+/// explicit case reaches the timer admission refusal before runtime discovery.
 #[test]
 #[cfg(feature = "liteinst")]
 fn liteinst_in_guest_refuses_a_maximum_timeslice_before_dispatch() {
