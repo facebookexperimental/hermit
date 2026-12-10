@@ -4533,7 +4533,8 @@ where
         };
         let lone_veof = attempt == Ok(0) && pty_lone_veof(guest, read).await;
         let step = state.answer(attempt.map(|count| count as usize), lone_veof, read.total);
-        if let Some(end) = state.write_veofs(&step, |position| pty_write_veof(guest, read, position))
+        if let Some(end) =
+            state.write_veofs(&step, |position| pty_write_veof(guest, read, position))
         {
             break end;
         }
@@ -10709,7 +10710,11 @@ mod tests {
                 .map(|next| (next.buf().map(|b| b.as_raw()), next.len()))
         };
         let one = read(64, &[(0x1000, 200)]);
-        assert_eq!(at(&one, 30), Some((Some(0x101e), 34)), "VMIN>64 resumed at 30");
+        assert_eq!(
+            at(&one, 30),
+            Some((Some(0x101e), 34)),
+            "VMIN>64 resumed at 30"
+        );
         assert_eq!(at(&one, 63), Some((Some(0x103f), 1)), "one byte left of 64");
         assert_eq!(at(&one, 64), None, "the read's 64 are taken");
         let vector = read(64, &[(0x1000, 10), (0x2000, 100)]);
@@ -10865,7 +10870,18 @@ mod tests {
         };
         assert!(
             matches!(
-                pty_drain_verdict(gap, 10, 2, PtyDrainEnd::Zero, true, false, false, now, last, None),
+                pty_drain_verdict(
+                    gap,
+                    10,
+                    2,
+                    PtyDrainEnd::Zero,
+                    true,
+                    false,
+                    false,
+                    now,
+                    last,
+                    None
+                ),
                 PtyDrainVerdict::Wait(Some(_))
             ),
             "the inter-byte timer keeps running"
@@ -10883,12 +10899,34 @@ mod tests {
             vmin: 5,
             interbyte: None,
         };
-        assert!(pty_read_probes_hangup(at_least, E::Zero, 2, true), "bytes held from a turn");
-        assert!(pty_read_probes_hangup(at_least, E::Zero, 2, false), "bytes taken this turn");
-        assert!(pty_read_probes_hangup(at_least, E::Zero, 0, true), "nothing taken, waited");
-        assert!(!pty_read_probes_hangup(at_least, E::Zero, 0, false), "nothing taken, entered now");
-        assert!(!pty_read_probes_hangup(PtyReadCompletion::Polling, E::Zero, 0, true));
-        assert!(!pty_read_probes_hangup(PtyReadCompletion::Stream, E::Zero, 2, true));
+        assert!(
+            pty_read_probes_hangup(at_least, E::Zero, 2, true),
+            "bytes held from a turn"
+        );
+        assert!(
+            pty_read_probes_hangup(at_least, E::Zero, 2, false),
+            "bytes taken this turn"
+        );
+        assert!(
+            pty_read_probes_hangup(at_least, E::Zero, 0, true),
+            "nothing taken, waited"
+        );
+        assert!(
+            !pty_read_probes_hangup(at_least, E::Zero, 0, false),
+            "nothing taken, entered now"
+        );
+        assert!(!pty_read_probes_hangup(
+            PtyReadCompletion::Polling,
+            E::Zero,
+            0,
+            true
+        ));
+        assert!(!pty_read_probes_hangup(
+            PtyReadCompletion::Stream,
+            E::Zero,
+            2,
+            true
+        ));
         assert!(!pty_read_probes_hangup(
             PtyReadCompletion::Timed(Duration::from_millis(100)),
             E::Zero,
@@ -12771,7 +12809,10 @@ pub(crate) mod kernel_signal_wait_failures {
             [crate::tool_global::PtyReaderControl::Release(key)],
             "the stale read's lock is released, once"
         );
-        assert!(guest.thread.pty_read.is_none(), "the stale read is forgotten");
+        assert!(
+            guest.thread.pty_read.is_none(),
+            "the stale read is forgotten"
+        );
     }
 
     /// Exercise the actual retry/publication path. The host owns the second
