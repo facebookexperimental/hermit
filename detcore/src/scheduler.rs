@@ -2960,6 +2960,10 @@ pub struct Scheduler {
     /// thread over since its last committed turn
     /// ([`Self::bound_chaos_starvation`]).
     chaos_passed_over: BTreeMap<DetTid, u32>,
+    /// The run's configured maximum timeslice, from which each change point's
+    /// passover bound for a thread that has not yet run is taken
+    /// (`Self::chaos_passover_bound`).
+    chaos_max_timeslice: Option<std::num::NonZeroU64>,
     /// Where change points are bounded (`chaos_bounds_starvation`), each
     /// thread's committed turns, host-timed polling retries aside, since its
     /// last priority change point (`chaos_slice_spent_in_turns`). An entry
@@ -5640,16 +5644,81 @@ struct ReplayStep {
     released_now: bool,
 }
 
-/// How many chaos timer-slice change points may pass a runnable thread over,
-/// since its last committed turn, before the changing thread moves behind it
-/// ([`Scheduler::bound_chaos_starvation`]). Each pass ends a slice, capped by
-/// `--max-timeslice` of the thread's own time and, for a thread that takes
-/// many turns, by `chaos_turns_per_slice` of its turns
+/// How many chaos timer-slice change points may pass a runnable thread that
+/// has run over, since its last committed turn, before the changing thread
+/// moves behind it ([`Scheduler::bound_chaos_starvation`]), and the fewest for
+/// a thread that has not yet run ([`chaos_passover_bound_for`]). Each pass
+/// ends a slice, capped by `--max-timeslice` of the thread's own time and, for
+/// a thread that takes many turns, by `chaos_turns_per_slice` of its turns
 /// (`Scheduler::chaos_slice_spent_in_turns`), or at once while a thread that
 /// has not yet run is overdue (`Scheduler::chaos_first_turn_overdue`), so a
-/// passed-over thread waits at most this many slices of a thread that never
-/// blocks.
+/// passed-over thread that has run waits at most this many slices of a thread
+/// that never blocks.
 const CHAOS_PASSOVER_BOUND: u32 = 2;
+
+/// The slices a runnable thread that has NOT YET RUN may be passed over
+/// through, in virtual nanoseconds of the changing thread's effective maximum
+/// timeslice, before the starvation bound moves it ahead: two slices of 1 ms
+/// ([`chaos_passover_bound_for`]), up to [`CHAOS_PASSOVER_NEW_THREAD_CAP`]
+/// slices. It is a count of change points derived from the maximum, not
+/// accumulated own time.
+///
+/// The value was chosen with two tests in view. Below, the planted race of
+/// tests/chaos/lock_granularity.c needs its writer passed over 14 times at
+/// 50 us slices in its worst measured seed, 0.7 ms of passing slices. Above,
+/// 2 ms is the most that keeps two change points under 1 ms slices, where
+/// `chaos_bounds_how_long_a_spinner_keeps_a_new_thread_waiting` pins a new
+/// thread's wait at no more than 4 ms.
+const CHAOS_PASSOVER_FLOOR_NANOS: u64 = 2_000_000;
+
+/// The most change points that may pass a runnable thread that has not yet
+/// run over ([`chaos_passover_bound_for`]): the floor's count at 50 us slices.
+/// Under shorter maxima the floor would ask for more (2,000 at 1 us); the cap
+/// keeps a new thread's wait to at most this many of the changing thread's
+/// slices, so the floor reaches 2 ms of passing slices from 50 us up and 40
+/// slices below.
+const CHAOS_PASSOVER_NEW_THREAD_CAP: u32 = 40;
+
+/// How many change points may pass a runnable thread that has not yet run
+/// over before the changing thread moves behind it
+/// ([`Scheduler::bound_chaos_starvation`]), for a changing thread whose slices
+/// run under the maximum timeslice `max_timeslice` virtual nanoseconds
+/// (`Scheduler::chaos_passover_bound` gives it the post-crash bound once its
+/// process has switched): as many slices as [`CHAOS_PASSOVER_FLOOR_NANOS`]
+/// takes, at least [`CHAOS_PASSOVER_BOUND`] and at most
+/// [`CHAOS_PASSOVER_NEW_THREAD_CAP`]. That is 2 for every maximum of 1 ms or
+/// more, the default 200 ms included, and 40 at 50 us and below. A thread that
+/// has run keeps [`CHAOS_PASSOVER_BOUND`] (`Scheduler::chaos_passover_bound`).
+///
+/// Counted in change points alone, the bound held a passed-over thread for
+/// at most two slices whatever their length, so a shorter maximum shortened
+/// the longest starvation of a new thread chaos could explore with it: at
+/// 50 us, about 100 us of the other threads' work. A race whose window opens
+/// only after another thread has run that long without the new one was out
+/// of reach at every seed: the writer of tests/chaos/lock_granularity.c must
+/// be passed over 10 to 14 times at 50 us. Threads that have run keep the
+/// two-slice alternation, which races with a short window need. Slices
+/// shortened only by `--target-timeslice` or `--chaos-timeslice-range` keep
+/// the bound their maximum gives.
+///
+/// Liveness. A passed-over thread still moves ahead at its bound, and each
+/// pass is still a slice that ends as before, so this introduces no newly
+/// identified unbounded wait relative to the two-slice rule under the same
+/// assumptions. A new thread's finite wait may be longer by design: up to 40
+/// of the changing thread's slices instead of 2. The two-slice rule's own
+/// wait in global virtual time is not bounded by a proof here, and this rule
+/// does not supply one. The bound is not active under a preemption replay or
+/// while a schedule replay dictates the turns, which follow their recorded
+/// priorities, and under `hermit record`/`hermit replay`, whose maximum is
+/// never below 1 ms, it is 2.
+fn chaos_passover_bound_for(max_timeslice: Option<std::num::NonZeroU64>) -> u32 {
+    max_timeslice.map_or(CHAOS_PASSOVER_BOUND, |max| {
+        let slices = CHAOS_PASSOVER_FLOOR_NANOS.div_ceil(max.get());
+        u32::try_from(slices)
+            .unwrap_or(u32::MAX)
+            .clamp(CHAOS_PASSOVER_BOUND, CHAOS_PASSOVER_NEW_THREAD_CAP)
+    })
+}
 
 /// The fewest committed turns that end a chaos slice
 /// (`Scheduler::chaos_slice_spent_in_turns`), 200 ms of turn charges at the
@@ -6637,6 +6706,7 @@ impl Scheduler {
                 && cfg.sched_heuristic == crate::config::SchedHeuristic::None
                 && cfg.replay_preemptions_from.is_none(),
             chaos_passed_over: Default::default(),
+            chaos_max_timeslice: cfg.max_timeslice,
             chaos_turns_in_slice: Default::default(),
             chaos_turns_per_slice: cfg
                 .max_timeslice
@@ -21058,7 +21128,12 @@ impl Scheduler {
     /// once.
     ///
     /// Each runnable thread that `dettid`'s new priority still beats counts
-    /// one more pass. A thread passed over at [`CHAOS_PASSOVER_BOUND`] such
+    /// one more pass. A thread passed over at this change point's bound for it
+    /// (`chaos_passover_bound`: [`CHAOS_PASSOVER_BOUND`] change points for a
+    /// thread that has run, and for one that has not yet run when `dettid`'s
+    /// slices run under a maximum of 1 ms or more, a crashed process's
+    /// post-crash bound included; more under shorter ones, up to
+    /// [`CHAOS_PASSOVER_NEW_THREAD_CAP`]; [`chaos_passover_bound_for`]) such
     /// change points since its last committed turn moves ahead: `dettid` takes
     /// the priority one below it (numerically one greater, capped at
     /// `LAST_PRIORITY`), so the passed-over thread keeps the lead for all its
@@ -21081,10 +21156,13 @@ impl Scheduler {
     /// its own next change point, so the passed-over thread runs eventually.
     ///
     /// Deterministic: it reads only the priority map and run-queue membership
-    /// at this change point, in thread-ID order, and counts change only at
-    /// change points and committed turns; run-queue membership is the same
-    /// input turn selection reads. The priority it returns is the one recorded
-    /// for `dettid`, so a preemption replay restores it as a fixed priority.
+    /// at this change point, in thread-ID order, and the bound, from the
+    /// configured maximum timeslice, the recorded post-crash state of
+    /// `dettid`'s process and whether each passed-over thread has had a grant;
+    /// counts change only at change points and committed turns; run-queue
+    /// membership is the same input turn selection reads. The priority it
+    /// returns is the one recorded for `dettid`, so a preemption replay
+    /// restores it as a fixed priority.
     fn bound_chaos_starvation(&mut self, dettid: DetTid, drawn: Priority) -> Priority {
         if !self.chaos_bounds_starvation || self.schedule_replay_dictates_turns() {
             return drawn;
@@ -21095,16 +21173,21 @@ impl Scheduler {
             .filter(|(tid, _)| **tid != dettid && self.run_queue.can_be_passed_over(**tid))
             .map(|(tid, prio)| (*tid, *prio))
             .collect();
-        let starving_threads: Vec<(DetTid, Priority)> = queued
+        // Each queued thread this change point would pass at its bound, with
+        // the pass it would be.
+        let starving_threads: Vec<(DetTid, Priority, u32)> = queued
             .iter()
-            .filter(|(tid, prio)| {
-                *prio > drawn
-                    && self.chaos_passed_over.get(tid).copied().unwrap_or(0) + 1
-                        >= CHAOS_PASSOVER_BOUND
+            .filter(|(_, prio)| *prio > drawn)
+            .filter_map(|(tid, prio)| {
+                let pass = self.chaos_passed_over.get(tid).copied().unwrap_or(0) + 1;
+                if pass >= self.chaos_passover_bound(dettid, *tid) {
+                    Some((*tid, *prio, pass))
+                } else {
+                    None
+                }
             })
-            .copied()
             .collect();
-        let starving = starving_threads.iter().map(|(_, prio)| *prio).max();
+        let starving = starving_threads.iter().map(|(_, prio, _)| *prio).max();
         let priority = starving.map_or(drawn, |prio| (prio + 1).min(runqueue::LAST_PRIORITY));
         for (tid, prio) in queued {
             if prio > priority {
@@ -21112,28 +21195,47 @@ impl Scheduler {
             }
         }
         if priority != drawn {
+            let at_starving = || {
+                starving_threads
+                    .iter()
+                    .filter(|(_, prio, _)| Some(*prio) == starving)
+            };
             // A poller the bound counts only because a poll upgrade reached it
             // in the last band (`RunQueue::can_be_passed_over`) is named, so
             // that a log shows when the bound, and nothing else, retried it.
-            let last_band_poller = starving_threads
-                .iter()
-                .find(|(tid, prio)| {
-                    Some(*prio) == starving && !self.run_queue.contains_non_polling_tid(*tid)
-                })
-                .map(|(tid, _)| *tid);
-            if let Some(poller) = last_band_poller {
+            let last_band_poller =
+                at_starving().find(|(tid, ..)| !self.run_queue.contains_non_polling_tid(*tid));
+            if let Some(&(poller, _, pass)) = last_band_poller {
                 info!(
                     "[scheduler] chaos change point of dettid {}: priority {} drawn, {} taken, behind poller dettid {}, passed over at {} change points after a poll upgrade reached it in the last band",
-                    dettid, drawn, priority, poller, CHAOS_PASSOVER_BOUND
+                    dettid, drawn, priority, poller, pass
                 );
-            } else {
+            } else if let Some(&(_, _, pass)) = at_starving().next() {
                 info!(
                     "[scheduler] chaos change point of dettid {}: priority {} drawn, {} taken, behind a thread passed over at {} change points",
-                    dettid, drawn, priority, CHAOS_PASSOVER_BOUND
+                    dettid, drawn, priority, pass
                 );
             }
         }
         priority
+    }
+
+    /// The passover bound at a change point of `dettid` for passed-over thread
+    /// `waiter`: [`CHAOS_PASSOVER_BOUND`] once `waiter` has had a grant
+    /// (`chaos_had_turn`); until then [`chaos_passover_bound_for`] of the
+    /// maximum timeslice `dettid`'s slices run under, the configured one,
+    /// raised to its process's post-crash bound once the switch has taken it
+    /// (`post_crash_bound_for`), as `ThreadState::after_post_crash` raises the
+    /// slice bound. The inputs are configuration, the recorded post-crash
+    /// state and the committed grants, all deterministic.
+    fn chaos_passover_bound(&self, dettid: DetTid, waiter: DetTid) -> u32 {
+        if self.chaos_had_turn.contains(&waiter) {
+            return CHAOS_PASSOVER_BOUND;
+        }
+        chaos_passover_bound_for(self.chaos_max_timeslice.map(|max| {
+            self.post_crash_bound_for(dettid)
+                .map_or(max, |post_crash| post_crash.max(max))
+        }))
     }
 
     /// Helper for priority changepoint logic
@@ -22589,11 +22691,17 @@ impl Scheduler {
     /// consecutive grants on priority (`note_chaos_first_turn_waits`): 400 at
     /// the default settings, about 0.2 s of virtual time. While one has, every
     /// grant carries a zero deadline hint (`grant_deadline_hint`), so each
-    /// thread that runs ends its slice at its next check-in, and at two such
-    /// change points the starvation bound puts the changing thread behind the
-    /// new one (`bound_chaos_starvation`). A new thread then gets its first
-    /// turn within about 400 grants and a few hundred more turns, whatever
-    /// the threads ahead of it do.
+    /// thread that runs ends its slice at its next check-in, and at the
+    /// changing thread's bound of such change points (`chaos_passover_bound`:
+    /// two under slices of 1 ms or more, up to 40 under shorter ones) the
+    /// starvation bound puts the changing thread behind the new one
+    /// (`bound_chaos_starvation`). Under slices of 1 ms or more a new thread
+    /// then gets its first turn within about 400 grants and a few hundred more
+    /// turns, whatever the threads ahead of it do. The zero hint keeps at least
+    /// one turn charge of the thread's own time (`cap_timeslice_at_deadline`),
+    /// so it does not shorten a slice whose maximum is no longer than that
+    /// (0.5 ms at the default charge), and there the new thread waits through
+    /// its bound of the changing thread's slices.
     ///
     /// This covers what `chaos_slice_spent_in_turns` leaves out: a thread
     /// whose turns end sleeps at their deadlines, such as a loop of sleeps
@@ -43108,6 +43216,198 @@ mod test {
         scheduler.chaos_passed_over.insert(waiter, 1);
         scheduler.remove_blocking_entries(&waiter);
         assert!(!scheduler.chaos_passed_over.contains_key(&waiter));
+    }
+
+    /// For a thread that has not yet run, the bound is two change points under
+    /// every maximum timeslice of 1 ms or more, the default 200 ms included, as
+    /// the scheduler takes it from its configuration for a thread whose process
+    /// has not crashed; under shorter maxima it is as many slices as add up to
+    /// 2 ms, at most 40 (`chaos_passover_bound_for`).
+    #[test]
+    fn a_new_threads_chaos_passover_bound_is_two_from_1_ms_up_a_2_ms_floor_below_and_at_most_40() {
+        let bound = |nanos: u64| chaos_passover_bound_for(std::num::NonZeroU64::new(nanos));
+        assert_eq!(bound(200_000_000), 2);
+        assert_eq!(bound(1_000_000), 2);
+        assert_eq!(bound(999_999), 3);
+        assert_eq!(bound(100_000), 20);
+        assert_eq!(bound(50_000), 40);
+        assert_eq!(bound(49_999), 40);
+        assert_eq!(bound(1_000), 40);
+        assert_eq!(bound(1), 40);
+        assert_eq!(chaos_passover_bound_for(None), CHAOS_PASSOVER_BOUND);
+        for (max_timeslice, expected) in
+            [(200_000_000, 2), (1_000_000, 2), (50_000, 40), (1_000, 40)]
+        {
+            let scheduler = Scheduler::new(&Config {
+                chaos: true,
+                max_timeslice: std::num::NonZeroU64::new(max_timeslice),
+                ..Config::default()
+            });
+            assert_eq!(
+                scheduler.chaos_passover_bound(DetTid::from_raw(100), DetTid::from_raw(101)),
+                expected,
+                "{max_timeslice} ns"
+            );
+        }
+        let default = Scheduler::new(&Config {
+            chaos: true,
+            ..Config::default()
+        });
+        assert_eq!(
+            default.chaos_passover_bound(DetTid::from_raw(100), DetTid::from_raw(101)),
+            2
+        );
+    }
+
+    /// The floor is only for a thread that has not yet run: once it has had a
+    /// grant (`chaos_had_turn`), its bound is the two-slice rule's
+    /// `CHAOS_PASSOVER_BOUND` under every maximum (`chaos_passover_bound`).
+    #[test]
+    fn a_thread_that_has_run_keeps_the_two_slice_bound_under_every_maximum() {
+        for (max_timeslice, new) in [(200_000_000, 2), (200_000, 10), (50_000, 40), (1_000, 40)] {
+            let mut scheduler = Scheduler::new(&Config {
+                chaos: true,
+                max_timeslice: std::num::NonZeroU64::new(max_timeslice),
+                ..Config::default()
+            });
+            let (changer, waiter) = (DetTid::from_raw(100), DetTid::from_raw(101));
+            assert_eq!(
+                scheduler.chaos_passover_bound(changer, waiter),
+                new,
+                "{max_timeslice} ns, a thread that has not yet run"
+            );
+            scheduler.chaos_had_turn.insert(waiter);
+            assert_eq!(
+                scheduler.chaos_passover_bound(changer, waiter),
+                CHAOS_PASSOVER_BOUND,
+                "{max_timeslice} ns, a thread that has run"
+            );
+        }
+    }
+
+    /// Under 1 ms slices a passed-over thread still moves ahead at the second
+    /// change point, as under the default slices.
+    #[test]
+    fn under_1_ms_slices_a_chaos_change_point_yields_at_the_second_pass() {
+        let (mut scheduler, spinner, waiter) = chaos_spinner_and_waiter(
+            Config {
+                chaos: true,
+                max_timeslice: std::num::NonZeroU64::new(1_000_000),
+                ..Config::default()
+            },
+            500,
+            9820,
+        );
+        spinner_changepoint(&mut scheduler, spinner, 136, 1);
+        assert_eq!(scheduler.priorities[&spinner], 136);
+        assert_eq!(scheduler.chaos_passed_over.get(&waiter), Some(&1));
+        spinner_changepoint(&mut scheduler, spinner, 7043, 2);
+        assert_eq!(scheduler.priorities[&spinner], 9821);
+        assert_eq!(scheduler.run_queue.tentative_pop_next(), Some(waiter));
+        scheduler.run_queue.undo_tentative_pop();
+    }
+
+    /// Under 50 us slices the bound for a thread that has not yet run is 40
+    /// change points, so that the slices it waits through add up to 2 ms:
+    /// passed over 39 times, the waiter keeps waiting behind the spinner, and
+    /// at the 40th change point the spinner takes the priority one below it.
+    #[test]
+    fn under_50_us_slices_a_chaos_change_point_yields_only_at_the_fortieth_pass() {
+        let (mut scheduler, spinner, waiter) = chaos_spinner_and_waiter(
+            Config {
+                chaos: true,
+                max_timeslice: std::num::NonZeroU64::new(50_000),
+                ..Config::default()
+            },
+            500,
+            9820,
+        );
+        assert_eq!(scheduler.chaos_passover_bound(spinner, waiter), 40);
+        let next = |scheduler: &mut Scheduler| {
+            let next = scheduler.run_queue.tentative_pop_next();
+            scheduler.run_queue.undo_tentative_pop();
+            next
+        };
+        for pass in 1..=39_u32 {
+            spinner_changepoint(&mut scheduler, spinner, 136, u64::from(pass));
+            assert_eq!(scheduler.priorities[&spinner], 136, "pass {pass}");
+            assert_eq!(
+                scheduler.chaos_passed_over.get(&waiter),
+                Some(&pass),
+                "pass {pass}"
+            );
+            assert_eq!(next(&mut scheduler), Some(spinner), "pass {pass}");
+        }
+        spinner_changepoint(&mut scheduler, spinner, 7043, 40);
+        assert_eq!(scheduler.priorities[&spinner], 9821);
+        assert_eq!(next(&mut scheduler), Some(waiter));
+    }
+
+    /// Under 50 us slices a changer whose process has crashed runs its slices
+    /// under the 200 ms post-crash bound, so its bound is 2: it passes the
+    /// waiter once and moves behind it at its second change point. In the same
+    /// run a changer whose process has not crashed keeps its 50 us maximum: its
+    /// bound is 40 against the waiter while it has not yet run, and the
+    /// two-slice rule's 2 once it has.
+    #[test]
+    fn a_crashed_changer_takes_the_bound_of_its_post_crash_slices() {
+        let mut scheduler = Scheduler::new(&Config {
+            chaos: true,
+            max_timeslice: std::num::NonZeroU64::new(50_000),
+            post_crash_timeslice: std::num::NonZeroU64::new(200_000_000),
+            sequentialize_threads: true,
+            ..Config::default()
+        });
+        let crashed = DetTid::from_raw(100);
+        let unaffected = DetTid::from_raw(101);
+        let waiter = DetTid::from_raw(102);
+        for tid in [crashed, unaffected, waiter] {
+            register_known_thread(&mut scheduler, tid);
+        }
+        scheduler.priorities.insert(crashed, 500);
+        scheduler.priorities.insert(unaffected, 9900);
+        scheduler.priorities.insert(waiter, 9820);
+        for tid in [crashed, unaffected, waiter] {
+            scheduler.runqueue_push_back(tid);
+        }
+        assert_eq!(
+            scheduler.post_crash_step(
+                crashed,
+                crate::post_crash::PostCrashEvent::Delivered {
+                    signal: libc::SIGSEGV,
+                    default_action: true,
+                },
+            ),
+            std::num::NonZeroU64::new(200_000_000)
+        );
+        assert_eq!(scheduler.chaos_passover_bound(crashed, waiter), 2);
+        assert_eq!(scheduler.chaos_passover_bound(unaffected, waiter), 40);
+        let next = |scheduler: &mut Scheduler| {
+            let next = scheduler.run_queue.tentative_pop_next();
+            scheduler.run_queue.undo_tentative_pop();
+            next
+        };
+
+        // The crashed changer: one pass, then behind the waiter.
+        spinner_changepoint(&mut scheduler, crashed, 136, 1);
+        assert_eq!(scheduler.priorities[&crashed], 136);
+        assert_eq!(scheduler.chaos_passed_over.get(&waiter), Some(&1));
+        spinner_changepoint(&mut scheduler, crashed, 137, 2);
+        assert!(scheduler.priorities[&crashed] > scheduler.priorities[&waiter]);
+        assert_eq!(next(&mut scheduler), Some(waiter));
+        commit_a_turn(&mut scheduler, waiter);
+        assert!(!scheduler.chaos_passed_over.contains_key(&waiter));
+        assert_eq!(scheduler.chaos_passover_bound(unaffected, waiter), 2);
+
+        // The unaffected changer, against the waiter that has now run: one
+        // pass, and its second change point moves it behind.
+        spinner_changepoint(&mut scheduler, unaffected, 136, 3);
+        assert_eq!(scheduler.priorities[&unaffected], 136);
+        assert_eq!(scheduler.chaos_passed_over.get(&waiter), Some(&1));
+        assert_eq!(next(&mut scheduler), Some(unaffected));
+        spinner_changepoint(&mut scheduler, unaffected, 7043, 4);
+        assert!(scheduler.priorities[&unaffected] > scheduler.priorities[&waiter]);
+        assert_eq!(next(&mut scheduler), Some(waiter));
     }
 
     /// A waiter at the last priority has no band below it: the spinner shares

@@ -30269,6 +30269,193 @@ fn chaos_bounds_how_long_a_spinner_keeps_a_new_thread_waiting() {
     assert!(waited <= 4, "the new thread waited {waited} ms");
 }
 
+/// Under 50 us slices the starvation bound counts 40 change points for a
+/// thread that has not yet run, as many slices as add up to 2 ms
+/// (`chaos_passover_bound_for` in detcore's scheduler), so a race whose window
+/// opens only after one thread has run a few hundred microseconds without a
+/// new one stays reachable, while the bound still ends a new thread's wait
+/// behind a busy-wait. With sched seed 15 the spinner passes the new thread
+/// over at 39 change points and moves behind it at the 40th, which the INFO
+/// log names (if a later change makes this seed stop reaching the bound,
+/// qualify another seed that does; never move the limits below to keep this
+/// one).
+///
+/// The limits asserted here are empirical for this seed, whose run is
+/// deterministic; they are not a proven bound. Under the rule of two change
+/// points it prints 4 and never reaches a 40th change point, so the test
+/// fails there. Under this rule its 40 passes alone cost at most
+/// 40 * (50 us + 250 ns + 0.5 ms) = 22.01 ms (each of main's slices ends at a
+/// getpid, 250 ns in `syscall_time::cost_ns`, and one 0.5 ms turn charge
+/// follows each change point), and the rest is the clone, the new thread's
+/// start and exit and main's resumption. An upper limit of 25 flags anything
+/// that adds more than a few turn charges to this schedule. One run prints its
+/// INFO log, which a `--verify` run keeps for its comparison instead; a second
+/// run under `--verify-strict` must reach bitwise parity, having compared INFO
+/// messages on both sides, and print the same wait.
+#[test]
+fn under_50_us_slices_the_chaos_floor_bounds_how_long_a_spinner_keeps_a_new_thread_waiting() {
+    let _guard = hermit_run_guard();
+    let guest = chaos_spinner_and_new_thread_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let report = directory.path().join("verify.json");
+    let report_arg = report.to_str().expect("report path should be UTF-8");
+    let run = [
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--chaos",
+        "--sched-seed=15",
+        "--max-timeslice=50000",
+    ];
+    let waited_ms = |output: &Output| -> u64 {
+        let stdout = stdout(output);
+        stdout
+            .strip_prefix("worker ran after ")
+            .and_then(|rest| rest.strip_suffix(" ms\n"))
+            .and_then(|ms| ms.parse().ok())
+            .unwrap_or_else(|| panic!("unexpected output {stdout:?}"))
+    };
+
+    let mut logged_args = vec!["--log=info"];
+    logged_args.extend(run);
+    logged_args.extend(["--", guest]);
+    let logged = hermit(&logged_args);
+    assert_success(&logged, &logged_args);
+    assert!(
+        stderr(&logged).contains("behind a thread passed over at 40 change points"),
+        "the spinner never moved behind the new thread at the 40th change point"
+    );
+    let waited = waited_ms(&logged);
+    assert!(
+        waited > 4 && waited <= 25,
+        "the new thread waited {waited} ms; the empirical limit for this seed is 25 ms, and \
+         4 ms or less means the floor did not act"
+    );
+
+    let mut verified_args = run.to_vec();
+    verified_args.extend(["--verify", "--verify-strict", "--verify-json", report_arg]);
+    verified_args.extend(["--", guest]);
+    let verified = hermit(&verified_args);
+    assert_success(&verified, &verified_args);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("strict verification wrote no verdict"))
+            .expect("strict verification verdict is valid JSON");
+    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
+    for side in ["left", "right"] {
+        assert!(
+            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
+            "no INFO messages compared: {verdict}"
+        );
+    }
+    assert_eq!(
+        waited_ms(&verified),
+        waited,
+        "the verified run waited otherwise"
+    );
+}
+
+/// A preemption replay reproduces the decisions the bound took under 50 us
+/// slices, where it counts 40 change points for a thread that has not yet run
+/// (`chaos_passover_bound_for` in detcore's scheduler): the record of sched
+/// seed 15, whose spinner moves behind the new thread at its 40th change
+/// point, holds the spinner at one below the new thread's priority, and its
+/// replay under sched seed 7 (whose own run prints another wait) prints the
+/// same wait and re-records the same priorities and preemption RCB counts. A
+/// preemption replay applies no bound of its own (it follows the recorded
+/// priorities), so only the record can have produced them.
+#[test]
+fn a_chaos_schedule_bounded_at_40_change_points_replays_as_recorded() {
+    let _guard = hermit_run_guard();
+    let guest = chaos_spinner_and_new_thread_guest()
+        .to_str()
+        .expect("guest path should be UTF-8");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let recorded = directory.path().join("recorded.json");
+    let replayed = directory.path().join("replayed.json");
+    let common = [
+        "run",
+        "--strict",
+        "--base-env=minimal",
+        "--epoch=2026-01-01T00:00:00Z",
+        "--chaos",
+        "--max-timeslice=50000",
+    ];
+    let mut record_args = vec!["--log=info"];
+    record_args.extend(common);
+    record_args.extend([
+        "--sched-seed=15",
+        "--record-preemptions-to",
+        recorded.to_str().unwrap(),
+        "--",
+        guest,
+    ]);
+    let record = hermit(&record_args);
+    assert_success(&record, &record_args);
+    // The priority the bound gave the spinner at its 40th change point.
+    let record_log = stderr(&record);
+    let taken: u64 = record_log
+        .lines()
+        .find_map(|line| {
+            let (head, _) =
+                line.split_once(" taken, behind a thread passed over at 40 change points")?;
+            head.rsplit(' ').next()?.parse().ok()
+        })
+        .unwrap_or_else(|| panic!("the recorded run never reached the bound of 40"));
+    let mut fresh_args: Vec<&str> = common.to_vec();
+    fresh_args.extend(["--sched-seed=7", "--", guest]);
+    let fresh = hermit(&fresh_args);
+    assert_success(&fresh, &fresh_args);
+    assert_ne!(
+        stdout(&fresh),
+        stdout(&record),
+        "seed 7 must schedule differently for the replay below to show anything"
+    );
+    let mut replay_args: Vec<&str> = common.to_vec();
+    replay_args.extend([
+        "--sched-seed=7",
+        "--replay-preemptions-from",
+        recorded.to_str().unwrap(),
+        "--record-preemptions-to",
+        replayed.to_str().unwrap(),
+        "--",
+        guest,
+    ]);
+    let replay = hermit(&replay_args);
+    assert_success(&replay, &replay_args);
+    assert_eq!(stdout(&replay), stdout(&record));
+
+    // Each thread's priorities, in order, and its preemption RCB counts.
+    let schedule = |path: &Path| -> Vec<(String, Vec<u64>, serde_json::Value)> {
+        let json = hermit_test::recorded_preemption_json(path);
+        let threads = json["per_thread"].as_object().expect("per_thread");
+        threads
+            .iter()
+            .map(|(tid, thread)| {
+                let mut priorities: Vec<u64> = thread["prio_changes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|change| change[1].as_u64().unwrap())
+                    .collect();
+                priorities.push(thread["final_prio"].as_u64().unwrap());
+                (tid.clone(), priorities, thread["preemption_rcbs"].clone())
+            })
+            .collect()
+    };
+    let recorded = schedule(&recorded);
+    assert_eq!(schedule(&replayed), recorded);
+    // The record holds the priority the bound took, so the replay follows it.
+    assert!(
+        recorded
+            .iter()
+            .any(|(_, priorities, _)| priorities.contains(&taken)),
+        "the record does not hold the bounded priority {taken}: {recorded:?}"
+    );
+}
+
 /// A schedule replay of a `--cap-preemption-charge` chaos recording keeps the
 /// recording's clock. Two threads make short syscalls under a logical 20 us
 /// `--target-timeslice` (no PMU needed), so nearly every turn ends an expired
