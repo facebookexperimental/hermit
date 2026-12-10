@@ -144,6 +144,7 @@
 #[path = "lib/rust_script_prelude.rs"]
 mod rust_script_prelude;
 
+use std::borrow::Cow;
 use std::process::Command;
 use std::process::ExitCode;
 
@@ -763,12 +764,13 @@ fn header_symbol(name: &str) -> Option<String> {
 /// disambiguator hashes, no type suffix on const generic values,
 /// and any `.suffix` (`.llvm.N`, `.cold`) dropped. `None` for a
 /// name that is not v0 or uses a form decoded here only partly:
-/// punycode identifiers, consts other than integers, bool, char and
-/// the placeholder `_`, integer consts of more than 16 hex digits and
-/// char consts of more than 8 (binutils leaves the second mangled
-/// too), more than 200 levels of nesting (binutils allows about
-/// 1024), and names whose demangling exceeds `MAX_DEMANGLED_BYTES` or
-/// `MAX_DEMANGLE_STEPS`.
+/// Punycode that does not decode, a Punycode ABI name (binutils
+/// refuses it too), consts other than integers, bool, char and the
+/// placeholder `_`, unsigned integer consts of more than 16 hex digits
+/// and char consts of more than 8 (binutils leaves the char consts
+/// mangled too), more than 200 levels of nesting (binutils allows
+/// about 1024), and names whose demangling exceeds
+/// `MAX_DEMANGLED_BYTES` or `MAX_DEMANGLE_STEPS`.
 fn demangle_v0(symbol: &str) -> Option<String> {
     let mangled = symbol.strip_prefix("_R")?;
     let mangled = mangled.split('.').next().unwrap_or(mangled);
@@ -910,19 +912,23 @@ impl<'a> V0<'a> {
         std::str::from_utf8(&sym[start..self.at]).ok()?.parse().ok()
     }
 
-    /// An undisambiguated identifier: length, an optional `_`
-    /// separator, then the bytes. Punycode (`u`) is not decoded.
-    fn ident(&mut self) -> Option<&'a str> {
-        if self.peek() == Some(b'u') {
-            return None;
-        }
+    /// An undisambiguated identifier: an optional `u` (Punycode), the
+    /// length, an optional `_` separator, then the bytes. A Punycode
+    /// identifier is decoded to the Unicode name binutils prints.
+    fn ident(&mut self) -> Option<Cow<'a, str>> {
+        let punycode = self.eat(b'u');
         let len = self.decimal()?;
         self.eat(b'_');
         let end = self.at.checked_add(len)?;
         let sym = self.sym;
         let bytes = sym.get(self.at..end)?;
         self.at = end;
-        std::str::from_utf8(bytes).ok()
+        let text = std::str::from_utf8(bytes).ok()?;
+        if punycode {
+            decode_punycode(text).map(Cow::Owned)
+        } else {
+            Some(Cow::Borrowed(text))
+        }
     }
 
     /// Run `f` at an earlier position (`B` already eaten), then
@@ -965,7 +971,7 @@ impl<'a> V0<'a> {
                 b'C' => {
                     d.tagged_base62(b's')?;
                     let name = d.ident()?;
-                    d.out.push_str(name);
+                    d.out.push_str(&name);
                 }
                 b'N' => {
                     let namespace = d.bump()?;
@@ -984,12 +990,12 @@ impl<'a> V0<'a> {
                         }
                         if !name.is_empty() {
                             d.out.push(':');
-                            d.out.push_str(name);
+                            d.out.push_str(&name);
                         }
                         d.out.push_str(&format!("#{disambiguator}}}"));
                     } else if !name.is_empty() {
                         d.out.push_str("::");
-                        d.out.push_str(name);
+                        d.out.push_str(&name);
                     }
                 }
                 b'M' | b'X' | b'Y' => {
@@ -1151,6 +1157,9 @@ impl<'a> V0<'a> {
             None
         } else if self.eat(b'C') {
             Some("C".to_string())
+        } else if self.peek() == Some(b'u') {
+            // binutils refuses a Punycode ABI name (rust-demangle.c, lines 961-975).
+            return None;
         } else {
             Some(self.ident()?.replace('_', "-"))
         };
@@ -1177,7 +1186,7 @@ impl<'a> V0<'a> {
             self.out.push_str(if open { ", " } else { "<" });
             open = true;
             let name = self.ident()?;
-            self.out.push_str(name);
+            self.out.push_str(&name);
             self.out.push_str(" = ");
             self.ty()?;
         }
@@ -1208,22 +1217,24 @@ impl<'a> V0<'a> {
         }
     }
 
-    /// A const generic value: integers in decimal, bool, char escaped
-    /// as binutils escapes it, and the placeholder `_`. Other const
-    /// kinds, integers of more than 16 hex digits and chars of more
-    /// than 8 are not decoded.
+    /// A const generic value: integers as binutils prints them (see
+    /// `const_uint`), bool, char escaped as binutils escapes it, and
+    /// the placeholder `_`. Other const kinds, unsigned integers of
+    /// more than 16 hex digits, and chars of more than 8 are not
+    /// decoded.
     fn konst(&mut self) -> Option<()> {
         if self.eat(b'B') {
             return self.backref(|d| d.konst());
         }
         match self.bump()? {
             b'p' => self.out.push('_'),
-            b'h' | b't' | b'm' | b'y' | b'o' | b'j' => self.const_uint()?,
+            b'h' | b't' | b'm' | b'y' | b'o' | b'j' => self.const_uint(false)?,
             b'a' | b's' | b'l' | b'x' | b'n' | b'i' => {
-                if self.eat(b'n') {
+                let negative = self.eat(b'n');
+                if negative {
                     self.out.push('-');
                 }
-                self.const_uint()?;
+                self.const_uint(true)?;
             }
             b'b' => match self.hex_nibbles()? {
                 "0" => self.out.push_str("false"),
@@ -1261,19 +1272,27 @@ impl<'a> V0<'a> {
         (!nibbles.is_empty() && self.eat(b'_')).then_some(nibbles)
     }
 
-    /// The value of at most 16 hex nibbles. binutils prints a longer
-    /// value in an altered hex form, which is not reproduced.
-    fn hex_value(&mut self) -> Option<u64> {
+    /// An integer const's digits as binutils 2.37 prints them: at
+    /// most 16 hex nibbles as a decimal value; more as binutils'
+    /// altered hex form, `0x`, the nibbles without the first one, and
+    /// `_`, after the `-` of a negative value. That form is on record
+    /// only for signed values (40 real zerocopy `i128` symbols, 37
+    /// positive and 3 negative, captured from the pinned objdump), so
+    /// `long_form_on_record` is true only for signed ones; an unsigned
+    /// integer of more than 16 nibbles is not decoded.
+    fn const_uint(&mut self, long_form_on_record: bool) -> Option<()> {
         let nibbles = self.hex_nibbles()?;
         if nibbles.len() > 16 {
-            return None;
+            if !long_form_on_record {
+                return None;
+            }
+            self.out.push_str("0x");
+            self.out.push_str(nibbles.get(1..)?);
+            self.out.push('_');
+        } else {
+            let value = u64::from_str_radix(nibbles, 16).ok()?;
+            self.out.push_str(&value.to_string());
         }
-        u64::from_str_radix(nibbles, 16).ok()
-    }
-
-    fn const_uint(&mut self) -> Option<()> {
-        let value = self.hex_value()?;
-        self.out.push_str(&value.to_string());
         Some(())
     }
 }
@@ -1290,6 +1309,79 @@ fn push_escaped_char(out: &mut String, code: u32) {
         0x21..=0x7d => out.extend(char::from_u32(code)),
         _ => out.push_str(&format!("\\u{{{code:x}}}")),
     }
+}
+
+/// A v0 Punycode identifier's bytes decoded to its Unicode name:
+/// RFC 3492's bootstring decoding (base 36, tmin 1, tmax 26, skew
+/// 38, damp 700, initial bias 72, initial code point 128), with v0's
+/// `_` in place of `-` as the delimiter. The basic code points are
+/// the ASCII bytes before the last `_` (none without one); the rest
+/// are lowercase delta digits. Anything else, an overflow, or a code
+/// point that is not a char gives `None`, so the name stays as
+/// objdump printed it and is counted as undecoded.
+fn decode_punycode(encoded: &str) -> Option<String> {
+    const BASE: u32 = 36;
+    const TMIN: u32 = 1;
+    const TMAX: u32 = 26;
+    let (basic, deltas) = match encoded.rfind('_') {
+        Some(at) => (&encoded[..at], &encoded[at + 1..]),
+        None => ("", encoded),
+    };
+    if !basic.is_ascii() || deltas.is_empty() {
+        return None;
+    }
+    let mut out: Vec<char> = basic.chars().collect();
+    let (mut code, mut index, mut bias) = (128u32, 0u32, 72u32);
+    let mut digits = deltas.bytes();
+    let mut next = digits.next();
+    while next.is_some() {
+        let old_index = index;
+        let mut weight = 1u32;
+        let mut k = BASE;
+        loop {
+            let digit = match next? {
+                byte @ b'a'..=b'z' => u32::from(byte - b'a'),
+                byte @ b'0'..=b'9' => u32::from(byte - b'0') + 26,
+                _ => return None,
+            };
+            next = digits.next();
+            index = index.checked_add(digit.checked_mul(weight)?)?;
+            let threshold = if k <= bias {
+                TMIN
+            } else if k >= bias + TMAX {
+                TMAX
+            } else {
+                k - bias
+            };
+            if digit < threshold {
+                break;
+            }
+            weight = weight.checked_mul(BASE - threshold)?;
+            k = k.checked_add(BASE)?;
+        }
+        let points = u32::try_from(out.len()).ok()?.checked_add(1)?;
+        bias = punycode_adapt(index - old_index, points, old_index == 0);
+        code = code.checked_add(index / points)?;
+        index %= points;
+        out.insert(usize::try_from(index).ok()?, char::from_u32(code)?);
+        index += 1;
+    }
+    Some(out.into_iter().collect())
+}
+
+/// RFC 3492's bias adaptation.
+fn punycode_adapt(delta: u32, points: u32, first: bool) -> u32 {
+    const BASE: u32 = 36;
+    const TMIN: u32 = 1;
+    const TMAX: u32 = 26;
+    let mut delta = delta / if first { 700 } else { 2 };
+    delta += delta / points;
+    let mut k = 0;
+    while delta > ((BASE - TMIN) * TMAX) / 2 {
+        delta /= BASE - TMIN;
+        k += BASE;
+    }
+    k + (BASE - TMIN + 1) * delta / (delta + 38)
 }
 
 /// The basic types of the v0 grammar.
@@ -1852,7 +1944,7 @@ mod tests {
         for name in [
             "_RNvC",                      // truncated
             "_RNvCs1_6hermit3fooX",       // trailing junk
-            "_RNvCs1_6hermitu3foo",       // punycode: objdump decodes it, this does not
+            "_RNvCs1_6hermitu3FOO",       // punycode with uppercase digits: not decoded
             "_R1NvCs1_6hermit3foo",       // a later encoding version
             "_RNvB1_3foo",                // a backref to itself
             "_RINvCs1_6hermit3fooKeE",    // a str const, not decoded here
@@ -1861,8 +1953,11 @@ mod tests {
             // 9 hex digits: binutils leaves a char of more than 8 mangled
             "_RINvCs1_6hermit3fooKc100000000_E",
             "_RINvCs1_6hermit3fooKc000000061_E",
-            // 17 hex digits: binutils prints an altered hex form, not reproduced
+            // an UNSIGNED integer of 17 hex digits: binutils prints an
+            // altered hex form, reproduced here only for signed ones
             "_RINvCs1_6hermit3fooKj10000000000000000_E",
+            // a Punycode ABI name, which binutils refuses (rust-demangle.c 961-975)
+            "_RINvCs1_6hermit3fooFUKu30____7hkackfecea1cbdathfdh9hlq6ymEhE",
         ] {
             assert_eq!(demangle_v0(name), None, "{name}");
             assert_eq!(header_symbol(name), None, "{name}");
@@ -2040,7 +2135,7 @@ mod tests {
             "\
 0000000000401000 <_RNvC>:
   401000:\tc5 f8 77             \tvzeroupper
-0000000000401010 <_RNvCs1_6hermitu3foo>:
+0000000000401010 <_RNvCs1_6hermitu3FOO>:
   401010:\tc3                   \tret
 0000000000401020 <_RNvC>:
   401020:\tc3                   \tret
@@ -2056,7 +2151,60 @@ mod tests {
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            ["_RNvC", "_RNvCs1_6hermitu3foo"]
+            ["_RNvC", "_RNvCs1_6hermitu3FOO"]
+        );
+    }
+
+    /// Four REAL undecoded names, captured from the hermit binary (F3
+    /// r7's records), each with the name the pinned binutils 2.37
+    /// objdump printed for it (`-d -C` for the first three, `-t -C` for
+    /// the fourth). They hold Punycode identifiers (zerocopy's `ẕ` field
+    /// types) and, in the third and fourth, a positive and a negative
+    /// integer const of more than 16 hex digits, which binutils prints
+    /// in its altered hex form.
+    #[test]
+    fn punycode_names_and_long_consts_decode_as_binutils_prints_them() {
+        for (mangled, expected) in [
+            (
+                "_RNvXNvNvNvNvNtNtCsjx8jjGltwKf_12kvm_bindings6x86_6412fam_wrapperss0_1__1__1__s3_1__NtBa_10kvm_xsave2INtCs8EqEWJ1pLRN_8zerocopy8HasFieldNtNtB1D_15project_clients18TryFromBytesDeriveNtB4_u10xsave_gz1bKnn1_Kn6576617378_E46only_derive_is_allowed_to_implement_this_trait",
+                "<kvm_bindings::x86_64::fam_wrappers::kvm_xsave2 as zerocopy::HasField<zerocopy::project_clients::TryFromBytesDerive, kvm_bindings::x86_64::fam_wrappers::_::_::_::ẕxsave, -1, 435777794936>>::only_derive_is_allowed_to_implement_this_trait",
+            ),
+            (
+                "_RNvXNvNvNvNvNtNtCsjx8jjGltwKf_12kvm_bindings6x86_6412fam_wrapperss0_1__1__1__s_1__NtBa_10kvm_xsave2INtCs8EqEWJ1pLRN_8zerocopy8HasFieldNtNtB1C_15project_clients18TryFromBytesDeriveNtB4_u7len_efzKnn1_Kn6e656c_E46only_derive_is_allowed_to_implement_this_trait",
+                "<kvm_bindings::x86_64::fam_wrappers::kvm_xsave2 as zerocopy::HasField<zerocopy::project_clients::TryFromBytesDerive, kvm_bindings::x86_64::fam_wrappers::_::_::_::ẕlen, -1, 7234924>>::only_derive_is_allowed_to_implement_this_trait",
+            ),
+            (
+                "_RNvXNvNvNvNvNtNtCsjx8jjGltwKf_12kvm_bindings6x86_646nesteds2_1__1__1__s3_1__NtBa_25kvm_vmx_nested_state_dataINtCs8EqEWJ1pLRN_8zerocopy8HasFieldNtNtB1L_15project_clients18TryFromBytesDeriveNtB4_u18shadow_vmcs12_o91gKnn1_Kn323173636d765f776f64616873_E46only_derive_is_allowed_to_implement_this_trait",
+                "<kvm_bindings::x86_64::nested::kvm_vmx_nested_state_data as zerocopy::HasField<zerocopy::project_clients::TryFromBytesDerive, kvm_bindings::x86_64::nested::_::_::_::ẕshadow_vmcs12, -1, 0x23173636d765f776f64616873_>>::only_derive_is_allowed_to_implement_this_trait",
+            ),
+            (
+                "_RNvXNvNvNvNvNtNtCsjx8jjGltwKf_12kvm_bindings6x86_648bindingss2W_1__1__1__sH_1__NtBa_13kvm_pic_stateINtCs8EqEWJ1pLRN_8zerocopy8HasFieldNtNtB1C_15project_clients18TryFromBytesDeriveNtB4_u23rotate_on_auto_eoi_tp3jKnn1_Knn7038b141a60bebea1ed93a4b10c1efec_E46only_derive_is_allowed_to_implement_this_trait",
+                "<kvm_bindings::x86_64::bindings::kvm_pic_state as zerocopy::HasField<zerocopy::project_clients::TryFromBytesDerive, kvm_bindings::x86_64::bindings::_::_::_::ẕrotate_on_auto_eoi, -1, -0x038b141a60bebea1ed93a4b10c1efec_>>::only_derive_is_allowed_to_implement_this_trait",
+            ),
+        ] {
+            assert_eq!(demangle_v0(mangled).as_deref(), Some(expected), "{mangled}");
+            assert_eq!(
+                header_symbol(mangled).as_deref(),
+                Some(expected),
+                "{mangled}"
+            );
+        }
+    }
+
+    /// binutils 2.37's own test pair for a Punycode identifier of many
+    /// characters, copied byte for byte from its
+    /// `libiberty/testsuite/rust-demangle-expected` (lines 181-182). It
+    /// needs the adapted bias, insertions away from position 0 and a
+    /// basic part of only `_`, which the four real names above do not.
+    #[test]
+    fn punycode_identifier_of_many_characters_decodes_as_binutils_tests_it() {
+        let mangled = "_RNqCs4fqI2P2rA04_11utf8_identsu30____7hkackfecea1cbdathfdh9hlq6y";
+        let expected = "utf8_idents::საჭმელად_გემრიელი_სადილი";
+        assert_eq!(demangle_v0(mangled).as_deref(), Some(expected), "{mangled}");
+        assert_eq!(
+            header_symbol(mangled).as_deref(),
+            Some(expected),
+            "{mangled}"
         );
     }
 }
