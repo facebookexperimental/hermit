@@ -1098,7 +1098,12 @@ where
 /// Like [`det_test_fn_with_config`], but runs and compares exactly `repetitions` times.
 ///
 /// Each repetition includes the tracer and guest in a fresh PID namespace with
-/// matching procfs. Container maps the caller's effective uid/gid to the same
+/// matching procfs, and in a private network namespace holding only loopback
+/// (`Container::local_networking_only`), so the ports, netlink ids and abstract
+/// socket names its guest binds are its own; the tests that show what host
+/// network state does to a guest use
+/// [`det_test_fn_with_config_repetitions_on_host_network`] instead.
+/// Container maps the caller's effective uid/gid to the same
 /// numeric values. A fresh user namespace still changes the capability/group
 /// context; this is not transparent isolation for arbitrary credential tests.
 /// The oracle consumes the actual global state in that child;
@@ -1121,6 +1126,51 @@ pub fn det_test_fn_with_config_repetitions<F, O>(
     F: Fn() + Send + Sync + 'static,
     O: Fn(&Output, <Detcore as Tool>::GlobalState),
 {
+    repeat_function_test(repetitions, isdet, f, config, oracle, GuestNetwork::Private);
+}
+
+/// As [`det_test_fn_with_config_repetitions`], but the tracer and guest share
+/// the host's network namespace instead of having one of their own, so ports,
+/// netlink ids and abstract socket names the host holds reach the guest.
+///
+/// Only the tests that show what host network state does to a guest call
+/// this; nothing else may. Every other test runs in a private namespace, so
+/// that concurrent copies of a test, or anything else on the host, cannot
+/// change what its guest sees.
+pub fn det_test_fn_with_config_repetitions_on_host_network<F, O>(
+    repetitions: u64,
+    isdet: bool,
+    f: F,
+    config: Config,
+    oracle: O,
+) where
+    F: Fn() + Send + Sync + 'static,
+    O: Fn(&Output, <Detcore as Tool>::GlobalState),
+{
+    repeat_function_test(repetitions, isdet, f, config, oracle, GuestNetwork::Host);
+}
+
+/// The network namespace a function test's repetitions run in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuestNetwork {
+    /// A namespace of each repetition's own, holding only loopback.
+    Private,
+    /// The host's namespace, for
+    /// [`det_test_fn_with_config_repetitions_on_host_network`] only.
+    Host,
+}
+
+fn repeat_function_test<F, O>(
+    repetitions: u64,
+    isdet: bool,
+    f: F,
+    config: Config,
+    oracle: O,
+    network: GuestNetwork,
+) where
+    F: Fn() + Send + Sync + 'static,
+    O: Fn(&Output, <Detcore as Tool>::GlobalState),
+{
     assert!(repetitions > 0, "at least one test repetition is required");
     // The driver below forks this process. Holding the session serializer
     // across the fork and the child's whole run means the fork happens
@@ -1135,7 +1185,7 @@ pub fn det_test_fn_with_config_repetitions<F, O>(
     // Borrow the caller's values: only child-created configs/runtime/state are
     // consumed in children, and the caller drops its originals after the wait.
     run_function_test_driver(|| {
-        compare_function_repetitions(repetitions, isdet, &f, &config, &oracle);
+        compare_function_repetitions(repetitions, isdet, &f, &config, &oracle, network);
     });
 }
 
@@ -1145,6 +1195,7 @@ fn compare_function_repetitions<F, O>(
     f: &Arc<F>,
     config: &Config,
     oracle: &O,
+    network: GuestNetwork,
 ) where
     F: Fn() + Send + Sync + 'static,
     O: Fn(&Output, <Detcore as Tool>::GlobalState),
@@ -1157,7 +1208,7 @@ fn compare_function_repetitions<F, O>(
     let mut dts = DetTestState::default();
     for ix in 1..repetitions {
         println!("Test Run {}:", ix);
-        let (output, logs) = isolated_function_repetition(f, config, oracle).unwrap();
+        let (output, logs) = isolated_function_repetition(f, config, oracle, network).unwrap();
         println!("Oracle passed.");
         if isdet {
             println!("Comparing against prior run, if any.");
@@ -1165,7 +1216,7 @@ fn compare_function_repetitions<F, O>(
         }
     }
     println!("Test Run {}:", repetitions);
-    let (output, logs) = isolated_function_repetition(f, config, oracle).unwrap();
+    let (output, logs) = isolated_function_repetition(f, config, oracle, network).unwrap();
     println!("Oracle passed. Full stderr:");
     println!("{}", String::from_utf8_lossy(&output.stderr));
     println!("Full stdout:");
@@ -1244,31 +1295,42 @@ fn run_function_test_driver(run: impl Fn()) {
 // The fixed return type is the real Output and complete logs, never a stand-in
 // GlobalState. Keep the deferred result inseparable from its checked child exit,
 // even if serialization succeeds before child cleanup fails.
-fn in_function_pid_namespace<F, D>(run: F) -> Result<(Output, TracerLogs), RunError>
+fn in_function_pid_namespace<F, D>(
+    network: GuestNetwork,
+    run: F,
+) -> Result<(Output, TracerLogs), RunError>
 where
     F: FnMut() -> ((Output, TracerLogs), D),
 {
     let uid = unsafe { libc::geteuid() };
     let gid = unsafe { libc::getegid() };
-    Container::new()
+    let mut container = Container::new();
+    container
         .unshare(Namespace::PID)
         .map_uid(uid, uid)
         .map_gid(gid, gid)
-        .mount(Mount::proc().allow_readonly_fallback())
-        .run_with_deferred_drop(run)?
-        .finalize()
+        .mount(Mount::proc().allow_readonly_fallback());
+    if network == GuestNetwork::Private {
+        // A namespace of the repetition's own, holding only loopback: no port,
+        // netlink id or abstract socket name the guest binds is shared with
+        // another process, so concurrent copies of a test (a stress run starts
+        // several at once) cannot change what the guest sees.
+        container.local_networking_only();
+    }
+    container.run_with_deferred_drop(run)?.finalize()
 }
 
 fn isolated_function_repetition<F, O>(
     f: &Arc<F>,
     config: &Config,
     oracle: &O,
+    network: GuestNetwork,
 ) -> Result<(Output, TracerLogs), RunError>
 where
     F: Fn() + Send + Sync + 'static,
     O: Fn(&Output, <Detcore as Tool>::GlobalState),
 {
-    in_function_pid_namespace(|| {
+    in_function_pid_namespace(network, || {
         // The Container clone callback is an extern-C boundary. Keep a Rust
         // panic's diagnostics, then exit unsuccessfully instead of unwinding
         // through that boundary or publishing a substitute successful value.
@@ -1759,7 +1821,7 @@ mod tests {
             }
         }
         super::run_function_test_driver(|| {
-            let result = super::in_function_pid_namespace(|| {
+            let result = super::in_function_pid_namespace(super::GuestNetwork::Private, || {
                 (
                     (
                         reverie::process::Output {

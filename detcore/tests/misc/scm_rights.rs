@@ -31,6 +31,7 @@
 //!
 //! Each run starts in a fresh PID namespace (`run_deterministically`).
 
+use std::ffi::CString;
 use std::io;
 use std::mem::size_of;
 use std::mem::size_of_val;
@@ -708,8 +709,8 @@ fn blocking_eventfd_status(received: c_int, what: &str) -> String {
 /// Detcore leaves the listener's pairing unknown instead of pairing the
 /// first accept with the absolute connect.
 fn a_connection_through_a_relative_path_does_not_shift_the_pairing() {
-    let directory = c"/tmp/hermit-detcore-scm-rights-relative";
-    let path = c"/tmp/hermit-detcore-scm-rights-relative/listener";
+    let directory = tagged_tmp_path("hermit-detcore-scm-rights-relative");
+    let path = CString::new(format!("{}/listener", directory.to_str().unwrap())).unwrap();
     unsafe {
         libc::mkdir(directory.as_ptr(), 0o700);
         libc::unlink(path.as_ptr());
@@ -779,11 +780,17 @@ fn a_connection_through_a_relative_path_does_not_shift_the_pairing() {
 /// absolute path from a changed root. The child calls only functions that
 /// allocate nothing.
 fn a_connection_from_a_chroot_does_not_shift_the_pairing() {
-    let jail = c"/tmp/hermit-detcore-scm-rights-jail";
-    let jail_tmp = c"/tmp/hermit-detcore-scm-rights-jail/tmp";
-    let outside = c"/tmp/hermit-detcore-scm-rights-chroot-listener";
-    let inside =
-        c"/tmp/hermit-detcore-scm-rights-jail/tmp/hermit-detcore-scm-rights-chroot-listener";
+    let jail = tagged_tmp_path("hermit-detcore-scm-rights-jail");
+    let jail_tmp = CString::new(format!("{}/tmp", jail.to_str().unwrap())).unwrap();
+    let outside = tagged_tmp_path("hermit-detcore-scm-rights-chroot-listener");
+    // The outside listener's path inside the jail: at most 97 of sun_path's
+    // 108 bytes.
+    let inside = CString::new(format!(
+        "{}{}",
+        jail.to_str().unwrap(),
+        outside.to_str().unwrap()
+    ))
+    .unwrap();
     unsafe {
         libc::mkdir(jail.as_ptr(), 0o755);
         libc::mkdir(jail_tmp.as_ptr(), 0o755);
@@ -815,8 +822,8 @@ fn a_connection_from_a_chroot_does_not_shift_the_pairing() {
         check(unsafe { libc::listen(listener, 2) }, "listen");
         listener
     };
-    let first_listener = listen_at(&outer, outside);
-    let second_listener = listen_at(&inner, inside);
+    let first_listener = listen_at(&outer, &outside);
+    let second_listener = listen_at(&inner, &inside);
     let (sent, go) = (pipe(), pipe());
     // A fork into a user namespace of its own, where the child may chroot.
     let child = unsafe {
@@ -1373,6 +1380,27 @@ fn loopback() -> [u8; 4] {
         assert!(pid < 1 << 22, "PID {pid} exceeds Linux's 22-bit limit");
         [127, 0x40 | (pid >> 16) as u8, (pid >> 8) as u8, pid as u8]
     })
+}
+
+/// A tag of this test process's own for the pathname tests' names under
+/// /tmp: its PID, seven digits wide (Linux PIDs fit in 22 bits), so that
+/// concurrent copies of a test (a stress run starts several at once) never
+/// share a directory or a socket path, and every name keeps one length. Set
+/// before the guest forks, which inherits it, as [`loopback`] is: the
+/// guest's own PID is in a namespace of its own.
+static PATH_TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn path_tag() -> &'static str {
+    PATH_TAG.get_or_init(|| {
+        let pid = std::process::id();
+        assert!(pid < 1 << 22, "PID {pid} exceeds Linux's 22-bit limit");
+        format!("{pid:07}")
+    })
+}
+
+/// `/tmp/<name>-<path_tag>`.
+fn tagged_tmp_path(name: &str) -> CString {
+    CString::new(format!("/tmp/{name}-{}", path_tag())).unwrap()
 }
 
 /// A UDP socket bound to `port` (0 for an ephemeral assignment) of
@@ -2052,11 +2080,13 @@ fn scm_rights_over_a_connection_from_a_child() {
 
 #[test]
 fn scm_rights_connection_through_a_relative_path() {
+    path_tag();
     run_deterministically(a_connection_through_a_relative_path_does_not_shift_the_pairing);
 }
 
 #[test]
 fn scm_rights_connection_from_a_chroot() {
+    path_tag();
     run_deterministically(a_connection_from_a_chroot_does_not_shift_the_pairing);
 }
 

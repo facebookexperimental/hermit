@@ -1917,6 +1917,161 @@ fn netlink_autobind_port_ids_are_deterministic() {
     });
 }
 
+/// A process outside the guest that holds one address on the host until it
+/// is dropped. It is a forked child, so neither the test process nor the
+/// guest (which inherits the test process's descriptors) holds the socket.
+/// The child calls only functions that allocate nothing.
+struct HostHolder {
+    pid: libc::pid_t,
+}
+
+impl HostHolder {
+    /// Forks a child that runs `bind` (which makes and binds its socket and
+    /// says whether that worked) and then waits to be killed. Returns once
+    /// the child holds the address, or panics if it could not bind.
+    fn hold(bind: fn() -> bool) -> Self {
+        let mut ready = [-1; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) },
+            0,
+            "pipe2: {}",
+            std::io::Error::last_os_error()
+        );
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            unsafe { libc::close(ready[0]) };
+            let status = [u8::from(bind())];
+            unsafe {
+                libc::write(ready[1], status.as_ptr().cast(), 1);
+                libc::close(ready[1]);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        unsafe { libc::close(ready[1]) };
+        let mut status = [0u8];
+        let read = unsafe { libc::read(ready[0], status.as_mut_ptr().cast(), 1) };
+        unsafe { libc::close(ready[0]) };
+        let holder = HostHolder { pid };
+        assert!(
+            read == 1 && status[0] == 1,
+            "the host holder could not bind its address"
+        );
+        holder
+    }
+}
+
+impl Drop for HostHolder {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(self.pid, libc::SIGKILL);
+            libc::waitpid(self.pid, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+/// A port the host holds on the guest's address does not change the port
+/// Detcore gives the guest: a port-0 bind reads 32768, the first candidate,
+/// whatever the host holds. The test runs on the host network on purpose,
+/// with 127.0.0.42:32768 held there by a process outside the guest.
+#[test]
+#[ignore = "https://github.com/facebookexperimental/hermit/issues/592: a port held on the host changes the port a guest's bind to port 0 returns"]
+fn host_held_port_changes_the_guest_visible_port() {
+    fn bind_port_32768() -> bool {
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        let address = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 32768u16.to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes([127, 0, 0, 42]),
+            },
+            sin_zero: [0; 8],
+        };
+        fd >= 0
+            && unsafe {
+                libc::bind(
+                    fd,
+                    (&raw const address).cast(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            } == 0
+            && unsafe { libc::listen(fd, 1) } == 0
+    }
+    let _holder = HostHolder::hold(bind_port_32768);
+    let config = detcore::Config {
+        sequentialize_threads: true,
+        deterministic_io: true,
+        max_timeslice: None,
+        ..Default::default()
+    };
+    detcore_testutils::det_test_fn_with_config_repetitions_on_host_network(
+        2,
+        true,
+        || {
+            let listener =
+                std::net::TcpListener::bind((std::net::Ipv4Addr::new(127, 0, 0, 42), 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            println!("guest port: {port}");
+            assert_eq!(port, 32768);
+        },
+        config,
+        detcore_testutils::expect_success,
+    );
+}
+
+/// A netlink autobind succeeds when the host already holds the port id
+/// Detcore would hand out first (`0x4000_8000`), as Linux's autobind picks
+/// another free id. The test runs on the host network on purpose, with
+/// that id held there by a process outside the guest.
+#[test]
+#[ignore = "https://github.com/facebookexperimental/hermit/issues/593: netlink autobind fails with EADDRINUSE when its deterministic port id is taken on the host"]
+fn netlink_autobind_succeeds_when_the_deterministic_id_is_taken() {
+    fn bind_first_deterministic_id() -> bool {
+        let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE) };
+        let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        address.nl_pid = 0x4000_8000;
+        fd >= 0
+            && unsafe {
+                libc::bind(
+                    fd,
+                    (&raw const address).cast(),
+                    std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+                )
+            } == 0
+    }
+    let _holder = HostHolder::hold(bind_first_deterministic_id);
+    let config = detcore::Config {
+        max_timeslice: None,
+        sequentialize_threads: true,
+        runs_post_fork: detcore::RunsPostFork::Child,
+        ..Default::default()
+    };
+    detcore_testutils::det_test_fn_with_config_repetitions_on_host_network(
+        2,
+        true,
+        || {
+            let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE) };
+            assert!(fd >= 0, "netlink socket creation failed");
+            let mut requested: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+            requested.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+            let bound = unsafe {
+                libc::bind(
+                    fd,
+                    (&raw const requested).cast(),
+                    std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+                )
+            };
+            println!("guest autobind: {bound}");
+            assert_eq!(bound, 0, "netlink autobind failed");
+        },
+        config,
+        detcore_testutils::expect_success,
+    );
+}
+
 /// A `FUTEX_WAKE` of one reaches the longest waiter even when another
 /// waiter waits again after every wake it receives. Thread A waits once;
 /// thread B waits again each time it is woken; the main thread wakes one
