@@ -50,10 +50,10 @@ rust_library(
     # Its Cargo manifest is the open-source one (inguest-engine/Cargo.toml);
     # fbsource builds this engine with Buck only.
     autocargo = {"ignore_rule": True},
+    compile_env = {"NIX_DONT_SET_RPATH_x86_64_unknown_linux_gnu": "1"},
     crate = "hermit_inguest_engine",
     crate_root = "inguest-engine/src/lib.rs",
     doctests = False,
-    env = {"NIX_DONT_SET_RPATH_x86_64_unknown_linux_gnu": "1"},
     features = [],
     linker_flags = ["-Wl,-u,_Unwind_RaiseException"],
     # glibc_compat.rs lives in the //common package, so it cannot be a srcs
@@ -99,10 +99,10 @@ rust_library(
     # Its Cargo manifest is the open-source one (detcore-liteinst/Cargo.toml);
     # fbsource builds this runtime with Buck only.
     autocargo = {"ignore_rule": True},
+    compile_env = {"NIX_DONT_SET_RPATH_x86_64_unknown_linux_gnu": "1"},
     crate = "detcore_liteinst",
     crate_root = "detcore-liteinst/src/lib.rs",
     doctests = False,
-    env = {"NIX_DONT_SET_RPATH_x86_64_unknown_linux_gnu": "1"},
     features = [],
     # `-Wl,-z,text` must override the fbcode cxx toolchain's unconditional
     # `-Wl,-z,notext` (buck2/platform/cxx/fbcode/flags.bzl): LLD emits
@@ -181,10 +181,10 @@ rust_library(
     # Its Cargo manifest is the open-source one (detcore-liteinst/Cargo.toml);
     # fbsource builds this runtime with Buck only.
     autocargo = {"ignore_rule": True},
+    compile_env = {"NIX_DONT_SET_RPATH_x86_64_unknown_linux_gnu": "1"},
     crate = "detcore_liteinst",
     crate_root = "detcore-liteinst/src/lib.rs",
     doctests = False,
-    env = {"NIX_DONT_SET_RPATH_x86_64_unknown_linux_gnu": "1"},
     features = ["allocator-fixture"],
     # GATED OFF (see header): excluded from CI selection and incompatible
     # on every platform until D1c qualification and D2 bundle wiring.
