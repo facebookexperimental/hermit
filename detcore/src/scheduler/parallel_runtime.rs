@@ -453,6 +453,53 @@ impl ParallelRuntime {
         std::mem::take(&mut self.final_clocks)
     }
 
+    /// Snapshot pending causal obligations, without reading a clock or deciding
+    /// that a slow backend has failed. Only cancellation/failure emits this
+    /// diagnostic; it is never part of successful guest-event history.
+    pub(super) fn process_pending_report(&self) -> Option<String> {
+        let window = self.process_window.as_ref()?;
+        if !window.entry.is_vfork() {
+            return None;
+        }
+        let mut missing = Vec::new();
+        if window.child.is_none() {
+            missing.push("native-birth");
+        }
+        if !window.registered {
+            missing.push("registration");
+        }
+        if window.release_clock.is_none() {
+            missing.push("release-clock");
+        }
+        if !window.returned {
+            missing.push("parent-return");
+        }
+        missing.push("whole-set-rejoin");
+        let phase = if window.child.is_none() {
+            "reserved"
+        } else if window.release_clock.is_none() {
+            "active"
+        } else if !window.returned {
+            "released"
+        } else {
+            "rejoin"
+        };
+        Some(format!(
+            "parallel-process-vfork-stall: cancelled/incomplete parent={:?} child={:?} operation={:?} phase={phase} missing={missing:?}",
+            (
+                window.entry.owner.thread,
+                window.entry.owner.lifetime,
+                window.entry.owner.mm,
+                window.entry.before.owner
+            ),
+            window
+                .child
+                .as_ref()
+                .map(|(tid, mm, native)| (*tid, *mm, native.child)),
+            window.entry.operation,
+        ))
+    }
+
     pub(super) fn fail(&mut self, reason: &str) {
         if self.failed.is_none() {
             self.failed = Some(reason.to_owned());
@@ -717,6 +764,10 @@ impl Scheduler {
     /// Authenticate native creation facts before ordinary queue/clock work.
     /// Child registration may precede the parent's native return, so it uses
     /// the retained creator operation rather than a child-selected effect.
+    pub(crate) fn parallel_process_pending_report(&self) -> Option<String> {
+        self.parallel_runtime.as_ref()?.process_pending_report()
+    }
+
     pub(crate) fn process_creation_request(
         &mut self,
         tid: DetTid,
@@ -2485,6 +2536,20 @@ pub(crate) mod owned_file_test_support {
     }
 }
 
+/// A controller future may be cancelled without a backend callback. Retain the
+/// last complete obligation snapshot at its suspension point, so Drop can emit
+/// it without a scheduler lock, clock read, allocation, or cleanup callback.
+/// This describes an incomplete wait, not a successful event or guest errno.
+struct CancelledProcessWait(Option<String>);
+
+impl Drop for CancelledProcessWait {
+    fn drop(&mut self) {
+        if let Some(report) = &self.0 {
+            tracing::error!("{report} source=controller-cancellation snapshot=at-wait");
+        }
+    }
+}
+
 pub(super) async fn do_parallel_turn(
     sched: Arc<Mutex<Scheduler>>,
     global_time: Arc<Mutex<GlobalTime>>,
@@ -2492,7 +2557,7 @@ pub(super) async fn do_parallel_turn(
 ) -> Result<Resources, SkipTurn> {
     let mut prepared = false;
     loop {
-        let action = {
+        let (action, pending) = {
             let mut state = sched.lock().unwrap();
             if state.backend_failed() {
                 return Err(SkipTurn);
@@ -2501,12 +2566,20 @@ pub(super) async fn do_parallel_turn(
             if state.virtual_clock_ends_run() {
                 return Err(SkipTurn);
             }
-            action
+            let pending = matches!(action, Action::Wait(_))
+                .then(|| state.parallel_process_pending_report())
+                .flatten();
+            (action, pending)
         };
         match action {
             Action::Skipped => return Err(SkipTurn),
             Action::Wait(changed) => {
-                until_backend_failure(&sched, changed.notified()).await?;
+                let mut cancelled = CancelledProcessWait(pending);
+                let result = until_backend_failure(&sched, changed.notified()).await;
+                // A normal wake rechecks all custody. A backend failure already
+                // saved its report before publishing the failure notification.
+                cancelled.0 = None;
+                result?;
             }
             Action::Selected(tid, req, resp) => {
                 return finish_selected_turn(sched, global_time, tid, req, resp).await;
@@ -4627,6 +4700,333 @@ mod tests {
             scheduler.process_parent_suspended(parent),
             "child retirement does not replace the retained native birth"
         );
+    }
+
+    // Scheduler-level producer controls. Native birth facts come from the
+    // existing classifier fixture; these do not claim kernel reachability.
+    #[test]
+    fn vfork_obligation_producers_wake_before_and_after_wait_registration() {
+        #[derive(Default)]
+        struct Wakes(AtomicUsize);
+        impl ArcWake for Wakes {
+            fn wake_by_ref(this: &Arc<Self>) {
+                this.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        for producer in [
+            "birth",
+            "registration",
+            "exec",
+            "exit",
+            "return",
+            "request",
+            "retirement",
+            "failure",
+        ] {
+            for late in [false, true] {
+                let mut scheduler = if matches!(producer, "birth" | "registration") {
+                    let (mut scheduler, entry) = scheduler_with_new_vfork_reservation();
+                    scheduler.begin_vfork_barrier(entry.owner.thread);
+                    if producer == "registration" {
+                        let (_, facts, _) = crate::parallel_process::tests::inputs(true);
+                        scheduler
+                            .process_creation_request(
+                                tid(5),
+                                entry.owner.mm,
+                                crate::parallel_process::CreationRequest::Child { entry, facts },
+                            )
+                            .unwrap();
+                        // The native newborn remains held while the creator owns the
+                        // tentative selection; production queues its admission later.
+                        register(&mut scheduler, tid(5), false);
+                    }
+                    scheduler
+                } else {
+                    scheduler_with_suspended_vfork().0
+                };
+                let runtime = scheduler.parallel_runtime.as_ref().unwrap();
+                let entry = runtime.process_window.as_ref().unwrap().entry.clone();
+                let changed = runtime.changed.clone();
+                while changed.notified().now_or_never().is_some() {}
+                let wakes = Arc::new(Wakes::default());
+                let waker = futures::task::waker(wakes.clone());
+                let mut cx = Context::from_waker(&waker);
+                let mut wait = Box::pin(changed.notified());
+                if late {
+                    assert!(wait.poll_unpin(&mut cx).is_pending());
+                }
+                match producer {
+                    "birth" => {
+                        let (_, facts, _) = crate::parallel_process::tests::inputs(true);
+                        scheduler
+                            .process_creation_request(
+                                tid(5),
+                                entry.owner.mm,
+                                crate::parallel_process::CreationRequest::Child {
+                                    entry: entry.clone(),
+                                    facts,
+                                },
+                            )
+                            .unwrap();
+                        assert!(
+                            scheduler
+                                .parallel_runtime
+                                .as_ref()
+                                .unwrap()
+                                .process_window
+                                .as_ref()
+                                .unwrap()
+                                .child
+                                .is_some()
+                        );
+                    }
+                    "registration" => {
+                        scheduler.complete_vfork_registration(tid(3), tid(5));
+                        scheduler
+                            .process_child_registered(tid(3), tid(5), entry.owner.mm)
+                            .unwrap();
+                        assert!(
+                            scheduler
+                                .parallel_runtime
+                                .as_ref()
+                                .unwrap()
+                                .process_window
+                                .as_ref()
+                                .unwrap()
+                                .registered
+                        );
+                    }
+                    "exec" | "exit" => {
+                        scheduler.process_observe_clock(tid(5), LogicalTime::from_nanos(17));
+                        if producer == "exec" {
+                            scheduler.record_successful_exec(tid(5));
+                        } else {
+                            scheduler.release_vfork_child(tid(5), true);
+                        }
+                        assert!(
+                            scheduler
+                                .parallel_runtime
+                                .as_ref()
+                                .unwrap()
+                                .process_window
+                                .as_ref()
+                                .unwrap()
+                                .release_clock
+                                .is_some()
+                        );
+                    }
+                    "return" => {
+                        let (_, _, facts) = crate::parallel_process::tests::inputs(true);
+                        scheduler
+                            .process_creation_request(
+                                tid(3),
+                                entry.owner.mm,
+                                crate::parallel_process::CreationRequest::Returned {
+                                    entry: entry.clone(),
+                                    facts,
+                                    result: Ok(5),
+                                },
+                            )
+                            .unwrap();
+                        assert!(
+                            scheduler
+                                .parallel_runtime
+                                .as_ref()
+                                .unwrap()
+                                .process_window
+                                .as_ref()
+                                .unwrap()
+                                .returned
+                        );
+                    }
+                    "request" => {
+                        let req = scheduler.next_turns[&tid(3)].req.clone();
+                        let time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+                        let mut resources = Resources::new(tid(3));
+                        resources.insert(
+                            ResourceID::BlockedExternalContinue(entry.operation),
+                            Permission::RW,
+                        );
+                        scheduler.request_put(&req, resources, &time);
+                        assert!(req.try_read().is_some());
+                    }
+                    "retirement" => {
+                        scheduler.logically_kill_thread(&tid(3), &tid(3), entry.owner.mm)
+                    }
+                    "failure" => {
+                        let wake = scheduler.report_backend_failure(reverie::BackendFailure {
+                            pid: reverie::Pid::from_raw(3),
+                            tid: reverie::Tid::from_raw(3),
+                            phase: "test cancellation",
+                        });
+                        assert!(wake.is_some());
+                    }
+                    _ => unreachable!(),
+                }
+                if late {
+                    assert!(
+                        wakes.0.load(Ordering::Relaxed) > 0,
+                        "producer must wake registered controller: {producer}"
+                    );
+                }
+                assert!(
+                    wait.poll_unpin(&mut cx).is_ready(),
+                    "producer must retain an early permit: {producer} late={late}"
+                );
+                if matches!(producer, "retirement" | "failure") {
+                    assert!(
+                        scheduler
+                            .parallel_runtime
+                            .as_ref()
+                            .unwrap()
+                            .failed
+                            .is_some()
+                    );
+                } else {
+                    assert!(
+                        scheduler
+                            .parallel_runtime
+                            .as_ref()
+                            .unwrap()
+                            .failed
+                            .is_none(),
+                        "{producer}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_the_wait_future_emits_obligations_without_charging_time() {
+        #[derive(Clone)]
+        struct Writer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Writer {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self {
+                self.clone()
+            }
+        }
+        let (mut scheduler, entry) = scheduler_with_new_vfork_reservation();
+        scheduler.begin_vfork_barrier(entry.owner.thread);
+        let before = scheduler.committed_time;
+        let expected = scheduler.parallel_process_pending_report().unwrap();
+        let scheduler = Arc::new(Mutex::new(scheduler));
+        let time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let before_global = time.lock().unwrap().as_nanos();
+        let output = Writer(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::ERROR)
+            .with_writer(output.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let last = Err(SkipTurn);
+            let mut future = Box::pin(do_parallel_turn(scheduler.clone(), time.clone(), &last));
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(future.poll_unpin(&mut cx).is_pending());
+            assert!(
+                output.0.lock().unwrap().is_empty(),
+                "a pending wait is not a failure"
+            );
+            drop(future);
+        });
+        let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains(&expected),
+            "cancelled controller must report its last obligations: {text}"
+        );
+        assert!(text.contains("source=controller-cancellation snapshot=at-wait"));
+        assert_eq!(scheduler.lock().unwrap().committed_time, before);
+        assert_eq!(time.lock().unwrap().as_nanos(), before_global);
+    }
+
+    #[test]
+    fn cancelled_vfork_retains_the_exact_missing_obligations() {
+        for phase in ["reserved", "active", "released", "rejoin"] {
+            let mut scheduler = if phase == "reserved" {
+                scheduler_with_new_vfork_reservation().0
+            } else {
+                scheduler_with_suspended_vfork().0
+            };
+            let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+            let window = runtime.process_window.as_mut().unwrap();
+            if matches!(phase, "released" | "rejoin") {
+                window.release_clock = Some(LogicalTime::from_nanos(17));
+            }
+            if phase == "rejoin" {
+                window.returned = true;
+            }
+            let missing = match phase {
+                "reserved" => vec![
+                    "native-birth",
+                    "registration",
+                    "release-clock",
+                    "parent-return",
+                    "whole-set-rejoin",
+                ],
+                "active" => vec!["release-clock", "parent-return", "whole-set-rejoin"],
+                "released" => vec!["parent-return", "whole-set-rejoin"],
+                "rejoin" => vec!["whole-set-rejoin"],
+                _ => unreachable!(),
+            };
+            let expected = format!(
+                "parallel-process-vfork-stall: cancelled/incomplete parent={:?} child={:?} operation={:?} phase={phase} missing={missing:?}",
+                (
+                    window.entry.owner.thread,
+                    window.entry.owner.lifetime,
+                    window.entry.owner.mm,
+                    window.entry.before.owner
+                ),
+                window
+                    .child
+                    .as_ref()
+                    .map(|(tid, mm, native)| (*tid, *mm, native.child)),
+                window.entry.operation,
+            );
+            let event = reverie::BackendFailure {
+                pid: reverie::Pid::from_raw(3),
+                tid: reverie::Tid::from_raw(3),
+                phase: "explicit test cancellation",
+            };
+            let wake = scheduler.report_backend_failure(event);
+            assert!(wake.is_some());
+            assert_eq!(
+                scheduler.backend_failure.as_ref().unwrap().phase,
+                event.phase
+            );
+            assert_eq!(
+                scheduler
+                    .parallel_runtime
+                    .as_ref()
+                    .unwrap()
+                    .failed
+                    .as_deref(),
+                Some(expected.as_str()),
+                "cancellation must retain the exact vfork obligations before cleanup: {phase}"
+            );
+            assert!(scheduler.report_backend_failure(event).is_none());
+            assert_eq!(
+                scheduler
+                    .parallel_runtime
+                    .as_ref()
+                    .unwrap()
+                    .failed
+                    .as_deref(),
+                Some(expected.as_str())
+            );
+        }
     }
 
     #[test]

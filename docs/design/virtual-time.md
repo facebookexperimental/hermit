@@ -935,3 +935,34 @@ ordinary 200 ms slice, INFO logs, and the BitwiseInfoV1 comparator. This fixture
 does not establish arbitrary nested creation, signal handling, or parent-death
 reachability. The standalone provider tests and scheduler controls remain
 separate evidence, and the interpreter object-identity residual remains open.
+
+
+### Pending vfork obligations and cancellation
+
+The logical controller waits for lifecycle events; elapsed host time never
+chooses a turn or completes a receipt. On backend failure it now snapshots the
+open vfork window before revoking progress. The diagnostic is named
+`parallel-process-vfork-stall` and contains the parent lifetime, MM and native
+incarnation; the child MM and native incarnation when born; the creation
+operation; and the missing native birth, registration, release-clock,
+parent-return and whole-set-rejoin receipts. A pending report describes an
+incomplete operation, not proof that the backend was permanently stuck. The
+backend's primary cause and exit status are preserved.
+
+Dropping a suspended controller future also logs its last complete snapshot,
+marked `source=controller-cancellation snapshot=at-wait`. It takes no scheduler
+lock and changes no clock or permission in Drop. A normal notification
+disarms that report and causes the controller to recheck all custody under
+the scheduler lock. Birth, registration, release by exec or exit, native
+return, request publication, retirement and failure are covered by
+scheduler-level notify-before/after-wait controls. These controls use
+constructed native receipt inputs and are not kernel lifecycle coverage.
+
+The freestanding `tests/c/parallel_vfork_cancel.c` control suspends its parent
+in a real vfork while the child computes indefinitely. Through the bounded
+runner, use the logical-owned-files profile at width 2 with strict mode, the
+canonical epoch, INFO logging and `--timeout=3`. Expected outcome is the
+named active-window report, bounded reap of both tasks, and exit 124. This
+is a cancellation test, not a successful guest execution or parity claim.
+A SIGKILL of the Hermit process itself cannot run a final callback; the
+external runner's signal/cancellation receipt remains necessary in that case.

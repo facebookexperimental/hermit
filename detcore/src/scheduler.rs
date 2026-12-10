@@ -9694,7 +9694,17 @@ impl Scheduler {
         }
         self.backend_failure = Some(event);
         if let Some(runtime) = &mut self.parallel_runtime {
-            runtime.fail("parallel compute interrupted by backend failure");
+            let pending = runtime.process_pending_report();
+            if let Some(report) = &pending {
+                tracing::error!("{report}");
+            }
+            // Keep the backend's primary failure and any earlier controller
+            // refusal. The pending report describes why this wait cannot finish.
+            runtime.fail(
+                pending
+                    .as_deref()
+                    .unwrap_or("parallel compute interrupted by backend failure"),
+            );
         }
         self.backend_failure_sender.take()
     }

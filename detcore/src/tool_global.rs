@@ -2480,6 +2480,9 @@ impl GlobalState {
                 }
             }
         };
+        if let Some(report) = sched.parallel_process_pending_report() {
+            eprintln!("{report}");
+        }
         info!("Scheduler state at exit:\n{}", sched.full_summary());
     }
 
