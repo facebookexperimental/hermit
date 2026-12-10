@@ -984,7 +984,10 @@ that ordinary Linux clone3 failed. Hermit's existing chosen-ID staging supplies
 that image. The standalone positive changes the original argument buffer after
 capture and verifies that Linux and the receipt use the retained copy. Its Tool
 actually parks the child until the parent reaches wait4, then parks the parent
-until child exit, satisfying the input facility's serialization contract.
+until child exit, satisfying the input facility's serialization contract. A separate
+native negative control has a real process continually rewrite exit_signal in
+shared clone_args; the old provider fails its refusal assertion, and the fixed
+provider refuses the observation by name.
 
 These corrections do not establish parallel creation/write coexistence or
 strengthen the declared interpreter-identity residual. The queued-creation
