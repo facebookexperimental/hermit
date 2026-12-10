@@ -1928,6 +1928,7 @@ dependencies = [
  "libc",
  "reverie-core",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

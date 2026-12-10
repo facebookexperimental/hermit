@@ -82604,6 +82604,52 @@ fn with_default_signal_dispositions(command: &mut Command) {
     }
 }
 
+/// Hermit on KVM takes over a host signal that it reserves for itself
+/// (SIGSTKFLT for timer kicks, signal 64 for entry control) when its runner
+/// left that signal ignored: an exec carries an ignore across but never a
+/// handler, so the ignore names no owner. The run succeeds, and one audit line
+/// names the signal. A handler installed in Hermit's own process is still
+/// refused; Reverie's unit tests plant that case. This is Hermit's own use of
+/// the signal only: what the guest inherits is a separate model, and the KVM
+/// backend does not yet give the guest the dispositions Hermit inherited.
+#[test]
+fn run_kvm_takes_over_a_reserved_host_signal_its_runner_ignores() {
+    let test = "run_kvm_takes_over_a_reserved_host_signal_its_runner_ignores";
+    if kvm_unavailable(test) {
+        return;
+    }
+    for (signal, name) in [(libc::SIGSTKFLT, "SIGSTKFLT"), (64, "64")] {
+        let args = ["--backend", "kvm", "run", "--", "/bin/true"];
+        let mut command = hermit_command(&args);
+        with_default_signal_dispositions(&mut command);
+        // SAFETY: the callback changes only the child about to exec, with
+        // async-signal-safe calls. It runs after the reset above.
+        unsafe {
+            command.pre_exec(move || {
+                let mut ignore = std::mem::zeroed::<libc::sigaction>();
+                ignore.sa_sigaction = libc::SIG_IGN;
+                if libc::sigemptyset(&mut ignore.sa_mask) == -1
+                    || libc::sigaction(signal, &ignore, std::ptr::null_mut()) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = hermit_test::hermit_output(
+            &format!("hermit {args:?} with {name} ignored"),
+            &mut command,
+        );
+        assert!(output.status.success(), "{name} ignored: {output:?}");
+        assert!(
+            stderr(&output).contains(&format!(
+                "taking over host signal {name} (inherited disposition SIG_IGN)"
+            )),
+            "{name} ignored, no audit line: {output:?}"
+        );
+    }
+}
+
 /// The other-process stat guest's transcript under Hermit on `backend` at
 /// L2 ([`guest_transcript_at_l2`]).
 fn proc_other_process_stat_at_l2(backend: &str) -> String {
@@ -82618,9 +82664,11 @@ fn proc_other_process_stat_at_l2(backend: &str) -> String {
 /// L2: two runs at bitwise parity under `--verify-strict`, with the same
 /// nonzero number of INFO records compared. Hermit runs under
 /// [`without_core_dumps`] and [`with_default_signal_dispositions`], as the
-/// native runs of the stat, status and cmdline guests do, and its guest
+/// native runs of the stat, status and cmdline guests do. On ptrace its guest
 /// processes inherit both: Hermit keeps the signal policy it inherits, so
 /// without the reset its guest would start with the runner's ignored signals.
+/// The KVM backend does not yet give its guest the dispositions Hermit
+/// inherited.
 fn guest_transcript_at_l2(backend: &str, guest: &Path, guest_args: &[&str]) -> String {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let report = directory.path().join(format!("{backend}.json"));
