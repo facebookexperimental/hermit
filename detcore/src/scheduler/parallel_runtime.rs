@@ -276,6 +276,7 @@ impl ParallelRuntime {
         mm: MmId,
         region: u64,
         actual_counter: u64,
+        syscall: Option<u64>,
     ) -> Result<Ivar<Result<LogicalEffectGrant, String>>, String> {
         if let Some(reason) = &self.failed {
             return Err(reason.clone());
@@ -284,7 +285,7 @@ impl ParallelRuntime {
             .logical
             .as_mut()
             .ok_or("logical-frontier-policy-not-enabled")?
-            .arrived(tid, mm, region, actual_counter)?;
+            .arrived_at_syscall(tid, mm, region, actual_counter, syscall)?;
         self.changed.notify_one();
         Ok(result)
     }
@@ -2113,14 +2114,22 @@ impl Scheduler {
                             .is_some_and(|turn| !turn.req.is_empty())
                 })
                 .collect();
+            // The typed window remains present through the complete parent
+            // rejoin. Only unrelated original creation stops wait behind it;
+            // the existing Reserve guard still rejects an overlapping grant.
+            let creation_window = runtime.process_window.as_ref().map(|window| {
+                (
+                    window.entry.owner.thread,
+                    window.child.as_ref().map(|(tid, _, _)| *tid),
+                )
+            });
             // One snapshot is used for every proposal and every bound.
             let floor = global_time.lock().unwrap().as_nanos();
-            match runtime
-                .logical
-                .as_mut()
-                .unwrap()
-                .step(floor, &runnable_parked)
-            {
+            match runtime.logical.as_mut().unwrap().step_with_creation_window(
+                floor,
+                &runnable_parked,
+                creation_window,
+            ) {
                 Err(reason) => Action::Failed(reason),
                 Ok(logical_progress::Step::Waiting) => Action::Wait(runtime.changed.clone()),
                 Ok(logical_progress::Step::Empty) if !runtime.parked_pollers.is_empty() => {
@@ -2995,7 +3004,13 @@ mod tests {
             .parallel_runtime
             .as_mut()
             .unwrap()
-            .logical_arrived(thread, MmId::initial(thread), grant.region, counter + 1)
+            .logical_arrived(
+                thread,
+                MmId::initial(thread),
+                grant.region,
+                counter + 1,
+                None,
+            )
             .unwrap();
         assert!(matches!(
             scheduler.parallel_action(&time, &last, &mut prepared),
@@ -3182,7 +3197,7 @@ mod tests {
             .parallel_runtime
             .as_mut()
             .unwrap()
-            .logical_arrived(parent, MmId::initial(parent), grant.region, 19)
+            .logical_arrived(parent, MmId::initial(parent), grant.region, 19, None)
             .unwrap();
     }
 
@@ -3341,7 +3356,7 @@ mod tests {
             .parallel_runtime
             .as_mut()
             .unwrap()
-            .logical_arrived(parent, MmId::initial(parent), grant.region, 19)
+            .logical_arrived(parent, MmId::initial(parent), grant.region, 19, None)
             .unwrap();
         assert_eq!(
             scheduler
@@ -3438,7 +3453,7 @@ mod tests {
             .unwrap();
         let grant = ready.try_read().unwrap().unwrap();
         runtime
-            .logical_arrived(parent, MmId::initial(parent), grant.region, 1)
+            .logical_arrived(parent, MmId::initial(parent), grant.region, 1, None)
             .unwrap();
         runtime
             .logical

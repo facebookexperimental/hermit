@@ -895,3 +895,43 @@ The controller retains its original target and receives the full actual
 counter. DEBUG records expose both the requested and selected distances;
 coverage requires different actual stop-counter vectors, not merely different
 programmed minima. Full INFO, output and clock comparisons remain unchanged.
+
+
+## Queued process creation under the private-process profile
+
+The current prototype permits one process-creation window at a time. During
+vfork's shared-memory interval, only the child runs; the suspended parent is
+not a second independent compute owner. The window remains installed through
+native birth, the child's exec or exit, and the parent's complete ordered
+rejoin. The existing admission check still refuses an overlapping window.
+
+A different private process can reach fork, vfork or clone while that window
+is active. Its original syscall-entry callback now stays held before an effect
+grant. The number comes from the backend's retained entry with an authenticated
+x86-64 ABI; an unknown ABI is never decoded as x86-64. Queuing grants no syscall
+permission: unsupported clone forms still reach the normal named refusal when
+selected. Creation by the active child is not queued behind itself; it reaches
+the existing nested-window refusal.
+
+Only a completely exposed creation stop waits outside effect selection. Until
+all of its actual computation is exposed, that process still contributes its
+ordinary prefix bounds and checkpoints. Afterwards it cannot run or emit a new
+effect while waiting, so it contributes neither a proposal nor a new compute
+round target. Other ordinary effects remain eligible. Closing the complete
+window makes the waiting creation eligible again; its grant joins the current
+published floor. Waiting neither adds branches nor changes the continuous clock
+formula. The release-to-parent-continuation gate still prevents peer selection
+or a new round in that intermediate interval.
+
+`tests/c/parallel_queued_vfork.c` is a freestanding x86-64 regression fixture:
+two private fork children each vfork, spend a fixed instruction sequence in the
+shared-memory child, exec the same image, and wait. The original parent joins
+both creators. Build it with `cc -O2 -g -nostdlib -ffreestanding
+-fno-stack-protector -fno-pie -no-pie -Wl,--build-id=sha1 -Wl,-e,_start
+ tests/c/parallel_queued_vfork.c -o FIXTURE`. It accepts `run` as an argument.
+The bounded test protocol uses strict ptrace runs with the canonical epoch,
+`--experimental-parallel-policy=logical-owned-files`, widths 1 and 2, the
+ordinary 200 ms slice, INFO logs, and the BitwiseInfoV1 comparator. This fixture
+does not establish arbitrary nested creation, signal handling, or parent-death
+reachability. The standalone provider tests and scheduler controls remain
+separate evidence, and the interpreter object-identity residual remains open.

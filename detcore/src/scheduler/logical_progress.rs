@@ -283,10 +283,26 @@ struct Owner {
     next_effect: u64,
     last_local_boundary: u64,
     next_info: u64,
+    syscall: Option<u64>,
     stage: Stage,
 }
 
 impl Owner {
+    /// Only a fully exposed original creation stop may wait outside selection.
+    /// Its complete compute prefix remains in rounds until exposed; its next
+    /// effect joins the current floor after the prior window completely rejoins.
+    fn waits_for_creation(&self, tid: DetTid, window: Option<(DetTid, Option<DetTid>)>) -> bool {
+        let Some((parent, child)) = window else {
+            return false;
+        };
+        // The endpoint number is retained only for authenticated x86-64 entry.
+        // Include unsupported clone3: waiting grants no admission or execution.
+        self.exposed_effect()
+            && matches!(self.syscall, Some(56 | 57 | 58 | 435))
+            && tid != parent
+            && child != Some(tid)
+    }
+
     fn guest_rcbs(&self, counter: u64) -> Result<u64, String> {
         self.origin
             .rcbs()
@@ -630,6 +646,7 @@ impl LogicalProgress {
                 next_effect,
                 last_local_boundary,
                 next_info,
+                syscall: None,
                 stage: Stage::Ready(reply.clone()),
             },
         );
@@ -673,6 +690,7 @@ impl LogicalProgress {
         Ok(reply)
     }
 
+    #[cfg(test)]
     pub(super) fn arrived(
         &mut self,
         tid: DetTid,
@@ -680,8 +698,21 @@ impl LogicalProgress {
         region: u64,
         actual: u64,
     ) -> Result<EffectReply, String> {
+        self.arrived_at_syscall(tid, mm, region, actual, None)
+    }
+
+    pub(super) fn arrived_at_syscall(
+        &mut self,
+        tid: DetTid,
+        mm: MmId,
+        region: u64,
+        actual: u64,
+        syscall: Option<u64>,
+    ) -> Result<EffectReply, String> {
         let reply = Ivar::new();
-        self.stopped(tid, mm, region, actual)?.stage = Stage::Arrived(reply.clone());
+        let owner = self.stopped(tid, mm, region, actual)?;
+        owner.stage = Stage::Arrived(reply.clone());
+        owner.syscall = syscall;
         self.dispatch()?;
         Ok(reply)
     }
@@ -917,10 +948,10 @@ impl LogicalProgress {
         Ok(())
     }
 
-    fn freeze_round(&mut self) -> Result<bool, String> {
+    fn freeze_round(&mut self, window: Option<(DetTid, Option<DetTid>)>) -> Result<bool, String> {
         let mut targets = BTreeMap::new();
         for (&tid, owner) in &self.owners {
-            if owner.held() {
+            if owner.held() && !owner.waits_for_creation(tid, window) {
                 targets.insert(tid, owner.backend_counter(owner.phase.next_boundary()?)?);
             }
         }
@@ -1028,10 +1059,14 @@ impl LogicalProgress {
         &self,
         floor: LogicalTime,
         runnable_parked: &BTreeSet<DetTid>,
+        window: Option<(DetTid, Option<DetTid>)>,
     ) -> Result<Option<DetTid>, String> {
         let mut proposals = BTreeMap::new();
         let mut bounds = BTreeMap::new();
         for (&tid, owner) in &self.owners {
+            if owner.waits_for_creation(tid, window) {
+                continue;
+            }
             if matches!(owner.stage, Stage::Parked) {
                 if runnable_parked.contains(&tid) {
                     let key = (floor, tid, owner.next_effect);
@@ -1056,22 +1091,32 @@ impl LogicalProgress {
             .then_some(tid))
     }
 
+    #[cfg(test)]
     pub(super) fn step(
         &mut self,
         floor: LogicalTime,
         runnable_parked: &BTreeSet<DetTid>,
+    ) -> Result<Step, String> {
+        self.step_with_creation_window(floor, runnable_parked, None)
+    }
+
+    pub(super) fn step_with_creation_window(
+        &mut self,
+        floor: LogicalTime,
+        runnable_parked: &BTreeSet<DetTid>,
+        window: Option<(DetTid, Option<DetTid>)>,
     ) -> Result<Step, String> {
         if let Some(owner) = self.effect_owner {
             return Ok(Step::Effect(owner));
         }
         loop {
             if self.round.is_none()
-                && let Some(tid) = self.select_effect(floor, runnable_parked)?
+                && let Some(tid) = self.select_effect(floor, runnable_parked, window)?
             {
                 self.grant_effect(tid, floor)?;
                 return Ok(Step::Effect(tid));
             }
-            if self.round.is_none() && !self.freeze_round()? {
+            if self.round.is_none() && !self.freeze_round(window)? {
                 return Ok(Step::Empty);
             }
             if !self.round_complete() {
@@ -1216,6 +1261,140 @@ mod tests {
             accounted_counter: accounted,
             actual_counter: actual,
         }
+    }
+
+    #[test]
+    fn queued_creation_waits_for_complete_rejoin_without_losing_its_clock() {
+        for width in [1, 2] {
+            for number in [56, 57, 58, 435] {
+                let mut runtime = controller(width);
+                let peer = tid(3);
+                let child = tid(5);
+                let window = Some((tid(9), Some(child)));
+                let p = runtime
+                    .ready(peer, input(peer, DetTime::zero(), 0, 0), true)
+                    .unwrap();
+                let c = runtime
+                    .ready(child, input(child, DetTime::zero(), 0, 0), true)
+                    .unwrap();
+                assert_eq!(
+                    runtime.step(LogicalTime::ZERO, &BTreeSet::new()).unwrap(),
+                    Step::Waiting
+                );
+                let pg = p.try_read().unwrap().unwrap();
+                let pr = runtime
+                    .arrived_at_syscall(peer, MmId::initial(peer), pg.region, 1, Some(number))
+                    .unwrap();
+                let cg = c.try_read().unwrap().unwrap();
+                let cr = runtime
+                    .arrived_at_syscall(child, MmId::initial(child), cg.region, 20, Some(59))
+                    .unwrap();
+                assert_eq!(
+                    runtime
+                        .step_with_creation_window(LogicalTime::ZERO, &BTreeSet::new(), window)
+                        .unwrap(),
+                    Step::Effect(child),
+                    "the queued peer creation must not take the active child's turn"
+                );
+                assert!(
+                    pr.try_read().is_none(),
+                    "a queued creation must retain its original stopped callback"
+                );
+                assert!(cr.try_read().is_some());
+                runtime.retire_or_park(child, true).unwrap();
+                let floor = LogicalTime::from_nanos(1000);
+                assert_eq!(
+                    runtime
+                        .step_with_creation_window(floor, &BTreeSet::new(), window)
+                        .unwrap(),
+                    Step::Empty,
+                    "child retirement alone must not release a peer before the parent rejoins"
+                );
+                assert!(
+                    pr.try_read().is_none(),
+                    "only complete rejoin opens the creation queue"
+                );
+                assert_eq!(
+                    runtime
+                        .step_with_creation_window(floor, &BTreeSet::new(), None)
+                        .unwrap(),
+                    Step::Effect(peer)
+                );
+                let grant = pr.try_read().unwrap().unwrap();
+                assert_eq!(
+                    grant.join_floor, floor,
+                    "queued creation must join the completed dependency"
+                );
+                assert_eq!(
+                    grant.settlement.time.rcbs(),
+                    1,
+                    "waiting must not invent computation"
+                );
+                assert_eq!(grant.settlement.accounted_counter, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn creation_hold_excludes_neither_ordinary_effects_nor_its_own_child() {
+        for (number, active_child) in [(None, false), (Some(0), false), (Some(58), true)] {
+            let mut runtime = controller(1);
+            let task = tid(3);
+            let ready = runtime
+                .ready(task, input(task, DetTime::zero(), 0, 0), true)
+                .unwrap();
+            runtime.step(LogicalTime::ZERO, &BTreeSet::new()).unwrap();
+            let grant = ready.try_read().unwrap().unwrap();
+            let effect = runtime
+                .arrived_at_syscall(task, MmId::initial(task), grant.region, 1, number)
+                .unwrap();
+            let window = Some((tid(9), Some(if active_child { task } else { tid(5) })));
+            assert_eq!(
+                runtime
+                    .step_with_creation_window(LogicalTime::ZERO, &BTreeSet::new(), window)
+                    .unwrap(),
+                Step::Effect(task)
+            );
+            assert!(
+                effect.try_read().is_some(),
+                "ordinary effects proceed; nested creation reaches the unchanged admission refusal"
+            );
+        }
+    }
+
+    #[test]
+    fn creation_hold_preserves_every_unexposed_compute_prefix() {
+        let mut runtime = controller(1);
+        let task = tid(3);
+        let ready = runtime
+            .ready(task, input(task, DetTime::zero(), 0, 0), true)
+            .unwrap();
+        runtime.step(LogicalTime::ZERO, &BTreeSet::new()).unwrap();
+        let grant = ready.try_read().unwrap().unwrap();
+        let effect = runtime
+            .arrived_at_syscall(task, MmId::initial(task), grant.region, 100, Some(58))
+            .unwrap();
+        assert_eq!(
+            runtime
+                .step_with_creation_window(
+                    LogicalTime::ZERO,
+                    &BTreeSet::new(),
+                    Some((tid(9), Some(tid(5))))
+                )
+                .unwrap(),
+            Step::Empty
+        );
+        let owner = &runtime.owners[&task];
+        assert_eq!(
+            owner.visible_counter, 100,
+            "a blocked creation cannot discard unexposed computation"
+        );
+        assert_eq!(owner.actual_counter, 100);
+        assert!(
+            owner.phase.settled > 1,
+            "all crossed continuous checkpoints remain accounted"
+        );
+        assert!(effect.try_read().is_none());
     }
 
     /// Drive the real controller interfaces, including held RPC replies. The
@@ -1463,7 +1642,7 @@ mod tests {
             .unwrap();
         assert_eq!(runtime.owners[&thread].phase.settled, 2);
         assert_eq!(runtime.owners[&thread].visible_counter, 25);
-        assert!(runtime.freeze_round().unwrap());
+        assert!(runtime.freeze_round(None).unwrap());
         let grant = ready.try_read().unwrap().unwrap();
         assert_eq!(grant.poll_after_rcbs, 5);
         let settled = grant.settlement.unwrap();
@@ -1496,7 +1675,7 @@ mod tests {
 
         // The next syscall arrives before its target. This takes the other
         // min branch, without any local write or synthetic owner-state edit.
-        assert!(runtime.freeze_round().unwrap());
+        assert!(runtime.freeze_round(None).unwrap());
         let grant = progress.try_read().unwrap().unwrap();
         assert_eq!(grant.poll_after_rcbs, 5);
         let arrived = runtime

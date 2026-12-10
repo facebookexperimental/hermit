@@ -3873,6 +3873,7 @@ impl GlobalTool for GlobalState {
                 GlobalRequest::LogicalComputeArrived {
                     region,
                     actual_counter,
+                    syscall,
                 },
             ) => {
                 let wait = {
@@ -3886,7 +3887,7 @@ impl GlobalTool for GlobalState {
                             .as_mut()
                             .ok_or_else(|| "parallel-compute-not-enabled".to_owned())
                             .and_then(|runtime| {
-                                runtime.logical_arrived(tid, mm, region, actual_counter)
+                                runtime.logical_arrived(tid, mm, region, actual_counter, syscall)
                             })
                     }
                 };
@@ -9400,7 +9401,7 @@ pub enum SignalScope {
 /// 71 binds pre-create ownership checks and Mint's retained table.
 /// 72 keeps actual table checks local; owned RPCs carry owner/proof values.
 /// 72 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 75;
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 76;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -10510,6 +10511,9 @@ pub enum GlobalRequest {
         region: u64,
         /// Complete counter immediately before the intercepted effect.
         actual_counter: u64,
+        /// Original number only for an authenticated x86-64 syscall entry.
+        /// This permits queuing, never syscall admission or native execution.
+        syscall: Option<u64>,
     },
     /// Observe exclusive physical effect custody and sole scheduler ownership
     /// without publishing a clock. The latter is not a complete live-task proof.
@@ -13120,6 +13124,17 @@ where
     Ok(reverie::ComputeRegionResume::AfterRcbs(amount))
 }
 
+fn logical_endpoint_syscall(endpoint: reverie::ComputeRegionEndpoint) -> Option<u64> {
+    endpoint.seccomp().and_then(|entry| {
+        let original = entry.request();
+        (original.abi
+            == reverie::native_syscall::NativeSyscallAbi::Linux {
+                audit_arch: 0xc000_003e,
+            })
+        .then_some(original.number)
+    })
+}
+
 async fn logical_compute_arrived<G, T>(
     guest: &mut G,
     region: u64,
@@ -13130,6 +13145,7 @@ where
     T: RecordOrReplay,
 {
     let actual_counter = endpoint.clock();
+    let syscall = logical_endpoint_syscall(endpoint);
     let state = guest.thread_state();
     let response = guest
         .send_rpc((
@@ -13138,6 +13154,7 @@ where
             GlobalRequest::LogicalComputeArrived {
                 region,
                 actual_counter,
+                syscall,
             },
         ))
         .await;
@@ -25168,6 +25185,7 @@ mod tests {
             vec![GlobalRequest::LogicalComputeArrived {
                 region: 19,
                 actual_counter: 731,
+                syscall: None,
             }]
         );
         assert_eq!(guest.thread.committed_clock_value, 7);
@@ -31794,6 +31812,56 @@ mod replay_departure_tests {
                 panic!("a legacy recording writes a legacy record");
             };
             assert_eq!(written.replay_departed_at(), marker);
+        }
+    }
+    #[test]
+    fn parallel_creation_queue_uses_only_the_original_native_abi_number() {
+        use reverie::native_syscall::NativeSyscallAbi;
+        use reverie::native_syscall::NativeSyscallRequest;
+        assert_eq!(
+            super::logical_endpoint_syscall(reverie::ComputeRegionEndpoint::from_backend(17)),
+            None
+        );
+        for (abi, number, expected) in [
+            (
+                NativeSyscallAbi::Linux {
+                    audit_arch: 0xc000_003e,
+                },
+                58,
+                Some(58),
+            ),
+            (
+                NativeSyscallAbi::Linux {
+                    audit_arch: 0xc000_003e,
+                },
+                0x4000_003a,
+                Some(0x4000_003a),
+            ),
+            (
+                NativeSyscallAbi::Linux {
+                    audit_arch: 0x4000_0003,
+                },
+                58,
+                None,
+            ),
+            (NativeSyscallAbi::Unverified, 58, None),
+        ] {
+            let entry = reverie::ComputeRegionSyscall::from_backend(
+                1,
+                NativeSyscallRequest {
+                    abi,
+                    number,
+                    args: [0; 6],
+                },
+                0x1000,
+                0x2000,
+            );
+            let endpoint = reverie::ComputeRegionEndpoint::from_backend_seccomp(17, entry);
+            assert_eq!(
+                super::logical_endpoint_syscall(endpoint),
+                expected,
+                "queue classification must neither guess ABI nor strip x32"
+            );
         }
     }
 }
