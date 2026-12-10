@@ -966,3 +966,29 @@ named active-window report, bounded reap of both tasks, and exit 124. This
 is a cancellation test, not a successful guest execution or parity claim.
 A SIGKILL of the Hermit process itself cannot run a final callback; the
 external runner's signal/cancellation receipt remains necessary in that case.
+
+### Executable lookup and clone3 receipt corrections
+
+Executable and interpreter lookup first retains an `O_PATH` object, then
+checks that it is an ordinary, unprivileged regular file before opening data
+through that retained descriptor. A FIFO with no writer is refused as
+`parallel-process-exec-input-nonregular-or-privileged`, without waiting for
+a writer. Replacing its old pathname does not redirect the retained object.
+
+The ptrace process-lifecycle provider no longer rereads a guest `clone_args`
+buffer after Linux has consumed it. A clone3 birth receipt requires the exact
+native attempt's verified immutable reserved-input image, bound to the actual
+syscall and registers. Without that image the observation is unavailable by
+name (`native-process-clone3-immutable-input-unavailable`); it is not a claim
+that ordinary Linux clone3 failed. Hermit's existing chosen-ID staging supplies
+that image. The standalone positive changes the original argument buffer after
+capture and verifies that Linux and the receipt use the retained copy. Its Tool
+actually parks the child until the parent reaches wait4, then parks the parent
+until child exit, satisfying the input facility's serialization contract.
+
+These corrections do not establish parallel creation/write coexistence or
+strengthen the declared interpreter-identity residual. The queued-creation
+fixture now treats every return from its expected successful exec as failure;
+a missing executable is not a successful lifecycle in that fixture. Scheduler
+refusal controls use constructed native facts and injected stale/lost entries,
+so they do not establish native kill, signal, or cancellation reachability.

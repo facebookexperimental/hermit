@@ -137,7 +137,7 @@ fn open_rooted(root: &File, path: &[u8]) -> std::io::Result<File> {
     }
     let path = CString::new(path).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
     let how = How {
-        flags: (libc::O_RDONLY | libc::O_CLOEXEC) as u64,
+        flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
         mode: 0,
         resolve: 0x10 | 0x02, // RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS
     };
@@ -158,17 +158,40 @@ fn open_rooted(root: &File, path: &[u8]) -> std::io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd as i32) })
 }
 
-fn image(file: File) -> Result<Image, Error> {
-    let metadata = file.metadata()?;
+/// Classify the anchored reference before anything invokes the object's data
+/// open operation. Reopen only that retained regular object, never its pathname.
+fn image_file(reference: File) -> Result<File, Error> {
+    let metadata = reference.metadata()?;
     if !metadata.is_file() || metadata.mode() & (libc::S_ISUID | libc::S_ISGID) != 0 {
         return Err(refuse("nonregular-or-privileged"));
     }
     let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    if unsafe { libc::fstatfs(file.as_raw_fd(), fs.as_mut_ptr()) } != 0
+    if unsafe { libc::fstatfs(reference.as_raw_fd(), fs.as_mut_ptr()) } != 0
         || !crate::parallel_inputs::ordinary_filesystem(unsafe { fs.assume_init() }.f_type as u64)
     {
         return Err(refuse("filesystem-unproven"));
     }
+    // /proc/self/fd resolves this held reference even after rename/unlink.
+    // O_NONBLOCK is defensive; a regular inode cannot turn into a FIFO/device.
+    // Its identity and mode are checked again before any bytes are read.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", reference.as_raw_fd()))
+        .map_err(|error| refuse(&format!("retained-open-unproven: {error}")))?;
+    let opened = file.metadata()?;
+    if opened.dev() != metadata.dev()
+        || opened.ino() != metadata.ino()
+        || opened.mode() != metadata.mode()
+    {
+        return Err(refuse("retained-object-changed"));
+    }
+    Ok(file)
+}
+
+fn image(reference: File) -> Result<Image, Error> {
+    let file = image_file(reference)?;
+    let metadata = file.metadata()?;
     let xattr = c"security.capability";
     let caps =
         unsafe { libc::fgetxattr(file.as_raw_fd(), xattr.as_ptr(), std::ptr::null_mut(), 0) };
@@ -549,6 +572,50 @@ mod tests {
     use crate::types::DetTid;
     use crate::types::FilesId;
     use crate::types::MmId;
+
+    #[test]
+    fn parallel_exec_rooted_lookup_retains_without_opening_data() {
+        let dir = tempfile::tempdir_in(std::env::var_os("TMPDIR").expect("owned TMPDIR required"))
+            .unwrap();
+        std::fs::write(dir.path().join("ordinary"), b"retained object").unwrap();
+        let root = File::open(dir.path()).unwrap();
+        let ordinary = open_rooted(&root, b"ordinary").unwrap();
+        let flags = unsafe { libc::fcntl(ordinary.as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(flags, -1);
+        assert_eq!(
+            flags & libc::O_PATH,
+            libc::O_PATH,
+            "exec lookup must retain an O_PATH object before any data open"
+        );
+        let original = ordinary.metadata().unwrap();
+        std::fs::rename(dir.path().join("ordinary"), dir.path().join("moved")).unwrap();
+        let replaced = CString::new(dir.path().join("ordinary").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(replaced.as_ptr(), 0o700) }, 0);
+        let opened = image_file(ordinary).unwrap();
+        assert_eq!(
+            (
+                opened.metadata().unwrap().dev(),
+                opened.metadata().unwrap().ino()
+            ),
+            (original.dev(), original.ino()),
+            "data open must use the retained object after replacement"
+        );
+        assert_eq!(bytes(&opened).unwrap(), b"retained object");
+        // With no FIFO writer, a data open would block. This assertion above
+        // makes the original wrong open flags fail by name before that call.
+        for role in ["executable", "interpreter"] {
+            let fifo = dir.path().join(role);
+            let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o700) }, 0);
+            let held = open_rooted(&root, role.as_bytes()).unwrap();
+            let result = image(held);
+            assert_eq!(
+                result.err().map(|error| error.to_string()).as_deref(),
+                Some("parallel-process-exec-input-nonregular-or-privileged"),
+                "a {role} FIFO with no writer must refuse without a data open"
+            );
+        }
+    }
 
     // Receipt classifier inputs, not proof that a backend produced a mapping.
     // The standalone provider controls and runtime captures establish that.

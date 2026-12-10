@@ -2538,7 +2538,8 @@ pub(crate) mod owned_file_test_support {
 
 /// A controller future may be cancelled without a backend callback. Retain the
 /// last complete obligation snapshot at its suspension point, so Drop can emit
-/// it without a scheduler lock, clock read, allocation, or cleanup callback.
+/// it without a scheduler lock, clock read, or cleanup callback. The logging
+/// subscriber may allocate while emitting the retained text.
 /// This describes an incomplete wait, not a successful event or guest errno.
 struct CancelledProcessWait(Option<String>);
 
@@ -5072,6 +5073,153 @@ mod tests {
         assert!(
             runtime.process_window.is_some(),
             "failed closure retains its operation"
+        );
+    }
+
+    // Refusal controls at the scheduler-state layer. Constructed native facts
+    // and injected lost/stale entries do not establish kernel reachability.
+    #[test]
+    fn creation_terminal_refusals_name_the_missing_lifecycle_fact() {
+        for case in 0..3 {
+            let (mut scheduler, _, child, _) = scheduler_with_suspended_vfork();
+            let expected = match case {
+                0 => {
+                    scheduler.process_release(child, false);
+                    "parallel-process-vfork-child-killed"
+                }
+                1 => {
+                    scheduler.process_release(child, true);
+                    "parallel-process-release-clock-unproven"
+                }
+                _ => {
+                    scheduler.process_observe_clock(child, LogicalTime::from_nanos(20));
+                    scheduler.process_observe_clock(child, LogicalTime::from_nanos(19));
+                    "parallel-process-child-clock-regressed"
+                }
+            };
+            let runtime = scheduler.parallel_runtime.as_ref().unwrap();
+            assert_eq!(
+                runtime.failed.as_deref(),
+                Some(expected),
+                "creation terminal refusal case {case}"
+            );
+            assert!(
+                runtime.process_window.is_some(),
+                "terminal failure retains cleanup obligations"
+            );
+            assert!(
+                runtime.process_joins.is_empty(),
+                "terminal failure publishes no join"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_rejoin_refuses_without_replacing_the_first_join() {
+        let (mut scheduler, parent, child, _) = scheduler_with_suspended_vfork();
+        scheduler.process_observe_clock(child, LogicalTime::from_nanos(20));
+        scheduler.process_release(child, true);
+        let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+        let window = runtime.process_window.as_mut().unwrap();
+        window.returned = true;
+        let first = (window.entry.clone(), LogicalTime::from_nanos(10));
+        runtime.process_joins.insert(parent, first.clone());
+        scheduler.process_close_vfork(parent);
+        let runtime = scheduler.parallel_runtime.as_ref().unwrap();
+        assert_eq!(
+            runtime.failed.as_deref(),
+            Some("parallel-process-join-already-pending")
+        );
+        assert_eq!(runtime.process_joins.get(&parent), Some(&first));
+        assert!(runtime.process_window.is_some());
+    }
+
+    #[test]
+    fn lost_scheduler_entries_do_not_hide_an_unsettled_creation() {
+        let (mut scheduler, _) = scheduler_with_new_vfork_reservation();
+        // Fault injection: lose the ordinary entries while the owned native
+        // obligation remains. Empty queues cannot turn this into success.
+        scheduler.next_turns.clear();
+        scheduler.run_queue = Default::default();
+        assert_eq!(
+            scheduler.finish_parallel_owned(),
+            Err("parallel-process-unsettled-lifecycle-at-exit".into())
+        );
+    }
+
+    #[test]
+    fn retirement_during_an_exec_attempt_refuses_before_losing_its_token() {
+        let (mut scheduler, entry) = scheduler_with_new_vfork_reservation();
+        let parent = entry.owner.thread;
+        scheduler.parallel_runtime.as_mut().unwrap().process_window = None;
+        let token = crate::parallel_exec::Token {
+            owner: entry.owner,
+            operation: entry.operation,
+            before: entry.before.owner,
+            objects: vec![],
+            failure: Some(libc::ENOENT),
+        };
+        scheduler
+            .process_creation_request(
+                parent,
+                entry.owner.mm,
+                crate::parallel_process::CreationRequest::ExecReserve(token.clone()),
+            )
+            .unwrap();
+        scheduler
+            .retire_owned_file_task(parent, Some(entry.owner.lifetime))
+            .unwrap();
+        let runtime = scheduler.parallel_runtime.as_ref().unwrap();
+        assert_eq!(
+            runtime.failed.as_deref(),
+            Some("parallel-process-exec-died-before-receipt")
+        );
+        assert_eq!(runtime.process_execs.get(&parent), Some(&token));
+    }
+
+    #[test]
+    fn native_custody_and_creation_exclusion_has_named_refusals() {
+        let (mut scheduler, entry) = scheduler_with_new_vfork_reservation();
+        let (_, mut pending, binding) = owned_file_test_support::native();
+        // Inject a retained native obligation before the next reservation.
+        // The refusal is total over its contents; it must not consume it.
+        let native = pending
+            .parallel_runtime
+            .as_mut()
+            .unwrap()
+            .local_native
+            .remove(&binding.owner.thread)
+            .unwrap();
+        let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+        runtime.process_window = None;
+        runtime.local_native.insert(binding.owner.thread, native);
+        assert_eq!(
+            scheduler.process_creation_request(
+                entry.owner.thread,
+                entry.owner.mm,
+                crate::parallel_process::CreationRequest::Reserve(entry)
+            ),
+            Err("parallel-process-native-work-outstanding".into())
+        );
+        assert_eq!(
+            scheduler
+                .parallel_runtime
+                .as_ref()
+                .unwrap()
+                .local_native
+                .get(&binding.owner.thread),
+            Some(&native)
+        );
+
+        let (mut scheduler, _) = scheduler_with_new_vfork_reservation();
+        let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+        assert_eq!(
+            runtime.logical_local_begin(binding.owner.thread, 1, 1, 0, binding, 1),
+            Err("parallel-process-local-write-during-creation".into())
+        );
+        assert!(
+            runtime.local_native.is_empty(),
+            "refused local write creates no new native custody"
         );
     }
 }
