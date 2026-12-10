@@ -9356,10 +9356,7 @@ mod tests {
         for backend in [Backend::InGuestTrap, Backend::Liteinst] {
             assert!(row.contains(&format!("`{}`", backend.as_str())), "{row}");
             let refusal = crate::preemption_admission::refuse_unsupported_preemption(
-                &config,
-                backend,
-                true,
-                false,
+                &config, backend, true, false,
             )
             .unwrap_err()
             .to_string();
