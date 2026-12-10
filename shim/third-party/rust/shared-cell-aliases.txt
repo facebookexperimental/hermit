@@ -40,7 +40,6 @@ parking_lot
 paste
 perf-event-open-sys
 quickcheck
-thiserror
 tokio-stream
 typed-arena
 unwind
