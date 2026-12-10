@@ -302,8 +302,25 @@ impl ParallelRuntime {
         if let Some(reason) = &self.failed {
             return Err(reason.clone());
         }
-        if self.process_window.is_some() {
-            return Err("parallel-process-local-write-during-creation".into());
+        if let Some(window) = &self.process_window {
+            // The registered pair may share memory only with each other. An
+            // unrelated private owner keeps its exact file lease and native
+            // custody; this neither inherits a descriptor nor closes a window.
+            // Before registration or after release, retain the lifecycle gate.
+            let owner = binding.owner;
+            let independent = window.entry.is_vfork()
+                && window.registered
+                && window.release_clock.is_none()
+                && owner.thread != window.entry.owner.thread
+                && owner.process != window.entry.owner.process
+                && owner.mm != window.entry.owner.mm
+                && owner.files != window.entry.owner.files
+                && window.child.as_ref().is_some_and(|(child, mm, _)| {
+                    owner.thread != *child && owner.process != *child && owner.mm != *mm
+                });
+            if !independent {
+                return Err("parallel-process-local-write-during-creation".into());
+            }
         }
         if binding.owner.thread != tid {
             return Err("logical-owned-file-wrong-task".into());
@@ -2425,6 +2442,10 @@ pub(crate) mod owned_file_test_support {
     /// transitions below use the production methods; real guest tests must
     /// independently establish the successful O_EXCL/open facts.
     pub(crate) fn creator() -> (Config, Scheduler, FreshFileProof) {
+        creator_for(DetTid::from_raw(3))
+    }
+
+    pub(crate) fn creator_for(child: DetTid) -> (Config, Scheduler, FreshFileProof) {
         let config = Config {
             sequentialize_threads: true,
             experimental_parallel_processes: 2,
@@ -2434,7 +2455,6 @@ pub(crate) mod owned_file_test_support {
         };
         let mut scheduler = Scheduler::new(&config);
         let parent = DetTid::from_raw(1);
-        let child = DetTid::from_raw(3);
         scheduler.thread_tree.add_child(parent, parent, true);
         scheduler.thread_tree.add_child(parent, child, true);
         for thread in [parent, child] {
@@ -5221,5 +5241,85 @@ mod tests {
             runtime.local_native.is_empty(),
             "refused local write creates no new native custody"
         );
+    }
+    // Isolated runtime/registry controls with constructed lifecycle facts. The
+    // mixed native fixture independently checks reachability of this state.
+    fn independent_writer_window() -> (Scheduler, crate::parallel_files::DescriptorBinding, u64) {
+        let (config, mut scheduler, proof) = owned_file_test_support::creator_for(tid(7));
+        let (binding, region) = owned_file_test_support::computing(&config, &mut scheduler, proof);
+        let (mut creation, _, _, _) = scheduler_with_suspended_vfork();
+        scheduler.parallel_runtime.as_mut().unwrap().process_window = creation
+            .parallel_runtime
+            .as_mut()
+            .unwrap()
+            .process_window
+            .take();
+        (scheduler, binding, region)
+    }
+
+    #[test]
+    fn independent_owned_write_progresses_during_registered_vfork() {
+        let (mut scheduler, binding, region) = independent_writer_window();
+        let result = scheduler.owned_file_request(
+            binding.owner.thread,
+            binding.owner.mm,
+            crate::parallel_owned::Request::Begin {
+                region,
+                boundary: 1,
+                actual: 0,
+                binding,
+                length: 1,
+            },
+        );
+        assert!(
+            matches!(result, Ok(crate::parallel_owned::Response::Begin { .. })),
+            "a disjoint private owner's exact lease must progress during the registered vfork window: {result:?}"
+        );
+        let runtime = scheduler.parallel_runtime.as_ref().unwrap();
+        assert!(
+            runtime.process_window.is_some(),
+            "a write must not close the creation window"
+        );
+        assert_eq!(
+            runtime.local_native.len(),
+            1,
+            "native custody lasts until actual completion and Ready"
+        );
+    }
+
+    #[test]
+    fn creation_write_exclusion_retains_pair_and_unsettled_fences() {
+        for case in [
+            "parent",
+            "child",
+            "shared-mm",
+            "shared-files",
+            "unregistered",
+            "missing-child",
+            "released",
+        ] {
+            let (mut scheduler, mut binding, region) = independent_writer_window();
+            let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+            let window = runtime.process_window.as_mut().unwrap();
+            match case {
+                "parent" => binding.owner.thread = window.entry.owner.thread,
+                "child" => binding.owner.thread = window.child.as_ref().unwrap().0,
+                "shared-mm" => binding.owner.mm = window.entry.owner.mm,
+                "shared-files" => binding.owner.files = window.entry.owner.files,
+                "unregistered" => window.registered = false,
+                "missing-child" => window.child = None,
+                "released" => window.release_clock = Some(LogicalTime::ZERO),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                runtime.logical_local_begin(binding.owner.thread, region, 1, 0, binding, 1),
+                Err("parallel-process-local-write-during-creation".into()),
+                "the retained creation fence must reject {case} before native custody"
+            );
+            assert!(
+                runtime.local_native.is_empty(),
+                "refused {case} created native custody"
+            );
+        }
     }
 }

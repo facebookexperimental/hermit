@@ -900,8 +900,9 @@ programmed minima. Full INFO, output and clock comparisons remain unchanged.
 ## Queued process creation under the private-process profile
 
 The current prototype permits one process-creation window at a time. During
-vfork's shared-memory interval, only the child runs; the suspended parent is
-not a second independent compute owner. The window remains installed through
+vfork's shared-memory interval, physical dispatch has width one. The child
+and unrelated private processes take turns; the suspended parent is not a
+second independent compute owner. The window remains installed through
 native birth, the child's exec or exit, and the parent's complete ordered
 rejoin. The existing admission check still refuses an overlapping window.
 
@@ -995,3 +996,37 @@ fixture now treats every return from its expected successful exec as failure;
 a missing executable is not a successful lifecycle in that fixture. Scheduler
 refusal controls use constructed native facts and injected stale/lost entries,
 so they do not establish native kill, signal, or cancellation reachability.
+
+
+### Owned writes beside a registered creation window
+
+An unrelated private process may use its existing fresh-file write lease while
+another process has a registered vfork child. The scheduler checks the writer's
+current task lifetime and MM, its private descriptor table and exact lease.
+The writer's thread, process and MM must be disjoint from both creation
+participants, and its files identity must differ from the creator's. Missing
+child registration, writes by either participant, and the release-to-rejoin
+interval still refuse as `parallel-process-local-write-during-creation`.
+A new creation still waits for every outstanding native write to finish and
+reach Ready. No pathname, caller boolean or new RPC grants this exception.
+
+The write retains its physical slot and ticket until its actual Linux return
+and the stopped post-handler Ready. The whole-set rejoin gate and the one-slot
+vfork dispatch rule are unchanged. This permits creation and private-file work
+to make progress in one run; it does not itself prove simultaneous kernel
+writes or physical overlap during the shared-memory window.
+
+The canonical journal must also respect each computing owner's continuous
+clock. Its future record bound is that owner's exposed local prefix, without
+clamping it to the global effect floor. An ordinary ordered effect waits for
+those bounds before publishing; exposed effects still join the floor. This
+prevents a low-local-time checkpoint or private write from arriving behind a
+previously published journal cut without rounding or jumping the local clock.
+
+`tests/c/parallel_creation_owned_write.c` combines a vfork/exec child with two
+private siblings that create separate files, compute, and write two bytes each.
+The original parent joins all children before checking both files and stdout.
+It has `compute` and `writes` modes; only the latter exercises coexistence.
+The small model controls use constructed lifecycle facts and are not kernel
+reachability evidence. The native fixture and strict captures supply that
+separate evidence.
