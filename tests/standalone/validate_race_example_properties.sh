@@ -13,7 +13,7 @@ else
     hermit="$1"
 fi
 
-dir=$(mktemp -d /tmp/validate_race_example_properties_XXXXX)
+dir=$(mktemp -d "${TMPDIR:-/tmp}/validate_race_example_properties_XXXXX")
 log1="$dir/log1"
 log2="$dir/log2"
 log3="$dir/log3"
