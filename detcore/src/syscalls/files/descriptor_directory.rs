@@ -122,7 +122,6 @@ use reverie::syscalls::Errno;
 use reverie::syscalls::FcntlCmd;
 use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::PathPtr;
-use reverie::syscalls::ReadAddr;
 use reverie::syscalls::StatxMask;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
@@ -911,6 +910,7 @@ pub(crate) struct RespelledOperand {
 /// ([`relative_operands`]).
 fn placeholder_operand<M: MemoryAccess>(
     memory: &M,
+    bounded: bool,
     sysno: Sysno,
     args: &syscalls::SyscallArgs,
 ) -> Option<usize> {
@@ -918,8 +918,7 @@ fn placeholder_operand<M: MemoryAccess>(
         args_flag(args, flags) & libc::AT_EMPTY_PATH != 0
             && PathPtr::from_ptr(argument(args, path) as *const libc::c_char).is_some_and(
                 |pointer| {
-                    pointer
-                        .read(memory)
+                    crate::syscalls::pathname::read_memory(memory, pointer, bounded)
                         .is_ok_and(|path: PathBuf| path.as_os_str().is_empty())
                 },
             )
@@ -1208,7 +1207,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         for &(dirfd, argument) in operands {
             let Some(spelling): Option<PathBuf> =
                 PathPtr::from_ptr(values[argument] as *const libc::c_char)
-                    .and_then(|address| address.read(&guest.memory()).ok())
+                    .and_then(|address| crate::syscalls::pathname::read(guest, address).ok())
             else {
                 continue;
             };
@@ -3868,7 +3867,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 path: Some(pointer),
                 follow,
             } => {
-                let path = pointer.read(&guest.memory())?;
+                let path = crate::syscalls::pathname::read(guest, pointer)?;
                 if path.as_os_str().is_empty()
                     || Self::starts_at_a_recorded_link(guest, dirfd, &path)
                 {
@@ -4054,7 +4053,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         ) {
             return self.answer_placeholder_transfer(guest, sysno, &args).await;
         }
-        let fd_position = placeholder_operand(&guest.memory(), sysno, &args)?;
+        let fd_position = placeholder_operand(
+            &guest.memory(),
+            guest.config().logical_parallel_frontiers(),
+            sysno,
+            &args,
+        )?;
         let fd = argument(&args, fd_position) as i32;
         let state = match Self::placeholder_of(guest, fd) {
             Some(state) => state,
@@ -4318,7 +4322,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let (sysno, args) = call.into_parts();
         let read_path = |guest: &G, pointer: usize| -> Option<Vec<u8>> {
             PathPtr::from_ptr(pointer as *const libc::c_char)
-                .and_then(|pointer| pointer.read(&guest.memory()).ok())
+                .and_then(|pointer| crate::syscalls::pathname::read(guest, pointer).ok())
                 .map(|path: PathBuf| path.into_os_string().into_encoded_bytes())
                 .filter(|path| !path.is_empty())
         };
@@ -5423,7 +5427,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let (sysno, args) = call.into_parts();
         let read_operand = |guest: &G, pointer: usize| -> Option<Vec<u8>> {
             PathPtr::from_ptr(pointer as *const libc::c_char)
-                .and_then(|pointer| pointer.read(&guest.memory()).ok())
+                .and_then(|pointer| crate::syscalls::pathname::read(guest, pointer).ok())
                 .map(|path: PathBuf| path.into_os_string().into_encoded_bytes())
         };
         // `openat2`'s resolution flags, in its `struct open_how`
@@ -7492,7 +7496,7 @@ mod tests {
             Sysno::fstatfs,
         ] {
             assert_eq!(
-                placeholder_operand(&memory, sysno, &args([3, 0, 0, 0, 0, 0])),
+                placeholder_operand(&memory, false, sysno, &args([3, 0, 0, 0, 0, 0])),
                 Some(0),
                 "{sysno}"
             );
@@ -7500,12 +7504,13 @@ mod tests {
         // A file-backed mapping names its descriptor; an anonymous one does
         // not.
         assert_eq!(
-            placeholder_operand(&memory, Sysno::mmap, &args([0, 4096, 1, 2, 3, 0])),
+            placeholder_operand(&memory, false, Sysno::mmap, &args([0, 4096, 1, 2, 3, 0])),
             Some(4)
         );
         assert_eq!(
             placeholder_operand(
                 &memory,
+                false,
                 Sysno::mmap,
                 &args([
                     0,
@@ -7520,7 +7525,7 @@ mod tests {
         );
         // `futimens`.
         assert_eq!(
-            placeholder_operand(&memory, Sysno::utimensat, &args([3, 0, 0, 0, 0, 0])),
+            placeholder_operand(&memory, false, Sysno::utimensat, &args([3, 0, 0, 0, 0, 0])),
             Some(0)
         );
         // A path call through the descriptor itself: an empty path with
@@ -7531,6 +7536,7 @@ mod tests {
         assert_eq!(
             placeholder_operand(
                 &memory,
+                false,
                 Sysno::fchmodat2,
                 &args([3, empty.as_ptr() as usize, 0o600, at_empty, 0, 0])
             ),
@@ -7539,6 +7545,7 @@ mod tests {
         assert_eq!(
             placeholder_operand(
                 &memory,
+                false,
                 Sysno::fchmodat2,
                 &args([3, name.as_ptr() as usize, 0o600, at_empty, 0, 0])
             ),
@@ -7547,6 +7554,7 @@ mod tests {
         assert_eq!(
             placeholder_operand(
                 &memory,
+                false,
                 Sysno::fchownat,
                 &args([3, empty.as_ptr() as usize, 0, 0, at_empty, 0])
             ),
@@ -7555,6 +7563,7 @@ mod tests {
         assert_eq!(
             placeholder_operand(
                 &memory,
+                false,
                 Sysno::faccessat2,
                 &args([3, empty.as_ptr() as usize, 0, 0, 0, 0])
             ),
@@ -7568,12 +7577,22 @@ mod tests {
         assert_eq!(Sysno::sync_file_range.id(), 84);
         #[cfg(target_arch = "aarch64")]
         assert_eq!(
-            placeholder_operand(&memory, Sysno::sync_file_range, &args([3, 0, 0, 0, 0, 0])),
+            placeholder_operand(
+                &memory,
+                false,
+                Sysno::sync_file_range,
+                &args([3, 0, 0, 0, 0, 0])
+            ),
             Some(0)
         );
         #[cfg(target_arch = "x86_64")]
         assert_eq!(
-            placeholder_operand(&memory, Sysno::sync_file_range, &args([3, 0, 0, 0, 0, 0])),
+            placeholder_operand(
+                &memory,
+                false,
+                Sysno::sync_file_range,
+                &args([3, 0, 0, 0, 0, 0])
+            ),
             Some(0)
         );
         // The descriptor-table calls are the kernel's.
@@ -7585,7 +7604,7 @@ mod tests {
             Sysno::dup2,
         ] {
             assert_eq!(
-                placeholder_operand(&memory, sysno, &args([3, 4, 0, 0, 0, 0])),
+                placeholder_operand(&memory, false, sysno, &args([3, 4, 0, 0, 0, 0])),
                 None
             );
         }
@@ -7639,8 +7658,8 @@ mod tests {
         let mut answered = 0;
         let mut unasked = Vec::new();
         for sysno in all_pinned_syscalls() {
-            if placeholder_operand(&memory, sysno, &zero).is_some()
-                || placeholder_operand(&memory, sysno, &names_itself).is_some()
+            if placeholder_operand(&memory, false, sysno, &zero).is_some()
+                || placeholder_operand(&memory, false, sysno, &names_itself).is_some()
                 || matches!(
                     sysno,
                     Sysno::sendfile | Sysno::splice | Sysno::tee | Sysno::copy_file_range

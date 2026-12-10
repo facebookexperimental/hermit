@@ -89,7 +89,6 @@ use reverie::Guest;
 use reverie::syscalls;
 use reverie::syscalls::Errno;
 use reverie::syscalls::PathPtr;
-use reverie::syscalls::ReadAddr;
 use reverie::syscalls::StatPtr;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
@@ -227,7 +226,7 @@ where
     T: RecordOrReplay,
     G: Guest<Detcore<T>>,
 {
-    let spelled: PathBuf = name.path.read(&guest.memory()).ok()?;
+    let spelled: PathBuf = crate::syscalls::pathname::read(guest, name.path).ok()?;
     let directory = directory_spelling(spelled.as_os_str().as_bytes())?;
     Some((name.dirfd, directory.to_vec()))
 }

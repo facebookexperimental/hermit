@@ -4129,11 +4129,13 @@ fn restore_lookup_buffer<M: MemoryAccess>(memory: &mut M, buffer: StatPtr, saved
 /// so that the kernel, not a lookup, reports the fault.
 fn path_overlaps_buffer<M: MemoryAccess>(
     memory: &M,
+    bounded: bool,
     path: Option<syscalls::PathPtr<'_>>,
     buffer: StatPtr,
 ) -> bool {
     path_overlaps_bytes(
         memory,
+        bounded,
         path,
         buffer.0.as_raw(),
         std::mem::size_of::<libc::stat>(),
@@ -4144,6 +4146,7 @@ fn path_overlaps_buffer<M: MemoryAccess>(
 /// that cannot be read counts as overlapping.
 fn path_overlaps_bytes<M: MemoryAccess>(
     memory: &M,
+    bounded: bool,
     path: Option<syscalls::PathPtr<'_>>,
     start: usize,
     len: usize,
@@ -4151,14 +4154,16 @@ fn path_overlaps_bytes<M: MemoryAccess>(
     use reverie::syscalls::FromToRaw;
 
     let end = start.saturating_add(len);
-    path.is_some_and(|ptr| match ptr.read(memory) {
-        Ok(read) => {
-            let addr = Some(ptr).into_raw();
-            let read: PathBuf = read;
-            addr < end && start < addr.saturating_add(read.as_os_str().len() + 1)
-        }
-        Err(_) => true,
-    })
+    path.is_some_and(
+        |ptr| match crate::syscalls::pathname::read_memory(memory, ptr, bounded) {
+            Ok(read) => {
+                let addr = Some(ptr).into_raw();
+                let read: PathBuf = read;
+                addr < end && start < addr.saturating_add(read.as_os_str().len() + 1)
+            }
+            Err(_) => true,
+        },
+    )
 }
 
 /// Whether the utimensat lookup buffer overlaps the guest memory Linux reads
@@ -4167,6 +4172,7 @@ fn path_overlaps_bytes<M: MemoryAccess>(
 /// kernel, not a lookup, reports the fault.
 fn utimensat_input_overlaps<M: MemoryAccess>(
     memory: &M,
+    bounded: bool,
     call: &syscalls::Utimensat,
     guest_times: bool,
     buffer: StatPtr,
@@ -4174,7 +4180,7 @@ fn utimensat_input_overlaps<M: MemoryAccess>(
     let start = buffer.0.as_raw();
     let end = start + std::mem::size_of::<libc::stat>();
     let overlaps = |addr: usize, len: usize| addr < end && start < addr.saturating_add(len);
-    let path = path_overlaps_buffer(memory, call.path(), buffer);
+    let path = path_overlaps_buffer(memory, bounded, call.path(), buffer);
     let times = guest_times
         && call
             .times()
@@ -4188,12 +4194,16 @@ fn utimensat_input_overlaps<M: MemoryAccess>(
 /// read counts as nonempty, so the call keeps the path-based numbering and
 /// the kernel reports the fault. The path is read only after the flag check,
 /// so an ordinary `stat()` reads no guest memory here.
-fn names_no_path<M: MemoryAccess>(memory: &M, path: Option<PathPtr>, flags: AtFlags) -> bool {
+fn names_no_path<M: MemoryAccess>(
+    memory: &M,
+    bounded: bool,
+    path: Option<PathPtr>,
+    flags: AtFlags,
+) -> bool {
     flags.contains(AtFlags::AT_EMPTY_PATH)
         && match path {
             None => true,
-            Some(path) => path
-                .read(memory)
+            Some(path) => crate::syscalls::pathname::read_memory(memory, path, bounded)
                 .is_ok_and(|path| path.as_os_str().is_empty()),
         }
 }
@@ -4239,11 +4249,12 @@ impl<'a> StatTarget<'a> {
     /// The target of an `fstatat` or `statx` call with these operands.
     fn at<M: MemoryAccess>(
         memory: &M,
+        bounded: bool,
         dirfd: i32,
         path: Option<PathPtr<'a>>,
         flags: AtFlags,
     ) -> Self {
-        if names_no_path(memory, path, flags) {
+        if names_no_path(memory, bounded, path, flags) {
             if dirfd == libc::AT_FDCWD {
                 return StatTarget::Cwd;
             }
@@ -4262,9 +4273,17 @@ impl<'a> StatTarget<'a> {
     /// `len` bytes of the call's result at `result` overlap. Linux reads the
     /// path before it writes the result, so the call succeeds, but the path
     /// the guest named is gone once it returns. Found before the call.
-    fn unless_overwritten<M: MemoryAccess>(self, memory: &M, result: usize, len: usize) -> Self {
+    fn unless_overwritten<M: MemoryAccess>(
+        self,
+        memory: &M,
+        bounded: bool,
+        result: usize,
+        len: usize,
+    ) -> Self {
         match self {
-            StatTarget::Path { path, .. } if path_overlaps_bytes(memory, path, result, len) => {
+            StatTarget::Path { path, .. }
+                if path_overlaps_bytes(memory, bounded, path, result, len) =>
+            {
                 StatTarget::Overwritten
             }
             target => target,
@@ -4722,25 +4741,34 @@ fn procfs_directory_link(link: &Path) -> bool {
 /// up any file: `newfstatat` refuses unknown flags (`vfs_fstatat`), except on
 /// the descriptor itself (`AT_EMPTY_PATH` with an empty path), which it
 /// stats without looking at them (measured on Linux 7.1).
-fn stat_family_arguments_valid<M: MemoryAccess>(memory: &M, call: &StatFamily) -> bool {
+fn stat_family_arguments_valid<M: MemoryAccess>(
+    memory: &M,
+    bounded: bool,
+    call: &StatFamily,
+) -> bool {
     match call {
         StatFamily::Fstatat(call) => {
             let known = libc::AT_SYMLINK_NOFOLLOW
                 | libc::AT_NO_AUTOMOUNT
                 | libc::AT_EMPTY_PATH
                 | reverie::syscalls::linux_abi::AT_STATX_SYNC_TYPE;
-            names_no_path(memory, call.path(), call.flags()) || call.flags().bits() & !known == 0
+            names_no_path(memory, bounded, call.path(), call.flags())
+                || call.flags().bits() & !known == 0
         }
         _ => true,
     }
 }
 
 /// The file a call of the stat family describes.
-fn stat_family_target<'a, M: MemoryAccess>(memory: &M, call: &'a StatFamily) -> StatTarget<'a> {
+fn stat_family_target<'a, M: MemoryAccess>(
+    memory: &M,
+    bounded: bool,
+    call: &'a StatFamily,
+) -> StatTarget<'a> {
     match call {
         StatFamily::Fstat(call) => StatTarget::Descriptor(call.fd()),
         StatFamily::Fstatat(call) => {
-            StatTarget::at(memory, call.dirfd(), call.path(), call.flags())
+            StatTarget::at(memory, bounded, call.dirfd(), call.path(), call.flags())
         }
         #[cfg(not(target_arch = "aarch64"))]
         StatFamily::Stat(call) => StatTarget::Path {
@@ -6199,13 +6227,17 @@ impl<T: RecordOrReplay> Detcore<T> {
         let mut stack = guest.stack().await;
         let statptr: StatPtr = StatPtr(stack.reserve());
         let mut saved = [0u8; std::mem::size_of::<libc::stat>()];
-        let staged_on_stack = !inputs
-            .iter()
-            .any(|input| path_overlaps_buffer(&guest.memory(), *input, statptr))
-            && guest
-                .memory()
-                .read_exact(statptr.0.cast(), &mut saved)
-                .is_ok();
+        let staged_on_stack = !inputs.iter().any(|input| {
+            path_overlaps_buffer(
+                &guest.memory(),
+                guest.config().logical_parallel_frontiers(),
+                *input,
+                statptr,
+            )
+        }) && guest
+            .memory()
+            .read_exact(statptr.0.cast(), &mut saved)
+            .is_ok();
         if !staged_on_stack {
             drop(stack);
             return Self::inject_stat_in_transient_page(guest, lstatat, None)
@@ -7148,7 +7180,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             _ => return,
         };
         for (dirfd, path) in changed {
-            let observed = match path.map(|path| path.read(&guest.memory())) {
+            let observed = match path.map(|path| crate::syscalls::pathname::read(guest, path)) {
                 Some(Ok(path)) => {
                     let path: PathBuf = path;
                     Self::prepare_guest_cwd(guest, dirfd, &path).await;
@@ -7372,7 +7404,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         for (dirfd_at, path_at) in operands {
             let dirfd = dirfd_at.map_or(libc::AT_FDCWD, |position| values[position] as i32);
             let Some(spelling) = PathPtr::from_ptr(values[*path_at] as *const libc::c_char)
-                .and_then(|address| address.read(&guest.memory()).ok())
+                .and_then(|address| crate::syscalls::pathname::read(guest, address).ok())
             else {
                 continue;
             };
@@ -7727,7 +7759,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             )
         }
         let spelled_ptr = call.path()?;
-        let spelled: PathBuf = spelled_ptr.read(&guest.memory()).ok()?;
+        let spelled: PathBuf = crate::syscalls::pathname::read(guest, spelled_ptr).ok()?;
         let bytes = spelled.as_os_str().as_bytes();
         let (parent, name) = split(bytes);
         // Only the guest-side probe may decide a spelled parent:
@@ -8100,7 +8132,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: syscalls::Openat,
     ) -> Result<i64, Error> {
         let path = call.path().ok_or(Errno::EFAULT)?;
-        let path: PathBuf = path.read(&guest.memory())?;
+        let path: PathBuf = crate::syscalls::pathname::read(guest, path)?;
         // Owned mode alone: classify the actual target without running its
         // ordinary open hook. Unknown/device/FIFO targets do not acquire input
         // authority merely because their requested access is read-only.
@@ -15690,8 +15722,16 @@ impl<T: RecordOrReplay> Detcore<T> {
             // A procfs file Detcore renders is answered from the path as named,
             // as Linux reads the path before it writes the result, once the
             // call's own arguments passed.
-            let target = stat_family_target(&guest.memory(), &call);
-            if !stat_family_arguments_valid(&guest.memory(), &call) {
+            let target = stat_family_target(
+                &guest.memory(),
+                guest.config().logical_parallel_frontiers(),
+                &call,
+            );
+            if !stat_family_arguments_valid(
+                &guest.memory(),
+                guest.config().logical_parallel_frontiers(),
+                &call,
+            ) {
                 if !matches!(self.rendered_procfs_stat(guest, target).await, Ok(None)) {
                     return Err(Errno::EINVAL.into());
                 }
@@ -15703,6 +15743,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             let target = match call.stat() {
                 Some(result) => target.unless_overwritten(
                     &guest.memory(),
+                    guest.config().logical_parallel_frontiers(),
                     result.0.as_raw(),
                     std::mem::size_of::<libc::stat>(),
                 ),
@@ -15767,8 +15808,16 @@ impl<T: RecordOrReplay> Detcore<T> {
             Ok(0)
         } else {
             // A procfs file Detcore renders has no kernel object to ask.
-            let target = stat_family_target(&guest.memory(), &call);
-            if !stat_family_arguments_valid(&guest.memory(), &call) {
+            let target = stat_family_target(
+                &guest.memory(),
+                guest.config().logical_parallel_frontiers(),
+                &call,
+            );
+            if !stat_family_arguments_valid(
+                &guest.memory(),
+                guest.config().logical_parallel_frontiers(),
+                &call,
+            ) {
                 if !matches!(self.rendered_procfs_stat(guest, target).await, Ok(None)) {
                     return Err(Errno::EINVAL.into());
                 }
@@ -15825,7 +15874,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         let renderable = statx_arguments_valid(
             call.flags().bits(),
             call.mask().bits(),
-            names_no_path(&guest.memory(), call.path(), call.flags()),
+            names_no_path(
+                &guest.memory(),
+                guest.config().logical_parallel_frontiers(),
+                call.path(),
+                call.flags(),
+            ),
         );
         if guest.config().virtualize_metadata {
             // NB: let kernel handle error codes, it's not easy to do so without kernel
@@ -15836,7 +15890,13 @@ impl<T: RecordOrReplay> Detcore<T> {
             // as Linux reads the path before it writes the result, once the
             // call's own arguments passed (which `statx` checks before it
             // looks up any file).
-            let target = StatTarget::at(&guest.memory(), call.dirfd(), call.path(), call.flags());
+            let target = StatTarget::at(
+                &guest.memory(),
+                guest.config().logical_parallel_frontiers(),
+                call.dirfd(),
+                call.path(),
+                call.flags(),
+            );
             if !renderable {
                 if !matches!(self.rendered_procfs_stat(guest, target).await, Ok(None)) {
                     return Err(Errno::EINVAL.into());
@@ -15847,6 +15907,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             let target = match call.statx() {
                 Some(result) => target.unless_overwritten(
                     &guest.memory(),
+                    guest.config().logical_parallel_frontiers(),
                     result.0.as_raw(),
                     std::mem::size_of::<reverie::syscalls::linux_abi::Statx>(),
                 ),
@@ -15944,7 +16005,13 @@ impl<T: RecordOrReplay> Detcore<T> {
             Ok(0)
         } else {
             // A procfs file Detcore renders has no kernel object to ask.
-            let target = StatTarget::at(&guest.memory(), call.dirfd(), call.path(), call.flags());
+            let target = StatTarget::at(
+                &guest.memory(),
+                guest.config().logical_parallel_frontiers(),
+                call.dirfd(),
+                call.path(),
+                call.flags(),
+            );
             // Arguments `statx` refuses before it looks up any file, here a
             // file Detcore renders.
             if !renderable {
@@ -19064,7 +19131,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: syscalls::Statfs,
     ) -> Result<i64, Error> {
         if let Some(pointer) = call.path() {
-            let path: PathBuf = pointer.read(&guest.memory())?;
+            let path: PathBuf = crate::syscalls::pathname::read(guest, pointer)?;
             Self::prepare_guest_cwd(guest, libc::AT_FDCWD, &path).await;
             let observed = Self::observed_path(guest, libc::AT_FDCWD, &path)?;
             if self
@@ -19896,7 +19963,13 @@ impl<T: RecordOrReplay> Detcore<T> {
         // The scratch stack lies below the guest's red zone, where a raw
         // syscall may keep its own path or times. Writing the lookup buffer
         // over either would change the call before Linux reads it.
-        if utimensat_input_overlaps(&guest.memory(), &call, staged.is_none(), statptr) {
+        if utimensat_input_overlaps(
+            &guest.memory(),
+            guest.config().logical_parallel_frontiers(),
+            &call,
+            staged.is_none(),
+            statptr,
+        ) {
             info!(
                 "utimensat inputs overlap the target lookup buffer; \
                  leaving the virtual mtime unchanged."

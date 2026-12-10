@@ -94,7 +94,7 @@ fn each_checks_syscalls_are_the_ones_its_own_table_acts_on() {
         // `adopt_received_placeholders`: a NULL path names its directory
         // descriptor itself, so every listed call names a descriptor.
         assert_eq!(
-            !rendered_procfs::descriptor_arguments(&memory, sysno, &zero_args()).is_empty(),
+            !rendered_procfs::descriptor_arguments(&memory, false, sysno, &zero_args()).is_empty(),
             rendered_procfs::names_a_descriptor(sysno),
             "{sysno}"
         );

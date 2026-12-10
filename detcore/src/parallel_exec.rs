@@ -31,7 +31,6 @@ use reverie::NativeProcessIdentity;
 use reverie::PostExecMappingReceipt;
 use reverie::ProcessLifecycleEvidence;
 use reverie::syscalls::Execveat;
-use reverie::syscalls::ReadAddr;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -417,10 +416,10 @@ where
     }
     let before = crate::parallel_process::snapshot(guest)?.owner;
     let owner = LeaseOwner::from_thread_state(state)?;
-    let path: PathBuf = call
-        .path()
-        .ok_or_else(|| refuse("path-unavailable"))?
-        .read(&guest.memory())?;
+    let path = crate::syscalls::pathname::read(
+        guest,
+        call.path().ok_or_else(|| refuse("path-unavailable"))?,
+    )?;
     let proc = PathBuf::from(format!("/proc/{}", guest.tid().as_raw()));
     let root = std::fs::OpenOptions::new()
         .read(true)

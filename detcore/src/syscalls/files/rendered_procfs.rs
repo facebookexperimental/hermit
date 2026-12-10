@@ -464,16 +464,6 @@ fn walk_open(dirfd: i32, name: &[u8]) -> Result<(WalkFd, WalkStat), Errno> {
     ))
 }
 
-fn require_original_path_length(path: &Path) -> Result<(), Errno> {
-    // getname_flags copies PATH_MAX bytes including NUL, before component
-    // lookup. Check the imported query, never a longer dirfd/cwd expansion.
-    if super::names_past_path_max(path) {
-        Err(Errno::ENAMETOOLONG)
-    } else {
-        Ok(())
-    }
-}
-
 /// Authenticate a rendered name as an entry in one whole procfs tree. Merely
 /// sharing procfs magic is insufficient: a bind of pty over random is still
 /// procfs, but its entries are not random's entries. Walk components from the
@@ -2906,13 +2896,12 @@ impl<T: RecordOrReplay> Detcore<T> {
     pub(super) async fn rendered_procfs_at<G: Guest<Self>>(
         &self,
         guest: &mut G,
-        original_path: &Path,
+        _original_path: &Path,
         path: &Path,
     ) -> Result<Option<RenderedTarget>, Error> {
         if !guest.config().parallel_owned_files() {
             return self.rendered_procfs_candidate_at(guest, path).await;
         }
-        require_original_path_length(original_path)?;
         let candidate = self.rendered_procfs_candidate_at(guest, path).await;
         if matches!(&candidate, Ok(Some(_)) | Err(Error::Errno(_))) {
             let modeled_errno = match &candidate {
@@ -3244,7 +3233,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // guest process, any spelling may reach one this image inherited and
         // has not yet looked at (descriptors are discovered when used).
         if !in_guest && !guest.thread_state().holds_a_rendered_procfs_file() {
-            let text: std::path::PathBuf = pointer.read(&guest.memory()).ok()?;
+            let text: std::path::PathBuf = crate::syscalls::pathname::read(guest, pointer).ok()?;
             let names_a_link = super::names_descriptor_link(&text)
                 || text.starts_with("/dev/std")
                 || text.starts_with("/dev/fd/");
@@ -6295,7 +6284,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 path: Some(pointer),
                 follow,
             } => {
-                let path = pointer.read(&guest.memory())?;
+                let path = crate::syscalls::pathname::read(guest, pointer)?;
                 // Without `AT_EMPTY_PATH` (which names a descriptor), an
                 // empty path names nothing: the kernel's ENOENT.
                 if path.as_os_str().is_empty() {
@@ -6945,7 +6934,12 @@ impl<T: RecordOrReplay> Detcore<T> {
         {
             return Ok(());
         }
-        for fd in descriptor_arguments(&guest.memory(), sysno, &args) {
+        for fd in descriptor_arguments(
+            &guest.memory(),
+            guest.config().logical_parallel_frontiers(),
+            sysno,
+            &args,
+        ) {
             if fd < 0 || guest.thread_state().with_detfd(fd, |_| ()).is_ok() {
                 continue;
             }
@@ -8169,7 +8163,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let empty_path_allowed = flags & libc::AT_EMPTY_PATH as u64 != 0;
         // An unreadable path is the kernel's EFAULT to report.
         let path_text = match PathPtr::from_ptr(path as *const libc::c_char) {
-            Some(path) => match path.read(&guest.memory()) {
+            Some(path) => match crate::syscalls::pathname::read(guest, path) {
                 Ok(path) => Some(path),
                 Err(_) => return Ok(None),
             },
@@ -8386,14 +8380,14 @@ impl<T: RecordOrReplay> Detcore<T> {
 /// which needs no model of what it closes.
 pub(super) fn descriptor_arguments<M: MemoryAccess>(
     memory: &M,
+    bounded: bool,
     sysno: Sysno,
     args: &reverie::syscalls::SyscallArgs,
 ) -> Vec<RawFd> {
     let names_itself = |path: usize| -> bool {
         match PathPtr::from_ptr(path as *const libc::c_char) {
             None => true,
-            Some(pointer) => pointer
-                .read(memory)
+            Some(pointer) => crate::syscalls::pathname::read_memory(memory, pointer, bounded)
                 .is_ok_and(|path: std::path::PathBuf| path.as_os_str().is_empty()),
         }
     };
@@ -8676,43 +8670,7 @@ fn read_xattr_name<M: MemoryAccess>(memory: &M, address: u64) -> Result<Vec<u8>,
     read_guest_string(memory, address, XATTR_NAME_MAX + 1)
 }
 
-/// The NUL-terminated string at guest address `address`, as Linux's
-/// `strncpy_from_user` copies it with room for `limit` bytes: its bytes before
-/// the NUL, or `limit` bytes when no NUL ends it within them (even when the
-/// bytes after them cannot be read), and EFAULT only for a fault within
-/// them.
-///
-/// Each read stays within one page and uses the guest's own access rights
-/// (`read_exact_with_user_access`): an exact read that faults only when a
-/// needed byte does, as the kernel's copy faults.
-pub(super) fn read_guest_string<M: MemoryAccess>(
-    memory: &M,
-    address: u64,
-    limit: usize,
-) -> Result<Vec<u8>, Errno> {
-    const PAGE: u64 = 4096;
-    let mut name = Vec::new();
-    while name.len() < limit {
-        let start = address
-            .checked_add(name.len() as u64)
-            .ok_or(Errno::EFAULT)?;
-        let page_left = (PAGE - start % PAGE) as usize;
-        let mut chunk = vec![0u8; page_left.min(limit - name.len())];
-        let chunk_address =
-            reverie::syscalls::Addr::<u8>::from_raw(start as usize).ok_or(Errno::EFAULT)?;
-        memory
-            .read_exact_with_user_access(chunk_address, &mut chunk)
-            .map_err(|_| Errno::EFAULT)?;
-        match chunk.iter().position(|byte| *byte == 0) {
-            Some(end) => {
-                name.extend_from_slice(&chunk[..end]);
-                return Ok(name);
-            }
-            None => name.extend_from_slice(&chunk),
-        }
-    }
-    Ok(name)
-}
+pub(super) use crate::syscalls::pathname::read_guest_string;
 
 /// `AT_SYMLINK_NOFOLLOW`, as the path-call table records `l*` calls.
 const fn nofollow() -> u64 {
@@ -8962,6 +8920,7 @@ mod tests {
 
     #[test]
     fn original_path_limit_counts_nul_not_an_expanded_directory_prefix() {
+        use crate::syscalls::pathname::require_original_path_length;
         for filler in ["/", "./"] {
             for size in [4095, 4096] {
                 let mut bytes = b"/proc/".to_vec();

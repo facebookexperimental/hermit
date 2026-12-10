@@ -164,8 +164,7 @@ where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
 {
-    let address = Addr::<u8>::from_raw(address).ok_or(Errno::EFAULT)?;
-    Ok(guest.memory().read_cstring(address)?.as_bytes().to_vec())
+    crate::syscalls::pathname::read_bytes(guest, address)
 }
 
 impl PermissionWitness {

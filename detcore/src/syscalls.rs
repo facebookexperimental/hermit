@@ -19,6 +19,7 @@ mod files;
 pub(crate) use files::status_published_sigblk;
 pub(crate) mod guest_siginfo;
 pub mod helpers;
+pub(crate) mod pathname;
 
 pub(crate) use files::NameRemovals;
 pub(crate) use files::SyscallCwd;

@@ -142,7 +142,6 @@ use reverie::Guest;
 use reverie::syscalls::Addr;
 use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::PathPtr;
-use reverie::syscalls::ReadAddr;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
 use reverie::syscalls::Sysno;
@@ -755,7 +754,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         for (position, (dirfd, path)) in operands.into_iter().enumerate() {
             let Some(spelling): Option<PathBuf> =
                 PathPtr::from_ptr(values[path] as *const libc::c_char)
-                    .and_then(|address| address.read(&guest.memory()).ok())
+                    .and_then(|address| crate::syscalls::pathname::read(guest, address).ok())
             else {
                 continue;
             };

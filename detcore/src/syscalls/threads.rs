@@ -28,7 +28,6 @@ use reverie::syscalls::AddrMut;
 use reverie::syscalls::CloneFlags;
 use reverie::syscalls::Errno;
 use reverie::syscalls::MemoryAccess;
-use reverie::syscalls::ReadAddr;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
 use reverie::syscalls::Timespec;
@@ -4996,7 +4995,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         guest: &G,
         call: &syscalls::Execveat,
     ) -> Option<crate::exec_record::ExecRecord> {
-        let path: std::path::PathBuf = call.path()?.read(&guest.memory()).ok()?;
+        let path: std::path::PathBuf = crate::syscalls::pathname::read(guest, call.path()?).ok()?;
         self.exec_image_at(guest, call.dirfd(), &path)
     }
 
@@ -5012,9 +5011,9 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Option<crate::exec_record::ExecRecord> {
         use reverie::syscalls::FromToRaw;
         let address = guest.auxv().at_execfn()?.as_raw();
-        let path: std::path::PathBuf = Option::<syscalls::PathPtr>::from_raw(address)?
-            .read(&guest.memory())
-            .ok()?;
+        let path: std::path::PathBuf =
+            crate::syscalls::pathname::read(guest, Option::<syscalls::PathPtr>::from_raw(address)?)
+                .ok()?;
         self.exec_image_at(guest, libc::AT_FDCWD, &path)
     }
 
@@ -5032,9 +5031,9 @@ impl<T: RecordOrReplay> Detcore<T> {
 
         use reverie::syscalls::FromToRaw;
         let address = guest.auxv().at_execfn()?.as_raw();
-        let path: std::path::PathBuf = Option::<syscalls::PathPtr>::from_raw(address)?
-            .read(&guest.memory())
-            .ok()?;
+        let path: std::path::PathBuf =
+            crate::syscalls::pathname::read(guest, Option::<syscalls::PathPtr>::from_raw(address)?)
+                .ok()?;
         Some(crate::procfs::task_stat::TaskComm::of_exec_filename(
             path.as_os_str().as_bytes(),
         ))
@@ -5116,7 +5115,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             return None;
         }
         let root = self.exec_record_root(guest)?;
-        let path: std::path::PathBuf = call.path()?.read(&guest.memory()).ok()?;
+        let path: std::path::PathBuf = crate::syscalls::pathname::read(guest, call.path()?).ok()?;
         if path.as_os_str().is_empty()
             || (!path.is_absolute() && call.dirfd() != libc::AT_FDCWD)
             || (!path.is_absolute() && path.components().count() < 2)

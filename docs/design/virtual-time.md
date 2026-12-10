@@ -1204,9 +1204,18 @@ and the still-unadmitted statfs. Adjacent path-model answers do not all call
 this function: placeholder-directory stat, placeholder/own-task links and
 exec-record readlinks remain outside the gate and rely on authentic container
 procfs. No startup-wide root authentication is claimed.
-The gate first checks the ORIGINAL imported pathname against PATH_MAX,
-including its NUL, before component lookup. A dirfd/cwd-expanded absolute
-spelling is not the original syscall pathname and may legitimately be longer.
+In the logical parallel profiles, pathname import is shared before any
+classification or component collapse (`syscalls::pathname`). It reads at most
+PATH_MAX bytes including NUL with the guest's access rights, in page-contained
+chunks. No NUL within those bytes means ENAMETOOLONG, even when the next page
+is unmapped; a fault in a needed byte means EFAULT. A NUL in the last readable
+byte succeeds. This also covers placeholder stat and adjacent pathname models
+that do not use the entry-identity gate; it adds no identity authority to them.
+The original query, never its dirfd/cwd-expanded absolute spelling, supplies
+the bound. The expanded spelling may legitimately be longer. Invalid-argument
+checks keep their existing order. Generic CString imports (argv/environment)
+are not capped. OFF retains its older reader and wrong overlong modeled answers;
+that separately measured defect is tracked as dh-2m5v4i.
 Component limits remain the existing lookup policy's decision. In the measured
 `/proc/<name>/../version` control, a 255-byte absent component receives native-
 equal ENOENT through the procfs-level policy. That policy declines a component

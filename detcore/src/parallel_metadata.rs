@@ -279,16 +279,8 @@ where
     let shape = shape(call).map_err(|reason| contextual(call, None, None, reason))?;
     let path = match shape.path_address {
         None => Vec::new(),
-        Some(address) => {
-            let address = Addr::<u8>::from_raw(address)
-                .ok_or_else(|| contextual(call, None, None, "path-unreadable"))?;
-            guest
-                .memory()
-                .read_cstring(address)
-                .map_err(|e| contextual(call, None, None, format!("path-unreadable-{e}")))?
-                .as_bytes()
-                .to_vec()
-        }
+        Some(address) => crate::syscalls::pathname::read_bytes(guest, address)
+            .map_err(|e| contextual(call, None, None, format!("path-unreadable-{e}")))?,
     };
     let state = guest.thread_state();
     let owner = LeaseOwner::from_thread_state(state)?;

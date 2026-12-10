@@ -29,7 +29,6 @@ use reverie::syscalls;
 use reverie::syscalls::AddrMut;
 use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::PathPtr;
-use reverie::syscalls::ReadAddr;
 use reverie::syscalls::Syscall;
 
 use super::deterministic_stdio_inode;
@@ -1571,7 +1570,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // the stack scratch is taken: the translation of the call below can
         // reach `Detcore::prepare_guest_cwd`, whose reads take that scratch
         // too, which KVM refuses with a panic while it is held.
-        if let Some(Ok(spelling)) = path.map(|path| path.read(&guest.memory())) {
+        if let Some(Ok(spelling)) = path.map(|path| crate::syscalls::pathname::read(guest, path)) {
             let spelling: PathBuf = spelling;
             Self::prepare_guest_cwd(guest, dirfd, &spelling).await;
         }
@@ -2408,7 +2407,8 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Result<i64, Error> {
         // Linux refuses a size that is not positive before it reads the path.
         readlink_size(call.bufsize())?;
-        let path: PathBuf = call.path().ok_or(Errno::EFAULT)?.read(&guest.memory())?;
+        let path: PathBuf =
+            crate::syscalls::pathname::read(guest, call.path().ok_or(Errno::EFAULT)?)?;
         if let Some(answer) = Box::pin(self.answer_placeholder_link_at(
             guest,
             libc::AT_FDCWD,
@@ -2563,7 +2563,8 @@ impl<T: RecordOrReplay> Detcore<T> {
     ) -> Result<i64, Error> {
         // Linux refuses a size that is not positive before it reads the path.
         readlink_size(call.buf_len())?;
-        let path: PathBuf = call.path().ok_or(Errno::EFAULT)?.read(&guest.memory())?;
+        let path: PathBuf =
+            crate::syscalls::pathname::read(guest, call.path().ok_or(Errno::EFAULT)?)?;
         if let Some(answer) = Box::pin(self.answer_placeholder_link_at(
             guest,
             call.dirfd(),

@@ -39,7 +39,6 @@ use reverie::syscalls::AddrMut;
 use reverie::syscalls::Errno;
 use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::PathPtr;
-use reverie::syscalls::ReadAddr;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
 
@@ -347,7 +346,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             let mut respelled = Vec::new();
             for &(_, argument) in operands {
                 let Some(spelling) = PathPtr::from_ptr(values[argument] as *const libc::c_char)
-                    .and_then(|address| address.read(&guest.memory()).ok())
+                    .and_then(|address| crate::syscalls::pathname::read(guest, address).ok())
                 else {
                     continue;
                 };
@@ -386,7 +385,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let mut respelled = Vec::new();
         for &(dirfd, argument) in operands {
             let Some(spelling) = PathPtr::from_ptr(values[argument] as *const libc::c_char)
-                .and_then(|address| address.read(&guest.memory()).ok())
+                .and_then(|address| crate::syscalls::pathname::read(guest, address).ok())
             else {
                 continue;
             };

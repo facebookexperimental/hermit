@@ -40,7 +40,6 @@ use reverie::syscalls::MapFlags;
 use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::PathPtr;
 use reverie::syscalls::ProtFlags;
-use reverie::syscalls::ReadAddr;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
 use reverie::syscalls::Sysno;
@@ -213,8 +212,8 @@ pub(super) fn path_operands(sysno: Sysno) -> Option<&'static [(Option<usize>, us
 /// a link out of `/proc` (`fd/N`, `cwd`, `root`, `exe`) every name stays
 /// undecided. The walk stops, deciding nothing, at a `..` (the kernel's to
 /// resolve, through any link before it), and where a component it reaches,
-/// the absent one included, is longer than `NAME_MAX` (the kernel's
-/// ENAMETOOLONG comes first).
+/// the absent one included, is longer than `NAME_MAX`. Leave that answer to
+/// the filesystem; procfs can give ENOENT rather than ENAMETOOLONG.
 pub(super) fn absent_prefix(
     path: &Path,
     level: detcore_model::config::ProcLevel,
@@ -740,7 +739,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         if let Lookups::Paths(operands) = &lookups {
             for (dirfd, path) in operands {
                 let spelling = PathPtr::from_ptr(values[*path] as *const libc::c_char)
-                    .and_then(|address| address.read(&guest.memory()).ok());
+                    .and_then(|address| crate::syscalls::pathname::read(guest, address).ok());
                 let directory = match (dirfd, &spelling) {
                     (Some(position), Some(spelling)) if !spelling.is_absolute() => {
                         self.unrecorded_procfs_directory(guest, values[*position] as i32)
@@ -757,7 +756,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .zip(&recovered)
                 .filter_map(|((_, path), directory)| {
                     let spelling = PathPtr::from_ptr(values[*path] as *const libc::c_char)
-                        .and_then(|address| address.read(&guest.memory()).ok())?;
+                        .and_then(|address| crate::syscalls::pathname::read(guest, address).ok())?;
                     Some(directory.as_ref()?.join(spelling))
                 })
                 .collect::<Vec<_>>(),
@@ -783,7 +782,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 for (index, (dirfd, path)) in operands.into_iter().enumerate() {
                     let follow = follows_last_link(sysno, index, &values);
                     let decision = match PathPtr::from_ptr(values[path] as *const libc::c_char)
-                        .and_then(|address| address.read(&guest.memory()).ok())
+                        .and_then(|address| crate::syscalls::pathname::read(guest, address).ok())
                     {
                         Some(spelling) => match recovered.get(index).cloned().flatten() {
                             Some(directory) => self.decide(
@@ -954,7 +953,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             Lookups::Paths(operands) => {
                 for (dirfd, path) in operands {
                     if let Some(spelling) = PathPtr::from_ptr(values[*path] as *const libc::c_char)
-                        .and_then(|address| address.read(&guest.memory()).ok())
+                        .and_then(|address| crate::syscalls::pathname::read(guest, address).ok())
                     {
                         let dirfd =
                             dirfd.map_or(libc::AT_FDCWD, |position| values[position] as i32);
@@ -2088,8 +2087,9 @@ impl<T: RecordOrReplay> Detcore<T> {
         let level = self.cfg.proc_level;
         let Some(resolved) = (match self.guest_root_in_view(guest) {
             Some(None) => {
-                let spelling: Option<PathBuf> =
-                    call.path().and_then(|path| path.read(&guest.memory()).ok());
+                let spelling: Option<PathBuf> = call
+                    .path()
+                    .and_then(|path| crate::syscalls::pathname::read(guest, path).ok());
                 match spelling {
                     Some(path) => {
                         Self::prepare_guest_cwd(guest, call.dirfd(), &path).await;
