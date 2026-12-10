@@ -62,6 +62,8 @@ pub enum Request {
     Metadata(MetadataQuery),
     /// Distinct authority: an original permission query on a disjoint regular object.
     Permission(MetadataQuery),
+    /// Failure-only permission query, pinned at an ordinary disjoint lookup prefix.
+    PermissionFailure(MetadataQuery),
     Begin {
         region: u64,
         boundary: u64,

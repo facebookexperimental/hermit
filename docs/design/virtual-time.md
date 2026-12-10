@@ -1030,3 +1030,43 @@ It has `compute` and `writes` modes; only the latter exercises coexistence.
 The small model controls use constructed lifecycle facts and are not kernel
 reachability evidence. The native fixture and strict captures supply that
 separate evidence.
+
+
+### Failure-only permission queries for absent paths
+
+With retained output leases, an outside `access`, `faccessat` or `faccessat2`
+lookup may now carry an actual `ENOENT` or `ENOTDIR` into a private one-use
+grant. This is distinct from the regular-file grant: it permits only the
+original failing query, not success, content access or a replacement object.
+The ordinary feature-OFF and no-outstanding-work routes are unchanged.
+
+The provider copies the pathname and retains the lookup base, then probes with
+`openat2` using `O_PATH` and no symlink or magic-link traversal. Only those two
+kernel errors admit the failure path. It pins the nearest existing textual
+prefix without normalizing components, checks that the prefix is a regular
+file or directory on an admitted ordinary filesystem, and fences its inode
+against every unjoined output lease. Unknown backing, symlinks and owned-file
+aliases refuse by name. A literal descendant of the creator's original path
+can still receive the pre-existing logical `ENOTDIR` answer; that is separate
+authority and does not use this new grant.
+
+The scheduler authenticates the owner and exclusive ordered custody, including
+completed-native plus Ready evidence. Before and after the original Linux
+query, the provider checks the retained prefix's identity, mode, ownership and
+ctime, the current lookup base and copied pathname, and the exact failed
+lookup. The native result must equal the captured error. Unexpected success,
+a different errno or a changed proof refuses before guest continuation. Only
+the original syscall's validated errno is a guest answer; a failed probe is
+a Tool refusal. External filesystem stability remains Hermit's premise.
+No local or global clock formula changes. RPC revision 77 binds the separate
+`PermissionFailure` variant; prototype revisions require renumbering at integration.
+
+`tests/c/parallel_missing_permissions.c` checks both errors across all eight
+permission modes and valid flags while retaining a fresh-file lease. It takes
+an empty output root and a frozen ordinary input file; derived missing and
+non-directory paths are the queries. `parallel_missing_permission_fences.c`
+takes the same two arguments plus a query that Linux answers with ENOTDIR;
+it is used for procfs, intermediate-symlink and alternate-spelling owned-prefix
+refusals. Native file-appearance testing currently covers the result classifier,
+not an external writer racing the live provider. Neither this scope nor its
+controls admit a successful read-only open while other output leases remain.

@@ -13,6 +13,7 @@ use reverie::Guest;
 use reverie::syscalls::Addr;
 use reverie::syscalls::AddrMut;
 use reverie::syscalls::Close;
+use reverie::syscalls::Errno;
 use reverie::syscalls::MapFlags;
 use reverie::syscalls::MemoryAccess;
 use reverie::syscalls::Mmap;
@@ -163,6 +164,22 @@ where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
 {
+    pin_attempt(guest, shape, path)
+        .await?
+        .map_err(|e| error(&format!("lookup-unproven-{e}")))
+}
+
+/// Keep only the kernel lookup errno typed; transport and scratch errors cannot
+/// be mistaken for absence. Metadata callers still use the strict pin wrapper.
+pub(crate) async fn pin_attempt<G, T>(
+    guest: &mut G,
+    shape: Shape,
+    path: &[u8],
+) -> Result<Result<i32, Errno>, Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
     if shape.path_address.is_none() || path.is_empty() {
         if shape.flags & libc::AT_EMPTY_PATH as u32 == 0 || shape.dirfd == libc::AT_FDCWD {
             return Err(error("empty-lookup-unsupported"));
@@ -180,7 +197,7 @@ where
                 ]),
             ))
             .await
-            .map(|fd| fd as i32)
+            .map(|fd| Ok(fd as i32))
             .map_err(|e| error(&format!("fd-pin-unavailable-{e}")));
     }
     if path.len() >= 4096 {
@@ -196,7 +213,7 @@ where
         )
         .await
         .map_err(|e| error(&format!("scratch-{e}")))? as usize;
-    let result: Result<i32, Error> = async {
+    let result: Result<Result<i32, Errno>, Error> = async {
         let address = AddrMut::<u8>::from_raw(page).ok_or_else(|| error("scratch-address"))?;
         let mut name = path.to_vec();
         name.push(0);
@@ -211,23 +228,24 @@ where
                 0x02 | 0x04, // RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS.
             ],
         )?;
-        guest
+        Ok(guest
             .inject(Syscall::from_raw(
                 Sysno::openat2,
                 raw_args([shape.dirfd as usize, page, page + 4096, 24, 0, 0]),
             ))
             .await
-            .map(|fd| fd as i32)
-            .map_err(|e| error(&format!("lookup-unproven-{e}")))
+            .map(|fd| fd as i32))
     }
     .await;
     let cleanup = guest
         .inject(Munmap::new().with_addr(Addr::from_raw(page)).with_len(8192))
         .await;
     match (result, cleanup) {
-        (Ok(fd), Ok(_)) => Ok(fd),
-        (Ok(fd), Err(e)) => {
-            let _ = guest.inject(Close::new().with_fd(fd)).await;
+        (Ok(result), Ok(_)) => Ok(result),
+        (Ok(result), Err(e)) => {
+            if let Ok(fd) = result {
+                let _ = guest.inject(Close::new().with_fd(fd)).await;
+            }
             Err(error(&format!("scratch-cleanup-{e}")))
         }
         (Err(e), _) => Err(e),

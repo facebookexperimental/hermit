@@ -1792,6 +1792,19 @@ impl Scheduler {
                 runtime.owned_files.permission(&query)?;
                 Ok(Response::Done)
             }
+            Request::PermissionFailure(query) => {
+                owner_matches(query.owner)?;
+                runtime.metadata_native_ready()?;
+                if query.path.is_empty()
+                    || query.base.is_none()
+                    || query.fd_slot.is_some()
+                    || query.descriptor.is_some()
+                {
+                    return Err("logical-owned-file-access-failure-only-lookup-unproven".into());
+                }
+                runtime.owned_files.permission(&query)?;
+                Ok(Response::Done)
+            }
             Request::Status(open_file) => Ok(Response::Status {
                 outstanding: runtime.owned_files.guard_observer().is_err(),
                 owns: runtime.owned_files.owns_process(process),

@@ -13,6 +13,7 @@
 use reverie::Error;
 use reverie::Guest;
 use reverie::syscalls::Close;
+use reverie::syscalls::Errno;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
 use reverie::syscalls::Sysno;
@@ -25,6 +26,7 @@ use crate::parallel_metadata::Shape;
 use crate::parallel_metadata::current;
 use crate::parallel_metadata::parts;
 use crate::parallel_metadata::pin;
+use crate::parallel_metadata::pin_attempt;
 use crate::parallel_metadata::require_regular;
 use crate::parallel_owned::MetadataQuery as Query;
 use crate::record_or_replay::RecordOrReplay;
@@ -78,7 +80,59 @@ pub(crate) struct Grant {
     shape: Shape,
     pin: i32,
     before: DetStat,
+    kind: Kind,
     attempted: bool,
+}
+
+/// Missing paths carry only a failure contract, never authority for a file.
+enum Kind {
+    Object,
+    Missing { prefix: Vec<u8>, expected: Errno },
+}
+
+fn absence(errno: Errno) -> bool {
+    matches!(errno, Errno::ENOENT | Errno::ENOTDIR)
+}
+
+fn returned_failure(expected: Errno, actual: &Result<i64, Error>) -> Result<(), Error> {
+    if absence(expected) && matches!(actual, Err(Error::Errno(e)) if *e == expected) {
+        Ok(())
+    } else {
+        Err(error("failure-only-outcome-mismatch"))
+    }
+}
+
+/// Remove one textual component, without normalizing dot/dot-dot or aliases.
+/// openat2, not this operation, decides what each retained prefix resolves to.
+fn parent_prefix(path: &[u8]) -> Option<Vec<u8>> {
+    let end = path.iter().rposition(|byte| *byte != b'/')? + 1;
+    match path[..end].iter().rposition(|byte| *byte == b'/') {
+        Some(0) => Some(vec![b'/']),
+        Some(index) => Some(path[..index].to_vec()),
+        None if path != b"." => Some(b".".to_vec()),
+        None => None,
+    }
+}
+
+async fn pin_missing_prefix<G, T>(
+    guest: &mut G,
+    shape: Shape,
+    path: &[u8],
+) -> Result<(i32, Vec<u8>), Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let mut prefix = parent_prefix(path).ok_or_else(|| error("missing-prefix-unproven"))?;
+    loop {
+        match pin_attempt(guest, shape, &prefix).await? {
+            Ok(fd) => return Ok((fd, prefix)),
+            Err(e) if absence(e) => {
+                prefix = parent_prefix(&prefix).ok_or_else(|| error("missing-prefix-unproven"))?;
+            }
+            Err(e) => return Err(error(format!("missing-prefix-lookup-unproven-{e}"))),
+        }
+    }
 }
 
 fn stable(before: DetStat, after: DetStat) -> bool {
@@ -114,11 +168,21 @@ impl Grant {
         if path != self.query.path {
             return Err(error("grant-path-changed"));
         }
+        if self.query.base.is_some()
+            && crate::parallel_access::lookup_base(guest.thread_state(), &path, self.shape.dirfd)
+                != self.query.base
+        {
+            return Err(error("grant-lookup-base-changed"));
+        }
         let retained = DetStat::from(tool.inject_fstat(guest, self.pin).await?);
         if !stable(self.before, retained) {
             return Err(error("retained-object-or-permissions-changed"));
         }
-        let lookup = pin(guest, self.shape, &self.query.path).await?;
+        let lookup_path = match &self.kind {
+            Kind::Object => &self.query.path,
+            Kind::Missing { prefix, .. } => prefix,
+        };
+        let lookup = pin(guest, self.shape, lookup_path).await?;
         let observed = tool.inject_fstat(guest, lookup).await;
         let closed = guest.inject(Close::new().with_fd(lookup)).await;
         let observed = DetStat::from(observed?);
@@ -126,7 +190,22 @@ impl Grant {
         if !stable(self.before, observed) {
             return Err(error("lookup-object-or-permissions-changed"));
         }
-        crate::tool_global::owned_file_permission(guest, self.query.clone()).await
+        match &self.kind {
+            Kind::Object => {
+                crate::tool_global::owned_file_permission(guest, self.query.clone()).await
+            }
+            Kind::Missing { expected, .. } => {
+                match pin_attempt(guest, self.shape, &self.query.path).await? {
+                    Err(actual) if actual == *expected => {}
+                    Ok(fd) => {
+                        let _ = guest.inject(Close::new().with_fd(fd)).await;
+                        return Err(error("failure-only-lookup-changed"));
+                    }
+                    Err(_) => return Err(error("failure-only-lookup-changed")),
+                }
+                crate::tool_global::owned_file_permission_failure(guest, self.query.clone()).await
+            }
+        }
     }
 
     /// No callback is supplied by the caller. This closed sequence preserves the
@@ -141,20 +220,25 @@ impl Grant {
         G: Guest<Detcore<T>>,
         T: RecordOrReplay,
     {
-        let result = async {
+        let result: Result<Result<i64, Error>, Error> = async {
             self.validate(tool, guest).await?;
             self.consume(call)?;
             let actual = tool.passthrough(guest, call).await;
             // A successful return and a Linux errno both require the same
             // retained lookup, owner and completed-native/Ready evidence.
             self.validate(tool, guest).await?;
-            actual
+            if let Kind::Missing { expected, .. } = &self.kind {
+                returned_failure(*expected, &actual)?;
+            }
+            Ok(actual)
         }
         .await;
         let cleanup = guest.inject(Close::new().with_fd(self.pin)).await;
         if let Err(e) = cleanup {
             return Err(error(format!("pin-cleanup-{e}; original={result:?}")));
         }
+        // Only the original syscall's result is a guest answer. A failed probe,
+        // including a probe errno, stays a named Tool refusal.
         result.map_err(|e| {
             use std::os::unix::ffi::OsStrExt;
             error(format!(
@@ -163,7 +247,7 @@ impl Grant {
                 std::ffi::OsStr::from_bytes(&self.query.path),
                 self.query.fd_slot
             ))
-        })
+        })?
     }
 }
 
@@ -181,6 +265,32 @@ where
     if !guest.config().parallel_owned_files() {
         return Err(error("feature-disabled"));
     }
+    prepare_inner(tool, guest, call).await.map_err(|e| {
+        use std::os::unix::ffi::OsStrExt;
+        let parsed = shape(call).ok();
+        let path = parsed
+            .and_then(|s| s.path_address)
+            .and_then(|address| crate::parallel_access::read_path(guest, address).ok());
+        error(format!(
+            "{e}: syscall={} path={} fd={:?}",
+            call.number(),
+            path.as_deref()
+                .map(|p| format!("{:?}", std::ffi::OsStr::from_bytes(p)))
+                .unwrap_or_else(|| "<unreadable-or-unsupported>".to_owned()),
+            parsed.map(|s| s.dirfd),
+        ))
+    })
+}
+
+async fn prepare_inner<G, T>(
+    tool: &Detcore<T>,
+    guest: &mut G,
+    call: Syscall,
+) -> Result<Grant, Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
     crate::record_or_replay::require_private_directory_query(guest.config(), T::stream_role())
         .map_err(|reason| error(reason))?;
     let (outstanding, _, _) = crate::tool_global::owned_file_status(guest, None).await?;
@@ -216,7 +326,7 @@ where
     };
     let descriptor =
         fd_slot.and_then(|(fd, _)| DescriptorBinding::from_thread_state(state, fd).ok());
-    let fd = pin(guest, shape, &path).await.map_err(|e| {
+    let lookup = pin_attempt(guest, shape, &path).await.map_err(|e| {
         use std::os::unix::ffi::OsStrExt;
         error(format!(
             "{e}: syscall={} path={:?} fd={}",
@@ -225,9 +335,25 @@ where
             shape.dirfd
         ))
     })?;
+    let (fd, kind) = match lookup {
+        Ok(fd) => (fd, Kind::Object),
+        Err(expected) if absence(expected) && !path.is_empty() && base.is_some() => {
+            let (fd, prefix) = pin_missing_prefix(guest, shape, &path).await?;
+            (fd, Kind::Missing { prefix, expected })
+        }
+        Err(e) => return Err(error(format!("lookup-unproven-{e}"))),
+    };
     let prepared = async {
         let before = DetStat::from(tool.inject_fstat(guest, fd).await?);
-        let inode = require_regular(before).map_err(error)?;
+        let inode = match &kind {
+            Kind::Object => require_regular(before).map_err(error)?,
+            Kind::Missing { .. } => {
+                if !matches!(before.mode & libc::S_IFMT, libc::S_IFDIR | libc::S_IFREG) {
+                    return Err(error("missing-prefix-type-unproven"));
+                }
+                before.raw_inode()
+            }
+        };
         let filesystem = crate::parallel_inputs::filesystem(guest, fd).await?;
         if !crate::parallel_inputs::ordinary_filesystem(filesystem) {
             return Err(error(format!("backing-unproven-{filesystem:#x}")));
@@ -244,12 +370,18 @@ where
             inode,
         };
         current(guest, &query)?;
-        crate::tool_global::owned_file_permission(guest, query.clone()).await?;
+        match &kind {
+            Kind::Object => crate::tool_global::owned_file_permission(guest, query.clone()).await?,
+            Kind::Missing { .. } => {
+                crate::tool_global::owned_file_permission_failure(guest, query.clone()).await?
+            }
+        }
         Ok(Grant {
             query,
             shape,
             pin: fd,
             before,
+            kind,
             attempted: false,
         })
     }
@@ -323,6 +455,73 @@ mod tests {
             fd_slot: Some((binding.slot.fd, binding.open_file)),
             inode,
         }
+    }
+
+    #[test]
+    fn permission_missing_prefix_preserves_lookup_components() {
+        for (input, expected) in [
+            (b"/a/b".as_slice(), b"/a".as_slice()),
+            (b"a/b", b"a"),
+            (b"a", b"."),
+            (b"/a/missing/../b", b"/a/missing/.."),
+            (b"/a/b///", b"/a"),
+            (b"/missing", b"/"),
+        ] {
+            assert_eq!(parent_prefix(input).as_deref(), Some(expected));
+        }
+        assert_eq!(parent_prefix(b"/"), None);
+        assert_eq!(parent_prefix(b"."), None);
+        assert_eq!(parent_prefix(b""), None);
+    }
+
+    #[test]
+    fn permission_failure_only_real_errno_and_appearance_race() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("absent");
+        let path = CString::new(absent.as_os_str().as_bytes()).unwrap();
+        let native = || {
+            let value = unsafe { libc::access(path.as_ptr(), libc::F_OK) };
+            if value == 0 {
+                Ok(0)
+            } else {
+                Err(Error::Errno(Errno::new(
+                    std::io::Error::last_os_error().raw_os_error().unwrap(),
+                )))
+            }
+        };
+        let first = native();
+        assert!(matches!(first, Err(Error::Errno(Errno::ENOENT))));
+        assert!(returned_failure(Errno::ENOENT, &first).is_ok());
+        std::fs::write(&absent, b"appeared").unwrap();
+        assert!(native().is_ok());
+        assert_eq!(
+            returned_failure(Errno::ENOENT, &native())
+                .unwrap_err()
+                .to_string(),
+            "logical-owned-file-access-failure-only-outcome-mismatch",
+            "a real newly appeared object never receives a successful permission grant"
+        );
+        let child = CString::new(absent.join("child").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::access(child.as_ptr(), libc::F_OK) }, -1);
+        let native_errno = Errno::new(std::io::Error::last_os_error().raw_os_error().unwrap());
+        assert_eq!(native_errno, Errno::ENOTDIR);
+        assert!(returned_failure(Errno::ENOTDIR, &Err(native_errno.into())).is_ok());
+        for (expected, actual) in [
+            (Errno::ENOENT, Errno::ENOTDIR),
+            (Errno::ENOTDIR, Errno::ENOENT),
+            (Errno::EACCES, Errno::EACCES),
+            (Errno::ELOOP, Errno::ELOOP),
+        ] {
+            assert_eq!(
+                returned_failure(expected, &Err(actual.into()))
+                    .unwrap_err()
+                    .to_string(),
+                "logical-owned-file-access-failure-only-outcome-mismatch"
+            );
+        }
+        assert!(returned_failure(Errno::ENOENT, &Err(error("transport"))).is_err());
     }
 
     #[test]
@@ -431,6 +630,7 @@ mod tests {
             query: q,
             pin: file.as_raw_fd(),
             before: stat(&file),
+            kind: Kind::Object,
             attempted: false,
         };
         let mut changed = grant.query.args;

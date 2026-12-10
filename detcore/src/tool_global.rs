@@ -21,6 +21,7 @@ pub(crate) use owned_file::owned_file_close;
 pub(crate) use owned_file::owned_file_metadata;
 pub(crate) use owned_file::owned_file_mint;
 pub(crate) use owned_file::owned_file_permission;
+pub(crate) use owned_file::owned_file_permission_failure;
 pub(crate) use owned_file::owned_file_prepare_create;
 pub(crate) use owned_file::owned_file_status;
 pub(crate) use owned_file::owned_file_write;
@@ -9404,7 +9405,7 @@ pub enum SignalScope {
 /// 71 binds pre-create ownership checks and Mint's retained table.
 /// 72 keeps actual table checks local; owned RPCs carry owner/proof values.
 /// 72 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 76;
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 77;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a

@@ -520,6 +520,8 @@ mod tests {
         (75, "cfc6c90b3a69c70e", "878bf500cb907b38"),
         // Authentic original syscall number for queued peer creation.
         (76, "a16604431a905785", "878bf500cb907b38"),
+        // Separate failure-only permission grant, anchored at an existing prefix.
+        (77, "122c175d8ca988b8", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
