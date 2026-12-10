@@ -25,4 +25,4 @@
 # line, `NAME = "value"`.
 
 HERMIT_VERSION = "0.5.8"
-HERMIT_REVERIE_PIN = "dad45e565e63b6c315be0729fc9a097a3a7e5fd0"
+HERMIT_REVERIE_PIN = "d7ff74a73b92df2b1acaeca60f8d0d7862c79d1d"

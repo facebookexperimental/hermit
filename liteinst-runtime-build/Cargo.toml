@@ -7,9 +7,9 @@ default-members = ["."]
 # Finding 3): Reverie by path into the `reverie` submodule, `version =`
 # kept for publishing. Paths are relative to this nested root.
 [workspace.dependencies]
-reverie-inguest = { path = "../reverie/reverie-inguest", version = "0.5.7", default-features = false }
-reverie-liteinst-artifact = { path = "../reverie/reverie-liteinst-artifact", version = "0.5.7", default-features = false }
-reverie-liteinst-preload = { path = "../reverie/reverie-liteinst-preload", version = "0.5.7", default-features = false }
+reverie-inguest = { path = "../reverie/reverie-inguest", version = "0.5.8", default-features = false }
+reverie-liteinst-artifact = { path = "../reverie/reverie-liteinst-artifact", version = "0.5.8", default-features = false }
+reverie-liteinst-preload = { path = "../reverie/reverie-liteinst-preload", version = "0.5.8", default-features = false }
 
 [package]
 name = "hermit-liteinst-runtime-build"
