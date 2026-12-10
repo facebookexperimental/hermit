@@ -1180,3 +1180,49 @@ unwritable output pointers retain EFAULT. The fixture
 `tests/c/parallel_sysinfo.c` checks those fields and errors with two private
 children holding separate fresh-file leases. Native mode checks ABI/errors
 only; host machine values are not expected to equal the virtual model.
+
+
+### Verified objects and rendered procfs in the private-file prototype
+
+An authenticated ordinary input descriptor must remain ordinary at completion
+and at every read, pread and private mmap. A pathname-derived procfs snapshot is
+incompatible with that proof and refuses as
+`logical-owned-input-ordinary-object-has-procfs-semantics`. This first repair
+refuses the ambiguous open; it does not claim native access through all procfs
+bind spellings. An unfinished placeholder still refuses at the common open
+completion seam.
+
+Path-rendered success and error answers also check actual kernel backing before
+they are published in this profile. A same-type directory bind can replace a
+modeled file with a directory or remove it altogether. Ordinary backing refuses
+as `logical-rendered-procfs-backing-unproven`; plain kernel procfs keeps the
+existing rendered behavior. In particular, `/proc/version/` without a bind
+keeps its modeled, native-equal ENOTDIR. With an ordinary bind it now refuses:
+that is an intentional reduction in reach, even when the former answer happened
+to equal native. A later extension could derive ENOTDIR from a verified regular
+object; this increment does not return an internal lookup errno as the answer.
+
+Failure-only permission grants retain every physical parent through the namespace
+root, including every nested mount boundary. A relative lookup ascends from its
+retained descriptor, not a lexical stopping point. Root is recognized only when
+`..` has both the same inode and the same unique mount ID. The chain is validated
+before and after the original Linux query. Autofs is allowed only as a retained
+ancestor, never as a selected input: `/home` may be an automounter above an
+ordinary mount, but that does not justify stopping before an outer procfs or
+device boundary. No guest autofs operation is granted by that exception.
+
+Mount type comes directly from unprivileged `statmount` for the retained unique
+mount ID, and is cross-checked against the pinned object's filesystem magic.
+This distinguishes devtmpfs from tmpfs despite their identical magic and avoids
+trusting an operator-replaceable mountinfo pathname. Unsupported interfaces,
+missing result masks or mismatched identities refuse by name. This experimental
+permission proof therefore requires Linux's `STATX_MNT_ID_UNIQUE` and `statmount`
+interfaces (Linux 6.8 or newer). Feature OFF does not use these checks.
+
+The raw x86-64 controls are `tests/c/parallel_input_object_bytes.c` (ROOT, INPUT;
+reads, preads and privately maps before checking all bytes) and
+`tests/c/parallel_permission_object.c` (ROOT, INPUT, QUERY, expected-result code).
+Their failure cases use real CLI binds, including same-type directory binds;
+a directory cannot be bound over the regular `/proc/version` file. New tests
+and source do not claim simultaneous kernel writes, concurrent readers,
+compiler completion or a speedup.

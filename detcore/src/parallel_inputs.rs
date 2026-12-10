@@ -194,16 +194,23 @@ impl Binding {
         let tracked = state
             .tracked_open_file_id(fd)
             .ok_or_else(|| refuse("untracked-fd"))?;
-        let (open_file, kind, stat, flags) = state.with_detfd(fd, |entry| {
+        let (open_file, kind, stat, flags, rendered) = state.with_detfd(fd, |entry| {
             (
                 entry.open_file_id(),
                 entry.ty(),
                 entry.stat(),
                 entry.status_flags(),
+                entry.has_procfs_semantics(),
             )
         })?;
         if tracked != open_file || open_file.is_socket() || kind != FdType::Regular {
             return Err(refuse("descriptor-identity"));
+        }
+        // The retained native proof is for an ordinary object. A pathname
+        // classifier cannot change its read/pread semantics after installation.
+        // Check at completion and again on every use, before publishing bytes.
+        if rendered {
+            return Err(refuse("ordinary-object-has-procfs-semantics"));
         }
         if !readable_flags(flags) {
             return Err(refuse("descriptor-not-read-only"));
@@ -773,6 +780,19 @@ mod tests {
         assert!(
             installed(&state, &mut opening, 3).is_err(),
             "one install only"
+        );
+        state
+            .with_detfd(3, |entry| {
+                entry.set_procfs(
+                    crate::procfs::ProcfsFile::from_path(std::path::Path::new("/proc/version"))
+                        .unwrap(),
+                );
+            })
+            .unwrap();
+        assert_eq!(
+            Binding::read(&state, 3).unwrap_err().to_string(),
+            "logical-owned-input-ordinary-object-has-procfs-semantics",
+            "path classification cannot override the ordinary-object proof"
         );
         state.remove_fd(3);
         state

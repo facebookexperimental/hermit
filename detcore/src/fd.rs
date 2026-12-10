@@ -2263,6 +2263,12 @@ impl DetFd {
         self.with_description(|d| d.path = path);
     }
 
+    /// Whether any read, pread or metadata operation may render procfs state.
+    /// An ordinary-input proof must never share this classification.
+    pub(crate) fn has_procfs_semantics(&self) -> bool {
+        self.with_description(|d| d.procfs.is_some())
+    }
+
     /// Attach deterministic procfs snapshot state to this open file description.
     pub(crate) fn set_procfs(&self, procfs: ProcfsFile) {
         self.with_description(|d| d.procfs = Some(procfs));

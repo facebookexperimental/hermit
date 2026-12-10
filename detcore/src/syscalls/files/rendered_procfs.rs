@@ -464,6 +464,50 @@ fn walk_open(dirfd: i32, name: &[u8]) -> Result<(WalkFd, WalkStat), Errno> {
     ))
 }
 
+/// Before publishing a path-rendered success OR errno in the parallel profile,
+/// authenticate the actual backing. A bind can replace both files and whole
+/// directories. Missing names are classified by their nearest existing kernel
+/// prefix; the kernel still resolves dots and symlinks, never lexical cleanup.
+/// This is a backing check, not permission authority or an errno oracle.
+fn require_procfs_backing(path: &Path) -> Result<(), Error> {
+    let refuse = |reason: String| -> Error {
+        anyhow::anyhow!("logical-rendered-procfs-backing-unproven: path={path:?} {reason}").into()
+    };
+    let mut prefix = path.as_os_str().as_bytes().to_vec();
+    loop {
+        match walk_open(libc::AT_FDCWD, &prefix) {
+            Ok((fd, _)) => {
+                let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+                // SAFETY: fd stays retained through fstatfs and its checked close.
+                let result = raw_errno(unsafe {
+                    raw_syscall(
+                        libc::SYS_fstatfs,
+                        [fd.0 as u64, stat.as_mut_ptr() as u64, 0, 0, 0, 0],
+                    )
+                });
+                let raw = fd.0;
+                std::mem::forget(fd);
+                // SAFETY: this descriptor is owned here and closed exactly once.
+                raw_errno(unsafe { raw_syscall(libc::SYS_close, [raw as u64, 0, 0, 0, 0, 0]) })
+                    .map_err(|e| refuse(format!("pin-close={e}")))?;
+                result.map_err(|e| refuse(format!("fstatfs={e}")))?;
+                // SAFETY: successful fstatfs initialized the complete structure.
+                let kind = unsafe { stat.assume_init() }.f_type as u64;
+                return if kind == 0x9fa0 {
+                    Ok(())
+                } else {
+                    Err(refuse(format!("filesystem={kind:#x}")))
+                };
+            }
+            Err(Errno::ENOENT | Errno::ENOTDIR) => {
+                prefix = crate::parallel_permission::parent_prefix(&prefix)
+                    .ok_or_else(|| refuse("no-existing-prefix".into()))?;
+            }
+            Err(e) => return Err(refuse(format!("lookup={e}"))),
+        }
+    }
+}
+
 /// `ST_NOSYMFOLLOW` in `statfs`'s `f_flags` (`MNT_NOSYMFOLLOW`).
 const ST_NOSYMFOLLOW: u64 = 0x2000;
 
@@ -8082,7 +8126,15 @@ impl<T: RecordOrReplay> Detcore<T> {
             let files = self.rendered_files(guest);
             let lexical = if could_name_rendered(&text, files, renders_comm) {
                 let observed = self.procfs_spelling_at(guest, dirfd, &text).await?;
-                match self.rendered_procfs_at(guest, &observed).await? {
+                let candidate = self.rendered_procfs_at(guest, &observed).await;
+                if guest.config().parallel_owned_files()
+                    && matches!(&candidate, Ok(Some(_)) | Err(Error::Errno(_)))
+                {
+                    // Validate even an early modeled ENOENT/ENOTDIR, before
+                    // publishing it. An ordinary bind must never be rendered.
+                    require_procfs_backing(&observed)?;
+                }
+                match candidate? {
                     // A call that does not follow a descriptor link acts on
                     // the link itself, which the kernel has.
                     Some(target) if target.via_link && flags & nofollow() != 0 => return Ok(None),

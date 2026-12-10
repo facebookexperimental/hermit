@@ -117,7 +117,7 @@ fn returned_failure(expected: Errno, actual: &Result<i64, Error>) -> Result<(), 
 /// Apply this at every ascent so repeated separators cannot skip that object.
 /// Keep dot/dot-dot textual: only openat2 may resolve them, with symlinks refused.
 /// In particular, collapsing `missing/..` would change Linux lookup semantics.
-fn parent_prefix(path: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn parent_prefix(path: &[u8]) -> Option<Vec<u8>> {
     let end = path.iter().rposition(|byte| *byte != b'/')? + 1;
     if end != path.len() {
         return Some(path[..end].to_vec());
@@ -151,12 +151,10 @@ where
     }
 }
 
-/// Retain directory ancestors through the selected object's mount boundary.
-/// The first parent on another mount must also have ordinary backing. This
-/// catches ordinary file or directory binds over procfs without rejecting an
-/// unrelated automounter above an already authenticated ordinary mount.
-/// Dots remain textual for kernel lookup; relative paths use their bound base.
+/// Every physical parent through the namespace root stays pinned. Relative
+/// paths ascend from their retained base, and nested binds cannot stop the walk.
 struct PrefixAncestor {
+    lookup: Shape,
     path: Vec<u8>,
     pin: i32,
     before: DetStat,
@@ -197,7 +195,7 @@ where
                     fd as usize,
                     page,
                     libc::AT_EMPTY_PATH as usize,
-                    libc::STATX_MNT_ID as usize,
+                    0x4000, // STATX_MNT_ID_UNIQUE, for statmount.
                     page + 512,
                     0,
                 ),
@@ -205,7 +203,7 @@ where
             .await
             .map_err(|e| error(format!("mount-id-unproven-{e}")))?;
         let stat: libc::statx = guest.memory().read_value(output)?;
-        if stat.stx_mask & libc::STATX_MNT_ID == 0 {
+        if stat.stx_mask & 0x4000 == 0 {
             return Err(error("mount-id-unreported"));
         }
         Ok(stat.stx_mnt_id)
@@ -218,51 +216,172 @@ where
     result
 }
 
+/// Ask the kernel about the retained UNIQUE mount ID. Do not read a mountinfo
+/// pathname: an operator bind could replace that file too. Linux 6.8+ statmount
+/// and 6.8+ STATX_MNT_ID_UNIQUE are required in this experimental permission
+/// proof; unsupported kernels refuse by name. No privileged fallback is used.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn retained_mount_type(mount: u64) -> Result<(u64, String), Error> {
+    #[repr(C)]
+    struct Request {
+        size: u32,
+        spare: u32,
+        mount: u64,
+        mask: u64,
+    }
+    let request = Request {
+        size: 24,
+        spare: 0,
+        mount,
+        mask: 0x23,
+    };
+    let mut buffer = [0_u8; 4096];
+    // SAFETY: the 24-byte mnt_id_req and complete writable result buffer match
+    // include/uapi/linux/mount.h. This reads only kernel mount metadata.
+    let result = unsafe {
+        libc::syscall(
+            457 as libc::c_long, // __NR_statmount: x86-64 and asm-generic UAPI.
+            &request,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            0,
+        )
+    };
+    if result != 0 {
+        return Err(error(format!(
+            "mount-type-unproven-{}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    parse_mount_type(&buffer, mount)
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn retained_mount_type(_mount: u64) -> Result<(u64, String), Error> {
+    Err(error("mount-type-architecture-unsupported"))
+}
+
+fn parse_mount_type(buffer: &[u8], expected: u64) -> Result<(u64, String), Error> {
+    // statmount has a stable 512-byte fixed header, followed by strings. Decode
+    // bytes instead of imposing Rust alignment on the kernel result buffer.
+    if buffer.len() < 512 {
+        return Err(error("mount-type-short-header"));
+    }
+    let u32_at = |at| u32::from_ne_bytes(buffer[at..at + 4].try_into().unwrap());
+    let u64_at = |at| u64::from_ne_bytes(buffer[at..at + 8].try_into().unwrap());
+    let size = u32_at(0) as usize;
+    if !(512..=buffer.len()).contains(&size) || u64_at(8) & 0x23 != 0x23 || u64_at(40) != expected {
+        return Err(error("mount-type-receipt-mismatch"));
+    }
+    let offset = 512_usize
+        .checked_add(u32_at(36) as usize)
+        .filter(|offset| *offset < size)
+        .ok_or_else(|| error("mount-type-string-offset"))?;
+    let tail = &buffer[offset..size];
+    let end = tail
+        .iter()
+        .position(|b| *b == 0)
+        .filter(|end| *end != 0)
+        .ok_or_else(|| error("mount-type-string-unproven"))?;
+    let kind =
+        std::str::from_utf8(&tail[..end]).map_err(|_| error("mount-type-string-encoding"))?;
+    Ok((u64_at(24), kind.to_owned()))
+}
+
+/// Only ancestry (never a selected object) may traverse autofs. `/home` is
+/// commonly an autofs parent of ordinary mounts: refusing it prevents all such
+/// inputs, while stopping there hides an outer procfs/device mount. Retain and
+/// recheck it, but keep walking to the root. It grants no autofs operation.
+async fn check_mount_backing<G, T>(
+    guest: &mut G,
+    fd: i32,
+    mount: u64,
+    ancestor: bool,
+) -> Result<(), Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let filesystem = crate::parallel_inputs::filesystem(guest, fd).await?;
+    let autofs = filesystem == 0x0187;
+    if !(crate::parallel_inputs::ordinary_filesystem(filesystem) || ancestor && autofs) {
+        return Err(error(format!("backing-unproven-{filesystem:#x}")));
+    }
+    let (mount_magic, kind) = retained_mount_type(mount)?;
+    if mount_magic != filesystem {
+        return Err(error("mount-type-object-mismatch"));
+    }
+    // devtmpfs reports TMPFS_MAGIC: fstatfs alone cannot make it ordinary.
+    if kind == "devtmpfs" || (autofs && kind != "autofs") {
+        return Err(error(format!("backing-unproven-{kind}")));
+    }
+    Ok(())
+}
+
 async fn pin_ancestors<G, T>(
     tool: &Detcore<T>,
     guest: &mut G,
     shape: Shape,
     prefix: &[u8],
-    selected_mount: u64,
+    selected: (i32, DetStat, u64),
     ancestors: &mut Vec<PrefixAncestor>,
 ) -> Result<(), Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
 {
-    let mut cursor = prefix.to_vec();
-    while let Some(path) = parent_prefix(&cursor) {
-        let fd = pin(guest, shape, &path).await?;
+    let (selected_fd, selected_stat, selected_mount) = selected;
+    check_mount_backing(guest, selected_fd, selected_mount, false).await?;
+    let directory = selected_stat.mode & libc::S_IFMT == libc::S_IFDIR;
+    let mut lookup = if directory {
+        Shape {
+            dirfd: selected_fd,
+            ..shape
+        }
+    } else {
+        shape
+    };
+    let mut path = if directory {
+        b"..".to_vec()
+    } else {
+        parent_prefix(prefix).ok_or_else(|| error("missing-ancestor-unproven"))?
+    };
+    let mut previous = directory.then_some((selected_stat.raw_inode(), selected_mount));
+    loop {
+        let fd = pin(guest, lookup, &path).await?;
         let checked = async {
             let before = DetStat::from(tool.inject_fstat(guest, fd).await?);
             if !same_directory(before, before) {
                 return Err(error("missing-ancestor-not-directory"));
             }
-            let filesystem = crate::parallel_inputs::filesystem(guest, fd).await?;
-            if !crate::parallel_inputs::ordinary_filesystem(filesystem) {
-                return Err(error(format!("backing-unproven-{filesystem:#x}")));
-            }
-            Ok((before, mount_id(guest, fd).await?))
+            let parent_mount = mount_id(guest, fd).await?;
+            check_mount_backing(guest, fd, parent_mount, true).await?;
+            Ok((before, parent_mount))
         }
         .await;
-        match checked {
-            Ok((before, parent_mount)) => {
-                ancestors.push(PrefixAncestor {
-                    path: path.clone(),
-                    pin: fd,
-                    before,
-                    mount_id: parent_mount,
-                });
-                if parent_mount != selected_mount {
-                    break;
-                }
-            }
+        let (before, parent_mount) = match checked {
+            Ok(proof) => proof,
             Err(e) => {
                 let cleanup = guest.inject(Close::new().with_fd(fd)).await;
                 return Err(error(format!("{e}; ancestor-pin-cleanup={cleanup:?}")));
             }
+        };
+        let identity = (before.raw_inode(), parent_mount);
+        ancestors.push(PrefixAncestor {
+            lookup,
+            path,
+            pin: fd,
+            before,
+            mount_id: parent_mount,
+        });
+        // `..` of the namespace root is the root itself. Include the mount ID:
+        // equal inodes across a bind boundary are not a stopping condition.
+        if previous == Some(identity) {
+            break;
         }
-        cursor = path;
+        previous = Some(identity);
+        lookup = Shape { dirfd: fd, ..shape };
+        path = b"..".to_vec();
     }
     Ok(())
 }
@@ -357,13 +476,10 @@ impl Grant {
             {
                 return Err(error("retained-ancestor-changed"));
             }
-            let lookup = pin(guest, self.shape, &ancestor.path).await?;
+            let lookup = pin(guest, ancestor.lookup, &ancestor.path).await?;
             let checked = async {
                 let observed = DetStat::from(tool.inject_fstat(guest, lookup).await?);
-                let filesystem = crate::parallel_inputs::filesystem(guest, lookup).await?;
-                if !crate::parallel_inputs::ordinary_filesystem(filesystem) {
-                    return Err(error(format!("backing-unproven-{filesystem:#x}")));
-                }
+                check_mount_backing(guest, lookup, ancestor.mount_id, true).await?;
                 if !same_directory(ancestor.before, observed)
                     || mount_id(guest, lookup).await? != ancestor.mount_id
                 {
@@ -567,7 +683,15 @@ where
         }
         let selected_mount = if let Kind::Missing { prefix, .. } = &kind {
             let selected = mount_id(guest, fd).await?;
-            pin_ancestors(tool, guest, shape, prefix, selected, &mut ancestors).await?;
+            pin_ancestors(
+                tool,
+                guest,
+                shape,
+                prefix,
+                (fd, before, selected),
+                &mut ancestors,
+            )
+            .await?;
             Some(selected)
         } else {
             None
@@ -609,6 +733,42 @@ mod tests {
     use crate::parallel_files::OwnedFileRegistry;
     use crate::parallel_files::tests::metadata_proof;
     use crate::types::DetPid;
+
+    #[test]
+    fn mount_type_requires_kernel_identity_mask_and_bounded_string() {
+        let mut bytes = vec![0_u8; 521];
+        bytes[0..4].copy_from_slice(&521_u32.to_ne_bytes());
+        bytes[8..16].copy_from_slice(&0x23_u64.to_ne_bytes());
+        bytes[24..32].copy_from_slice(&0x0102_1994_u64.to_ne_bytes());
+        bytes[40..48].copy_from_slice(&77_u64.to_ne_bytes());
+        bytes[512..].copy_from_slice(b"devtmpfs\0");
+        assert_eq!(
+            parse_mount_type(&bytes, 77).unwrap(),
+            (0x0102_1994, "devtmpfs".into())
+        );
+        assert!(
+            parse_mount_type(&bytes, 78).is_err(),
+            "wrong retained mount"
+        );
+        assert!(
+            parse_mount_type(&bytes[..512], 77).is_err(),
+            "truncated receipt"
+        );
+        bytes[8..16].copy_from_slice(&0x03_u64.to_ne_bytes());
+        assert!(
+            parse_mount_type(&bytes, 77).is_err(),
+            "missing filesystem-type mask"
+        );
+        bytes[8..16].copy_from_slice(&0x23_u64.to_ne_bytes());
+        bytes[36..40].copy_from_slice(&9_u32.to_ne_bytes());
+        assert!(
+            parse_mount_type(&bytes, 77).is_err(),
+            "offset past returned buffer"
+        );
+        bytes[36..40].copy_from_slice(&0_u32.to_ne_bytes());
+        bytes[520] = b'x';
+        assert!(parse_mount_type(&bytes, 77).is_err(), "unterminated type");
+    }
 
     fn call(number: Sysno, a: [usize; 6]) -> Syscall {
         Syscall::from_raw(
