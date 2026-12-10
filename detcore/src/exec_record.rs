@@ -1860,6 +1860,40 @@ mod tests {
         );
     }
 
+    /// How long a just-spawned child may take to be scheduled and write its
+    /// first line. The wait is idle, so this is a wall backstop, generous for
+    /// a loaded host; reaching it fails the test by name.
+    const FIRST_LINE_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// The first line a child writes to `stdout`, or why there is none: the
+    /// child closed it first, reading it failed, or no line came within
+    /// `bound`. The read runs on its own thread, so the wait cannot outlast
+    /// `bound`.
+    fn first_line_within(
+        stdout: std::process::ChildStdout,
+        bound: std::time::Duration,
+    ) -> Result<String, String> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let read = std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut line);
+            // Sending fails only once the receiver has given up at the bound.
+            let _ = sender.send(read.map(|_| line));
+        });
+        match receiver.recv_timeout(bound) {
+            Ok(Ok(line)) if line.ends_with('\n') => Ok(line),
+            Ok(Ok(_)) => Err("the child closed its stdout before writing a whole line".to_owned()),
+            Ok(Err(error)) => Err(format!("reading the child's stdout failed: {error}")),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "no line from the child within {} s",
+                bound.as_secs_f64()
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("the thread reading the child's stdout ended without a result".to_owned())
+            }
+        }
+    }
+
     /// The kernel's own `start_brk` for a real image, a shell exec'd without
     /// address randomization, is what its layout and `AT_PHDR` give.
     #[test]
@@ -1867,8 +1901,9 @@ mod tests {
         use std::os::unix::process::CommandExt;
         let mut command = std::process::Command::new("/bin/sh");
         command
-            .args(["-c", "read line"])
-            .stdin(std::process::Stdio::piped());
+            .args(["-c", "echo started; read line"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
         // SAFETY: personality(2) is async-signal-safe.
         unsafe {
             command.pre_exec(|| {
@@ -1878,8 +1913,14 @@ mod tests {
                 Ok(())
             });
         }
-        // `spawn` returns once the exec has happened.
         let mut child = command.spawn().unwrap();
+        // `spawn` returns when the child's close-on-exec status pipe closes,
+        // which Linux does before it fills the new image's auxv and
+        // `start_brk`; Linux 7.4's exec reorder widens that window. Only the
+        // shell's own output shows that the exec has finished.
+        let started = first_line_within(child.stdout.take().unwrap(), FIRST_LINE_WITHIN)
+            .unwrap_or_else(|why| panic!("/bin/sh never showed that it ran: {why}"));
+        assert_eq!(started, "started\n");
         let process = PathBuf::from(format!("/proc/{}", child.id()));
         let image = fs::read_link(process.join("exe")).unwrap();
         let at_phdr = auxv_entry(&fs::read(process.join("auxv")).unwrap(), libc::AT_PHDR).unwrap();
@@ -1894,6 +1935,42 @@ mod tests {
         let ino = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&image).unwrap());
         let bias = load_bias(&maps, &image, ino, layout.text.unwrap()).unwrap();
         assert_eq!(layout.start_brk_at_bias(bias), Ok(start_brk), "{image:?}");
+    }
+
+    #[test]
+    fn a_child_that_never_writes_fails_the_wait_by_name() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read line"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let waited = first_line_within(
+            child.stdout.take().unwrap(),
+            std::time::Duration::from_millis(200),
+        );
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!(
+            waited,
+            Err("no line from the child within 0.2 s".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_child_that_exits_silently_fails_the_wait_by_name() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let waited = first_line_within(child.stdout.take().unwrap(), FIRST_LINE_WITHIN);
+        child.wait().unwrap();
+        assert_eq!(
+            waited,
+            Err("the child closed its stdout before writing a whole line".to_owned())
+        );
     }
 
     #[test]
