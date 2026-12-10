@@ -102,10 +102,17 @@ fn returned_failure(expected: Errno, actual: &Result<i64, Error>) -> Result<(), 
     }
 }
 
-/// Remove one textual component, without normalizing dot/dot-dot or aliases.
-/// openat2, not this operation, decides what each retained prefix resolves to.
+/// Normalize trailing separators before ascending a component. A trailing
+/// slash requires a directory for the original Linux lookup, but the object
+/// immediately before it still needs fencing (including regular files/FIFOs).
+/// Apply this at every ascent so repeated separators cannot skip that object.
+/// Keep dot/dot-dot textual: only openat2 may resolve them, with symlinks refused.
+/// In particular, collapsing `missing/..` would change Linux lookup semantics.
 fn parent_prefix(path: &[u8]) -> Option<Vec<u8>> {
     let end = path.iter().rposition(|byte| *byte != b'/')? + 1;
+    if end != path.len() {
+        return Some(path[..end].to_vec());
+    }
     match path[..end].iter().rposition(|byte| *byte == b'/') {
         Some(0) => Some(vec![b'/']),
         Some(index) => Some(path[..index].to_vec()),
@@ -464,7 +471,7 @@ mod tests {
             (b"a/b", b"a"),
             (b"a", b"."),
             (b"/a/missing/../b", b"/a/missing/.."),
-            (b"/a/b///", b"/a"),
+            (b"/a/b///", b"/a/b"),
             (b"/missing", b"/"),
         ] {
             assert_eq!(parent_prefix(input).as_deref(), Some(expected));
@@ -472,6 +479,52 @@ mod tests {
         assert_eq!(parent_prefix(b"/"), None);
         assert_eq!(parent_prefix(b"."), None);
         assert_eq!(parent_prefix(b""), None);
+    }
+
+    #[test]
+    fn permission_prefix_candidates_never_skip_separator_adjacent_objects() {
+        for (input, expected) in [
+            (
+                b"/O/./created/".as_slice(),
+                vec![b"/O/./created".as_slice(), b"/O/.", b"/O", b"/"],
+            ),
+            (
+                b"/O/./created//child",
+                vec![
+                    b"/O/./created/".as_slice(),
+                    b"/O/./created",
+                    b"/O/.",
+                    b"/O",
+                    b"/",
+                ],
+            ),
+            (
+                b"/O/created/./child",
+                vec![b"/O/created/.".as_slice(), b"/O/created", b"/O", b"/"],
+            ),
+            (
+                b"/O/missing/../child",
+                vec![b"/O/missing/..".as_slice(), b"/O/missing", b"/O", b"/"],
+            ),
+        ] {
+            let mut cursor = input.to_vec();
+            let mut actual = Vec::new();
+            while let Some(next) = parent_prefix(&cursor) {
+                assert!(
+                    next.len() < cursor.len(),
+                    "each absolute-path ascent makes progress"
+                );
+                actual.push(next.clone());
+                cursor = next;
+            }
+            assert_eq!(
+                actual, expected,
+                "the lookup walk must visit the non-directory prefix before its parent"
+            );
+        }
+        for root in [b"/".as_slice(), b"//", b"///"] {
+            assert_eq!(parent_prefix(root), None);
+        }
     }
 
     #[test]

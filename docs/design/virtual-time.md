@@ -1043,8 +1043,14 @@ The ordinary feature-OFF and no-outstanding-work routes are unchanged.
 The provider copies the pathname and retains the lookup base, then probes with
 `openat2` using `O_PATH` and no symlink or magic-link traversal. Only those two
 kernel errors admit the failure path. It pins the nearest existing textual
-prefix without normalizing components, checks that the prefix is a regular
-file or directory on an admitted ordinary filesystem, and fences its inode
+prefix, first trying the spelling with trailing separators removed before
+ascending one component. This rule applies at every ascent: `file//child`
+must try `file/` and then `file`, never skip directly to its parent. Dot and
+dot-dot remain textual and are resolved by the kernel with the original
+symlink protections; `missing/..` is never collapsed lexically. The full
+original query is not normalized or rewritten. The provider checks that the
+selected prefix is a regular file or directory on an admitted ordinary
+filesystem, and fences its inode
 against every unjoined output lease. Unknown backing, symlinks and owned-file
 aliases refuse by name. A literal descendant of the creator's original path
 can still receive the pre-existing logical `ENOTDIR` answer; that is separate
