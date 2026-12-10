@@ -21843,6 +21843,12 @@ impl Scheduler {
     /// timed-out waiters, woken sleeps). A queue added to that prefix belongs
     /// here too.
     fn pass_has_pending_work(&self) -> bool {
+        self.pass_has_pending_non_vfork_work() || !self.vfork_barriers.is_empty()
+    }
+
+    // The logical controller separately checks its authenticated active vfork
+    // window. All ordinary callers still treat every vfork barrier as pending.
+    fn pass_has_pending_non_vfork_work(&self) -> bool {
         !self.pending_parent_death_signals.is_empty()
             || self.sigkill_fence_holds()
             || self.has_retained_sigkill_wakes()
@@ -21851,7 +21857,6 @@ impl Scheduler {
             || !self.pending_run_queue_admissions.is_empty()
             || !self.pending_physical_process_exits.is_empty()
             || !self.child_exit_publications_pending.is_empty()
-            || !self.vfork_barriers.is_empty()
             || !self.background_entry_barriers.is_empty()
             || !self.exited_leader_barriers.is_empty()
             || !self.exited_thread_barriers.is_empty()

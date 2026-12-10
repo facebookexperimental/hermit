@@ -2082,7 +2082,20 @@ impl Scheduler {
             // Prefix-drain work can arrive after an empty ordinary turn.
             // Return a SkipTurn to run its next causal drain without charging
             // the same old grant again. No timer obligation is admitted.
-            if self.pass_has_pending_work() {
+            let suspended = match self.suspended_vfork_witness(runtime) {
+                Ok(witness) => witness,
+                Err(reason) => return Action::Failed(reason),
+            };
+            let pending_vfork = self.vfork_barriers.iter().any(|(parent, child)| {
+                self.released_vfork_barriers.contains(parent)
+                    || !suspended.as_ref().is_some_and(|witness| {
+                        witness.parent == *parent && Some(witness.child) == *child
+                    })
+            });
+            // A registered active child must run to release its parent. Its
+            // authenticated suspension is not unfinished prefix work. Pending
+            // registration and released-parent barriers still hold the gate.
+            if self.pass_has_pending_non_vfork_work() || pending_vfork {
                 return Action::Skipped;
             }
             if let Err(reason) = self.logical_frontier_admission(runtime) {
@@ -4296,6 +4309,9 @@ mod tests {
             .unwrap();
         register(&mut scheduler, child, true);
         scheduler.record_thread_mm(child, mm);
+        // Registration runs under the child's startup grant in production.
+        // Establish that custody before registering its owned-file lifetime.
+        scheduler.parallel_runtime.as_mut().unwrap().serial_owner = Some(child);
         scheduler
             .register_owned_file_task(child, child, mm)
             .unwrap();
@@ -4303,8 +4319,41 @@ mod tests {
         scheduler
             .process_child_registered(parent, child, mm)
             .unwrap();
-        scheduler.parallel_runtime.as_mut().unwrap().serial_owner = Some(child);
         (scheduler, parent, child, mm)
+    }
+
+    #[test]
+    fn active_vfork_child_ready_progresses_before_parent_release() {
+        let (mut scheduler, parent, child, mm) = scheduler_with_suspended_vfork();
+        let ready = scheduler
+            .logical_compute_ready(child, vfork_ready_input(child, mm))
+            .expect("fixture has the child's retained startup custody");
+        let time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        let mut prepared = false;
+        let action = scheduler.parallel_action(&time, &Ok(Resources::new(child)), &mut prepared);
+        let outcome = match action {
+            Action::Wait(_) => "Wait".to_owned(),
+            Action::Skipped => "Skipped".to_owned(),
+            Action::Selected(tid, _, _) => format!("Selected({tid})"),
+            Action::Failed(reason) => format!("Failed({reason})"),
+        };
+        assert_eq!(
+            outcome, "Wait",
+            "an active registered vfork child must reach compute dispatch before its parent can resume"
+        );
+        assert!(
+            ready.try_read().is_some_and(|grant| grant.is_ok()),
+            "the child's held Ready must receive a compute grant while the vfork parent stays suspended"
+        );
+        assert_eq!(scheduler.vfork_barriers.get(&parent), Some(&Some(child)));
+        assert!(
+            scheduler
+                .parallel_runtime
+                .as_ref()
+                .unwrap()
+                .process_joins
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4313,9 +4362,12 @@ mod tests {
         let runtime = scheduler.parallel_runtime.as_ref().unwrap();
         let proof = scheduler.suspended_vfork_witness(runtime).unwrap().unwrap();
         assert_eq!((proof.parent, proof.child, proof.mm), (parent, child, mm));
-        scheduler
-            .logical_compute_ready(child, vfork_ready_input(child, mm))
-            .unwrap();
+        let ready = scheduler.logical_compute_ready(child, vfork_ready_input(child, mm));
+        assert!(
+            ready.is_ok(),
+            "the retained vfork witness must admit Ready: {:?}",
+            ready.err()
+        );
         let runtime = scheduler.parallel_runtime.as_ref().unwrap();
         assert_eq!(
             scheduler.logical_frontier_admission(runtime),
