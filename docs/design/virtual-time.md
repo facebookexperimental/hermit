@@ -1194,10 +1194,25 @@ completion seam. Its pending-success refusal remains defense in depth: the
 unchanged completed_result unit test exercises it, but no authentic runtime
 trigger is currently known past the shared gate. Ordinary native opens still
 reach completed_result after finish_open consumes the opening, and the retained
-input captures exercise that normal completion path.
+input captures exercise that normal completion path. A runner-applied mutant
+that disables the shared gate supplies a separate runtime witness for the
+pending-success backstop; this does not claim natural production reachability.
 
-Every path-rendered success and errno crosses the identity gate inside
-`rendered_procfs_at`, including create, stat, readlink and permission callers.
+Every `Ok(Some)` and modeled errno returned by `rendered_procfs_at` crosses
+its identity gate, covering its five callers: open, stat, readlink, permission
+and the still-unadmitted statfs. Adjacent path-model answers do not all call
+this function: placeholder-directory stat, placeholder/own-task links and
+exec-record readlinks remain outside the gate and rely on authentic container
+procfs. No startup-wide root authentication is claimed.
+The gate first checks the ORIGINAL imported pathname against PATH_MAX,
+including its NUL, before component lookup. A dirfd/cwd-expanded absolute
+spelling is not the original syscall pathname and may legitimately be longer.
+Component limits remain the existing lookup policy's decision. In the measured
+`/proc/<name>/../version` control, a 255-byte absent component receives native-
+equal ENOENT through the procfs-level policy. That policy declines a component
+over 255 bytes; the 256-byte case reaches the missing-path permission proof
+and refuses procfs backing, while native returns ENOENT. This is a retained
+reach limit, not a successful native-parity result.
 The gate retains the actual `/proc` root, requires statmount to identify the
 whole procfs root (not a bound subtree), and walks each component while checking
 the same unique mount ID. Procfs magic alone is not identity: binding pty over
@@ -1209,7 +1224,13 @@ only when it agrees; the probe never supplies a replacement guest answer.
 Ordinary backing keeps `logical-rendered-procfs-backing-unproven`; procfs entry
 substitution refuses as `logical-rendered-procfs-entry-identity-unproven`.
 This conservative profile does not render through unproved aliases or procfs
-submounts, including an otherwise harmless same-entry bind. `/proc/version/`
+submounts, including an otherwise harmless same-entry bind. Every modeled
+answer routed through this gate via `/proc/self`, `/proc/thread-self` or another
+procfs symlink refuses, with or without a lease; adjacent own-task answers
+outside this gate are a separate limit above. A modeled success also requires
+the native regular entry: a host lacking an entry supplied by the model now
+refuses where 6354e6bc answered. This is another host-dependent reach reduction.
+`/proc/version/`
 without a bind keeps its modeled, native-equal ENOTDIR. With an ordinary bind it
 refuses: an intentional reach reduction, even when the old answer equaled
 native. A later extension could derive ENOTDIR from a verified regular object.
@@ -1230,7 +1251,12 @@ mount ID, and is cross-checked against the pinned object's filesystem magic.
 A total allowlist of (magic, filesystem-type) pairs distinguishes devtmpfs from
 tmpfs despite their identical magic; an unknown type refuses. Ext2/3/4, XFS,
 btrfs, tmpfs, squashfs and erofs are ordinary. Authenticated autofs is allowed
-only as an ancestor, with explicit unit controls for both roles. An overlayfs
+only as an ancestor, with explicit unit controls for both roles. The selected-
+autofs refusal has no runtime control; ordinary successful missing-path runs
+exercise the autofs-ancestor direction. This type-name allowlist governs only
+missing-path permission proofs. Input probes and existing-object grants still
+use their older magic-only check; no broader allowlist claim is made.
+An overlayfs
 container root is not admitted and therefore refuses every missing-path grant:
 this is a host-topology reach loss, not a claim of overlay-root compatibility.
 The proof never trusts an operator-replaceable mountinfo pathname. Unsupported interfaces,

@@ -2258,7 +2258,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let size = readlink_size(buffer_len)?;
         if let DecidedLink::SelfFd(fd) = decided {
             return self
-                .readlink_own_descriptor_link(guest, fd, link, buffer, size)
+                .readlink_own_descriptor_link(guest, fd, (spelled, link), buffer, size)
                 .await
                 .map(Some);
         }
@@ -2291,7 +2291,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         &self,
         guest: &mut G,
         fd: i32,
-        link: (i32, Option<PathPtr<'_>>),
+        (original_path, link): (&Path, (i32, Option<PathPtr<'_>>)),
         buffer: Option<AddrMut<'_, libc::c_char>>,
         size: usize,
     ) -> Result<i64, Error> {
@@ -2302,7 +2302,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
         let physical = PathBuf::from(format!("/proc/{directory}/fd/{fd}"));
         if let Some(result) = self
-            .readlink_rendered_procfs(guest, &physical, buffer, size)
+            .readlink_rendered_procfs(guest, original_path, &physical, buffer, size)
             .await?
         {
             return Ok(result);
@@ -2490,7 +2490,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             return Err(Errno::ENOENT.into());
         }
         if let Some(result) = self
-            .readlink_rendered_procfs(guest, &path, call.buf(), call.bufsize())
+            .readlink_rendered_procfs(guest, &path, &path, call.buf(), call.bufsize())
             .await?
         {
             return Ok(result);
@@ -2668,7 +2668,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         // The directory names a task or a kernel path Detcore knows.
         let named_by_directory = below_directory && observed_path != lexical;
         if let Some(result) = self
-            .readlink_rendered_procfs(guest, &observed_path, call.buf(), call.buf_len())
+            .readlink_rendered_procfs(guest, &path, &observed_path, call.buf(), call.buf_len())
             .await?
         {
             return Ok(result);

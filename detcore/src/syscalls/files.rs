@@ -8190,7 +8190,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 .refuse_undetermined_comm_write(guest, &procfs_spelling, call.flags())
                 .await
             {
-                Ok(()) => self.rendered_procfs_at(guest, &procfs_spelling).await,
+                Ok(()) => {
+                    self.rendered_procfs_at(guest, &path, &procfs_spelling)
+                        .await
+                }
                 Err(error) => Err(error),
             }
         } {
@@ -19064,7 +19067,10 @@ impl<T: RecordOrReplay> Detcore<T> {
             let path: PathBuf = pointer.read(&guest.memory())?;
             Self::prepare_guest_cwd(guest, libc::AT_FDCWD, &path).await;
             let observed = Self::observed_path(guest, libc::AT_FDCWD, &path)?;
-            if self.rendered_procfs_at(guest, &observed).await?.is_some()
+            if self
+                .rendered_procfs_at(guest, &path, &observed)
+                .await?
+                .is_some()
                 || Box::pin(self.names_placeholder_directory(guest, &path, &observed)).await
                 || self
                     .placeholder_reached(guest, libc::AT_FDCWD, Some(pointer), true)

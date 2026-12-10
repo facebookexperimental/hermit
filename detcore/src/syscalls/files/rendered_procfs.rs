@@ -464,6 +464,16 @@ fn walk_open(dirfd: i32, name: &[u8]) -> Result<(WalkFd, WalkStat), Errno> {
     ))
 }
 
+fn require_original_path_length(path: &Path) -> Result<(), Errno> {
+    // getname_flags copies PATH_MAX bytes including NUL, before component
+    // lookup. Check the imported query, never a longer dirfd/cwd expansion.
+    if super::names_past_path_max(path) {
+        Err(Errno::ENAMETOOLONG)
+    } else {
+        Ok(())
+    }
+}
+
 /// Authenticate a rendered name as an entry in one whole procfs tree. Merely
 /// sharing procfs magic is insufficient: a bind of pty over random is still
 /// procfs, but its entries are not random's entries. Walk components from the
@@ -2896,12 +2906,15 @@ impl<T: RecordOrReplay> Detcore<T> {
     pub(super) async fn rendered_procfs_at<G: Guest<Self>>(
         &self,
         guest: &mut G,
+        original_path: &Path,
         path: &Path,
     ) -> Result<Option<RenderedTarget>, Error> {
+        if !guest.config().parallel_owned_files() {
+            return self.rendered_procfs_candidate_at(guest, path).await;
+        }
+        require_original_path_length(original_path)?;
         let candidate = self.rendered_procfs_candidate_at(guest, path).await;
-        if guest.config().parallel_owned_files()
-            && matches!(&candidate, Ok(Some(_)) | Err(Error::Errno(_)))
-        {
+        if matches!(&candidate, Ok(Some(_)) | Err(Error::Errno(_))) {
             let modeled_errno = match &candidate {
                 Err(Error::Errno(errno)) => Some(*errno),
                 _ => None,
@@ -6289,7 +6302,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     return Ok(None);
                 }
                 let observed = self.procfs_spelling_at(guest, dirfd, &path).await?;
-                match self.rendered_procfs_at(guest, &observed).await? {
+                match self.rendered_procfs_at(guest, &path, &observed).await? {
                     // A link's own metadata is not its target's: `lstat` of
                     // `/proc/self/fd/N` describes the link, which the kernel has.
                     Some(target) if follow || !target.via_link => {
@@ -6330,11 +6343,12 @@ impl<T: RecordOrReplay> Detcore<T> {
     pub(crate) async fn readlink_rendered_procfs<G: Guest<Self>>(
         &self,
         guest: &mut G,
+        original_path: &Path,
         path: &Path,
         buffer: Option<AddrMut<'_, libc::c_char>>,
         buffer_len: usize,
     ) -> Result<Option<i64>, Error> {
-        let Some(target) = self.rendered_procfs_at(guest, path).await? else {
+        let Some(target) = self.rendered_procfs_at(guest, original_path, path).await? else {
             return Ok(None);
         };
         let size = crate::syscalls::namespace::readlink_size(buffer_len)?;
@@ -8240,7 +8254,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             let files = self.rendered_files(guest);
             let lexical = if could_name_rendered(&text, files, renders_comm) {
                 let observed = self.procfs_spelling_at(guest, dirfd, &text).await?;
-                match self.rendered_procfs_at(guest, &observed).await? {
+                match self.rendered_procfs_at(guest, &text, &observed).await? {
                     // A call that does not follow a descriptor link acts on
                     // the link itself, which the kernel has.
                     Some(target) if target.via_link && flags & nofollow() != 0 => return Ok(None),
@@ -8945,6 +8959,43 @@ fn cmdline_path_overlaps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_path_limit_counts_nul_not_an_expanded_directory_prefix() {
+        for filler in ["/", "./"] {
+            for size in [4095, 4096] {
+                let mut bytes = b"/proc/".to_vec();
+                while bytes.len() + filler.len() + 7 <= size {
+                    bytes.extend_from_slice(filler.as_bytes());
+                }
+                bytes.resize(size - 7, b'/');
+                bytes.extend_from_slice(b"version");
+                let path = Path::new(std::ffi::OsStr::from_bytes(&bytes));
+                assert_eq!(path.as_os_str().len(), size);
+                assert_eq!(
+                    require_original_path_length(path),
+                    if size == 4095 {
+                        Ok(())
+                    } else {
+                        Err(Errno::ENAMETOOLONG)
+                    }
+                );
+            }
+        }
+        let original = format!(".{}version", "/".repeat(4087));
+        assert_eq!(original.len(), 4095);
+        let expanded = Path::new("/proc").join(&original);
+        assert!(expanded.as_os_str().len() >= 4096);
+        assert_eq!(require_original_path_length(Path::new(&original)), Ok(()));
+        // Component limits remain a filesystem lookup decision. Procfs gives
+        // ENOENT, not ENAMETOOLONG, for these absent 255/256-byte names.
+        for size in [255, 256] {
+            assert_eq!(
+                require_original_path_length(Path::new(&"x".repeat(size))),
+                Ok(())
+            );
+        }
+    }
 
     /// The guest sees `/proc` owned by global root unmapped, whatever the
     /// runner's euid: a runner with euid 0 maps global root, so the guest's
