@@ -27,6 +27,7 @@ use reverie::syscalls::Mmap;
 use reverie::syscalls::Munmap;
 use reverie::syscalls::OFlag;
 use reverie::syscalls::Openat;
+use reverie::syscalls::Openat2;
 use reverie::syscalls::ProtFlags;
 
 use crate::Detcore;
@@ -43,11 +44,14 @@ fn refuse(reason: &str) -> Error {
     anyhow::anyhow!("logical-owned-input-{reason}").into()
 }
 
-/// Preserve native legacy errors; named proof refusals include the original
-/// lookup without permitting control bytes to masquerade as log records.
+/// This boundary is used only for probe failures, never the original open.
+/// Even an internal scratch errno is a named refusal, not a guest answer.
+/// Escape the lookup so control bytes cannot masquerade as log records.
 pub(crate) fn open_error(error: Error, path: &std::path::Path, dirfd: i32, flags: i32) -> Error {
     match error {
-        Error::Errno(_) => error,
+        Error::Errno(errno) => refuse(&format!(
+            "probe-internal-{errno}: path={path:?} dirfd={dirfd} flags={flags:#x}"
+        )),
         _ => refuse(&format!(
             "{error}: path={path:?} dirfd={dirfd} flags={flags:#x}"
         )),
@@ -289,12 +293,85 @@ where
     }
 }
 
-/// Probe without executing a device/FIFO/virtual-file open hook. O_PATH
-/// follows ordinary symlinks just as the requested open does; NOFOLLOW keeps
-/// its Linux ELOOP result. Closing before the real open preserves its fd
-/// allocation. No guest runs between the probe and open; external namespace
-/// changes remain excluded. O_PATH metadata/path lookup itself is not claimed
-/// free of filesystem activity (e.g. automount); unknown backing refuses.
+/// All successful returns, including early rendered/alternate returns, must
+/// consume the opening through finish_open. Handler errors remain errors.
+pub(crate) fn completed_result(
+    pending: Option<&Opening>,
+    result: Result<i64, Error>,
+) -> Result<i64, Error> {
+    match result {
+        Ok(_) if pending.is_some() => Err(refuse("open-completion-missing")),
+        other => other,
+    }
+}
+
+fn probe_error(errno: Errno) -> Error {
+    match errno {
+        Errno::EINTR | Errno::ERESTARTSYS => refuse("probe-interrupted"),
+        other => refuse(&format!("open-lookup-unproven: {other}")),
+    }
+}
+
+/// O_PATH has no ordinary open hook. Resolve ordinary symlinks, but never
+/// procfs magic links; unknown kernels/lookup errors refuse rather than falling
+/// back. These are probe errors, not answers from the requested Linux open.
+async fn probe_fd<G, T>(guest: &mut G, call: Openat) -> Result<i32, Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let page = guest
+        .inject(
+            Mmap::new()
+                .with_len(4096)
+                .with_prot(ProtFlags::PROT_READ | ProtFlags::PROT_WRITE)
+                .with_flags(MapFlags::MAP_PRIVATE | MapFlags::MAP_ANONYMOUS)
+                .with_fd(-1),
+        )
+        .await
+        .map_err(|_| refuse("probe-scratch"))? as usize;
+    let result: Result<i32, Error> = async {
+        let how =
+            AddrMut::<[u64; 3]>::from_raw(page).ok_or_else(|| refuse("probe-scratch-address"))?;
+        guest.memory().write_value(
+            how,
+            &[
+                (OFlag::O_PATH | OFlag::O_CLOEXEC | (call.flags() & OFlag::O_NOFOLLOW)).bits()
+                    as u64,
+                0,
+                0x02, // RESOLVE_NO_MAGICLINKS; ordinary symlinks remain permitted.
+            ],
+        )?;
+        let fd = guest
+            .inject(
+                Openat2::new()
+                    .with_dirfd(call.dirfd())
+                    .with_path(call.path())
+                    .with_how(Addr::from_raw(page))
+                    .with_size(24),
+            )
+            .await
+            .map_err(probe_error)?;
+        i32::try_from(fd).map_err(|_| refuse("probe-fd"))
+    }
+    .await;
+    let cleanup = guest
+        .inject(Munmap::new().with_addr(Addr::from_raw(page)).with_len(4096))
+        .await;
+    match (result, cleanup) {
+        (Ok(fd), Ok(_)) => Ok(fd),
+        (Ok(fd), Err(_)) => {
+            let _ = guest.inject(Close::new().with_fd(fd)).await;
+            Err(refuse("probe-scratch-cleanup"))
+        }
+        (Err(error), _) => Err(error),
+    }
+}
+
+/// Probe without executing a device/FIFO/virtual-file open hook. Closing before
+/// the real open preserves fd allocation. No guest runs between probe and open;
+/// external namespace changes remain excluded. Unknown backing refuses. Probe
+/// errors are named refusals even when no output lease is retained.
 pub(crate) async fn probe_open<G, T>(
     tool: &Detcore<T>,
     guest: &mut G,
@@ -309,17 +386,7 @@ where
     }
     let owner = LeaseOwner::from_thread_state(guest.thread_state())?;
     let (retained_outputs, _, _) = crate::tool_global::owned_file_status(guest, None).await?;
-    let probe =
-        call.with_flags(OFlag::O_PATH | OFlag::O_CLOEXEC | (call.flags() & OFlag::O_NOFOLLOW));
-    let opened = match guest.inject(probe).await {
-        Ok(fd) => fd,
-        Err(Errno::EINTR | Errno::ERESTARTSYS) => return Err(refuse("probe-interrupted")),
-        Err(errno) if retained_outputs => {
-            return Err(refuse(&format!("open-lookup-unproven: {errno}")));
-        }
-        Err(errno) => return Err(errno.into()),
-    };
-    let fd = i32::try_from(opened).map_err(|_| refuse("probe-fd"))?;
+    let fd = probe_fd(guest, call).await?;
     let result: Result<RawInode, Error> = async {
         let stat = DetStat::from(
             tool.inject_fstat(guest, fd)
@@ -327,7 +394,7 @@ where
                 .map_err(|_| refuse("probe-fstat-unavailable"))?,
         );
         if call.flags().contains(OFlag::O_NOFOLLOW) && stat.mode & libc::S_IFMT == libc::S_IFLNK {
-            return Err(Errno::ELOOP.into());
+            return Err(refuse("nofollow-symlink-unproven"));
         }
         let inode = regular(stat)?;
         let kind = filesystem(guest, fd).await?;
@@ -536,6 +603,80 @@ mod tests {
             open_file: OpenFileId::new(tid, 1),
             inode: RawInode::new(8, 27),
         }
+    }
+
+    #[test]
+    fn every_success_requires_the_opening_to_be_consumed() {
+        let b = binding();
+        let pending = Opening {
+            owner: b.owner,
+            inode: b.inode,
+            original_fd: None,
+            installed: None,
+            retained_outputs: true,
+        };
+        for fd in [0, 3, 100] {
+            assert_eq!(
+                completed_result(Some(&pending), Ok(fd))
+                    .unwrap_err()
+                    .to_string(),
+                "logical-owned-input-open-completion-missing",
+                "alternate success must not escape"
+            );
+            assert_eq!(completed_result(None, Ok(fd)).unwrap(), fd);
+        }
+        assert!(matches!(
+            completed_result(Some(&pending), Err(Errno::EACCES.into())),
+            Err(Error::Errno(Errno::EACCES))
+        ));
+        assert_eq!(
+            completed_result(None, Err(anyhow::anyhow!("original-off-error").into()))
+                .unwrap_err()
+                .to_string(),
+            "original-off-error"
+        );
+    }
+
+    #[test]
+    fn internal_probe_errno_is_also_a_named_refusal() {
+        for errno in [Errno::EFAULT, Errno::ENOMEM, Errno::EACCES] {
+            let error = open_error(errno.into(), std::path::Path::new("/input"), -100, 0);
+            assert!(
+                !matches!(error, Error::Errno(_)),
+                "internal probe failure must not become a Linux answer"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("logical-owned-input-probe-internal-")
+            );
+        }
+    }
+
+    #[test]
+    fn probe_errno_is_never_a_guest_answer() {
+        for errno in [
+            Errno::ENOENT,
+            Errno::ENOTDIR,
+            Errno::EACCES,
+            Errno::ELOOP,
+            Errno::ENOSYS,
+        ] {
+            let error = probe_error(errno);
+            assert!(
+                !matches!(error, Error::Errno(_)),
+                "probe errno is not the original open result"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("logical-owned-input-open-lookup-unproven:")
+            );
+        }
+        assert_eq!(
+            probe_error(Errno::EINTR).to_string(),
+            "logical-owned-input-probe-interrupted"
+        );
     }
 
     #[test]

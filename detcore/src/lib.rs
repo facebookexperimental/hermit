@@ -7887,7 +7887,13 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     syscall_histogram::mark_refused::<T, _>(guest);
                     Err(sigalrm_refusal.expect("checked").into())
                 }
-                _ if rendered_procfs_answer.is_some() => rendered_procfs_answer.expect("checked"),
+                _ if rendered_procfs_answer.is_some() => {
+                    if self.cfg.parallel_owned_files() {
+                        tracing::debug!(syscall = ?call.number(), answer = ?rendered_procfs_answer,
+                            "parallel-rendered-procfs-answer");
+                    }
+                    rendered_procfs_answer.expect("checked")
+                }
                 SyscallClassification::PassThrough if call.number() == Sysno::chroot => {
                     let result = self.passthrough(guest, call).await;
                     if result.is_ok() {

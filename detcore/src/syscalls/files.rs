@@ -8122,6 +8122,21 @@ impl<T: RecordOrReplay> Detcore<T> {
         } else {
             None
         };
+        // Every early success from the existing handler must consume this exact
+        // opening through finish_open. A rendered/alternate fd is never enough.
+        let result = self
+            .handle_openat_impl(guest, call, path, &mut parallel_input)
+            .await;
+        crate::parallel_inputs::completed_result(parallel_input.as_deref(), result)
+    }
+
+    async fn handle_openat_impl<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Openat,
+        path: PathBuf,
+        parallel_input: &mut Option<Box<crate::parallel_inputs::Opening>>,
+    ) -> Result<i64, Error> {
         // A relative spelling is not the object. `chdir("/sys/module/kvm");
         // open("refcnt")` and an absolute open name the SAME kernel object, so
         // classifying the unresolved lexical pathname lets one spelling bypass

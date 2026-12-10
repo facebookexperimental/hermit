@@ -1112,3 +1112,56 @@ frozen independent regular input twice and checks read, pread, private mmap
 and close against fixed bytes. `parallel_retained_input_fences.c` supplies
 the open-only counterpart for owned aliases, procfs and FIFO targets. These
 checks establish ordered input authority, not parallel readers or build speedup.
+
+### Procfs bind boundaries and complete input opens
+
+A file or directory bind over procfs must not turn a refused backing into
+permission authority. For a failed-path grant, retain the selected prefix's
+actual `STATX_MNT_ID` and its directory ancestry through the first parent on a
+different mount. Every retained directory, including that boundary parent,
+must have ordinary backing. Recheck the held identities, mount IDs and current
+lookups before and after the original query. The existing owned-inode refusal
+runs first. Unrelated ancestors beyond the selected mount boundary do not
+supply this proof. Relative lookups end at their retained lookup base.
+
+A rendered procfs answer is a separate route. In the default rendered profile,
+`access("/proc/version/")` returns modeled ENOTDIR before the failure-only
+permission grant. The DEBUG event `parallel-rendered-procfs-answer` identifies
+that route. The trailing-only control must match native and the unchanged
+binary; it must not be misreported as a native grant refusal. By contrast,
+`/proc/version//child` reaches the grant and a file bound over procfs is refused
+by the backing fence. Record/replay and post-chroot nonrendered routes are not
+newly admitted by this extension.
+
+Input opens have a common success boundary. The exact Opening stays with
+`handle_openat` while its private implementation borrows it. Only the normal
+original-open, installed-description and final proof path consumes it. Any
+successful early return that leaves it pending, including rendered-placeholder
+success, refuses as `logical-owned-input-open-completion-missing` before guest
+continuation. Normal handler errors remain errors; no synthetic successful
+fd can replace a denied native open. The normal proof and resource-release
+order is unchanged.
+
+The input O_PATH probe now uses `openat2` with RESOLVE_NO_MAGICLINKS. Ordinary
+symlinks remain permitted; magic links and unavailable lookup mechanisms refuse
+by name. Every probe error, including internal scratch errors and the older
+no-retained-output route, is a refusal rather than an answer substituted for
+the original open. Missing read-only opens are therefore refused even without
+an outstanding output; supporting their original Linux error needs separate
+failure-only open authority. The ordinary feature-OFF handler is unchanged.
+
+`tests/c/parallel_retained_input_denied.c` checks that a bound source which the
+real guest credentials cannot read never becomes a successful placeholder fd.
+Its native oracle must establish EACCES; mode 000 alone is insufficient with
+DAC override. The recorded control uses an unmapped source group and records
+the guest credential maps. The existing input/permission controls and precise
+negative expectations remain.
+
+The extra ancestor fstat proof reads currently use the existing INFO logging
+helper. Consequently the permission fixture's old/new full INFO comparison
+fails (1,183 versus 4,783 records), although guest outputs, syscall counts and
+virtual time match and the new width/repeat population is bitwise identical.
+No records are stripped. Moving only internal proof-read diagnostics to DEBUG
+is a proposal for review, not part of this change; these reads do not themselves
+publish guest effects, but their diagnostic value and the INFO contract need
+review before changing the level.

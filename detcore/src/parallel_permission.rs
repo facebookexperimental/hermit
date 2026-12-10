@@ -12,8 +12,15 @@
 
 use reverie::Error;
 use reverie::Guest;
+use reverie::syscalls::Addr;
+use reverie::syscalls::AddrMut;
 use reverie::syscalls::Close;
 use reverie::syscalls::Errno;
+use reverie::syscalls::MapFlags;
+use reverie::syscalls::MemoryAccess;
+use reverie::syscalls::Mmap;
+use reverie::syscalls::Munmap;
+use reverie::syscalls::ProtFlags;
 use reverie::syscalls::Syscall;
 use reverie::syscalls::SyscallInfo;
 use reverie::syscalls::Sysno;
@@ -81,6 +88,8 @@ pub(crate) struct Grant {
     pin: i32,
     before: DetStat,
     kind: Kind,
+    ancestors: Vec<PrefixAncestor>,
+    mount_id: Option<u64>,
     attempted: bool,
 }
 
@@ -142,6 +151,137 @@ where
     }
 }
 
+/// Retain directory ancestors through the selected object's mount boundary.
+/// The first parent on another mount must also have ordinary backing. This
+/// catches ordinary file or directory binds over procfs without rejecting an
+/// unrelated automounter above an already authenticated ordinary mount.
+/// Dots remain textual for kernel lookup; relative paths use their bound base.
+struct PrefixAncestor {
+    path: Vec<u8>,
+    pin: i32,
+    before: DetStat,
+    mount_id: u64,
+}
+
+fn same_directory(before: DetStat, after: DetStat) -> bool {
+    before.raw_inode() == after.raw_inode()
+        && before.mode & libc::S_IFMT == libc::S_IFDIR
+        && after.mode & libc::S_IFMT == libc::S_IFDIR
+}
+
+/// Read mount identity from the pinned kernel description, not path text or
+/// stat.st_dev (which does not distinguish bind mounts). Held pins prevent ID
+/// reuse. The scratch page is removed before the original permission syscall.
+async fn mount_id<G, T>(guest: &mut G, fd: i32) -> Result<u64, Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let page = guest
+        .inject(
+            Mmap::new()
+                .with_len(4096)
+                .with_prot(ProtFlags::PROT_READ | ProtFlags::PROT_WRITE)
+                .with_flags(MapFlags::MAP_PRIVATE | MapFlags::MAP_ANONYMOUS)
+                .with_fd(-1),
+        )
+        .await
+        .map_err(|e| error(format!("mount-scratch-{e}")))? as usize;
+    let result = async {
+        let output = AddrMut::<libc::statx>::from_raw(page + 512)
+            .ok_or_else(|| error("mount-scratch-address"))?;
+        guest
+            .inject(Syscall::from_raw(
+                Sysno::statx,
+                reverie::syscalls::SyscallArgs::new(
+                    fd as usize,
+                    page,
+                    libc::AT_EMPTY_PATH as usize,
+                    libc::STATX_MNT_ID as usize,
+                    page + 512,
+                    0,
+                ),
+            ))
+            .await
+            .map_err(|e| error(format!("mount-id-unproven-{e}")))?;
+        let stat: libc::statx = guest.memory().read_value(output)?;
+        if stat.stx_mask & libc::STATX_MNT_ID == 0 {
+            return Err(error("mount-id-unreported"));
+        }
+        Ok(stat.stx_mnt_id)
+    }
+    .await;
+    let cleanup = guest
+        .inject(Munmap::new().with_addr(Addr::from_raw(page)).with_len(4096))
+        .await;
+    cleanup.map_err(|e| error(format!("mount-scratch-cleanup-{e}")))?;
+    result
+}
+
+async fn pin_ancestors<G, T>(
+    tool: &Detcore<T>,
+    guest: &mut G,
+    shape: Shape,
+    prefix: &[u8],
+    selected_mount: u64,
+    ancestors: &mut Vec<PrefixAncestor>,
+) -> Result<(), Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let mut cursor = prefix.to_vec();
+    while let Some(path) = parent_prefix(&cursor) {
+        let fd = pin(guest, shape, &path).await?;
+        let checked = async {
+            let before = DetStat::from(tool.inject_fstat(guest, fd).await?);
+            if !same_directory(before, before) {
+                return Err(error("missing-ancestor-not-directory"));
+            }
+            let filesystem = crate::parallel_inputs::filesystem(guest, fd).await?;
+            if !crate::parallel_inputs::ordinary_filesystem(filesystem) {
+                return Err(error(format!("backing-unproven-{filesystem:#x}")));
+            }
+            Ok((before, mount_id(guest, fd).await?))
+        }
+        .await;
+        match checked {
+            Ok((before, parent_mount)) => {
+                ancestors.push(PrefixAncestor {
+                    path: path.clone(),
+                    pin: fd,
+                    before,
+                    mount_id: parent_mount,
+                });
+                if parent_mount != selected_mount {
+                    break;
+                }
+            }
+            Err(e) => {
+                let cleanup = guest.inject(Close::new().with_fd(fd)).await;
+                return Err(error(format!("{e}; ancestor-pin-cleanup={cleanup:?}")));
+            }
+        }
+        cursor = path;
+    }
+    Ok(())
+}
+
+/// Try every close even if an earlier one fails; no proof fd is guest authority.
+async fn close_ancestors<G, T>(guest: &mut G, ancestors: &[PrefixAncestor]) -> Result<(), Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    let mut failure = None;
+    for ancestor in ancestors {
+        if let Err(e) = guest.inject(Close::new().with_fd(ancestor.pin)).await {
+            failure.get_or_insert(e);
+        }
+    }
+    failure.map_or(Ok(()), |e| Err(error(format!("ancestor-cleanup-{e}"))))
+}
+
 fn stable(before: DetStat, after: DetStat) -> bool {
     before.raw_inode() == after.raw_inode()
         && before.mode == after.mode
@@ -189,13 +329,52 @@ impl Grant {
             Kind::Object => &self.query.path,
             Kind::Missing { prefix, .. } => prefix,
         };
+        if let Some(expected) = self.mount_id {
+            if mount_id(guest, self.pin).await? != expected {
+                return Err(error("retained-mount-changed"));
+            }
+        }
         let lookup = pin(guest, self.shape, lookup_path).await?;
+        let observed_mount = if self.mount_id.is_some() {
+            mount_id(guest, lookup).await.map(Some)
+        } else {
+            Ok(None)
+        };
         let observed = tool.inject_fstat(guest, lookup).await;
         let closed = guest.inject(Close::new().with_fd(lookup)).await;
         let observed = DetStat::from(observed?);
         closed.map_err(|e| error(format!("recheck-close-{e}")))?;
+        if observed_mount? != self.mount_id {
+            return Err(error("lookup-mount-changed"));
+        }
         if !stable(self.before, observed) {
             return Err(error("lookup-object-or-permissions-changed"));
+        }
+        for ancestor in &self.ancestors {
+            let retained = DetStat::from(tool.inject_fstat(guest, ancestor.pin).await?);
+            if !same_directory(ancestor.before, retained)
+                || mount_id(guest, ancestor.pin).await? != ancestor.mount_id
+            {
+                return Err(error("retained-ancestor-changed"));
+            }
+            let lookup = pin(guest, self.shape, &ancestor.path).await?;
+            let checked = async {
+                let observed = DetStat::from(tool.inject_fstat(guest, lookup).await?);
+                let filesystem = crate::parallel_inputs::filesystem(guest, lookup).await?;
+                if !crate::parallel_inputs::ordinary_filesystem(filesystem) {
+                    return Err(error(format!("backing-unproven-{filesystem:#x}")));
+                }
+                if !same_directory(ancestor.before, observed)
+                    || mount_id(guest, lookup).await? != ancestor.mount_id
+                {
+                    return Err(error("lookup-ancestor-changed"));
+                }
+                Ok(())
+            }
+            .await;
+            let closed = guest.inject(Close::new().with_fd(lookup)).await;
+            closed.map_err(|e| error(format!("ancestor-recheck-close-{e}")))?;
+            checked?;
         }
         match &self.kind {
             Kind::Object => {
@@ -240,10 +419,12 @@ impl Grant {
             Ok(actual)
         }
         .await;
+        let ancestors_cleanup = close_ancestors(guest, &self.ancestors).await;
         let cleanup = guest.inject(Close::new().with_fd(self.pin)).await;
         if let Err(e) = cleanup {
             return Err(error(format!("pin-cleanup-{e}; original={result:?}")));
         }
+        ancestors_cleanup?;
         // Only the original syscall's result is a guest answer. A failed probe,
         // including a probe errno, stays a named Tool refusal.
         result.map_err(|e| {
@@ -350,6 +531,7 @@ where
         }
         Err(e) => return Err(error(format!("lookup-unproven-{e}"))),
     };
+    let mut ancestors = Vec::new();
     let prepared = async {
         let before = DetStat::from(tool.inject_fstat(guest, fd).await?);
         let inode = match &kind {
@@ -383,12 +565,21 @@ where
                 crate::tool_global::owned_file_permission_failure(guest, query.clone()).await?
             }
         }
+        let selected_mount = if let Kind::Missing { prefix, .. } = &kind {
+            let selected = mount_id(guest, fd).await?;
+            pin_ancestors(tool, guest, shape, prefix, selected, &mut ancestors).await?;
+            Some(selected)
+        } else {
+            None
+        };
         Ok(Grant {
             query,
             shape,
             pin: fd,
             before,
             kind,
+            ancestors: std::mem::take(&mut ancestors),
+            mount_id: selected_mount,
             attempted: false,
         })
     }
@@ -396,10 +587,11 @@ where
     match prepared {
         Ok(grant) => Ok(grant),
         Err(e) => {
+            let ancestors_cleanup = close_ancestors(guest, &ancestors).await;
             let cleanup = guest.inject(Close::new().with_fd(fd)).await;
             use std::os::unix::ffi::OsStrExt;
             Err(error(format!(
-                "{e}: path={:?} fd={fd_slot:?}; pin-cleanup={cleanup:?}",
+                "{e}: path={:?} fd={fd_slot:?}; pin-cleanup={cleanup:?}; ancestor-cleanup={ancestors_cleanup:?}",
                 std::ffi::OsStr::from_bytes(&path)
             )))
         }
@@ -684,6 +876,8 @@ mod tests {
             pin: file.as_raw_fd(),
             before: stat(&file),
             kind: Kind::Object,
+            ancestors: Vec::new(),
+            mount_id: None,
             attempted: false,
         };
         let mut changed = grant.query.args;
@@ -706,6 +900,29 @@ mod tests {
                 .as_deref(),
             Some("logical-owned-file-access-grant-reused-or-wrong-call"),
             "second native execution must refuse"
+        );
+    }
+
+    #[test]
+    fn permission_ancestor_binds_directory_identity_not_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parent");
+        std::fs::create_dir(&path).unwrap();
+        let held = std::fs::File::open(&path).unwrap();
+        let before = stat(&held);
+        assert!(same_directory(before, before));
+        let child = std::fs::File::create_new(path.join("child")).unwrap();
+        assert!(
+            same_directory(before, stat(&held)),
+            "unrelated directory contents do not change its backing proof"
+        );
+        assert!(!same_directory(stat(&child), stat(&child)));
+        std::fs::rename(&path, dir.path().join("held")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let replacement = std::fs::File::open(&path).unwrap();
+        assert!(
+            !same_directory(before, stat(&replacement)),
+            "a real replacement directory cannot reuse a retained ancestor proof"
         );
     }
 
