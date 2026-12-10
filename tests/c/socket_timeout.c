@@ -492,6 +492,103 @@ static void timed_interrupt(void) {
   close(listener);
 }
 
+// Waits that end before their timeout: a datagram the peer sends, room it
+// makes, a client that connects and a signal that interrupts each end a
+// blocking call whose timeout is still seconds away, as on Linux. These
+// sections run only when named. Under `hermit record` a wait that reaches
+// its timeout is refused (its deadline would pass on Hermit's virtual clock
+// before the guest's own, which is the host's); these show that the waits
+// that end first are unchanged there.
+static void data_before_timeout(void) {
+  int pair[2];
+  char buffer[16] = {0};
+  pthread_t thread;
+  struct later later;
+  check(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0, "socketpair");
+  set_timeouts("data first", pair[1], 5, 0);
+  later.fd = pair[0];
+  check(pthread_create(&thread, NULL, send_later, &later) == 0,
+        "pthread_create");
+  result("data first recv", recv(pair[1], buffer, sizeof(buffer), 0));
+  printf("data first data: %.4s\n", buffer);
+  pthread_join(thread, NULL);
+  close(pair[0]);
+  close(pair[1]);
+}
+
+static void room_before_timeout(void) {
+  int pair[2];
+  char byte = 'x';
+  pthread_t thread;
+  struct later later;
+  check(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0, "socketpair");
+  while (send(pair[0], "", 1, MSG_DONTWAIT) == 1) {
+  }
+  set_timeouts("room first", pair[0], 5, 0);
+  later.fd = pair[1];
+  check(pthread_create(&thread, NULL, drain_later, &later) == 0,
+        "pthread_create");
+  result("room first send", send(pair[0], &byte, 1, 0));
+  pthread_join(thread, NULL);
+  close(pair[0]);
+  close(pair[1]);
+}
+
+// The address the late client of `client_before_timeout` connects to.
+static struct sockaddr_un late_client_address;
+
+// Wait, then connect to `late_client_address`; the connected socket is left
+// in `later->fd` for the caller to close once its accept has returned.
+static void *connect_later(void *argument) {
+  struct later *later = argument;
+  usleep(50000);
+  later->fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  check(later->fd >= 0 &&
+            connect(later->fd, (struct sockaddr *)&late_client_address,
+                    sizeof(late_client_address)) == 0,
+        "late connect");
+  return NULL;
+}
+
+static void client_before_timeout(void) {
+  pthread_t thread;
+  struct later later = {.fd = -1};
+  int accepted;
+  int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+  late_client_address = abstract_unix_address("client-first");
+  check(listener >= 0 &&
+            bind(listener, (struct sockaddr *)&late_client_address,
+                 sizeof(late_client_address)) == 0 &&
+            listen(listener, 1) == 0,
+        "unix listen");
+  set_timeouts("client first", listener, 5, 0);
+  check(pthread_create(&thread, NULL, connect_later, &later) == 0,
+        "pthread_create");
+  accepted = accept(listener, NULL, NULL);
+  printf("client first accept: %s\n",
+         accepted >= 0 ? "a descriptor" : strerror(errno));
+  pthread_join(thread, NULL);
+  if (accepted >= 0) {
+    close(accepted);
+  }
+  close(later.fd);
+  close(listener);
+}
+
+static void signal_before_timeout(void) {
+  struct sigaction action = {.sa_handler = on_usr1, .sa_flags = SA_RESTART};
+  int pair[2];
+  check(sigaction(SIGALRM, &action, NULL) == 0, "sigaction");
+  check(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0, "socketpair");
+  set_timeouts("signal first", pair[1], 30, 0);
+  usr1_seen = 0;
+  arm_alarm();
+  result("signal first read", read(pair[1], (char[4]){0}, 4));
+  printf("signal first handler ran: %d\n", usr1_seen);
+  close(pair[0]);
+  close(pair[1]);
+}
+
 // A negative second count is already expired, so the call fails with
 // EAGAIN without waiting -- and without taking a pending signal first:
 // one held pending by the mask stays pending across the call and is
@@ -544,19 +641,25 @@ static void recvmmsg_invalid(void) {
 // Runs every section, or only those named on the command line, and makes
 // no recvmmsg or sendmmsg call after the argument "unbatched".
 int main(int argc, char **argv) {
+  // `by_default`: whether the section runs when no section is named.
   static const struct {
     const char *name;
     void (*run)(void);
-  } sections[] = {{"setsockopt_errors", setsockopt_errors},
-                  {"negative_seconds", negative_seconds},
-                  {"receive_timeout", receive_timeout},
-                  {"send_timeout", send_timeout},
-                  {"accept_timeout", accept_timeout},
-                  {"accept_inherits", accept_inherits},
-                  {"connect_timeout", connect_timeout},
-                  {"timed_interrupt", timed_interrupt},
-                  {"negative_seconds_signal", negative_seconds_signal},
-                  {"recvmmsg_invalid", recvmmsg_invalid}};
+    int by_default;
+  } sections[] = {{"setsockopt_errors", setsockopt_errors, 1},
+                  {"negative_seconds", negative_seconds, 1},
+                  {"receive_timeout", receive_timeout, 1},
+                  {"send_timeout", send_timeout, 1},
+                  {"accept_timeout", accept_timeout, 1},
+                  {"accept_inherits", accept_inherits, 1},
+                  {"connect_timeout", connect_timeout, 1},
+                  {"timed_interrupt", timed_interrupt, 1},
+                  {"negative_seconds_signal", negative_seconds_signal, 1},
+                  {"recvmmsg_invalid", recvmmsg_invalid, 1},
+                  {"data_before_timeout", data_before_timeout, 0},
+                  {"room_before_timeout", room_before_timeout, 0},
+                  {"client_before_timeout", client_before_timeout, 0},
+                  {"signal_before_timeout", signal_before_timeout, 0}};
   int named = 0;
   setvbuf(stdout, NULL, _IOLBF, 0);
   for (int j = 1; j < argc; j++) {
@@ -567,7 +670,7 @@ int main(int argc, char **argv) {
     }
   }
   for (size_t i = 0; i < sizeof(sections) / sizeof(sections[0]); i++) {
-    int selected = !named;
+    int selected = !named && sections[i].by_default;
     for (int j = 1; j < argc; j++) {
       selected |= strcmp(argv[j], sections[i].name) == 0;
     }

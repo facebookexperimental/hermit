@@ -47,6 +47,7 @@ use crate::resources::Permission;
 use crate::resources::ResourceID;
 use crate::resources::Resources;
 use crate::syscalls::helpers::record_retry_event;
+use crate::syscalls::helpers::refuse_reached_socket_timeout;
 use crate::tool_global::ResumeStatus;
 use crate::tool_global::resource_request;
 use crate::tool_global::thread_observe_time;
@@ -309,7 +310,9 @@ impl<T: RecordOrReplay> Detcore<T> {
     /// `SO_RCVTIMEO` from Detcore's model (`DetFd::receive_timeout`), which
     /// record first checks against the kernel's value, and retries one
     /// nonblocking attempt per turn until an attempt does not report `EAGAIN`.
-    /// It ends with `EAGAIN` at the virtual deadline, and on a signal with
+    /// It ends with `EAGAIN` at the virtual deadline (while recording, where
+    /// that deadline could come early on the guest's clock, the recording is
+    /// refused instead: `refuse_reached_socket_timeout`), and on a signal with
     /// `EINTR` when timed and `ERESTARTSYS` otherwise, which is the mapping of
     /// Linux's `sock_intr_errno`, so `SA_RESTART` restarts only an untimed
     /// accept. Unlike Linux, any signal that reaches the thread ends the wait,
@@ -529,6 +532,13 @@ impl<T: RecordOrReplay> Detcore<T> {
             if let Some(deadline) = deadline
                 && thread_observe_time(guest).await >= deadline
             {
+                // While recording, this virtual deadline could pass before
+                // the guest's own clock, the host's, reaches it: refuse
+                // instead of failing at a time that could be early
+                // (`refuses_reached_socket_timeouts`).
+                if self.refuses_reached_socket_timeouts() {
+                    refuse_reached_socket_timeout(guest, call.name()).await;
+                }
                 return Err(Errno::EAGAIN.into());
             }
             record_retry_event(guest, call).await;

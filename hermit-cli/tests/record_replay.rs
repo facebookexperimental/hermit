@@ -8072,7 +8072,6 @@ fn record_replay_blocking_accept_in_turn_matches_linux() {
             "sibling-setfl",
             "sibling-setfl: accept=fd echoed=4 helper=0 nonblock-after=1\n",
         ),
-        ("timeout-dup", "timeout-dup: original=EAGAIN dup=EAGAIN\n"),
         ("shutdown", "shutdown: shutdown=0 accept=EINVAL\n"),
         (
             "nonblocking",
@@ -8270,10 +8269,11 @@ const ACCEPT_SET_REFUSAL: &str = "hermit refused the recording: an accept could 
 ///   Linux leaves alone;
 /// - an accept on a thread other than the leader;
 /// - a negative `SO_RCVTIMEO`, which Linux takes as an immediate timeout but
-///   reads back as no timeout at all, so record used to wait forever;
-/// - an `SO_RCVTIMEO` a forked child set on the listener it shares with its
-///   parent, which the parent's accept must wait by (Detcore models the
-///   timeout per open file description, from the `setsockopt` calls it sees).
+///   reads back as no timeout at all, so record used to wait forever.
+///
+/// The `SO_RCVTIMEO` a forked child sets on a listener it shares with its
+/// parent (`timeout-set-by-child`) is a wait that reaches its timeout, which
+/// record now refuses: see `record_refuses_an_accept_that_reaches_its_timeout`.
 #[test]
 fn record_replay_accept_entry_cases_match_linux() {
     let _guard = hermit_record_lock();
@@ -8288,15 +8288,42 @@ fn record_replay_accept_entry_cases_match_linux() {
         ),
         ("worker-queued", "worker-queued: accept=fd nonleader=1\n"),
         ("negative-timeout", "negative-timeout: accept=EAGAIN\n"),
-        (
-            "timeout-set-by-child",
-            "timeout-set-by-child: set=1 accept=EAGAIN\n",
-        ),
     ]
     .into_iter()
     .flat_map(|(mode, expected)| accept_in_turn_failures(mode, expected))
     .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Record's refusal of a blocking socket call whose socket timeout is
+/// reached, as Detcore prints it (detcore/src/syscalls/helpers.rs).
+const SOCKET_TIMEOUT_REFUSAL: &str = "hermit refused the recording: a blocking socket call \
+    reached its socket timeout";
+
+/// Under `hermit record` the guest's clock is the host's, but Detcore ends an
+/// accept's `SO_RCVTIMEO` wait on its own virtual clock, which could come before
+/// that much time has passed on the guest's clock, so record refuses by name an
+/// accept that reaches its timeout
+/// (https://github.com/facebookexperimental/hermit/issues/514;
+/// hermit-cli/tests/cli.rs's
+/// `record_refuses_timed_socket_waits_that_reach_their_deadline` has the
+/// other socket calls). These two cases of
+/// `tests/c/record_replay_accept_in_turn.c` used to be compared with Linux
+/// in `record_replay_blocking_accept_in_turn_matches_linux` and
+/// `record_replay_accept_entry_cases_match_linux`:
+/// - `timeout-dup`, a timeout set through a dup of the listener;
+/// - `timeout-set-by-child`, a timeout a forked child set on the listener
+///   it shares with its parent.
+///
+/// The refusal still shows that the accept applies the timeout it names: an
+/// accept that ignored it would wait until the recording's own timeout, with
+/// no refusal on stderr.
+#[test]
+fn record_refuses_an_accept_that_reaches_its_timeout() {
+    let _guard = hermit_record_lock();
+    for mode in ["timeout-dup", "timeout-set-by-child"] {
+        assert_accept_in_turn_recording_refuses(mode, &[], SOCKET_TIMEOUT_REFUSAL);
+    }
 }
 
 /// Makes every `pidfd_open(pid, PIDFD_THREAD)` in this process and its

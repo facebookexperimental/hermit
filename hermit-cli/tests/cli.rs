@@ -48780,86 +48780,221 @@ fn run_kvm_blocking_socket_calls_end_with_eagain_when_their_timeout_passes() {
     assert_eq!(socket_timeout_at_l2(&["--backend=kvm"]), expected);
 }
 
-/// Under record and replay a socketpair call is polled through the
-/// recorder; its virtual-time deadline must end the recording's wait the
-/// same way and the replay must reproduce it. Only the socketpair
-/// sections run here, without the batched calls record does not take.
+/// Record's refusal of a blocking socket call whose socket timeout is
+/// reached, as Detcore prints it (detcore/src/syscalls/helpers.rs).
+const SOCKET_TIMEOUT_REFUSAL: &str = "hermit refused the recording: a blocking socket call \
+    reached its socket timeout";
+
+/// Under `hermit record` the guest's clock is the host's, but Detcore ends a
+/// blocking socket call's `SO_RCVTIMEO` or `SO_SNDTIMEO` wait on its own
+/// virtual clock, so the timeout result could come before that much time had
+/// passed on the guest's clock, which Linux never does
+/// (https://github.com/facebookexperimental/hermit/issues/514). Until record
+/// keeps such a deadline on the host clock, it refuses by name a socket wait
+/// that reaches its timeout. This test replaces
+/// `timed_socketpair_calls_record_and_replay_as_on_linux`, which was ignored
+/// because its claim, that these calls record and replay as on Linux, did not
+/// hold under record. Its rows, every one checked so a failure reports all:
+/// - a socketpair receive, a socketpair send and an accept (sections of
+///   `tests/c/socket_timeout.c`) whose timeouts expire, waits Detcore polls
+///   against its virtual deadline: the recording stops with the
+///   policy-refusal status and the refusal on stderr, having printed exactly
+///   the lines before that wait;
+/// - a TCP and an AF_UNIX connect whose timeouts expire: record runs a call
+///   on such a socket as blocking host I/O, so the kernel's own timeout ends
+///   it on the host clock, as on Linux; record prints the native lines, the
+///   replay matches it bitwise and the comparison saw INFO messages;
+/// - a receive that data ends, a send that room ends, an accept that a client
+///   ends and a read that a signal ends, each with seconds of its timeout
+///   left: record prints the native lines, the replay matches it bitwise and
+///   the comparison saw INFO messages;
+/// - all eight sections under `hermit run`, whose clock is virtual: the
+///   native lines, the expired waits failing with their timeout result as
+///   before.
 #[test]
-#[ignore = "dh-j7ljmh: record-mode timed waits expire in virtual time (fix in flight, unverified); passes in fbsource dev-nosan (test 562950512867689) and fails in opt (test 1125899922416164)"]
-fn timed_socketpair_calls_record_and_replay_as_on_linux() {
+fn record_refuses_timed_socket_waits_that_reach_their_deadline() {
     let _guard = hermit_run_guard();
-    let guest = futex_c_guest(&SOCKET_TIMEOUT_GUEST, "socket_timeout")
-        .to_str()
-        .expect("guest path should be UTF-8");
-    let eagain = "-1 (Resource temporarily unavailable)";
-    let expected = format!(
-        "receive timeout setsockopt SO_SNDTIMEO: 0\n\
-         receive timeout setsockopt SO_RCVTIMEO: 0\n\
-         timed recvfrom empty: {eagain}\n\
-         waited >= timeout: yes\n\
-         timed recvmsg empty: {eagain}\n\
-         dontwait recv empty: {eagain}\n\
-         timed recv queued: 4\n\
-         timed recv queued data: here\n\
-         mid-wait setsockopt SO_SNDTIMEO: 0\n\
-         mid-wait setsockopt SO_RCVTIMEO: 0\n\
-         mid-wait recv: 4\n\
-         mid-wait data: late\n\
-         no timeout setsockopt SO_SNDTIMEO: 0\n\
-         no timeout setsockopt SO_RCVTIMEO: 0\n\
-         untimed recv waits: 4\n\
-         untimed recv data: late\n\
-         send fill ends after some sends: Resource temporarily unavailable\n\
-         send timeout setsockopt SO_SNDTIMEO: 0\n\
-         send timeout setsockopt SO_RCVTIMEO: 0\n\
-         timed sendto full: {eagain}\n\
-         timed sendmsg full: {eagain}\n\
-         dontwait send full: {eagain}\n\
-         mid-wait send setsockopt SO_SNDTIMEO: 0\n\
-         mid-wait send setsockopt SO_RCVTIMEO: 0\n\
-         mid-wait send: 1\n\
-         send no timeout setsockopt SO_SNDTIMEO: 0\n\
-         send no timeout setsockopt SO_RCVTIMEO: 0\n\
-         untimed send waits: 1\n"
-    );
-    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let report = directory.path().join("verify.json");
-    let report_arg = format!("--verify-json={}", report.display());
-    let data_arg = format!("--data-dir={}", directory.path().join("data").display());
-    let args = [
-        "record",
-        "start",
+    let guest_path = futex_c_guest(&SOCKET_TIMEOUT_GUEST, "socket_timeout");
+    let guest = guest_path.to_str().expect("guest path should be UTF-8");
+    let mut failures = Vec::new();
+    let expiring = [
+        (
+            "receive_timeout",
+            "receive timeout setsockopt SO_SNDTIMEO: 0\n\
+             receive timeout setsockopt SO_RCVTIMEO: 0\n",
+        ),
+        (
+            "send_timeout",
+            "send fill ends after some sends: Resource temporarily unavailable\n\
+             send timeout setsockopt SO_SNDTIMEO: 0\n\
+             send timeout setsockopt SO_RCVTIMEO: 0\n",
+        ),
+        (
+            "accept_timeout",
+            "accept timeout setsockopt SO_SNDTIMEO: 0\n\
+             accept timeout setsockopt SO_RCVTIMEO: 0\n",
+        ),
+    ];
+    for (section, before) in expiring {
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let data_arg = format!("--data-dir={}", directory.path().join("data").display());
+        let args = [
+            "record",
+            "start",
+            "--strict",
+            "--base-env=minimal",
+            data_arg.as_str(),
+            "--",
+            guest,
+            "unbatched",
+            section,
+        ];
+        let mut command = hermit_command(&args);
+        command.env("HERMIT_EPOCH", detcore_model::config::CANONICAL_TEST_EPOCH);
+        let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
+        if output.status.code() != Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT)
+            || stdout(&output) != before
+            || !stderr(&output).contains(SOCKET_TIMEOUT_REFUSAL)
+        {
+            failures.push(format!(
+                "{section}: expected the policy-refusal status {} with {SOCKET_TIMEOUT_REFUSAL:?} \
+                 on stderr after stdout {before:?}; got {:?}, stdout {:?}, stderr {:?}",
+                detcore_model::HERMIT_POLICY_REFUSAL_EXIT,
+                output.status.code(),
+                stdout(&output),
+                stderr(&output)
+            ));
+        }
+    }
+    let ending_first = [
+        (
+            "data_before_timeout",
+            "data first setsockopt SO_SNDTIMEO: 0\n\
+             data first setsockopt SO_RCVTIMEO: 0\n\
+             data first recv: 4\n\
+             data first data: late\n",
+        ),
+        (
+            "room_before_timeout",
+            "room first setsockopt SO_SNDTIMEO: 0\n\
+             room first setsockopt SO_RCVTIMEO: 0\n\
+             room first send: 1\n",
+        ),
+        (
+            "client_before_timeout",
+            "client first setsockopt SO_SNDTIMEO: 0\n\
+             client first setsockopt SO_RCVTIMEO: 0\n\
+             client first accept: a descriptor\n",
+        ),
+        (
+            "signal_before_timeout",
+            "signal first setsockopt SO_SNDTIMEO: 0\n\
+             signal first setsockopt SO_RCVTIMEO: 0\n\
+             signal first read: -1 (Interrupted system call)\n\
+             signal first handler ran: 1\n",
+        ),
+    ];
+    let native_lines = |sections: &[&str]| {
+        let native = Command::new(guest_path)
+            .arg("unbatched")
+            .args(sections)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("the native guest should run");
+        String::from_utf8_lossy(&native.stdout).into_owned()
+    };
+    // The connect section's lines are the native guest's own: its fill counts
+    // read "some" or "no" by the host's backlog.
+    let mut recorded = vec![("connect_timeout", native_lines(&["connect_timeout"]))];
+    for (section, expected) in ending_first {
+        let native = native_lines(&[section]);
+        if native != expected {
+            failures.push(format!(
+                "{section}: the native guest printed {native:?}, not {expected:?}"
+            ));
+        }
+        recorded.push((section, expected.to_owned()));
+    }
+    for (section, expected) in recorded {
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let report = directory.path().join("verify.json");
+        let report_arg = format!("--verify-json={}", report.display());
+        let data_arg = format!("--data-dir={}", directory.path().join("data").display());
+        let args = [
+            "record",
+            "start",
+            "--strict",
+            "--base-env=minimal",
+            "--verify",
+            "--verify-strict",
+            report_arg.as_str(),
+            data_arg.as_str(),
+            "--",
+            guest,
+            "unbatched",
+            section,
+        ];
+        let mut command = hermit_command(&args);
+        command.env("HERMIT_EPOCH", detcore_model::config::CANONICAL_TEST_EPOCH);
+        let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
+        let verdict = fs::read(&report)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let parity = verdict
+            .as_ref()
+            .map(|verdict| verdict["bitwise_parity"] == true);
+        // The comparison must not be vacuous: INFO messages were compared on
+        // both sides.
+        let compared = verdict.as_ref().map(|verdict| {
+            ["left", "right"]
+                .map(|side| verdict["compared_log_messages"][side].as_u64().unwrap_or(0))
+        });
+        if !output.status.success()
+            || stdout(&output) != expected
+            || !stderr(&output).contains("Success: replay matched recording.")
+            || parity != Some(true)
+            || !compared.is_some_and(|counts| counts.iter().all(|count| *count > 0))
+        {
+            failures.push(format!(
+                "{section}: expected a successful recording printing {expected:?} whose replay \
+                 matches bitwise with INFO messages compared on both sides; got {:?}, stdout \
+                 {:?}, bitwise parity {parity:?}, compared INFO messages (left, right) \
+                 {compared:?}, stderr {:?}",
+                output.status.code(),
+                stdout(&output),
+                stderr(&output)
+            ));
+        }
+    }
+    let sections: Vec<&str> = expiring
+        .iter()
+        .map(|(section, _)| *section)
+        .chain(["connect_timeout"])
+        .chain(ending_first.iter().map(|(section, _)| *section))
+        .collect();
+    let native = native_lines(&sections);
+    let mut args = vec![
+        "run",
         "--strict",
+        "--timeout",
+        "120",
         "--base-env=minimal",
-        "--verify",
-        "--verify-strict",
-        report_arg.as_str(),
-        data_arg.as_str(),
+        "--epoch=2026-01-01T00:00:00Z",
         "--",
         guest,
         "unbatched",
-        "receive_timeout",
-        "send_timeout",
     ];
-    let mut command = hermit_command(&args);
-    command.env("HERMIT_EPOCH", detcore_model::config::CANONICAL_TEST_EPOCH);
-    let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
-    assert_success(&output, &args);
-    assert_eq!(stdout(&output), expected, "{args:?}");
-    assert!(
-        stderr(&output).contains("Success: replay matched recording."),
-        "the replay must match the recording: {output:?}"
-    );
-    let verdict: serde_json::Value =
-        serde_json::from_slice(&fs::read(&report).expect("record --verify wrote no verdict"))
-            .expect("record --verify verdict is valid JSON");
-    assert_eq!(verdict["bitwise_parity"], true, "{verdict}");
-    for side in ["left", "right"] {
-        assert!(
-            verdict["compared_log_messages"][side].as_u64().unwrap_or(0) > 0,
-            "no INFO messages compared: {verdict}"
-        );
+    args.extend(&sections);
+    let output = hermit(&args);
+    if !output.status.success() || stdout(&output) != native {
+        failures.push(format!(
+            "run: expected the native lines {native:?}; got {:?}, stdout {:?}, stderr {:?}",
+            output.status.code(),
+            stdout(&output),
+            stderr(&output)
+        ));
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// `select`'s timeout is read as Linux v7.1 reads it: `kern_select`

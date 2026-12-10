@@ -774,6 +774,18 @@ impl<T: RecordOrReplay> Detcore<T> {
             // signal ends its wait with the restart errno as `n_tty_read`
             // ends it.
             let immediate_expiry = matches!(socket_timeout, Some(ReceiveTimeout::Immediate));
+            // While recording, this deadline is virtual but the guest's clock
+            // is the host's, so a wait that reaches it refuses the recording
+            // instead of failing at a time that could be early on the guest's
+            // clock (`refuses_reached_socket_timeouts`).
+            // An immediate timeout waits for nothing and keeps its result.
+            let at_deadline = if self.refuses_reached_socket_timeouts()
+                && matches!(socket_timeout, Some(ReceiveTimeout::After(_)))
+            {
+                AtDeadline::RefuseRecording
+            } else {
+                AtDeadline::Expire
+            };
             let maybe_timeout = match socket_timeout {
                 Some(ReceiveTimeout::After(duration)) => {
                     Some((thread_observe_time(guest).await + duration, Err(expiry)))
@@ -791,6 +803,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                 subtool,
                 entry_interrupt_errno,
                 immediate_expiry,
+                at_deadline,
             )
             .await;
             end_pty_read(guest).await;
@@ -3242,7 +3255,17 @@ where
     G: Guest<Detcore<T>>,
 {
     // Bogus 99 return value is dead code below:
-    retry_nonblocking_syscall_helper(guest, call, rsrc, None, subtool, None, false).await
+    retry_nonblocking_syscall_helper(
+        guest,
+        call,
+        rsrc,
+        None,
+        subtool,
+        None,
+        false,
+        AtDeadline::Expire,
+    )
+    .await
 }
 
 /// What a wait that ended with `ERESTART_RESTARTBLOCK` keeps for the
@@ -3585,7 +3608,17 @@ where
     // poll/epoll_wait/futex/rt_sigtimedwait keep their existing execution (raw
     // inject_with_retry): their record/replay handling is out of scope for the internal
     // pipe data-ordering fix, and their fds are not necessarily internal pipes.
-    retry_nonblocking_syscall_helper(guest, call, rsrc, maybe_tup, None, None, false).await
+    retry_nonblocking_syscall_helper(
+        guest,
+        call,
+        rsrc,
+        maybe_tup,
+        None,
+        None,
+        false,
+        AtDeadline::Expire,
+    )
+    .await
 }
 
 /// The task whose signal state the scheduler may read to decide which signal
@@ -4771,6 +4804,61 @@ enum SocketTimeoutDirection {
     Send,
 }
 
+/// What a polled wait does when its deadline passes
+/// (`retry_nonblocking_syscall_helper`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AtDeadline {
+    /// The call fails with its timeout result.
+    Expire,
+    /// The recording is refused by name ([`refuse_reached_socket_timeout`]):
+    /// the deadline of a socket call's `SO_RCVTIMEO` or `SO_SNDTIMEO` wait
+    /// while recording (`Detcore::refuses_reached_socket_timeouts`).
+    RefuseRecording,
+}
+
+/// Record's refusal of a blocking socket call whose socket timeout is
+/// reached, as Detcore prints it; [`refuse_reached_socket_timeout`] adds the
+/// call and the reason.
+pub(crate) const SOCKET_TIMEOUT_REFUSAL: &str =
+    "hermit refused the recording: a blocking socket call reached its socket timeout";
+
+impl<T: RecordOrReplay> Detcore<T> {
+    /// Whether a socket call's wait that reaches its `SO_RCVTIMEO` or
+    /// `SO_SNDTIMEO` deadline refuses the recording instead of failing with
+    /// its timeout result: only while recording (`hermit record`, never its
+    /// replay), whose guest clock is the host's (time is not virtualized),
+    /// while that deadline is Hermit's virtual one. A virtual deadline could
+    /// pass before that much time had passed on the guest's clock, so the
+    /// timeout result could come early, which Linux never does
+    /// (https://github.com/facebookexperimental/hermit/issues/514). Replay
+    /// never meets such a wait: the recording stopped at it.
+    pub(crate) fn refuses_reached_socket_timeouts(&self) -> bool {
+        self.cfg.recordreplay_modes && !self.cfg.replaying && !self.cfg.virtualize_time
+    }
+}
+
+/// Refuse the recording by name at a reached socket timeout
+/// (`Detcore::refuses_reached_socket_timeouts`); `call` names the waiting
+/// call. The run ends here, so the guest never sees a timeout result that
+/// could have come early.
+pub(crate) async fn refuse_reached_socket_timeout<T, G>(guest: &mut G, call: &str) -> !
+where
+    T: RecordOrReplay,
+    G: Guest<Detcore<T>>,
+{
+    use std::io::Write as _;
+    let reason = format!(
+        "{SOCKET_TIMEOUT_REFUSAL} ({call}), which record would end on Hermit's virtual clock, \
+         which could come before that much time had passed on the guest's clock, the host's \
+         (https://github.com/facebookexperimental/hermit/issues/514)"
+    );
+    tracing::error!("[tid {}] {reason}", guest.tid());
+    let _ = writeln!(crate::util::RetryingStderr, "{reason}");
+    crate::tool_global::report_policy_refusal(guest, reason).await;
+    crate::tool_global::unrecoverable_shutdown(guest, detcore_model::HERMIT_POLICY_REFUSAL_EXIT)
+        .await
+}
+
 /// The descriptor whose socket timeout, if it is a socket, bounds
 /// `syscall`'s wait, and which timeout that is. `None` for every other
 /// call. A receive (`recvfrom`, `recvmsg`, `recvmmsg`, `read`, `readv`)
@@ -5390,7 +5478,9 @@ fn woken_poll_errno_for(disposition: Option<WaitSignalDisposition>) -> Errno {
 // `immediate_expiry` is a deadline already passed when the call began
 // (a socket timeout Linux stores as zero): the first would-block
 // attempt returns the timeout result without a signal check, as Linux
-// fails such a call before it ever waits.
+// fails such a call before it ever waits. `at_deadline` is what a wait
+// that reaches `maybe_timeout`'s deadline does (`AtDeadline`).
+#[allow(clippy::too_many_arguments)]
 async fn retry_nonblocking_syscall_helper<T, G, C>(
     guest: &mut G,
     call0: C,
@@ -5399,6 +5489,7 @@ async fn retry_nonblocking_syscall_helper<T, G, C>(
     subtool: Option<&Detcore<T>>,
     entry_interrupt_errno: Option<Errno>,
     immediate_expiry: bool,
+    at_deadline: AtDeadline,
 ) -> Result<i64, Error>
 where
     C: NonblockableSyscall + Into<Syscall>,
@@ -5895,6 +5986,10 @@ where
             if let Some((timeout, timeout_result)) = maybe_timeout {
                 let new_time = thread_observe_time(guest).await;
                 if new_time >= timeout {
+                    if at_deadline == AtDeadline::RefuseRecording {
+                        let shown = call.display(&guest.memory()).to_string();
+                        refuse_reached_socket_timeout(guest, &shown).await;
+                    }
                     tracing::trace!(
                         "Timing out syscall after #{} retries: {}",
                         rsrc.poll_attempt - 1,
@@ -12989,7 +13084,14 @@ pub(crate) mod kernel_signal_wait_failures {
                 .0
         } else if matches!(case, "operand" | "unknown") {
             retry_nonblocking_syscall_helper(
-                &mut guest, poll_probe, resources, None, None, None, false,
+                &mut guest,
+                poll_probe,
+                resources,
+                None,
+                None,
+                None,
+                false,
+                AtDeadline::Expire,
             )
             .await
         } else {
@@ -13001,6 +13103,7 @@ pub(crate) mod kernel_signal_wait_failures {
                 None,
                 None,
                 false,
+                AtDeadline::Expire,
             )
             .await
         };
@@ -13218,6 +13321,7 @@ pub(crate) mod kernel_signal_wait_failures {
                 None,
                 None,
                 false,
+                AtDeadline::Expire,
             )
             .await
             .map_err(|error| error.into_errno().expect("guest errno"));
@@ -13308,6 +13412,7 @@ pub(crate) mod kernel_signal_wait_failures {
             None,
             Some(Errno::EINTR),
             true,
+            AtDeadline::Expire,
         )
         .await
         .map_err(|error| error.into_errno().expect("guest errno"));
@@ -13379,6 +13484,7 @@ pub(crate) mod kernel_signal_wait_failures {
             None,
             None,
             false,
+            AtDeadline::Expire,
         )
         .await;
         (result, kernel, script)
