@@ -522,6 +522,9 @@ fn base_profile<T>(
         | Sysno::getegid
         | Sysno::getrandom
         | Sysno::uname
+        // AUTONOMOUS-BOT-IMPLEMENTED: existing virtual sysinfo fields only.
+        // No host query, native effect grant, or change to clock publication.
+        | Sysno::sysinfo
         | Sysno::readlink
         | Sysno::readlinkat
         | Sysno::fstat
@@ -970,6 +973,30 @@ mod tests {
                 &unknown_args,
                 OwnedAccess::from_state(&state, 99, outstanding, false, false),
             );
+        }
+    }
+
+    #[test]
+    fn sysinfo_uses_the_existing_virtual_model_with_or_without_owned_files() {
+        let (config, state) = profile_state();
+        for outstanding in [false, true] {
+            for address in [0, 1, 0x1234] {
+                let args = effect_args([address, 0, 0, 0, 0, 0]);
+                assert_eq!(
+                    classify_owned_effect(Sysno::sysinfo, &args, owned_access(outstanding)),
+                    OwnedEffect::BaseProfile,
+                    "sysinfo stays on the ordered model handler, never a native file grant"
+                );
+                base_profile(&state, &config, Sysno::sysinfo, &args, false).unwrap();
+                // Admission does not classify pointers. The model handler retains
+                // its EFAULT behavior; the raw syscall runtime control tests it.
+                for host_observer in [Sysno::syslog, Sysno::perf_event_open] {
+                    assert!(
+                        base_profile(&state, &config, host_observer, &args, false).is_err(),
+                        "admitting virtual sysinfo must not admit other host observers"
+                    );
+                }
+            }
         }
     }
 

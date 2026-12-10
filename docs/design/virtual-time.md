@@ -1165,3 +1165,18 @@ No records are stripped. Moving only internal proof-read diagnostics to DEBUG
 is a proposal for review, not part of this change; these reads do not themselves
 publish guest effects, but their diagnostic value and the INFO contract need
 review before changing the level.
+
+### Virtual sysinfo in the private-process profile
+
+The profile admits the existing fully emulated `sysinfo` handler as an ordered
+observation. Uptime comes from the committed virtual clock minus the exact
+epoch, plus the configured boot offset, projected to Linux integer seconds.
+This projection does not round or change the underlying continuous clock. RAM
+comes from the configured guest memory; load fields and the process count keep
+the existing modeled constants, and the other memory categories remain zero.
+No host `sysinfo` request or host load, uptime, or memory observation is made.
+The output uses the existing initialized 112-byte ABI serializer, and null or
+unwritable output pointers retain EFAULT. The fixture
+`tests/c/parallel_sysinfo.c` checks those fields and errors with two private
+children holding separate fresh-file leases. Native mode checks ABI/errors
+only; host machine values are not expected to equal the virtual model.
