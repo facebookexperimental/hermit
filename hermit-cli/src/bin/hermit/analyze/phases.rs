@@ -1591,12 +1591,16 @@ impl AnalyzeOpts {
     /// One `--prefix-search` trial: replay the first `len` events of `target`,
     /// then let the scheduler go on without chaos, with timeslices of
     /// `continuation`. The trial's record keeps the callback checkpoints
-    /// within the prefix ([`PreemptionRecord::schedule_prefix`]), so its
+    /// within the prefix ([`PreemptionRecord::replayed_prefix`]), so its
     /// slices end where the recording's did, all but the one running at the
     /// prefix's end: where that slice ends decides what runs next, which is
     /// event `len`'s decision. A trial that replayed it would already make
     /// that decision, and the search would name the event before it, with
-    /// the thread that ran up to it on both sides of the pair.
+    /// the thread that ran up to it on both sides of the pair. It also keeps
+    /// the background starts the prefix reaches and the recording's format,
+    /// with the lone-slice ends taken without a stop that only that format
+    /// holds; stated in the trials' shared format below it, a record whose
+    /// lone thread reached its own check-in from such an end is refused.
     fn prefix_trial(
         &self,
         runname: &str,
@@ -1612,7 +1616,7 @@ impl AnalyzeOpts {
         // under the target's drawn maximum. Keep the generated record and
         // the trial's explicit maximum consistent, without changing target.
         let prefix = target
-            .schedule_prefix(len)
+            .replayed_prefix(len)
             .with_chaos_timeslice(continuation.map(NonZeroU64::get));
         self.write_trial_record(prefix, &path)?;
         Ok(run.with_schedule_replay_from(path))
@@ -5578,6 +5582,77 @@ mod tests {
                 "adopted {adopted:?}"
             );
         }
+    }
+
+    /// A prefix trial of a recording that notes its background starts keeps
+    /// the starts its prefix reaches, the recording's format, and the
+    /// lone-slice ends taken without a stop that only that format holds
+    /// (`PreemptionRecord::replayed_prefix`). One of them here is followed at
+    /// once by its thread's own check-in, so no other event marks it. Written
+    /// in the trials' shared format below the starts' format, as every
+    /// shorter prefix trial was, the record is refused ("record format
+    /// Some(3) with 1 timeslice ends taken without a stop"), and the search
+    /// fails at its first trial after the endpoint replays, as a partner
+    /// team's `--prefix-search` run did on a `draw=run` seed. The last
+    /// event's mark is cleared: where the slice running at the prefix's end
+    /// ends is decided by the continuation.
+    #[test]
+    fn a_prefix_trial_keeps_a_stopless_end_before_its_threads_check_in() {
+        use detcore::preemptions::BackgroundStart;
+        use detcore::preemptions::STOPLESS_SLICE_ENDS_FORMAT;
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = AnalyzeOpts::try_parse_from(["analyze", "--", "/bin/true"]).unwrap();
+        options.tmp_dir = Some(dir.path().to_path_buf());
+        let (lone, other) = (DetTid::from_raw(3), DetTid::from_raw(5));
+        let check_in = SchedEvent {
+            dettid: lone,
+            op: detcore_model::schedule::Op::OtherInstructions,
+            count: 1,
+            start_rip: None,
+            end_rip: None,
+            end_time: None,
+            stopless: false,
+            instruction_offset: None,
+        };
+        let events = vec![
+            SchedEvent::branches(lone, 10).taken_without_stop(),
+            check_in,
+            SchedEvent::branches(lone, 7),
+            SchedEvent::branches(other, 4),
+            SchedEvent::branches(lone, 9).taken_without_stop(),
+            SchedEvent::branches(other, 2),
+        ];
+        let start = |after: u64| BackgroundStart {
+            after,
+            thread: other,
+            call: after,
+        };
+        let mut value = serde_json::to_value(
+            PreemptionRecord::from_sched_events(events)
+                .with_format(Some(STOPLESS_SLICE_ENDS_FORMAT)),
+        )
+        .unwrap();
+        value["background_starts"] = serde_json::to_value(vec![start(1), start(5)]).unwrap();
+        let target: PreemptionRecord = serde_json::from_value(value).unwrap();
+        target.validate().unwrap();
+        assert!(target.notes_background_starts());
+
+        let mut run = options
+            .prefix_trial("prefix_round_001", &target, 5, None)
+            .unwrap_or_else(|error| panic!("the prefix trial was refused: {error:#}"));
+        let written = PreemptionReader::try_new(run.sched_path_in())
+            .unwrap()
+            .into_inner();
+        written.validate().unwrap();
+        assert_eq!(written.format_version(), Some(STOPLESS_SLICE_ENDS_FORMAT));
+        assert!(written.notes_background_starts());
+        assert_eq!(written.background_starts(), &[start(1)][..]);
+        let marks: Vec<bool> = written
+            .schedevents()
+            .iter()
+            .map(|event| event.stopless)
+            .collect();
+        assert_eq!(marks, [true, false, false, false, false]);
     }
 
     #[test]

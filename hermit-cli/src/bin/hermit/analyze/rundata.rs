@@ -2245,9 +2245,11 @@ impl AnalyzeOpts {
     /// recording did. All sources must share one timing format; mixing
     /// formats cannot preserve their different switch-in charging rules.
     /// A record that notes its background starts (a prefix of a whole
-    /// recorded schedule), or whose rows carry instruction offsets (a prefix
-    /// of a recorded schedule), keeps its own format and its own jumps, from
-    /// the same recording, never another source's jumps beside them.
+    /// recorded schedule, or a prefix trial's
+    /// `PreemptionRecord::replayed_prefix`), or whose rows carry instruction
+    /// offsets (a prefix of a recorded schedule), keeps its own format and its
+    /// own jumps, from the same recording, never another source's jumps
+    /// beside them.
     /// An incompatible format or invalid record is refused before writing.
     pub fn write_trial_record(&self, record: PreemptionRecord, path: &Path) -> anyhow::Result<()> {
         let (skips, format, identity) = {
@@ -2273,7 +2275,8 @@ impl AnalyzeOpts {
                 .require_same_for_chosen(&reserved_input)?;
         }
         // A trial that keeps a source's noted background starts (a prefix of
-        // its whole schedule), or whose rows carry instruction offsets (a
+        // its whole schedule, or a prefix trial's replayed prefix, which keeps
+        // the starts it reaches), or whose rows carry instruction offsets (a
         // schedule prefix keeps every row of its recording, whatever events
         // it keeps), is one recording's history: it keeps that source's
         // format, with what it says it notes, and its own jumps, from the same
