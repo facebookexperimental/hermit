@@ -1204,18 +1204,42 @@ and the still-unadmitted statfs. Adjacent path-model answers do not all call
 this function: placeholder-directory stat, placeholder/own-task links and
 exec-record readlinks remain outside the gate and rely on authentic container
 procfs. No startup-wide root authentication is claimed.
-In the logical parallel profiles, pathname import is shared before any
-classification or component collapse (`syscalls::pathname`). It reads at most
-PATH_MAX bytes including NUL with the guest's access rights, in page-contained
-chunks. No NUL within those bytes means ENAMETOOLONG, even when the next page
-is unmapped; a fault in a needed byte means EFAULT. A NUL in the last readable
-byte succeeds. This also covers placeholder stat and adjacent pathname models
-that do not use the entry-identity gate; it adds no identity authority to them.
-The original query, never its dirfd/cwd-expanded absolute spelling, supplies
-the bound. The expanded spelling may legitimately be longer. Invalid-argument
-checks keep their existing order. Generic CString imports (argv/environment)
-are not capped. OFF retains its older reader and wrong overlong modeled answers;
-that separately measured defect is tracked as dh-2m5v4i.
+In the logical parallel profiles, pathname import is shared before classification
+or component collapse (`syscalls::pathname`). Detcore reads at most PATH_MAX
+bytes including NUL, preserving the original bytes and relative spelling. A
+proved native fault in a needed page becomes EFAULT; no NUL within the bound
+means ENAMETOOLONG without observing the following page. Observer errors and
+unproved access instead refuse as `logical-pathname-user-access-unproven`.
+This covers placeholder stat without adding entry-identity authority to it.
+Generic CString imports for argv/environment retain their legacy observer
+reader, whose permissions do not establish native Linux copy semantics. OFF
+also retains that reader and its known defects (dh-2m5v4i).
+
+Reverie's generic `MemoryAccess::read_native_user_page` defaults to a named
+unsupported result. Its x86 ptrace implementation reads fresh smaps and the
+stopped task's PKRU for every import, before any forced copy through proc mem.
+Native x86 reads can use a write-only VMA; PROT_NONE and protection-key access
+disable still fault. Foreign GUP success is not protection-key proof. This
+includes implicit execute-only keys and untrapped WRPKRU on key zero. Only the
+kernel's standard XSAVE layout is cached; tracer affinity never changes.
+The scanner skips memory counters and parses headers through the selected VMA,
+then its ProtectionKey and VmFlags. It keeps the next VMA for a hole so a
+possible grow-down expansion remains unproved. There is no mapping cache,
+text memo, syscall-observed fast gate or invalidation assumption. Accounting
+counter changes therefore cannot make access facts stale. The caller retains
+the stopped task and stable MM; the private-process profile and held vfork
+parent provide that custody. Other providers keep the full unsupported refusal.
+
+Special mappings, unproved copy failures, possible stack growth, and high or
+tagged address modes outside the supported range refuse by name. This is not
+a claim of total Linux fault equivalence. No new pkey syscall admission is
+added. The native allocated-key inverse case is tested directly in safeptrace;
+the CLI profile still refuses pkey_alloc. Native key-zero and execute-only
+controls run through the CLI. Openat's pre-existing pathname-import versus flag
+validation order is retained and is not a claim of Linux parity for every
+invalid-argument combination. An overlong stat pathname under an owned lease
+can still become a named metadata refusal instead of ENAMETOOLONG. The five
+original length reds, precise negatives and continuous clocks are unchanged.
 Component limits remain the existing lookup policy's decision. In the measured
 `/proc/<name>/../version` control, a 255-byte absent component receives native-
 equal ENOENT through the procfs-level policy. That policy declines a component

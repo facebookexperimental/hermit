@@ -159,7 +159,7 @@ pub(crate) fn lookup_base<T>(
     }
 }
 
-pub(crate) fn read_path<G, T>(guest: &G, address: usize) -> Result<Vec<u8>, Errno>
+pub(crate) fn read_path<G, T>(guest: &G, address: usize) -> Result<Vec<u8>, Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
@@ -419,7 +419,10 @@ where
     }
     let path = match read_path(guest, call.path_address) {
         Ok(path) => path,
-        Err(errno) => return Ok(Selection::Existing(Decision::Answer(errno.into_raw()))),
+        Err(Error::Errno(errno)) => {
+            return Ok(Selection::Existing(Decision::Answer(errno.into_raw())));
+        }
+        Err(error) => return Err(error),
     };
     if path.is_empty() && call.flags & libc::AT_EMPTY_PATH as u32 == 0 {
         return Ok(Selection::Existing(Decision::Answer(libc::ENOENT)));

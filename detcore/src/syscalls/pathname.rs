@@ -19,16 +19,18 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use reverie::Errno;
+use reverie::Error;
 use reverie::Guest;
 use reverie::syscalls::FromToRaw;
 use reverie::syscalls::MemoryAccess;
+use reverie::syscalls::NativeUserReadError;
 use reverie::syscalls::PathPtr;
 use reverie::syscalls::ReadAddr;
 
 use crate::Detcore;
 use crate::record_or_replay::RecordOrReplay;
 
-pub(crate) fn read<G, T>(guest: &G, path: PathPtr<'_>) -> Result<PathBuf, Errno>
+pub(crate) fn read<G, T>(guest: &G, path: PathPtr<'_>) -> Result<PathBuf, Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
@@ -44,11 +46,11 @@ pub(crate) fn read_memory<M: MemoryAccess>(
     memory: &M,
     path: PathPtr<'_>,
     bounded: bool,
-) -> Result<PathBuf, Errno> {
+) -> Result<PathBuf, Error> {
     if !bounded {
-        return path.read(memory);
+        return path.read(memory).map_err(Into::into);
     }
-    let bytes = read_guest_string(
+    let bytes = read_native_path(
         memory,
         Some(path).into_raw() as u64,
         libc::PATH_MAX as usize,
@@ -58,7 +60,7 @@ pub(crate) fn read_memory<M: MemoryAccess>(
     Ok(path)
 }
 
-pub(crate) fn read_bytes<G, T>(guest: &G, address: usize) -> Result<Vec<u8>, Errno>
+pub(crate) fn read_bytes<G, T>(guest: &G, address: usize) -> Result<Vec<u8>, Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
@@ -77,15 +79,45 @@ pub(crate) fn require_original_path_length(path: &Path) -> Result<(), Errno> {
     }
 }
 
-/// The NUL-terminated string at guest address `address`, as Linux's
-/// `strncpy_from_user` copies it with room for `limit` bytes: its bytes before
-/// the NUL, or `limit` bytes when no NUL ends it within them (even when the
-/// bytes after them cannot be read), and EFAULT only for a fault within
-/// them.
-///
-/// Each read stays within one page and uses the guest's own access rights
-/// (`read_exact_with_user_access`): an exact read that faults only when a
-/// needed byte does, as the kernel's copy faults.
+/// Import only after the provider proves native data-read permission. This
+/// retains the original spelling and PATH_MAX policy in Detcore; the memory
+/// provider knows nothing about paths. An uncertain observation fails the run
+/// by name, never becomes a guest errno. The caller retains its stopped task
+/// and stable MM (private compute process or held shared-MM vfork parent).
+fn read_native_path<M: MemoryAccess>(
+    memory: &M,
+    address: u64,
+    limit: usize,
+) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    while bytes.len() < limit {
+        let start = address
+            .checked_add(bytes.len() as u64)
+            .ok_or(Errno::EFAULT)?;
+        let count = (4096 - start as usize % 4096).min(limit - bytes.len());
+        let mut chunk = vec![0; count];
+        match memory.read_native_user_page(start as usize, &mut chunk) {
+            Ok(()) => {}
+            Err(NativeUserReadError::Fault) => return Err(Errno::EFAULT.into()),
+            Err(error) => {
+                return Err(
+                    anyhow::anyhow!("logical-pathname-user-access-unproven: {error}").into(),
+                );
+            }
+        }
+        if let Some(end) = chunk.iter().position(|byte| *byte == 0) {
+            bytes.extend_from_slice(&chunk[..end]);
+            return Ok(bytes);
+        }
+        bytes.extend(chunk);
+    }
+    Ok(bytes)
+}
+
+/// Legacy observer read for non-path strings. Its page/bound behavior avoids
+/// looking beyond the cap, but observer permissions are NOT Linux native-copy
+/// permissions (notably x86 write-only mappings and remote protection keys).
+/// The parallel pathname policy uses `read_native_path` instead.
 pub(crate) fn read_guest_string<M: MemoryAccess>(
     memory: &M,
     address: u64,
@@ -130,6 +162,7 @@ mod tests {
     struct Pages {
         bytes: Vec<u8>,
         user_readable: bool,
+        native_unproved: bool,
         user_reads: RefCell<Vec<(usize, usize)>>,
     }
 
@@ -138,16 +171,21 @@ mod tests {
             Self {
                 bytes,
                 user_readable: true,
+                native_unproved: false,
                 user_reads: RefCell::new(Vec::new()),
             }
         }
 
         fn at(&self, offset: usize, bounded: bool) -> Result<PathBuf, Errno> {
-            read_memory(
+            match read_memory(
                 self,
                 PathPtr::from_ptr((BASE + offset) as *const libc::c_char).unwrap(),
                 bounded,
-            )
+            ) {
+                Ok(path) => Ok(path),
+                Err(Error::Errno(errno)) => Err(errno),
+                Err(error) => panic!("fake-page access unexpectedly unproved: {error}"),
+            }
         }
 
         fn copy(&self, address: usize, output: &mut [u8]) -> Result<usize, Errno> {
@@ -160,6 +198,23 @@ mod tests {
     }
 
     impl MemoryAccess for Pages {
+        fn read_native_user_page(
+            &self,
+            address: usize,
+            output: &mut [u8],
+        ) -> Result<(), NativeUserReadError> {
+            self.user_reads.borrow_mut().push((address, output.len()));
+            if self.native_unproved {
+                return Err(NativeUserReadError::Unproven("test-observer-error"));
+            }
+            if !self.user_readable {
+                return Err(NativeUserReadError::Fault);
+            }
+            self.copy(address, output)
+                .map(|_| ())
+                .map_err(|_| NativeUserReadError::Fault)
+        }
+
         fn read_vectored(
             &self,
             input: &[IoSlice<'_>],
@@ -262,5 +317,25 @@ mod tests {
         let memory = Pages::new(vec![b'/'; 4096]);
         assert_eq!(memory.at(0, false), Err(Errno::EFAULT));
         assert_eq!(memory.at(0, true), Err(Errno::ENAMETOOLONG));
+    }
+    #[test]
+    fn observer_failure_is_a_named_refusal_not_a_guest_errno() {
+        let mut memory = Pages::new(vec![0; 4096]);
+        memory.native_unproved = true;
+        let error = read_memory(
+            &memory,
+            PathPtr::from_ptr(BASE as *const libc::c_char).unwrap(),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            !matches!(error, Error::Errno(_)),
+            "observer failure must not fabricate a guest errno"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("logical-pathname-user-access-unproven")
+        );
     }
 }

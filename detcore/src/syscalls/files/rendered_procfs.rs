@@ -2896,7 +2896,6 @@ impl<T: RecordOrReplay> Detcore<T> {
     pub(super) async fn rendered_procfs_at<G: Guest<Self>>(
         &self,
         guest: &mut G,
-        _original_path: &Path,
         path: &Path,
     ) -> Result<Option<RenderedTarget>, Error> {
         if !guest.config().parallel_owned_files() {
@@ -6291,7 +6290,7 @@ impl<T: RecordOrReplay> Detcore<T> {
                     return Ok(None);
                 }
                 let observed = self.procfs_spelling_at(guest, dirfd, &path).await?;
-                match self.rendered_procfs_at(guest, &path, &observed).await? {
+                match self.rendered_procfs_at(guest, &observed).await? {
                     // A link's own metadata is not its target's: `lstat` of
                     // `/proc/self/fd/N` describes the link, which the kernel has.
                     Some(target) if follow || !target.via_link => {
@@ -6332,12 +6331,11 @@ impl<T: RecordOrReplay> Detcore<T> {
     pub(crate) async fn readlink_rendered_procfs<G: Guest<Self>>(
         &self,
         guest: &mut G,
-        original_path: &Path,
         path: &Path,
         buffer: Option<AddrMut<'_, libc::c_char>>,
         buffer_len: usize,
     ) -> Result<Option<i64>, Error> {
-        let Some(target) = self.rendered_procfs_at(guest, original_path, path).await? else {
+        let Some(target) = self.rendered_procfs_at(guest, path).await? else {
             return Ok(None);
         };
         let size = crate::syscalls::namespace::readlink_size(buffer_len)?;
@@ -8248,7 +8246,7 @@ impl<T: RecordOrReplay> Detcore<T> {
             let files = self.rendered_files(guest);
             let lexical = if could_name_rendered(&text, files, renders_comm) {
                 let observed = self.procfs_spelling_at(guest, dirfd, &text).await?;
-                match self.rendered_procfs_at(guest, &text, &observed).await? {
+                match self.rendered_procfs_at(guest, &observed).await? {
                     // A call that does not follow a descriptor link acts on
                     // the link itself, which the kernel has.
                     Some(target) if target.via_link && flags & nofollow() != 0 => return Ok(None),
