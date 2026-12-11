@@ -365,6 +365,7 @@ static GROUP_EXIT_SIGNAL_WAIT_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_WAIT_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static PARKED_READ_SIGNAL_THEN_EXEC_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static ALARM_RECEIVER_REACH_GUEST: OnceLock<PathBuf> = OnceLock::new();
+#[cfg(target_arch = "x86_64")]
 static CHAOS_SPINNER_AND_NEW_THREAD_GUEST: OnceLock<PathBuf> = OnceLock::new();
 static REPLAY_DESYNC_SPINNER_GUEST: OnceLock<PathBuf> = OnceLock::new();
 #[cfg(target_arch = "x86_64")]
@@ -4151,6 +4152,11 @@ fn build_branch_free_race(name: &str, defines: &[&str]) -> PathBuf {
     guest
 }
 
+/// tests/c/chaos_spinner_and_new_thread.S, with no C library or loader: the
+/// chaos tests that run it pin sched seeds, and the schedule a seed gives
+/// depends on every instruction the guest retires, so the whole stream must be
+/// the file's own and the same from any toolchain.
+#[cfg(target_arch = "x86_64")]
 fn chaos_spinner_and_new_thread_guest() -> &'static Path {
     CHAOS_SPINNER_AND_NEW_THREAD_GUEST.get_or_init(|| {
         let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -4161,8 +4167,8 @@ fn chaos_spinner_and_new_thread_guest() -> &'static Path {
             .expect("failed to create the chaos-spinner-and-new-thread guest directory");
         let guest = build_root.join("chaos_spinner_and_new_thread");
         let output = Command::new("cc")
-            .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"])
-            .arg(repository.join("tests/c/chaos_spinner_and_new_thread.c"))
+            .args(["-nostdlib", "-static", "-Wall", "-Wextra", "-Werror"])
+            .arg(repository.join("tests/c/chaos_spinner_and_new_thread.S"))
             .arg("-o")
             .arg(&guest)
             .output()
@@ -30215,10 +30221,11 @@ fn recurring_alarms_leave_room_for_a_runnable_worker() {
     );
 }
 
-/// Runs tests/c/chaos_spinner_and_new_thread.c under `--chaos --sched-seed=7`
+/// Runs tests/c/chaos_spinner_and_new_thread.S under `--chaos --sched-seed=7`
 /// with 1 ms slices on `backend` (empty for ptrace), and returns how many
 /// virtual milliseconds the spinner kept the new thread waiting, after
 /// checking the run reached bitwise parity with INFO messages compared.
+#[cfg(target_arch = "x86_64")]
 fn chaos_spinner_wait_ms(backend: &[&str]) -> u64 {
     let _guard = hermit_run_guard();
     let guest = chaos_spinner_and_new_thread_guest()
@@ -30267,12 +30274,13 @@ fn chaos_spinner_wait_ms(backend: &[&str]) -> u64 {
 /// only at the end of its own slice, so a new thread that never runs never
 /// redraws. With seed 7 the worker draws 9820 of 10000 and the main thread
 /// busy-waits on getpid: before, the worker waited until the spinner drew a
-/// worse priority still, 90 ms of virtual time here with 1 ms slices (and,
+/// worse priority still, 91 ms of virtual time here with 1 ms slices (and,
 /// with the default 200 ms slices, minutes of wall time on 4 of 30 seeds on
 /// ptrace; https://github.com/rrnewton/hermit/issues/4374). A thread passed
 /// over at two slice ends now moves ahead of the spinner and keeps the lead
 /// for its own turns. So it waits two 1 ms slices plus its own turns (each
 /// committed turn advances the clock 0.5 ms): 4 ms here.
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn chaos_bounds_how_long_a_spinner_keeps_a_new_thread_waiting() {
     let waited = chaos_spinner_wait_ms(&[]);
@@ -30284,7 +30292,7 @@ fn chaos_bounds_how_long_a_spinner_keeps_a_new_thread_waiting() {
 /// (`chaos_passover_bound_for` in detcore's scheduler), so a race whose window
 /// opens only after one thread has run a few hundred microseconds without a
 /// new one stays reachable, while the bound still ends a new thread's wait
-/// behind a busy-wait. With sched seed 15 the spinner passes the new thread
+/// behind a busy-wait. With sched seed 69 the spinner passes the new thread
 /// over at 39 change points and moves behind it at the 40th, which the INFO
 /// log names (if a later change makes this seed stop reaching the bound,
 /// qualify another seed that does; never move the limits below to keep this
@@ -30292,7 +30300,7 @@ fn chaos_bounds_how_long_a_spinner_keeps_a_new_thread_waiting() {
 ///
 /// The limits asserted here are empirical for this seed, whose run is
 /// deterministic; they are not a proven bound. Under the rule of two change
-/// points it prints 4 and never reaches a 40th change point, so the test
+/// points it prints 3 and never reaches a 40th change point, so the test
 /// fails there. Under this rule its 40 passes alone cost at most
 /// 40 * (50 us + 250 ns + 0.5 ms) = 22.01 ms (each of main's slices ends at a
 /// getpid, 250 ns in `syscall_time::cost_ns`, and one 0.5 ms turn charge
@@ -30302,6 +30310,7 @@ fn chaos_bounds_how_long_a_spinner_keeps_a_new_thread_waiting() {
 /// INFO log, which a `--verify` run keeps for its comparison instead; a second
 /// run under `--verify-strict` must reach bitwise parity, having compared INFO
 /// messages on both sides, and print the same wait.
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn under_50_us_slices_the_chaos_floor_bounds_how_long_a_spinner_keeps_a_new_thread_waiting() {
     let _guard = hermit_run_guard();
@@ -30317,7 +30326,7 @@ fn under_50_us_slices_the_chaos_floor_bounds_how_long_a_spinner_keeps_a_new_thre
         "--base-env=minimal",
         "--epoch=2026-01-01T00:00:00Z",
         "--chaos",
-        "--sched-seed=15",
+        "--sched-seed=69",
         "--max-timeslice=50000",
     ];
     let waited_ms = |output: &Output| -> u64 {
@@ -30370,12 +30379,13 @@ fn under_50_us_slices_the_chaos_floor_bounds_how_long_a_spinner_keeps_a_new_thre
 /// A preemption replay reproduces the decisions the bound took under 50 us
 /// slices, where it counts 40 change points for a thread that has not yet run
 /// (`chaos_passover_bound_for` in detcore's scheduler): the record of sched
-/// seed 15, whose spinner moves behind the new thread at its 40th change
+/// seed 69, whose spinner moves behind the new thread at its 40th change
 /// point, holds the spinner at one below the new thread's priority, and its
 /// replay under sched seed 7 (whose own run prints another wait) prints the
 /// same wait and re-records the same priorities and preemption RCB counts. A
 /// preemption replay applies no bound of its own (it follows the recorded
 /// priorities), so only the record can have produced them.
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn a_chaos_schedule_bounded_at_40_change_points_replays_as_recorded() {
     let _guard = hermit_run_guard();
@@ -30396,7 +30406,7 @@ fn a_chaos_schedule_bounded_at_40_change_points_replays_as_recorded() {
     let mut record_args = vec!["--log=info"];
     record_args.extend(common);
     record_args.extend([
-        "--sched-seed=15",
+        "--sched-seed=69",
         "--record-preemptions-to",
         recorded.to_str().unwrap(),
         "--",
@@ -30530,6 +30540,7 @@ fn a_capped_chaos_recording_replays_its_schedule_with_the_recordings_clock() {
 /// seed, 8, whose own schedule differs (it prints another wait), so only the
 /// record can have produced it. (Each replayed change point is recorded one
 /// RCB, 250 ns, earlier, as on main; times are not compared.)
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn a_bounded_chaos_schedule_replays_as_recorded() {
     let _guard = hermit_run_guard();
@@ -30624,6 +30635,7 @@ fn a_bounded_chaos_schedule_replays_as_recorded() {
 /// whose own range run prints something else, prints what the recording
 /// printed and re-records the same preemption RCB counts, with or without the
 /// range on the replay.
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn a_chaos_timeslice_range_draws_slices_from_the_seed_and_replays() {
     let _guard = hermit_run_guard();
@@ -30692,7 +30704,7 @@ fn a_chaos_timeslice_range_draws_slices_from_the_seed_and_replays() {
         ["first", "second", "capped", "replayed", "plain"].map(&path);
     let (recorded, timeslice) = run(
         &[
-            "--seed=9",
+            "--seed=87",
             range,
             &format!("--record-preemptions-to={first}"),
         ],
@@ -30704,7 +30716,7 @@ fn a_chaos_timeslice_range_draws_slices_from_the_seed_and_replays() {
     );
     run(
         &[
-            "--seed=9",
+            "--seed=87",
             range,
             &format!("--record-preemptions-to={second}"),
         ],
@@ -30717,7 +30729,7 @@ fn a_chaos_timeslice_range_draws_slices_from_the_seed_and_replays() {
     );
     run(
         &[
-            "--seed=9",
+            "--seed=87",
             "--max-timeslice=2000000",
             &format!("--record-preemptions-to={capped}"),
         ],
@@ -30762,6 +30774,7 @@ fn a_chaos_timeslice_range_draws_slices_from_the_seed_and_replays() {
 /// preemption replay of the record runs under it with no timeslice option of
 /// its own and prints what the recording printed. Another seed draws another
 /// timeslice.
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn a_run_draw_picks_the_timeslice_and_a_replay_runs_under_it() {
     let _guard = hermit_run_guard();
@@ -30852,6 +30865,7 @@ fn a_run_draw_picks_the_timeslice_and_a_replay_runs_under_it() {
 /// PMU SUBJECT: without a usable PMU timer the draw is refused, so test.cli
 /// and test.cli_on_host skip it by exact name and
 /// privileged-test.pmu_cli_cases runs it.
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn a_draw_without_a_range_draws_from_the_recommended_range() {
     use detcore_model::config::RECOMMENDED_CHAOS_TIMESLICE_RANGE;
@@ -31496,7 +31510,8 @@ fn a_schedule_replay_ends_each_recorded_slice_once_at_seed_3() {
 }
 
 /// The same bound on KVM, where the spinner's getpid takes no scheduler turn
-/// either: 90 ms before, 4 ms now.
+/// either: 91 ms before, 4 ms now.
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn run_kvm_chaos_bounds_how_long_a_spinner_keeps_a_new_thread_waiting() {
     if kvm_unavailable("run_kvm_chaos_bounds_how_long_a_spinner_keeps_a_new_thread_waiting") {

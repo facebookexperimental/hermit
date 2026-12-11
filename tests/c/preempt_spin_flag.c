@@ -13,7 +13,7 @@
 // The setter waits (pure spin, no syscalls) for the started flag,
 // burns a fixed amount of arithmetic, then sets the done flag. The
 // main thread sets started and spins in pure userspace -- no
-// syscalls, exactly the gap chaos_spinner_and_new_thread.c leaves
+// syscalls, exactly the gap chaos_spinner_and_new_thread.S leaves
 // open by calling getpid in its loop -- until done is set.
 // Whichever thread the scheduler runs first after clone, it then
 // spins without yielding, so under a backend with no preemption
