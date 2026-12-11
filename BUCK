@@ -618,8 +618,11 @@ buck_export_file(
 # The manifest/lock snapshot the Tier 2 co-change contract gate runs
 # --check-tree on, in export shape: Hermit root manifest and lock,
 # every workspace member manifest (MEMBER_MANIFESTS, maintained with
-# backend_abstraction.bzl), the nested liteinst workspace, and the
-# Reverie manifests with the extract-harness lock. The checker
+# backend_abstraction.bzl), the nested liteinst workspace, the
+# Reverie manifests with the extract-harness lock, the pin record,
+# whose pinned Reverie manifests judge the pinned Reverie's packages in
+# the root and liteinst locks, and reverie.submodule.txt, the pin the
+# record must name. The checker
 # enumerates members from the root manifests and fails closed on
 # one this snapshot lacks, so a new member without a manifest export
 # fails the gate loudly instead of narrowing it.
@@ -628,10 +631,12 @@ buck_filegroup(
     srcs = {
         "Cargo.lock": "Cargo.lock",
         "Cargo.toml": "Cargo.toml",
+        "fb-only/reverie-pin-record.json": "//hermetic_infra/hermit/fb-only:reverie-pin-record.json",
         "liteinst-runtime-build/Cargo.lock": "liteinst-runtime-build/Cargo.lock",
         "liteinst-runtime-build/Cargo.toml": "liteinst-runtime-build/Cargo.toml",
         "liteinst-runtime-build/runtime/Cargo.toml": "liteinst-runtime-build/runtime/Cargo.toml",
         "reverie": "//hermetic_infra/reverie:cargo-manifests",
+        "reverie.submodule.txt": "reverie.submodule.txt",
     }
     | {member + "/Cargo.toml": manifest for member, manifest in MEMBER_MANIFESTS.items()},
     target_compatible_with = ["fbcode//opensource/macros:broken-in-oss"],
