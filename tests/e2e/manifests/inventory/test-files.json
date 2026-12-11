@@ -5605,6 +5605,12 @@
       "why": "tests/manifest-cli.rs is owned by test-corpus operators: This rust-script command lists, renders, and runs centrally declared manifest cells for interactive inspection. It is a method over the test corpus rather than a guest workload, and classifying it as a manifest test would recursively ask the CLI to execute itself under Hermit."
     },
     {
+      "disposition": "special-driver",
+      "path": "tests/parallel-ignored-child-clock.rs",
+      "runner": "Manual bounded ptrace prototype driver; tests/c/parallel_ignored_child_clock.c",
+      "why": "Runs the ignored-SIGCHLD regression at widths 1 and 2 with strict captures, cross-width comparison and perturbed-copy controls. It requires an external bounded harness and is not an automatically scheduled manifest cell."
+    },
+    {
       "disposition": "guest-fixture",
       "path": "tests/python/hashseed_order.py",
       "runner": "hermit-cli Python integration targets",
