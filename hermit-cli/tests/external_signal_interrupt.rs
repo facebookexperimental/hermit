@@ -3436,6 +3436,10 @@ fn a_streaming_guest_without_ready_starts_at_its_process() {
 }
 
 /// A link to /bin/true named `name` in `dir`, as a trial links its guest.
+/// `name` must be a program that a multicall /bin/true (coreutils, BusyBox)
+/// provides and that exits 0 without arguments: a multicall binary dispatches
+/// on the basename of argv[0], and under a name it does not know it exits at
+/// once as an unknown program. A standalone /bin/true ignores argv[0].
 fn true_link(dir: &Path, name: &str) -> PathBuf {
     let link = dir.join(name);
     std::os::unix::fs::symlink("/bin/true", &link).expect("failed to link /bin/true");
@@ -3451,24 +3455,34 @@ fn true_link(dir: &Path, name: &str) -> PathBuf {
 #[test]
 fn an_exec_record_from_the_cells_tree_is_the_sight_of_its_guest() {
     let dir = tempfile::tempdir().expect("failed to create a scratch directory");
-    let esi = true_link(dir.path(), "esi");
-    let name = exec_name(&esi);
-    assert_eq!(name, b"esi".to_vec());
+    // The guest program is the link's name, `echo`. It differs both from its
+    // target's name and from the program the negative control runs (`true`
+    // each), so a witness that named an exec by its target would fail.
+    let guest = true_link(dir.path(), "echo");
+    let name = exec_name(&guest);
+    assert_eq!(name, b"echo".to_vec());
     let mut witness =
         ExecWitness::open(WITNESS_DATA_PAGES).expect("the exec witness did not start");
+    // A multicall `echo` prints a newline: each run's stdout goes to a scratch
+    // file, not to the test's output.
+    let stdout_path = dir.path().join("stdout");
     let run = |command: &mut Command| {
-        let mut child = command.spawn().expect("failed to spawn");
+        let stdout = fs::File::create(&stdout_path).expect("failed to create a run's stdout");
+        let mut child = command
+            .stdout(Stdio::from(stdout))
+            .spawn()
+            .expect("failed to spawn");
         assert!(child.wait().expect("failed to wait").success());
         child.id()
     };
     // A root whose child executes the guest program, as Hermit's does.
     let root = run(Command::new("/bin/sh")
         .args(["-c", "\"$0\"; exit $?"])
-        .arg(&esi));
+        .arg(&guest));
     // A root that executes only another program.
     let other = run(&mut Command::new("/bin/true"));
     // The guest program, run outside both trees.
-    let outside = run(&mut Command::new(&esi));
+    let outside = run(&mut Command::new(&guest));
     let t0 = Instant::now();
     let mut seen = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::StreamingWithoutReady);
     read_tree(&mut seen, t0, 0.25, &[]);
