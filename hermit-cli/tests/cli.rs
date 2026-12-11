@@ -16996,6 +16996,8 @@ fn no_namespace_refuses_a_held_pid_base() {
 /// Under ptrace the admitted run is then refused with EXDEV by Reverie's
 /// aligned-proc ownership proofs; admission itself must not refuse it for
 /// the outer holder.
+/// Its runs name x86-64-v2 without CPUID virtualization, so no x86-64-v3
+/// host qualification can refuse them.
 #[test]
 fn chosen_window_admission_reads_hermits_own_namespace_under_a_misaligned_proc() {
     let probe = Command::new("unshare")
@@ -17017,6 +17019,13 @@ fn chosen_window_admission_reads_hermits_own_namespace_under_a_misaligned_proc()
             .args(["-U", "-r", "-p", "-f"])
             .arg(env!("CARGO_BIN_EXE_hermit"))
             .args(["run", "--no-namespace", "--base-env=minimal"])
+            // Not this test's subject: unnamed, auto presents x86-64-v3 to a
+            // guest that declares it (CentOS 10's glibc does), and qualifying
+            // the host for it can refuse the run for a host fact or a timing
+            // reason (interrupt-counter calibration). x86-64-v2 is the one
+            // profile admitted without CPUID virtualization (see
+            // assert_readonly_proc_run).
+            .args(["--no-virtualize-cpuid", "--cpu-profile=x86-64-v2"])
             .arg(base)
             .args(["--", "/bin/true"])
             .stdin(Stdio::null());
