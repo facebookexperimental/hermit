@@ -109,8 +109,10 @@ from a comparison does not establish equal guest-visible clock trajectories.
 
 ## Parallel extension: synchronize at causal interactions
 
-This section specifies the desired extension; it is not implemented by the
-current prototype. Each independently executing domain gets a local
+This section specifies the full interaction-only clock design. The restricted
+logical-progress prototype below implements independent local progress and an
+ordered-effect max floor; it does not yet implement all of these resource-local
+joins or concurrent effect commits. Each independently executing domain gets a local
 clock in the same epoch and progress units. Every domain advances continuously
 with its own RCBs, instructions, and modeled syscall work. Another domain's
 unrelated work, or a host scheduling delay, does not advance that clock.
@@ -152,16 +154,17 @@ events; physical worker count and host wakeups must not create extra charges.
 Aggregate CPU work remains useful accounting, but summing parallel work is no
 longer the definition of elapsed virtual time.
 
-### Prototype and measurement
+### Earlier precise-cohort prototype and measurement
 
-The experimental
+The initial experimental
 [`parallel_runtime`](../../detcore/src/scheduler/parallel_runtime.rs) controller
 uses closed compute cohorts: members stop before effects are admitted in
 logical identity order. Raw Ready/Arrived notifications precede ordinary clock
 publication. A first PMU stop is not an exact endpoint; alignment and existing
 local RCB accounting occur under the exclusive effect owner. This is an
-unvalidated execution prototype, not an implementation of the interaction-only
-clock topology described above. Cohort barriers are not a reason to freeze or
+earlier execution prototype, superseded for the measured private-process runs
+by the logical-progress policy below. It did not implement the full
+interaction-only clock topology described above. Cohort barriers are not a reason to freeze or
 round local progress between them.
 
 [`work_span`](../../detcore/src/scheduler/work_span.rs) measures committed guest
@@ -315,10 +318,12 @@ this proposed representation and runtime transition are developed.
 
 ### Logical progress with imprecise physical polls
 
-This is a **proposed, unimplemented policy within the existing parallel
-feature**. It separates physical polling from logical slice boundaries. It
-does not change the precise policy's timer target, overshoot refusal, or
-verification contract. The two policies need separate evidence.
+The restricted `logical-frontier` and `logical-owned-files` policies implement
+this separation of physical polls from logical slice boundaries within the
+existing parallel feature. The later implementation sections state their
+admission limits and evidence; this section also retains the obligations for
+extending them. The precise policy keeps its own timer target, overshoot
+refusal and verification contract, and requires separate evidence.
 
 A private process may execute beyond a logical checkpoint before a physical
 notification arrives. That is harmless only if no interaction could observe or
@@ -382,8 +387,8 @@ and `step2_process_blocked`.
 #### Continuous clocks and one charge per logical event
 
 In this policy, `DetTime` continues to carry each owner's complete progress.
-The proposed `GlobalTime` mode is an ordered-effect Lamport floor, instead of
-the current sum of all components. At a committed interaction it joins the
+The logical policy's `GlobalTime` mode is an ordered-effect Lamport floor,
+instead of the ordinary sequential mode's sum of all components. At a committed interaction it joins the
 owner's full local clock with that floor. Its reply advances that caller only;
 unrelated computing owners do not synchronize on physical check-ins. Initially
 the entire ordered effect chain is a conservative causal predecessor. Finer
@@ -1230,12 +1235,18 @@ counter changes therefore cannot make access facts stale. The caller retains
 the stopped task and stable MM; the private-process profile and held vfork
 parent provide that custody. Other providers keep the full unsupported refusal.
 
-Special mappings, unproved copy failures, possible stack growth, and high or
-tagged address modes outside the supported range refuse by name. This is not
+Pointers with bit 63 set fault, including `usize::MAX`, before range arithmetic:
+x86 Linux's user-copy address mask cannot admit that half even with LAM.
+Special mappings, unproved copy failures, possible stack growth, and other high
+or tagged address modes outside the supported range refuse by name. This is not
 a claim of total Linux fault equivalence. No new pkey syscall admission is
 added. The native allocated-key inverse case is tested directly in safeptrace;
-the CLI profile still refuses pkey_alloc. Native key-zero and execute-only
-controls run through the CLI. Openat's pre-existing pathname-import versus flag
+the CLI profile still refuses pkey_alloc. The key-zero stat control distinguishes
+a modeled success from native EFAULT; the earlier key-zero access control alone
+did not distinguish the importer. Execute-only controls also run through the
+CLI. The standalone test skips allocated-key modes by name without host OSPKE
+and derives execute-only permission from the native return. The no-OSPKE
+branch has not been exercised on a second host. Openat's pre-existing pathname-import versus flag
 validation order is retained and is not a claim of Linux parity for every
 invalid-argument combination. An overlong stat pathname under an owned lease
 can still become a named metadata refusal instead of ENAMETOOLONG. The five

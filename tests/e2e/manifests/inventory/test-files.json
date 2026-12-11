@@ -1718,6 +1718,168 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/parallel_coalesced_child_clocks.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Two child exits exercise coalesced ignored SIGCHLD; the parent reaps both, checks ECHILD, and emits the clock observations only after joining. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_creation_owned_write.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Combines vfork/exec lifecycle with two private fresh-file writers; the guest verifies the committed bytes, while an external switch-event observer measures compute overlap. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_exec_child_clocks.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "One forked child execs and another computes; pipe records expose clock continuity through exec and parent reaping. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_exec_fifo.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Attempts exec of a FIFO or an ELF with a FIFO interpreter; the native error and the named pre-open refusal detect a blocking executable probe. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_external_permissions.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Queries an ordinary input through pathname and inherited descriptor across permission modes and flags while a created-file lease remains unjoined. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_ignored_child_clock.c",
+      "runner": "tests/parallel-ignored-child-clock.rs and manual bounded ptrace controls",
+      "why": "An immediately exiting child signals a computing parent before its clock read and wait4; this exposes host-timed ignored-child notification ordering. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_input_object_bytes.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Reads, preads and privately maps an input containing abcdefgh while a private writer lease is retained, requiring every route to observe the same object bytes. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_missing_permission_fences.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Issues an ENOTDIR permission query beside an unjoined fresh-file lease; the surrounding capture supplies owned-alias and mount-boundary paths that must refuse before native grant. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_missing_permissions.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Exercises access, faccessat and faccessat2 on absent or non-directory paths across their valid permission modes and flag combinations. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_owned_access.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Covers logical-created-file permission answers and outside, closed-descriptor and alias refusals with creation credentials and access mode kept distinct. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_owned_bounded_writes.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Two children each create a distinct file, issue a zero-length write and two bounded 4096-byte writes, then join before parent content, EOF and clock checks. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_owned_file_writes.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Two children write distinct fresh files one byte at a time, and the parent checks full contents, EOF and clocks after joining. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_owned_fresh_create.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Covers valid O_CREAT|O_EXCL access modes and refusal cases including invalid modes, existing paths and unsupported creator read, pread or mmap. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_owned_metadata.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Observes stat-family metadata of a completed creator object or a disjoint ordinary input while preserving the retained file lease. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_owned_refusals.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Exercises native-valid observer and alias operations that the owned-file profile must refuse by their exact diagnostic names. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_pathname_accessibility.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Changes pathname VMA access and protection keys, then checks raw syscall returns; includes write-only, PROT_NONE, execute-only, key-zero stat and high-address controls. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_pathname_import.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Places bounded pathname buffers at readable and unmapped page boundaries and checks PATH_MAX import errors before path classification. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_permission_object.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Queries a supplied object with expected success, ENOENT or ENOTDIR while retaining a created-file lease; the runner installs the specific bind and namespace premise. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_private_tmpfs_access.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "A child retains a created-file lease while querying the containing private tmpfs root; direct-mount installation evidence is supplied by the runtime observer. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_procfs_path_bounds.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Exercises padded procfs pathname spellings through access or faccessat, with a supplied native errno and optional relative lookup setup. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_queued_vfork.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Two private creators each vfork and exec; the fixture requires child exec success and exposes whether the second creation waits for complete rejoin. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_rendered_procfs_routes.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Exercises modeled create, stat, statx and readlink routes on runner-supplied procfs replacements, comparing each result with the real bound object. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_retained_input_denied.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Opens a runner-supplied unreadable input beside a fresh-file lease, exposing synthetic placeholder success in place of native EACCES. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_retained_input_fences.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Attempts an input open while retaining a fresh-file lease; the supplied path selects alias, symlink, backing or completion refusals. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_retained_inputs.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Opens the same ordinary input with and without O_CLOEXEC, checking read, pread, private mmap, munmap and close beside an unjoined writer. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_sysinfo.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Checks every modeled sysinfo byte in two private writers and the ABI error cases; its native mode does not compare host uptime, load or memory. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
+      "path": "tests/c/parallel_vfork_cancel.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Leaves a parent suspended behind a computing vfork child until the external runner cancels, checking the named stall diagnostic and cleanup. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/parent_death_signal.c",
       "runner": "hermit-cli/tests/cli.rs",
       "why": "tests/c/parent_death_signal.c is owned by hermit-cli/tests/cli.rs: a parent-death signal armed with prctl(PR_SET_PDEATHSIG) must reach the child when its parent thread leaves (a creating thread whose process lives on, or a middle process whose orphan a subreaper adopts), ending a paused child by default or waking it into a handler, and PR_GET_PDEATHSIG must read it back with a forked child starting at none (https://github.com/rrnewton/hermit/issues/4440). It remains a fixture because the integration test checks each mode's stdout at L2."

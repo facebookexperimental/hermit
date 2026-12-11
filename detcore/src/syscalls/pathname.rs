@@ -114,10 +114,11 @@ fn read_native_path<M: MemoryAccess>(
     Ok(bytes)
 }
 
-/// Legacy observer read for non-path strings. Its page/bound behavior avoids
-/// looking beyond the cap, but observer permissions are NOT Linux native-copy
-/// permissions (notably x86 write-only mappings and remote protection keys).
-/// The parallel pathname policy uses `read_native_path` instead.
+/// Legacy bounded observer read, used for xattr names and the KVM other-process
+/// procfs getname check. Its page/bound behavior avoids looking beyond the cap,
+/// but observer permissions are NOT Linux native-copy permissions (notably x86
+/// write-only mappings and remote protection keys). The logical parallel path
+/// uses `read_native_path`; this legacy KVM caller is outside that profile.
 pub(crate) fn read_guest_string<M: MemoryAccess>(
     memory: &M,
     address: u64,
