@@ -18,11 +18,13 @@ use std::fs;
 use std::fs::File;
 use std::fs::FileTimes;
 use std::io::ErrorKind;
+use std::io::Read;
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs as unix_fs;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -844,7 +846,11 @@ fn loud_later_worker_cannot_deadlock_output_collection() {
 
 /// A guest that takes one POSIX lock and one OFD lock on files of its own,
 /// opens (and never locks) a file the host locks, and writes `/proc/locks`
-/// verbatim to stdout, several times.
+/// verbatim to stdout, several times. Given two FIFOs as a fourth and fifth
+/// argument, it asks halfway through, between two snapshots, for the host's
+/// turn to change its locks: one byte into the first FIFO, then a wait for
+/// the host's one byte from the second ([`serve_host_turns`]). The turn
+/// prints nothing.
 const HOST_LOCKS_GUEST_SOURCE: &str = r#"
 #define _GNU_SOURCE
 #include <errno.h>
@@ -888,8 +894,47 @@ static int print_snapshot(int index) {
   return fwrite(buffer, 1, used, stdout) == used ? 0 : 1;
 }
 
+/* Ask for the host's turn and wait for it, in the kernel: one byte into the
+ * host's request FIFO (which the host holds open for reading, so neither the
+ * open nor the write waits), then open the reply FIFO (which waits for the
+ * host's writer), read the one byte the host writes after its turn, and wait
+ * for the host to close its end, so that it holds no writer open when the
+ * next guest opens the FIFO. */
+static int wait_for_the_host(const char* request, const char* reply) {
+  int out = open(request, O_WRONLY);
+  if (out < 0) {
+    return 1;
+  }
+  char byte = 't';
+  ssize_t sent;
+  do {
+    sent = write(out, &byte, 1);
+  } while (sent < 0 && errno == EINTR);
+  close(out);
+  if (sent != 1) {
+    return 1;
+  }
+  int in = open(reply, O_RDONLY);
+  if (in < 0) {
+    return 1;
+  }
+  ssize_t count;
+  do {
+    count = read(in, &byte, 1);
+  } while (count < 0 && errno == EINTR);
+  if (count != 1) {
+    close(in);
+    return 1;
+  }
+  do {
+    count = read(in, &byte, 1);
+  } while (count < 0 && errno == EINTR);
+  close(in);
+  return count == 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
-  if (argc != 4) {
+  if (argc != 4 && argc != 6) {
     return 2;
   }
   int shared = open(argv[2], O_RDONLY);
@@ -905,6 +950,9 @@ int main(int argc, char** argv) {
   }
   int snapshots = atoi(argv[3]);
   for (int index = 0; index < snapshots; index++) {
+    if (argc == 6 && index == snapshots / 2 && wait_for_the_host(argv[4], argv[5]) != 0) {
+      return 1;
+    }
     if (print_snapshot(index) != 0) {
       return 1;
     }
@@ -976,6 +1024,65 @@ impl HostLocks {
         // SAFETY: `shared_flock` owns a valid descriptor.
         let result = unsafe { libc::flock(self.shared_flock.as_raw_fd(), operation) };
         assert_eq!(result, 0, "host flock: {}", std::io::Error::last_os_error());
+    }
+}
+
+/// How long the host-turn server may take to stop once it is released: a
+/// generous wall backstop that names a server stuck past its release instead
+/// of leaving the test to hang. Released, it stops at once.
+const HOST_TURN_SERVER_STOP_BOUND: Duration = Duration::from_secs(30);
+
+/// Serve the host's turns until `stop`. A guest asks for its turn, between
+/// two of its snapshots, with one byte into the request FIFO `requests`
+/// (which this test holds open for reading and writing), then opens the
+/// reply FIFO at `reply` and waits for one byte. For each request this waits
+/// for a guest to open the reply FIFO, takes and drops `host`'s locks, then
+/// writes the byte and counts the turn in `served`. So every count is a
+/// change of the host's locks between two snapshots of the guest that got
+/// the byte: that guest opened the reply FIFO only after its first half of
+/// snapshots, and prints its second half only after it reads the byte.
+///
+/// Every step waits for an event the kernel keeps (a byte in the request
+/// FIFO; a reader of the reply FIFO, which holds it open until this thread
+/// has written the byte and closed its end), never for a state that can come
+/// and go before this thread runs, so a server starved of CPU only delays a
+/// turn. The guest goes on only after that close, so the next guest never
+/// finds this thread's writer still open. To stop it, set `stop`, then write
+/// one byte into the request FIFO and open the reply FIFO for reading
+/// without waiting.
+fn serve_host_turns(
+    host: &HostLocks,
+    requests: &File,
+    reply: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+    served: &std::sync::atomic::AtomicU64,
+) {
+    loop {
+        let mut request = [0_u8; 1];
+        (&*requests)
+            .read_exact(&mut request)
+            .expect("read a request for a host turn");
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let mut turn = fs::OpenOptions::new()
+            .write(true)
+            .open(reply)
+            .expect("open the host-turn reply FIFO for writing");
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        host.set(true);
+        host.set(false);
+        match turn.write_all(b"\n") {
+            Ok(()) => {
+                served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            // The guest that opened the reply FIFO is gone, so no turn was
+            // served; its run fails on its own assertions.
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => {}
+            Err(error) => panic!("write the guest its turn: {error}"),
+        }
     }
 }
 
@@ -1142,8 +1249,19 @@ fn allowed_cpu_mask() -> Vec<u64> {
 /// 1. `run --strict` prints the same bytes with the host's locks held as
 ///    without them;
 /// 2. `run --strict --verify --verify-strict` reaches bitwise parity while a
-///    host thread takes and drops the locks about every millisecond;
+///    host thread takes and drops the locks about every millisecond, and
+///    while the host takes and drops them once more in each of its guest runs
+///    (run 1 and run 2 alike), between two snapshots, where the guest waits
+///    for the host's turn ([`serve_host_turns`]);
 /// 3. the guest's own OFD and POSIX rows are still there.
+///
+/// The turn proves that the host's locks change while each verified guest
+/// takes its snapshots: a counted turn shows that a guest waited for one, and
+/// both guests finishing (the verified run's success) shows that each got its
+/// byte, which the host writes only after its change. Nothing the host does
+/// can place a change inside the reads of one snapshot's capture: whether one
+/// lands there stays to chance, which the toggling host thread gives many
+/// tries.
 fn host_locks_stay_out_of_the_guests_proc_locks(backend: &str) {
     pin_to_the_last_allowed_cpu();
     let root = tempfile::Builder::new()
@@ -1177,8 +1295,8 @@ fn host_locks_stay_out_of_the_guests_proc_locks(backend: &str) {
         shared.as_os_str(),
         OsStr::new(HOST_LOCKS_SNAPSHOTS),
     ];
-    let run = |label: &str, verify_json: Option<&Path>| {
-        let output = run_guest_on(backend, &guest, &args, verify_json);
+    let run = |label: &str, args: &[&OsStr], verify_json: Option<&Path>| {
+        let output = run_guest_on(backend, &guest, args, verify_json);
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         if verify_json.is_none() {
             assert!(
@@ -1190,7 +1308,7 @@ fn host_locks_stay_out_of_the_guests_proc_locks(backend: &str) {
         (output, stdout)
     };
 
-    let (_, unlocked) = run("without host locks", None);
+    let (_, unlocked) = run("without host locks", &args, None);
     assert_only_guest_rows(&format!("{backend} without host locks"), &unlocked);
 
     let host = HostLocks::open(&shared, &unseen);
@@ -1199,17 +1317,18 @@ fn host_locks_stay_out_of_the_guests_proc_locks(backend: &str) {
         host_sees_ofd_lock(&shared) && host_sees_ofd_lock(&unseen),
         "the host's /proc/locks does not show the control's OFD locks"
     );
-    let (_, locked) = run("with host locks held", None);
+    let (_, locked) = run("with host locks held", &args, None);
     host.set(false);
     assert_eq!(
         locked, unlocked,
         "{backend}: host locks held outside the guest changed its /proc/locks"
     );
 
+    let host = std::sync::Arc::new(host);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let toggles = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let toggler = {
-        let (stop, toggles) = (stop.clone(), toggles.clone());
+        let (host, stop, toggles) = (host.clone(), stop.clone(), toggles.clone());
         thread::spawn(move || {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 host.set(true);
@@ -1220,13 +1339,92 @@ fn host_locks_stay_out_of_the_guests_proc_locks(backend: &str) {
             }
         })
     };
+    // The toggler runs only when the CPU scheduler lets it, on the one CPU it
+    // shares with Hermit and the guest (pin_to_the_last_allowed_cpu), so a
+    // count of its toggles shows neither that it ran during the verified run
+    // nor that it ran while a guest took its snapshots. The host's turns
+    // show that: each verified guest run waits for one.
+    let request_fifo = root.path().join("host-turn-requests");
+    let reply_fifo = root.path().join("host-turn-replies");
+    for fifo in [&request_fifo, &reply_fifo] {
+        let fifo_path = CString::new(fifo.as_os_str().as_bytes())
+            .expect("host-turn FIFO path must not contain NUL");
+        // SAFETY: `fifo_path` is a valid NUL-terminated path and mode has no
+        // additional preconditions.
+        assert_eq!(
+            unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) },
+            0,
+            "mkfifo {}: {}",
+            fifo.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    // Held open for reading and writing from here on, so that a guest's
+    // request never waits for a reader.
+    let requests = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&request_fifo)
+        .expect("open the host-turn request FIFO");
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // Disconnected once the server thread has ended, however it ended.
+    let (server_alive, server_ended) = std::sync::mpsc::channel::<()>();
+    let server = {
+        let (host, stop, served, reply_fifo) = (
+            host.clone(),
+            stop.clone(),
+            served.clone(),
+            reply_fifo.clone(),
+        );
+        let requests = requests
+            .try_clone()
+            .expect("duplicate the host-turn request FIFO");
+        thread::spawn(move || {
+            let _alive = server_alive;
+            serve_host_turns(&host, &requests, &reply_fifo, &stop, &served)
+        })
+    };
+    let turn_args = [
+        own.as_os_str(),
+        shared.as_os_str(),
+        OsStr::new(HOST_LOCKS_SNAPSHOTS),
+        request_fifo.as_os_str(),
+        reply_fifo.as_os_str(),
+    ];
     let report = root.path().join("verify.json");
-    let (verified, verified_stdout) = run("verify while host locks toggle", Some(&report));
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (verified, verified_stdout) =
+        run("verify while host locks toggle", &turn_args, Some(&report));
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Release the server wherever it waits: a request to read, and a reader
+    // of the reply FIFO that never reads.
+    (&requests)
+        .write_all(b"s")
+        .expect("write the host-turn server its release");
+    let release = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&reply_fifo)
+        .expect("open the host-turn reply FIFO to stop its server");
+    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+        server_ended.recv_timeout(HOST_TURN_SERVER_STOP_BOUND)
+    {
+        panic!(
+            "the host-turn server did not stop within {HOST_TURN_SERVER_STOP_BOUND:?} of its \
+             release"
+        );
+    }
+    server.join().expect("host turn server panicked");
+    drop(release);
     toggler.join().expect("host lock toggler panicked");
+    eprintln!(
+        "{backend}: {} toggles in the background, {} host turns served",
+        toggles.load(std::sync::atomic::Ordering::Relaxed),
+        served.load(std::sync::atomic::Ordering::SeqCst)
+    );
     assert!(
-        toggles.load(std::sync::atomic::Ordering::Relaxed) > 0,
-        "the host never toggled its locks during the verified run"
+        served.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "the host never toggled its locks during the verified run: no guest waited for its turn \
+         between its snapshots"
     );
     assert_bitwise_parity(
         &format!("{backend} with toggling host locks"),
