@@ -1281,8 +1281,8 @@ native. A later extension could derive ENOTDIR from a verified regular object.
 These proofs still assume stable external filesystem/namespace configuration;
 they are not snapshots against concurrent external mount mutations.
 
-Failure-only permission grants retain every physical parent through the namespace
-root, including every nested mount boundary. A relative lookup ascends from its
+Failure-only and ordinary-directory permission grants retain every physical parent
+through the namespace root, including every nested mount boundary. A relative lookup ascends from its
 retained descriptor, not a lexical stopping point. Root is recognized only when
 `..` has both the same inode and the same unique mount ID. The chain is validated
 before and after the original Linux query. Autofs is allowed only as a retained
@@ -1297,12 +1297,13 @@ tmpfs despite their identical magic; an unknown type refuses. Ext2/3/4, XFS,
 btrfs, tmpfs, squashfs and erofs are ordinary. Authenticated autofs is allowed
 only as an ancestor, with explicit unit controls for both roles. The selected-
 autofs refusal has no runtime control; ordinary successful missing-path runs
-exercise the autofs-ancestor direction. This type-name allowlist governs only
-missing-path permission proofs. Input probes and existing-object grants still
-use their older magic-only check; no broader allowlist claim is made.
+exercise the autofs-ancestor direction. This type-name allowlist governs missing-path and ordinary-directory permission
+proofs. Input probes and existing regular-object grants still use their older
+magic-only check; no broader allowlist claim is made.
 An overlayfs
-container root is not admitted and therefore refuses every missing-path grant:
-this is a host-topology reach loss, not a claim of overlay-root compatibility.
+container root is not admitted and therefore refuses every missing-path or
+ordinary-directory grant: this is a host-topology reach loss, not a claim of
+overlay-root compatibility.
 The proof never trusts an operator-replaceable mountinfo pathname. Unsupported interfaces,
 missing result masks or mismatched identities refuse by name. This experimental
 permission proof therefore requires Linux's `STATX_MNT_ID_UNIQUE` and `statmount`
@@ -1315,3 +1316,70 @@ Their failure cases use real CLI binds, including same-type directory binds;
 a directory cannot be bound over the regular `/proc/version` file. New tests
 and source do not claim simultaneous kernel writes, concurrent readers,
 compiler completion or a speedup.
+
+## Ordinary-directory permission observations
+
+The logical-owned-files prototype can execute `access`, raw `faccessat`, and
+`faccessat2` on an authenticated ordinary directory while output leases remain.
+This grants only the original Linux permission query. It does not grant a
+read-only directory open, metadata, listing, contents, or a new file effect.
+`parallel_permission::prepare_inner` selects this authority from the pinned
+object's actual `S_IFDIR` type, not the pathname. The existing regular-file and
+missing-path authorities retain their separate contracts.
+
+A directory grant uses the live owner/incarnation, uninterrupted ordered custody,
+retained lookup base and descriptor identity where applicable, and the existing
+unjoined-lease disjointness check. It additionally retains the complete physical
+ancestry and unique mount identities described above. Before and after the real
+syscall, it checks each retained directory and its lookup again, including inode,
+mode, uid, gid and ctime. The selected object's metadata is also revalidated.
+The original task executes the original syscall with its original credentials;
+only its actual success or errno is published after validation. An observer or
+validation failure remains a named refusal, never a guessed Linux errno.
+The native oracle matters because Linux v7.1
+[`generic_permission`, fs/namei.c:516](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/namei.c?h=v7.1#n516)
+includes ACL and directory capability checks, while
+[`inode_permission`, fs/namei.c:623](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/namei.c?h=v7.1#n623)
+also checks filesystem and security policy. The proof does not replace them with
+mode-bit arithmetic. The extra parent pin can itself need search permission
+([`may_lookup`, fs/namei.c:1951](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/namei.c?h=v7.1#n1951));
+this explains the separately reported no-search refusal limit.
+
+The stronger ancestor metadata rule is specific to directory permission grants.
+Missing-path proofs still check ancestor identity without treating unrelated
+content changes as a permission dependency. The external-filesystem stability
+premise remains: before/after checks are not an atomic snapshot against an
+external actor changing and restoring state between observations. No clock,
+round, signal, creation-window or RPC layout changes are part of this extension.
+
+The C control `tests/c/parallel_external_permissions.c ROOT QUERY d` queries a
+directory after creating and writing a fresh output. It covers all three calls,
+all eight modes and all eight valid faccessat2 flag sets, absolute and cwd-relative
+names, and dot/repeated/trailing separator spellings. Mode `w` checks native
+EACCES for write queries on a searchable directory that the guest cannot write;
+mode `x` preserves the separate no-search case. The seven new unit controls bind
+the ancestor predicate, including real chmod and replacement observations. These
+are predicate-level controls, not an end-to-end mutation race.
+
+The measured limits are explicit:
+
+- A no-search directory can fail the retained `..` lookup before the native
+  permission query. It refuses by name even when native access could answer;
+  the no-search native-parity control remains failed.
+- A changed ancestor ctime refuses. One run through `/home` refused; a later
+  host sample observed the autofs ancestor's ctime changing. Attribution of that
+  run to autofs is an inference because its before/after fields were not logged.
+- Tracked directory-fd and empty-path directory runtime coverage is unproven.
+  The existing read-only open probe requires a regular file even before a lease;
+  the launcher closes inherited descriptors above 2. No new inheritance route or
+  open admission was added. `O_RDONLY|O_DIRECTORY` needs a separate increment.
+- The existing overlay/unknown-backing, symlink, magic-link, rendered-entry,
+  selected-autofs and unsupported-interface refusals remain. Selected-autofs
+  refusal still has unit coverage only.
+
+The directory permission control repeats across widths 1 and 2, with complete
+canonical INFO and equal final virtual time. This is evidence for ordered
+permission observations, not simultaneous writes or compiler completion. The
+GCC diagnostic passes its directory access query and next refuses directory
+`newfstatat` at `/usr/lib/gcc/x86_64-redhat-linux/11/include`; directory metadata
+remains outside the regular-object metadata grant.

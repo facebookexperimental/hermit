@@ -3,7 +3,7 @@
  * Licensed under the BSD-style license in the root LICENSE file.
  */
 
-//! Ordered native permission observations on disjoint regular objects.
+//! Ordered native permission observations on disjoint regular files and directories.
 //! The original task executes the original Linux syscall. Its credentials are
 //! retained by the uninterrupted exclusive callback, not reconstructed from uid:
 //! only credential-neutral pin/stat/scratch operations occur here, no guest code,
@@ -96,6 +96,7 @@ pub(crate) struct Grant {
 /// Missing paths carry only a failure contract, never authority for a file.
 enum Kind {
     Object,
+    Directory,
     Missing { prefix: Vec<u8>, expected: Errno },
 }
 
@@ -441,6 +442,21 @@ where
     failure.map_or(Ok(()), |e| Err(error(format!("ancestor-cleanup-{e}"))))
 }
 
+// Directory permission grants additionally pin the metadata Linux uses for
+// traversal. Missing-path grants retain their existing identity-only contract.
+fn directory_ancestor_stable(before: DetStat, after: DetStat) -> bool {
+    same_directory(before, after) && stable(before, after)
+}
+
+impl Kind {
+    fn ancestor_matches(&self, before: DetStat, after: DetStat) -> bool {
+        match self {
+            Self::Directory => directory_ancestor_stable(before, after),
+            Self::Object | Self::Missing { .. } => same_directory(before, after),
+        }
+    }
+}
+
 fn stable(before: DetStat, after: DetStat) -> bool {
     before.raw_inode() == after.raw_inode()
         && before.mode == after.mode
@@ -485,7 +501,7 @@ impl Grant {
             return Err(error("retained-object-or-permissions-changed"));
         }
         let lookup_path = match &self.kind {
-            Kind::Object => &self.query.path,
+            Kind::Object | Kind::Directory => &self.query.path,
             Kind::Missing { prefix, .. } => prefix,
         };
         if let Some(expected) = self.mount_id {
@@ -511,7 +527,7 @@ impl Grant {
         }
         for ancestor in &self.ancestors {
             let retained = DetStat::from(tool.inject_fstat(guest, ancestor.pin).await?);
-            if !same_directory(ancestor.before, retained)
+            if !self.kind.ancestor_matches(ancestor.before, retained)
                 || mount_id(guest, ancestor.pin).await? != ancestor.mount_id
             {
                 return Err(error("retained-ancestor-changed"));
@@ -520,7 +536,7 @@ impl Grant {
             let checked = async {
                 let observed = DetStat::from(tool.inject_fstat(guest, lookup).await?);
                 check_mount_backing(guest, lookup, ancestor.mount_id, true).await?;
-                if !same_directory(ancestor.before, observed)
+                if !self.kind.ancestor_matches(ancestor.before, observed)
                     || mount_id(guest, lookup).await? != ancestor.mount_id
                 {
                     return Err(error("lookup-ancestor-changed"));
@@ -533,7 +549,7 @@ impl Grant {
             checked?;
         }
         match &self.kind {
-            Kind::Object => {
+            Kind::Object | Kind::Directory => {
                 crate::tool_global::owned_file_permission(guest, self.query.clone()).await
             }
             Kind::Missing { expected, .. } => {
@@ -690,8 +706,15 @@ where
     let mut ancestors = Vec::new();
     let prepared = async {
         let before = DetStat::from(tool.inject_fstat(guest, fd).await?);
+        // Only the pinned object's actual type selects directory authority.
+        // Metadata and input opens retain their independent regular-only rule.
+        let kind = match kind {
+            Kind::Object if before.mode & libc::S_IFMT == libc::S_IFDIR => Kind::Directory,
+            other => other,
+        };
         let inode = match &kind {
             Kind::Object => require_regular(before).map_err(error)?,
+            Kind::Directory => before.raw_inode(),
             Kind::Missing { .. } => {
                 if !matches!(before.mode & libc::S_IFMT, libc::S_IFDIR | libc::S_IFREG) {
                     return Err(error("missing-prefix-type-unproven"));
@@ -716,18 +739,25 @@ where
         };
         current(guest, &query)?;
         match &kind {
-            Kind::Object => crate::tool_global::owned_file_permission(guest, query.clone()).await?,
+            Kind::Object | Kind::Directory => {
+                crate::tool_global::owned_file_permission(guest, query.clone()).await?
+            }
             Kind::Missing { .. } => {
                 crate::tool_global::owned_file_permission_failure(guest, query.clone()).await?
             }
         }
-        let selected_mount = if let Kind::Missing { prefix, .. } = &kind {
+        let ancestry_path = match &kind {
+            Kind::Directory => Some(path.as_slice()),
+            Kind::Missing { prefix, .. } => Some(prefix.as_slice()),
+            Kind::Object => None,
+        };
+        let selected_mount = if let Some(ancestry_path) = ancestry_path {
             let selected = mount_id(guest, fd).await?;
             pin_ancestors(
                 tool,
                 guest,
                 shape,
-                prefix,
+                ancestry_path,
                 (fd, before, selected),
                 &mut ancestors,
             )
@@ -1204,6 +1234,113 @@ mod tests {
         assert!(
             !stable(stat(&retained), stat(&replacement)),
             "a real replacement must refuse"
+        );
+    }
+
+    fn directory_stat_fixture() -> (tempfile::TempDir, std::fs::File, DetStat) {
+        let dir = tempfile::tempdir().unwrap();
+        let held = std::fs::File::open(dir.path()).unwrap();
+        let before = stat(&held);
+        (dir, held, before)
+    }
+
+    #[test]
+    fn directory_permission_ancestor_mode_must_match() {
+        let (_dir, _held, before) = directory_stat_fixture();
+        let mut after = before;
+        after.mode ^= 0o100;
+        assert!(
+            !directory_ancestor_stable(before, after),
+            "directory ancestor mode changes must invalidate the permission proof"
+        );
+    }
+
+    #[test]
+    fn directory_permission_ancestor_uid_must_match() {
+        let (_dir, _held, before) = directory_stat_fixture();
+        let mut after = before;
+        after.uid ^= 1;
+        assert!(
+            !directory_ancestor_stable(before, after),
+            "directory ancestor uid changes must invalidate the permission proof"
+        );
+    }
+
+    #[test]
+    fn directory_permission_ancestor_gid_must_match() {
+        let (_dir, _held, before) = directory_stat_fixture();
+        let mut after = before;
+        after.gid ^= 1;
+        assert!(
+            !directory_ancestor_stable(before, after),
+            "directory ancestor gid changes must invalidate the permission proof"
+        );
+    }
+
+    #[test]
+    fn directory_permission_ancestor_ctime_must_match() {
+        let (_dir, _held, before) = directory_stat_fixture();
+        let mut after = before;
+        after.ctime.tv_nsec ^= 1;
+        assert!(
+            !directory_ancestor_stable(before, after),
+            "directory ancestor ctime changes must invalidate the permission proof"
+        );
+    }
+
+    #[test]
+    fn directory_permission_real_ancestor_chmod_is_rejected() {
+        let (dir, ancestor, _) = directory_stat_fixture();
+        let selected = dir.path().join("selected");
+        std::fs::create_dir(&selected).unwrap();
+        let before = stat(&ancestor);
+        let selected = std::fs::File::open(selected).unwrap();
+        let selected_before = stat(&selected);
+        assert!(directory_ancestor_stable(before, before));
+        assert_eq!(unsafe { libc::fchmod(ancestor.as_raw_fd(), 0o500) }, 0);
+        assert!(
+            stable(selected_before, stat(&selected)),
+            "selected object unchanged"
+        );
+        assert!(
+            !directory_ancestor_stable(before, stat(&ancestor)),
+            "real ancestor chmod must invalidate the directory permission proof"
+        );
+    }
+
+    #[test]
+    fn directory_permission_real_replacement_and_unchanged_control() {
+        let (dir, _ancestor, _) = directory_stat_fixture();
+        let path = dir.path().join("selected");
+        std::fs::create_dir(&path).unwrap();
+        let held = std::fs::File::open(&path).unwrap();
+        let before = stat(&held);
+        assert!(directory_ancestor_stable(before, stat(&held)));
+        std::fs::rename(&path, dir.path().join("retained")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let replacement = std::fs::File::open(&path).unwrap();
+        assert!(
+            !directory_ancestor_stable(before, stat(&replacement)),
+            "real directory replacement cannot reuse the permission proof"
+        );
+    }
+
+    #[test]
+    fn directory_permission_keeps_missing_prefix_contract_separate() {
+        let (_dir, _held, before) = directory_stat_fixture();
+        let mut after = before;
+        after.mode ^= 0o100;
+        let missing = Kind::Missing {
+            prefix: b"/prefix".to_vec(),
+            expected: Errno::ENOENT,
+        };
+        assert!(
+            missing.ancestor_matches(before, after),
+            "old missing-path contract unchanged"
+        );
+        assert!(
+            !Kind::Directory.ancestor_matches(before, after),
+            "directory variant checks permission metadata"
         );
     }
 }

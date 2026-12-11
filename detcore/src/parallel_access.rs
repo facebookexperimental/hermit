@@ -389,10 +389,10 @@ where
 enum Selection {
     Existing(Decision),
     /// Classification only. The handler still needs the retained object grant.
-    RegularProof,
+    PermissionProof,
 }
 
-fn regular_candidate(decision: &Decision) -> bool {
+fn permission_candidate(decision: &Decision) -> bool {
     matches!(decision, Decision::Refuse(reason)
         if reason == "outside-logical-set" || reason == "descriptor-unproven")
 }
@@ -452,8 +452,8 @@ where
             crate::parallel_directory::validate(guest, &path).await,
         )?,
     );
-    if regular_candidate(&selected) {
-        return Ok(Selection::RegularProof);
+    if permission_candidate(&selected) {
+        return Ok(Selection::PermissionProof);
     }
     let Decision::Refuse(reason) = selected else {
         return Ok(Selection::Existing(selected));
@@ -519,7 +519,7 @@ where
     T: RecordOrReplay,
 {
     match decision(guest, syscall).await? {
-        Selection::RegularProof => Ok(Answer::GrantedNative(
+        Selection::PermissionProof => Ok(Answer::GrantedNative(
             crate::parallel_permission::prepare(tool, guest, *syscall).await?,
         )),
         Selection::Existing(decision) => match answer_selected(syscall.number(), decision)? {
@@ -597,7 +597,7 @@ mod tests {
     fn regular_permission_candidate_never_grants_plain_passthrough() {
         for reason in ["outside-logical-set", "descriptor-unproven"] {
             let candidate = Decision::Refuse(reason.into());
-            assert!(regular_candidate(&candidate));
+            assert!(permission_candidate(&candidate));
             assert!(
                 answer_selected(Sysno::access, candidate).is_err(),
                 "classification alone cannot grant native execution"
@@ -611,7 +611,7 @@ mod tests {
             Decision::Refuse("unrecognized-proof-failure".into()),
         ] {
             assert!(
-                !regular_candidate(&decision),
+                !permission_candidate(&decision),
                 "only the two unproved-object outcomes are candidates"
             );
         }
