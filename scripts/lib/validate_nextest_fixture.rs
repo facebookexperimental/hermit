@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 //! Authentic producer/runner/ledger coverage. The fixture's evidence (bounds,
 //! per-case logs, results and ledger rows) remains in the script harness's
 //! retained directory, outside product inventory. Its Cargo build does not:

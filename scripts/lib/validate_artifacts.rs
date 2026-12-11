@@ -1,5 +1,11 @@
-// Copyright (c) Meta Platforms, Inc. and affiliates.
-//
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 // Immutable validation artifact publication, extracted from Hermit
 // 9a0b6b782c955feb542102ba01aee88c2ebad240,
 // https://github.com/rrnewton/hermit/pull/2969.
