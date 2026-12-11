@@ -1340,12 +1340,15 @@ the superblock's `SB_RDONLY` and the separate mount `MOUNT_ATTR_RDONLY`.
 Both states are compared on every held-object and lookup recheck. Unsupported
 interfaces, missing masks or mismatched mount identity refuse by name.
 
-On a writable superblock both inode-attribute mask bits must be reported;
-otherwise the proof refuses as
-`logical-directory-permission-immutable-append-unreported`. A proved read-only
-superblock makes those bits immaterial: Linux v7.1 `fs/namei.c:599-608,628-637`
-returns EROFS for MAY_WRITE before IMMUTABLE, and neither bit affects
-read/search. This preserves the proof rule for erofs and squashfs, which use
+When both inode-attribute mask bits are reported, the proof retains and
+compares them even on a read-only superblock. This preserves detection of an
+external read-only -> writable -> attribute change -> read-only cycle between
+observations. Only an incomplete mask can use the proved-read-only-superblock
+waiver. On a writable superblock an incomplete mask refuses as
+`logical-directory-permission-immutable-append-unreported`. Linux v7.1
+`fs/namei.c:599-608,628-637` returns EROFS for MAY_WRITE before IMMUTABLE on a
+read-only superblock, and neither bit affects read/search. This preserves the
+proof rule for erofs and squashfs, which use
 read-only superblocks but omit one or both bits. A read-only bind on a writable
 superblock cannot borrow that exception. Real private-tmpfs remount tests
 exercise the production reader with controlled missing masks; actual erofs
@@ -1366,6 +1369,12 @@ The external-filesystem stability premise remains. Before/after observations
 are not an atomic snapshot against an external actor changing and restoring
 state between observations. Guest mapping, namespace and mutation operations
 outside this profile remain refused.
+
+Regular-file permission queries (`Kind::Object`) still compare only `stable()`
+(raw inode, mode, uid, gid and ctime) plus the mount ID. They do not use the
+directory permission snapshot. Read-only or noexec remounts can therefore
+change W_OK or X_OK without being detected by those comparisons. The stable
+external-filesystem and namespace premise above remains required for them.
 
 ### Metadata and read-only directory descriptors
 
@@ -1447,10 +1456,13 @@ close, native/model fields, and content/enumeration/alias refusal controls.
 The saved C binary and its source snapshot are bound separately in each receipt.
 
 - The no-search-directory native-parity failure remains FAILED.
-- Read-only superblock and mount changes now produce a named changed-field
-  refusal even when the mount ID is unchanged. External change-and-restore
-  still evades a net-state comparison; removing ctime loses its extra detection
-  margin. A btrfs read-only subvolume is a separate, unobserved state: its owner
+- For directory proofs, read-only superblock and mount changes produce a
+  named changed-field refusal even when the mount ID is unchanged. Complete
+  inode-attribute masks remain compared on read-only superblocks, retaining
+  detection when an external remount-and-restore cycle leaves changed flags.
+  Other external change-and-restore can still evade the net-state comparison;
+  removing ctime loses its extra detection margin. A btrfs read-only subvolume
+  is a separate, unobserved state: its owner
   can flip the root flag without changing the compared inode or mount fields
   (fs/btrfs/ioctl.c:1282-1324, fs/btrfs/inode.c:9381-9394, Linux v7.1).
   Stable external subvolume state, idmaps, credentials, encryption/key and

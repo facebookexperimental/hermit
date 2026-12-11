@@ -67,11 +67,13 @@ fn inode_attributes(stat: &libc::statx, mount: MountState) -> Result<u64, Error>
     // affects read/search permission. This is not a mount-only exemption:
     // a read-only bind of a writable superblock still requires both bits.
     // erofs and squashfs use SB_RDONLY and may omit these attribute masks.
-    if mount.superblock_readonly {
-        return Ok(0);
-    }
+    // Keep reported bits even on SB_RDONLY: an external RO -> RW -> flag
+    // change -> RO cycle between observations must retain R18's detection.
     const REQUIRED: u64 = 0x10 | 0x20; // STATX_ATTR_IMMUTABLE | STATX_ATTR_APPEND
     if stat.stx_attributes_mask & REQUIRED != REQUIRED {
+        if mount.superblock_readonly {
+            return Ok(0);
+        }
         return Err(error("immutable-append-unreported"));
     }
     Ok(stat.stx_attributes & stat.stx_attributes_mask & REQUIRED)
@@ -522,5 +524,22 @@ mod tests {
                 .as_deref(),
             Some("append")
         );
+    }
+    #[test]
+    fn readonly_full_mask_keeps_reported_inode_attributes() {
+        let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+        stat.stx_attributes_mask = 0x30;
+        let mount = MountState {
+            superblock_readonly: true,
+            mount_readonly: true,
+        };
+        for bits in [0, 0x10, 0x20, 0x30] {
+            stat.stx_attributes = bits;
+            assert_eq!(
+                inode_attributes(&stat, mount).unwrap(),
+                bits,
+                "READONLY-COMPLETE-MASK-MUST-KEEP-REPORTED-FLAGS"
+            );
+        }
     }
 }

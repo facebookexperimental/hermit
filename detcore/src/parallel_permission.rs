@@ -2187,6 +2187,54 @@ mod directory_attribute_callsite_tests {
             };
             let tool = <Detcore as Tool>::new(guest.pid(), guest.config());
             let mount = mount_id(&mut guest, pin.as_raw_fd()).await.unwrap();
+            if mode == 4 {
+                remount();
+                let before_stat = DetStat::from(
+                    tool.inject_fstat(&mut guest, pin.as_raw_fd())
+                        .await
+                        .unwrap(),
+                );
+                guest.armed = true;
+                guest.attribute_reads = 0;
+                guest.change_on = 2;
+                let before = permissions::read(&mut guest, pin.as_raw_fd())
+                    .await
+                    .unwrap();
+                // Exercise a real RO -> RW -> RO cycle. Changing IMMUTABLE
+                // needs CAP_LINUX_IMMUTABLE, unavailable in this namespace:
+                // NativeObserver changes that reported bit at the second read.
+                assert_eq!(
+                    unsafe {
+                        libc::mount(
+                            std::ptr::null(),
+                            target.as_ptr(),
+                            std::ptr::null(),
+                            libc::MS_REMOUNT,
+                            std::ptr::null(),
+                        )
+                    },
+                    0,
+                    "private writable remount setup"
+                );
+                remount();
+                let after_stat = DetStat::from(
+                    tool.inject_fstat(&mut guest, pin.as_raw_fd())
+                        .await
+                        .unwrap(),
+                );
+                let after = permissions::read(&mut guest, pin.as_raw_fd())
+                    .await
+                    .unwrap();
+                let failure = permissions::check(before_stat, after_stat, &before, &after)
+                    .err()
+                    .map(|e| e.to_string());
+                assert_eq!(
+                    failure.as_deref(),
+                    Some("logical-directory-permission-changed-field=immutable"),
+                    "DIRECTORY-READONLY-FULL-MASK-CHANGE"
+                );
+                return;
+            }
             if mode < 2 {
                 remount();
                 let receipt = mount_receipt(mount, 0x03).unwrap();
@@ -2276,6 +2324,13 @@ mod directory_attribute_callsite_tests {
         readonly_mount_reader_case(
             3,
             "parallel_permission::directory_attribute_callsite_tests::directory_readonly_bind_remount",
+        );
+    }
+    #[test]
+    fn directory_readonly_full_mask_preserves_attribute_change() {
+        readonly_mount_reader_case(
+            4,
+            "parallel_permission::directory_attribute_callsite_tests::directory_readonly_full_mask_preserves_attribute_change",
         );
     }
 }
