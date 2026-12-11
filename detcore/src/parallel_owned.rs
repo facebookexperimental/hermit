@@ -46,6 +46,23 @@ pub struct MetadataQuery {
     pub(crate) inode: RawInode,
 }
 
+/// A captured lookup error is only a contract for the original native result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(missing_docs)]
+pub enum MetadataLookupFailure {
+    Missing,
+    NotDirectory,
+}
+
+/// No descriptor or success authority is conveyed by this request.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(missing_docs)]
+pub struct MetadataFailureQuery {
+    pub(crate) lookup: MetadataQuery,
+    pub(crate) prefix: Vec<u8>,
+    pub(crate) expected: MetadataLookupFailure,
+}
+
 /// Internal RPCs; no caller-provided boolean discharges ownership or custody.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(missing_docs)]
@@ -60,6 +77,12 @@ pub enum Request {
     Status(Option<OpenFileId>),
     Access(crate::parallel_access::Query),
     Metadata(MetadataQuery),
+    /// Require native completion plus Ready before any missing-lookup capture.
+    MetadataCapture {
+        owner: LeaseOwner,
+    },
+    /// Only the exact captured ENOENT/ENOTDIR may return from the original call.
+    MetadataFailure(MetadataFailureQuery),
     /// Distinct authority: an original permission query on a disjoint regular object.
     Permission(MetadataQuery),
     /// Failure-only permission query, pinned at an ordinary disjoint lookup prefix.

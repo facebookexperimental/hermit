@@ -145,10 +145,50 @@ pub(crate) fn parent_prefix(path: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PinPurpose {
+    Permission,
+    MetadataFailure,
+}
+
+impl PinPurpose {
+    async fn pin<G, T>(
+        self,
+        guest: &mut G,
+        shape: Shape,
+        path: &[u8],
+        stage: &'static str,
+    ) -> Result<i32, Error>
+    where
+        G: Guest<Detcore<T>>,
+        T: RecordOrReplay,
+    {
+        match self {
+            Self::Permission => pin(guest, shape, path).await,
+            Self::MetadataFailure => pin_attempt(guest, shape, path)
+                .await?
+                .map_err(|errno| crate::parallel_missing_metadata::pin_error(stage, errno)),
+        }
+    }
+}
+
 async fn pin_missing_prefix<G, T>(
     guest: &mut G,
     shape: Shape,
     path: &[u8],
+) -> Result<(i32, Vec<u8>), Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    pin_missing_prefix_for(guest, shape, path, PinPurpose::Permission).await
+}
+
+async fn pin_missing_prefix_for<G, T>(
+    guest: &mut G,
+    shape: Shape,
+    path: &[u8],
+    purpose: PinPurpose,
 ) -> Result<(i32, Vec<u8>), Error>
 where
     G: Guest<Detcore<T>>,
@@ -161,7 +201,14 @@ where
             Err(e) if absence(e) => {
                 prefix = parent_prefix(&prefix).ok_or_else(|| error("missing-prefix-unproven"))?;
             }
-            Err(e) => return Err(error(format!("missing-prefix-lookup-unproven-{e}"))),
+            Err(e) => {
+                return Err(match purpose {
+                    PinPurpose::Permission => error(format!("missing-prefix-lookup-unproven-{e}")),
+                    PinPurpose::MetadataFailure => {
+                        crate::parallel_missing_metadata::pin_error("selected-prefix", e)
+                    }
+                });
+            }
         }
     }
 }
@@ -416,6 +463,7 @@ async fn pin_ancestors<G, T>(
     selected: (i32, DetStat, u64),
     ancestors: &mut Vec<PrefixAncestor>,
     protect_permissions: bool,
+    purpose: PinPurpose,
 ) -> Result<(), Error>
 where
     G: Guest<Detcore<T>>,
@@ -436,7 +484,7 @@ where
     };
     let mut previous = directory.then_some((selected_stat.raw_inode(), selected_mount));
     loop {
-        let fd = pin(guest, lookup, &path).await?;
+        let fd = purpose.pin(guest, lookup, &path, "ancestor").await?;
         let checked = async {
             let before = DetStat::from(tool.inject_fstat(guest, fd).await?);
             if !same_directory(before, before) {
@@ -556,6 +604,19 @@ impl RetainedLookup {
         G: Guest<Detcore<T>>,
         T: RecordOrReplay,
     {
+        self.validate_for(tool, guest, PinPurpose::Permission).await
+    }
+
+    async fn validate_for<G, T>(
+        &self,
+        tool: &Detcore<T>,
+        guest: &mut G,
+        purpose: PinPurpose,
+    ) -> Result<(), Error>
+    where
+        G: Guest<Detcore<T>>,
+        T: RecordOrReplay,
+    {
         let retained = DetStat::from(tool.inject_fstat(guest, self.pin).await?);
         if let Some(attributes) = &self.attributes {
             permissions::check(
@@ -577,7 +638,9 @@ impl RetainedLookup {
                 return Err(error("retained-mount-changed"));
             }
         }
-        let lookup = pin(guest, self.shape, lookup_path).await?;
+        let lookup = purpose
+            .pin(guest, self.shape, lookup_path, "selected-recheck")
+            .await?;
         let observed_mount = if self.mount_id.is_some() {
             mount_id(guest, lookup).await.map(Some)
         } else {
@@ -623,7 +686,9 @@ impl RetainedLookup {
                     attributes.as_ref(),
                 )
                 .map_err(|e| error(format!("retained-ancestor-changed: {e}")))?;
-            let lookup = pin(guest, ancestor.lookup, &ancestor.path).await?;
+            let lookup = purpose
+                .pin(guest, ancestor.lookup, &ancestor.path, "ancestor-recheck")
+                .await?;
             let checked: Result<(), Error> = async {
                 let observed = DetStat::from(tool.inject_fstat(guest, lookup).await?);
                 check_mount_backing(guest, lookup, ancestor.mount_id, true).await?;
@@ -648,6 +713,151 @@ impl RetainedLookup {
             checked?;
         }
         Ok(())
+    }
+}
+
+/// The missing-lookup pinning, full mount ancestry and conservative identity
+/// checks are shared with permission failures. This proof conveys no authority.
+pub(crate) struct RetainedMissingLookup {
+    inner: RetainedLookup,
+}
+
+impl RetainedMissingLookup {
+    pub(crate) async fn select<G, T>(
+        tool: &Detcore<T>,
+        guest: &mut G,
+        shape: Shape,
+        path: &[u8],
+        expected: Errno,
+    ) -> Result<Self, Error>
+    where
+        G: Guest<Detcore<T>>,
+        T: RecordOrReplay,
+    {
+        if !absence(expected) || path.is_empty() || shape.path_address.is_none() {
+            return Err(error("failure-only-lookup-unproven"));
+        }
+        let (fd, prefix) =
+            pin_missing_prefix_for(guest, shape, path, PinPurpose::MetadataFailure).await?;
+        let selected = async {
+            let before = DetStat::from(tool.inject_fstat(guest, fd).await?);
+            if !matches!(before.mode & libc::S_IFMT, libc::S_IFDIR | libc::S_IFREG) {
+                return Err(error("missing-prefix-type-unproven"));
+            }
+            let mount = mount_id(guest, fd).await?;
+            Ok((before, mount))
+        }
+        .await;
+        let (before, mount) = match selected {
+            Ok(selected) => selected,
+            Err(e) => {
+                let closed = guest.inject(Close::new().with_fd(fd)).await;
+                crate::parallel_directories::require_pins_closed(guest, &[fd]).await?;
+                return Err(error(format!("{e}; selected-pin-cleanup={closed:?}")));
+            }
+        };
+        Ok(Self {
+            inner: RetainedLookup {
+                shape,
+                path: path.to_vec(),
+                pin: fd,
+                before,
+                kind: Kind::Missing { prefix, expected },
+                attributes: None,
+                ancestors: Vec::new(),
+                mount_id: Some(mount),
+            },
+        })
+    }
+
+    pub(crate) fn inode(&self) -> crate::types::RawInode {
+        self.inner.before.raw_inode()
+    }
+
+    pub(crate) fn prefix(&self) -> &[u8] {
+        match &self.inner.kind {
+            Kind::Missing { prefix, .. } => prefix,
+            _ => unreachable!("private missing constructor"),
+        }
+    }
+
+    /// The strict registry fence runs before ancestry, preserving alias-refusal
+    /// precedence. Any failure still leaves all acquired pins owned by this value.
+    pub(crate) async fn capture_ancestry<G, T>(
+        &mut self,
+        tool: &Detcore<T>,
+        guest: &mut G,
+    ) -> Result<(), Error>
+    where
+        G: Guest<Detcore<T>>,
+        T: RecordOrReplay,
+    {
+        if !self.inner.ancestors.is_empty() {
+            return Err(error("missing-ancestry-already-captured"));
+        }
+        let prefix = self.prefix().to_vec();
+        pin_ancestors(
+            tool,
+            guest,
+            self.inner.shape,
+            &prefix,
+            (
+                self.inner.pin,
+                self.inner.before,
+                self.inner.mount_id.unwrap(),
+            ),
+            &mut self.inner.ancestors,
+            false,
+            PinPurpose::MetadataFailure,
+        )
+        .await
+    }
+
+    pub(crate) async fn validate<G, T>(&self, tool: &Detcore<T>, guest: &mut G) -> Result<(), Error>
+    where
+        G: Guest<Detcore<T>>,
+        T: RecordOrReplay,
+    {
+        if self.inner.ancestors.is_empty() {
+            return Err(error("missing-ancestry-unproven"));
+        }
+        self.inner
+            .validate_for(tool, guest, PinPurpose::MetadataFailure)
+            .await?;
+        let expected = match &self.inner.kind {
+            Kind::Missing { expected, .. } => *expected,
+            _ => unreachable!("private missing constructor"),
+        };
+        match pin_attempt(guest, self.inner.shape, &self.inner.path).await? {
+            Err(actual) if actual == expected => Ok(()),
+            Ok(fd) => {
+                let closed = guest.inject(Close::new().with_fd(fd)).await;
+                crate::parallel_directories::require_pins_closed(guest, &[fd]).await?;
+                Err(error(format!(
+                    "failure-only-lookup-changed; cleanup={closed:?}"
+                )))
+            }
+            Err(other) => Err(error(format!("failure-only-lookup-changed-{other}"))),
+        }
+    }
+
+    pub(crate) async fn close<G, T>(self, guest: &mut G) -> Result<(), Error>
+    where
+        G: Guest<Detcore<T>>,
+        T: RecordOrReplay,
+    {
+        let pins: Vec<_> = std::iter::once(self.inner.pin)
+            .chain(self.inner.ancestors.iter().map(|a| a.pin))
+            .collect();
+        let ancestors = close_ancestors(guest, &self.inner.ancestors).await;
+        let selected = guest.inject(Close::new().with_fd(self.inner.pin)).await;
+        // This production return guard also runs on every preparation failure.
+        // Guest code cannot resume with an internal pin occupying a free slot.
+        crate::parallel_directories::require_pins_closed(guest, &pins).await?;
+        ancestors?;
+        selected
+            .map(|_| ())
+            .map_err(|e| error(format!("missing-pin-cleanup-{e}")))
     }
 }
 
@@ -678,6 +888,7 @@ impl RetainedDirectory {
                 (pin, before, mount),
                 &mut ancestors,
                 true,
+                PinPurpose::Permission,
             )
             .await?;
             permissions::read(guest, pin).await
@@ -1011,6 +1222,7 @@ where
                 (fd, before, selected),
                 &mut ancestors,
                 matches!(kind, Kind::Directory),
+                PinPurpose::Permission,
             )
             .await?;
             Some(selected)
@@ -1820,6 +2032,7 @@ mod directory_attribute_callsite_tests {
         attribute_reads: usize,
         change_on: usize,
         mask_override: Option<u64>,
+        retain_on_close: Option<i32>,
     }
     #[reverie::tool]
     impl GlobalRPC<GlobalState> for NativeObserver {
@@ -1882,6 +2095,9 @@ mod directory_attribute_callsite_tests {
                 ),
                 "unexpected injection {nr}"
             );
+            if nr == Sysno::close && self.retain_on_close == Some(a.arg0 as i32) {
+                return Ok(0); // test-only observer fault; the test closes it itself
+            }
             // All pointers belong to LocalMemory, and the allowlist excludes
             // namespace, credential, file-content and inode-attribute mutation.
             let result = unsafe {
@@ -1932,6 +2148,195 @@ mod directory_attribute_callsite_tests {
         }
     }
 
+    fn missing_observer() -> NativeObserver {
+        NativeObserver {
+            inner: InjectGuest::new(Ok(0)),
+            armed: false,
+            attribute_reads: 0,
+            change_on: 0,
+            mask_override: None,
+            retain_on_close: None,
+        }
+    }
+
+    #[test]
+    fn missing_metadata_real_prefix_replacement_and_appearance_callsite() {
+        use std::os::unix::ffi::OsStrExt;
+        futures::executor::block_on(async {
+            for replace in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let prefix = dir.path().join("selected");
+                std::fs::create_dir(&prefix).unwrap();
+                let absent = prefix.join("missing");
+                let path = absent.as_os_str().as_bytes();
+                let shape = Shape {
+                    dirfd: libc::AT_FDCWD,
+                    path_address: Some(1),
+                    flags: 0,
+                };
+                let mut guest = missing_observer();
+                let tool = Detcore::new(Pid::from_raw(1), &guest.inner.config);
+                let mut retained =
+                    RetainedMissingLookup::select(&tool, &mut guest, shape, path, Errno::ENOENT)
+                        .await
+                        .unwrap();
+                retained.capture_ancestry(&tool, &mut guest).await.unwrap();
+                assert!(
+                    retained.validate(&tool, &mut guest).await.is_ok(),
+                    "MISSING-META-NATIVE-PROOF-POSITIVE"
+                );
+                if replace {
+                    std::fs::rename(&prefix, dir.path().join("old")).unwrap();
+                    std::fs::create_dir(&prefix).unwrap();
+                } else {
+                    std::fs::write(&absent, b"appeared").unwrap();
+                }
+                let result = retained.validate(&tool, &mut guest).await;
+                let cleanup = retained.close(&mut guest).await;
+                assert!(
+                    matches!(result, Err(Error::Tool(_))),
+                    "MISSING-META-REAL-REPLACEMENT-{replace}"
+                );
+                assert!(cleanup.is_ok(), "MISSING-META-REAL-CLEANUP-{cleanup:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn missing_metadata_return_guard_checks_real_occupied_pin() {
+        use std::os::unix::ffi::OsStrExt;
+        futures::executor::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let absent = dir.path().join("missing");
+            let shape = Shape {
+                dirfd: libc::AT_FDCWD,
+                path_address: Some(1),
+                flags: 0,
+            };
+            let mut guest = missing_observer();
+            let tool = Detcore::new(Pid::from_raw(1), &guest.inner.config);
+            let retained = RetainedMissingLookup::select(
+                &tool,
+                &mut guest,
+                shape,
+                absent.as_os_str().as_bytes(),
+                Errno::ENOENT,
+            )
+            .await
+            .unwrap();
+            let pin = retained.inner.pin;
+            guest.retain_on_close = Some(pin);
+            let result = retained.close(&mut guest).await;
+            assert_eq!(unsafe { libc::close(pin) }, 0);
+            assert!(
+                matches!(&result, Err(Error::Tool(_)))
+                    && result
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("proof-fd-still-open"),
+                "MISSING-META-RETURN-GUARD"
+            );
+        });
+    }
+
+    fn missing_capacity(free: i32, test: &str) {
+        const FLAG: &str = "HERMIT_MISSING_METADATA_CAPACITY_CHILD";
+        if std::env::var_os(FLAG).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture", "--test-threads=1"])
+                .env(FLAG, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "MISSING-META-CAPACITY-CHILD-{free}");
+            return;
+        }
+        futures::executor::block_on(async {
+            use std::os::unix::ffi::OsStrExt;
+            let dir = tempfile::tempdir().unwrap();
+            let prefix = dir.path().join("selected");
+            std::fs::create_dir(&prefix).unwrap();
+            let name =
+                std::ffi::CString::new(prefix.join("missing").as_os_str().as_bytes()).unwrap();
+            let probe = std::ffi::CString::new(prefix.as_os_str().as_bytes()).unwrap();
+            let first = unsafe { libc::open(probe.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+            assert!(first >= 0);
+            assert_eq!(unsafe { libc::close(first) }, 0);
+            let mut guest = missing_observer();
+            let tool = Detcore::new(Pid::from_raw(1), &guest.inner.config);
+            let mut old: libc::rlimit = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut old) }, 0);
+            let limit = libc::rlimit {
+                rlim_cur: (first + free) as libc::rlim_t,
+                rlim_max: old.rlim_max,
+            };
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            let native = unsafe { libc::fstatat(libc::AT_FDCWD, name.as_ptr(), &mut stat, 0) };
+            let native_errno = unsafe { *libc::__errno_location() };
+            let shape = Shape {
+                dirfd: libc::AT_FDCWD,
+                path_address: Some(1),
+                flags: 0,
+            };
+            let selected = RetainedMissingLookup::select(
+                &tool,
+                &mut guest,
+                shape,
+                name.as_bytes(),
+                Errno::ENOENT,
+            )
+            .await;
+            let (result, cleanup) = match selected {
+                Ok(mut retained) => {
+                    let result = retained.capture_ancestry(&tool, &mut guest).await;
+                    (result, retained.close(&mut guest).await)
+                }
+                Err(e) => (Err(e), Ok(())),
+            };
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &old) }, 0);
+            let next = unsafe { libc::open(probe.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+            if next >= 0 {
+                assert_eq!(unsafe { libc::close(next) }, 0);
+            }
+            assert_eq!(
+                (native, native_errno),
+                (-1, libc::ENOENT),
+                "MISSING-META-CAPACITY-NATIVE-ORACLE"
+            );
+            let stage = if free == 0 {
+                "selected-prefix"
+            } else {
+                "ancestor"
+            };
+            assert!(
+                matches!(&result, Err(Error::Tool(_)))
+                    && result.err().unwrap().to_string().contains(&format!(
+                        "logical-metadata-failure-pin-capacity: stage={stage}"
+                    )),
+                "MISSING-META-CAPACITY-NOT-EMFILE-{free}"
+            );
+            assert!(cleanup.is_ok(), "MISSING-META-CAPACITY-CLEANUP-{cleanup:?}");
+            assert_eq!(next, first, "MISSING-META-CAPACITY-FD-TUPLE");
+        });
+    }
+
+    #[test]
+    fn missing_metadata_capacity_zero_free_slots_callsite() {
+        missing_capacity(
+            0,
+            "parallel_permission::directory_attribute_callsite_tests::missing_metadata_capacity_zero_free_slots_callsite",
+        );
+    }
+
+    #[test]
+    fn missing_metadata_capacity_one_free_slot_callsite() {
+        missing_capacity(
+            1,
+            "parallel_permission::directory_attribute_callsite_tests::missing_metadata_capacity_one_free_slot_callsite",
+        );
+    }
+
     fn immutable_at_observer_site(site: usize) {
         futures::executor::block_on(async {
             use std::os::unix::ffi::OsStrExt;
@@ -1953,6 +2358,7 @@ mod directory_attribute_callsite_tests {
                 attribute_reads: 0,
                 change_on: site,
                 mask_override: None,
+                retain_on_close: None,
             };
             let tool = <Detcore as Tool>::new(guest.pid(), guest.config());
             let before = DetStat::from(
@@ -2063,6 +2469,7 @@ mod directory_attribute_callsite_tests {
                 attribute_reads: 0,
                 change_on: 0,
                 mask_override: None,
+                retain_on_close: None,
             };
             let result = crate::parallel_directories::duplicate_proof_pin(&mut guest, pin).await;
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &old) }, 0);
@@ -2184,6 +2591,7 @@ mod directory_attribute_callsite_tests {
                 attribute_reads: 0,
                 change_on: 0,
                 mask_override: None,
+                retain_on_close: None,
             };
             let tool = <Detcore as Tool>::new(guest.pid(), guest.config());
             let mount = mount_id(&mut guest, pin.as_raw_fd()).await.unwrap();

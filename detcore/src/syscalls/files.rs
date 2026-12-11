@@ -15758,8 +15758,15 @@ impl<T: RecordOrReplay> Detcore<T> {
         if !guest.config().parallel_owned_files() {
             return self.handle_stat_family_inner(guest, call, None).await;
         }
-        let mut grant =
+        let prepared =
             Box::pin(crate::parallel_metadata::prepare(self, guest, call.into())).await?;
+        let mut grant = match prepared {
+            Some(crate::parallel_metadata::Prepared::Failure(grant)) => {
+                return Box::pin(grant.run(self, guest, call.into())).await;
+            }
+            Some(crate::parallel_metadata::Prepared::Object(grant)) => Some(grant),
+            None => None,
+        };
         let result = self
             .handle_stat_family_inner(guest, call, grant.as_mut())
             .await;
@@ -15916,8 +15923,15 @@ impl<T: RecordOrReplay> Detcore<T> {
         if !guest.config().parallel_owned_files() {
             return self.handle_statx_inner(guest, call, None).await;
         }
-        let mut grant =
+        let prepared =
             Box::pin(crate::parallel_metadata::prepare(self, guest, call.into())).await?;
+        let mut grant = match prepared {
+            Some(crate::parallel_metadata::Prepared::Failure(grant)) => {
+                return Box::pin(grant.run(self, guest, call.into())).await;
+            }
+            Some(crate::parallel_metadata::Prepared::Object(grant)) => Some(grant),
+            None => None,
+        };
         let result = self.handle_statx_inner(guest, call, grant.as_mut()).await;
         Box::pin(crate::parallel_metadata::finish(self, guest, grant, result)).await
     }

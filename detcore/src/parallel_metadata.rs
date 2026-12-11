@@ -48,7 +48,7 @@ pub(crate) fn is_query(number: Sysno) -> bool {
     matches!(number, Sysno::fstat | Sysno::newfstatat | Sysno::statx)
 }
 
-fn raw_args(a: [usize; 6]) -> SyscallArgs {
+pub(crate) fn raw_args(a: [usize; 6]) -> SyscallArgs {
     SyscallArgs {
         arg0: a[0],
         arg1: a[1],
@@ -134,6 +134,11 @@ use std::os::unix::ffi::OsStrExt;
 
 /// A private, non-Clone one-use capability. No dispatch boolean or public
 /// constructor can replace the kernel pin and the scheduler's acknowledgement.
+pub(crate) enum Prepared {
+    Object(Grant),
+    Failure(crate::parallel_missing_metadata::Grant),
+}
+
 pub(crate) struct Grant {
     query: Query,
     pin: i32,
@@ -257,7 +262,7 @@ pub(crate) async fn prepare<G, T>(
     tool: &Detcore<T>,
     guest: &mut G,
     call: Syscall,
-) -> Result<Option<Grant>, Error>
+) -> Result<Option<Prepared>, Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
@@ -293,13 +298,18 @@ where
         Some(address) => crate::syscalls::pathname::read_bytes(guest, address)
             .map_err(|e| contextual(call, None, None, format!("path-unreadable-{e}")))?,
     };
+    let owner = LeaseOwner::from_thread_state(guest.thread_state())?;
+    // Status proves exclusive custody, not completed native work plus Ready.
+    // Authenticate readiness before even the retained dirfd-base proof reads.
+    if outstanding && shape.path_address.is_some() && !path.is_empty() {
+        crate::tool_global::owned_file_metadata_capture(guest, owner).await?;
+    }
     if directory_fd {
         crate::parallel_directories::check(tool, guest, shape.dirfd).await?;
     } else {
         crate::parallel_directories::check_lookup_base(tool, guest, shape.dirfd, &path).await?;
     }
     let state = guest.thread_state();
-    let owner = LeaseOwner::from_thread_state(state)?;
     let fd_slot = if shape.path_address.is_none() || path.is_empty() {
         Some((
             shape.dirfd,
@@ -320,9 +330,44 @@ where
     };
     let descriptor =
         fd_slot.and_then(|(fd, _)| DescriptorBinding::from_thread_state(state, fd).ok());
-    let fd = pin(guest, shape, &path)
+    let lookup = pin_attempt(guest, shape, &path)
         .await
         .map_err(|e| contextual(call, Some(&path), fd_slot, e))?;
+    let fd = match lookup {
+        Ok(fd) => fd,
+        Err(errno)
+            if outstanding
+                && !path.is_empty()
+                && base.is_some()
+                && crate::parallel_owned::MetadataLookupFailure::from_errno(errno).is_some() =>
+        {
+            let expected = crate::parallel_owned::MetadataLookupFailure::from_errno(errno).unwrap();
+            return crate::parallel_missing_metadata::prepare(
+                tool,
+                guest,
+                call,
+                crate::parallel_missing_metadata::Capture {
+                    owner,
+                    shape,
+                    path: path.clone(),
+                    base: base.unwrap(),
+                    expected,
+                },
+            )
+            .await
+            .map(|grant| Some(Prepared::Failure(grant)))
+            .map_err(|e| contextual(call, Some(&path), fd_slot, e));
+        }
+        Err(errno) => {
+            let reason =
+                if outstanding && errno == Errno::EMFILE && !path.is_empty() && base.is_some() {
+                    crate::parallel_missing_metadata::pin_error("selected-prefix", errno)
+                } else {
+                    error(&format!("lookup-unproven-{errno}"))
+                };
+            return Err(contextual(call, Some(&path), fd_slot, reason));
+        }
+    };
     let mut directory = None;
     let prepared: Result<Query, Error> = async {
         let stat = DetStat::from(
@@ -365,12 +410,12 @@ where
     }
     .await;
     match prepared {
-        Ok(query) => Ok(Some(Grant {
+        Ok(query) => Ok(Some(Prepared::Object(Grant {
             query,
             pin: fd,
             observed: false,
             directory,
-        })),
+        }))),
         Err(e) => {
             let ancestors = match directory {
                 Some(directory) => directory.close(guest).await,

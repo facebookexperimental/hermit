@@ -1786,6 +1786,17 @@ impl Scheduler {
                 runtime.owned_files.metadata(&query)?;
                 Ok(Response::Done)
             }
+            Request::MetadataCapture { owner } => {
+                owner_matches(owner)?;
+                runtime.metadata_native_ready()?;
+                Ok(Response::Done)
+            }
+            Request::MetadataFailure(query) => {
+                owner_matches(query.lookup.owner)?;
+                runtime.metadata_native_ready()?;
+                runtime.owned_files.metadata_failure(&query)?;
+                Ok(Response::Done)
+            }
             Request::Permission(query) => {
                 owner_matches(query.owner)?;
                 runtime.metadata_native_ready()?;
@@ -2720,6 +2731,217 @@ mod tests {
                 .is_err(),
             "no input grant outside exclusive custody"
         );
+    }
+
+    #[test]
+    fn missing_metadata_capture_and_failure_requests_require_ready_and_custody() {
+        use crate::parallel_owned::MetadataFailureQuery;
+        use crate::parallel_owned::MetadataLookupFailure;
+        use crate::parallel_owned::MetadataQuery;
+        use crate::parallel_owned::Request;
+        use crate::parallel_owned::Response;
+        let (_, mut scheduler, proof) = owned_file_test_support::creator();
+        let binding = proof.binding();
+        let owner = binding.owner;
+        scheduler
+            .owned_file_request(owner.thread, owner.mm, Request::Mint { proof })
+            .unwrap();
+        let requests = [
+            Request::MetadataCapture { owner },
+            Request::MetadataFailure(MetadataFailureQuery {
+                lookup: MetadataQuery {
+                    owner,
+                    number: reverie::syscalls::Sysno::newfstatat as u64,
+                    args: [libc::AT_FDCWD as usize, 0x9000, 0x8000, 0, 0, 0],
+                    path: b"/ordinary/missing".to_vec(),
+                    base: Some(crate::parallel_access::AccessBase::Absolute),
+                    descriptor: None,
+                    fd_slot: None,
+                    inode: crate::types::RawInode::new(8, 500),
+                },
+                prefix: b"/ordinary".to_vec(),
+                expected: MetadataLookupFailure::Missing,
+            }),
+        ];
+        for request in &requests {
+            assert_eq!(
+                scheduler.owned_file_request(owner.thread, owner.mm, request.clone()),
+                Ok(Response::Done),
+                "MISSING-META-READY-POSITIVE"
+            );
+        }
+        let runtime = scheduler.parallel_runtime.as_mut().unwrap();
+        let ticket = runtime.owned_files.begin_write(binding, 1).unwrap();
+        runtime
+            .owned_files
+            .complete_write(ticket, binding, 1)
+            .unwrap();
+        runtime.local_native.insert(owner.thread, (ticket, true));
+        for request in &requests {
+            assert_eq!(
+                scheduler
+                    .owned_file_request(owner.thread, owner.mm, request.clone())
+                    .err()
+                    .as_deref(),
+                Some("logical-owned-file-metadata-native-not-ready"),
+                "MISSING-META-CAPTURE-WAITS-FOR-READY"
+            );
+        }
+        scheduler
+            .parallel_runtime
+            .as_mut()
+            .unwrap()
+            .local_native
+            .clear();
+        for request in &requests {
+            assert_eq!(
+                scheduler.owned_file_request(owner.thread, owner.mm, request.clone()),
+                Ok(Response::Done)
+            );
+        }
+        scheduler.parallel_runtime.as_mut().unwrap().serial_owner = None;
+        for request in &requests {
+            assert!(
+                scheduler
+                    .owned_file_request(owner.thread, owner.mm, request.clone())
+                    .is_err(),
+                "MISSING-META-NO-EARLY-RELEASE"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_metadata_turn_orders_a_queued_creator_until_consumption() {
+        use crate::parallel_owned::MetadataFailureQuery;
+        use crate::parallel_owned::MetadataLookupFailure;
+        use crate::parallel_owned::MetadataQuery;
+        use crate::parallel_owned::Request;
+        use crate::parallel_owned::Response;
+        for create_first in [false, true] {
+            let (_, mut scheduler, proof) = owned_file_test_support::creator();
+            let owner = proof.binding().owner;
+            scheduler
+                .owned_file_request(owner.thread, owner.mm, Request::Mint { proof })
+                .unwrap();
+            let peer = tid(5);
+            scheduler.thread_tree.add_child(tid(1), peer, true);
+            scheduler.next_turns.insert(
+                peer,
+                ThreadNextTurn {
+                    dettid: peer,
+                    child_tid_addr: 0,
+                    req: Ivar::new(),
+                    resp: Ivar::new(),
+                    protocol: Default::default(),
+                },
+            );
+            scheduler.record_thread_mm(peer, MmId::initial(peer));
+            scheduler.parallel_runtime.as_mut().unwrap().serial_owner = Some(peer);
+            let lifetime = scheduler
+                .register_owned_file_task(peer, peer, MmId::initial(peer))
+                .unwrap();
+            let (_, _, model_proof) = owned_file_test_support::creator_for(peer);
+            let mut peer_binding = model_proof.binding();
+            peer_binding.owner.lifetime = lifetime;
+            peer_binding.inode = crate::types::RawInode::new(8, 42);
+            let peer_owner = peer_binding.owner;
+            let peer_proof = serde_json::from_value(serde_json::json!({
+                "binding": peer_binding, "inode": crate::types::DetInode::mint(42),
+            }))
+            .unwrap();
+            let query = MetadataQuery {
+                owner,
+                number: reverie::syscalls::Sysno::newfstatat as u64,
+                args: [libc::AT_FDCWD as usize, 0x9000, 0x8000, 0, 0, 0],
+                path: b"/out/other".to_vec(),
+                base: Some(crate::parallel_access::AccessBase::Absolute),
+                descriptor: None,
+                fd_slot: None,
+                inode: crate::types::RawInode::new(8, 500),
+            };
+            if !create_first {
+                scheduler.parallel_runtime.as_mut().unwrap().serial_owner = Some(owner.thread);
+                // A real scheduler request is queued, but has no selected effect.
+                scheduler.next_turns[&peer]
+                    .req
+                    .put(Ok(Resources::new(peer)));
+                scheduler
+                    .owned_file_request(owner.thread, owner.mm, Request::MetadataCapture { owner })
+                    .unwrap();
+                for after_delay in [false, true] {
+                    if after_delay {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    assert_eq!(
+                        scheduler.owned_file_request(
+                            owner.thread,
+                            owner.mm,
+                            Request::MetadataFailure(MetadataFailureQuery {
+                                lookup: query.clone(),
+                                prefix: b"/out".to_vec(),
+                                expected: MetadataLookupFailure::Missing,
+                            })
+                        ),
+                        Ok(Response::Done)
+                    );
+                    assert_eq!(
+                        scheduler.parallel_runtime.as_ref().unwrap().effect_owner(),
+                        Some(owner.thread),
+                        "MISSING-META-CUSTODY-UNTIL-CONSUME"
+                    );
+                    assert_eq!(
+                        scheduler
+                            .owned_file_request(
+                                peer,
+                                peer_owner.mm,
+                                Request::PrepareCreate { owner: peer_owner }
+                            )
+                            .err()
+                            .as_deref(),
+                        Some("logical-effect-without-exclusive-custody"),
+                        "MISSING-META-QUEUED-CREATE-WAITS"
+                    );
+                }
+                // Model the later consuming boundary, never an internal await.
+                scheduler.parallel_runtime.as_mut().unwrap().serial_owner = Some(peer);
+            }
+            scheduler
+                .owned_file_request(
+                    peer,
+                    peer_owner.mm,
+                    Request::PrepareCreate { owner: peer_owner },
+                )
+                .unwrap();
+            scheduler
+                .owned_file_request(peer, peer_owner.mm, Request::Mint { proof: peer_proof })
+                .unwrap();
+            scheduler.parallel_runtime.as_mut().unwrap().serial_owner = Some(owner.thread);
+            let mut exists = query.clone();
+            exists.inode = peer_binding.inode;
+            assert_eq!(
+                scheduler
+                    .owned_file_request(owner.thread, owner.mm, Request::Metadata(exists))
+                    .err()
+                    .as_deref(),
+                Some("logical-owned-file-metadata-foreign-or-aliased-object"),
+                "MISSING-META-CREATE-FIRST-USES-EXISTING-FENCE"
+            );
+            let mut unrelated = query.clone();
+            unrelated.path = b"/out/missing".to_vec();
+            assert_eq!(
+                scheduler.owned_file_request(
+                    owner.thread,
+                    owner.mm,
+                    Request::MetadataFailure(MetadataFailureQuery {
+                        lookup: unrelated,
+                        prefix: b"/out".to_vec(),
+                        expected: MetadataLookupFailure::Missing,
+                    })
+                ),
+                Ok(Response::Done),
+                "MISSING-META-PEER-UNRELATED"
+            );
+        }
     }
 
     #[test]

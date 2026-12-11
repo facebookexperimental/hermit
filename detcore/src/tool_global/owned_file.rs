@@ -295,6 +295,42 @@ where
     Ok(())
 }
 
+/// Capture and both rechecks use the same selected exclusive effect. These
+/// acknowledgements grant no input, descriptor or successful metadata rights.
+pub(crate) async fn owned_file_metadata_capture<G, T>(
+    guest: &mut G,
+    owner: LeaseOwner,
+) -> Result<(), reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    require_policy(guest)?;
+    let table = CreatorTable::capture(guest.thread_state())?;
+    if table.owner != owner || guest.thread_state().parallel_local_write.is_some() {
+        return Err(anyhow::anyhow!("logical-metadata-failure-unsettled-sender").into());
+    }
+    require_done(request(guest, Request::MetadataCapture { owner }).await?)?;
+    table.check(guest.thread_state())
+}
+
+pub(crate) async fn owned_file_metadata_failure<G, T>(
+    guest: &mut G,
+    query: crate::parallel_owned::MetadataFailureQuery,
+) -> Result<(), reverie::Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    require_policy(guest)?;
+    let table = CreatorTable::capture(guest.thread_state())?;
+    if table.owner != query.lookup.owner || guest.thread_state().parallel_local_write.is_some() {
+        return Err(anyhow::anyhow!("logical-metadata-failure-unsettled-sender").into());
+    }
+    require_done(request(guest, Request::MetadataFailure(query)).await?)?;
+    table.check(guest.thread_state())
+}
+
 pub(crate) async fn owned_file_permission<G, T>(
     guest: &mut G,
     query: crate::parallel_metadata::Query,

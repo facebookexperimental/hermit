@@ -164,7 +164,10 @@ where
     Ok(())
 }
 
-fn require_private_table<T>(state: &ThreadState<T>, owner: LeaseOwner) -> Result<(), Error> {
+pub(crate) fn require_private_table<T>(
+    state: &ThreadState<T>,
+    owner: LeaseOwner,
+) -> Result<(), Error> {
     let table = state.file_metadata.lock().unwrap();
     if !table.held_only_by(owner.process) || table.native_exec_files_id() != owner.files {
         return Err(refuse("proof-fd-table-shared-or-unknown"));
@@ -308,7 +311,7 @@ where
     Ok(())
 }
 
-async fn require_pins_closed<G, T>(guest: &mut G, pins: &[i32]) -> Result<(), Error>
+pub(crate) async fn require_pins_closed<G, T>(guest: &mut G, pins: &[i32]) -> Result<(), Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,

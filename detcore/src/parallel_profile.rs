@@ -1437,4 +1437,44 @@ mod tests {
         assert!(base_profile(&state, &config, Sysno::clone, &clone_fs, false).is_err());
         assert_owned_refused(Sysno::execve, &args, owned_access(true));
     }
+
+    #[test]
+    fn missing_metadata_namespace_mutations_keep_the_exact_default_refusal() {
+        let (config, state) = profile_state();
+        // Unit coverage of the production dispatch predicates. The bind row
+        // covers every socket address, including a pathname AF_UNIX address;
+        // it is not a runtime socket-creation witness.
+        for (number, values) in [
+            (Sysno::mkdir, [0x1000, 0o700, 0, 0, 0, 0]),
+            (
+                Sysno::mkdirat,
+                [libc::AT_FDCWD as usize, 0x1000, 0o700, 0, 0, 0],
+            ),
+            (Sysno::rmdir, [0x1000, 0, 0, 0, 0, 0]),
+            (Sysno::mknod, [0x1000, 0o10600, 0, 0, 0, 0]),
+            (
+                Sysno::mknodat,
+                [libc::AT_FDCWD as usize, 0x1000, 0o10600, 0, 0, 0],
+            ),
+            (Sysno::bind, [10, 0x1000, 110, 0, 0, 0]),
+        ] {
+            let args = effect_args(values);
+            for outstanding in [false, true] {
+                assert_eq!(
+                    classify_owned_effect(number, &args, owned_access(outstanding)),
+                    OwnedEffect::BaseProfile,
+                    "MISSING-META-NAMESPACE-DENY: namespace mutations cannot acquire an owned grant"
+                );
+                assert_eq!(
+                    base_profile(&state, &config, number, &args, false)
+                        .err()
+                        .map(|error| error.to_string()),
+                    Some(format!(
+                        "logical-frontier-effect-unsupported: {number}: outside the initial private-process capability profile"
+                    )),
+                    "MISSING-META-NAMESPACE-DENY: every mutation keeps its precise refusal"
+                );
+            }
+        }
+    }
 }

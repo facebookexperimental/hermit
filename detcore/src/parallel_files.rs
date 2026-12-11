@@ -483,6 +483,20 @@ impl OwnedFileRegistry {
     /// Check every retained lease, including closed and unjoined exited owners.
     pub(crate) fn permission(&self, query: &crate::parallel_metadata::Query) -> Result<(), String> {
         crate::parallel_permission::validate_query_shape(query)?;
+        self.strict_observation(query)
+    }
+
+    pub(crate) fn metadata_failure(
+        &self,
+        query: &crate::parallel_owned::MetadataFailureQuery,
+    ) -> Result<(), String> {
+        crate::parallel_missing_metadata::validate_query(query)?;
+        self.strict_observation(&query.lookup)
+    }
+
+    // Deliberately no creator exception: even a closed, unjoined output fences
+    // failure-only observations. Keep original-lookup replacement precedence.
+    fn strict_observation(&self, query: &crate::parallel_metadata::Query) -> Result<(), String> {
         for lease in self.leases.values() {
             let binding = lease.proof.binding;
             let original_path = binding.owner == query.owner

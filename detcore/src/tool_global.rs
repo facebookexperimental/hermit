@@ -20,6 +20,8 @@ pub(crate) use owned_file::owned_file_access;
 pub(crate) use owned_file::owned_file_close;
 pub(crate) use owned_file::owned_file_input;
 pub(crate) use owned_file::owned_file_metadata;
+pub(crate) use owned_file::owned_file_metadata_capture;
+pub(crate) use owned_file::owned_file_metadata_failure;
 pub(crate) use owned_file::owned_file_mint;
 pub(crate) use owned_file::owned_file_permission;
 pub(crate) use owned_file::owned_file_permission_failure;
@@ -9406,7 +9408,7 @@ pub enum SignalScope {
 /// 71 binds pre-create ownership checks and Mint's retained table.
 /// 72 keeps actual table checks local; owned RPCs carry owner/proof values.
 /// 72 is current.
-pub(crate) const GLOBAL_RPC_REVISION: u32 = 78;
+pub(crate) const GLOBAL_RPC_REVISION: u32 = 79;
 
 /// A guest thread's descriptor table, which `GlobalRequest::HoldTable`
 /// carries to the global state, for the terminal receipt of a death by a
@@ -24967,6 +24969,110 @@ mod tests {
                 refused.is_err(),
                 "{response:?} with callback history active"
             );
+        }
+    }
+
+    fn missing_metadata_test_config(enabled: bool) -> Config {
+        if !enabled {
+            return Config::default();
+        }
+        Config {
+            experimental_parallel_processes: 2,
+            experimental_parallel_policy:
+                detcore_model::config::ExperimentalParallelPolicy::LogicalOwnedFiles,
+            sequentialize_threads: true,
+            virtualize_time: true,
+            virtualize_cpuid: true,
+            max_timeslice: std::num::NonZeroU64::new(200_000_000),
+            panic_on_rcb_overshoot: true,
+            ..Config::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_metadata_without_retained_work_keeps_original_path() {
+        use reverie::syscalls::Syscall;
+        use reverie::syscalls::Sysno;
+        let config = missing_metadata_test_config(true);
+        for number in [Sysno::stat, Sysno::lstat, Sysno::newfstatat, Sysno::statx] {
+            let thread = crate::ThreadState::new(DetTid::from_raw(3), &config, ());
+            let mut guest = CannedAnswerGuest {
+                config: &config,
+                thread,
+                answer: GlobalResponse::OwnedFile(Ok(crate::parallel_owned::Response::Status {
+                    outstanding: false,
+                    owns: false,
+                    leased: false,
+                })),
+                requests: Mutex::new(Vec::new()),
+                share_files_on_rpc: None,
+            };
+            let tool = <crate::Detcore as reverie::Tool>::new(reverie::Pid::from_raw(3), &config);
+            let call = Syscall::from_raw(number, crate::parallel_metadata::raw_args([0; 6]));
+            assert!(
+                matches!(
+                    crate::parallel_metadata::prepare(&tool, &mut guest, call).await,
+                    Ok(None)
+                ),
+                "MISSING-META-NO-RETAINED-WORK-{number}"
+            );
+            let requests = guest.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1, "only the pre-existing Status query");
+            assert!(matches!(
+                requests[0],
+                GlobalRequest::OwnedFile(crate::parallel_owned::Request::Status(None))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_metadata_routes_refuse_record_replay_before_any_observation() {
+        use reverie::syscalls::Syscall;
+        use reverie::syscalls::Sysno;
+        for number in [Sysno::stat, Sysno::lstat, Sysno::newfstatat, Sysno::statx] {
+            for enabled in [false, true] {
+                let mut reasons = Vec::new();
+                for replay in [false, true] {
+                    let config = Config {
+                        recordreplay_modes: true,
+                        replaying: replay,
+                        ..missing_metadata_test_config(enabled)
+                    };
+                    let thread = crate::ThreadState::new(DetTid::from_raw(3), &config, ());
+                    let mut guest = CannedAnswerGuest {
+                        config: &config,
+                        thread,
+                        answer: GlobalResponse::OwnedFile(Ok(
+                            crate::parallel_owned::Response::Done,
+                        )),
+                        requests: Mutex::new(Vec::new()),
+                        share_files_on_rpc: None,
+                    };
+                    let tool =
+                        <crate::Detcore as reverie::Tool>::new(reverie::Pid::from_raw(3), &config);
+                    let call =
+                        Syscall::from_raw(number, crate::parallel_metadata::raw_args([0; 6]));
+                    let result = crate::parallel_metadata::prepare(&tool, &mut guest, call).await;
+                    if enabled {
+                        let reason = result.err().map(|e| e.to_string());
+                        assert_eq!(
+                            reason.as_deref(),
+                            Some("logical-owned-file-native-stream-required"),
+                            "MISSING-META-STREAM-PRE-PROBE-{number}"
+                        );
+                        reasons.push(reason);
+                    } else {
+                        assert!(matches!(result, Ok(None)), "MISSING-META-OFF-{number}");
+                    }
+                    assert!(
+                        guest.requests.lock().unwrap().is_empty(),
+                        "MISSING-META-STREAM-NO-RPC-{number}"
+                    );
+                }
+                if enabled {
+                    assert_eq!(reasons[0], reasons[1], "MISSING-META-STREAM-PAIR");
+                }
+            }
         }
     }
 

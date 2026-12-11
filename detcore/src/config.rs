@@ -524,6 +524,8 @@ mod tests {
         (77, "122c175d8ca988b8", "878bf500cb907b38"),
         // Ordered actual-object input check against all unjoined output leases.
         (78, "414dd21cea994a97", "878bf500cb907b38"),
+        // Failure-only metadata capture and ordered lookup-failure query.
+        (79, "d343c99e25e3cb8d", "878bf500cb907b38"),
     ];
 
     /// The lines of code, without comments or blank lines, of the type that
@@ -659,10 +661,12 @@ mod tests {
     /// The owned-file RPC and its new positional payload types. Existing model
     /// identities such as MmId and OpenFileId are not recursively inventoried
     /// here (dh-uxyyj); these items cover the new protocol's own layouts.
-    const OWNED_RPC_WIRE: [&str; 3] = [
+    const OWNED_RPC_WIRE: [&str; 5] = [
         "pub enum Request {",
         "pub enum Response {",
         "pub struct MetadataQuery {",
+        "pub enum MetadataLookupFailure {",
+        "pub struct MetadataFailureQuery {",
     ];
     const OWNED_FILE_WIRE: [&str; 5] = [
         "pub struct OwnedTaskId(",

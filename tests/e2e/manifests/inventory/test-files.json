@@ -1802,6 +1802,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/parallel_missing_metadata.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Failure-only stat-family observations with an unjoined output, native errno and fd-number comparisons, original pathname and operand cases. Prototype evidence only; real manifest coverage is deferred to Option A integration, and this registration does not claim a run."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/parallel_owned_metadata.c",
       "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
       "why": "Observes stat-family metadata of a completed creator object or a disjoint ordinary input while preserving the retained file lease. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."
