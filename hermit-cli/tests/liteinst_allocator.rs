@@ -341,12 +341,12 @@ fn qualify(
                     let directory = compiler_manifest
                         .parent()
                         .ok_or("preload leaf directory absent")?;
-                    (None, format!("path+file://{}#0.5.7", directory.display()))
+                    (None, format!("path+file://{}#0.5.8", directory.display()))
                 } else {
                     (
                         Some(source.clone()),
                         format!(
-                            "git+https://github.com/facebookexperimental/reverie.git?rev={pin}#reverie-liteinst-preload@0.5.7"
+                            "git+https://github.com/facebookexperimental/reverie.git?rev={pin}#reverie-liteinst-preload@0.5.8"
                         ),
                     )
                 };
