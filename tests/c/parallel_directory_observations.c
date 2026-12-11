@@ -59,14 +59,14 @@ int fixture_entry(const unsigned long *stack) {
     char route = argv[3][0];
     if (route!='n' && route!='x' && route!='s' && route!='l' && route!='a' && route!='o' && route!='b'
         && route!='c' && route!='r' && route!='p' && route!='v' && route!='g' && route!='d'
-        && route!='f' && route!='u' && route!='e' && route!='h' && route!='k' && route!='q') return 65;
+        && route!='f' && route!='u' && route!='e' && route!='h' && route!='k' && route!='q' && route!='i') return 65;
     char name[4096]; size_t n = 0;
     const char *p = argv[1];
     while (*p && n < 4080) name[n++] = *p++;
     if (*p) return 66;
     p = "/created"; while (*p) name[n++] = *p++; name[n] = 0;
     int channel[2] = {-1,-1};
-    if (route == 'c' || route == 'k') expect(call4(293, channel, 0, 0, 0), 0, 97);
+    if (route == 'c' || (route == 'k' || route == 'i')) expect(call4(293, channel, 0, 0, 0), 0, 97);
     long child = call4(57, 0, 0, 0, 0); if (child < 0) return 67;
     if (!child) {
         long dir = -1;
@@ -84,10 +84,12 @@ int fixture_entry(const unsigned long *stack) {
             if (route == 'e') { expect(dir, -20, 98); finish(0); }
             if (dir < 0) finish(95);
         }
-        if (route == 'k') {
+        if ((route == 'k' || route == 'i')) {
             observe(argv[2], 'n', -1);
-            dir = call4(257, -100, argv[2], 0x10000, 0);
+            long ignored_dirfd = output + 1;
+            dir = call4(257, route == 'i' ? ignored_dirfd : -100, argv[2], 0x10000, 0);
             if (dir < 0) finish(113);
+            if (route == 'i') expect(dir, ignored_dirfd, 132);
             name[n-1] = '2';
             long next = call4(257, -100, name, 1|64|128, 0600);
             if (next < 0) finish(114);
@@ -143,7 +145,7 @@ int fixture_entry(const unsigned long *stack) {
     int status = -1; long waited;
     do { waited = call4(61, child, &status, 0, 0); } while (waited == -4);
     if (waited != child || status) return 71;
-    if (route == 'k') {
+    if ((route == 'k' || route == 'i')) {
         long numbers[3];
         expect(call4(0,channel[0],numbers,sizeof(numbers),0),sizeof(numbers),117);
         expect(call4(3,channel[0],0,0,0),0,118);

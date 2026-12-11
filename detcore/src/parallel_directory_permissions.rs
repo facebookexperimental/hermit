@@ -44,17 +44,32 @@ pub(crate) fn changed_field(before: DetStat, after: DetStat) -> Option<&'static 
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct MountState {
+    pub(crate) superblock_readonly: bool,
+    pub(crate) mount_readonly: bool,
+}
+
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Attributes(BTreeMap<Vec<u8>, Vec<u8>>, u64);
+pub(crate) struct Attributes(BTreeMap<Vec<u8>, Vec<u8>>, u64, MountState);
 
 #[cfg(test)]
 impl Default for Attributes {
     fn default() -> Self {
-        Self(BTreeMap::new(), 0)
+        Self(BTreeMap::new(), 0, MountState::default())
     }
 }
 
-fn inode_attributes(stat: &libc::statx) -> Result<u64, Error> {
+fn inode_attributes(stat: &libc::statx, mount: MountState) -> Result<u64, Error> {
+    // Linux v7.1 fs/namei.c:599-608,628-637: a read-only SUPERBLOCK
+    // returns EROFS for MAY_WRITE before the immutable test. Neither flag
+    // affects read/search permission. This is not a mount-only exemption:
+    // a read-only bind of a writable superblock still requires both bits.
+    // erofs and squashfs use SB_RDONLY and may omit these attribute masks.
+    if mount.superblock_readonly {
+        return Ok(0);
+    }
     const REQUIRED: u64 = 0x10 | 0x20; // STATX_ATTR_IMMUTABLE | STATX_ATTR_APPEND
     if stat.stx_attributes_mask & REQUIRED != REQUIRED {
         return Err(error("immutable-append-unreported"));
@@ -64,6 +79,12 @@ fn inode_attributes(stat: &libc::statx) -> Result<u64, Error> {
 
 impl Attributes {
     pub(crate) fn change(&self, after: &Self) -> Option<String> {
+        if self.2.superblock_readonly != after.2.superblock_readonly {
+            return Some("superblock-readonly".into());
+        }
+        if self.2.mount_readonly != after.2.mount_readonly {
+            return Some("mount-readonly".into());
+        }
         if (self.1 ^ after.1) & 0x10 != 0 {
             return Some("immutable".into());
         }
@@ -139,7 +160,7 @@ where
         guest.memory().write_exact(path, b".\0")?;
         // fstat omits inode flags. Ask statx on this held O_PATH descriptor,
         // including ancestors: an unsupported mask is not evidence of clear
-        // flags. Linux v7.1 fs/namei.c:632-637 checks IMMUTABLE for MAY_WRITE.
+        // flags; only proved SB_RDONLY makes those flags immaterial. Linux v7.1 fs/namei.c:632-637 checks IMMUTABLE for MAY_WRITE.
         // APPEND is retained conservatively, although access() does not test it.
         guest.memory().write_exact(
             AddrMut::<u8>::from_raw(page + 16).ok_or_else(|| error("xattr-scratch-address"))?,
@@ -152,7 +173,7 @@ where
                     fd as usize,
                     page + 16,
                     libc::AT_EMPTY_PATH as usize,
-                    0x7ff,
+                    0x47ff, // STATX_BASIC_STATS | STATX_MNT_ID_UNIQUE
                     page + 2048,
                     0,
                 ),
@@ -163,7 +184,11 @@ where
             Addr::<libc::statx>::from_raw(page + 2048)
                 .ok_or_else(|| error("xattr-scratch-address"))?,
         )?;
-        let flags = inode_attributes(&stat)?;
+        if stat.stx_mask & 0x4000 == 0 || stat.stx_mnt_id == 0 {
+            return Err(error("mount-identity-unreported"));
+        }
+        let mount = crate::parallel_permission::mount_readonly(stat.stx_mnt_id)?;
+        let flags = inode_attributes(&stat, mount)?;
         let count = guest
             .inject(Syscall::from_raw(
                 Sysno::listxattrat,
@@ -237,7 +262,7 @@ where
             )?;
             values.insert(name, value);
         }
-        Ok(Attributes(values, flags))
+        Ok(Attributes(values, flags, mount))
     }
     .await;
     let cleanup = guest
@@ -325,8 +350,16 @@ mod tests {
             b"system.posix_acl_default".as_slice(),
             b"security.selinux".as_slice(),
         ] {
-            let a = Attributes(BTreeMap::from([(name.to_vec(), vec![1])]), 0);
-            let b = Attributes(BTreeMap::from([(name.to_vec(), vec![2])]), 0);
+            let a = Attributes(
+                BTreeMap::from([(name.to_vec(), vec![1])]),
+                0,
+                MountState::default(),
+            );
+            let b = Attributes(
+                BTreeMap::from([(name.to_vec(), vec![2])]),
+                0,
+                MountState::default(),
+            );
             assert!(
                 check(before, before, &a, &b)
                     .err()
@@ -368,7 +401,7 @@ mod tests {
             value.truncate(n as usize);
             values.insert(name, value);
         }
-        Attributes(values, 0)
+        Attributes(values, 0, MountState::default())
     }
     fn set_acl(file: &std::fs::File, named_permission: u16) {
         let mut value = 2_u32.to_le_bytes().to_vec();
@@ -443,12 +476,27 @@ mod tests {
         );
     }
     #[test]
+    fn mount_only_readonly_cannot_waive_inode_attribute_mask() {
+        let stat: libc::statx = unsafe { std::mem::zeroed() };
+        let mount = MountState {
+            superblock_readonly: false,
+            mount_readonly: true,
+        };
+        assert_eq!(
+            inode_attributes(&stat, mount)
+                .err()
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some("logical-directory-permission-immutable-append-unreported")
+        );
+    }
+    #[test]
     fn directory_inode_attribute_mask_is_required_and_bits_are_compared() {
         let mut stat: libc::statx = unsafe { std::mem::zeroed() };
         for mask in [0, 0x10, 0x20] {
             stat.stx_attributes_mask = mask;
             assert_eq!(
-                inode_attributes(&stat)
+                inode_attributes(&stat, MountState::default())
                     .err()
                     .map(|e| e.to_string())
                     .as_deref(),
@@ -457,14 +505,21 @@ mod tests {
         }
         stat.stx_attributes_mask = 0x30;
         stat.stx_attributes = 0xffff;
-        assert_eq!(inode_attributes(&stat).unwrap(), 0x30);
+        assert_eq!(
+            inode_attributes(&stat, MountState::default()).unwrap(),
+            0x30
+        );
         let empty = Attributes::default();
         assert_eq!(
-            empty.change(&Attributes(BTreeMap::new(), 0x10)).as_deref(),
+            empty
+                .change(&Attributes(BTreeMap::new(), 0x10, MountState::default()))
+                .as_deref(),
             Some("immutable")
         );
         assert_eq!(
-            empty.change(&Attributes(BTreeMap::new(), 0x20)).as_deref(),
+            empty
+                .change(&Attributes(BTreeMap::new(), 0x20, MountState::default()))
+                .as_deref(),
             Some("append")
         );
     }

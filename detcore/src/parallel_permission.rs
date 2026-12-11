@@ -309,6 +309,31 @@ fn parse_mount_type(buffer: &[u8], expected: u64) -> Result<(u64, String), Error
     Ok((u64_at(24), mount_string(buffer, 36)?))
 }
 
+fn parse_mount_readonly(buffer: &[u8], expected: u64) -> Result<permissions::MountState, Error> {
+    // Linux include/uapi/linux/mount.h: stable 512-byte statmount header.
+    // fs/namespace.c:5296-5316 reports actual s_flags separately from mnt_attr.
+    if buffer.len() < 512 {
+        return Err(error("mount-readonly-short-header"));
+    }
+    let u32_at = |at| u32::from_ne_bytes(buffer[at..at + 4].try_into().unwrap());
+    let u64_at = |at| u64::from_ne_bytes(buffer[at..at + 8].try_into().unwrap());
+    if !(512..=buffer.len()).contains(&(u32_at(0) as usize))
+        || u64_at(8) & 0x03 != 0x03
+        || expected == 0
+        || u64_at(40) != expected
+    {
+        return Err(error("mount-readonly-receipt-mismatch"));
+    }
+    Ok(permissions::MountState {
+        superblock_readonly: u32_at(32) & 1 != 0, // SB_RDONLY
+        mount_readonly: u64_at(64) & 1 != 0,      // MOUNT_ATTR_RDONLY
+    })
+}
+
+pub(crate) fn mount_readonly(mount: u64) -> Result<permissions::MountState, Error> {
+    parse_mount_readonly(&mount_receipt(mount, 0x03)?, mount)
+}
+
 fn retained_mount_type(mount: u64) -> Result<(u64, String), Error> {
     parse_mount_type(&mount_receipt(mount, 0x23)?, mount)
 }
@@ -684,7 +709,9 @@ impl RetainedDirectory {
         if self.inner.pin != old
             || new <= old
             || self.inner.ancestors.iter().any(|a| a.pin == new)
-            || self.inner.shape.dirfd == old
+            // Linux ignores dirfd for an absolute pathname. Empty and
+            // relative paths still depend on that descriptor.
+            || (!self.inner.path.starts_with(b"/") && self.inner.shape.dirfd == old)
         {
             return Err(error("directory-pin-relocation-invalid"));
         }
@@ -1073,6 +1100,71 @@ mod tests {
         bytes[36..40].copy_from_slice(&0_u32.to_ne_bytes());
         bytes[520] = b'x';
         assert!(parse_mount_type(&bytes, 77).is_err(), "unterminated type");
+    }
+
+    #[test]
+    fn mount_readonly_requires_both_masks_and_retained_identity() {
+        let mut bytes = [0_u8; 512];
+        bytes[0..4].copy_from_slice(&512_u32.to_ne_bytes());
+        bytes[8..16].copy_from_slice(&3_u64.to_ne_bytes());
+        bytes[40..48].copy_from_slice(&77_u64.to_ne_bytes());
+        for sb in [false, true] {
+            for mount in [false, true] {
+                bytes[32..36].copy_from_slice(&u32::from(sb).to_ne_bytes());
+                bytes[64..72].copy_from_slice(&u64::from(mount).to_ne_bytes());
+                let state = parse_mount_readonly(&bytes, 77).unwrap();
+                assert_eq!(state.superblock_readonly, sb);
+                assert_eq!(state.mount_readonly, mount);
+            }
+        }
+        assert!(parse_mount_readonly(&bytes[..511], 77).is_err());
+        assert!(parse_mount_readonly(&bytes, 78).is_err());
+        assert!(parse_mount_readonly(&bytes, 0).is_err());
+        for mask in [0_u64, 1, 2] {
+            bytes[8..16].copy_from_slice(&mask.to_ne_bytes());
+            assert!(parse_mount_readonly(&bytes, 77).is_err(), "mask={mask}");
+        }
+        bytes[8..16].copy_from_slice(&3_u64.to_ne_bytes());
+        bytes[0..4].copy_from_slice(&513_u32.to_ne_bytes());
+        assert!(parse_mount_readonly(&bytes, 77).is_err());
+    }
+
+    #[test]
+    fn directory_relocation_consults_dirfd_only_for_relative_or_empty_path() {
+        let (_dir, _file, before) = directory_stat_fixture();
+        for path in [b"/ordinary".as_slice(), b"ordinary", b""] {
+            let mut directory = RetainedDirectory {
+                inner: RetainedLookup {
+                    shape: Shape {
+                        dirfd: 6,
+                        path_address: Some(1),
+                        flags: if path.is_empty() {
+                            libc::AT_EMPTY_PATH as u32
+                        } else {
+                            0
+                        },
+                    },
+                    path: path.to_vec(),
+                    pin: 6,
+                    before,
+                    kind: Kind::Directory,
+                    attributes: Some(permissions::Attributes::default()),
+                    ancestors: vec![],
+                    mount_id: Some(77),
+                },
+            };
+            let result = directory.relocate_selected(6, 7);
+            if path.starts_with(b"/") {
+                assert!(result.is_ok(), "ABSOLUTE-DIRFD-IGNORED");
+                assert_eq!(directory.proof_fds(), vec![7]);
+            } else {
+                assert_eq!(
+                    result.err().map(|e| e.to_string()).as_deref(),
+                    Some("logical-owned-file-access-directory-pin-relocation-invalid")
+                );
+                assert_eq!(directory.proof_fds(), vec![6]);
+            }
+        }
     }
 
     #[test]
@@ -1727,6 +1819,7 @@ mod directory_attribute_callsite_tests {
         armed: bool,
         attribute_reads: usize,
         change_on: usize,
+        mask_override: Option<u64>,
     }
     #[reverie::tool]
     impl GlobalRPC<GlobalState> for NativeObserver {
@@ -1805,6 +1898,12 @@ mod directory_attribute_callsite_tests {
             if result == -1 {
                 return Err(Errno::new(unsafe { *libc::__errno_location() }));
             }
+            if nr == Sysno::statx && a.arg3 & 0x7ff != 0 {
+                if let Some(mask) = self.mask_override {
+                    let stat = unsafe { &mut *(a.arg4 as *mut libc::statx) };
+                    stat.stx_attributes_mask = mask;
+                }
+            }
             if self.armed && nr == Sysno::statx && a.arg3 & 0x7ff != 0 {
                 self.attribute_reads += 1;
                 if self.attribute_reads == self.change_on {
@@ -1853,6 +1952,7 @@ mod directory_attribute_callsite_tests {
                 armed: false,
                 attribute_reads: 0,
                 change_on: site,
+                mask_override: None,
             };
             let tool = <Detcore as Tool>::new(guest.pid(), guest.config());
             let before = DetStat::from(
@@ -1962,6 +2062,7 @@ mod directory_attribute_callsite_tests {
                 armed: false,
                 attribute_reads: 0,
                 change_on: 0,
+                mask_override: None,
             };
             let result = crate::parallel_directories::duplicate_proof_pin(&mut guest, pin).await;
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &old) }, 0);
@@ -1978,5 +2079,203 @@ mod directory_attribute_callsite_tests {
                     .contains("proof-slot-duplicate")
             );
         });
+    }
+    fn readonly_mount_reader_case(mode: u8, test: &str) {
+        const CHILD: &str = "HERMIT_DIRECTORY_READONLY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new("/usr/bin/unshare")
+                .args(["--user", "--map-root-user", "--mount"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            print!("{}", String::from_utf8_lossy(&output.stdout));
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            assert!(output.status.success(), "READONLY-NAMESPACE-CHILD-{mode}");
+            return;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = std::ffi::CString::new(dir.path().as_os_str().as_bytes()).unwrap();
+        // This process was created in fresh user and mount namespaces above.
+        // Private propagation prevents changes from escaping that namespace.
+        assert_eq!(
+            unsafe {
+                libc::mount(
+                    std::ptr::null(),
+                    c"/".as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_PRIVATE | libc::MS_REC,
+                    std::ptr::null(),
+                )
+            },
+            0,
+            "private mount propagation setup"
+        );
+        assert_eq!(
+            unsafe {
+                libc::mount(
+                    c"tmpfs".as_ptr(),
+                    target.as_ptr(),
+                    c"tmpfs".as_ptr(),
+                    libc::MS_NODEV | libc::MS_NOSUID,
+                    std::ptr::null(),
+                )
+            },
+            0,
+            "fresh private tmpfs setup"
+        );
+        struct MountCleanup(std::ffi::CString);
+        impl Drop for MountCleanup {
+            fn drop(&mut self) {
+                // The target is the fresh private tmpfs, never a host mount.
+                let _ = unsafe { libc::umount2(self.0.as_ptr(), libc::MNT_DETACH) };
+            }
+        }
+        let _mount = MountCleanup(target.clone());
+        if mode == 3 {
+            assert_eq!(
+                unsafe {
+                    libc::mount(
+                        target.as_ptr(),
+                        target.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND,
+                        std::ptr::null(),
+                    )
+                },
+                0,
+                "private bind setup"
+            );
+        }
+        let pin = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(dir.path())
+            .unwrap();
+        let remount = || {
+            let flags =
+                libc::MS_REMOUNT | libc::MS_RDONLY | if mode == 3 { libc::MS_BIND } else { 0 };
+            assert_eq!(
+                unsafe {
+                    libc::mount(
+                        std::ptr::null(),
+                        target.as_ptr(),
+                        std::ptr::null(),
+                        flags,
+                        std::ptr::null(),
+                    )
+                },
+                0,
+                "private readonly remount setup"
+            );
+            assert_eq!(unsafe { libc::access(target.as_ptr(), libc::W_OK) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EROFS)
+            );
+        };
+        futures::executor::block_on(async {
+            let mut guest = NativeObserver {
+                inner: InjectGuest::new(Ok(0)),
+                armed: false,
+                attribute_reads: 0,
+                change_on: 0,
+                mask_override: None,
+            };
+            let tool = <Detcore as Tool>::new(guest.pid(), guest.config());
+            let mount = mount_id(&mut guest, pin.as_raw_fd()).await.unwrap();
+            if mode < 2 {
+                remount();
+                let receipt = mount_receipt(mount, 0x03).unwrap();
+                assert_eq!(
+                    u64::from_ne_bytes(receipt[8..16].try_into().unwrap()) & 3,
+                    3
+                );
+                assert_ne!(
+                    u32::from_ne_bytes(receipt[32..36].try_into().unwrap()) & 1,
+                    0,
+                    "fixture must have a readonly SUPERBLOCK"
+                );
+                guest.mask_override = Some(if mode == 0 { 0 } else { 0x10 });
+                let error = permissions::read(&mut guest, pin.as_raw_fd())
+                    .await
+                    .err()
+                    .map(|e| e.to_string());
+                assert!(
+                    error.is_none(),
+                    "READONLY-SUPERBLOCK-MISSING-MASK-{mode}: {error:?}"
+                );
+            } else {
+                let before_stat = DetStat::from(
+                    tool.inject_fstat(&mut guest, pin.as_raw_fd())
+                        .await
+                        .unwrap(),
+                );
+                let before = permissions::read(&mut guest, pin.as_raw_fd())
+                    .await
+                    .unwrap();
+                remount();
+                let receipt = mount_receipt(mount, 0x03).unwrap();
+                let sb_ro = u32::from_ne_bytes(receipt[32..36].try_into().unwrap()) & 1 != 0;
+                let mount_ro = u64::from_ne_bytes(receipt[64..72].try_into().unwrap()) & 1 != 0;
+                assert_eq!(
+                    sb_ro,
+                    mode == 2,
+                    "distinguish superblock from bind readonly"
+                );
+                assert!(mount_ro);
+                let after_stat = DetStat::from(
+                    tool.inject_fstat(&mut guest, pin.as_raw_fd())
+                        .await
+                        .unwrap(),
+                );
+                let after = permissions::read(&mut guest, pin.as_raw_fd())
+                    .await
+                    .unwrap();
+                let error = permissions::check(before_stat, after_stat, &before, &after)
+                    .err()
+                    .map(|e| e.to_string());
+                let expected = if mode == 2 {
+                    "changed-field=superblock-readonly"
+                } else {
+                    "changed-field=mount-readonly"
+                };
+                assert!(
+                    error.as_deref().is_some_and(|s| s.contains(expected)),
+                    "DIRECTORY-READONLY-REMOUNT-{mode}: {error:?}"
+                );
+            }
+        });
+    }
+    #[test]
+    fn directory_readonly_superblock_squashfs_mask() {
+        readonly_mount_reader_case(
+            0,
+            "parallel_permission::directory_attribute_callsite_tests::directory_readonly_superblock_squashfs_mask",
+        );
+    }
+    #[test]
+    fn directory_readonly_superblock_erofs_mask() {
+        readonly_mount_reader_case(
+            1,
+            "parallel_permission::directory_attribute_callsite_tests::directory_readonly_superblock_erofs_mask",
+        );
+    }
+    #[test]
+    fn directory_readonly_superblock_remount() {
+        readonly_mount_reader_case(
+            2,
+            "parallel_permission::directory_attribute_callsite_tests::directory_readonly_superblock_remount",
+        );
+    }
+    #[test]
+    fn directory_readonly_bind_remount() {
+        readonly_mount_reader_case(
+            3,
+            "parallel_permission::directory_attribute_callsite_tests::directory_readonly_bind_remount",
+        );
     }
 }

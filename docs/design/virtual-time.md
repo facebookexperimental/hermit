@@ -1335,10 +1335,23 @@ churn changes it without changing permission. Listing/reading errors refuse;
 an unavailable observer is not an empty attribute set. Linux `listxattrat` and
 `getxattrat` read the held directory through `.`, because their empty-path fd
 helper does not accept `O_PATH`. `statx(AT_EMPTY_PATH)` reads the inode flags
-from the held pin. Both attribute-mask bits must be reported; otherwise the
-proof refuses as `logical-directory-permission-immutable-append-unreported`.
-There is no autofs exemption: this host's `/home` autofs does not report the
-bits, so a proof crossing that ancestor refuses.
+from the held pin. A `statmount` receipt for its UNIQUE mount ID also retains
+the superblock's `SB_RDONLY` and the separate mount `MOUNT_ATTR_RDONLY`.
+Both states are compared on every held-object and lookup recheck. Unsupported
+interfaces, missing masks or mismatched mount identity refuse by name.
+
+On a writable superblock both inode-attribute mask bits must be reported;
+otherwise the proof refuses as
+`logical-directory-permission-immutable-append-unreported`. A proved read-only
+superblock makes those bits immaterial: Linux v7.1 `fs/namei.c:599-608,628-637`
+returns EROFS for MAY_WRITE before IMMUTABLE, and neither bit affects
+read/search. This preserves the proof rule for erofs and squashfs, which use
+read-only superblocks but omit one or both bits. A read-only bind on a writable
+superblock cannot borrow that exception. Real private-tmpfs remount tests
+exercise the production reader with controlled missing masks; actual erofs
+and squashfs image execution remains UNPROVEN. There is no autofs exemption:
+this host's writable `/home` autofs does not report the bits, so a proof
+crossing it refuses.
 
 Linux supplies the actual permission answer with the original credentials.
 The proof does not replace Linux v7.1 `generic_permission` (fs/namei.c:516,
@@ -1371,7 +1384,9 @@ consume and revalidate the proof.
 Proof descriptors must not change the guest's lowest-free-fd allocation.
 Before the original open, the selected pin is duplicated and its old, lowest
 slot released; the real open must return that slot. The object stays pinned
-throughout. A single-holder native fd-table guard excludes threads and
+throughout. The relocation checks the original dirfd operand only for
+relative or empty paths; Linux ignores it for absolute paths. A single-holder
+native fd-table guard excludes threads and
 CLONE_FILES sharers before directory proof allocation and on rechecks.
 Duplicate failure, including EMFILE, is a named proof refusal rather than a
 fabricated guest errno. The final open-handler return checks that every proof
@@ -1432,10 +1447,14 @@ close, native/model fields, and content/enumeration/alias refusal controls.
 The saved C binary and its source snapshot are bound separately in each receipt.
 
 - The no-search-directory native-parity failure remains FAILED.
-- A read-only remount can preserve the mount ID and change W_OK to EROFS;
-  mount state is a stable-external-state premise. Removing ctime also loses
-  its change-and-restore detection margin. Encryption/key and non-xattr LSM
-  policy changes are not independently authenticated by these snapshots.
+- Read-only superblock and mount changes now produce a named changed-field
+  refusal even when the mount ID is unchanged. External change-and-restore
+  still evades a net-state comparison; removing ctime loses its extra detection
+  margin. A btrfs read-only subvolume is a separate, unobserved state: its owner
+  can flip the root flag without changing the compared inode or mount fields
+  (fs/btrfs/ioctl.c:1282-1324, fs/btrfs/inode.c:9381-9394, Linux v7.1).
+  Stable external subvolume state, idmaps, credentials, encryption/key and
+  non-xattr LSM policy remain premises.
 - Stale directory-proof entries after close_range or dup2/dup3 may cause
   false refusals; per-use identity does not turn them into new authority.
 - Four immutable production-call-site mutants are killed. A combined mutant
