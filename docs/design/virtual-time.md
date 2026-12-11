@@ -1328,13 +1328,17 @@ uninterrupted ordered effect custody, with live owner/incarnation and
 unjoined-lease disjointness checks.
 
 Before and after the real operation, it checks each retained directory and
-its lookup again: inode, mount, mode, uid, gid, POSIX access/default ACLs and
-all listed security xattrs. Refusals identify the changed field or xattr name,
+its lookup again: inode, mount, mode, uid, gid, IMMUTABLE and APPEND
+attributes, POSIX access/default ACLs and all listed security xattrs. Refusals identify the changed field or xattr name,
 without publishing its value. Ctime is deliberately excluded: unrelated entry
 churn changes it without changing permission. Listing/reading errors refuse;
 an unavailable observer is not an empty attribute set. Linux `listxattrat` and
 `getxattrat` read the held directory through `.`, because their empty-path fd
-helper does not accept `O_PATH`.
+helper does not accept `O_PATH`. `statx(AT_EMPTY_PATH)` reads the inode flags
+from the held pin. Both attribute-mask bits must be reported; otherwise the
+proof refuses as `logical-directory-permission-immutable-append-unreported`.
+There is no autofs exemption: this host's `/home` autofs does not report the
+bits, so a proof crossing that ancestor refuses.
 
 Linux supplies the actual permission answer with the original credentials.
 The proof does not replace Linux v7.1 `generic_permission` (fs/namei.c:516,
@@ -1363,6 +1367,17 @@ and open-file identity, then checks the actual fd's inode, mount and flags.
 Every success route must complete that proof. An internal probe errno or an
 alternate modeled success cannot replace the original open. Error results also
 consume and revalidate the proof.
+
+Proof descriptors must not change the guest's lowest-free-fd allocation.
+Before the original open, the selected pin is duplicated and its old, lowest
+slot released; the real open must return that slot. The object stays pinned
+throughout. A single-holder native fd-table guard excludes threads and
+CLONE_FILES sharers before directory proof allocation and on rechecks.
+Duplicate failure, including EMFILE, is a named proof refusal rather than a
+fabricated guest errno. The final open-handler return checks that every proof
+fd is closed before publishing either success or an original Linux errno.
+The one-free-slot capacity control uses a real native syscall seam in a unit
+subprocess; the profile does not admit a runtime RLIMIT_NOFILE mutation.
 
 `parallel_directories::DirectoryProof` lives in a separate private runtime
 descriptor map, never in `parallel_input_descriptors` (which grants input
@@ -1417,6 +1432,16 @@ close, native/model fields, and content/enumeration/alias refusal controls.
 The saved C binary and its source snapshot are bound separately in each receipt.
 
 - The no-search-directory native-parity failure remains FAILED.
+- A read-only remount can preserve the mount ID and change W_OK to EROFS;
+  mount state is a stable-external-state premise. Removing ctime also loses
+  its change-and-restore detection margin. Encryption/key and non-xattr LSM
+  policy changes are not independently authenticated by these snapshots.
+- Stale directory-proof entries after close_range or dup2/dup3 may cause
+  false refusals; per-use identity does not turn them into new authority.
+- Four immutable production-call-site mutants are killed. A combined mutant
+  suppressing the older mode/uid/gid/xattr comparisons at those call sites
+  survives the full suite; production-path coverage is integration debt
+  (dh-b475sl). Predicate-only tests are not claimed to close it.
 - Newly opened directory fds have runtime coverage; inherited unproved fds
   remain refused. No launcher inheritance route was added.
 - Overlay/unknown backing, symlink, magic-link, rendered-entry,

@@ -678,6 +678,29 @@ impl RetainedDirectory {
             },
         })
     }
+    /// The first probe owns the guest's lowest free slot. Keep its object
+    /// pinned while moving that pin out of the slot the original open needs.
+    pub(crate) fn relocate_selected(&mut self, old: i32, new: i32) -> Result<(), Error> {
+        if self.inner.pin != old
+            || new <= old
+            || self.inner.ancestors.iter().any(|a| a.pin == new)
+            || self.inner.shape.dirfd == old
+        {
+            return Err(error("directory-pin-relocation-invalid"));
+        }
+        self.inner.pin = new;
+        for ancestor in &mut self.inner.ancestors {
+            if ancestor.lookup.dirfd == old {
+                ancestor.lookup.dirfd = new;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn proof_fds(&self) -> Vec<i32> {
+        std::iter::once(self.inner.pin)
+            .chain(self.inner.ancestors.iter().map(|a| a.pin))
+            .collect()
+    }
     pub(crate) fn identity(&self) -> (crate::types::RawInode, u64) {
         (
             self.inner.before.raw_inode(),
@@ -1648,5 +1671,312 @@ mod tests {
             "DIRFD-ANCESTRY must traverse .."
         );
         assert_eq!(lookup.flags, 0);
+    }
+}
+
+// Native observer seam: the production RetainedLookup::validate, its actual
+// injection sites and actual relookups run here. Only a statx attribute receipt
+// is varied, since setting IMMUTABLE needs CAP_LINUX_IMMUTABLE.
+#[cfg(test)]
+mod directory_attribute_callsite_tests {
+    use std::os::fd::AsRawFd;
+
+    use reverie::GlobalRPC;
+    use reverie::GlobalTool;
+    use reverie::Pid;
+    use reverie::Stack;
+    use reverie::Tool;
+    use reverie::syscalls::LocalMemory;
+    use reverie::syscalls::SyscallInfo;
+
+    use super::*;
+    use crate::GlobalState;
+    use crate::record_or_replay::NoopTool;
+    use crate::syscall_hot_path_tests::InjectGuest;
+
+    struct LocalScratch(Box<[u128; 256]>);
+    struct LocalGuard {
+        _bytes: Box<[u128; 256]>,
+    }
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {}
+    }
+    impl Stack for LocalScratch {
+        type StackGuard = LocalGuard;
+        fn size(&self) -> usize {
+            0
+        }
+        fn capacity(&self) -> usize {
+            4096
+        }
+        fn push<'a, V>(&mut self, _: V) -> Addr<'a, V> {
+            panic!("unused push")
+        }
+        fn reserve<'a, V>(&mut self) -> AddrMut<'a, V> {
+            assert!(std::mem::size_of::<V>() <= 4096);
+            assert!(std::mem::align_of::<V>() <= 16);
+            AddrMut::from_raw(self.0.as_mut_ptr() as usize).unwrap()
+        }
+        fn commit(self) -> Result<LocalGuard, Errno> {
+            Ok(LocalGuard { _bytes: self.0 })
+        }
+    }
+
+    struct NativeObserver {
+        inner: InjectGuest<NoopTool>,
+        armed: bool,
+        attribute_reads: usize,
+        change_on: usize,
+    }
+    #[reverie::tool]
+    impl GlobalRPC<GlobalState> for NativeObserver {
+        async fn send_rpc(
+            &self,
+            _: <GlobalState as GlobalTool>::Request,
+        ) -> <GlobalState as GlobalTool>::Response {
+            panic!("retained lookup must not issue an RPC")
+        }
+        fn config(&self) -> &crate::Config {
+            &self.inner.config
+        }
+    }
+    #[reverie::tool]
+    impl Guest<Detcore> for NativeObserver {
+        type Memory = LocalMemory;
+        type Stack = LocalScratch;
+        fn pid(&self) -> Pid {
+            self.inner.pid()
+        }
+        fn tid(&self) -> Pid {
+            self.inner.tid()
+        }
+        fn ppid(&self) -> Option<Pid> {
+            None
+        }
+        fn memory(&self) -> LocalMemory {
+            LocalMemory::new()
+        }
+        fn thread_state(&self) -> &crate::ThreadState<()> {
+            self.inner.thread_state()
+        }
+        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<()> {
+            self.inner.thread_state_mut()
+        }
+        async fn regs(&mut self) -> libc::user_regs_struct {
+            panic!("no registers")
+        }
+        async fn stack(&mut self) -> LocalScratch {
+            LocalScratch(Box::new([0; 256]))
+        }
+        async fn daemonize(&mut self) {
+            panic!("no daemon")
+        }
+        async fn inject<S: SyscallInfo>(&mut self, call: S) -> Result<i64, Errno> {
+            let (nr, a) = call.into_parts();
+            assert!(
+                matches!(
+                    nr,
+                    Sysno::mmap
+                        | Sysno::munmap
+                        | Sysno::openat2
+                        | Sysno::close
+                        | Sysno::fstat
+                        | Sysno::statx
+                        | Sysno::fstatfs
+                        | Sysno::listxattrat
+                        | Sysno::getxattrat
+                        | Sysno::fcntl
+                ),
+                "unexpected injection {nr}"
+            );
+            // All pointers belong to LocalMemory, and the allowlist excludes
+            // namespace, credential, file-content and inode-attribute mutation.
+            let result = unsafe {
+                libc::syscall(
+                    nr as libc::c_long,
+                    a.arg0,
+                    a.arg1,
+                    a.arg2,
+                    a.arg3,
+                    a.arg4,
+                    a.arg5,
+                )
+            };
+            if result == -1 {
+                return Err(Errno::new(unsafe { *libc::__errno_location() }));
+            }
+            if self.armed && nr == Sysno::statx && a.arg3 & 0x7ff != 0 {
+                self.attribute_reads += 1;
+                if self.attribute_reads == self.change_on {
+                    let stat = unsafe { &mut *(a.arg4 as *mut libc::statx) };
+                    assert_eq!(
+                        stat.stx_attributes_mask & 0x30,
+                        0x30,
+                        "fixture filesystem must report immutable and append"
+                    );
+                    stat.stx_attributes ^= 0x10;
+                }
+            }
+            Ok(result as i64)
+        }
+        async fn tail_inject<S: SyscallInfo>(&mut self, _: S) -> reverie::Never {
+            panic!("no tail injection")
+        }
+        fn set_timer(&mut self, _: reverie::TimerSchedule) -> Result<(), Error> {
+            panic!("no timer")
+        }
+        fn set_timer_precise(&mut self, _: reverie::TimerSchedule) -> Result<(), Error> {
+            panic!("no timer")
+        }
+        fn read_clock(&mut self) -> Result<u64, Error> {
+            panic!("no clock")
+        }
+    }
+
+    fn immutable_at_observer_site(site: usize) {
+        futures::executor::block_on(async {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::OpenOptionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let selected = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH)
+                .open(dir.path())
+                .unwrap();
+            let parent = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH)
+                .open(dir.path())
+                .unwrap();
+            let mut guest = NativeObserver {
+                inner: InjectGuest::new(Ok(0)),
+                armed: false,
+                attribute_reads: 0,
+                change_on: site,
+            };
+            let tool = <Detcore as Tool>::new(guest.pid(), guest.config());
+            let before = DetStat::from(
+                tool.inject_fstat(&mut guest, selected.as_raw_fd())
+                    .await
+                    .unwrap(),
+            );
+            let attrs = permissions::read(&mut guest, selected.as_raw_fd())
+                .await
+                .unwrap();
+            let mount = mount_id(&mut guest, selected.as_raw_fd()).await.unwrap();
+            let shape = Shape {
+                dirfd: libc::AT_FDCWD,
+                path_address: Some(1),
+                flags: 0,
+            };
+            let path = dir.path().as_os_str().as_bytes().to_vec();
+            let proof = RetainedLookup {
+                shape,
+                path: path.clone(),
+                pin: selected.as_raw_fd(),
+                before,
+                kind: Kind::Directory,
+                attributes: Some(attrs.clone()),
+                mount_id: Some(mount),
+                ancestors: vec![PrefixAncestor {
+                    lookup: shape,
+                    path,
+                    pin: parent.as_raw_fd(),
+                    before,
+                    mount_id: mount,
+                    attributes: Some(attrs),
+                }],
+            };
+            assert!(
+                proof.validate(&tool, &mut guest).await.is_ok(),
+                "unchanged production proof must validate before mutation"
+            );
+            guest.armed = true;
+            guest.attribute_reads = 0;
+            let failure = proof
+                .validate(&tool, &mut guest)
+                .await
+                .err()
+                .map(|e| e.to_string());
+            assert!(
+                failure
+                    .as_deref()
+                    .is_some_and(|s| s.contains("changed-field=immutable")),
+                "DIRECTORY-IMMUTABLE-PRODUCTION-CALLSITE-{site}: {failure:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn directory_immutable_retained_selected_callsite() {
+        immutable_at_observer_site(1);
+    }
+    #[test]
+    fn directory_immutable_relookup_selected_callsite() {
+        immutable_at_observer_site(2);
+    }
+    #[test]
+    fn directory_immutable_retained_ancestor_callsite() {
+        immutable_at_observer_site(3);
+    }
+    #[test]
+    fn directory_immutable_relookup_ancestor_callsite() {
+        immutable_at_observer_site(4);
+    }
+    #[test]
+    fn directory_pin_capacity_real_one_free_slot() {
+        const FLAG: &str = "HERMIT_DIRECTORY_PIN_CAPACITY_CHILD";
+        const TEST: &str = "parallel_permission::directory_attribute_callsite_tests::directory_pin_capacity_real_one_free_slot";
+        if std::env::var_os(FLAG).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(FLAG, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "REAL-PROOF-CAPACITY child");
+            return;
+        }
+        futures::executor::block_on(async {
+            use std::os::unix::ffi::OsStrExt;
+            let dir = tempfile::tempdir().unwrap();
+            let path = std::ffi::CString::new(dir.path().as_os_str().as_bytes()).unwrap();
+            let fd = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+            assert!(fd >= 0);
+            assert_eq!(unsafe { libc::close(fd) }, 0);
+            let mut old: libc::rlimit = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut old) }, 0);
+            let limit = libc::rlimit {
+                rlim_cur: (fd + 1) as libc::rlim_t,
+                rlim_max: old.rlim_max,
+            };
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+            // With exactly one slot free, the original Linux directory open
+            // succeeds. A retained O_PATH proof occupies that same last slot.
+            let native = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+            assert_eq!(native, fd);
+            assert_eq!(unsafe { libc::close(native) }, 0);
+            let pin = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+            assert_eq!(pin, fd);
+            let mut guest = NativeObserver {
+                inner: InjectGuest::new(Ok(0)),
+                armed: false,
+                attribute_reads: 0,
+                change_on: 0,
+            };
+            let result = crate::parallel_directories::duplicate_proof_pin(&mut guest, pin).await;
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &old) }, 0);
+            assert_eq!(unsafe { libc::close(pin) }, 0);
+            let failure = result.err();
+            assert!(
+                matches!(failure, Some(Error::Tool(_))),
+                "REAL-PROOF-CAPACITY must refuse by name, never leak EMFILE: {failure:?}"
+            );
+            assert!(
+                failure
+                    .unwrap()
+                    .to_string()
+                    .contains("proof-slot-duplicate")
+            );
+        });
     }
 }

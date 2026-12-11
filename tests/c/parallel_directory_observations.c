@@ -59,14 +59,14 @@ int fixture_entry(const unsigned long *stack) {
     char route = argv[3][0];
     if (route!='n' && route!='x' && route!='s' && route!='l' && route!='a' && route!='o' && route!='b'
         && route!='c' && route!='r' && route!='p' && route!='v' && route!='g' && route!='d'
-        && route!='f' && route!='u' && route!='e' && route!='h') return 65;
+        && route!='f' && route!='u' && route!='e' && route!='h' && route!='k' && route!='q') return 65;
     char name[4096]; size_t n = 0;
     const char *p = argv[1];
     while (*p && n < 4080) name[n++] = *p++;
     if (*p) return 66;
     p = "/created"; while (*p) name[n++] = *p++; name[n] = 0;
     int channel[2] = {-1,-1};
-    if (route == 'c') expect(call4(293, channel, 0, 0, 0), 0, 97);
+    if (route == 'c' || route == 'k') expect(call4(293, channel, 0, 0, 0), 0, 97);
     long child = call4(57, 0, 0, 0, 0); if (child < 0) return 67;
     if (!child) {
         long dir = -1;
@@ -78,11 +78,38 @@ int fixture_entry(const unsigned long *stack) {
         if (output < 0) finish(68);
         expect(call4(1, output, "x", 1, 0), 1, 69);
         if (route == 'o' || route=='r' || route=='p' || route=='v' || route=='g'
-            || route=='d' || route=='f' || route=='u' || route=='e' || route=='h') {
+            || route=='d' || route=='f' || route=='u' || route=='e' || route=='h' || route=='q') {
             dir = route=='h' ? call4(2, argv[2], 0x10000, 0, 0)
                 : call4(257, -100, argv[2], route=='u' ? 0 : 0x10000, 0);
             if (route == 'e') { expect(dir, -20, 98); finish(0); }
             if (dir < 0) finish(95);
+        }
+        if (route == 'k') {
+            observe(argv[2], 'n', -1);
+            dir = call4(257, -100, argv[2], 0x10000, 0);
+            if (dir < 0) finish(113);
+            name[n-1] = '2';
+            long next = call4(257, -100, name, 1|64|128, 0600);
+            if (next < 0) finish(114);
+            long numbers[] = {output, dir, next};
+            expect(call4(1,channel[1],numbers,sizeof(numbers),0),sizeof(numbers),115);
+            expect(call4(3,next,0,0,0),0,116);
+        }
+        if (route == 'q') {
+            struct stat st;
+            struct statx sx;
+            expect(call4(262,dir,"child",&st,0),0,121); directory(&st);
+            expect(call6(332,dir,(long)"child",0,0x7ff,(long)&sx,0),0,122);
+            if ((sx.stx_mode&S_IFMT)!=S_IFDIR) finish(123);
+            expect(call4(262,dir,"input.dat",&st,0),0,124);
+            if ((st.st_mode&S_IFMT)!=S_IFREG) finish(125);
+            expect(call4(269,dir,"input.dat",4,0),0,126);
+            expect(call4(439,dir,"missing",0,0),-2,127);
+            expect(call4(439,dir,"input.dat/child",0,0),-20,128);
+            expect(call4(269,dir,"child",1,0),0,129);
+            long sub=call4(257,dir,"child",0x10000,0);
+            if (sub<0) finish(130);
+            expect(call4(3,sub,0,0,0),0,131);
         }
         char buffer[4096];
         if (route=='r') { expect(call4(0,dir,buffer,1,0),-21,99); finish(0); }
@@ -116,6 +143,13 @@ int fixture_entry(const unsigned long *stack) {
     int status = -1; long waited;
     do { waited = call4(61, child, &status, 0, 0); } while (waited == -4);
     if (waited != child || status) return 71;
+    if (route == 'k') {
+        long numbers[3];
+        expect(call4(0,channel[0],numbers,sizeof(numbers),0),sizeof(numbers),117);
+        expect(call4(3,channel[0],0,0,0),0,118);
+        expect(call4(3,channel[1],0,0,0),0,119);
+        return call4(1,1,numbers,sizeof(numbers),0)==sizeof(numbers) ? 0 : 120;
+    }
     if (route=='c') {
         uint64_t fields[21];
         expect(call4(0,channel[0],fields,sizeof(fields),0),sizeof(fields),109);

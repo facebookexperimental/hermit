@@ -8484,6 +8484,12 @@ impl<T: RecordOrReplay> Detcore<T> {
                     if let Some(PropertyOpen::Unknown(name)) = unknown {
                         property_unknown = Some(name);
                     }
+                    if let Some(opening) = directory.as_deref_mut() {
+                        Box::pin(crate::parallel_directories::before_original_open(
+                            self, guest, opening,
+                        ))
+                        .await?;
+                    }
                     let first = self.record_or_replay(guest, Syscall::Openat(call)).await;
                     if let Some(opening) = parallel_input.as_deref_mut()
                         && let Ok(fd) = first.as_ref()

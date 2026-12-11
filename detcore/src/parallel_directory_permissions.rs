@@ -44,11 +44,32 @@ pub(crate) fn changed_field(before: DetStat, after: DetStat) -> Option<&'static 
     }
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct Attributes(BTreeMap<Vec<u8>, Vec<u8>>);
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Attributes(BTreeMap<Vec<u8>, Vec<u8>>, u64);
+
+#[cfg(test)]
+impl Default for Attributes {
+    fn default() -> Self {
+        Self(BTreeMap::new(), 0)
+    }
+}
+
+fn inode_attributes(stat: &libc::statx) -> Result<u64, Error> {
+    const REQUIRED: u64 = 0x10 | 0x20; // STATX_ATTR_IMMUTABLE | STATX_ATTR_APPEND
+    if stat.stx_attributes_mask & REQUIRED != REQUIRED {
+        return Err(error("immutable-append-unreported"));
+    }
+    Ok(stat.stx_attributes & stat.stx_attributes_mask & REQUIRED)
+}
 
 impl Attributes {
     pub(crate) fn change(&self, after: &Self) -> Option<String> {
+        if (self.1 ^ after.1) & 0x10 != 0 {
+            return Some("immutable".into());
+        }
+        if (self.1 ^ after.1) & 0x20 != 0 {
+            return Some("append".into());
+        }
         self.0
             .keys()
             .chain(after.0.keys())
@@ -116,6 +137,33 @@ where
     let result = async {
         let path = AddrMut::<u8>::from_raw(page).ok_or_else(|| error("xattr-scratch-address"))?;
         guest.memory().write_exact(path, b".\0")?;
+        // fstat omits inode flags. Ask statx on this held O_PATH descriptor,
+        // including ancestors: an unsupported mask is not evidence of clear
+        // flags. Linux v7.1 fs/namei.c:632-637 checks IMMUTABLE for MAY_WRITE.
+        // APPEND is retained conservatively, although access() does not test it.
+        guest.memory().write_exact(
+            AddrMut::<u8>::from_raw(page + 16).ok_or_else(|| error("xattr-scratch-address"))?,
+            b"\0",
+        )?;
+        guest
+            .inject(Syscall::from_raw(
+                Sysno::statx,
+                SyscallArgs::new(
+                    fd as usize,
+                    page + 16,
+                    libc::AT_EMPTY_PATH as usize,
+                    0x7ff,
+                    page + 2048,
+                    0,
+                ),
+            ))
+            .await
+            .map_err(|e| error(format!("inode-attributes-unproven-{e}")))?;
+        let stat: libc::statx = guest.memory().read_value(
+            Addr::<libc::statx>::from_raw(page + 2048)
+                .ok_or_else(|| error("xattr-scratch-address"))?,
+        )?;
+        let flags = inode_attributes(&stat)?;
         let count = guest
             .inject(Syscall::from_raw(
                 Sysno::listxattrat,
@@ -189,7 +237,7 @@ where
             )?;
             values.insert(name, value);
         }
-        Ok(Attributes(values))
+        Ok(Attributes(values, flags))
     }
     .await;
     let cleanup = guest
@@ -277,8 +325,8 @@ mod tests {
             b"system.posix_acl_default".as_slice(),
             b"security.selinux".as_slice(),
         ] {
-            let a = Attributes(BTreeMap::from([(name.to_vec(), vec![1])]));
-            let b = Attributes(BTreeMap::from([(name.to_vec(), vec![2])]));
+            let a = Attributes(BTreeMap::from([(name.to_vec(), vec![1])]), 0);
+            let b = Attributes(BTreeMap::from([(name.to_vec(), vec![2])]), 0);
             assert!(
                 check(before, before, &a, &b)
                     .err()
@@ -320,7 +368,7 @@ mod tests {
             value.truncate(n as usize);
             values.insert(name, value);
         }
-        Attributes(values)
+        Attributes(values, 0)
     }
     fn set_acl(file: &std::fs::File, named_permission: u16) {
         let mut value = 2_u32.to_le_bytes().to_vec();
@@ -392,6 +440,32 @@ mod tests {
                 .err()
                 .is_some_and(|e| e.to_string().contains("changed-field=mode")),
             "REAL-ANCESTOR-CHMOD"
+        );
+    }
+    #[test]
+    fn directory_inode_attribute_mask_is_required_and_bits_are_compared() {
+        let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+        for mask in [0, 0x10, 0x20] {
+            stat.stx_attributes_mask = mask;
+            assert_eq!(
+                inode_attributes(&stat)
+                    .err()
+                    .map(|e| e.to_string())
+                    .as_deref(),
+                Some("logical-directory-permission-immutable-append-unreported")
+            );
+        }
+        stat.stx_attributes_mask = 0x30;
+        stat.stx_attributes = 0xffff;
+        assert_eq!(inode_attributes(&stat).unwrap(), 0x30);
+        let empty = Attributes::default();
+        assert_eq!(
+            empty.change(&Attributes(BTreeMap::new(), 0x10)).as_deref(),
+            Some("immutable")
+        );
+        assert_eq!(
+            empty.change(&Attributes(BTreeMap::new(), 0x20)).as_deref(),
+            Some("append")
         );
     }
 }

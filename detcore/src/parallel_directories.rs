@@ -76,6 +76,8 @@ fn validate_completion(
 use reverie::Guest;
 use reverie::syscalls::Close;
 use reverie::syscalls::Fcntl;
+use reverie::syscalls::FcntlCmd::F_DUPFD_CLOEXEC;
+use reverie::syscalls::FcntlCmd::F_GETFD;
 use reverie::syscalls::FcntlCmd::F_GETFL;
 use reverie::syscalls::Openat;
 
@@ -90,6 +92,7 @@ use crate::types::FdSlot;
 
 fn binding<T>(state: &ThreadState<T>, fd: i32) -> Result<DescriptorBinding, Error> {
     let owner = LeaseOwner::from_thread_state(state)?;
+    require_private_table(state, owner)?;
     let tracked = state
         .tracked_open_file_id(fd)
         .ok_or_else(|| refuse("fd-untracked"))?;
@@ -161,12 +164,21 @@ where
     Ok(())
 }
 
+fn require_private_table<T>(state: &ThreadState<T>, owner: LeaseOwner) -> Result<(), Error> {
+    let table = state.file_metadata.lock().unwrap();
+    if !table.held_only_by(owner.process) || table.native_exec_files_id() != owner.files {
+        return Err(refuse("proof-fd-table-shared-or-unknown"));
+    }
+    Ok(())
+}
+
 fn query_current<G, T>(guest: &G, query: &Query) -> Result<(), Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
 {
     crate::parallel_metadata::current(guest, query)?;
+    require_private_table(guest.thread_state(), query.owner)?;
     if crate::parallel_access::lookup_base(guest.thread_state(), &query.path, query.args[0] as i32)
         != query.base
     {
@@ -185,6 +197,7 @@ pub(crate) struct Opening {
     original: Option<i32>,
     original_errno: Option<i32>,
     installed: Option<DescriptorBinding>,
+    expected_native_fd: Option<i32>,
 }
 
 pub(crate) async fn probe_open<G, T>(
@@ -197,13 +210,14 @@ where
     T: RecordOrReplay,
 {
     stream(guest)?;
+    let owner = LeaseOwner::from_thread_state(guest.thread_state())?;
+    require_private_table(guest.thread_state(), owner)?;
     if !open_flags(call.flags().bits()) {
         return Err(refuse("open-flags-unsupported"));
     }
     let (number, args) = crate::parallel_metadata::parts(call.into());
     let path = crate::parallel_access::read_path(guest, args[1])?;
     check_lookup_base(tool, guest, call.dirfd(), &path).await?;
-    let owner = LeaseOwner::from_thread_state(guest.thread_state())?;
     let base = crate::parallel_access::lookup_base(guest.thread_state(), &path, call.dirfd())
         .ok_or_else(|| refuse("lookup-base-unproven"))?;
     let shape = Shape {
@@ -237,6 +251,7 @@ where
             original: None,
             original_errno: None,
             installed: None,
+            expected_native_fd: None,
         }))
     }
     .await;
@@ -244,6 +259,70 @@ where
         let _ = guest.inject(Close::new().with_fd(pin)).await;
     }
     result
+}
+
+pub(crate) async fn duplicate_proof_pin<G, T>(guest: &mut G, fd: i32) -> Result<i32, Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    // Any failure, including EMFILE, belongs to the proof, not the guest open.
+    let copied = guest
+        .inject(Fcntl::new().with_fd(fd).with_cmd(F_DUPFD_CLOEXEC(0)))
+        .await
+        .map_err(|e| refuse(&format!("proof-slot-duplicate-{e}")))?;
+    i32::try_from(copied).map_err(|_| refuse("proof-slot-duplicate-invalid-fd"))
+}
+
+/// Runs immediately before the original Linux open, with no intervening guest
+/// injection. The first O_PATH probe took Linux's lowest free descriptor. Move
+/// only that retained reference, then release its old slot. No object is ever
+/// unpinned, and every ancestor lookup continues to name the moved reference.
+/// The exclusive effect and single-holder table rule exclude fd allocators.
+pub(crate) async fn before_original_open<G, T>(
+    tool: &Detcore<T>,
+    guest: &mut G,
+    opening: &mut Opening,
+) -> Result<(), Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    query_current(guest, &opening.query)?;
+    if opening.expected_native_fd.is_some() {
+        return Err(refuse("duplicate-open-preparation"));
+    }
+    opening.retained.validate(tool, guest).await?;
+    let old = opening.pin;
+    let new = duplicate_proof_pin(guest, old).await?;
+    if let Err(error) = opening.retained.relocate_selected(old, new) {
+        let _ = guest.inject(Close::new().with_fd(new)).await;
+        return Err(error);
+    }
+    opening.pin = new;
+    guest
+        .inject(Close::new().with_fd(old))
+        .await
+        .map_err(|e| refuse(&format!("proof-slot-release-{e}")))?;
+    opening.expected_native_fd = Some(old);
+    Ok(())
+}
+
+async fn require_pins_closed<G, T>(guest: &mut G, pins: &[i32]) -> Result<(), Error>
+where
+    G: Guest<Detcore<T>>,
+    T: RecordOrReplay,
+{
+    for fd in pins {
+        match guest
+            .inject(Fcntl::new().with_fd(*fd).with_cmd(F_GETFD))
+            .await
+        {
+            Err(reverie::syscalls::Errno::EBADF) => {}
+            other => return Err(refuse(&format!("proof-fd-still-open-{fd}: {other:?}"))),
+        }
+    }
+    Ok(())
 }
 
 async fn actual<G, T>(tool: &Detcore<T>, guest: &mut G, fd: i32) -> Result<Identity, Error>
@@ -281,6 +360,9 @@ where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
 {
+    if opening.expected_native_fd.is_none() {
+        return Err(refuse("original-open-without-free-slot"));
+    }
     match result {
         Ok(fd) => original_open(tool, guest, opening, *fd as i32).await,
         Err(errno) => {
@@ -320,6 +402,9 @@ where
     T: RecordOrReplay,
 {
     query_current(guest, &opening.query)?;
+    if opening.expected_native_fd != Some(fd) {
+        return Err(refuse("native-open-changed-lowest-free-fd"));
+    }
     opening
         .retained
         .validate(tool, guest)
@@ -361,6 +446,9 @@ where
     T: RecordOrReplay,
 {
     query_current(guest, &opening.query)?;
+    if opening.expected_native_fd != Some(fd) {
+        return Err(refuse("native-open-changed-lowest-free-fd"));
+    }
     opening
         .retained
         .validate(tool, guest)
@@ -407,12 +495,16 @@ where
     };
     let validation = opening.retained.validate(tool, guest).await;
     let native_error = original_error_matches(opening.original_errno, &result);
+    let pins = opening.retained.proof_fds();
     let ancestors = opening.retained.close(guest).await;
     let closed = guest.inject(Close::new().with_fd(opening.pin)).await;
     validation.map_err(|e| refuse(&format!("final-proof-{e}")))?;
     native_error?;
     ancestors?;
     closed.map_err(|e| refuse(&format!("pin-cleanup-{e}")))?;
+    // This is the final handler return boundary, not only a test assertion.
+    // No original success or errno is published with a live proof descriptor.
+    require_pins_closed(guest, &pins).await?;
     if result.is_ok() && !completed {
         return Err(refuse("open-completion-missing"));
     }
@@ -691,5 +783,75 @@ mod tests {
             )
             .is_ok()
         );
+    }
+    #[test]
+    fn directory_pin_capacity_failure_is_not_a_guest_errno() {
+        use crate::record_or_replay::NoopTool;
+        use crate::syscall_hot_path_tests::InjectGuest;
+        futures::executor::block_on(async {
+            let mut guest = InjectGuest::<NoopTool>::new(Err(reverie::syscalls::Errno::EMFILE));
+            let failure = duplicate_proof_pin(&mut guest, 6).await.unwrap_err();
+            assert!(
+                matches!(failure, Error::Tool(_)),
+                "PROOF-CAPACITY must not leak EMFILE"
+            );
+            assert!(failure.to_string().contains("proof-slot-duplicate"));
+            assert_eq!(
+                guest.injected().len(),
+                1,
+                "a failed dup never closes the original pin"
+            );
+        });
+    }
+
+    #[test]
+    fn directory_final_return_requires_all_proof_descriptors_closed() {
+        use crate::record_or_replay::NoopTool;
+        use crate::syscall_hot_path_tests::InjectGuest;
+        futures::executor::block_on(async {
+            let mut closed = InjectGuest::<NoopTool>::new(Err(reverie::syscalls::Errno::EBADF));
+            assert!(require_pins_closed(&mut closed, &[7, 8, 9]).await.is_ok());
+            assert_eq!(closed.injected().len(), 3);
+            let mut live = InjectGuest::<NoopTool>::new(Ok(0));
+            assert!(
+                require_pins_closed(&mut live, &[7, 8, 9])
+                    .await
+                    .err()
+                    .is_some_and(|e| e.to_string().contains("proof-fd-still-open-7"))
+            );
+        });
+    }
+
+    #[test]
+    fn directory_proof_refuses_thread_process_and_unknown_fd_table_sharers() {
+        let mut owner = binding().owner;
+        let config = crate::Config::default();
+        let state = ThreadState::new(owner.process, &config, ());
+        owner.files = state.file_metadata.lock().unwrap().native_exec_files_id();
+        assert!(require_private_table(&state, owner).is_ok());
+        state
+            .file_metadata
+            .lock()
+            .unwrap()
+            .join_holder(owner.process);
+        assert!(
+            require_private_table(&state, owner).err().is_some_and(
+                |e| e.to_string() == "logical-directory-proof-fd-table-shared-or-unknown"
+            )
+        );
+        state
+            .file_metadata
+            .lock()
+            .unwrap()
+            .hold_alone(owner.process);
+        state
+            .file_metadata
+            .lock()
+            .unwrap()
+            .join_holder(crate::types::DetTid::from_raw(99));
+        assert!(require_private_table(&state, owner).is_err());
+        let mut wrong_owner = owner;
+        wrong_owner.process = crate::types::DetTid::from_raw(99);
+        assert!(require_private_table(&state, wrong_owner).is_err());
     }
 }
