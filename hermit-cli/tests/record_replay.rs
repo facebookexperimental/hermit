@@ -3667,6 +3667,55 @@ fn record_fcntl_queries_replay_the_struct_they_write() {
     );
 }
 
+/// The ioctls that set or read a descriptor's asynchronous-I/O owner or mode,
+/// or read a terminal's line discipline, record and replay as Linux answers
+/// them: FIOASYNC, FIOSETOWN and SIOCSPGRP, whose status is all they return,
+/// and TIOCGETD, FIOGETOWN and SIOCGPGRP, which write an int back. A
+/// recording stopped Hermit at any of them that succeeded, and a replay at
+/// any of them, failed or not
+/// (https://github.com/facebookexperimental/hermit/issues/605).
+/// `tests/c/record_replay_async_ioctls.c` runs natively, then under record
+/// start --strict --verify --verify-strict, which must print Linux's lines
+/// and replay at canonical bitwise parity; its query lines start from -1, so
+/// a replay that wrote no int back would print -1. Its `failing` mode makes
+/// only calls Linux refuses with ENOTTY, which record as errors.
+#[test]
+fn record_replays_the_async_io_and_line_discipline_ioctls() {
+    let _guard = hermit_record_lock();
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("hermit-cli should be inside the repository");
+    let build = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the guest build directory");
+    let guest = build.path().join("record_replay_async_ioctls");
+    let compilation = Command::new("cc")
+        .args(["-O0", "-g", "-Wall", "-Wextra", "-Werror"])
+        .arg(repository.join("tests/c/record_replay_async_ioctls.c"))
+        .arg("-o")
+        .arg(&guest)
+        .output()
+        .expect("failed to run cc for the async ioctl guest");
+    assert!(compilation.status.success(), "{compilation:?}");
+    for (mode, args) in [
+        ("succeeding", &[][..]),
+        ("failing", &[OsStr::new("failing")][..]),
+    ] {
+        let native = Command::new(&guest)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("failed to run the async ioctl guest natively");
+        assert!(native.status.success(), "native {mode}: {native:?}");
+        let linux = String::from_utf8(native.stdout).expect("the guest prints ASCII");
+        let output =
+            canonical_record_replay_command(&format!("async ioctls, {mode}"), &guest, args);
+        assert!(
+            output.contains(&linux),
+            "{mode}: the recording must print Linux's lines:\n{linux}\nbut printed:\n{output}"
+        );
+    }
+}
+
 /// A recording of SEEK_END on a directory descriptor replays: the recorded
 /// answer is the host directory's size (btrfs) or hash cookie (ext4), which
 /// the replay's materialized directory need not give, and the replayer

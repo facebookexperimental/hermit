@@ -2456,6 +2456,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/record_replay_async_ioctls.c",
+      "runner": "hermit-cli/tests/record_replay.rs",
+      "why": "tests/c/record_replay_async_ioctls.c is owned by hermit-cli/tests/record_replay.rs: record_replays_the_async_io_and_line_discipline_ioctls compiles it and runs it natively and under record start --strict --verify --verify-strict, requiring Linux's answers to FIOSETOWN, SIOCSPGRP, FIOGETOWN, SIOCGPGRP, FIOASYNC and TIOCGETD, and in its failing mode to FIOSETOWN and TIOCGETD on a pipe (ENOTTY), to record and replay at canonical bitwise parity (https://github.com/facebookexperimental/hermit/issues/605). It stays a fixture because a generic manifest cannot compare a native run with a record/replay run."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/record_replay_chaos_race.c",
       "runner": "hermit-cli/tests/record_replay.rs",
       "why": "tests/c/record_replay_chaos_race.c is owned by hermit-cli/tests/record_replay.rs: The record/replay integration suite compiles this workload, whose output is the interleaving of four threads that append to a shared buffer, and checks that recordings made under hermit record start --chaos with several seeds record more than one interleaving and that each replay prints its recording's."

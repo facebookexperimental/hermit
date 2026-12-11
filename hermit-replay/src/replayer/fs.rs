@@ -1316,6 +1316,24 @@ impl Replayer {
         ) {
             self.handle_replayed_side_effect(guest, Syscall::from(syscall), "ioctl")
                 .await
+        } else if crate::event::ioctl_status_only(&request) {
+            next_event!(guest, Return)
+        } else if let Some(buffer) = crate::event::ioctl_int_output(&request) {
+            // The recorded status, and on success the int the call wrote
+            // (`crate::event::ioctl_int_output`).
+            let recorded = next_event!(guest, Return);
+            if recorded.is_ok() {
+                let bytes = next_event!(guest, Bytes)?;
+                assert_eq!(
+                    bytes.len(),
+                    crate::event::IOCTL_INT_OUTPUT_SIZE,
+                    "recorded ioctl output has the wrong size"
+                );
+                guest
+                    .memory()
+                    .write_exact(buffer.ok_or(Errno::EFAULT)?, &bytes)?;
+            }
+            recorded
         } else if request.direction() == ioctl::Direction::Read {
             let output = next_event!(guest, Ioctl)?;
             request.write_output(&mut guest.memory(), &output)?;

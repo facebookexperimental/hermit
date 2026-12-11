@@ -1315,8 +1315,18 @@ impl Recorder {
         } else if matches!(
             request,
             ioctl::Request::FIOCLEX | ioctl::Request::FIONCLEX | ioctl::Request::FIONBIO(_)
-        ) {
+        ) || crate::event::ioctl_status_only(&request)
+        {
             self.record_event(guest, Ok(SyscallEvent::Return(ret)));
+        } else if let Some(buffer) = crate::event::ioctl_int_output(&request) {
+            // The status, then the int the call wrote, which replay writes
+            // back (`crate::event::ioctl_int_output`).
+            self.record_event(guest, Ok(SyscallEvent::Return(ret)));
+            let mut bytes = vec![0; crate::event::IOCTL_INT_OUTPUT_SIZE];
+            let read = buffer
+                .ok_or(Errno::EFAULT)
+                .and_then(|buffer| guest.memory().read_exact(buffer, &mut bytes));
+            self.record_event(guest, read.map(|()| SyscallEvent::Bytes(bytes)));
         } else if let Some(output) = request.read_output(&guest.memory()).transpose() {
             // This ioctl request has an associated output.
             self.record_event(guest, output.map(SyscallEvent::Ioctl));

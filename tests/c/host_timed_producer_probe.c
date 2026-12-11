@@ -18,7 +18,8 @@
  *                  socket or an O_ASYNC descriptor, O_ASYNC for a descriptor
  *                  with an owner, a lease, a directory notification), the
  *                  ones that do not (F_SETSIG alone, an owner for a plain
- *                  pipe, O_ASYNC with no owner, every disarm), and the answers
+ *                  pipe, O_ASYNC with no owner, every disarm, the owner
+ *                  queries FIOGETOWN and SIOCGPGRP), and the answers
  *                  Linux gives before it arms anything (EBADF, ENOTDIR,
  *                  EINVAL, ENOTTY). Every arming that succeeds is disarmed
  *                  before anything could make its descriptor signal, and
@@ -60,6 +61,12 @@
 #endif
 #ifndef SIOCSPGRP
 #define SIOCSPGRP 0x8902
+#endif
+#ifndef FIOGETOWN
+#define FIOGETOWN 0x8903
+#endif
+#ifndef SIOCGPGRP
+#define SIOCGPGRP 0x8904
 #endif
 
 static const char *errno_name(int error) {
@@ -205,6 +212,15 @@ static int fcntl_family(void) {
   report("F_SETOWN_EX(F_OWNER_PID, 0) on a socket", set_owner_ex(fds[0], F_OWNER_PID, 0));
   report("ioctl(FIOSETOWN, 0) on a socket", ioctl_int(fds[0], FIOSETOWN, 0));
   report("ioctl(SIOCSPGRP, 0) on a socket", ioctl_int(fds[0], SIOCSPGRP, 0));
+  /* The owner queries write the owner back through their argument. */
+  {
+    int owner = -1;
+    long rc = ioctl(fds[0], FIOGETOWN, &owner);
+    printf("ioctl(FIOGETOWN) on that socket: rc=%ld owner=%d\n", rc, owner);
+    owner = -1;
+    rc = ioctl(fds[0], SIOCGPGRP, &owner);
+    printf("ioctl(SIOCGPGRP) on that socket: rc=%ld owner=%d\n", rc, owner);
+  }
   /* Allowed: O_ASYNC on an unowned socket. */
   report("F_SETFL(O_ASYNC) on an unowned socket", set_async(fds[0], 1));
   report("F_SETFL(~O_ASYNC) on an unowned socket", set_async(fds[0], 0));

@@ -37,6 +37,38 @@ pub fn deterministic_ioctl_error(request: &ioctl::Request<'_>) -> Option<Errno> 
     }
 }
 
+/// Whether `request` is an ioctl Reverie decodes that only reads its
+/// argument, so recording keeps its status alone and replay returns it: the
+/// asynchronous-I/O controls `FIOASYNC`, `FIOSETOWN` and `SIOCSPGRP`. Reverie's
+/// output reader has no arm for them (`ioctl::Request::read_output` and
+/// `direction` panic), so a recording that reached one stopped Hermit
+/// (<https://github.com/facebookexperimental/hermit/issues/605>).
+pub fn ioctl_status_only(request: &ioctl::Request<'_>) -> bool {
+    matches!(
+        request,
+        ioctl::Request::FIOASYNC(_) | ioctl::Request::FIOSETOWN(_) | ioctl::Request::SIOCSPGRP(_)
+    )
+}
+
+/// The `int` an ioctl Reverie decodes writes back through its argument, for
+/// the requests its output reader has no arm for: `TIOCGETD` (a terminal's
+/// line discipline) and the owner queries `FIOGETOWN` and `SIOCGPGRP`.
+/// Recording keeps the status and, on success, those bytes, and replay
+/// writes them back, as for `fcntl_output`. `None` for any other request;
+/// `Some(None)` for a null argument.
+pub fn ioctl_int_output(request: &ioctl::Request<'_>) -> Option<Option<AddrMut<'static, u8>>> {
+    let address = match request {
+        ioctl::Request::TIOCGETD(address)
+        | ioctl::Request::FIOGETOWN(address)
+        | ioctl::Request::SIOCGPGRP(address) => address.map(|address| address.as_raw()),
+        _ => return None,
+    };
+    Some(address.and_then(AddrMut::from_raw))
+}
+
+/// The size of the `int` [`ioctl_int_output`] names.
+pub const IOCTL_INT_OUTPUT_SIZE: usize = std::mem::size_of::<libc::c_int>();
+
 // TODO-HUMAN-REVIEW(PR-3601)
 /// Returns the output buffer and its size for an xattr query (`getxattr`,
 /// `lgetxattr`, `fgetxattr` and the `listxattr` family), or `None` for any
@@ -690,6 +722,45 @@ mod tests {
         let request = ioctl::Request::Other(SIOCETHTOOL - 1, 0x1234);
 
         assert_eq!(deterministic_ioctl_error(&request), None);
+    }
+
+    /// The asynchronous-I/O controls record their status alone; TIOCGETD and
+    /// the owner queries record the int they write; every other request is
+    /// neither. Each of these requests decodes from its raw number as the
+    /// typed request named here.
+    #[test]
+    fn async_io_ioctls_record_their_status_or_their_int() {
+        let at = 0x7000_usize;
+        for (raw, status_only, int_output) in [
+            (0x5452, true, false),       // FIOASYNC
+            (0x8901, true, false),       // FIOSETOWN
+            (0x8902, true, false),       // SIOCSPGRP
+            (0x5424, false, true),       // TIOCGETD
+            (0x8903, false, true),       // FIOGETOWN
+            (0x8904, false, true),       // SIOCGPGRP
+            (0x5401, false, false),      // TCGETS
+            (0x5421, false, false),      // FIONBIO
+            (0x8004_54cf, false, false), // TUNGETFEATURES
+        ] {
+            let request = ioctl::Request::from_raw(raw, at);
+            assert!(
+                !matches!(request, ioctl::Request::Other(..)) || raw == 0x8004_54cf,
+                "{raw:#x} decodes as {request:?}"
+            );
+            assert_eq!(ioctl_status_only(&request), status_only, "{request:?}");
+            assert_eq!(
+                ioctl_int_output(&request).map(|address| address.map(|a| a.as_raw())),
+                int_output.then_some(Some(at)),
+                "{request:?}"
+            );
+        }
+        assert!(
+            matches!(
+                ioctl_int_output(&ioctl::Request::TIOCGETD(None)),
+                Some(None)
+            ),
+            "a null argument"
+        );
     }
 
     #[test]
