@@ -227,7 +227,8 @@ rust_library(
             },
             "package": {"name": "hermit-run"},
             # Preserve upstream's explicit feature requirements for these
-            # integration tests; Cargo must not select them without LiteInst.
+            # integration tests; Cargo must not select them without LiteInst,
+            # nor the skid-ranking runs without Detcore's test-only hook.
             "test": [
                 {
                     "name": "liteinst_allocator",
@@ -236,6 +237,10 @@ rust_library(
                 {
                     "name": "liteinst_stacks",
                     "required-features": ["liteinst"],
+                },
+                {
+                    "name": "skid_refusal_ranking",
+                    "required-features": ["detcore/rcb-overshoot-test-hook"],
                 },
             ],
         },

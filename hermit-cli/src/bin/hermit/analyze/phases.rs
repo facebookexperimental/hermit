@@ -4642,14 +4642,14 @@ impl AnalyzeOpts {
     ) -> anyhow::Result<bool> {
         match terminal_outcome {
             Some(outcome @ detcore::TerminalOutcome::GuestDeadlock) => Err(Error::new(
-                crate::app::container::SchedulerOutcome(outcome),
+                crate::app::container::SchedulerOutcome(outcome, None),
             )
             .context(
                 "an analyze trial ended on a deadlock under Hermit's model, which is \
                      neither on nor off target",
             )),
             Some(outcome @ detcore::TerminalOutcome::VirtualTimeout { .. }) => Err(Error::new(
-                crate::app::container::SchedulerOutcome(outcome),
+                crate::app::container::SchedulerOutcome(outcome, None),
             )
             .context(
                 "an analyze trial was stopped by --virtual-timeout, which is neither on \
@@ -8641,7 +8641,8 @@ mod tests {
                 matches!(
                     error.downcast_ref::<crate::app::container::SchedulerOutcome>(),
                     Some(crate::app::container::SchedulerOutcome(
-                        detcore::TerminalOutcome::GuestDeadlock
+                        detcore::TerminalOutcome::GuestDeadlock,
+                        _
                     ))
                 ),
                 "{target:?}: {error:#}"
@@ -8674,7 +8675,7 @@ mod tests {
             assert!(
                 matches!(
                     error.downcast_ref::<crate::app::container::SchedulerOutcome>(),
-                    Some(crate::app::container::SchedulerOutcome(o)) if *o == outcome
+                    Some(crate::app::container::SchedulerOutcome(o, _)) if *o == outcome
                 ),
                 "{target:?}: {error:#}"
             );

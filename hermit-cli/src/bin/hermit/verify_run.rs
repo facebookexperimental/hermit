@@ -729,7 +729,9 @@ fn compare_with_application(
     if let Some(outcome) = outcome1
         && outcome1 == TerminalOutcome::from_fields(guest_deadlock2, virtual_timeout2)
     {
-        return Err(Error::new(super::container::SchedulerOutcome(outcome)));
+        return Err(Error::new(super::container::SchedulerOutcome(
+            outcome, None,
+        )));
     }
     Ok(outcome.guest_status)
 }

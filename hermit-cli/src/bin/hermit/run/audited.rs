@@ -599,24 +599,30 @@ impl RunOpts {
                 if native.is_some() {
                     return Err(Error::msg("native exec does not run audited runs"));
                 }
-                let claims_determinism = options.effective_det_config().sequentialize_threads;
-                let (status, output, outcome) =
-                    options.run_in_container(&child_global, true, identity)?;
+                // The claim the run's finish reads too (`claims_determinism`):
+                // one computation, so the two loss decisions agree.
+                let claims_determinism = options.claims_determinism(super::RunCapture::Audited);
+                let (status, output, outcome) = options
+                    .run_in_container(&child_global, super::RunCapture::Audited, identity)
+                    // A failed run names its losses, as a plain run's does
+                    // (`apply_determinism_loss_contract`): among such failures
+                    // is the refusal of a finished run's loss beneath a skid
+                    // report, which says the reasons are named above.
+                    .inspect_err(|_| {
+                        super::print_determinism_loss_lines();
+                    })?;
                 if outcome.is_some() {
                     return Ok((status, output, outcome, None));
                 }
                 // A run that lost determinism is refused, as a plain run
                 // refuses it, and leaves no record. The refusal crosses back
-                // to the parent as a capture failure, since an error's type
-                // does not.
+                // to the parent by its kind (`FailureKind::DeterminismLoss`),
+                // as it does from beneath a skid report, so the run takes the
+                // same class with or without one.
                 if let Err(error) =
                     super::apply_determinism_loss_contract(claims_determinism, Ok(status))
                 {
-                    let failure = CaptureFailure {
-                        refusal: true,
-                        message: format!("--audit records no run that lost determinism: {error:#}"),
-                    };
-                    return Ok((status, output, None, Some(Err(failure))));
+                    return Err(error.context("--audit records no run that lost determinism"));
                 }
                 let captured =
                     capture_writable_view(&roots, Path::new(OUTBOX), objects).and_then(|walked| {

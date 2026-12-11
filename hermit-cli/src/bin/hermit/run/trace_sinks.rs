@@ -726,8 +726,10 @@ mod tests {
         std::fs::remove_file(&trace).unwrap();
         let kept = [
             (
-                Error::msg("deadlock")
-                    .context(SchedulerOutcome(detcore::TerminalOutcome::GuestDeadlock)),
+                Error::msg("deadlock").context(SchedulerOutcome(
+                    detcore::TerminalOutcome::GuestDeadlock,
+                    None,
+                )),
                 "a scheduler terminal outcome",
             ),
             (

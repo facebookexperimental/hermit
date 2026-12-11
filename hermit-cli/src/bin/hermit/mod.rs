@@ -1200,7 +1200,7 @@ fn block_write_signals_until_exit() {
 fn terminal_outcome_of(error: &Error) -> Option<detcore::TerminalOutcome> {
     error
         .downcast_ref::<SchedulerOutcome>()
-        .map(|SchedulerOutcome(outcome)| *outcome)
+        .map(|SchedulerOutcome(outcome, _)| *outcome)
         .or_else(|| {
             error
                 .downcast_ref::<hermit::SchedulerEndedRun>()
@@ -2926,7 +2926,7 @@ mod tests {
             ),
         ] {
             for error in [
-                Error::new(SchedulerOutcome(outcome)),
+                Error::new(SchedulerOutcome(outcome, None)),
                 Error::new(hermit::SchedulerEndedRun::new(outcome, None)),
             ] {
                 assert_eq!(failure_exit_code(&error), code);

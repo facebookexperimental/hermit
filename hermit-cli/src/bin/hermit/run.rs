@@ -18669,7 +18669,12 @@ impl RunOpts {
                 }
                 #[cfg(not(all(feature = "exec-stop-launcher", feature = "liteinst")))]
                 let _ = mapped_image;
-                options.run_in_container(&global, capture_output, identity)
+                let capture = if capture_output {
+                    RunCapture::Trial
+                } else {
+                    RunCapture::Plain
+                };
+                options.run_in_container(&global, capture, identity)
             },
         )?;
         #[cfg(all(feature = "exec-stop-launcher", feature = "liteinst"))]
@@ -19497,7 +19502,7 @@ impl RunOpts {
                     outcome,
                     native_record,
                     match terminal_outcome {
-                        Some(ended) => Err(Error::new(SchedulerOutcome(ended))),
+                        Some(ended) => Err(Error::new(SchedulerOutcome(ended, None))),
                         None => Ok(output.status),
                     },
                 )
@@ -20472,7 +20477,7 @@ impl RunOpts {
         if let Some(outcome) = terminal_outcome1
             && terminal_outcome1 == terminal_outcome2
         {
-            return Err(Error::new(SchedulerOutcome(outcome)));
+            return Err(Error::new(SchedulerOutcome(outcome, None)));
         }
         Ok(status)
     }
@@ -22892,7 +22897,7 @@ impl RunOpts {
     fn run_in_container(
         &self,
         global: &GlobalOpts,
-        capture_output: bool,
+        capture: RunCapture,
         identity_sources: Option<&IdentityGuard>,
     ) -> Result<(ExitStatus, Option<Output>, Option<detcore::TerminalOutcome>), Error> {
         let _guard = global.init_tracing_for_backend(self.runtime_backend());
@@ -22916,35 +22921,45 @@ impl RunOpts {
 
         let timeout = self.run_timeout();
         let summary_json = self.summary_json.clone();
+        // The run claims determinism only where its caller refuses a finished
+        // run's loss itself (`RunCapture`), so that a skid report beside a
+        // loss decides nothing a run without one would not. One computation,
+        // which the audited run's loss contract reads too.
+        let claims_determinism = self.claims_determinism(capture);
         // A terminal outcome the backend unwound (a deadlock under Hermit's
         // model, a virtual timeout) is a finished run that returns
         // `hermit::SchedulerEndedRun`. A plain run reports it by its class
-        // line; a caller that captures the output (analyze) keeps the output,
-        // whose status is the outcome's, with the outcome that says the guest
-        // did not exit with it.
-        if capture_output {
-            hermit::SchedulerEndedRun::output_of(hermit::run_with_output_backend_timeout(
+        // line; a caller that captures the output keeps the output, whose
+        // status is the outcome's, with the outcome that says the guest did
+        // not exit with it ([`RunCapture::finish`]). Neither a trial nor an
+        // audited run accepts the outcome as a result, so beside a skid
+        // overshoot it stays the run's failure, with the skid refusal as its
+        // context.
+        if capture == RunCapture::Plain {
+            let result = hermit::run_with_backend_timeout_claiming(
                 command,
                 config,
                 self.summary,
                 &summary_json,
                 backend,
                 timeout,
-            ))
-            .map(|(out, outcome)| (out.status, Some(out), outcome))
-        } else {
-            // Read before the configuration moves into the run.
-            let claims_determinism = config.sequentialize_threads;
-            let result = hermit::run_with_backend_timeout(
-                command,
-                config,
-                self.summary,
-                &summary_json,
-                backend,
-                timeout,
+                claims_determinism,
             );
             apply_determinism_loss_contract(claims_determinism, result)
                 .map(|status| (status, None, None))
+        } else {
+            let result = hermit::run_with_output_backend_timeout_claiming(
+                command,
+                config,
+                self.summary,
+                &summary_json,
+                backend,
+                timeout,
+                claims_determinism,
+            );
+            capture
+                .finish(result)
+                .map(|(out, outcome)| (out.status, Some(out), outcome))
         }
     }
 
@@ -23063,10 +23078,17 @@ impl RunOpts {
         // verifying process refuses the comparison from the latch.
         print_determinism_loss_lines();
         // A run that ended with a terminal outcome carries its output in
-        // `hermit::SchedulerEndedRun`; one that also overshot its skid stays that
-        // refusal.
+        // `hermit::SchedulerEndedRun`. One that also overshot its skid is
+        // refused: where `--verify-allow` admits the outcome's status, the
+        // verifier would compare the outcome, so beside the skid it is not
+        // judged and the skid refusal alone is the error (retried, nothing
+        // compared); where `--verify-allow` rejects it, it stays an error
+        // that classes as its outcome, with the skid refusal as its context.
+        let verify_allow = self.verify_allow;
         let (output, skid_overshoots, terminal_outcome) =
-            match hermit::SchedulerEndedRun::split(result)? {
+            match hermit::SchedulerEndedRun::split_accepting(result, |outcome| {
+                verify_allow.satisfies(ExitStatus::Exited(outcome.exit_status()))
+            })? {
                 Ok((output, skid_overshoots)) => (output, skid_overshoots, None),
                 Err(ended) => {
                     let outcome = ended.outcome;
@@ -23080,6 +23102,117 @@ impl RunOpts {
             log_sink_failure: log.failure(),
         };
         Ok((output, skid_overshoots, latches, terminal_outcome))
+    }
+}
+
+/// Who runs the guest in the container ([`RunOpts::run_in_container`]): where
+/// its output goes, and whether that caller refuses a finished run that
+/// claims determinism and recorded a determinism loss. Only such a caller
+/// claims determinism for the run, so only there does the loss outrank the
+/// run's skid report (`hermit::run_with_backend_timeout_claiming`); every
+/// other caller accepts the loss with or without a report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunCapture {
+    /// A plain `hermit run`: the guest writes to Hermit's own output, and the
+    /// run refuses a finished run's loss ([`apply_determinism_loss_contract`]).
+    Plain,
+    /// An analyze or bisect trial (`RunOpts::run` with captured output): the
+    /// output is returned to the trial, which refuses no loss.
+    Trial,
+    /// An audited run (`run/audited.rs`): the output is captured, and the run
+    /// refuses a finished run's loss.
+    Audited,
+}
+
+impl RunCapture {
+    /// Whether this caller refuses a finished run's determinism loss.
+    fn refuses_losses(self) -> bool {
+        match self {
+            RunCapture::Plain | RunCapture::Audited => true,
+            RunCapture::Trial => false,
+        }
+    }
+
+    /// Finishes a run whose output this caller captured. A terminal outcome
+    /// (a deadlock under Hermit's model, a virtual timeout) is returned
+    /// beside the run's output, and the caller reports it: a trial refuses
+    /// every outcome with its own class (`trial_matches` in analyze), and an
+    /// audited run reports it as the run's failure. Neither accepts it as a
+    /// result, so beside a skid overshoot the outcome stays the run's error,
+    /// with the skid refusal as its context, and its class is the outcome's
+    /// (`hermit::SchedulerEndedRun::split`). Only a recording and a
+    /// `--verify` whose `--verify-allow` admits the outcome accept one.
+    fn finish(
+        self,
+        result: Result<Output, Error>,
+    ) -> Result<(Output, Option<detcore::TerminalOutcome>), Error> {
+        hermit::SchedulerEndedRun::split(result).and_then(|split| match split {
+            Ok(output) => Ok((output, None)),
+            Err(ended) => {
+                let outcome = ended.outcome;
+                Ok((ended.into_output()?, Some(outcome)))
+            }
+        })
+    }
+}
+
+/// A trial and an audited run finish a deadlock beneath a skid report
+/// alike: the deadlock stays the run's class (121), with the skid refusal's
+/// count beside it, as O-7 ranks a failure the entry reports above the skid.
+/// Without the report the outcome comes back beside the run's output, for
+/// the caller to report. At round 3 a trial accepted the outcome, so its
+/// skidded deadlock became a lone, retried skid refusal (122).
+#[cfg(test)]
+#[test]
+fn a_trial_and_an_audited_run_keep_a_skidded_outcomes_class() {
+    let output = || Output {
+        status: ExitStatus::Exited(5),
+        stdout: b"captured".to_vec(),
+        stderr: Vec::new(),
+    };
+    let ended = || {
+        Error::new(hermit::SchedulerEndedRun::new(
+            detcore::TerminalOutcome::GuestDeadlock,
+            Some(output()),
+        ))
+    };
+    for capture in [RunCapture::Trial, RunCapture::Audited] {
+        // As `hermit::refusal_precedence` leaves it: the report a context
+        // over the outcome.
+        let skidded = Err(ended().context(hermit::SkidOvershootError::new(1)));
+        let error = match capture.finish(skidded) {
+            Err(error) => error,
+            Ok(finished) => panic!("{capture:?}: a skidded outcome is an error: {finished:?}"),
+        };
+        let reported = hermit::SerializableError::from(error);
+        assert_eq!(
+            (reported.kind(), reported.skid_overshoot_reports()),
+            (
+                hermit::FailureKind::TerminalOutcome(detcore::TerminalOutcome::GuestDeadlock),
+                Some(1)
+            ),
+            "{capture:?}"
+        );
+        let (returned, outcome) = capture
+            .finish(Err(ended()))
+            .unwrap_or_else(|error| panic!("{capture:?}: {error:#}"));
+        assert_eq!(
+            (returned, outcome),
+            (output(), Some(detcore::TerminalOutcome::GuestDeadlock)),
+            "{capture:?}"
+        );
+    }
+}
+
+impl RunOpts {
+    /// Whether a run that `capture`'s caller starts claims determinism
+    /// (`hermit::run_with_backend_timeout_claiming`): the caller refuses a
+    /// finished run's loss itself, and the run sequentializes its threads.
+    /// The one computation of the claim: the run's finish
+    /// (`RunOpts::run_in_container`) and the audited run's loss contract
+    /// both read it, so their two loss decisions cannot disagree.
+    fn claims_determinism(&self, capture: RunCapture) -> bool {
+        capture.refuses_losses() && self.effective_det_config().sequentialize_threads
     }
 }
 
@@ -23190,7 +23323,7 @@ pub(super) fn rejected_first_run(
             if error.downcast_ref::<SkidOvershootError>().is_none()
                 && detcore::ReplayDepartureError::in_error(&error).is_none() =>
         {
-            error.context(SchedulerOutcome(outcome))
+            error.context(SchedulerOutcome(outcome, None))
         }
         _ => error,
     }

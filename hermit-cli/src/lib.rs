@@ -2940,22 +2940,159 @@ impl SkidOvershoots {
         Self { counts }
     }
 
-    /// Refuses the `result` of the run that reported these with
-    /// [`SkidOvershootError`] (exit 122) if there are any (there are events
-    /// exactly when there are reports): a moved preemption point means the
-    /// run is not deterministic evidence. The refusal counts the reports, as
-    /// its `HERMIT_SKID_OVERSHOOT report(s)` says; a failing guest's error
-    /// keeps its chain, with the refusal as its context.
-    fn refuse<T>(self, result: Result<T, Error>) -> Result<T, Error> {
+    /// Refuses the `result` of the run that reported these if there are any
+    /// (there are events exactly when there are reports): a moved preemption
+    /// point means the run is not deterministic evidence. The refusal is
+    /// decided in [`refusal_precedence`]'s order, on the guest's own result:
+    /// a finished run whose caller claims determinism (`claims_determinism`,
+    /// [`RefusalInputs::claims_determinism`]) and that recorded a determinism
+    /// loss is refused for the loss, and [`SkidOvershootError`] (exit 122),
+    /// which counts the reports as its `HERMIT_SKID_OVERSHOOT report(s)` says,
+    /// wraps whatever results. A run with no report is returned unchanged, so
+    /// its caller's own handling of its losses stands. The caller claims
+    /// determinism only where it refuses that loss itself without a report,
+    /// so a report never changes how a loss is judged.
+    fn refuse<T: GuestResult>(
+        self,
+        result: Result<T, Error>,
+        claims_determinism: bool,
+    ) -> Result<T, Error> {
         if self.counts.reports == 0 {
             return result;
         }
-        let refusal = SkidOvershootError::new(self.counts.reports);
-        match result {
-            Ok(_) => Err(Error::new(refusal)),
-            Err(error) => Err(error.context(refusal)),
-        }
+        let (_, losses) = detcore::detlog::determinism_losses();
+        refusal_precedence(
+            result,
+            RefusalInputs {
+                claims_determinism,
+                losses,
+                skid_reports: self.counts.reports,
+            },
+        )
     }
+}
+
+/// What a run's refusal is decided on beside the guest's own result
+/// ([`refusal_precedence`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RefusalInputs {
+    /// The run's caller claims determinism for a finished run: it refuses a
+    /// finished run that recorded a determinism loss itself, with or without
+    /// a skid report. `hermit run` claims it when the run sequentializes its
+    /// threads (Hermit's default, with or without `--strict`): its plain and
+    /// audited runs refuse such a loss by their loss contracts, and
+    /// `--verify` from its latches. Record, replay, an analyze or
+    /// bisect trial and a library caller claim none: each accepts a finished
+    /// run's losses, so a skid report beside a loss is the run's only
+    /// failure, and a loss is judged alike with or without a report.
+    claims_determinism: bool,
+    /// The distinct determinism-loss reasons recorded
+    /// ([`detcore::detlog::determinism_losses`]).
+    losses: u64,
+    /// The skid-overshoot reports of the run, as [`SkidOvershootError`]
+    /// counts them.
+    skid_reports: u64,
+}
+
+/// The guest's own result as a finished run returns it: its exit status, or
+/// its captured output, which holds the status.
+trait GuestResult {
+    /// The refusal of this finished run for its `losses` determinism-loss
+    /// reasons ([`DeterminismLossRefusal`], built from the guest's status),
+    /// keeping beneath the refusal what an in-process caller may still need.
+    fn refused_for_losses(self, losses: u64) -> Error;
+}
+
+impl GuestResult for ExitStatus {
+    fn refused_for_losses(self, losses: u64) -> Error {
+        Error::new(DeterminismLossRefusal::new(losses, self))
+    }
+}
+
+impl GuestResult for Output {
+    fn refused_for_losses(self, losses: u64) -> Error {
+        let status = self.status;
+        Error::new(CapturedOutput(self)).context(DeterminismLossRefusal::new(losses, status))
+    }
+}
+
+/// The output a refused run captured, kept beneath its refusal
+/// ([`DeterminismLossRefusal`]) so that an in-process caller that needs the
+/// output of a run it captured (analyze, bisect, an audited run) can still
+/// take it: downcast the refusal's error to this type. Like every type in an
+/// error chain, it does not cross the container boundary.
+pub struct CapturedOutput(Output);
+
+impl CapturedOutput {
+    /// The output the refused run captured.
+    pub fn output(&self) -> &Output {
+        &self.0
+    }
+
+    /// The output the refused run captured, by value.
+    pub fn into_output(self) -> Output {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for CapturedOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapturedOutput")
+            .field("status", &self.0.status)
+            .field("stdout_bytes", &self.0.stdout.len())
+            .field("stderr_bytes", &self.0.stderr.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Display for CapturedOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the refused run captured {} byte(s) of stdout and {} of stderr",
+            self.0.stdout.len(),
+            self.0.stderr.len()
+        )
+    }
+}
+
+impl std::error::Error for CapturedOutput {}
+
+/// Decides a run's refusal in one order, on the guest's own result, for every
+/// run that has a skid-overshoot report ([`SkidOvershoots::refuse`], at every
+/// site that finishes a run):
+///
+/// - first, a finished run whose caller claims determinism
+///   ([`RefusalInputs::claims_determinism`]) and that recorded any
+///   determinism loss is refused with [`DeterminismLossRefusal`], built from
+///   the guest's status (the captured output's, which stays beneath the
+///   refusal as [`CapturedOutput`]);
+/// - then [`SkidOvershootError`] wraps whatever results: alone, over a result
+///   that still stands, and as context over an error, the run's own or the
+///   loss refusal.
+///
+/// So the skid refusal is the whole of a run's failure only when nothing else
+/// failed, and only then is the run's class SkidOvershoot
+/// ([`FailureKind::SkidOvershoot`]). Beside any other failure it is context,
+/// and the run takes that failure's class.
+fn refusal_precedence<T: GuestResult>(
+    result: Result<T, Error>,
+    inputs: RefusalInputs,
+) -> Result<T, Error> {
+    let result = match result {
+        Ok(guest) if inputs.claims_determinism && inputs.losses > 0 => {
+            Err(guest.refused_for_losses(inputs.losses))
+        }
+        result => result,
+    };
+    if inputs.skid_reports == 0 {
+        return result;
+    }
+    let refusal = SkidOvershootError::new(inputs.skid_reports);
+    Err(match result {
+        Ok(_) => Error::new(refusal),
+        Err(error) => error.context(refusal),
+    })
 }
 
 impl SkidOvershootReport {
@@ -2975,17 +3112,32 @@ impl SkidOvershootReport {
         }
     }
 
-    fn finish<T>(self, result: Result<T, Error>) -> Result<T, Error> {
-        self.take().refuse(result)
+    /// Refuses the run's `result` by its skid overshoots
+    /// ([`SkidOvershoots::refuse`]); `claims_determinism` is whether the run's
+    /// caller claims determinism ([`RefusalInputs::claims_determinism`]).
+    fn finish<T: GuestResult>(
+        self,
+        result: Result<T, Error>,
+        claims_determinism: bool,
+    ) -> Result<T, Error> {
+        self.take().refuse(result, claims_determinism)
     }
 
-    /// Returns the reports, as a refusal counts them.
-    fn finish_with_count<T>(self, result: Result<T, Error>) -> Result<(T, u64), Error> {
-        let count = self.take().counts.reports;
+    /// Returns the reports, as a refusal counts them, beside a finished run's
+    /// result, which `--verify` refuses only once it has published its
+    /// comparison. An errored run is refused as [`Self::finish`] refuses it.
+    fn finish_with_count<T: GuestResult>(
+        self,
+        result: Result<T, Error>,
+        claims_determinism: bool,
+    ) -> Result<(T, u64), Error> {
+        let overshoots = self.take();
+        let count = overshoots.counts.reports;
         match result {
             Ok(value) => Ok((value, count)),
-            Err(error) if count > 0 => Err(error.context(SkidOvershootError::new(count))),
-            Err(error) => Err(error),
+            Err(error) => overshoots
+                .refuse(Err(error), claims_determinism)
+                .map(|value| (value, count)),
         }
     }
 }
@@ -3871,6 +4023,11 @@ pub fn run_with_backend(
 /// and reasoned about as guest-visible. Threading a real-time deadline through
 /// it would put a nondeterministic quantity inside the structure whose entire
 /// job is to exclude them.
+///
+/// A finished run's determinism losses
+/// ([`detcore::detlog::determinism_losses`]) are the caller's to judge: this
+/// refuses none, with or without a skid-overshoot report, so a report beside
+/// a loss is the run's only failure ([`SkidOvershootError`]).
 pub fn run_with_backend_timeout(
     command: Command,
     config: DetConfig,
@@ -3878,6 +4035,35 @@ pub fn run_with_backend_timeout(
     print_summary_to_json_file: &Option<PathBuf>,
     backend: Backend,
     timeout: Option<Duration>,
+) -> Result<ExitStatus, Error> {
+    run_with_backend_timeout_claiming(
+        command,
+        config,
+        print_summary,
+        print_summary_to_json_file,
+        backend,
+        timeout,
+        false,
+    )
+}
+
+/// [`run_with_backend_timeout`] for a caller that claims determinism for the
+/// finished run when `claims_determinism` is true: it refuses a finished run
+/// that recorded a determinism loss itself, as `hermit run` refuses a run
+/// that sequentializes its threads. Then such a loss outranks the run's skid
+/// report, and the run is refused for the loss
+/// ([`DeterminismLossRefusal`]), with the report as its context; without a
+/// report the run is returned for the caller to refuse. So a loss is judged
+/// alike with or without a report.
+#[doc(hidden)]
+pub fn run_with_backend_timeout_claiming(
+    command: Command,
+    config: DetConfig,
+    print_summary: bool,
+    print_summary_to_json_file: &Option<PathBuf>,
+    backend: Backend,
+    timeout: Option<Duration>,
+    claims_determinism: bool,
 ) -> Result<ExitStatus, Error> {
     if backend == Backend::Ptrace {
         let summary_path = print_summary_to_json_file.clone();
@@ -3895,7 +4081,7 @@ pub fn run_with_backend_timeout(
                 Some(control),
             )
             .await;
-            report.finish(result)
+            report.finish(result, claims_determinism)
         });
     }
     let skid_overshoot_report =
@@ -3912,7 +4098,7 @@ pub fn run_with_backend_timeout(
         backend,
         timeout,
     );
-    skid_overshoot_report.finish(result)
+    skid_overshoot_report.finish(result, claims_determinism)
 }
 
 /// KVM's backend-local RCB clock identity: its guest-only perf counter
@@ -4328,19 +4514,52 @@ impl SchedulerEndedRun {
         Self { outcome, output }
     }
 
-    /// Separate a finished run's terminal outcome from its other errors. An
-    /// outcome beside a skid overshoot stays the overshoot's error, which
-    /// refuses the run.
+    /// Separate a finished run's terminal outcome from its other errors, for
+    /// a caller that does not accept the outcome as a result (a plain or an
+    /// audited run, and `--verify` whose `--verify-allow` rejects it): there
+    /// the outcome is the run's failure. An outcome beside a skid overshoot
+    /// stays an error, which refuses the run: the skid refusal is its
+    /// context, and it classes as the outcome.
     pub fn split<T>(result: Result<T, Error>) -> Result<Result<T, SchedulerEndedRun>, Error> {
+        Self::split_accepting(result, |_| false)
+    }
+
+    /// [`Self::split`], for a caller that accepts the outcomes `accepts`
+    /// names as a result it keeps or compares (a recording, `--verify` whose
+    /// `--verify-allow` admits the outcome's status). An analyze or bisect
+    /// trial accepts none: it refuses every outcome with the outcome's own
+    /// class, so it finishes with [`Self::split`]. Beside a skid overshoot such an outcome is not
+    /// judged: a result made under a late precise timer event may itself be
+    /// timing-made, so nothing of the run is kept, returned or compared. The
+    /// skid refusal alone is then the run's failure, a retryable
+    /// SkidOvershoot, with the outcome named above it ([`UnjudgedOutcome`]),
+    /// exactly as a skid report beside a loss such a caller accepts is the
+    /// run's only failure (`refusal_precedence`). So whether an outcome is
+    /// accepted is decided only on a run without a skid report, and host
+    /// timing changes only the number of retries.
+    pub fn split_accepting<T>(
+        result: Result<T, Error>,
+        accepts: impl Fn(detcore::TerminalOutcome) -> bool,
+    ) -> Result<Result<T, SchedulerEndedRun>, Error> {
         match result {
             Ok(value) => Ok(Ok(value)),
-            Err(error)
-                if error.downcast_ref::<SkidOvershootError>().is_some()
-                    || detcore::ReplayDepartureError::in_error(&error).is_some() =>
+            Err(error) if detcore::ReplayDepartureError::in_error(&error).is_some() => Err(error),
+            Err(error) => match error
+                .downcast_ref::<SkidOvershootError>()
+                .map(SkidOvershootError::count)
             {
-                Err(error)
-            }
-            Err(error) => error.downcast::<SchedulerEndedRun>().map(Err),
+                Some(reports) => match error
+                    .downcast_ref::<SchedulerEndedRun>()
+                    .map(|ended| ended.outcome)
+                {
+                    Some(outcome) if accepts(outcome) => {
+                        Err(Error::new(SkidOvershootError::new(reports))
+                            .context(UnjudgedOutcome(outcome)))
+                    }
+                    _ => Err(error),
+                },
+                None => error.downcast::<SchedulerEndedRun>().map(Err),
+            },
         }
     }
 
@@ -4352,11 +4571,13 @@ impl SchedulerEndedRun {
     }
 
     /// A finished run's status, and the outcome it ended with, if any, in
-    /// which case the status is the outcome's.
+    /// which case the status is the outcome's. For a caller that accepts
+    /// every outcome ([`Self::split_accepting`]): beside a skid overshoot the
+    /// outcome is not judged, and the skid refusal alone is the error.
     pub fn status_of(
         result: Result<ExitStatus, Error>,
     ) -> Result<(ExitStatus, Option<detcore::TerminalOutcome>), Error> {
-        Ok(match Self::split(result)? {
+        Ok(match Self::split_accepting(result, |_| true)? {
             Ok(status) => (status, None),
             Err(ended) => (
                 ExitStatus::Exited(ended.outcome.exit_status()),
@@ -4366,11 +4587,12 @@ impl SchedulerEndedRun {
     }
 
     /// A finished run's output, and the outcome it ended with, if any, in
-    /// which case the output's status is the outcome's.
+    /// which case the output's status is the outcome's. For a caller that
+    /// accepts every outcome, as [`Self::status_of`] is.
     pub fn output_of(
         result: Result<Output, Error>,
     ) -> Result<(Output, Option<detcore::TerminalOutcome>), Error> {
-        Ok(match Self::split(result)? {
+        Ok(match Self::split_accepting(result, |_| true)? {
             Ok(output) => (output, None),
             Err(ended) => {
                 let outcome = ended.outcome;
@@ -4379,6 +4601,36 @@ impl SchedulerEndedRun {
         })
     }
 }
+
+/// The terminal outcome of a run that a skid overshoot refused, for a caller
+/// that accepts that outcome ([`SchedulerEndedRun::split_accepting`]): named
+/// above the lone skid refusal, which is the run's failure and class, so the
+/// user sees how the run ended and that it was not judged. It is text, not
+/// the outcome's class: the run is retried, and a run without a skid report
+/// decides whether the outcome is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnjudgedOutcome(pub detcore::TerminalOutcome);
+
+impl std::fmt::Display for UnjudgedOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            detcore::TerminalOutcome::GuestDeadlock => {
+                f.write_str("the run ended in a deadlock under Hermit's model")?
+            }
+            detcore::TerminalOutcome::VirtualTimeout { bound_ns } => write!(
+                f,
+                "the run's virtual clock passed --virtual-timeout={bound_ns}"
+            )?,
+        }
+        f.write_str(
+            ", which is not judged beside a late precise timer event: nothing of this run is \
+             kept, returned or compared, and a run without a skid report decides whether the \
+             outcome is accepted",
+        )
+    }
+}
+
+impl std::error::Error for UnjudgedOutcome {}
 
 impl std::fmt::Debug for SchedulerEndedRun {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -4790,8 +5042,10 @@ pub fn run_with_output_backend(
 
 /// [`run_with_output_backend`] with a hermit-enforced wall-clock bound.
 ///
-/// See [`run_with_backend_timeout`]; the teardown semantics are identical. On
-/// ptrace it needs no particular stack from the calling thread; see [`run`].
+/// See [`run_with_backend_timeout`]; the teardown semantics are identical, and
+/// so is the judgement of a finished run's determinism losses, which this
+/// leaves to the caller. On ptrace it needs no particular stack from the
+/// calling thread; see [`run`].
 pub fn run_with_output_backend_timeout(
     command: Command,
     config: DetConfig,
@@ -4800,6 +5054,32 @@ pub fn run_with_output_backend_timeout(
     backend: Backend,
     timeout: Option<Duration>,
 ) -> Result<Output, Error> {
+    run_with_output_backend_timeout_claiming(
+        command,
+        config,
+        print_summary,
+        print_summary_to_json_file,
+        backend,
+        timeout,
+        false,
+    )
+}
+
+/// [`run_with_output_backend_timeout`] for a caller that claims determinism
+/// for the finished run when `claims_determinism` is true, as
+/// [`run_with_backend_timeout_claiming`] says: an audited `hermit run`, which
+/// refuses a finished run that lost determinism. A run refused for its loss
+/// keeps its captured output beneath the refusal ([`CapturedOutput`]).
+#[doc(hidden)]
+pub fn run_with_output_backend_timeout_claiming(
+    command: Command,
+    config: DetConfig,
+    print_summary: bool,
+    print_summary_to_json_file: &Option<PathBuf>,
+    backend: Backend,
+    timeout: Option<Duration>,
+    claims_determinism: bool,
+) -> Result<Output, Error> {
     run_with_output_and_skid_overshoot_report(
         command,
         config,
@@ -4807,7 +5087,7 @@ pub fn run_with_output_backend_timeout(
         print_summary_to_json_file,
         backend,
         timeout,
-        |report, result| report.finish(result),
+        move |report, result| report.finish(result, claims_determinism),
     )
 }
 
@@ -4824,6 +5104,12 @@ pub fn run_with_output_backend_timeout_and_skid_overshoots(
     backend: Backend,
     timeout: Option<Duration>,
 ) -> Result<(Output, u64), Error> {
+    // `hermit run --verify` refuses a finished run's loss itself, from its
+    // latches before its comparison (`refuse_comparison`). This finish
+    // refuses only an errored run (`finish_with_count`), which no loss step
+    // reaches, so a claim here would have no effect: it is false, and says
+    // so in code.
+    let claims_determinism = false;
     run_with_output_and_skid_overshoot_report(
         command,
         config,
@@ -4831,7 +5117,7 @@ pub fn run_with_output_backend_timeout_and_skid_overshoots(
         print_summary_to_json_file,
         backend,
         timeout,
-        SkidOvershootReport::finish_with_count,
+        move |report, result| report.finish_with_count(result, claims_determinism),
     )
 }
 
@@ -5772,6 +6058,14 @@ pub fn record_to_with_mountinfo(
     })
 }
 
+/// Whether record and replay claim determinism for a finished run
+/// ([`RefusalInputs::claims_determinism`]): FALSE. Neither refuses a run for a
+/// determinism loss (a recording whose replay will be refused is kept, and
+/// says so), so a skid-overshoot report beside a loss is the run's only
+/// failure, as it is beside no loss, and a loss is judged alike with or
+/// without a report.
+const RECORD_REPLAY_CLAIMS_DETERMINISM: bool = false;
+
 // Private plumbing: Record::spawn_with_mountinfo's parameters plus the
 // ptrace completion control.
 async fn record_to_async(
@@ -5790,7 +6084,7 @@ async fn record_to_async(
             .await
     }
     .await;
-    report.finish(result)
+    report.finish(result, RECORD_REPLAY_CLAIMS_DETERMINISM)
 }
 
 /// Records and captures output. Keep the directory's backing resources alive
@@ -5874,7 +6168,7 @@ async fn record_with_output_async(
             .await
     }
     .await;
-    report.finish(result)
+    report.finish(result, RECORD_REPLAY_CLAIMS_DETERMINISM)
 }
 
 /// Replays an existing recording. Materialization and chroot guards remain with
@@ -5918,7 +6212,7 @@ fn replay_plain(dir: &Path, port: Option<u16>, mounts: &[Mount]) -> Result<ExitS
                 .await
         }
         .await;
-        report.finish(result)
+        report.finish(result, RECORD_REPLAY_CLAIMS_DETERMINISM)
     })
 }
 
@@ -5946,7 +6240,7 @@ pub fn replay_with_output_and_mounts(dir: &Path, mounts: &[Mount]) -> Result<Out
                 .await
         }
         .await;
-        report.finish(result)
+        report.finish(result, RECORD_REPLAY_CLAIMS_DETERMINISM)
     })
 }
 
@@ -7079,12 +7373,19 @@ mod tests {
             0,
             "begin must clear evidence from a previous invocation"
         );
-        empty_run.finish(Ok::<_, Error>(())).unwrap();
+        // Runs that claim no determinism here, so that no loss refusal joins
+        // the skid refusal whatever this process recorded
+        // (`refusal_precedence`, tested on its own below).
+        empty_run
+            .finish(Ok::<_, Error>(ExitStatus::Exited(0)), false)
+            .unwrap();
 
         let success = SkidOvershootReport::begin(true);
         reverie::record_skid_overshoot();
         reverie::record_skid_overshoot();
-        let error = success.finish(Ok::<_, Error>(7)).unwrap_err();
+        let error = success
+            .finish(Ok::<_, Error>(ExitStatus::Exited(7)), false)
+            .unwrap_err();
         assert_eq!(
             error
                 .downcast_ref::<SkidOvershootError>()
@@ -7109,7 +7410,7 @@ mod tests {
         let error = SkidOvershootReport::begin(true);
         reverie::record_skid_overshoot();
         let error = error
-            .finish(Err::<(), _>(anyhow!("guest failed")))
+            .finish(Err::<ExitStatus, _>(anyhow!("guest failed")), false)
             .unwrap_err();
         assert!(error.downcast_ref::<SkidOvershootError>().is_some());
         let error = format!("{error:#}");
@@ -7122,7 +7423,9 @@ mod tests {
 
         reverie::record_skid_overshoot();
         let disabled = SkidOvershootReport::begin(false);
-        disabled.finish(Ok::<_, Error>(())).unwrap();
+        disabled
+            .finish(Ok::<_, Error>(ExitStatus::Exited(0)), false)
+            .unwrap();
         assert_eq!(
             reverie::take_skid_overshoot_count(),
             1,
@@ -8362,12 +8665,18 @@ mod tests {
     fn skid_overshoot_error_refuses_a_successful_result() {
         let _lock = SKID_OVERSHOOT_TEST_LOCK.lock().unwrap();
         let _ = SkidOvershoots::take();
-        assert_eq!(SkidOvershoots::take().refuse(Ok::<_, Error>(7)).unwrap(), 7);
+        let status = ExitStatus::Exited(7);
+        assert_eq!(
+            SkidOvershoots::take()
+                .refuse(Ok::<_, Error>(status), false)
+                .unwrap(),
+            status
+        );
 
         reverie::record_skid_overshoot();
         reverie::record_skid_overshoot_detail(late_delivery(41_000));
         let error = SkidOvershoots::take()
-            .refuse(Ok::<_, Error>(7))
+            .refuse(Ok::<_, Error>(status), false)
             .expect_err("recorded overshoot must be reported");
         assert!(
             error
@@ -8389,7 +8698,8 @@ mod tests {
         let _ = reverie::take_skid_overshoot_count();
 
         let report = SkidOvershootReport::begin(true);
-        assert_eq!(report.finish(Ok::<_, Error>(7)).unwrap(), 7);
+        let status = ExitStatus::Exited(7);
+        assert_eq!(report.finish(Ok::<_, Error>(status), true).unwrap(), status);
         assert_eq!(reverie::take_skid_overshoot_count(), 0);
     }
 
@@ -8438,7 +8748,7 @@ mod tests {
         assert_eq!(SkidOvershoots::take(), SkidOvershoots::default());
         let error = overshoots
             .clone()
-            .refuse(Err::<(), _>(anyhow!("guest failed")))
+            .refuse(Err::<ExitStatus, _>(anyhow!("guest failed")), false)
             .unwrap_err();
         assert_eq!(
             error
@@ -8455,7 +8765,9 @@ mod tests {
                 reports: 2,
             },
         };
-        let refusal = twice_reported.refuse(Ok::<_, Error>(())).unwrap_err();
+        let refusal = twice_reported
+            .refuse(Ok::<_, Error>(ExitStatus::Exited(0)), false)
+            .unwrap_err();
         assert_eq!(
             refusal
                 .downcast_ref::<SkidOvershootError>()
@@ -8472,10 +8784,517 @@ mod tests {
 
         let report = SkidOvershootReport::begin(true);
         reverie::record_skid_overshoot();
-        let (value, count) = report.finish_with_count(Ok::<_, Error>(7)).unwrap();
-        assert_eq!(value, 7);
+        let status = ExitStatus::Exited(7);
+        let (value, count) = report
+            .finish_with_count(Ok::<_, Error>(status), true)
+            .unwrap();
+        assert_eq!(value, status);
         assert_eq!(count, 1);
         assert_eq!(reverie::take_skid_overshoot_count(), 0);
+    }
+
+    /// The guest's own result, in each form a run can end in, for the tests
+    /// of the refusal's order ([`refusal_precedence`]) below.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum OwnResult {
+        /// A finished run, by the guest's status (`T = ExitStatus`).
+        Status,
+        /// A finished run that captured the guest's output (`T = Output`).
+        Output,
+        /// An untyped error of the run's own.
+        Untyped,
+        /// A refused in-guest operation, a policy refusal.
+        InGuestRefusal,
+        /// Hermit's `--timeout` bound.
+        RunTimeout,
+        /// A scheduler terminal outcome.
+        TerminalOutcome,
+    }
+
+    impl OwnResult {
+        const ALL: [Self; 6] = [
+            Self::Status,
+            Self::Output,
+            Self::Untyped,
+            Self::InGuestRefusal,
+            Self::RunTimeout,
+            Self::TerminalOutcome,
+        ];
+
+        /// The run's own error, where it did not finish.
+        fn error(self) -> Option<Error> {
+            match self {
+                Self::Status | Self::Output => None,
+                Self::Untyped => Some(anyhow!("the guest's run failed")),
+                Self::InGuestRefusal => Some(Error::new(LiteinstInGuestRefusal::new(
+                    "a refused in-guest operation",
+                ))),
+                Self::RunTimeout => Some(Error::new(GuestTimedOut {
+                    limit: Duration::from_secs(3),
+                    survivors: None,
+                })),
+                Self::TerminalOutcome => Some(Error::new(SchedulerEndedRun::new(
+                    detcore::TerminalOutcome::GuestDeadlock,
+                    None,
+                ))),
+            }
+        }
+
+        /// The class of the run's own error, alone.
+        fn own_class(self) -> Option<FailureKind> {
+            self.error().map(class_of)
+        }
+
+        /// The refusal [`refusal_precedence`] decides for this result with
+        /// `inputs`, or `Ok` where the result stands.
+        fn decide(self, inputs: RefusalInputs) -> Result<(), Error> {
+            match (self, self.error()) {
+                (Self::Output, _) => refusal_precedence(Ok(captured_output()), inputs).map(drop),
+                (_, Some(error)) => refusal_precedence::<ExitStatus>(Err(error), inputs).map(drop),
+                (_, None) => refusal_precedence(Ok(guest_status()), inputs).map(drop),
+            }
+        }
+    }
+
+    fn guest_status() -> ExitStatus {
+        ExitStatus::Exited(3)
+    }
+
+    fn captured_output() -> Output {
+        Output {
+            status: ExitStatus::Exited(5),
+            stdout: b"the guest's stdout".to_vec(),
+            stderr: b"the guest's stderr".to_vec(),
+        }
+    }
+
+    fn refusal_inputs(claims_determinism: bool, losses: u64, skid_reports: u64) -> RefusalInputs {
+        RefusalInputs {
+            claims_determinism,
+            losses,
+            skid_reports,
+        }
+    }
+
+    /// The class a run's error crosses the container boundary with.
+    fn class_of(error: Error) -> FailureKind {
+        SerializableError::from(error).kind()
+    }
+
+    /// The skid refusal's count, if it is the error's outermost refusal.
+    fn skid_count(error: &Error) -> Option<u64> {
+        error
+            .downcast_ref::<SkidOvershootError>()
+            .map(SkidOvershootError::count)
+    }
+
+    /// A finished run that claims determinism and recorded a loss is refused
+    /// for the loss, from the guest's status, beneath the skid refusal, and
+    /// classes as the loss.
+    #[test]
+    fn a_finished_runs_loss_outranks_its_skid_report() {
+        let decide =
+            || refusal_precedence(Ok::<_, Error>(guest_status()), refusal_inputs(true, 1, 1));
+        assert_eq!(
+            class_of(decide().unwrap_err()),
+            FailureKind::DeterminismLoss
+        );
+        let error = decide().unwrap_err();
+        assert_eq!(skid_count(&error), Some(1), "{error:#}");
+        assert_eq!(
+            error.downcast_ref::<DeterminismLossRefusal>(),
+            Some(&DeterminismLossRefusal::new(1, guest_status())),
+            "{error:#}"
+        );
+    }
+
+    /// The same for a run that captured its output: the refusal is built from
+    /// `output.status`, and the output stays beneath it for an in-process
+    /// caller to take.
+    #[test]
+    fn a_captured_runs_loss_outranks_its_skid_report_and_keeps_the_output() {
+        let decide = || {
+            refusal_precedence(
+                Ok::<_, Error>(captured_output()),
+                refusal_inputs(true, 1, 1),
+            )
+        };
+        assert_eq!(
+            class_of(decide().unwrap_err()),
+            FailureKind::DeterminismLoss
+        );
+        let error = decide().unwrap_err();
+        assert_eq!(skid_count(&error), Some(1), "{error:#}");
+        assert_eq!(
+            error.downcast_ref::<DeterminismLossRefusal>(),
+            Some(&DeterminismLossRefusal::new(1, captured_output().status)),
+            "{error:#}"
+        );
+        assert_eq!(
+            error
+                .downcast_ref::<CapturedOutput>()
+                .map(CapturedOutput::output),
+            Some(&captured_output()),
+            "{error:#}"
+        );
+        let output = error
+            .downcast::<CapturedOutput>()
+            .expect("the captured output is taken by value")
+            .into_output();
+        assert_eq!(output, captured_output());
+    }
+
+    /// A run's own error beneath a skid report keeps its class: an untyped
+    /// error, a timeout, a terminal outcome, a policy refusal. The skid
+    /// refusal is the error's outermost context.
+    #[test]
+    fn an_untyped_error_beneath_a_skid_report_keeps_its_class() {
+        assert_eq!(
+            class_of(
+                OwnResult::Untyped
+                    .decide(refusal_inputs(true, 1, 1))
+                    .unwrap_err()
+            ),
+            FailureKind::Error
+        );
+        let error = OwnResult::Untyped
+            .decide(refusal_inputs(true, 1, 1))
+            .unwrap_err();
+        assert_eq!(skid_count(&error), Some(1), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("the guest's run failed"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_terminal_outcome_beneath_a_skid_report_keeps_its_class() {
+        assert_eq!(
+            class_of(
+                OwnResult::TerminalOutcome
+                    .decide(refusal_inputs(true, 0, 1))
+                    .unwrap_err()
+            ),
+            FailureKind::TerminalOutcome(detcore::TerminalOutcome::GuestDeadlock)
+        );
+    }
+
+    /// A deadlock beneath a skid report, as `refuse` leaves it (the report
+    /// a context over the outcome), for a run that captured its output.
+    fn a_deadlock_beneath_a_skid_report() -> Result<Output, Error> {
+        refusal_precedence(
+            Err::<Output, _>(Error::new(SchedulerEndedRun::new(
+                detcore::TerminalOutcome::GuestDeadlock,
+                Some(captured_output()),
+            ))),
+            refusal_inputs(false, 0, 1),
+        )
+    }
+
+    /// A caller that accepts the outcome (a recording's `status_of` and
+    /// `output_of`, at record start's record and replay sites) does not
+    /// judge it beside a skid report: the
+    /// skid refusal alone is the error, a retryable SkidOvershoot that names
+    /// the outcome, and no output is returned. Without the report the same
+    /// outcome is returned with its output, as before.
+    #[test]
+    fn an_accepted_outcome_beside_a_skid_report_is_not_judged() {
+        let error = SchedulerEndedRun::output_of(a_deadlock_beneath_a_skid_report()).unwrap_err();
+        assert_eq!(skid_count(&error), Some(1), "{error:#}");
+        assert!(
+            error.downcast_ref::<SchedulerEndedRun>().is_none(),
+            "{error:#}"
+        );
+        assert_eq!(
+            error.downcast_ref::<UnjudgedOutcome>(),
+            Some(&UnjudgedOutcome(detcore::TerminalOutcome::GuestDeadlock)),
+            "{error:#}"
+        );
+        assert_eq!(class_of(error), FailureKind::SkidOvershoot { count: 1 });
+        let status_error = SchedulerEndedRun::status_of(refusal_precedence(
+            Err::<ExitStatus, _>(Error::new(SchedulerEndedRun::new(
+                detcore::TerminalOutcome::GuestDeadlock,
+                None,
+            ))),
+            refusal_inputs(false, 0, 1),
+        ))
+        .unwrap_err();
+        assert_eq!(
+            class_of(status_error),
+            FailureKind::SkidOvershoot { count: 1 }
+        );
+        let (output, outcome) =
+            SchedulerEndedRun::output_of(Err(Error::new(SchedulerEndedRun::new(
+                detcore::TerminalOutcome::GuestDeadlock,
+                Some(captured_output()),
+            ))))
+            .unwrap();
+        assert_eq!(
+            (output, outcome),
+            (
+                captured_output(),
+                Some(detcore::TerminalOutcome::GuestDeadlock)
+            )
+        );
+    }
+
+    /// An unjudged virtual timeout's text names the bound and the late
+    /// event, and makes no claim of a fixed stop point or a hermit bug: a
+    /// stop point made beside a late precise timer event is not established
+    /// as the same in every run.
+    #[test]
+    fn an_unjudged_virtual_timeout_names_its_bound_and_no_fixed_point() {
+        let text =
+            UnjudgedOutcome(detcore::TerminalOutcome::VirtualTimeout { bound_ns: 7 }).to_string();
+        assert!(
+            text.starts_with(
+                "the run's virtual clock passed --virtual-timeout=7, which is not judged beside a \
+                 late precise timer event"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("same point") && !text.contains("hermit bug"),
+            "{text}"
+        );
+    }
+
+    /// A caller that does not accept the outcome (a plain or an audited
+    /// run, an analyze or bisect trial, `--verify` whose `--verify-allow`
+    /// rejects it) keeps it as the
+    /// run's class, with the skid refusal as its context, and the refusal's
+    /// count crosses the container boundary beside the class, so the parent
+    /// can keep the refusal. Without the report no count crosses.
+    #[test]
+    fn an_unaccepted_outcome_beside_a_skid_report_keeps_its_class_and_its_refusal() {
+        let error = match SchedulerEndedRun::split(a_deadlock_beneath_a_skid_report()) {
+            Err(error) => error,
+            Ok(split) => panic!("an outcome beside a skid report is an error: {split:?}"),
+        };
+        assert_eq!(skid_count(&error), Some(1), "{error:#}");
+        let reported = SerializableError::from(error);
+        assert_eq!(
+            (reported.kind(), reported.skid_overshoot_reports()),
+            (
+                FailureKind::TerminalOutcome(detcore::TerminalOutcome::GuestDeadlock),
+                Some(1)
+            )
+        );
+        let alone = SerializableError::from(Error::new(SchedulerEndedRun::new(
+            detcore::TerminalOutcome::GuestDeadlock,
+            None,
+        )));
+        assert_eq!(alone.skid_overshoot_reports(), None);
+        // The caller decides per outcome: one that accepts only a virtual
+        // timeout leaves a deadlock as the run's class.
+        let error = match SchedulerEndedRun::split_accepting(
+            a_deadlock_beneath_a_skid_report(),
+            |outcome| matches!(outcome, detcore::TerminalOutcome::VirtualTimeout { .. }),
+        ) {
+            Err(error) => error,
+            Ok(split) => panic!("an outcome beside a skid report is an error: {split:?}"),
+        };
+        assert_eq!(
+            class_of(error),
+            FailureKind::TerminalOutcome(detcore::TerminalOutcome::GuestDeadlock)
+        );
+    }
+
+    #[test]
+    fn a_run_timeout_beneath_a_skid_report_keeps_its_class() {
+        assert_eq!(
+            class_of(
+                OwnResult::RunTimeout
+                    .decide(refusal_inputs(true, 0, 1))
+                    .unwrap_err()
+            ),
+            FailureKind::RunTimeout
+        );
+    }
+
+    #[test]
+    fn a_policy_refusal_beneath_a_skid_report_keeps_its_class() {
+        assert_eq!(
+            class_of(
+                OwnResult::InGuestRefusal
+                    .decide(refusal_inputs(true, 0, 1))
+                    .unwrap_err()
+            ),
+            FailureKind::PolicyRefusal
+        );
+    }
+
+    /// One of ptrace's end-of-run replay refusals, as the run's cleanup
+    /// returns it and `complete_ptrace_run` hands it on to `refuse`: without
+    /// the `HermitPtraceFailure` wrapper, which classes a failure that ends
+    /// the backend's own run before any skid refusal is looked at. Each is
+    /// made by Detcore's own cleanup.
+    #[derive(Clone, Copy, Debug)]
+    enum EndOfRunReplayRefusal {
+        /// The scheduler's summary refuses a replayed schedule that ended
+        /// with a record unconsumed (`detcore::TerminalReplayRefusal`).
+        Terminal,
+        /// The coordinator refuses faithful replay completion for a departure
+        /// a thread filed (`detcore::ReplayDepartureError`).
+        Departure,
+        /// The same departure beside a terminal outcome, which
+        /// `complete_ptrace_run` keeps beneath it as typed context.
+        DepartureBesideADeadlock,
+    }
+
+    impl EndOfRunReplayRefusal {
+        const ALL: [Self; 3] = [
+            Self::Terminal,
+            Self::Departure,
+            Self::DepartureBesideADeadlock,
+        ];
+
+        /// The run's error, as `complete_ptrace_run` returns it.
+        async fn completed(self) -> Error {
+            let status = guest_status();
+            match self {
+                Self::Terminal => complete_ptrace_run::<ExitStatus>(
+                    Ok(status),
+                    Err(crate::error::terminal_replay_refusal_for_test().await),
+                    status,
+                ),
+                Self::Departure => complete_ptrace_run::<ExitStatus>(
+                    Ok(status),
+                    crate::replay_departure_test_fixture::accepted_cleanup().await,
+                    status,
+                ),
+                Self::DepartureBesideADeadlock => complete_ptrace_run::<ExitStatus>(
+                    Err(SchedulerEndedRun::new(
+                        detcore::TerminalOutcome::GuestDeadlock,
+                        None,
+                    )),
+                    crate::replay_departure_test_fixture::accepted_cleanup().await,
+                    status,
+                ),
+            }
+            .expect_err("the run's cleanup refused the replay")
+        }
+    }
+
+    /// ptrace's end-of-run replay refusals beneath a skid report keep their
+    /// class, a policy refusal, on `hermit run`'s path, where `refuse` adds
+    /// the skid refusal as context over the error `complete_ptrace_run`
+    /// returns. Before the ranking each was SkidOvershoot.
+    #[tokio::test]
+    async fn an_end_of_run_replay_refusal_beneath_a_skid_report_keeps_its_class() {
+        let one_report = SkidOvershoots {
+            counts: detcore::skid_overshoots::SkidOvershootCounts {
+                events: 1,
+                reports: 1,
+            },
+        };
+        for refusal in EndOfRunReplayRefusal::ALL {
+            assert_eq!(
+                class_of(refusal.completed().await),
+                FailureKind::PolicyRefusal,
+                "{refusal:?}, no skid report"
+            );
+            let refused = one_report
+                .clone()
+                .refuse(Err::<ExitStatus, _>(refusal.completed().await), true)
+                .unwrap_err();
+            assert_eq!(skid_count(&refused), Some(1), "{refusal:?}: {refused:#}");
+            assert_eq!(
+                class_of(refused),
+                FailureKind::PolicyRefusal,
+                "{refusal:?}, one skid report"
+            );
+        }
+    }
+
+    /// Without a skid report, `refuse` leaves a finished run as it is, and
+    /// the plain run's loss contract refuses its loss, as before.
+    #[test]
+    fn without_a_skid_report_a_finished_runs_loss_is_left_to_the_loss_contract() {
+        assert_eq!(
+            SkidOvershoots::default()
+                .refuse(Ok::<_, Error>(guest_status()), true)
+                .unwrap(),
+            guest_status()
+        );
+        assert_eq!(
+            decide_determinism_loss(true, true, 1),
+            DeterminismLossDecision::Refuse
+        );
+    }
+
+    /// A run that claims no determinism refuses no loss: its skid report
+    /// refuses it alone, and the loss contract reports the loss.
+    #[test]
+    fn a_run_that_claims_no_determinism_is_refused_by_its_skid_report_alone() {
+        let decide =
+            || refusal_precedence(Ok::<_, Error>(guest_status()), refusal_inputs(false, 1, 1));
+        assert_eq!(
+            class_of(decide().unwrap_err()),
+            FailureKind::SkidOvershoot { count: 1 }
+        );
+        let error = decide().unwrap_err();
+        assert_eq!(error.chain().count(), 1, "{error:#}");
+        assert_eq!(skid_count(&error), Some(1), "{error:#}");
+        assert_eq!(
+            decide_determinism_loss(false, false, 1),
+            DeterminismLossDecision::Report
+        );
+    }
+
+    /// A skid report that is a finished run's only failure is a lone skid
+    /// refusal, of class SkidOvershoot: the one row whose class is the skid's.
+    #[test]
+    fn a_skid_report_that_is_the_only_failure_is_the_runs_class() {
+        let decide =
+            || refusal_precedence(Ok::<_, Error>(guest_status()), refusal_inputs(true, 0, 1));
+        assert_eq!(
+            class_of(decide().unwrap_err()),
+            FailureKind::SkidOvershoot { count: 1 }
+        );
+        let error = decide().unwrap_err();
+        assert_eq!(error.chain().count(), 1, "{error:#}");
+        assert_eq!(skid_count(&error), Some(1), "{error:#}");
+    }
+
+    /// Over every own result, claim and loss count: without a skid report a
+    /// finished run is refused only for a loss it claims determinism against,
+    /// and an error keeps its class; with one, the skid refusal is the
+    /// outermost error and the class is the class without it, except where
+    /// the result stood without it, where the class is SkidOvershoot.
+    #[test]
+    fn a_skid_report_changes_a_runs_class_only_where_nothing_else_failed() {
+        for own in OwnResult::ALL {
+            for claims_determinism in [false, true] {
+                for losses in [0, 1] {
+                    let case =
+                        format!("{own:?} claims_determinism={claims_determinism} losses={losses}");
+                    let without = match own.own_class() {
+                        Some(class) => Some(class),
+                        None if claims_determinism && losses > 0 => {
+                            Some(FailureKind::DeterminismLoss)
+                        }
+                        None => None,
+                    };
+                    assert_eq!(
+                        own.decide(refusal_inputs(claims_determinism, losses, 0))
+                            .err()
+                            .map(class_of),
+                        without,
+                        "{case}, no skid report"
+                    );
+                    let with = own
+                        .decide(refusal_inputs(claims_determinism, losses, 1))
+                        .expect_err(&case);
+                    assert_eq!(skid_count(&with), Some(1), "{case}: {with:#}");
+                    assert_eq!(
+                        class_of(with),
+                        without.unwrap_or(FailureKind::SkidOvershoot { count: 1 }),
+                        "{case}, one skid report"
+                    );
+                }
+            }
+        }
     }
 
     /// ⚠️ THE REGRESSION agent(hermit-007)'s CODEX LANE CAUGHT, PINNED FOR THE

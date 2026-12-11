@@ -1044,7 +1044,9 @@ impl StartOpts {
             }
 
             if let Some(outcome) = outcome {
-                return Err(Error::new(crate::app::container::SchedulerOutcome(outcome)));
+                return Err(Error::new(crate::app::container::SchedulerOutcome(
+                    outcome, None,
+                )));
             }
             Ok(recording.exit_status)
         }
@@ -1225,9 +1227,9 @@ impl StartOpts {
                         virtual_timeout_ns,
                     },
                     match outcome {
-                        Some(outcome) => {
-                            Err(Error::new(crate::app::container::SchedulerOutcome(outcome)))
-                        }
+                        Some(outcome) => Err(Error::new(crate::app::container::SchedulerOutcome(
+                            outcome, None,
+                        ))),
                         None => Ok(output.status),
                     },
                 )
@@ -1662,7 +1664,9 @@ pub(crate) fn ended_pair_outcome(
         && recording == replay
         && status.code() == Some(outcome.exit_status())
     {
-        return Err(Error::new(crate::app::container::SchedulerOutcome(outcome)));
+        return Err(Error::new(crate::app::container::SchedulerOutcome(
+            outcome, None,
+        )));
     }
     Ok(status)
 }

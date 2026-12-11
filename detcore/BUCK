@@ -55,6 +55,7 @@ rust_library(
             "features": {
                 "dispatch-observer": [],
                 "physical-mm-test-support": [],
+                "rcb-overshoot-test-hook": [],
             },
         },
     },

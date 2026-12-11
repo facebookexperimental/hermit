@@ -830,7 +830,19 @@ impl<T: RecordOrReplay> Detcore<T> {
                 let result = self.passthrough(guest, call.into()).await?;
                 let dettid = guest.thread_state().dettid;
                 match prctl_task_name(&guest.memory(), call.arg2()) {
-                    Some(comm) => crate::tool_global::set_task_comm(guest, dettid, comm).await,
+                    Some(comm) => {
+                        // TEST-ONLY: the name that marks this callback files
+                        // one skid-overshoot report here
+                        // (`rcb_overshoot_test_hook`).
+                        #[cfg(feature = "rcb-overshoot-test-hook")]
+                        crate::rcb_overshoot_test_hook::at_set_task_name(
+                            self.cfg.panic_on_rcb_overshoot,
+                            guest.tid(),
+                            guest.thread_state().committed_clock_value,
+                            &comm,
+                        );
+                        crate::tool_global::set_task_comm(guest, dettid, comm).await
+                    }
                     None => tracing::warn!(
                         "[detcore, dtid {dettid}] PR_SET_NAME succeeded but its name could not \
                          be read again; the previous recorded name stands"

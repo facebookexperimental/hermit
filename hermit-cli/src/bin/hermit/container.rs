@@ -6295,22 +6295,46 @@ impl std::error::Error for LogCapExceeded {}
 /// timeout is a bound Hermit imposed for the caller, as `--timeout`'s is, in
 /// virtual time: the guest did not finish, so it has no result.
 ///
-/// Carries only the outcome, as [`PolicyRefusal`] carries nothing: the report
-/// itself is already on stderr, written by the child before it ended.
+/// Carries the outcome, and the count of the skid-overshoot refusal reported
+/// beside it in the same run, if there was one (`None` otherwise): the report
+/// itself is already on stderr, written by the child before it ended. A late
+/// precise timer event moves a preemption point, so beside one the outcome
+/// may be timing-made, and its text then says so instead of calling it a
+/// native hang or a hermit bug. The refusal's own text is kept above it, as
+/// context ([`classify_container_result`]).
 #[derive(Debug)]
-pub struct SchedulerOutcome(pub detcore::TerminalOutcome);
+pub struct SchedulerOutcome(pub detcore::TerminalOutcome, pub Option<u64>);
 
 impl std::fmt::Display for SchedulerOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
-            detcore::TerminalOutcome::GuestDeadlock => write!(
+        match (self.0, self.1) {
+            (detcore::TerminalOutcome::GuestDeadlock, Some(reports)) => write!(
+                f,
+                "Deadlock under Hermit's model: no remaining thread can be woken by anything \
+                 Hermit models; the deadlock report is above. This is not a guest result. The \
+                 same run reported {reports} late precise timer event(s) (the \
+                 HERMIT_SKID_OVERSHOOT refusal above), which moved a preemption point, so this \
+                 deadlock may come from that timing rather than from the program or from \
+                 Hermit's model: it is not evidence of a hermit bug. Run it again; a deadlock \
+                 that recurs without a late event is the one to investigate."
+            ),
+            (detcore::TerminalOutcome::VirtualTimeout { bound_ns }, Some(reports)) => write!(
+                f,
+                "The run's virtual clock passed --virtual-timeout={bound_ns} (virtual \
+                 nanoseconds since the run began), so hermit stopped the guest there; the report \
+                 above names the turn. The same run reported {reports} late precise timer \
+                 event(s) (the HERMIT_SKID_OVERSHOOT refusal above), which moved a preemption \
+                 point, so this point is not established as the same on every host and in every \
+                 run. Run it again."
+            ),
+            (detcore::TerminalOutcome::GuestDeadlock, None) => write!(
                 f,
                 "Deadlock under Hermit's model: no remaining thread can be woken by anything \
                  Hermit models; the deadlock report is above. This is not a guest result. It is \
                  a native hang only if Hermit models every wake the program relies on: if the \
                  program does not hang natively, report it as a hermit bug."
             ),
-            detcore::TerminalOutcome::VirtualTimeout { bound_ns } => write!(
+            (detcore::TerminalOutcome::VirtualTimeout { bound_ns }, None) => write!(
                 f,
                 "The run's virtual clock passed --virtual-timeout={bound_ns} (virtual \
                  nanoseconds since the run began), so hermit stopped the guest there, at the same \
@@ -6377,7 +6401,7 @@ impl std::error::Error for ContainerChildPanic {}
 fn deadline_exit(note: Option<detcore::TerminalOutcome>) -> Error {
     match note {
         Some(outcome @ detcore::TerminalOutcome::VirtualTimeout { .. }) => {
-            Error::new(SchedulerOutcome(outcome))
+            Error::new(SchedulerOutcome(outcome, None))
         }
         _ => Error::new(RunTimeoutMarker),
     }
@@ -6408,6 +6432,7 @@ pub fn classify_container_result<T>(
         Ok(Ok(value)) => Ok(value),
         Ok(Err(reported)) => {
             let kind = reported.kind();
+            let skid_overshoot_reports = reported.skid_overshoot_reports();
             let error = Error::from(reported);
             Err(match kind {
                 FailureKind::Panic => Error::new(ContainerChildPanic(error)),
@@ -6447,7 +6472,21 @@ pub fn classify_container_result<T>(
                 // a virtual timeout) as the status arms below, reported once the
                 // child had unwound the guest and finished the run; the report
                 // is above either way.
-                FailureKind::TerminalOutcome(outcome) => Error::new(SchedulerOutcome(outcome)),
+                FailureKind::TerminalOutcome(outcome) => match skid_overshoot_reports {
+                    None => Error::new(SchedulerOutcome(outcome, None)),
+                    // ⚠️ BESIDE A SKID REFUSAL THE CHILD'S CHAIN IS KEPT, AS
+                    // TEXT. The child refused the run for its late precise
+                    // timer event, with the outcome beneath as the run's
+                    // class; that refusal is the outcome's context here too,
+                    // as the BackendRunFailure arm keeps its message. It is
+                    // never re-typed as `SkidOvershootError`: the parent's
+                    // classification and the verify path test that type
+                    // first, which would undo the outcome's class. The count
+                    // also tells the outcome's text not to call it a native
+                    // hang or a hermit bug.
+                    Some(reports) => Error::new(SchedulerOutcome(outcome, Some(reports)))
+                        .context(format!("{error:#}")),
+                },
                 // The marker goes UNDER the child's message, as it was in the
                 // child: the first `Error:` line keeps naming the failure.
                 FailureKind::BackendRunFailure => {
@@ -6514,6 +6553,7 @@ pub fn classify_container_result<T>(
         {
             Err(Error::new(SchedulerOutcome(
                 detcore::TerminalOutcome::GuestDeadlock,
+                None,
             )))
         }
         // A signal death, before the catch-all for the same reason the refusal arm
@@ -7585,6 +7625,43 @@ mod tests {
         assert!(unchosen.downcast_ref::<SignalDeath>().is_none());
     }
 
+    /// An outcome's text beside late precise timer events names them and
+    /// makes no claim that holds only without them: the virtual-timeout text
+    /// does not claim the same stop point on every host and in every run, as
+    /// its text without a report does, and neither text tells the user to
+    /// report a hermit bug. Swap or merge the virtual-timeout arms and the
+    /// first or the second half fails.
+    #[test]
+    fn an_outcome_beside_late_timer_events_names_them_and_claims_no_fixed_point() {
+        let timeout = detcore::TerminalOutcome::VirtualTimeout { bound_ns: 7 };
+        let with = SchedulerOutcome(timeout, Some(2)).to_string();
+        assert!(
+            with.contains("--virtual-timeout=7")
+                && with.contains("reported 2 late precise timer event(s)")
+                && with.contains("is not established as the same on every host and in every run"),
+            "{with}"
+        );
+        assert!(
+            !with.contains("at the same point of the same schedule on every host")
+                && !with.contains("hermit bug"),
+            "{with}"
+        );
+        let without = SchedulerOutcome(timeout, None).to_string();
+        let fixed_point = "at the same point of the same schedule on every host and in every run";
+        assert!(
+            without.contains(fixed_point) && !without.contains("late precise timer"),
+            "{without}"
+        );
+        let deadlock =
+            SchedulerOutcome(detcore::TerminalOutcome::GuestDeadlock, Some(1)).to_string();
+        assert!(
+            deadlock.contains("reported 1 late precise timer event(s)")
+                && deadlock.contains("it is not evidence of a hermit bug")
+                && !deadlock.contains("report it as a hermit bug"),
+            "{deadlock}"
+        );
+    }
+
     /// The scheduler's deadlock status is its own outcome at the container
     /// boundary, and the status of its other terminal verdicts (a
     /// Hermit stall exits 1) is still an unchosen child exit. Delete the
@@ -7600,7 +7677,10 @@ mod tests {
         .expect_err("a deadlocked guest is not a success");
         assert!(matches!(
             deadlock.downcast_ref::<SchedulerOutcome>(),
-            Some(SchedulerOutcome(detcore::TerminalOutcome::GuestDeadlock))
+            Some(SchedulerOutcome(
+                detcore::TerminalOutcome::GuestDeadlock,
+                None
+            ))
         ));
         assert!(
             deadlock.downcast_ref::<ContainerChildExit>().is_none(),
@@ -7647,7 +7727,7 @@ mod tests {
         let noted = deadline_exit(Some(outcome));
         assert!(matches!(
             noted.downcast_ref::<SchedulerOutcome>(),
-            Some(SchedulerOutcome(o)) if *o == outcome
+            Some(SchedulerOutcome(o, None)) if *o == outcome
         ));
         assert!(noted.downcast_ref::<RunTimeoutMarker>().is_none());
         for note in [None, Some(detcore::TerminalOutcome::GuestDeadlock)] {

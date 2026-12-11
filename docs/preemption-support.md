@@ -276,6 +276,33 @@ retryable skid marker instead of placing it:
 - Detcore records a dropped signal's stop that lands among the steps, and a
   replay that finds the thread already at or past a recorded target.
 
+A skid refusal is a run's class only when it is the run's only failure:
+beside a determinism loss in a run that claims determinism, a policy refusal,
+a timeout, a terminal outcome the run reports as its failure or any other
+error, the run takes that failure's class line and exit status, and the skid
+refusal is its context, kept on stderr and in `--verify-json`'s `run_failed`
+detail. Beside a skid refusal a deadlock under Hermit's model is not called a
+native hang or a hermit bug: the late event moved a preemption point, so the
+deadlock may be timing-made. A determinism loss is such a failure only where
+the run is refused for it without a skid refusal too: in `hermit run` when it
+sequentializes threads, whose plain and audited runs refuse it by their loss
+contracts and whose `--verify` refuses it from its latches before comparing.
+`hermit record start`, `hermit replay`, the trials of `hermit analyze` and
+`hermit bisect`, and library callers keep a run that recorded a loss, so
+there a skid refusal beside the loss is the run's only failure. A terminal
+outcome (a deadlock under Hermit's model, a virtual timeout) is such a
+failure only where the run reports it as its failure: a plain or an audited
+`hermit run`, a trial of `hermit analyze` or `hermit bisect` (which refuses
+every outcome with the outcome's own class), and `hermit run --verify` whose
+`--verify-allow` rejects the outcome's status. Where the run accepts the
+outcome as a result (`hermit record start` keeps the recording, `hermit run
+--verify` with an admitting `--verify-allow` compares it),
+a skid refusal beside it is the run's only failure, which names the outcome
+it left unjudged: nothing of that run is kept, returned or compared, the
+failure is retried, and whether the outcome is accepted is decided only on a
+run without a skid refusal. A replay refused at a recorded checkpoint after a
+late event is still reported as that event's skid overshoot.
+
 Each step is one ptrace stop of the preempted thread, about 35 us on x86_64,
 so a preemption costs up to `N` more; `N` is at most 256. The option is
 validated on x86_64 only: on aarch64 it is a policy refusal (exit status

@@ -52,6 +52,11 @@ path = "scripts/syscaller.rs"
 dispatch-observer = []
 # Host-only physical cancellation rendezvous; never a runtime Config switch.
 physical-mm-test-support = []
+# TEST-ONLY. A guest thread named RCB_OVERSHOOT_TEST_MARKER files one
+# skid-overshoot report in its PR_SET_NAME callback (src/rcb_overshoot_test_hook.rs),
+# so a test can have a skid that no host timing decides. No default feature
+# and no manifest enables it; a test build enables it explicitly.
+rcb-overshoot-test-hook = []
 
 [dependencies]
 anyhow = "1.0.103"

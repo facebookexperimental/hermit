@@ -123,6 +123,14 @@ pub struct SerializableError {
     /// An unresolved owner is separate from the primary failure class. This
     /// same-image container field is not a cross-version wire compatibility promise.
     cleanup_stage: Option<crate::HermitCleanupStage>,
+    /// The count of the skid refusal ([`crate::SkidOvershootError`]) in the
+    /// failure's chain, if there is one. It is a fact beside the class, not
+    /// the class: a skid refusal over another failure is that failure's
+    /// context, and the run keeps the other failure's class. The parent uses
+    /// it to keep the refusal beside a terminal outcome, whose class carries
+    /// no chain of its own. The same same-image caveat as `kind` applies.
+    #[serde(default)]
+    skid_overshoot_reports: Option<u64>,
 }
 
 /// Marker for a setup-detachment failure ([`FailureKind::SetupDetached`]):
@@ -163,6 +171,11 @@ impl SerializableError {
     /// The unresolved owner phase, if cleanup has not actually completed.
     pub fn cleanup_stage(&self) -> Option<crate::HermitCleanupStage> {
         self.cleanup_stage
+    }
+
+    /// The count of the skid refusal in the failure's chain, if it had one.
+    pub fn skid_overshoot_reports(&self) -> Option<u64> {
+        self.skid_overshoot_reports
     }
 
     /// Re-tag an error as a caught panic. Called at the catch site, which is the
@@ -385,10 +398,6 @@ fn classify_unwrapped(error: &Error) -> FailureKind {
     }
     if is_setup_detached(error) {
         FailureKind::SetupDetached
-    } else if let Some(error) = error.downcast_ref::<crate::SkidOvershootError>() {
-        FailureKind::SkidOvershoot {
-            count: error.count(),
-        }
     } else if error
         .downcast_ref::<crate::DeterminismLossRefusal>()
         .is_some()
@@ -424,6 +433,19 @@ fn classify_unwrapped(error: &Error) -> FailureKind {
         FailureKind::TerminalOutcome(ended.outcome)
     } else if error.downcast_ref::<crate::BackendRunFailure>().is_some() {
         FailureKind::BackendRunFailure
+    } else if let Some(refusal) = error
+        .root_cause()
+        .downcast_ref::<crate::SkidOvershootError>()
+    {
+        // Below every other class, and only alone: a skid refusal is the
+        // run's class only when it is the run's only failure, with nothing
+        // beneath it (`refusal_precedence`). Over another failure, which it
+        // wraps as context, the run takes that failure's class above, or
+        // `Error` for an untyped one, so a skid never hides a failure of
+        // another kind.
+        FailureKind::SkidOvershoot {
+            count: refusal.count(),
+        }
     } else {
         FailureKind::Error
     }
@@ -440,11 +462,15 @@ impl From<Error> for SerializableError {
         // would mean matching on English, which is the thing `kind` exists to
         // avoid.
         let (kind, cleanup_stage) = classify_preserving_cleanup(&err);
+        let skid_overshoot_reports = err
+            .downcast_ref::<crate::SkidOvershootError>()
+            .map(crate::SkidOvershootError::count);
         Self {
             error,
             context,
             kind,
             cleanup_stage,
+            skid_overshoot_reports,
         }
     }
 }
@@ -813,6 +839,7 @@ mod tests {
                 context: vec!["b".into(), "a".into(), "root cause".into(),],
                 kind: FailureKind::Error,
                 cleanup_stage: None,
+                skid_overshoot_reports: None,
             }
         );
     }
@@ -824,6 +851,7 @@ mod tests {
             context: vec!["b".into(), "a".into(), "root cause".into()],
             kind: FailureKind::Error,
             cleanup_stage: None,
+            skid_overshoot_reports: None,
         });
 
         assert_eq!(
@@ -858,10 +886,13 @@ mod tests {
         assert_eq!(refusal.kind(), FailureKind::SkidOvershoot { count: 2 });
         assert!(refusal.error.contains("observed 2 HERMIT_SKID_OVERSHOOT"));
 
+        // A skid refusal over the run's own failure is that failure's context:
+        // the run takes the failure's class (here an untyped error's), never
+        // SkidOvershoot, which only a skid that is the run's only failure has.
         let contextual = SerializableError::from(
             Error::msg("guest execution also failed").context(crate::SkidOvershootError::new(1)),
         );
-        assert_eq!(contextual.kind(), FailureKind::SkidOvershoot { count: 1 });
+        assert_eq!(contextual.kind(), FailureKind::Error);
         assert!(
             contextual
                 .error

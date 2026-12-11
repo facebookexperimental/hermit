@@ -1365,7 +1365,8 @@ pub(crate) fn run_failure_of(error: &Error) -> Option<RunFailure> {
     } else if matches!(
         error.downcast_ref::<super::container::SchedulerOutcome>(),
         Some(super::container::SchedulerOutcome(
-            detcore::TerminalOutcome::GuestDeadlock
+            detcore::TerminalOutcome::GuestDeadlock,
+            _
         ))
     ) {
         // Not a virtual timeout: `--verify` with the bound is refused on
@@ -3355,7 +3356,8 @@ mod tests {
                     assert!(matches!(
                         error.downcast_ref::<super::super::container::SchedulerOutcome>(),
                         Some(super::super::container::SchedulerOutcome(
-                            detcore::TerminalOutcome::GuestDeadlock
+                            detcore::TerminalOutcome::GuestDeadlock,
+                            _
                         ))
                     ));
                     assert_eq!(report, VerificationReport::no_result());
@@ -3418,12 +3420,14 @@ mod tests {
             (
                 Error::new(super::super::container::SchedulerOutcome(
                     detcore::TerminalOutcome::GuestDeadlock,
+                    None,
                 )),
                 Some(RunFailure::Deadlock),
             ),
             (
                 Error::new(super::super::container::SchedulerOutcome(
                     detcore::TerminalOutcome::VirtualTimeout { bound_ns: 1 },
+                    None,
                 )),
                 None,
             ),

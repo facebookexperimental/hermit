@@ -94,6 +94,8 @@ mod procfs_inode;
 mod procmaps;
 pub mod race_probe;
 pub mod random;
+#[cfg(feature = "rcb-overshoot-test-hook")]
+mod rcb_overshoot_test_hook;
 mod record_or_replay;
 pub mod refused_signal_controls;
 mod reserved_input;
@@ -120,6 +122,8 @@ mod syscalls;
 #[cfg(test)]
 mod test_pages;
 mod tool_global;
+#[cfg(feature = "rcb-overshoot-test-hook")]
+pub use rcb_overshoot_test_hook::RCB_OVERSHOOT_TEST_MARKER;
 #[cfg(feature = "physical-mm-test-support")]
 pub use tool_global::initial_mm_probe;
 

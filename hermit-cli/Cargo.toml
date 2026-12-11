@@ -151,3 +151,9 @@ required-features = ["liteinst"]
 [[test]]
 name = "liteinst_stacks"
 required-features = ["liteinst"]
+
+# TEST-ONLY: runs whose skid-overshoot report comes from Detcore's test-only
+# hook, so the target builds only in a test build that enables that hook.
+[[test]]
+name = "skid_refusal_ranking"
+required-features = ["detcore/rcb-overshoot-test-hook"]
