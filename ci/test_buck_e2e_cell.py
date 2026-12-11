@@ -63,6 +63,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -151,13 +152,16 @@ outcome = os.environ.get("FAKE_OUTCOME", "PASS")
 results, tpx = host(flag("--results")), host(flag("--tpx-json"))
 os.makedirs(os.path.dirname(results), exist_ok=True)
 test, mode, backend = flag("--test"), flag("--mode"), flag("--backend")
-# FAKE_HANG_PID_FILE: start a child, record its pid there, and never finish, like a
-# harness whose guest hangs past the cell's deadline.
+# FAKE_HANG_PID_FILE: start a child, record its pid and start time there (field 22 of
+# /proc/<pid>/stat, which tells it from a later process that reuses the pid), and never
+# finish, like a harness whose guest hangs past the cell's deadline.
 if os.environ.get("FAKE_HANG_PID_FILE"):
     import subprocess, time
     child = subprocess.Popen(["sleep", "1000"])
+    with open(f"/proc/{child.pid}/stat") as f:
+        started = f.read().rsplit(")", 1)[1].split()[19]
     with open(os.environ["FAKE_HANG_PID_FILE"], "w") as f:
-        f.write(str(child.pid))
+        f.write(f"{child.pid} {started}")
     time.sleep(1000)
 if outcome == "NO-RESULT":
     # Like the harness when its one cell returned no result: no row, the cell's test_done
@@ -435,6 +439,60 @@ def write_exe(path: Path, text: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+# cell.sh bounds the harness with `timeout --kill-after=KILL_AFTER_S "$deadline"` on both
+# routes: SIGTERM to the harness's process group at the deadline, and SIGKILL this much
+# later if the harness is still alive. Both are pinned from the fake timeout's recorded
+# argv: the pinned-root wrapper's and harness's by
+# test_harness_deadline_leaves_the_wrapper_time_to_stop, the local route's by
+# test_the_deadline_kills_the_harness_and_its_children.
+KILL_AFTER_S = 10
+
+
+def hung_child(pid_file: Path) -> tuple[int, str]:
+    """The pid and start time the fake harness recorded under FAKE_HANG_PID_FILE."""
+    pid, started = pid_file.read_text().split()
+    return int(pid), started
+
+
+PROC = Path("/proc")
+
+
+def child_state(pid: int, started: str, proc: Path = PROC) -> str | None:
+    """The scheduler state of the process `pid` that started at `started`, or None once it
+    is gone or `pid` belongs to a later process. Only a missing entry means gone: any other
+    error reading it (a permission or I/O error) is raised, never taken for a death.
+
+    The start time identifies the process only within one time namespace (/proc reports
+    it relative to the reader's boot time); the fake harness and this test read /proc in
+    the same one, as on the local route."""
+    try:
+        fields = (proc / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return fields[0] if fields[19] == started else None
+
+
+def child_alive(pid: int, started: str) -> bool:
+    """Whether that process is still alive. A zombie (Z) or dying (X) process has died: it
+    only stays in /proc until its reaper waits for it. Z means the whole process has exited
+    because the fake's child (`sleep`) is single-threaded; a multithreaded process whose
+    main thread exited first would show Z while its other threads still ran."""
+    return child_state(pid, started) not in (None, "Z", "X")
+
+
+def await_child_death(pid: int, started: str, backstop_s: float) -> str | None:
+    """Polls until that process has died and returns None, or returns its state if it is
+    still alive `backstop_s` seconds from now."""
+    end = time.monotonic() + backstop_s
+    while True:
+        state = child_state(pid, started)
+        if state in (None, "Z", "X"):
+            return None
+        if time.monotonic() >= end:
+            return state
+        time.sleep(0.05)
+
+
 def details_json(record: dict) -> dict:
     """The JSON object a cell record's details end with; cell.sh puts a human summary
     on the lines before it."""
@@ -678,11 +736,11 @@ class CellTest(unittest.TestCase):
         self.assertEqual(done["status"], "passed", done)
         # The first bounds the wrapper, the second, run in the container, the harness.
         wrapper_timeout, harness_timeout = [c["argv"] for c in self.calls_by("timeout")]
-        self.assertEqual(wrapper_timeout[:1], ["--kill-after=10"], wrapper_timeout)
+        self.assertEqual(wrapper_timeout[:1], [f"--kill-after={KILL_AFTER_S}"], wrapper_timeout)
         self.assertTrue(wrapper_timeout[2].endswith("/run-in-pinned-root.sh"), wrapper_timeout)
         outer = int(wrapper_timeout[1])
         self.assertTrue(85 <= outer <= 100, f"the wrapper may run {outer} s of a 100 s deadline")
-        self.assertEqual(harness_timeout[:2], ["--kill-after=10", str(outer - 15)], harness_timeout)
+        self.assertEqual(harness_timeout[:2], [f"--kill-after={KILL_AFTER_S}", str(outer - 15)], harness_timeout)
         self.assertTrue(harness_timeout[2].endswith("/bin/test-harness"), harness_timeout)
         self.assertEqual(result["deadline_s"], outer - 15)
 
@@ -1640,16 +1698,32 @@ class CellTest(unittest.TestCase):
 
     def test_the_deadline_kills_the_harness_and_its_children(self) -> None:
         pid_file = self.tmp / "hang.pid"
-        done, result = self.run_cell(FAKE_HANG_PID_FILE=str(pid_file), CELL_DEADLINE_S="11")
+        deadline_s = 11
+        done, result = self.run_cell(FAKE_HANG_PID_FILE=str(pid_file), CELL_DEADLINE_S=str(deadline_s))
         self.assertEqual(done["status"], "failed")
         # timeout(1) exits 124 when its SIGTERM ended the harness's process group and 137
         # when the SIGKILL after --kill-after did; either is the deadline.
         self.assertIn(result["harness_rc"], (124, 137))
-        child = int(pid_file.read_text())
-        alive = Path(f"/proc/{child}").exists()
-        if alive:
+        # The local route ran the harness under the --kill-after the backstop below assumes.
+        (harness_timeout,) = [c["argv"] for c in self.calls_by("timeout")
+                              if c["argv"][2].endswith("/bin/test-harness")]
+        self.assertEqual(harness_timeout[0], f"--kill-after={KILL_AFTER_S}", harness_timeout)
+        # By now timeout(1) has signalled the whole process group: SIGTERM at the deadline
+        # and, had the harness outlived that, SIGKILL KILL_AFTER_S later. A child the signal
+        # reached dies as soon as it is scheduled, but stays in /proc as a zombie until its
+        # reaper waits for it; that reaper is whatever adopts the harness's orphans (a
+        # subreaper or init), not this test, and under load it runs late. So the check is
+        # that the child DIED, not that it is gone. The wait ends at the first observation
+        # of its death; its backstop only catches a child the signals never reached. It is
+        # the cell's own budget for that signal sequence, the deadline plus --kill-after:
+        # a child outside the group keeps sleeping its 1000 s far past it.
+        backstop_s = deadline_s + KILL_AFTER_S
+        child, started = hung_child(pid_file)
+        state = await_child_death(child, started, backstop_s)
+        if state is not None:
             os.kill(child, 9)
-        self.assertFalse(alive, "the harness's child outlived the cell's deadline")
+        self.assertIsNone(state, f"the harness's child (pid {child}, state {state}) outlived the cell's "
+                                 f"deadline: still alive {backstop_s} s after timeout(1) ended the harness")
 
     # Each of these changes one part of the withheld pair; each must stay a plain failure,
     # not a skip, so every clause of cell.sh's withheld_here predicate is pinned.
@@ -1919,8 +1993,8 @@ class CellTest(unittest.TestCase):
         with self.subTest("a deadline kill, then a pass"):
             pid_file = self.tmp / "hang.pid"
             done, result = self.run_cell(FAKE_HANG_PID_FILE=str(pid_file), CELL_DEADLINE_S="11")
-            child = int(pid_file.read_text())
-            if Path(f"/proc/{child}").exists():
+            child, started = hung_child(pid_file)
+            if child_alive(child, started):
                 os.kill(child, 9)
             self.assertEqual(done["status"], "failed", done)
             self.assertIn("produced 0 test_done records", details_json(done)["reason"])
@@ -2142,6 +2216,36 @@ def _starlark_fail(message: str) -> None:
 
 def cell_slug(cell: dict) -> str:
     return "{}-{}-{}".format(cell["test"].replace("/", "-"), cell["mode"], cell["backend"])
+
+
+class ChildStateTest(unittest.TestCase):
+    """child_state fails closed: only a missing /proc entry means the child is gone, and a
+    different start time means another process."""
+
+    def setUp(self) -> None:
+        self.proc = Path(tempfile.mkdtemp(prefix="child-state-test."))
+        self.addCleanup(shutil.rmtree, self.proc, True)
+
+    def write_stat(self, state: str, started: str) -> None:
+        # Fields after the command: the state is field 3, the start time field 22.
+        fields = [state] + ["0"] * 18 + [started] + ["0"] * 20
+        (self.proc / "4242").mkdir()
+        (self.proc / "4242" / "stat").write_text("4242 (sleep) " + " ".join(fields) + "\n")
+
+    def test_a_missing_entry_is_gone(self) -> None:
+        self.assertIsNone(child_state(4242, "7", self.proc))
+
+    def test_an_entry_that_cannot_be_read_raises(self) -> None:
+        # A directory where the stat file belongs: reading it fails with EISDIR, an error
+        # other than a missing entry, which must not pass for a death.
+        (self.proc / "4242" / "stat").mkdir(parents=True)
+        with self.assertRaises(IsADirectoryError):
+            child_state(4242, "7", self.proc)
+
+    def test_the_state_of_the_same_process_and_none_for_another(self) -> None:
+        self.write_stat("S", "7")
+        self.assertEqual(child_state(4242, "7", self.proc), "S")
+        self.assertIsNone(child_state(4242, "8", self.proc), "a later process with the same pid")
 
 
 class RequireHostCapsTest(unittest.TestCase):
