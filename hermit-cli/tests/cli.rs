@@ -39486,10 +39486,17 @@ enum StderrAfterRun1 {
 /// nor wait on a stderr that nobody reads.
 ///
 /// The run logs at debug level into run 1's per-run log, so stderr carries
-/// nothing between the `Run1...` notice and the crossing. A 16M cap puts the
-/// crossing seconds after that notice (a 4M cap crossed 2.0 s after spawn at a
-/// load average of about 220), and the test changes stderr in between. It then
-/// waits at most [`LOG_CAP_RUN_WAIT_BOUND`] from spawn, as the tests above do.
+/// nothing between the `Run1...` notice and the crossing. The test changes
+/// stderr in between, and the crossing cannot come first: the guest is
+/// [`LOG_CAP_NOISY_GUEST`]'s loop behind a gate, a read of a FIFO this test
+/// holds, which waits in the kernel, so run 1 logs nothing past its startup,
+/// far below the 16M cap, until the test writes the gate's byte. The test
+/// writes it only after it has changed stderr and seen that hermit is still
+/// running and its run-1 log has not crossed. (Without the gate, the cap
+/// alone had to outlast the test's next look at stderr: a crossing between
+/// the check below and the change left nothing to show, and for a reader
+/// that was gone, nothing to fail.) It then waits at most
+/// [`LOG_CAP_RUN_WAIT_BOUND`] from spawn, as the tests above do.
 ///
 /// hermit's exit bound for a capped run (`bound_log_cap_exit` in
 /// `tracing.rs`: a panic hook and a 750 ms timer, both exiting 123) also
@@ -39503,6 +39510,18 @@ fn capped_verify_keeps_the_cap_status(after_run1: StderrAfterRun1) {
     use std::os::unix::fs::OpenOptionsExt;
     let _lock = hermit_run_guard();
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    // The gate. This test holds the FIFO open for reading and writing, so the
+    // guest's open of it does not wait for a writer and its read waits in the
+    // kernel for the byte; dropping `gate` ends that read too.
+    let gate_directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let gate_path = gate_directory.path().join("gate");
+    nix::unistd::mkfifo(&gate_path, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo failed");
+    let mut gate = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&gate_path)
+        .expect("open the guest's gate");
+    let gated_guest = format!("read gate < \"$0\"; {}", LOG_CAP_NOISY_GUEST[2]);
     let mut fds = [0; 2];
     assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
     // SAFETY: both descriptors were just created and are owned only here.
@@ -39530,7 +39549,12 @@ fn capped_verify_keeps_the_cap_status(after_run1: StderrAfterRun1) {
         "120",
         "--",
     ];
-    args.extend(LOG_CAP_NOISY_GUEST);
+    args.extend([
+        LOG_CAP_NOISY_GUEST[0],
+        LOG_CAP_NOISY_GUEST[1],
+        &gated_guest,
+        gate_path.to_str().unwrap(),
+    ]);
     let start = Instant::now();
     let mut child = hermit_command(&args)
         .stdin(Stdio::null())
@@ -39595,6 +39619,48 @@ fn capped_verify_keeps_the_cap_status(after_run1: StderrAfterRun1) {
             Some(reader)
         }
     };
+    // Until the guest reads the gate it logs nothing past its startup, so the
+    // crossing cannot have come before this point. Show that it has not, then
+    // open the gate.
+    let run1_logs: Vec<(String, Vec<u8>)> = fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("run1_log_"))
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect();
+    eprintln!(
+        "stderr {after_run1:?} with the guest held: run 1's log {:?}",
+        run1_logs
+            .iter()
+            .map(|(name, text)| (name, text.len()))
+            .collect::<Vec<_>>()
+    );
+    // Exactly one, so that the scan below cannot pass on no log at all.
+    assert_eq!(
+        run1_logs.len(),
+        1,
+        "{:?} after spawn, with stderr {after_run1:?} and the guest not yet released, {} does \
+         not hold exactly one run1_log_* file: {:?}",
+        start.elapsed(),
+        directory.path().display(),
+        run1_logs.iter().map(|(name, _)| name).collect::<Vec<_>>()
+    );
+    assert!(
+        child.try_wait().unwrap().is_none()
+            && !run1_logs.iter().any(|(_, text)| {
+                String::from_utf8_lossy(text).contains("log output exceeded --max-log-bytes")
+            }),
+        "{:?} after spawn, with stderr {after_run1:?} and the guest not yet released, \
+         hermit had exited or run 1's log had crossed the cap, so the change came too late \
+         to show anything",
+        start.elapsed()
+    );
+    gate.write_all(b"\n").expect("open the guest's gate");
     let (status, _) = wait_at_most(&mut child, bound.saturating_sub(start.elapsed()));
     let elapsed = start.elapsed();
     eprintln!(
