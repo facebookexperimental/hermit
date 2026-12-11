@@ -993,6 +993,13 @@ fn dbt_exact_child_waits_return_a_ready_child_before_the_signal() {
 /// The bound is shrunk until it MUST trigger against a real Hermit process, and
 /// the run is then required to come back — bounded — carrying a message that
 /// names the condition and the measured values.
+///
+/// The guest holds the run open: it waits, in the kernel, on a FIFO that this
+/// test holds and never writes (`--hold`). So Hermit cannot exit and its
+/// stderr cannot end until the watchdog kills it, whenever the loop's ticks
+/// come. Without the hold, a test thread descheduled after the spawn for
+/// longer than the whole run saw Hermit's stderr lines and end of file within
+/// 1 ms of its first tick, and the loop completed normally.
 #[test]
 fn watchdog_escapes_and_reports_against_a_live_hermit() {
     let limits = WatchdogLimits {
@@ -1001,10 +1008,39 @@ fn watchdog_escapes_and_reports_against_a_live_hermit() {
         backstop: Duration::from_millis(1),
         max_stderr_events_per_tick: 1,
     };
+    // Not under /tmp, which Hermit replaces for the guest (see waitid_guest).
+    let hold_directory = tempfile::Builder::new()
+        .prefix("waitid-hold-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create the hold directory");
+    let fifo = hold_directory.path().join("hold");
+    let fifo_path = std::ffi::CString::new(fifo.to_str().expect("hold path is UTF-8"))
+        .expect("hold path must not contain NUL");
+    // SAFETY: `fifo_path` is a valid NUL-terminated path and mode has no
+    // additional preconditions.
+    assert_eq!(
+        unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) },
+        0,
+        "mkfifo {}: {}",
+        fifo.display(),
+        std::io::Error::last_os_error()
+    );
+    // Read and write, so the guest's open does not wait for a writer; never
+    // written, so its read never returns. Held until the run is over.
+    let _hold = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .expect("failed to open the hold FIFO");
 
     let started = Instant::now();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_bounded_with_limits(&["--live-sibling-signal"], true, None, limits)
+        run_bounded_with_limits(
+            &["--hold", fifo.to_str().expect("hold path is UTF-8")],
+            true,
+            None,
+            limits,
+        )
     }));
     let elapsed = started.elapsed();
 
@@ -1039,6 +1075,11 @@ fn watchdog_escapes_and_reports_against_a_live_hermit() {
     assert!(
         message.contains("process_exited=") && message.contains("stderr_eof="),
         "the watchdog must report the lifecycle state it observed: {message}"
+    );
+    // LIVE: the held Hermit was still running when the watchdog fired.
+    assert!(
+        message.contains("process_exited=false"),
+        "the watchdog must fire against a Hermit still running: {message}"
     );
     assert!(
         message.contains("guest stdout:") && message.contains("hermit stderr:"),

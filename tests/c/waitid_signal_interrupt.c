@@ -18,6 +18,7 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -989,9 +990,28 @@ static int live_sibling_thread_signal(void) {
   return 0;
 }
 
+/* Keep the run alive: read one byte from the FIFO at `fifo`. The caller holds
+ * the FIFO open for reading and writing and never writes it, so the open does
+ * not wait and the read waits in the kernel until the run is killed. Reaching
+ * the end is a failure. */
+static int hold(const char* fifo) {
+  int fd = open(fifo, O_RDONLY);
+  if (fd < 0) {
+    printf("hold-setup-failed open errno=%d\n", errno);
+    return 1;
+  }
+  char byte;
+  ssize_t count = read(fd, &byte, 1);
+  printf("hold-released count=%zd errno=%d\n", count, count < 0 ? errno : 0);
+  return 2;
+}
+
 int main(int argc, char** argv) {
   if (argc == 1) {
     return signal_interrupt(0);
+  }
+  if (argc == 3 && strcmp(argv[1], "--hold") == 0) {
+    return hold(argv[2]);
   }
   if (argc == 2 && strcmp(argv[1], "--child-ready-wins") == 0) {
     return child_ready_wins(0);
