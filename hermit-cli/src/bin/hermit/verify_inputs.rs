@@ -484,11 +484,9 @@ impl VerifyInputsOpts {
             seal_into_memfd(c"hermit-shared-inputs-manifest", &mut bytes.as_slice())?;
         inherit_at(stdin, libc::STDIN_FILENO)?;
         inherit_at(manifest_fd, self.manifest_fd)?;
-        let error = reverie::process::launcher_signals::with_launcher_dispositions(
-            &mut Command::new(&self.program[0]),
-        )
-        .args(&self.program[1..])
-        .exec();
+        let error = Command::new(&self.program[0])
+            .args(&self.program[1..])
+            .exec();
         bail!(
             "cannot exec the pair program {:?}: {error}",
             self.program[0]

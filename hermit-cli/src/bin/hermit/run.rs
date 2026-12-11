@@ -15372,13 +15372,9 @@ impl RunOpts {
         // Held until this function returns, while the run is supervised.
         let (_supervisor_socket, marker) = bind_dap_supervisor_socket()?;
         let run = super::dap_adapter::spawn_owned(
-            reverie::process::launcher_signals::with_launcher_dispositions(
-                &mut std::process::Command::new(
-                    std::env::current_exe().context("Failed to locate hermit")?,
-                ),
-            )
-            .args(std::env::args_os().skip(1))
-            .env(DAP_LISTEN_INNER_ENV, marker),
+            std::process::Command::new(std::env::current_exe().context("Failed to locate hermit")?)
+                .args(std::env::args_os().skip(1))
+                .env(DAP_LISTEN_INNER_ENV, marker),
         )
         .context("Failed to start the run")?;
         super::dap_adapter::supervise(

@@ -133,14 +133,10 @@ pub fn compatibility_probe_with_backend<A: backend_hook::BackendAdapter>() -> Op
 }
 
 /// Executable-only entry before fbinit, private roles or normal app setup.
-/// It first refuses to run unless the executable recorded its launcher's
-/// signal dispositions before its constructors, then takes SIGCHLD over for
-/// Hermit's own waits if the launcher left it ignored. Returns a terminal status for a metadata request/refusal, or replaces this
+/// Returns a terminal status for a metadata request/refusal, or replaces this
 /// process with the exact compatible backend executable. `None` retains the
-/// ordinary builtin application path. The binary still owns its preinit hooks.
+/// ordinary builtin application path. The binary still owns its preinit hook.
 pub fn executable_entry() -> Option<i32> {
-    require_launcher_signal_record();
-    take_over_inherited_sigchld();
     dispatch_entry::core()
 }
 
@@ -149,63 +145,7 @@ pub fn executable_entry() -> Option<i32> {
 /// handles metadata or adopts the core's affine input handoff; it never
 /// redispatches, reads guest stdin, or grants a private runtime role.
 pub fn executable_entry_with_backend<A: backend_hook::BackendAdapter>() -> Option<i32> {
-    require_launcher_signal_record();
-    take_over_inherited_sigchld();
     dispatch_entry::backend::<A>()
-}
-
-/// Refuses by name unless the executable recorded its launcher's signal
-/// dispositions before its constructors (`main.rs`:
-/// `hermit::process::register_before_constructors!()`). Without that record a
-/// guest would not start with what Hermit's launcher left.
-fn require_launcher_signal_record() {
-    if let Err(error) = reverie::process::launcher_signals::launcher_ignored_signals() {
-        display_entry_error(
-            "This Hermit executable did not record its launcher's signal dispositions",
-            &Error::from(error),
-        );
-        std::process::exit(HERMIT_INTERNAL_FAILURE_EXIT);
-    }
-}
-
-/// Whether this process took SIGCHLD over from an ignore its launcher left,
-/// and has not yet written the audit line for it.
-static SIGCHLD_TAKEN_OVER: AtomicBool = AtomicBool::new(false);
-
-/// Takes SIGCHLD back to its default action when this process's launcher left
-/// it ignored, first, before anything can fork: an exec carries an ignore
-/// across, and an ignored SIGCHLD reaps every child automatically, so each of
-/// Hermit's own waits for its children would fail with ECHILD. Guests and the
-/// other programs Hermit starts still get the launcher's ignore back
-/// (`reverie::process::launcher_signals`). The audit line waits for the log
-/// ([`audit_sigchld_takeover`]). A handler cannot cross an exec, so SIGCHLD is
-/// either at its default here or ignored; the rule refuses anything else.
-fn take_over_inherited_sigchld() {
-    match reverie::process::host_signal::take_over_inherited_ignore(libc::SIGCHLD) {
-        Ok(taken) => SIGCHLD_TAKEN_OVER.store(taken, Ordering::Relaxed),
-        Err(errno) => {
-            display_entry_error(
-                "Cannot take SIGCHLD for Hermit's own waits",
-                &Error::from(io::Error::from_raw_os_error(errno)),
-            );
-            std::process::exit(HERMIT_INTERNAL_FAILURE_EXIT);
-        }
-    }
-}
-
-/// Writes the one audit line for a SIGCHLD taken over at startup
-/// ([`take_over_inherited_sigchld`]) when this process first installs a log
-/// (`tracing.rs`), into that log: stderr for a plain run, and each run's
-/// captured log under `--verify`, since each run is a clone of a process that
-/// has not written it (`--print-verify-logs` shows run 1's). Later calls write
-/// nothing, and neither does a fork of a process that wrote it.
-pub(crate) fn audit_sigchld_takeover() {
-    if SIGCHLD_TAKEN_OVER.swap(false, Ordering::Relaxed) {
-        ::tracing::warn!(
-            "{}",
-            reverie::process::host_signal::TakeoverAudit("SIGCHLD")
-        );
-    }
 }
 
 const STDIN_UNCAPTURED: i32 = i32::MIN;

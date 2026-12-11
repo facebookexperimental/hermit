@@ -1032,9 +1032,6 @@ pub fn init_sync_file_tracing<W: Write + Send + 'static>(
     subscriber
         .try_init()
         .expect("global tracing subscriber to install");
-    // The one audit line for a SIGCHLD taken over at startup goes to this
-    // process's first log, whichever kind it is.
-    crate::app::audit_sigchld_takeover();
     TracingGuard::synchronous()
 }
 
@@ -1083,9 +1080,6 @@ pub fn init_ring_tracing<W: Write + Send + 'static>(
         .with(stderr_layer)
         .try_init()
         .expect("global tracing subscriber to install");
-    // The one audit line for a SIGCHLD taken over at startup goes to this
-    // process's first log, whichever kind it is.
-    crate::app::audit_sigchld_takeover();
     TracingGuard::synchronous()
 }
 
@@ -1241,10 +1235,7 @@ pub fn init_stderr_tracing(
 
     stderr_subscriber(level, budget)
         .try_init()
-        .expect("global tracing subscriber to install");
-    // The one audit line for a SIGCHLD taken over at startup goes to this
-    // process's first log, whichever kind it is.
-    crate::app::audit_sigchld_takeover();
+        .expect("global tracing subscriber to install")
 }
 
 #[cfg(test)]

@@ -441,7 +441,6 @@ fn rerun(checked: &Checked, into: &Path) -> Result<Rerun, Error> {
     let exe = std::env::current_exe()
         .map_err(|error| anyhow::anyhow!("cannot locate this hermit: {error}"))?;
     let mut command = std::process::Command::new(exe);
-    reverie::process::launcher_signals::with_launcher_dispositions(&mut command);
     command
         .arg("run")
         .arg("--config")

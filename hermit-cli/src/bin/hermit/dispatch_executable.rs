@@ -409,7 +409,6 @@ impl HeldExecutable {
         let expected_parent = unsafe { libc::getpid() };
         let started = Instant::now();
         let mut command = Command::new(format!("/proc/self/fd/{}", image.as_raw_fd()));
-        reverie::process::launcher_signals::with_launcher_dispositions(&mut command);
         command
             .arg0("hermit-compatibility-probe")
             .arg(HELD_PROBE_ARG)
@@ -590,26 +589,18 @@ impl HeldExecutable {
             input.arm()?;
             // The control endpoint remains CLOEXEC until the kernel admits
             // this exact descriptor's image. No pathname is looked up again.
-            // The backend starts with the dispositions this process's launcher
-            // left; if the exec fails, this process gets its own back.
-            let exec = unsafe {
-                reverie::process::launcher_signals::exec_with_launcher_dispositions(|| {
-                    libc::syscall(
-                        libc::SYS_execveat,
-                        self.image.as_raw_fd(),
-                        c"".as_ptr(),
-                        arguments.pointers.as_ptr(),
-                        environment.pointers.as_ptr(),
-                        libc::AT_EMPTY_PATH,
-                    );
-                    std::io::Error::last_os_error()
-                })
+            unsafe {
+                libc::syscall(
+                    libc::SYS_execveat,
+                    self.image.as_raw_fd(),
+                    c"".as_ptr(),
+                    arguments.pointers.as_ptr(),
+                    environment.pointers.as_ptr(),
+                    libc::AT_EMPTY_PATH,
+                )
             };
-            match exec {
-                Ok(error) => Err(error),
-                Err(refusal) => Err(std::io::Error::other(refusal)),
-            }
-            .context("exec of the probed backend descriptor failed")
+            Err(std::io::Error::last_os_error())
+                .context("exec of the probed backend descriptor failed")
         })();
         // Every preparation/exec error follows this same explicit cleanup.
         // Drop remains a last-resort unwind guard, never a success receipt.

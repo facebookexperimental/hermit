@@ -73,7 +73,6 @@ fn already_reaped(pid: i32) {
 }
 fn client_command(directory: &Path, end: u64) -> std::process::Command {
     let mut command = std::process::Command::new("/proc/self/exe");
-    reverie::process::launcher_signals::with_launcher_dispositions(&mut command);
     command.args([
         "__hermit-cli-lifecycle",
         "gdb-client",

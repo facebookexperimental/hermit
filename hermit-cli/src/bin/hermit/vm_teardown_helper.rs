@@ -191,7 +191,6 @@ pub(super) fn helper_command(control: RawFd) -> Command {
     // unlinked; resolving current_exe() would reopen whichever image
     // now owns that name.
     let mut command = Command::new("/proc/self/exe");
-    reverie::process::launcher_signals::with_launcher_dispositions(&mut command);
     #[cfg(not(test))]
     command.arg(ENTRY).arg(control.to_string());
     // A libtest executable does not enter the production main. Re-exec
