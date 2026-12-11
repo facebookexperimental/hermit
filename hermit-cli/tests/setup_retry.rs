@@ -54,6 +54,11 @@ const POINT: &str = "setup_mounts_made";
 const NEW_CACHE: &[u8] = b"a replacement cache\n";
 const NEW_GROUP: &[u8] = b"renamedbyhost:x:4242:\n";
 
+/// What the host renames over them a second time, at a `--verify` run 2's
+/// setup.
+const NEWER_CACHE: &[u8] = b"a second replacement cache\n";
+const NEWER_GROUP: &[u8] = b"renamedagain:x:4343:\n";
+
 /// The start of the failure of a case whose fixture could not be built.
 const UNBUILDABLE_FIXTURE: &str = "setup_retry could not build its fixture, so this case fails instead of passing having run nothing";
 
@@ -354,6 +359,161 @@ fn a_host_rename_over_the_frozen_cache_and_group_during_setup_detaches_nothing()
         "the guest reads the frozen cache ({cache_size} bytes) and the frozen group \
          file (no line of the host's new one)\n{stderr}"
     );
+}
+
+/// The same renames through `--verify`, where each run sets up a container of
+/// its own: the host renames a new `/etc/ld.so.cache` and a new `/etc/group`
+/// over the frozen ones at run 1's setup hold (after run 1 took its copies,
+/// before run 2's setup), and newer ones at run 2's. Both runs read the copies
+/// taken before either rename, so nothing detaches and nothing differs: no
+/// setup retries, the report verifies with bitwise parity and no discarded
+/// pair, and every run's guest prints the frozen cache's size and no line of
+/// either new group file.
+#[test]
+fn verify_legs_read_one_frozen_cache_and_group_across_a_host_rename_at_each_runs_setup() {
+    let fixture = fixture();
+    let report_path = fixture.directory.path().join("verify-renames.json");
+    let extra = format!(
+        "--verify --verify-strict --verify-json {}",
+        report_path.display()
+    );
+    let mut held = fixture.launch(
+        "verify-renames",
+        &extra,
+        "wc -c < /etc/ld.so.cache; grep -c -e renamedbyhost -e renamedagain /etc/group || true",
+        Some("hold-each"),
+    );
+    held.at_hold(1, || {
+        fixture.rename_over_etc("ld.so.cache", NEW_CACHE);
+        fixture.rename_over_etc("group", NEW_GROUP);
+    });
+    held.at_hold(2, || {
+        fixture.rename_over_etc("ld.so.cache", NEWER_CACHE);
+        fixture.rename_over_etc("group", NEWER_GROUP);
+    });
+    let (status, stdout, stderr) = held.wait();
+
+    assert_eq!(
+        std::fs::read(fixture.etc.join("ld.so.cache")).unwrap(),
+        NEWER_CACHE
+    );
+    assert_eq!(
+        std::fs::read(fixture.etc.join("group")).unwrap(),
+        NEWER_GROUP
+    );
+    assert!(
+        status.success(),
+        "verify launch refused across host renames at each run's setup: {status}\n{stderr}"
+    );
+    assert!(
+        !stderr.contains(RETRY),
+        "a rename over a staged path must not detach a run's setup attempt\n{stderr}"
+    );
+    assert_eq!(
+        stderr.matches(&hold_line()).count(),
+        2,
+        "one setup attempt per run, each held once\n{stderr}"
+    );
+    let report = hermit::canonical_verdict::VerificationReport::from_current_json_slice(
+        &std::fs::read(&report_path).expect("read verify json"),
+    )
+    .expect("parse verify json");
+    assert!(report.verified, "{stderr}");
+    assert!(report.bitwise_parity, "{stderr}");
+    assert!(report.discarded_attempts.is_empty(), "{stderr}");
+    let cache_size = fixture.cache.len().to_string();
+    let lines: Vec<&str> = stdout.split_whitespace().collect();
+    assert!(
+        !lines.is_empty() && lines.chunks(2).all(|run| run == [cache_size.as_str(), "0"]),
+        "every run's guest reads the frozen cache ({cache_size} bytes) and the frozen group \
+         file (no line of either new one)\n{stdout}\n{stderr}"
+    );
+}
+
+/// A `--verify` pair whose snapshot of the fixture's `/etc` finds each of
+/// `absent` missing, and whose host then creates `created` (one of them) at
+/// run 1's setup hold: after the pair took its snapshots and run 1 its copies,
+/// before run 2's setup. Both runs hold the same snapshot, which says the file
+/// is absent, so neither run's guest finds it, and nothing differs: no setup
+/// retries, two holds, the report verifies with bitwise parity and no
+/// discarded pair, and every run's guest prints "absent".
+fn verify_legs_keep_a_captured_absence(label: &str, absent: &[&str], created: &str, bytes: &[u8]) {
+    let fixture = fixture();
+    for name in absent {
+        std::fs::remove_file(fixture.etc.join(name)).unwrap();
+    }
+    let report_path = fixture.directory.path().join(format!("{label}.json"));
+    let extra = format!(
+        "--verify --verify-strict --verify-json {}",
+        report_path.display()
+    );
+    let guest = format!("if [ -e /etc/{created} ]; then echo present; else echo absent; fi");
+    let mut held = fixture.launch(label, &extra, &guest, Some("hold-each"));
+    held.at_hold(1, || {
+        std::fs::write(fixture.etc.join(created), bytes).unwrap()
+    });
+    held.at_hold(2, || {});
+    let (status, stdout, stderr) = held.wait();
+
+    assert_eq!(
+        std::fs::read(fixture.etc.join(created)).unwrap(),
+        bytes,
+        "the host created /etc/{created} between the runs"
+    );
+    assert!(
+        status.success(),
+        "verify launch refused across the host creating /etc/{created}: {status}\n{stderr}"
+    );
+    assert!(
+        !stderr.contains(RETRY),
+        "creating a file the pair's snapshot holds absent must not detach a setup attempt\n{stderr}"
+    );
+    assert_eq!(
+        stderr.matches(&hold_line()).count(),
+        2,
+        "one setup attempt per run, each held once\n{stderr}"
+    );
+    let report = hermit::canonical_verdict::VerificationReport::from_current_json_slice(
+        &std::fs::read(&report_path).expect("read verify json"),
+    )
+    .expect("parse verify json");
+    assert!(report.verified, "{stderr}");
+    assert!(report.bitwise_parity, "{stderr}");
+    assert!(report.discarded_attempts.is_empty(), "{stderr}");
+    assert!(
+        stdout.lines().next().is_some() && stdout.lines().all(|line| line == "absent"),
+        "every run's guest finds /etc/{created} absent, as the pair's snapshot holds it\n\
+         {stdout}\n{stderr}"
+    );
+}
+
+/// [`verify_legs_keep_a_captured_absence`] for `/etc/group` beside a frozen
+/// cache: the pair holds the cache's bytes and the group's absence.
+#[test]
+fn verify_legs_keep_an_absent_group_absent_when_the_host_creates_it_between_the_runs() {
+    verify_legs_keep_a_captured_absence("absent-group", &["group"], "group", NEW_GROUP);
+}
+
+/// [`verify_legs_keep_a_captured_absence`] with nothing frozen at all: the
+/// pair holds the absence of both the group database and the cache, and the
+/// host creates the group database.
+#[test]
+fn verify_legs_keep_absent_group_and_cache_absent_when_the_host_creates_the_group_between_the_runs()
+{
+    verify_legs_keep_a_captured_absence(
+        "absent-both",
+        &["group", "ld.so.cache"],
+        "group",
+        NEW_GROUP,
+    );
+}
+
+/// [`verify_legs_keep_a_captured_absence`] for `/etc/ld.so.cache` beside a
+/// frozen group database: the pair holds the group's bytes and the cache's
+/// absence, and the host creates a cache.
+#[test]
+fn verify_legs_keep_an_absent_cache_absent_when_the_host_creates_it_between_the_runs() {
+    verify_legs_keep_a_captured_absence("absent-cache", &["ld.so.cache"], "ld.so.cache", NEW_CACHE);
 }
 
 /// The host renaming a new nscd directory over the one Hermit hides once setup

@@ -1403,11 +1403,18 @@ fn overflow_gid() -> String {
 /// The frozen guest group database: the host's contents, with a synthetic
 /// overflow group (`nobody:x:<overflow gid>`) appended when the host lacks
 /// one. Serving these bytes at `/etc/group` for the whole run keeps guest
-/// group-name resolution stable across otherwise-identical runs.
+/// group-name resolution stable across otherwise-identical runs. Native exec
+/// reads it this way; container setup takes a [`GroupSnapshot`].
+#[cfg(feature = "native-exec")]
 fn frozen_group_contents() -> Result<Vec<u8>, Error> {
+    Ok(frozen_group_from(fs::read_to_string(GROUP_FILE).context(
+        "Failed to read the host group database for the guest",
+    )?))
+}
+
+/// [`frozen_group_contents`] of a host group database read elsewhere.
+fn frozen_group_from(mut contents: String) -> Vec<u8> {
     let overflow_gid = overflow_gid();
-    let mut contents = fs::read_to_string(GROUP_FILE)
-        .context("Failed to read the host group database for the guest")?;
     let has_overflow_group = contents.lines().any(|line| {
         line.split(':')
             .nth(2)
@@ -1422,7 +1429,7 @@ fn frozen_group_contents() -> Result<Vec<u8>, Error> {
         contents.push_str(":\n");
     }
 
-    Ok(contents.into_bytes())
+    contents.into_bytes()
 }
 
 /// Write one frozen file into the staged `/etc`, with the mode the frozen
@@ -1636,10 +1643,49 @@ struct FrozenEtcStage {
     roots: Vec<MountInfoRootSource>,
 }
 
+/// What the staged `/etc` serves at one frozen path, `/etc/group` or
+/// `/etc/ld.so.cache` ([`frozen_etc_stage`]).
+#[derive(Clone, Copy, Debug)]
+enum FrozenEntry<'a> {
+    /// Nothing to freeze, and no snapshot held for the path: the stage
+    /// mirrors the host's entry, if it has one at setup, as it does any other.
+    Mirrored,
+    /// These bytes, staged as a file of Hermit's and bound read-only over the
+    /// stage's entry, with the mountinfo root the bind reports.
+    Bytes(&'a [u8], &'a [u8]),
+    /// A held snapshot of a host without the file: the stage has no entry at
+    /// the path, and a host entry created after the snapshot is not mirrored.
+    Absent,
+}
+
+impl<'a> FrozenEntry<'a> {
+    /// The entry for a snapshot's `bytes` (`None` for a host without the
+    /// file), served with mountinfo root `root`. A snapshot both runs of a
+    /// verification hold (`held`) keeps its absence; one setup takes for its
+    /// own run with nothing to freeze mirrors the host's entry, as before
+    /// snapshots were held.
+    fn of(bytes: Option<&'a [u8]>, root: &'a [u8], held: bool) -> Self {
+        match (bytes, held) {
+            (Some(bytes), _) => FrozenEntry::Bytes(bytes, root),
+            (None, true) => FrozenEntry::Absent,
+            (None, false) => FrozenEntry::Mirrored,
+        }
+    }
+
+    /// Whether the path needs the private stage: a held absence does as much
+    /// as frozen bytes do, since only the stage can keep the host's entry out.
+    fn staged(self) -> bool {
+        match self {
+            FrozenEntry::Mirrored => false,
+            FrozenEntry::Bytes(..) | FrozenEntry::Absent => true,
+        }
+    }
+}
+
 fn frozen_etc_stage(
     etc: &Path,
-    group: Option<(&[u8], &[u8])>,
-    cache: Option<(&CapturedLdSoCache, &[u8])>,
+    group: FrozenEntry<'_>,
+    cache: FrozenEntry<'_>,
 ) -> Result<Option<FrozenEtcStage>, Error> {
     frozen_etc_stage_in(&tempfile::env::temp_dir(), etc, group, cache)
 }
@@ -1648,10 +1694,10 @@ fn frozen_etc_stage(
 fn frozen_etc_stage_in(
     temp: &Path,
     etc: &Path,
-    group: Option<(&[u8], &[u8])>,
-    cache: Option<(&CapturedLdSoCache, &[u8])>,
+    group: FrozenEntry<'_>,
+    cache: FrozenEntry<'_>,
 ) -> Result<Option<FrozenEtcStage>, Error> {
-    if group.is_none() && cache.is_none() {
+    if !group.staged() && !cache.staged() {
         return Ok(None);
     }
     require_guest_etc_stage(etc)?;
@@ -1676,21 +1722,20 @@ fn frozen_etc_stage_in(
         .mode()
         & 0o7777;
     let mut frozen: Vec<(PathBuf, PathBuf, &[u8])> = Vec::new();
-    if let Some((group, root)) = group {
-        let guest = etc.join("group");
-        let file = write_frozen_etc_file(&stage, &guest, group)?;
-        frozen.push((file, guest, root));
-    }
-    if let Some((cache, root)) = cache {
-        let guest = etc.join("ld.so.cache");
-        let file = write_frozen_etc_file(&stage, &guest, &cache.bytes)?;
-        frozen.push((file, guest, root));
+    let mut skip: Vec<&std::ffi::OsStr> = Vec::new();
+    for (name, entry) in [("group", group), ("ld.so.cache", cache)] {
+        match entry {
+            FrozenEntry::Mirrored => {}
+            FrozenEntry::Bytes(bytes, root) => {
+                let guest = etc.join(name);
+                let file = write_frozen_etc_file(&stage, &guest, bytes)?;
+                frozen.push((file, guest, root));
+                skip.push(std::ffi::OsStr::new(name));
+            }
+            FrozenEntry::Absent => skip.push(std::ffi::OsStr::new(name)),
+        }
     }
     let mut mounts = Vec::new();
-    let skip: Vec<&std::ffi::OsStr> = frozen
-        .iter()
-        .filter_map(|(_, guest, _)| guest.file_name())
-        .collect();
     mirror_etc_stage(etc, &stage, &skip, &mut mounts)?;
     fs::set_permissions(&stage, fs::Permissions::from_mode(etc_mode))
         .context("Failed to set permissions on the staged guest /etc")?;
@@ -1752,25 +1797,10 @@ impl LdSoCacheSnapshot {
     }
 
     fn capture(
-        mut file: File,
+        file: File,
         read: impl FnOnce(&mut File, &mut Vec<u8>) -> Result<(), Error>,
     ) -> Result<Self, Error> {
-        let before = nix::sys::stat::fstat(&file)?;
-        let mut bytes = Vec::new();
-        read(&mut file, &mut bytes)?;
-        let after = nix::sys::stat::fstat(&file)?;
-        let origin = HostFileIdentity::from_stat(&before);
-        if !(origin == HostFileIdentity::from_stat(&after)
-            && (before.st_ctime, before.st_ctime_nsec) == (after.st_ctime, after.st_ctime_nsec)
-            && u64::try_from(origin.size).ok() == Some(bytes.len() as u64))
-        {
-            // Typed like a detached frozen bind: setup may retry with a
-            // fresh capture; the guest has not started.
-            anyhow::bail!(
-                Error::new(hermit::SetupDetached)
-                    .context("the host dynamic-linker cache changed while it was captured")
-            );
-        }
+        let (bytes, origin) = capture_unchanged(file, "dynamic-linker cache", read)?;
         Ok(Self::from_captured(bytes, origin))
     }
 
@@ -1795,6 +1825,84 @@ impl LdSoCacheSnapshot {
     }
 }
 
+/// Reads `file` whole with `read`, proving that the host's `what` did not
+/// change while it was read: the same identity and change time before and
+/// after, and as many bytes read as its size. A change is typed like a
+/// detached frozen bind (`hermit::SetupDetached`): setup may retry with a
+/// fresh capture, since the guest has not started. Returns the bytes and the
+/// identity of the file they came from.
+fn capture_unchanged(
+    mut file: File,
+    what: &str,
+    read: impl FnOnce(&mut File, &mut Vec<u8>) -> Result<(), Error>,
+) -> Result<(Vec<u8>, HostFileIdentity), Error> {
+    let before = nix::sys::stat::fstat(&file)?;
+    let mut bytes = Vec::new();
+    read(&mut file, &mut bytes)?;
+    let after = nix::sys::stat::fstat(&file)?;
+    let origin = HostFileIdentity::from_stat(&before);
+    if !(origin == HostFileIdentity::from_stat(&after)
+        && (before.st_ctime, before.st_ctime_nsec) == (after.st_ctime, after.st_ctime_nsec)
+        && u64::try_from(origin.size).ok() == Some(bytes.len() as u64))
+    {
+        anyhow::bail!(
+            Error::new(hermit::SetupDetached)
+                .context(format!("the host {what} changed while it was captured"))
+        );
+    }
+    Ok((bytes, origin))
+}
+
+/// The frozen guest group database ([`frozen_group_contents`]) of the host's
+/// `/etc/group` at one moment, or `None` when the host has none: what the
+/// guest's staged `/etc` serves at that path.
+///
+/// As for [`LdSoCacheSnapshot`]: the host replaces its group file whenever a
+/// group or user is added, and two runs of one verification that each read it
+/// can see different files. The guest's reads of `/etc/group` then differ, and
+/// the comparison reports a divergence no host-input check names. So the
+/// caller of both runs takes one snapshot and gives it to each.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GroupSnapshot(Option<std::sync::Arc<Vec<u8>>>);
+
+impl GroupSnapshot {
+    /// The host's group database now, on a host with `layout`.
+    pub(super) fn of_host(layout: HostLayout) -> Result<Self, Error> {
+        if !layout.group_file {
+            tracing::info!(
+                "[hermit] this host has no {GROUP_FILE}, so the guest has none either: there is \
+                 no group database to freeze"
+            );
+            return Ok(Self(None));
+        }
+        Self::of_path(Path::new(GROUP_FILE))
+    }
+
+    fn of_path(path: &Path) -> Result<Self, Error> {
+        let file =
+            File::open(path).context("Failed to read the host group database for the guest")?;
+        let (bytes, _) = capture_unchanged(file, "group database", |file, bytes| {
+            file.read_to_end(bytes)
+                .context("Failed to read the host group database for the guest")?;
+            Ok(())
+        })?;
+        Self::from_host_bytes(bytes)
+    }
+
+    /// The frozen database of host group-file bytes captured elsewhere: the
+    /// object the holder of `hermit verify-inputs` sealed.
+    pub(super) fn from_host_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
+        let contents = String::from_utf8(bytes)
+            .context("Failed to read the host group database for the guest")?;
+        Ok(Self(Some(std::sync::Arc::new(frozen_group_from(contents)))))
+    }
+
+    /// The bytes the guest's `/etc/group` serves, or `None` for none.
+    fn frozen(&self) -> Option<&[u8]> {
+        self.0.as_deref().map(Vec::as_slice)
+    }
+}
+
 /// Deterministic identity-resolution mounts shared by `run`, `record`, and
 /// `replay`: the guest's `/etc` as a staged mirror holding the frozen
 /// `/etc/group` and `/etc/ld.so.cache` ([`frozen_etc_stage`]), and an
@@ -1809,7 +1917,7 @@ impl LdSoCacheSnapshot {
 pub(super) fn identity_hardening_mounts(
     ld_so_cache: Option<&LdSoCacheSnapshot>,
 ) -> Result<(Vec<PlannedMount>, IdentityGuard), Error> {
-    identity_hardening_mounts_on(HostLayout::of_host(), ld_so_cache)
+    identity_hardening_mounts_on(HostLayout::of_host(), ld_so_cache, None)
 }
 
 /// The parts of the usual Linux layout that Hermit mounts over, and whether
@@ -1835,34 +1943,40 @@ impl HostLayout {
 }
 
 /// [`identity_hardening_mounts`] on a host with `layout`.
+///
+/// `group`: the group-database snapshot both runs of a verification share, or
+/// `None` to take the host's database now.
 pub(super) fn identity_hardening_mounts_on(
     layout: HostLayout,
     ld_so_cache: Option<&LdSoCacheSnapshot>,
+    group: Option<&GroupSnapshot>,
 ) -> Result<(Vec<PlannedMount>, IdentityGuard), Error> {
     let mut mountinfo_roots = Vec::new();
     let mut mounts = Vec::new();
-    let group = if layout.group_file {
-        Some(frozen_group_contents()?)
-    } else {
-        tracing::info!(
-            "[hermit] this host has no {GROUP_FILE}, so the guest has none either: there is no \
-             group database to freeze"
-        );
-        None
+    // A held snapshot (both runs of a verification share it) keeps a file
+    // the host lacked at capture absent; one taken here, for this run alone,
+    // has nothing more to hold than the setup's own listing of the host's /etc.
+    let group_held = group.is_some();
+    let group = match group {
+        Some(snapshot) => snapshot.clone(),
+        None => GroupSnapshot::of_host(layout)?,
     };
+    let cache_held = ld_so_cache.is_some();
     let snapshot = match ld_so_cache {
         Some(snapshot) => snapshot.clone(),
         None => LdSoCacheSnapshot::of_host()?,
     };
     let etc_stage = match frozen_etc_stage(
         Path::new(GUEST_ETC),
-        group
-            .as_deref()
-            .map(|bytes| (bytes, DETERMINISTIC_GROUP_ROOT)),
-        snapshot
-            .0
-            .as_deref()
-            .map(|captured| (captured, DETERMINISTIC_LD_SO_CACHE_ROOT)),
+        FrozenEntry::of(group.frozen(), DETERMINISTIC_GROUP_ROOT, group_held),
+        FrozenEntry::of(
+            snapshot
+                .0
+                .as_deref()
+                .map(|captured| captured.bytes.as_slice()),
+            DETERMINISTIC_LD_SO_CACHE_ROOT,
+            cache_held,
+        ),
     )? {
         Some(FrozenEtcStage {
             mounts: etc_mounts,
@@ -7715,6 +7829,133 @@ mod tests {
         );
     }
 
+    // Both runs of a verification take the guest's /etc/group from the one
+    // snapshot their caller took, as they do the cache, never from the host at
+    // each run's setup: the frozen database of the snapshot's bytes, with the
+    // overflow group added, or none for a host without one.
+    #[test]
+    fn identity_hardening_serves_the_given_group_snapshot() {
+        let snapshot = GroupSnapshot::from_host_bytes(b"given:x:4242:\n".to_vec()).unwrap();
+        let (mounts, guard) = identity_hardening_mounts_on(
+            HostLayout::of_host(),
+            Some(&LdSoCacheSnapshot(None)),
+            Some(&snapshot),
+        )
+        .expect("identity hardening mounts should be constructible");
+        let group = guard
+            .frozen_etc_path(Path::new(GROUP_FILE))
+            .expect("a snapshot with bytes gets a frozen group file");
+        assert_eq!(
+            fs::read(&group).unwrap(),
+            format!("given:x:4242:\nnobody:x:{}:\n", overflow_gid()).into_bytes()
+        );
+        assert_eq!(
+            mounts
+                .iter()
+                .filter(|planned| planned.mount.get_target() == Path::new(GROUP_FILE))
+                .count(),
+            1,
+            "{mounts:?}"
+        );
+        let (mounts, guard) = identity_hardening_mounts_on(
+            HostLayout::of_host(),
+            Some(&LdSoCacheSnapshot(None)),
+            Some(&GroupSnapshot(None)),
+        )
+        .expect("identity hardening mounts should be constructible");
+        assert!(guard.frozen_etc_path(Path::new(GROUP_FILE)).is_none());
+        assert!(
+            mounts
+                .iter()
+                .all(|planned| planned.mount.get_target() != Path::new(GROUP_FILE)),
+            "a snapshot of a host without a group database serves none: {mounts:?}"
+        );
+    }
+
+    // A held snapshot of a host without a file keeps the file out of the
+    // stage, though the host has one by setup: the stage holds no entry at
+    // the path and nothing is bound there or from the host's file, while the
+    // host's other entries are mirrored. With no bytes frozen at all, the
+    // stage is still built, since only it keeps the host's entries out.
+    #[test]
+    fn a_held_absence_keeps_the_hosts_later_file_out_of_the_stage() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let etc = sandbox.path().join("etc");
+        fs::create_dir(&etc).unwrap();
+        for name in ["group", "ld.so.cache", "hosts"] {
+            fs::write(etc.join(name), format!("the host's {name}")).unwrap();
+        }
+        let reaches = |mounts: &[PlannedMount], name: &str| {
+            mounts.iter().any(|planned| {
+                planned.mount.get_target().file_name() == Some(std::ffi::OsStr::new(name))
+                    || planned.mount.get_source() == Some(etc.join(name).as_path())
+            })
+        };
+        let FrozenEtcStage { mounts, stage, .. } =
+            frozen_etc_stage(&etc, FrozenEntry::Absent, FrozenEntry::Absent)
+                .unwrap()
+                .expect("held absences build a staged /etc");
+        for name in ["group", "ld.so.cache"] {
+            assert!(
+                !stage.stage.join(name).exists() && !reaches(&mounts, name),
+                "a held absence of {name} still reaches the host's file: {mounts:?}"
+            );
+        }
+        assert!(stage.stage.join("hosts").exists() && reaches(&mounts, "hosts"));
+        let FrozenEtcStage { mounts, stage, .. } = frozen_etc_stage(
+            &etc,
+            FrozenEntry::Bytes(b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT),
+            FrozenEntry::Absent,
+        )
+        .unwrap()
+        .expect("a frozen group builds a staged /etc");
+        assert!(
+            !stage.stage.join("ld.so.cache").exists() && !reaches(&mounts, "ld.so.cache"),
+            "a held absence of the cache beside a frozen group still reaches the host's \
+             cache: {mounts:?}"
+        );
+        assert_eq!(
+            fs::read(stage.file(&etc.join("group"))).unwrap(),
+            b"FROZEN_GROUP"
+        );
+        // Nothing held and nothing frozen builds no stage, as before.
+        assert!(
+            frozen_etc_stage(&etc, FrozenEntry::Mirrored, FrozenEntry::Mirrored)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // Identity hardening given snapshots of a host without either file (what
+    // both runs of a verification hold after capturing such a host) stages
+    // the guest's /etc whatever the host's /etc holds by now, with no entry
+    // at either path and nothing bound there or from the host's files.
+    #[test]
+    fn held_absent_snapshots_keep_the_hosts_group_and_cache_out_of_the_guests_etc() {
+        let (mounts, guard) = identity_hardening_mounts_on(
+            HostLayout::of_host(),
+            Some(&LdSoCacheSnapshot(None)),
+            Some(&GroupSnapshot(None)),
+        )
+        .expect("identity hardening mounts should be constructible");
+        let stage = guard
+            ._etc_stage
+            .as_ref()
+            .expect("held snapshots stage the guest's /etc");
+        for name in ["group", "ld.so.cache"] {
+            let host = Path::new(GUEST_ETC).join(name);
+            assert!(
+                !stage.stage.join(name).exists()
+                    && mounts.iter().all(|planned| {
+                        planned.mount.get_source() != Some(host.as_path())
+                            && planned.mount.get_target() != host.as_path()
+                    }),
+                "a held absence of {name} still reaches the host's {}: {mounts:?}",
+                host.display()
+            );
+        }
+    }
+
     // The test supplies the cache snapshot rather than reading the host's: a
     // host may have no /etc/ld.so.cache (the validation's pinned root has
     // none), and the mount plan under test does not depend on the bytes.
@@ -7822,8 +8063,8 @@ mod tests {
                     roots: _roots,
                 } = frozen_etc_stage(
                     &guest_etc,
-                    Some((b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT)),
-                    Some((captured, DETERMINISTIC_LD_SO_CACHE_ROOT)),
+                    FrozenEntry::Bytes(b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT),
+                    FrozenEntry::Bytes(&captured.bytes, DETERMINISTIC_LD_SO_CACHE_ROOT),
                 )
                 .map_err(|error| format!("{error:#}"))?
                 .expect("frozen inputs build a staged /etc");
@@ -7943,8 +8184,8 @@ mod tests {
         fs::set_permissions(&etc, fs::Permissions::from_mode(0o555)).unwrap();
         let built = frozen_etc_stage(
             &etc,
-            Some((b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT)),
-            None,
+            FrozenEntry::Bytes(b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT),
+            FrozenEntry::Mirrored,
         );
         fs::set_permissions(&etc, fs::Permissions::from_mode(0o755)).unwrap();
         let staged = built
@@ -8011,8 +8252,8 @@ mod tests {
         let built = frozen_etc_stage_in(
             &temp,
             &etc,
-            Some((b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT)),
-            None,
+            FrozenEntry::Bytes(b"FROZEN_GROUP".as_slice(), DETERMINISTIC_GROUP_ROOT),
+            FrozenEntry::Mirrored,
         );
         fs::set_permissions(&etc, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(

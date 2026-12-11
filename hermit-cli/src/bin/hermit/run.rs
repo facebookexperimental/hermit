@@ -1777,6 +1777,38 @@ fn started_by_a_dap_supervisor(owner: &OsStr) -> bool {
 pub(crate) const LD_SO_CACHE_ROLE: &str = "ld-so-cache";
 pub(crate) const LD_SO_CACHE_PATH: &str = "/etc/ld.so.cache";
 
+/// The role, and path, the holder seals the host's group database under.
+pub(crate) const GROUP_ROLE: &str = "group";
+pub(crate) const GROUP_PATH: &str = "/etc/group";
+
+/// `capture` of the host's `what` for both runs of a verification. The
+/// capture proves the file did not change while it was read; a replacement
+/// inside that read is the same setup race as a detached bind, so it is
+/// recaptured a bounded number of times before refusing.
+fn capture_while_unchanged<T>(
+    what: &str,
+    mut capture: impl FnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
+    const CAPTURE_ATTEMPTS: u32 = 5;
+    for attempt in 1..=CAPTURE_ATTEMPTS {
+        match capture() {
+            Err(error) if hermit::is_setup_detached(&error) => {
+                if attempt == CAPTURE_ATTEMPTS {
+                    return Err(error.context(format!(
+                        "host {what} capture was still changing after {CAPTURE_ATTEMPTS} attempts"
+                    )));
+                }
+                crate::app::tracing::diagnostic_eprintln!(
+                    "hermit: host {what} capture attempt {attempt} of {CAPTURE_ATTEMPTS} found it \
+                     replaced during capture; retrying"
+                );
+            }
+            other => return other,
+        }
+    }
+    unreachable!("the last capture attempt returns")
+}
+
 /// Command-line options for the "run" subcommand.
 #[derive(Debug, Parser, Clone)]
 #[clap(group(clap::ArgGroup::new("verification").args(["verify", "verify_run"])))]
@@ -2698,6 +2730,12 @@ pub struct RunOpts {
     /// (<https://github.com/rrnewton/hermit/issues/4693>).
     #[clap(skip)]
     ld_so_cache_snapshot: Option<super::container::LdSoCacheSnapshot>,
+    /// The guest's `/etc/group`, when one snapshot serves both runs of a
+    /// verification: taken once by `run --verify`, or the object the holder
+    /// sealed as [`GROUP_ROLE`] for `--verify-run`. `None` reads the host's
+    /// group database at container setup.
+    #[clap(skip)]
+    group_snapshot: Option<super::container::GroupSnapshot>,
     /// The mounts of the namespace this process was launched in, read just
     /// before it creates a run's container (`capture_launch_namespace_mounts`)
     /// for `detcore::Config::launch_namespace_mounts`.
@@ -5299,7 +5337,15 @@ fn verification_runs_bind_one_shared_ld_so_cache_snapshot() {
         shared.ld_so_cache_snapshot,
         Some(super::container::LdSoCacheSnapshot::of_host().unwrap())
     );
-    assert!(shared.mounts(tmpfs.path()).is_ok());
+    // Run 2 also needs the pair's group snapshot
+    // (`verification_runs_bind_one_shared_group_snapshot`).
+    assert!(
+        shared
+            .with_verification_group()
+            .unwrap()
+            .mounts(tmpfs.path())
+            .is_ok()
+    );
     // An existing snapshot (one the holder sealed) is kept, not re-read.
     let sealed = super::container::LdSoCacheSnapshot::from_bytes(b"sealed".to_vec());
     ro.ld_so_cache_snapshot = Some(sealed.clone());
@@ -5328,7 +5374,15 @@ fn an_adopted_ld_so_cache_role_becomes_the_runs_snapshot() {
         super::verify_inputs::AdoptedInputs::sealed_for_test(&[(LD_SO_CACHE_ROLE.into(), other)])
             .unwrap();
     assert!(ro.adopt_shared_ld_so_cache(&misplaced).is_err());
+    // The holder seals the cache at its real path, so the adoption and the
+    // unadopted-role refusal below need a host that has one. On a host
+    // without one, the test prints a SKIPPED line and returns, and libtest
+    // reports it as passed.
     let Ok(host) = fs::read(LD_SO_CACHE_PATH) else {
+        eprintln!(
+            "an_adopted_ld_so_cache_role_becomes_the_runs_snapshot: SKIPPED its adoption and \
+             unadopted-role refusal: this host has no {LD_SO_CACHE_PATH} to seal"
+        );
         return;
     };
     let sealed = super::verify_inputs::AdoptedInputs::sealed_for_test(&[(
@@ -5362,6 +5416,102 @@ fn an_adopted_ld_so_cache_role_becomes_the_runs_snapshot() {
             host,
             sealed_identity
         ))
+    );
+    assert!(ro.mounts(tmpfs.path()).is_ok());
+}
+
+// Both runs of an in-process `--verify` bind the group snapshot their owner
+// took, as they do the cache's, and a run refuses to set up its container
+// without it: a run that read the host's /etc/group at its own setup could
+// see a file the host replaced after the other run's.
+#[test]
+fn verification_runs_bind_one_shared_group_snapshot() {
+    let tmpfs = tempfile::tempdir().unwrap();
+    let mut ro = run_opts_for(&["hermit", "run", "/bin/true"]);
+    assert!(
+        ro.mounts(tmpfs.path()).is_ok(),
+        "a plain run reads the host's group database"
+    );
+    ro.fatal_core_run_label = Some("run1");
+    let ro = ro.with_verification_ld_so_cache().unwrap();
+    let refused = ro
+        .mounts(tmpfs.path())
+        .err()
+        .expect("run 1 without the group snapshot");
+    assert!(
+        refused
+            .to_string()
+            .contains("verification run run1 has no shared /etc/group snapshot"),
+        "{refused:#}"
+    );
+    let shared = ro.with_verification_group().unwrap();
+    assert_eq!(
+        shared.group_snapshot,
+        Some(super::container::GroupSnapshot::of_host(HostLayout::of_host()).unwrap())
+    );
+    assert!(shared.mounts(tmpfs.path()).is_ok());
+    // An existing snapshot (one the holder sealed) is kept, not re-read.
+    let sealed =
+        super::container::GroupSnapshot::from_host_bytes(b"sealed:x:1:\n".to_vec()).unwrap();
+    let mut ro = ro;
+    ro.group_snapshot = Some(sealed.clone());
+    assert_eq!(
+        ro.with_verification_group().unwrap().group_snapshot,
+        Some(sealed)
+    );
+}
+
+// `--verify-run` under the holder takes the sealed /etc/group as its group
+// snapshot, and only that role at that path.
+#[test]
+fn an_adopted_group_role_becomes_the_runs_snapshot() {
+    let mut ro = run_opts_for(&["hermit", "run", "/bin/true"]);
+    let dir = tempfile::tempdir().unwrap();
+    let other = dir.path().join("other");
+    fs::write(&other, b"other:x:7:\n").unwrap();
+    let unrelated =
+        super::verify_inputs::AdoptedInputs::sealed_for_test(&[("data".into(), other.clone())])
+            .unwrap();
+    ro.adopt_shared_group(&unrelated).unwrap();
+    assert_eq!(ro.group_snapshot, None);
+    let misplaced =
+        super::verify_inputs::AdoptedInputs::sealed_for_test(&[(GROUP_ROLE.into(), other)])
+            .unwrap();
+    assert!(ro.adopt_shared_group(&misplaced).is_err());
+    // The holder seals the file at its real path, so the adoption and the
+    // unadopted-role refusal below need a host that has one. On a host
+    // without one, the test prints a SKIPPED line and returns, and libtest
+    // reports it as passed.
+    let Ok(host) = fs::read(GROUP_PATH) else {
+        eprintln!(
+            "an_adopted_group_role_becomes_the_runs_snapshot: SKIPPED its adoption and \
+             unadopted-role refusal: this host has no {GROUP_PATH} to seal"
+        );
+        return;
+    };
+    let sealed = super::verify_inputs::AdoptedInputs::sealed_for_test(&[(
+        GROUP_ROLE.into(),
+        PathBuf::from(GROUP_PATH),
+    )])
+    .unwrap();
+    // A run that holds the sealed role but did not adopt it is refused.
+    let tmpfs = tempfile::tempdir().unwrap();
+    ro.shared_inputs = Some(std::sync::Arc::new(sealed));
+    let refused = ro
+        .mounts(tmpfs.path())
+        .err()
+        .expect("an unadopted sealed group database");
+    assert!(
+        refused
+            .to_string()
+            .contains("the shared inputs seal /etc/group, but this run did not adopt it"),
+        "{refused:#}"
+    );
+    let adopted = std::sync::Arc::clone(ro.shared_inputs.as_ref().unwrap());
+    ro.adopt_shared_group(&adopted).unwrap();
+    assert_eq!(
+        ro.group_snapshot,
+        Some(super::container::GroupSnapshot::from_host_bytes(host).unwrap())
     );
     assert!(ro.mounts(tmpfs.path()).is_ok());
 }
@@ -15420,6 +15570,7 @@ impl RunOpts {
         if let Some(fd) = self.native_exec_shared_inputs {
             let adopted = super::verify_inputs::take_adopted(fd)?;
             self.adopt_shared_ld_so_cache(&adopted)?;
+            self.adopt_shared_group(&adopted)?;
             #[cfg(all(feature = "exec-stop-launcher", feature = "liteinst"))]
             let adopted = {
                 let mut adopted = adopted;
@@ -19483,12 +19634,13 @@ impl RunOpts {
         adapter_runtime_inputs: Option<A::RuntimeInputs>,
     ) -> Result<ExitStatus, Error> {
         // Stamp before fallible snapshot/preparation work, as in the original
-        // physical path. Both runs retain this one ld.so.cache snapshot.
+        // physical path. Both runs retain this one ld.so.cache snapshot and
+        // this one /etc/group snapshot.
         if let Some(path) = &self.verify_json {
             write_pending_verification_json(path)?;
         }
-        self.with_verification_ld_so_cache()?
-            .verify_sharing_ld_so_cache(
+        self.with_verification_snapshots()?
+            .verify_sharing_frozen_etc(
                 global,
                 stdin,
                 adapter,
@@ -19497,7 +19649,7 @@ impl RunOpts {
             )
     }
 
-    pub(super) fn verify_sharing_ld_so_cache<A: super::backend_hook::BackendAdapter>(
+    pub(super) fn verify_sharing_frozen_etc<A: super::backend_hook::BackendAdapter>(
         &self,
         global: &GlobalOpts,
         stdin: Option<fs::File>,
@@ -19790,15 +19942,23 @@ impl RunOpts {
         // Both runs bind one snapshot of the host's /etc/ld.so.cache: the
         // package manager can replace it between them, and the two loaders'
         // `fstat` of it would then differ (https://github.com/rrnewton/hermit/issues/4693).
-        let ld_so_cache = self
-            .with_verification_ld_so_cache()?
+        // And one snapshot of its /etc/group, which the host replaces
+        // whenever a group or user is added: each run reading its own let the
+        // guests' reads of it differ.
+        let shared = self.with_verification_snapshots()?;
+        let ld_so_cache = shared
             .ld_so_cache_snapshot
             .expect("with_verification_ld_so_cache always sets the snapshot");
+        let group = shared
+            .group_snapshot
+            .expect("with_verification_group always sets the snapshot");
         let mut run1_options = self.clone();
         run1_options.summary_json = summary1_path.clone();
         run1_options.ld_so_cache_snapshot = Some(ld_so_cache.clone());
+        run1_options.group_snapshot = Some(group.clone());
         let mut run2_options = self.clone();
         run2_options.ld_so_cache_snapshot = Some(ld_so_cache);
+        run2_options.group_snapshot = Some(group);
         run2_options.summary_json = summary2_path.map(Path::to_owned);
 
         // Each run records the host files its guest opens, so that a
@@ -20390,33 +20550,45 @@ impl RunOpts {
     fn with_verification_ld_so_cache(&self) -> Result<Self, Error> {
         let mut shared = self.clone();
         if shared.ld_so_cache_snapshot.is_none() {
-            // The capture proves the file did not change while it was
-            // read; a package-manager replacement inside that read is
-            // the same setup race as a detached bind, so recapture a
-            // bounded number of times before refusing.
-            const CAPTURE_ATTEMPTS: u32 = 5;
-            for attempt in 1..=CAPTURE_ATTEMPTS {
-                match super::container::LdSoCacheSnapshot::of_host() {
-                    Ok(snapshot) => {
-                        shared.ld_so_cache_snapshot = Some(snapshot);
-                        break;
-                    }
-                    Err(error) if hermit::is_setup_detached(&error) => {
-                        if attempt == CAPTURE_ATTEMPTS {
-                            return Err(error.context(format!(
-                                "host dynamic-linker cache capture was still changing after {CAPTURE_ATTEMPTS} attempts"
-                            )));
-                        }
-                        crate::app::tracing::diagnostic_eprintln!(
-                            "hermit: host dynamic-linker cache capture attempt {attempt} of \
-                             {CAPTURE_ATTEMPTS} found it replaced during capture; retrying"
-                        );
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
+            shared.ld_so_cache_snapshot = Some(capture_while_unchanged(
+                "dynamic-linker cache",
+                super::container::LdSoCacheSnapshot::of_host,
+            )?);
         }
         Ok(shared)
+    }
+
+    /// These options with the `/etc/group` snapshot both runs of an in-process
+    /// verification bind: the one already taken, else the host's group
+    /// database now.
+    fn with_verification_group(&self) -> Result<Self, Error> {
+        let mut shared = self.clone();
+        if shared.group_snapshot.is_none() {
+            shared.group_snapshot = Some(capture_while_unchanged("group database", || {
+                super::container::GroupSnapshot::of_host(HostLayout::of_host())
+            })?);
+        }
+        Ok(shared)
+    }
+
+    /// These options with every snapshot both runs of an in-process
+    /// verification bind: the `/etc/ld.so.cache` and `/etc/group` ones.
+    fn with_verification_snapshots(&self) -> Result<Self, Error> {
+        self.with_verification_ld_so_cache()?
+            .with_verification_group()
+    }
+
+    /// Take the `/etc/group` role the holder sealed, if it sealed one, as this
+    /// run's group snapshot, as [`Self::adopt_shared_ld_so_cache`] takes the
+    /// cache.
+    fn adopt_shared_group(
+        &mut self,
+        adopted: &super::verify_inputs::AdoptedInputs,
+    ) -> Result<(), Error> {
+        if let Some((bytes, _)) = adopted.read_role(GROUP_ROLE, Path::new(GROUP_PATH))? {
+            self.group_snapshot = Some(super::container::GroupSnapshot::from_host_bytes(bytes)?);
+        }
+        Ok(())
     }
 
     /// The guest paths at which the caller's mounts can cover `/dev/shm`:
@@ -20529,8 +20701,28 @@ impl RunOpts {
                     .is_some_and(|inputs| inputs.has_role(LD_SO_CACHE_ROLE)),
             "the shared inputs seal /etc/ld.so.cache, but this run did not adopt it"
         );
-        let (mut identity_mounts, identity_sources) =
-            identity_hardening_mounts_on(layout, self.ld_so_cache_snapshot.as_ref())?;
+        // The same for /etc/group: one snapshot for both runs of an
+        // in-process `--verify`, and the holder's sealed copy for a
+        // `--verify-run` (`adopt_shared_group`).
+        anyhow::ensure!(
+            !matches!(self.fatal_core_run_label, Some("run1" | "run2"))
+                || self.group_snapshot.is_some(),
+            "verification run {} has no shared /etc/group snapshot",
+            self.fatal_core_run_label.unwrap_or_default()
+        );
+        anyhow::ensure!(
+            self.group_snapshot.is_some()
+                || !self
+                    .shared_inputs
+                    .as_ref()
+                    .is_some_and(|inputs| inputs.has_role(GROUP_ROLE)),
+            "the shared inputs seal /etc/group, but this run did not adopt it"
+        );
+        let (mut identity_mounts, identity_sources) = identity_hardening_mounts_on(
+            layout,
+            self.ld_so_cache_snapshot.as_ref(),
+            self.group_snapshot.as_ref(),
+        )?;
         let mut identity_sources = identity_sources;
         let mut explicit_tmp_mount = false;
         let mut user_mounts = Vec::with_capacity(self.mount.len() + self.bind.len());
@@ -20968,9 +21160,10 @@ impl RunOpts {
         // Per-leg twin of the `run` setup retry: a leg whose container
         // setup proved a frozen bind was detached retries setup with a
         // rebuilt container. The options already carry the pair's one
-        // shared ld.so.cache snapshot, so every attempt rebinds the same
-        // captured bytes through a fresh frozen file (never recaptured
-        // per attempt, which would reintroduce issue 4693 within a pair).
+        // shared ld.so.cache snapshot and its one /etc/group snapshot, so
+        // every attempt rebinds the same captured bytes through fresh frozen
+        // files, or keeps the same captured absence (never recaptured per
+        // attempt, which would reintroduce issue 4693 within a pair).
         const SETUP_ATTEMPTS: u32 = 5;
         let run_label = match run {
             VerificationRun::Run1 => "run 1",
@@ -24024,7 +24217,7 @@ mod tests {
         hermit::validate_tracing_environment(hermit::NamespaceUse::Creates).unwrap();
         hermit::reserve_output_stdin_snapshot(super::super::startup_stdin().unwrap()).unwrap();
         write_pending_verification_json(&report).unwrap();
-        let options = options.with_verification_ld_so_cache().unwrap();
+        let options = options.with_verification_snapshots().unwrap();
         assert!(options.mapped_shared_image.is_none());
 
         let inode_state = |path: &Path| {

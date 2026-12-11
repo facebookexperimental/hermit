@@ -1578,7 +1578,7 @@ mod tests {
     fn run(adapter: &StaticAdapter, directory: &Path) -> Result<ExitStatus, Error> {
         let options = options(directory);
         super::super::verify::write_pending_verification_json(&directory.join("report.json"))?;
-        options.verify_sharing_ld_so_cache(
+        options.verify_sharing_frozen_etc(
             &super::super::global_opts::GlobalOpts::parse_from(["hermit"]),
             None,
             adapter,
@@ -2408,7 +2408,7 @@ mod tests {
         )
         .unwrap();
         let error = options
-            .verify_sharing_ld_so_cache(
+            .verify_sharing_frozen_etc(
                 &super::super::global_opts::GlobalOpts::parse_from(["hermit"]),
                 None,
                 &adapter,

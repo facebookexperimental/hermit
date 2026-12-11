@@ -3493,7 +3493,7 @@ mod tests {
         );
         let dispatch = compact(
             source
-                .split_once("    pub(super) fn verify_sharing_ld_so_cache<")
+                .split_once("    pub(super) fn verify_sharing_frozen_etc<")
                 .unwrap()
                 .1
                 .split_once("    // Existing injected physical-run tests")
