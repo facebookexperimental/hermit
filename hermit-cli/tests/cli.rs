@@ -3352,7 +3352,8 @@ fn session_containment_guest() -> &'static Path {
 fn a_guest_that_left_the_process_group_does_not_outlive_the_run() {
     let test = "a_guest_that_left_the_process_group_does_not_outlive_the_run";
     let guest = session_containment_guest();
-    let directory = tempfile::tempdir().expect("failed to create marker directory");
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create marker directory");
     let backends = procfs_backends(test);
     for backend in &backends {
         for mode in ["setsid", "setpgid"] {
@@ -45282,7 +45283,7 @@ stderr:
 /// refuse it by their own rules, never by its header.
 #[test]
 fn undecodable_stream_records_are_policy_refusals_before_validation() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let marker = directory.path().join("guest-started");
     let mount = format!(
         "--mount=type=bind,source={},target={}",
@@ -55714,7 +55715,7 @@ fn the_work_span_report_leaves_signal_continuations_unchanged() {
 
     // A report under host /tmp, which the container replaces, is refused
     // before the guest runs rather than lost at the end.
-    let hidden = tempfile::tempdir().unwrap();
+    let hidden = tempfile::tempdir_in("/tmp").unwrap();
     let flag = format!(
         "--work-span-report={}",
         hidden.path().join("ws.json").display()
