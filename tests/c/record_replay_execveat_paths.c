@@ -20,8 +20,14 @@
 
 extern char** environ;
 
-static const char* directory_link =
-    "/tmp/hermit-record-replay-execveat-directory-link";
+/*
+ * The two symlink paths come from the caller as argv[1] and argv[2], and every
+ * phase passes them on to the next. The caller gives each execution names of
+ * its own: `hermit record` shares the host's /tmp with the guest, so fixed
+ * names collided between concurrent copies of this guest on one host.
+ */
+static const char* nofollow_link;
+static const char* directory_link;
 
 static void fail(const char* operation) {
   fprintf(stderr, "%s failed: %s\n", operation, strerror(errno));
@@ -39,34 +45,49 @@ exec_fd_alias(const char* executable, const char* prefix, const char* phase) {
     fprintf(stderr, "descriptor alias path overflow\n");
     exit(1);
   }
-  char* next[] = {(char*)executable, (char*)phase, NULL};
+  char* next[] = {
+      (char*)executable,
+      (char*)nofollow_link,
+      (char*)directory_link,
+      (char*)phase,
+      NULL};
   execve(path, next, environ);
   fail("execve descriptor alias");
 }
 
 int main(int argc, char** argv) {
+  if (argc < 3 || argc > 4) {
+    fprintf(stderr, "usage: %s LINK DIRECTORY-LINK [PHASE]\n", argv[0]);
+    return 1;
+  }
+  nofollow_link = argv[1];
+  directory_link = argv[2];
   char executable[PATH_MAX];
   if (realpath(argv[0], executable) == NULL) {
     fail("realpath executable");
   }
-  const char* phase = argc > 1 ? argv[1] : "empty";
+  const char* phase = argc > 3 ? argv[3] : "empty";
 
   if (strcmp(phase, "empty") == 0) {
-    const char* link = "/tmp/hermit-record-replay-execveat-link";
-    unlink(link);
-    if (symlink(executable, link) != 0) {
+    unlink(nofollow_link);
+    if (symlink(executable, nofollow_link) != 0) {
       fail("symlink nofollow fixture");
     }
     char* unused[] = {executable, "unexpected", NULL};
     errno = 0;
     long result = syscall(
-        SYS_execveat, AT_FDCWD, link, unused, environ, AT_SYMLINK_NOFOLLOW);
+        SYS_execveat,
+        AT_FDCWD,
+        nofollow_link,
+        unused,
+        environ,
+        AT_SYMLINK_NOFOLLOW);
     if (result != -1 || errno != ELOOP) {
       fprintf(
           stderr, "AT_SYMLINK_NOFOLLOW returned %ld errno=%d\n", result, errno);
       return 1;
     }
-    unlink(link);
+    unlink(nofollow_link);
 
     char directory[PATH_MAX];
     char* slash = strrchr(executable, '/');
@@ -94,7 +115,8 @@ int main(int argc, char** argv) {
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
       fail("lock AT_EMPTY_PATH executable");
     }
-    char* next[] = {executable, "dirfd", NULL};
+    char* next[] = {
+        executable, (char*)nofollow_link, (char*)directory_link, "dirfd", NULL};
     syscall(SYS_execveat, fd, "", next, environ, AT_EMPTY_PATH);
     fail("AT_EMPTY_PATH execveat");
   }
@@ -125,7 +147,12 @@ int main(int argc, char** argv) {
     if (dirfd < 0) {
       fail("open executable directory");
     }
-    char* next[] = {executable, "symlink-dirfd", NULL};
+    char* next[] = {
+        executable,
+        (char*)nofollow_link,
+        (char*)directory_link,
+        "symlink-dirfd",
+        NULL};
     syscall(SYS_execveat, dirfd, slash + 1, next, environ, 0);
     fail("direct dirfd-relative execveat");
   }
@@ -140,7 +167,12 @@ int main(int argc, char** argv) {
     if (dirfd < 0) {
       fail("open absolute directory symlink");
     }
-    char* next[] = {executable, "procfd", NULL};
+    char* next[] = {
+        executable,
+        (char*)nofollow_link,
+        (char*)directory_link,
+        "procfd",
+        NULL};
     syscall(SYS_execveat, dirfd, slash + 1, next, environ, 0);
     fail("symlink dirfd-relative execveat");
   }

@@ -920,6 +920,59 @@ fn hermit_record_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// A path directly in the host's `/tmp` that belongs to one test process.
+///
+/// `hermit record` gives its guest the host's `/tmp`, so a guest that creates
+/// a fixed `/tmp` name collides with every concurrent copy of its own test,
+/// as the simultaneous attempts of a stress run are. The guest's object must
+/// still be created directly in `/tmp`: a fresh replay root holds `/tmp` and
+/// nothing beneath it, and these tests pin the replay of a path whose parent
+/// is that `/tmp`, which a deeper unique directory would change. So the
+/// harness holds an exclusively created directory in `/tmp` for the test's
+/// lifetime, and the guest's path is that directory's name plus a suffix,
+/// which no other holder can form. The guest takes the path as an argument,
+/// and the recorded arguments make replay use the same path.
+struct PrivateTmpName {
+    path: PathBuf,
+    _reservation: tempfile::TempDir,
+}
+
+impl PrivateTmpName {
+    fn new(prefix: &str) -> Self {
+        let reservation = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in("/tmp")
+            .expect("failed to reserve a private /tmp name");
+        let mut path = reservation.path().as_os_str().to_owned();
+        path.push(".guest");
+        Self {
+            path: PathBuf::from(path),
+            _reservation: reservation,
+        }
+    }
+
+    fn as_os_str(&self) -> &OsStr {
+        self.path.as_os_str()
+    }
+}
+
+impl Drop for PrivateTmpName {
+    fn drop(&mut self) {
+        // A guest that passed removed its object; one that failed part-way
+        // can leave it behind, and nothing else removes a unique name.
+        if let Ok(metadata) = fs::symlink_metadata(&self.path) {
+            let removed = if metadata.is_dir() {
+                fs::remove_dir_all(&self.path)
+            } else {
+                fs::remove_file(&self.path)
+            };
+            if let Err(error) = removed {
+                eprintln!("could not remove {}: {error}", self.path.display());
+            }
+        }
+    }
+}
+
 fn assert_recordings_equal_while_host_mountinfo_stable(
     mut record: impl FnMut(&str) -> Vec<u8>,
     label: &str,
@@ -2847,6 +2900,7 @@ fn record_mkdir_and_rmdir_side_effects() {
     let _guard = hermit_record_lock();
     let shell = Path::new("/bin/bash");
     assert!(shell.is_file(), "bash is missing at {}", shell.display());
+    let root = PrivateTmpName::new("hermit-record-mkdir-side-effect-");
 
     record_replay_command(
         "mkdir-rmdir-side-effects",
@@ -2854,8 +2908,10 @@ fn record_mkdir_and_rmdir_side_effects() {
         &[
             OsStr::new("-c"),
             OsStr::new(
-                "set -euo pipefail; root=/tmp/hermit-record-mkdir-side-effect; rm -rf \"$root\"; mkdir \"$root\"; rmdir \"$root\"; printf 'mkdir-rmdir-side-effect-ok\\n'",
+                "set -euo pipefail; root=\"$1\"; rm -rf \"$root\"; mkdir \"$root\"; rmdir \"$root\"; printf 'mkdir-rmdir-side-effect-ok\\n'",
             ),
+            OsStr::new("mkdir-rmdir-side-effects"),
+            root.as_os_str(),
         ],
     );
 }
@@ -2865,6 +2921,7 @@ fn record_nested_mkdir_side_effects() {
     let _guard = hermit_record_lock();
     let shell = Path::new("/bin/bash");
     assert!(shell.is_file(), "bash is missing at {}", shell.display());
+    let root = PrivateTmpName::new("hermit-record-nested-mkdir-");
 
     record_replay_command(
         "nested-mkdir-side-effects",
@@ -2872,8 +2929,10 @@ fn record_nested_mkdir_side_effects() {
         &[
             OsStr::new("-c"),
             OsStr::new(
-                "set -euo pipefail; root=/tmp/hermit-record-nested-mkdir; rm -rf \"$root\"; mkdir -p \"$root/a/b\"; test -d \"$root/a/b\"; printf 'nested-mkdir-ok\\n'; rm -rf \"$root\"",
+                "set -euo pipefail; root=\"$1\"; rm -rf \"$root\"; mkdir -p \"$root/a/b\"; test -d \"$root/a/b\"; printf 'nested-mkdir-ok\\n'; rm -rf \"$root\"",
             ),
+            OsStr::new("nested-mkdir-side-effects"),
+            root.as_os_str(),
         ],
     );
 }
@@ -2999,6 +3058,7 @@ fn record_writable_filesystem_side_effects() {
     let _guard = hermit_record_lock();
     let shell = Path::new("/bin/bash");
     assert!(shell.is_file(), "bash is missing at {}", shell.display());
+    let root = PrivateTmpName::new("hermit-record-filesystem-");
 
     record_replay_command(
         "writable-filesystem-side-effects",
@@ -3006,8 +3066,10 @@ fn record_writable_filesystem_side_effects() {
         &[
             OsStr::new("-c"),
             OsStr::new(
-                "set -euo pipefail; root=/tmp/hermit-record-filesystem; rm -rf \"$root\"; mkdir \"$root\"; printf 'payload\\n' >\"$root/source\"; cp \"$root/source\" \"$root/copy\"; cmp \"$root/source\" \"$root/copy\"; mv \"$root/copy\" \"$root/moved\"; chmod 640 \"$root/moved\"; touch -t 200001010000 \"$root/moved\"; tar -cf \"$root/archive.tar\" -C \"$root\" moved; tar -tf \"$root/archive.tar\"; rm -rf \"$root\"; printf 'filesystem-side-effects-ok\\n'",
+                "set -euo pipefail; root=\"$1\"; rm -rf \"$root\"; mkdir \"$root\"; printf 'payload\\n' >\"$root/source\"; cp \"$root/source\" \"$root/copy\"; cmp \"$root/source\" \"$root/copy\"; mv \"$root/copy\" \"$root/moved\"; chmod 640 \"$root/moved\"; touch -t 200001010000 \"$root/moved\"; tar -cf \"$root/archive.tar\" -C \"$root\" moved; tar -tf \"$root/archive.tar\"; rm -rf \"$root\"; printf 'filesystem-side-effects-ok\\n'",
             ),
+            OsStr::new("writable-filesystem-side-effects"),
+            root.as_os_str(),
         ],
     );
 }
@@ -3017,6 +3079,7 @@ fn record_mkfifo_in_replay_tmp() {
     let _guard = hermit_record_lock();
     let shell = Path::new("/bin/bash");
     assert!(shell.is_file(), "bash is missing at {}", shell.display());
+    let fifo = PrivateTmpName::new("hermit-record-mkfifo-");
 
     record_replay_command(
         "mkfifo-in-replay-tmp",
@@ -3024,8 +3087,10 @@ fn record_mkfifo_in_replay_tmp() {
         &[
             OsStr::new("-c"),
             OsStr::new(
-                "set -euo pipefail; fifo=/tmp/hermit-record-mkfifo; rm -f \"$fifo\"; mkfifo \"$fifo\"; stat -c '%F' \"$fifo\"; rm -f \"$fifo\"",
+                "set -euo pipefail; fifo=\"$1\"; rm -f \"$fifo\"; mkfifo \"$fifo\"; stat -c '%F' \"$fifo\"; rm -f \"$fifo\"",
             ),
+            OsStr::new("mkfifo-in-replay-tmp"),
+            fifo.as_os_str(),
         ],
     );
 }
@@ -8892,6 +8957,32 @@ fn replay_receives_an_ignored_sigchld_at_the_recorded_boundary() {
     );
 }
 
+/// The execveat guest makes two `/tmp` symlinks and takes an exclusive
+/// `flock` on its own executable, so each test process gives it private
+/// `/tmp` names and a private copy of the executable: concurrent copies of
+/// this test otherwise share all three.
+#[test]
+fn record_c_execveat_paths() {
+    let _guard = hermit_record_lock();
+    let workload = workload("c_record_replay_execveat_paths");
+    let image = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("failed to create execveat executable directory");
+    let executable = image.path().join(
+        workload
+            .path
+            .file_name()
+            .expect("execveat workload has a file name"),
+    );
+    fs::copy(&workload.path, &executable).expect("failed to copy execveat workload");
+    let link = PrivateTmpName::new("hermit-record-replay-execveat-link-");
+    let directory_link = PrivateTmpName::new("hermit-record-replay-execveat-directory-link-");
+    record_replay_command(
+        workload.name,
+        &executable,
+        &[link.as_os_str(), directory_link.as_os_str()],
+    );
+}
+
 macro_rules! record_replay_tests {
     ($($test_name:ident => $workload_name:literal),+ $(,)?) => {
         $(
@@ -8907,7 +8998,6 @@ record_replay_tests! {
     record_c_getsockopt_null => "c_getsockopt_null",
     record_c_setsockopt_replay => "c_setsockopt_replay",
     record_c_fd_reuse_after_close => "c_record_replay_fd_close",
-    record_c_execveat_paths => "c_record_replay_execveat_paths",
     record_c_sigpipe_siginfo => "c_sigpipe_siginfo",
     record_c_clock_exec_continuity => "c_clock_exec_continuity",
     record_rs_clock_total_order => "rustbin_clock_total_order",
