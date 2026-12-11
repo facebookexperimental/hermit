@@ -1317,69 +1317,118 @@ a directory cannot be bound over the regular `/proc/version` file. New tests
 and source do not claim simultaneous kernel writes, concurrent readers,
 compiler completion or a speedup.
 
-## Ordinary-directory permission observations
+## Ordinary-directory observations
 
-The logical-owned-files prototype can execute `access`, raw `faccessat`, and
-`faccessat2` on an authenticated ordinary directory while output leases remain.
-This grants only the original Linux permission query. It does not grant a
-read-only directory open, metadata, listing, contents, or a new file effect.
-`parallel_permission::prepare_inner` selects this authority from the pinned
-object's actual `S_IFDIR` type, not the pathname. The existing regular-file and
-missing-path authorities retain their separate contracts.
+The logical-owned-files prototype admits `access`, `faccessat` and `faccessat2`,
+the stat family, and read-only `open`/`openat` on authenticated ordinary
+directories. Each operation has its own grant. The common
+`parallel_permission::RetainedDirectory` proof holds the selected kernel object,
+lookup base, complete physical ancestry and unique mount identities under
+uninterrupted ordered effect custody, with live owner/incarnation and
+unjoined-lease disjointness checks.
 
-A directory grant uses the live owner/incarnation, uninterrupted ordered custody,
-retained lookup base and descriptor identity where applicable, and the existing
-unjoined-lease disjointness check. It additionally retains the complete physical
-ancestry and unique mount identities described above. Before and after the real
-syscall, it checks each retained directory and its lookup again, including inode,
-mode, uid, gid and ctime. The selected object's metadata is also revalidated.
-The original task executes the original syscall with its original credentials;
-only its actual success or errno is published after validation. An observer or
-validation failure remains a named refusal, never a guessed Linux errno.
-The native oracle matters because Linux v7.1
-[`generic_permission`, fs/namei.c:516](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/namei.c?h=v7.1#n516)
-includes ACL and directory capability checks, while
-[`inode_permission`, fs/namei.c:623](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/namei.c?h=v7.1#n623)
-also checks filesystem and security policy. The proof does not replace them with
-mode-bit arithmetic. The extra parent pin can itself need search permission
-([`may_lookup`, fs/namei.c:1951](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/namei.c?h=v7.1#n1951));
-this explains the separately reported no-search refusal limit.
+Before and after the real operation, it checks each retained directory and
+its lookup again: inode, mount, mode, uid, gid, POSIX access/default ACLs and
+all listed security xattrs. Refusals identify the changed field or xattr name,
+without publishing its value. Ctime is deliberately excluded: unrelated entry
+churn changes it without changing permission. Listing/reading errors refuse;
+an unavailable observer is not an empty attribute set. Linux `listxattrat` and
+`getxattrat` read the held directory through `.`, because their empty-path fd
+helper does not accept `O_PATH`.
 
-The stronger ancestor metadata rule is specific to directory permission grants.
-Missing-path proofs still check ancestor identity without treating unrelated
-content changes as a permission dependency. The external-filesystem stability
-premise remains: before/after checks are not an atomic snapshot against an
-external actor changing and restoring state between observations. No clock,
-round, signal, creation-window or RPC layout changes are part of this extension.
+Linux supplies the actual permission answer with the original credentials.
+The proof does not replace Linux v7.1 `generic_permission` (fs/namei.c:516,
+including ACL and directory capability checks) or `inode_permission`
+(fs/namei.c:623, including filesystem/security policy) with mode-bit arithmetic.
+The extra parent lookup can itself require search permission (`may_lookup`,
+fs/namei.c:1951), so the measured no-search native-parity failure remains a
+named reach limit. Missing-path proofs retain their previous identity-only
+ancestor contract; ordinary regular-file inputs retain their separate proof.
 
-The C control `tests/c/parallel_external_permissions.c ROOT QUERY d` queries a
-directory after creating and writing a fresh output. It covers all three calls,
-all eight modes and all eight valid faccessat2 flag sets, absolute and cwd-relative
-names, and dot/repeated/trailing separator spellings. Mode `w` checks native
-EACCES for write queries on a searchable directory that the guest cannot write;
-mode `x` preserves the separate no-search case. The seven new unit controls bind
-the ancestor predicate, including real chmod and replacement observations. These
-are predicate-level controls, not an end-to-end mutation race.
+The external-filesystem stability premise remains. Before/after observations
+are not an atomic snapshot against an external actor changing and restoring
+state between observations. Guest mapping, namespace and mutation operations
+outside this profile remain refused.
 
-The measured limits are explicit:
+### Metadata and read-only directory descriptors
 
-- A no-search directory can fail the retained `..` lookup before the native
-  permission query. It refuses by name even when native access could answer;
-  the no-search native-parity control remains failed.
-- A changed ancestor ctime refuses. One run through `/home` refused; a later
-  host sample observed the autofs ancestor's ctime changing. Attribution of that
-  run to autofs is an inference because its before/after fields were not logged.
-- Tracked directory-fd and empty-path directory runtime coverage is unproven.
-  The existing read-only open probe requires a regular file even before a lease;
-  the launcher closes inherited descriptors above 2. No new inheritance route or
-  open admission was added. `O_RDONLY|O_DIRECTORY` needs a separate increment.
-- The existing overlay/unknown-backing, symlink, magic-link, rendered-entry,
-  selected-autofs and unsupported-interface refusals remain. Selected-autofs
-  refusal still has unit coverage only.
+A metadata grant binds the actual raw Linux stat before the existing
+canonicalizer writes the answer. Directory opens accept exactly
+`O_RDONLY|O_DIRECTORY` plus optional `O_CLOEXEC`, `O_NOFOLLOW` and
+`O_LARGEFILE`. Bare read-only directory opens, `O_PATH`, creation/truncation/
+write flags and non-directory objects do not borrow this authority.
 
-The directory permission control repeats across widths 1 and 2, with complete
-canonical INFO and equal final virtual time. This is evidence for ordered
-permission observations, not simultaneous writes or compiler completion. The
-GCC diagnostic passes its directory access query and next refuses directory
-`newfstatat` at `/usr/lib/gcc/x86_64-redhat-linux/11/include`; directory metadata
-remains outside the regular-object metadata grant.
+An open grant binds the original Linux return, the installed file-table slot
+and open-file identity, then checks the actual fd's inode, mount and flags.
+Every success route must complete that proof. An internal probe errno or an
+alternate modeled success cannot replace the original open. Error results also
+consume and revalidate the proof.
+
+`parallel_directories::DirectoryProof` lives in a separate private runtime
+descriptor map, never in `parallel_input_descriptors` (which grants input
+bytes and private mmap). It is neither serialized nor inherited and is cleared
+by exec/close. Each use rechecks owner/MM/file-table incarnation, fd/open-file
+identity, actual mount/object, complete ancestry and every unjoined output.
+Only metadata, permission queries, checked relative lookup and close use it.
+Read, pread, mmap, getdents, dup and fchdir remain named refusals. Descriptor
+ancestry follows actual `..` pathname lookups even for an original `fstat(fd)`.
+
+New observation routes share the plain-run stream guard before host proof
+reads. Recorder and Replayer both refuse with
+`logical-private-directory-binary-stream-unsupported`; flags cannot disguise
+their actual Tool role. Existing OFF record/replay and legacy no-outstanding
+metadata are unchanged. The saved CLI Recorder/Replayer policy pair and
+Detcore stream-guard tests cover that rule. This is not a binary
+record/replay execution claim for the new routes.
+
+### Existing metadata policy reached by more objects
+
+No timestamp or clock policy is introduced. `determinize_stat` in
+`syscalls/files.rs` already maps inode/device identities, reports ordinary
+directory size/blksize/blocks as 4096/4096/8, and maps a positive link count
+to 1 (retaining zero). It already sets atime, ctime and btime to the epoch.
+`tool_global::ObservedMtime` already preserves initial canonical mtime 0 or 1
+with zero nanoseconds, maps other first observations to the epoch, and the
+existing inode ledger records later guest mutation time. Continuous local
+clocks and ordered dependency merges are untouched.
+
+The native-oracle fixture compares directory type, mode, uid/gid and identity
+relationships. Its field dump compares virtualized fields with the existing
+serialized Hermit policy, not raw host bytes. Inode numbers may differ across
+scheduling policies; stat and statx must agree within a run. Strict ptrace
+captures compare complete INFO with BitwiseInfoV1 across widths 1 and 2.
+Directory observations remain serialized effects; this is no claim of
+simultaneous directory syscalls, simultaneous kernel writes or faster builds.
+
+### Evidence and limits
+
+The predecessor's ancestor-ctime refusal was a reach defect: a real
+parent-entry churn control fails there and succeeds with the new permission
+comparison. Real chmod and ACL-change tests still refuse. These mutations are
+unit-level observations, not a runtime mutation-race proof. A mutant replacing
+the production ancestor validator with identity-only comparison fails at its
+named assertion.
+
+`tests/c/parallel_external_permissions.c` retains all three permission calls,
+all eight modes and valid flag sets, pathname spellings and searchable
+non-writable native EACCES controls. `tests/c/parallel_directory_observations.c`
+adds stat-family, fd/empty-path and relative permission observations, open and
+close, native/model fields, and content/enumeration/alias refusal controls.
+The saved C binary and its source snapshot are bound separately in each receipt.
+
+- The no-search-directory native-parity failure remains FAILED.
+- Newly opened directory fds have runtime coverage; inherited unproved fds
+  remain refused. No launcher inheritance route was added.
+- Overlay/unknown backing, symlink, magic-link, rendered-entry,
+  selected-autofs and unsupported-interface refusals remain.
+  Selected-autofs refusal has unit coverage only.
+- The earlier directory-permission plan's unrun procfs-on-procfs,
+  overlay/unknown-ancestry, fresh-root-failure and directory-level
+  custody-mutation runtime rows remain **SKIPPED**. Predicate evidence is
+  not substituted for them.
+- The official inventory audit remains FAILED pending real manifest coverage
+  (decided: Option A, dh-xiwwra). Manual prototype captures do not satisfy it.
+
+The predecessor GCC run passed directory access and refused directory metadata
+at `/usr/lib/gcc/x86_64-redhat-linux/11/include`. The report records the fresh
+GCC result after this extension; compiler completion is not implied here.

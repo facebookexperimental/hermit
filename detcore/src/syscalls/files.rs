@@ -8156,10 +8156,44 @@ impl<T: RecordOrReplay> Detcore<T> {
         };
         // Every early success from the existing handler must consume this exact
         // opening through finish_open. A rendered/alternate fd is never enough.
+        let mut directory = if self.cfg.parallel_owned_files()
+            && crate::parallel_directories::open_flags(call.flags().bits())
+        {
+            Some(
+                Box::pin(crate::parallel_directories::probe_open(self, guest, call))
+                    .await
+                    .map_err(|e| {
+                        crate::parallel_inputs::open_error(
+                            e,
+                            &path,
+                            call.dirfd(),
+                            call.flags().bits(),
+                        )
+                    })?,
+            )
+        } else {
+            None
+        };
+        let mut directory_completed = false;
         let result = self
-            .handle_openat_impl(guest, call, path, &mut parallel_input)
+            .handle_openat_impl(
+                guest,
+                call,
+                path,
+                &mut parallel_input,
+                &mut directory,
+                &mut directory_completed,
+            )
             .await;
-        crate::parallel_inputs::completed_result(parallel_input.as_deref(), result)
+        let result = crate::parallel_inputs::completed_result(parallel_input.as_deref(), result);
+        crate::parallel_directories::completed_result(
+            self,
+            guest,
+            directory,
+            directory_completed,
+            result,
+        )
+        .await
     }
 
     async fn handle_openat_impl<G: Guest<Self>>(
@@ -8168,6 +8202,8 @@ impl<T: RecordOrReplay> Detcore<T> {
         call: syscalls::Openat,
         path: PathBuf,
         parallel_input: &mut Option<Box<crate::parallel_inputs::Opening>>,
+        directory: &mut Option<Box<crate::parallel_directories::Opening>>,
+        directory_completed: &mut bool,
     ) -> Result<i64, Error> {
         // A relative spelling is not the object. `chdir("/sys/module/kvm");
         // open("refcnt")` and an absolute open name the SAME kernel object, so
@@ -8460,6 +8496,12 @@ impl<T: RecordOrReplay> Detcore<T> {
                         ))
                         .await?;
                     }
+                    if let Some(opening) = directory.as_deref_mut() {
+                        Box::pin(crate::parallel_directories::original_result(
+                            self, guest, opening, &first,
+                        ))
+                        .await?;
+                    }
                     if self.cfg.parallel_owned_files()
                         && !self.cfg.recordreplay_modes
                         && crate::parallel_files::fresh_create_flags(call.flags().bits())
@@ -8564,6 +8606,9 @@ impl<T: RecordOrReplay> Detcore<T> {
                     self.add_opened_fd(guest, fd, call.flags(), fd_type).await?;
                 if let Some(opening) = parallel_input.as_deref_mut() {
                     crate::parallel_inputs::installed(guest.thread_state(), opening, fd)?;
+                }
+                if let Some(opening) = directory.as_deref_mut() {
+                    crate::parallel_directories::installed(guest.thread_state(), opening, fd)?;
                 }
                 // A file in the property area the snapshot does not hold,
                 // which this open reached live: one made after the snapshot.
@@ -9628,6 +9673,13 @@ impl<T: RecordOrReplay> Detcore<T> {
                 })?;
                 // The install noted the open before its path was set.
                 guest.thread_state().note_opened_path(fd);
+                if let Some(opening) = directory.as_deref_mut() {
+                    Box::pin(crate::parallel_directories::finish_open(
+                        self, guest, opening, fd,
+                    ))
+                    .await?;
+                    *directory_completed = true;
+                }
                 if let Some(opening) = parallel_input.take() {
                     Box::pin(crate::parallel_inputs::finish_open(
                         self, guest, *opening, fd,
@@ -9725,6 +9777,10 @@ impl<T: RecordOrReplay> Detcore<T> {
                 guest
                     .thread_state_mut()
                     .parallel_input_descriptors
+                    .remove(&fd);
+                guest
+                    .thread_state_mut()
+                    .parallel_directory_descriptors
                     .remove(&fd);
             }
             if let Some(open_file_id) = guest.thread_state_mut().remove_fd(fd) {
@@ -15701,7 +15757,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let result = self
             .handle_stat_family_inner(guest, call, grant.as_mut())
             .await;
-        Box::pin(crate::parallel_metadata::finish(guest, grant, result)).await
+        Box::pin(crate::parallel_metadata::finish(self, guest, grant, result)).await
     }
 
     async fn handle_stat_family_inner<G: Guest<Self>>(
@@ -15857,7 +15913,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         let mut grant =
             Box::pin(crate::parallel_metadata::prepare(self, guest, call.into())).await?;
         let result = self.handle_statx_inner(guest, call, grant.as_mut()).await;
-        Box::pin(crate::parallel_metadata::finish(guest, grant, result)).await
+        Box::pin(crate::parallel_metadata::finish(self, guest, grant, result)).await
     }
 
     async fn handle_statx_inner<G: Guest<Self>>(

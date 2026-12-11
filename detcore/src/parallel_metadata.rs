@@ -138,6 +138,7 @@ pub(crate) struct Grant {
     query: Query,
     pin: i32,
     observed: bool,
+    directory: Option<Box<crate::parallel_permission::RetainedDirectory>>,
 }
 
 pub(crate) fn require_regular(stat: DetStat) -> Result<RawInode, &'static str> {
@@ -265,9 +266,20 @@ where
         return Ok(None);
     }
     let (outstanding, _, _) = crate::tool_global::owned_file_status(guest, None).await?;
-    if !outstanding {
+    let (number, operands) = call.into_parts();
+    let candidate_fd = match number {
+        Sysno::fstat | Sysno::newfstatat | Sysno::statx => operands.arg0 as i32,
+        _ => libc::AT_FDCWD,
+    };
+    let directory_fd = guest
+        .thread_state()
+        .parallel_directory_descriptors
+        .contains_key(&candidate_fd);
+    if !outstanding && !directory_fd {
         return Ok(None);
     }
+    let shape = shape(call).map_err(|reason| contextual(call, None, None, reason))?;
+    crate::parallel_directories::require_plain(guest.config(), T::stream_role())?;
     if !guest.config().virtualize_metadata {
         return Err(contextual(
             call,
@@ -276,12 +288,16 @@ where
             "virtualized-metadata-required",
         ));
     }
-    let shape = shape(call).map_err(|reason| contextual(call, None, None, reason))?;
     let path = match shape.path_address {
         None => Vec::new(),
         Some(address) => crate::syscalls::pathname::read_bytes(guest, address)
             .map_err(|e| contextual(call, None, None, format!("path-unreadable-{e}")))?,
     };
+    if directory_fd {
+        crate::parallel_directories::check(tool, guest, shape.dirfd).await?;
+    } else {
+        crate::parallel_directories::check_lookup_base(tool, guest, shape.dirfd, &path).await?;
+    }
     let state = guest.thread_state();
     let owner = LeaseOwner::from_thread_state(state)?;
     let fd_slot = if shape.path_address.is_none() || path.is_empty() {
@@ -307,13 +323,27 @@ where
     let fd = pin(guest, shape, &path)
         .await
         .map_err(|e| contextual(call, Some(&path), fd_slot, e))?;
+    let mut directory = None;
     let prepared: Result<Query, Error> = async {
         let stat = DetStat::from(
             tool.inject_fstat(guest, fd)
                 .await
                 .map_err(|e| error(&format!("probe-stat-{e}")))?,
         );
-        let inode = require_regular(stat).map_err(error)?;
+        let inode = if stat.mode & libc::S_IFMT == libc::S_IFDIR {
+            if fd_slot.is_some() && !directory_fd {
+                return Err(error("directory-descriptor-unproven"));
+            }
+            directory = Some(Box::new(
+                crate::parallel_permission::RetainedDirectory::capture(
+                    tool, guest, shape, &path, fd, stat,
+                )
+                .await?,
+            ));
+            stat.raw_inode()
+        } else {
+            require_regular(stat).map_err(error)?
+        };
         let filesystem = crate::parallel_inputs::filesystem(guest, fd).await?;
         if !crate::parallel_inputs::ordinary_filesystem(filesystem) {
             return Err(error(&format!("backing-unproven-{filesystem:#x}")));
@@ -339,14 +369,19 @@ where
             query,
             pin: fd,
             observed: false,
+            directory,
         })),
         Err(e) => {
+            let ancestors = match directory {
+                Some(directory) => directory.close(guest).await,
+                None => Ok(()),
+            };
             let cleanup = guest.inject(Close::new().with_fd(fd)).await;
             Err(contextual(
                 call,
                 Some(&path),
                 fd_slot,
-                format!("{e}; pin-cleanup={cleanup:?}"),
+                format!("{e}; pin-cleanup={cleanup:?}; ancestor-cleanup={ancestors:?}"),
             ))
         }
     }
@@ -376,7 +411,9 @@ impl Grant {
         if self.observed || parts(call) != (self.query.number, self.query.args) {
             return Err(error("grant-reused-or-wrong-call"));
         }
-        if require_regular(stat).map_err(error)? != self.query.inode {
+        if let Some(directory) = &self.directory {
+            directory.check_result(stat)?;
+        } else if require_regular(stat).map_err(error)? != self.query.inode {
             return Err(error("object-replaced"));
         }
         self.observed = true;
@@ -402,6 +439,11 @@ where
     };
     let result: Result<(), Error> = async {
         current(guest, &grant.query)?;
+        if let Some(directory) = &grant.directory {
+            directory.validate(tool, guest).await?;
+            crate::tool_global::owned_file_metadata(guest, grant.query.clone()).await?;
+            return grant.accept(call, stat);
+        }
         let retained = DetStat::from(tool.inject_fstat(guest, grant.pin).await?);
         if require_regular(retained).map_err(error)? != grant.query.inode {
             return Err(error("retained-object-changed"));
@@ -424,6 +466,7 @@ where
 /// Consumes the grant exactly once, including native errors. The task cannot
 /// resume on any failed proof, incomplete successful handler, or cleanup error.
 pub(crate) async fn finish<G, T>(
+    tool: &Detcore<T>,
     guest: &mut G,
     grant: Option<Grant>,
     result: Result<i64, Error>,
@@ -435,10 +478,22 @@ where
     let Some(grant) = grant else {
         return result;
     };
+    // Errors also consume and revalidate the exact proof before publication.
+    let validation = if let Some(directory) = &grant.directory {
+        directory.validate(tool, guest).await
+    } else {
+        Ok(())
+    };
+    let ancestors = match grant.directory {
+        Some(directory) => directory.close(guest).await,
+        None => Ok(()),
+    };
     let cleanup = guest.inject(Close::new().with_fd(grant.pin)).await;
     if let Err(e) = cleanup {
         return Err(error(&format!("pin-cleanup-{e}; original={result:?}")));
     }
+    validation.map_err(|e| error(&format!("directory-final-proof-{e}")))?;
+    ancestors?;
     if result.is_ok() && !grant.observed {
         return Err(error("successful-handler-without-native-result"));
     }
@@ -667,6 +722,7 @@ mod tests {
             query: q.clone(),
             pin: old.as_raw_fd(),
             observed: false,
+            directory: None,
         };
         positive.accept(original_call, old_stat).unwrap();
         std::fs::rename(&path, dir.path().join("retained")).unwrap();
@@ -685,6 +741,7 @@ mod tests {
             query: q,
             pin: old.as_raw_fd(),
             observed: false,
+            directory: None,
         };
         assert_eq!(
             grant
@@ -708,6 +765,7 @@ mod tests {
             query: q,
             pin: file.as_raw_fd(),
             observed: false,
+            directory: None,
         };
         let mut changed = grant.query.args;
         changed[1] += 8;

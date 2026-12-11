@@ -1730,6 +1730,12 @@
     },
     {
       "disposition": "guest-fixture",
+      "path": "tests/c/parallel_directory_observations.c",
+      "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
+      "why": "Directory stat-family and read-only O_DIRECTORY authority, fd permission/metadata, native/model fields, and explicit content/enumeration/alias refusals with an unjoined output. Prototype evidence only; real manifest coverage is deferred to integration, not claimed by this registration."
+    },
+    {
+      "disposition": "guest-fixture",
       "path": "tests/c/parallel_exec_child_clocks.c",
       "runner": "manual bounded ptrace prototype controls (docs/design/virtual-time.md)",
       "why": "One forked child execs and another computes; pipe records expose clock continuity through exec and parent reaping. This is a prototype guest fixture, not an automatically scheduled E2E manifest cell."

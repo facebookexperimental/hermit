@@ -27,6 +27,7 @@ use reverie::syscalls::Sysno;
 
 use crate::Detcore;
 use crate::parallel_access::AccessCall;
+use crate::parallel_directory_permissions as permissions;
 use crate::parallel_files::DescriptorBinding;
 use crate::parallel_files::LeaseOwner;
 use crate::parallel_metadata::Shape;
@@ -84,13 +85,26 @@ pub(crate) fn validate_query_shape(query: &Query) -> Result<(), String> {
 /// candidate classification or the shared query payload is never this authority.
 pub(crate) struct Grant {
     query: Query,
+    retained: RetainedLookup,
+    attempted: bool,
+}
+
+struct RetainedLookup {
     shape: Shape,
+    path: Vec<u8>,
     pin: i32,
     before: DetStat,
     kind: Kind,
+    attributes: Option<permissions::Attributes>,
     ancestors: Vec<PrefixAncestor>,
     mount_id: Option<u64>,
-    attempted: bool,
+}
+
+/// Shared directory lookup/ancestry proof. The caller owns and must keep the
+/// selected pin open through validation; this value owns its ancestor pins.
+/// It grants no syscall, descriptor, content or lease authority on its own.
+pub(crate) struct RetainedDirectory {
+    inner: RetainedLookup,
 }
 
 /// Missing paths carry only a failure contract, never authority for a file.
@@ -160,6 +174,7 @@ struct PrefixAncestor {
     pin: i32,
     before: DetStat,
     mount_id: u64,
+    attributes: Option<permissions::Attributes>,
 }
 
 fn same_directory(before: DetStat, after: DetStat) -> bool {
@@ -171,7 +186,7 @@ fn same_directory(before: DetStat, after: DetStat) -> bool {
 /// Read mount identity from the pinned kernel description, not path text or
 /// stat.st_dev (which does not distinguish bind mounts). Held pins prevent ID
 /// reuse. The scratch page is removed before the original permission syscall.
-async fn mount_id<G, T>(guest: &mut G, fd: i32) -> Result<u64, Error>
+pub(crate) async fn mount_id<G, T>(guest: &mut G, fd: i32) -> Result<u64, Error>
 where
     G: Guest<Detcore<T>>,
     T: RecordOrReplay,
@@ -359,6 +374,15 @@ where
     Ok(())
 }
 
+// Ancestor ".." is always a pathname, even when the guest request was fstat(fd).
+fn ancestor_shape(fd: i32) -> Shape {
+    Shape {
+        dirfd: fd,
+        path_address: Some(1),
+        flags: 0,
+    }
+}
+
 async fn pin_ancestors<G, T>(
     tool: &Detcore<T>,
     guest: &mut G,
@@ -366,6 +390,7 @@ async fn pin_ancestors<G, T>(
     prefix: &[u8],
     selected: (i32, DetStat, u64),
     ancestors: &mut Vec<PrefixAncestor>,
+    protect_permissions: bool,
 ) -> Result<(), Error>
 where
     G: Guest<Detcore<T>>,
@@ -375,10 +400,7 @@ where
     check_mount_backing(guest, selected_fd, selected_mount, false).await?;
     let directory = selected_stat.mode & libc::S_IFMT == libc::S_IFDIR;
     let mut lookup = if directory {
-        Shape {
-            dirfd: selected_fd,
-            ..shape
-        }
+        ancestor_shape(selected_fd)
     } else {
         shape
     };
@@ -397,10 +419,15 @@ where
             }
             let parent_mount = mount_id(guest, fd).await?;
             check_mount_backing(guest, fd, parent_mount, true).await?;
-            Ok((before, parent_mount))
+            let attributes = if protect_permissions {
+                Some(permissions::read(guest, fd).await?)
+            } else {
+                None
+            };
+            Ok((before, parent_mount, attributes))
         }
         .await;
-        let (before, parent_mount) = match checked {
+        let (before, parent_mount, attributes) = match checked {
             Ok(proof) => proof,
             Err(e) => {
                 let cleanup = guest.inject(Close::new().with_fd(fd)).await;
@@ -414,6 +441,7 @@ where
             pin: fd,
             before,
             mount_id: parent_mount,
+            attributes,
         });
         // `..` of the namespace root is the root itself. Include the mount ID:
         // equal inodes across a bind boundary are not a stopping condition.
@@ -421,7 +449,7 @@ where
             break;
         }
         previous = Some(identity);
-        lookup = Shape { dirfd: fd, ..shape };
+        lookup = ancestor_shape(fd);
         path = b"..".to_vec();
     }
     Ok(())
@@ -442,13 +470,45 @@ where
     failure.map_or(Ok(()), |e| Err(error(format!("ancestor-cleanup-{e}"))))
 }
 
-// Directory permission grants additionally pin the metadata Linux uses for
-// traversal. Missing-path grants retain their existing identity-only contract.
+// Permission state excludes ctime: entry churn changes it without changing
+// access. Directory grants additionally compare ACL and security xattrs below.
+// Missing-path grants retain their existing identity-only contract.
+#[cfg(test)]
 fn directory_ancestor_stable(before: DetStat, after: DetStat) -> bool {
-    same_directory(before, after) && stable(before, after)
+    permissions::changed_field(before, after).is_none()
 }
 
 impl Kind {
+    fn check_ancestor(
+        &self,
+        ancestor: &PrefixAncestor,
+        after: DetStat,
+        mount: u64,
+        attributes: Option<&permissions::Attributes>,
+    ) -> Result<(), Error> {
+        if mount != ancestor.mount_id {
+            return Err(error("changed-field=mount-id"));
+        }
+        match self {
+            Self::Directory => permissions::check(
+                ancestor.before,
+                after,
+                ancestor
+                    .attributes
+                    .as_ref()
+                    .ok_or_else(|| error("ancestor-permissions-missing"))?,
+                attributes.ok_or_else(|| error("ancestor-permissions-missing"))?,
+            ),
+            Self::Object | Self::Missing { .. } => {
+                if !same_directory(ancestor.before, after) {
+                    return Err(error("changed-field=directory-identity"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn ancestor_matches(&self, before: DetStat, after: DetStat) -> bool {
         match self {
             Self::Directory => directory_ancestor_stable(before, after),
@@ -463,6 +523,189 @@ fn stable(before: DetStat, after: DetStat) -> bool {
         && before.uid == after.uid
         && before.gid == after.gid
         && before.ctime == after.ctime
+}
+
+impl RetainedLookup {
+    async fn validate<G, T>(&self, tool: &Detcore<T>, guest: &mut G) -> Result<(), Error>
+    where
+        G: Guest<Detcore<T>>,
+        T: RecordOrReplay,
+    {
+        let retained = DetStat::from(tool.inject_fstat(guest, self.pin).await?);
+        if let Some(attributes) = &self.attributes {
+            permissions::check(
+                self.before,
+                retained,
+                attributes,
+                &permissions::read(guest, self.pin).await?,
+            )
+            .map_err(|e| error(format!("retained-object-or-permissions-changed: {e}")))?;
+        } else if !stable(self.before, retained) {
+            return Err(error("retained-object-or-permissions-changed"));
+        }
+        let lookup_path = match &self.kind {
+            Kind::Object | Kind::Directory => &self.path,
+            Kind::Missing { prefix, .. } => prefix,
+        };
+        if let Some(expected) = self.mount_id {
+            if mount_id(guest, self.pin).await? != expected {
+                return Err(error("retained-mount-changed"));
+            }
+        }
+        let lookup = pin(guest, self.shape, lookup_path).await?;
+        let observed_mount = if self.mount_id.is_some() {
+            mount_id(guest, lookup).await.map(Some)
+        } else {
+            Ok(None)
+        };
+        let observed = tool.inject_fstat(guest, lookup).await;
+        let observed_attributes = if self.attributes.is_some() {
+            permissions::read(guest, lookup).await.map(Some)
+        } else {
+            Ok(None)
+        };
+        let closed = guest.inject(Close::new().with_fd(lookup)).await;
+        let observed = DetStat::from(observed?);
+        closed.map_err(|e| error(format!("recheck-close-{e}")))?;
+        if observed_mount? != self.mount_id {
+            return Err(error("lookup-mount-changed"));
+        }
+        if let Some(attributes) = &self.attributes {
+            permissions::check(
+                self.before,
+                observed,
+                attributes,
+                observed_attributes?
+                    .as_ref()
+                    .ok_or_else(|| error("lookup-permissions-missing"))?,
+            )
+            .map_err(|e| error(format!("lookup-object-or-permissions-changed: {e}")))?;
+        } else if !stable(self.before, observed) {
+            return Err(error("lookup-object-or-permissions-changed"));
+        }
+        for ancestor in &self.ancestors {
+            let retained = DetStat::from(tool.inject_fstat(guest, ancestor.pin).await?);
+            let attributes = if ancestor.attributes.is_some() {
+                Some(permissions::read(guest, ancestor.pin).await?)
+            } else {
+                None
+            };
+            self.kind
+                .check_ancestor(
+                    ancestor,
+                    retained,
+                    mount_id(guest, ancestor.pin).await?,
+                    attributes.as_ref(),
+                )
+                .map_err(|e| error(format!("retained-ancestor-changed: {e}")))?;
+            let lookup = pin(guest, ancestor.lookup, &ancestor.path).await?;
+            let checked: Result<(), Error> = async {
+                let observed = DetStat::from(tool.inject_fstat(guest, lookup).await?);
+                check_mount_backing(guest, lookup, ancestor.mount_id, true).await?;
+                let attributes = if ancestor.attributes.is_some() {
+                    Some(permissions::read(guest, lookup).await?)
+                } else {
+                    None
+                };
+                self.kind
+                    .check_ancestor(
+                        ancestor,
+                        observed,
+                        mount_id(guest, lookup).await?,
+                        attributes.as_ref(),
+                    )
+                    .map_err(|e| error(format!("lookup-ancestor-changed: {e}")))?;
+                Ok(())
+            }
+            .await;
+            let closed = guest.inject(Close::new().with_fd(lookup)).await;
+            closed.map_err(|e| error(format!("ancestor-recheck-close-{e}")))?;
+            checked?;
+        }
+        Ok(())
+    }
+}
+
+impl RetainedDirectory {
+    pub(crate) async fn capture<G, T>(
+        tool: &Detcore<T>,
+        guest: &mut G,
+        shape: Shape,
+        path: &[u8],
+        pin: i32,
+        before: DetStat,
+    ) -> Result<Self, Error>
+    where
+        G: Guest<Detcore<T>>,
+        T: RecordOrReplay,
+    {
+        if before.mode & libc::S_IFMT != libc::S_IFDIR {
+            return Err(error("directory-object-required"));
+        }
+        let mount = mount_id(guest, pin).await?;
+        let mut ancestors = Vec::new();
+        let result: Result<permissions::Attributes, Error> = async {
+            pin_ancestors(
+                tool,
+                guest,
+                shape,
+                path,
+                (pin, before, mount),
+                &mut ancestors,
+                true,
+            )
+            .await?;
+            permissions::read(guest, pin).await
+        }
+        .await;
+        let attributes = match result {
+            Ok(attributes) => attributes,
+            Err(e) => {
+                let closed = close_ancestors(guest, &ancestors).await;
+                return Err(error(format!("{e}; directory-ancestor-cleanup={closed:?}")));
+            }
+        };
+        Ok(Self {
+            inner: RetainedLookup {
+                shape,
+                path: path.to_vec(),
+                pin,
+                before,
+                kind: Kind::Directory,
+                attributes: Some(attributes),
+                ancestors,
+                mount_id: Some(mount),
+            },
+        })
+    }
+    pub(crate) fn identity(&self) -> (crate::types::RawInode, u64) {
+        (
+            self.inner.before.raw_inode(),
+            self.inner.mount_id.expect("private directory constructor"),
+        )
+    }
+    pub(crate) fn check_result(&self, actual: DetStat) -> Result<(), Error> {
+        if let Some(field) = permissions::changed_field(self.inner.before, actual) {
+            return Err(error(format!(
+                "directory-native-result-changed-field={field}"
+            )));
+        }
+        Ok(())
+    }
+    pub(crate) async fn validate<G, T>(&self, tool: &Detcore<T>, guest: &mut G) -> Result<(), Error>
+    where
+        G: Guest<Detcore<T>>,
+        T: RecordOrReplay,
+    {
+        self.inner.validate(tool, guest).await
+    }
+    pub(crate) async fn close<G, T>(self, guest: &mut G) -> Result<(), Error>
+    where
+        G: Guest<Detcore<T>>,
+        T: RecordOrReplay,
+    {
+        close_ancestors(guest, &self.inner.ancestors).await
+    }
 }
 
 impl Grant {
@@ -483,7 +726,8 @@ impl Grant {
         current(guest, &self.query)?;
         let path = crate::parallel_access::read_path(
             guest,
-            self.shape
+            self.retained
+                .shape
                 .path_address
                 .ok_or_else(|| error("grant-path-missing"))?,
         )?;
@@ -491,69 +735,21 @@ impl Grant {
             return Err(error("grant-path-changed"));
         }
         if self.query.base.is_some()
-            && crate::parallel_access::lookup_base(guest.thread_state(), &path, self.shape.dirfd)
-                != self.query.base
+            && crate::parallel_access::lookup_base(
+                guest.thread_state(),
+                &path,
+                self.retained.shape.dirfd,
+            ) != self.query.base
         {
             return Err(error("grant-lookup-base-changed"));
         }
-        let retained = DetStat::from(tool.inject_fstat(guest, self.pin).await?);
-        if !stable(self.before, retained) {
-            return Err(error("retained-object-or-permissions-changed"));
-        }
-        let lookup_path = match &self.kind {
-            Kind::Object | Kind::Directory => &self.query.path,
-            Kind::Missing { prefix, .. } => prefix,
-        };
-        if let Some(expected) = self.mount_id {
-            if mount_id(guest, self.pin).await? != expected {
-                return Err(error("retained-mount-changed"));
-            }
-        }
-        let lookup = pin(guest, self.shape, lookup_path).await?;
-        let observed_mount = if self.mount_id.is_some() {
-            mount_id(guest, lookup).await.map(Some)
-        } else {
-            Ok(None)
-        };
-        let observed = tool.inject_fstat(guest, lookup).await;
-        let closed = guest.inject(Close::new().with_fd(lookup)).await;
-        let observed = DetStat::from(observed?);
-        closed.map_err(|e| error(format!("recheck-close-{e}")))?;
-        if observed_mount? != self.mount_id {
-            return Err(error("lookup-mount-changed"));
-        }
-        if !stable(self.before, observed) {
-            return Err(error("lookup-object-or-permissions-changed"));
-        }
-        for ancestor in &self.ancestors {
-            let retained = DetStat::from(tool.inject_fstat(guest, ancestor.pin).await?);
-            if !self.kind.ancestor_matches(ancestor.before, retained)
-                || mount_id(guest, ancestor.pin).await? != ancestor.mount_id
-            {
-                return Err(error("retained-ancestor-changed"));
-            }
-            let lookup = pin(guest, ancestor.lookup, &ancestor.path).await?;
-            let checked = async {
-                let observed = DetStat::from(tool.inject_fstat(guest, lookup).await?);
-                check_mount_backing(guest, lookup, ancestor.mount_id, true).await?;
-                if !self.kind.ancestor_matches(ancestor.before, observed)
-                    || mount_id(guest, lookup).await? != ancestor.mount_id
-                {
-                    return Err(error("lookup-ancestor-changed"));
-                }
-                Ok(())
-            }
-            .await;
-            let closed = guest.inject(Close::new().with_fd(lookup)).await;
-            closed.map_err(|e| error(format!("ancestor-recheck-close-{e}")))?;
-            checked?;
-        }
-        match &self.kind {
+        self.retained.validate(tool, guest).await?;
+        match &self.retained.kind {
             Kind::Object | Kind::Directory => {
                 crate::tool_global::owned_file_permission(guest, self.query.clone()).await
             }
             Kind::Missing { expected, .. } => {
-                match pin_attempt(guest, self.shape, &self.query.path).await? {
+                match pin_attempt(guest, self.retained.shape, &self.query.path).await? {
                     Err(actual) if actual == *expected => {}
                     Ok(fd) => {
                         let _ = guest.inject(Close::new().with_fd(fd)).await;
@@ -585,14 +781,14 @@ impl Grant {
             // A successful return and a Linux errno both require the same
             // retained lookup, owner and completed-native/Ready evidence.
             self.validate(tool, guest).await?;
-            if let Kind::Missing { expected, .. } = &self.kind {
+            if let Kind::Missing { expected, .. } = &self.retained.kind {
                 returned_failure(*expected, &actual)?;
             }
             Ok(actual)
         }
         .await;
-        let ancestors_cleanup = close_ancestors(guest, &self.ancestors).await;
-        let cleanup = guest.inject(Close::new().with_fd(self.pin)).await;
+        let ancestors_cleanup = close_ancestors(guest, &self.retained.ancestors).await;
+        let cleanup = guest.inject(Close::new().with_fd(self.retained.pin)).await;
         if let Err(e) = cleanup {
             return Err(error(format!("pin-cleanup-{e}; original={result:?}")));
         }
@@ -664,6 +860,7 @@ where
             .path_address
             .ok_or_else(|| error("grant-path-missing"))?,
     )?;
+    crate::parallel_directories::check_lookup_base(tool, guest, shape.dirfd, &path).await?;
     let state = guest.thread_state();
     let owner = LeaseOwner::from_thread_state(state)?;
     let fd_slot = if path.is_empty() {
@@ -707,11 +904,14 @@ where
     let prepared = async {
         let before = DetStat::from(tool.inject_fstat(guest, fd).await?);
         // Only the pinned object's actual type selects directory authority.
-        // Metadata and input opens retain their independent regular-only rule.
+        // Regular inputs and directory observations carry separate authority.
         let kind = match kind {
             Kind::Object if before.mode & libc::S_IFMT == libc::S_IFDIR => Kind::Directory,
             other => other,
         };
+        if matches!(kind, Kind::Directory) && path.is_empty() {
+            crate::parallel_directories::check(tool, guest, shape.dirfd).await?;
+        }
         let inode = match &kind {
             Kind::Object => require_regular(before).map_err(error)?,
             Kind::Directory => before.raw_inode(),
@@ -747,7 +947,7 @@ where
             }
         }
         let ancestry_path = match &kind {
-            Kind::Directory => Some(path.as_slice()),
+            Kind::Directory => None,
             Kind::Missing { prefix, .. } => Some(prefix.as_slice()),
             Kind::Object => None,
         };
@@ -760,20 +960,32 @@ where
                 ancestry_path,
                 (fd, before, selected),
                 &mut ancestors,
+                matches!(kind, Kind::Directory),
             )
             .await?;
             Some(selected)
         } else {
             None
         };
+        let retained = if matches!(kind, Kind::Directory) {
+            RetainedDirectory::capture(tool, guest, shape, &path, fd, before)
+                .await?
+                .inner
+        } else {
+            RetainedLookup {
+                shape,
+                path: path.clone(),
+                pin: fd,
+                before,
+                kind,
+                attributes: None,
+                ancestors: std::mem::take(&mut ancestors),
+                mount_id: selected_mount,
+            }
+        };
         Ok(Grant {
             query,
-            shape,
-            pin: fd,
-            before,
-            kind,
-            ancestors: std::mem::take(&mut ancestors),
-            mount_id: selected_mount,
+            retained,
             attempted: false,
         })
     }
@@ -1161,13 +1373,17 @@ mod tests {
         let q = query(&file);
         let original = call(Sysno::faccessat2, q.args);
         let mut grant = Grant {
-            shape: shape(original).unwrap(),
+            retained: RetainedLookup {
+                shape: shape(original).unwrap(),
+                path: q.path.clone(),
+                pin: file.as_raw_fd(),
+                before: stat(&file),
+                kind: Kind::Object,
+                attributes: None,
+                ancestors: Vec::new(),
+                mount_id: None,
+            },
             query: q,
-            pin: file.as_raw_fd(),
-            before: stat(&file),
-            kind: Kind::Object,
-            ancestors: Vec::new(),
-            mount_id: None,
             attempted: false,
         };
         let mut changed = grant.query.args;
@@ -1278,13 +1494,13 @@ mod tests {
     }
 
     #[test]
-    fn directory_permission_ancestor_ctime_must_match() {
+    fn directory_permission_ancestor_ctime_alone_is_not_authority() {
         let (_dir, _held, before) = directory_stat_fixture();
         let mut after = before;
         after.ctime.tv_nsec ^= 1;
         assert!(
-            !directory_ancestor_stable(before, after),
-            "directory ancestor ctime changes must invalidate the permission proof"
+            directory_ancestor_stable(before, after),
+            "ctime is not permission state; ACL and security xattrs are checked separately"
         );
     }
 
@@ -1342,5 +1558,95 @@ mod tests {
             !Kind::Directory.ancestor_matches(before, after),
             "directory variant checks permission metadata"
         );
+    }
+
+    #[test]
+    fn directory_permission_ancestor_entry_churn_is_not_a_permission_change() {
+        let (dir, held, before) = directory_stat_fixture();
+        let _entry = std::fs::File::create_new(dir.path().join("unrelated-entry")).unwrap();
+        let after = stat(&held);
+        assert_ne!(before.ctime, after.ctime, "churn fixture must change ctime");
+        assert_eq!(
+            (before.mode, before.uid, before.gid),
+            (after.mode, after.uid, after.gid)
+        );
+        assert!(
+            directory_ancestor_stable(before, after),
+            "DIRMETA-ANCESTOR-CHURN must preserve unchanged permission fields"
+        );
+    }
+    #[test]
+    fn directory_ancestor_validator_rejects_identity_only_mutant() {
+        let (_dir, _held, before) = directory_stat_fixture();
+        let attributes = permissions::Attributes::default();
+        let ancestor = PrefixAncestor {
+            lookup: ancestor_shape(7),
+            path: b"..".to_vec(),
+            pin: 8,
+            before,
+            mount_id: 71,
+            attributes: Some(attributes.clone()),
+        };
+        assert!(
+            Kind::Directory
+                .check_ancestor(&ancestor, before, 71, Some(&attributes))
+                .is_ok()
+        );
+        for (field, after) in [
+            (
+                "mode",
+                DetStat {
+                    mode: before.mode ^ 1,
+                    ..before
+                },
+            ),
+            (
+                "uid",
+                DetStat {
+                    uid: before.uid.wrapping_add(1),
+                    ..before
+                },
+            ),
+            (
+                "gid",
+                DetStat {
+                    gid: before.gid.wrapping_add(1),
+                    ..before
+                },
+            ),
+        ] {
+            assert!(
+                same_directory(before, after),
+                "mutation leaves object identity alone"
+            );
+            assert!(
+                Kind::Directory
+                    .check_ancestor(&ancestor, after, 71, Some(&attributes))
+                    .err()
+                    .is_some_and(|e| e.to_string().contains(&format!("changed-field={field}"))),
+                "ANCESTOR-PRODUCTION-VALIDATOR must reject identity-only comparison: {field}"
+            );
+        }
+        assert!(
+            Kind::Directory
+                .check_ancestor(&ancestor, before, 72, Some(&attributes))
+                .is_err()
+        );
+        assert!(
+            Kind::Directory
+                .check_ancestor(&ancestor, before, 71, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn directory_fd_ancestry_is_a_path_lookup_not_a_duplicate_fd() {
+        let lookup = ancestor_shape(7);
+        assert_eq!(lookup.dirfd, 7);
+        assert!(
+            lookup.path_address.is_some(),
+            "DIRFD-ANCESTRY must traverse .."
+        );
+        assert_eq!(lookup.flags, 0);
     }
 }

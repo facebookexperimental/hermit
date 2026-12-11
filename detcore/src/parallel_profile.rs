@@ -224,6 +224,7 @@ enum OwnedEffect {
     Refuse,
     RequireInputFd(i32),
     RequireReadOnlyOpenProof,
+    RequireDirectoryOpenProof,
     RequireFreshCreateEligibility,
     RequireMetadataGrant,
     BaseProfile,
@@ -242,8 +243,14 @@ fn classify_owned_effect(number: Sysno, args: &SyscallArgs, access: OwnedAccess)
                 Allow
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        Sysno::open if crate::parallel_directories::open_flags(args.arg1 as i32) => {
+            RequireDirectoryOpenProof
+        }
         Sysno::openat => {
-            if crate::parallel_files::fresh_create_flags(args.arg2 as i32) {
+            if crate::parallel_directories::open_flags(args.arg2 as i32) {
+                RequireDirectoryOpenProof
+            } else if crate::parallel_files::fresh_create_flags(args.arg2 as i32) {
                 RequireFreshCreateEligibility
             } else if !access.outstanding && crate::parallel_inputs::open_flags(args.arg2 as i32) {
                 RequireReadOnlyOpenProof
@@ -449,6 +456,14 @@ where
             }
             None => {}
         }
+        if number == Sysno::close
+            && guest
+                .thread_state()
+                .parallel_directory_descriptors
+                .contains_key(&(args.arg0 as i32))
+        {
+            return crate::parallel_directories::check(tool, guest, args.arg0 as i32).await;
+        }
         match classify_owned_effect(number, &args, access) {
             OwnedEffect::Allow => return Ok(()),
             OwnedEffect::Refuse => {
@@ -471,6 +486,12 @@ where
             }
             OwnedEffect::RequireInputFd(fd) => {
                 return crate::parallel_inputs::check(tool, guest, fd).await;
+            }
+            OwnedEffect::RequireDirectoryOpenProof => {
+                // AUTONOMOUS-BOT-IMPLEMENTED: read-only directory observation.
+                // TODO-HUMAN-REVIEW(parallel-hermit): retained lookup and actual open required.
+                // No input bytes, mmap, enumeration, alias or write permission.
+                return Ok(());
             }
             OwnedEffect::RequireReadOnlyOpenProof => {
                 // This is only the allowed argument shape. The normal open
@@ -653,6 +674,35 @@ mod tests {
                 "logical-frontier-effect-unsupported: {number}: logical-owned-file-observer-alias-or-ungranted-effect"
             )
         );
+    }
+
+    #[test]
+    fn directory_open_dispatch_requires_a_separate_proof() {
+        for outstanding in [false, true] {
+            for flags in [
+                libc::O_DIRECTORY,
+                libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            ] {
+                let args = effect_args([libc::AT_FDCWD as usize, 0x1234, flags as usize, 0, 0, 0]);
+                assert_eq!(
+                    classify_owned_effect(Sysno::openat, &args, owned_access(outstanding)),
+                    OwnedEffect::RequireDirectoryOpenProof
+                );
+                assert_eq!(
+                    retained_input(Sysno::openat, &args, owned_access(outstanding), false),
+                    None
+                );
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(
+                    classify_owned_effect(
+                        Sysno::open,
+                        &effect_args([0x1234, flags as usize, 0, 0, 0, 0]),
+                        owned_access(outstanding)
+                    ),
+                    OwnedEffect::RequireDirectoryOpenProof
+                );
+            }
+        }
     }
 
     #[test]

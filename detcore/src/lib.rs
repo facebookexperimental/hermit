@@ -83,7 +83,9 @@ pub mod netlink_route;
 pub mod nonwaiting_write;
 mod page;
 mod parallel_access;
+mod parallel_directories;
 mod parallel_directory;
+mod parallel_directory_permissions;
 mod parallel_exec;
 mod parallel_files;
 mod parallel_inputs;
@@ -6498,6 +6500,7 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
                     parallel_owned_task: None,
                     parallel_owned_descriptors: Default::default(),
                     parallel_input_descriptors: Default::default(),
+                    parallel_directory_descriptors: Default::default(),
                     parallel_owned_file_owner: None,
                     vfork_origin: if clone_flags.contains(CloneFlags::CLONE_VFORK) {
                         pts.1.pending_vfork.as_ref().map(|pending| pending.op)
@@ -6941,6 +6944,10 @@ impl<T: RecordOrReplay> Tool for Detcore<T> {
         if self.cfg.parallel_owned_files() {
             // An inherited descriptor is not a normal open by the new mm.
             guest.thread_state_mut().parallel_input_descriptors.clear();
+            guest
+                .thread_state_mut()
+                .parallel_directory_descriptors
+                .clear();
         }
         // The exec's own entry processed the ends the old image ran past; the
         // new image's first slice is installed fresh, by the exec continuation.
