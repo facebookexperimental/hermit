@@ -83292,6 +83292,115 @@ fn run_kvm_takes_over_a_reserved_host_signal_its_runner_ignores() {
     }
 }
 
+/// Leaves `signal` ignored in the process `command` starts, as a runner that
+/// ignores it would. Register it after [`with_default_signal_dispositions`]:
+/// `pre_exec` callbacks run in the order they were added.
+fn ignoring_signal(command: &mut Command, signal: libc::c_int) {
+    // SAFETY: the callback changes only the child about to exec, with
+    // async-signal-safe calls.
+    unsafe {
+        command.pre_exec(move || {
+            let mut ignore = std::mem::zeroed::<libc::sigaction>();
+            ignore.sa_sigaction = libc::SIG_IGN;
+            if libc::sigemptyset(&mut ignore.sa_mask) == -1
+                || libc::sigaction(signal, &ignore, std::ptr::null_mut()) == -1
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+static INHERITED_SIGNAL_DISPOSITIONS_GUEST: OnceLock<PathBuf> = OnceLock::new();
+
+/// `tests/c/inherited_signal_dispositions.c`'s guest.
+fn inherited_signal_dispositions_guest() -> &'static Path {
+    compiled_c_guest(
+        &INHERITED_SIGNAL_DISPOSITIONS_GUEST,
+        "inherited_signal_dispositions",
+    )
+}
+
+/// The signals [`a_guest_keeps_the_ignored_signals_its_runner_left`] and its
+/// KVM twin cover: the guest's argument for each, the transcript Linux gives
+/// under a runner that ignores it, and whether Hermit's legs run it.
+/// - SIGSTKFLT is compared by its SigIgn bit only: Hermit reports its
+///   disposition as SIG_DFL to every guest, because Reverie keeps it for its
+///   own timer, a documented divergence (`detcore/src/syscalls/signal.rs`,
+///   the `PERF_EVENT_SIGNAL` branch of rt_sigaction).
+/// - SIGCHLD is checked natively only: Hermit itself cannot yet run under an
+///   inherited SIGCHLD ignore, because its own waits for its children fail.
+const INHERITED_IGNORE_CASES: [(libc::c_int, &str, &str, bool); 3] = [
+    (
+        libc::SIGUSR1,
+        "usr1",
+        "SIGUSR1: SIG_IGN, SigIgn bit 1\nsurvived SIGUSR1\n",
+        true,
+    ),
+    (libc::SIGSTKFLT, "stkflt", "SIGSTKFLT: SigIgn bit 1\n", true),
+    (
+        libc::SIGCHLD,
+        "chld",
+        "SIGCHLD: SIG_IGN, SigIgn bit 1\nwaitpid: -1 ECHILD\n",
+        false,
+    ),
+];
+
+/// For each of [`INHERITED_IGNORE_CASES`]: the guest's transcript natively,
+/// under a runner that ignores the signal, checked against Linux's, and then,
+/// where the case says so, under Hermit on `backend` at L2, under the same
+/// runner, which must match.
+fn assert_inherited_ignores_as_natively(backend: &str) {
+    let guest = inherited_signal_dispositions_guest();
+    for (signal, mode, linux, under_hermit) in INHERITED_IGNORE_CASES {
+        let mut command = Command::new(guest);
+        with_default_signal_dispositions(&mut command);
+        ignoring_signal(&mut command, signal);
+        let output = command
+            .arg(mode)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the inherited-dispositions guest natively");
+        assert!(output.status.success(), "native {mode}: {output:?}");
+        let native = stdout(&output);
+        assert_eq!(native, linux, "native {mode}");
+        if !under_hermit {
+            continue;
+        }
+        let hermit = guest_transcript_at_l2_with(backend, guest, &[mode], |command| {
+            ignoring_signal(command, signal)
+        });
+        assert_eq!(hermit, native, "{backend} {mode}");
+    }
+}
+
+/// A guest starts with the signal dispositions its runner left, as on Linux,
+/// where an ignore survives exec and a handler does not. Under a runner that
+/// ignores SIGUSR1 the guest reads SIG_IGN and its SigIgn bit, and survives a
+/// SIGUSR1 it sends itself. Under one that ignores SIGSTKFLT its SigIgn bit
+/// is set, although Hermit's KVM backend takes that host signal over for its
+/// own use.
+/// Under one that ignores SIGCHLD, a child it forks is reaped automatically,
+/// so its wait fails with ECHILD. On ptrace, at L2, every line as natively,
+/// as [`INHERITED_IGNORE_CASES`] qualifies it.
+#[test]
+fn a_guest_keeps_the_ignored_signals_its_runner_left() {
+    assert_inherited_ignores_as_natively("ptrace");
+}
+
+/// [`a_guest_keeps_the_ignored_signals_its_runner_left`] on KVM, at L2, every
+/// line as natively. The KVM backend's first guest process starts from the
+/// dispositions Hermit's process had before it reserved its own host signals.
+#[test]
+fn run_kvm_a_guest_keeps_the_ignored_signals_its_runner_left() {
+    let test = "run_kvm_a_guest_keeps_the_ignored_signals_its_runner_left";
+    if kvm_unavailable(test) {
+        return;
+    }
+    assert_inherited_ignores_as_natively("kvm");
+}
+
 /// The other-process stat guest's transcript under Hermit on `backend` at
 /// L2 ([`guest_transcript_at_l2`]).
 fn proc_other_process_stat_at_l2(backend: &str) -> String {
@@ -83309,9 +83418,21 @@ fn proc_other_process_stat_at_l2(backend: &str) -> String {
 /// native runs of the stat, status and cmdline guests do. On ptrace its guest
 /// processes inherit both: Hermit keeps the signal policy it inherits, so
 /// without the reset its guest would start with the runner's ignored signals.
-/// The KVM backend does not yet give its guest the dispositions Hermit
-/// inherited.
+/// On KVM the first guest starts with the signals Hermit's process ignored
+/// when the backend was set up.
 fn guest_transcript_at_l2(backend: &str, guest: &Path, guest_args: &[&str]) -> String {
+    guest_transcript_at_l2_with(backend, guest, guest_args, |_| {})
+}
+
+/// [`guest_transcript_at_l2`] with `configure` applied to Hermit's command
+/// after its default signal dispositions are set, so that a test can give
+/// Hermit, and through it the guest, a disposition a runner might leave.
+fn guest_transcript_at_l2_with(
+    backend: &str,
+    guest: &Path,
+    guest_args: &[&str],
+    configure: impl FnOnce(&mut Command),
+) -> String {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let report = directory.path().join(format!("{backend}.json"));
     let report_arg = report.to_str().expect("report path is UTF-8").to_owned();
@@ -83335,6 +83456,7 @@ fn guest_transcript_at_l2(backend: &str, guest: &Path, guest_args: &[&str]) -> S
     let mut command = hermit_command(&args);
     without_core_dumps(&mut command);
     with_default_signal_dispositions(&mut command);
+    configure(&mut command);
     let output = hermit_test::hermit_output(&format!("hermit {args:?}"), &mut command);
     assert_success(&output, &args);
     let verdict: serde_json::Value =

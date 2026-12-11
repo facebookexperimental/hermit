@@ -1147,6 +1147,12 @@
       "why": "tests/c/host_timed_producer_probe.c is owned by hermit-cli/tests/cli.rs: The Rust CLI integration test compiles this probe of signal producers whose signal Linux sends at a moment host timing decides (A5 step 3c slice 0b, https://github.com/rrnewton/hermit/issues/4485), runs it natively for Linux's answers, requires both in-guest LiteInst backends to refuse with EPERM and a named WARN exactly the F_SETOWN-family operations that complete a producer and the parent-death signals Detcore cannot hold while verifying bitwise, to end a run whose held parent-death signal would fire with the named refusal pdeathsig-would-fire, to warn on refused RLIMIT_CPU changes, and to clear or refuse inherited producer state at launch, and requires ptrace to print Linux's output unchanged; it remains a guest fixture because a generic manifest cannot express those per-backend verdicts or the launcher state the launch cases set up."
     },
     {
+      "disposition": "guest-fixture",
+      "path": "tests/c/inherited_signal_dispositions.c",
+      "runner": "hermit-cli/tests/cli.rs",
+      "why": "tests/c/inherited_signal_dispositions.c is owned by hermit-cli/tests/cli.rs: a_guest_keeps_the_ignored_signals_its_runner_left and run_kvm_a_guest_keeps_the_ignored_signals_its_runner_left compile this guest, which reports the disposition of the signal it is given and what that signal then does, run it natively under a runner that leaves that signal ignored and require Linux's transcript, and then require Hermit's transcript at L2 on ptrace and on KVM to match, case by case within the limits INHERITED_IGNORE_CASES in hermit-cli/tests/cli.rs states (a signal Hermit keeps for itself is compared by its SigIgn bit only, and a case Hermit cannot yet run under is checked natively only); it remains a fixture because a generic manifest cannot set up the signal dispositions its runner leaves."
+    },
+    {
       "disposition": "support-data",
       "path": "tests/c/inherited_stdin.c",
       "runner": "hermit-cli/tests/cli.rs::run_dbt_preserves_inherited_stdin_descriptor_types",
