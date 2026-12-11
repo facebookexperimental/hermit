@@ -58,9 +58,17 @@ pub(crate) fn open_error(error: Error, path: &std::path::Path, dirfd: i32, flags
     }
 }
 
-/// Only the existing profile's read-only open shape; no creation or flag edits.
+// Linux x86-64 UAPI O_LARGEFILE. libc::O_LARGEFILE is zero on this target;
+// the guest syscall register can still carry the kernel bit.
+const KERNEL_O_LARGEFILE: i32 = 0o100000;
+
+/// Only the existing profile's read-only regular input shape; no creation or
+/// flag edits. Linux uses O_NOCTTY only to suppress acquiring a controlling tty;
+/// the mandatory regular-object proof excludes that route. Preserve the bit in
+/// the original openat, and let Linux clear it from the stored status flags.
 pub(crate) fn open_flags(flags: i32) -> bool {
-    flags & !(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_LARGEFILE) == libc::O_RDONLY
+    flags & !(libc::O_CLOEXEC | libc::O_NOFOLLOW | KERNEL_O_LARGEFILE | libc::O_NOCTTY)
+        == libc::O_RDONLY
 }
 
 fn readable_flags(flags: i32) -> bool {
@@ -864,6 +872,41 @@ mod tests {
             0xe0f5_e1e2,
         ] {
             assert!(ordinary_filesystem(kind));
+        }
+    }
+
+    #[test]
+    fn regular_input_noctty_preserves_the_read_only_flag_boundary() {
+        // Independent raw guest ABI values: libc aliases O_LARGEFILE to zero.
+        let mut raw_rows = std::collections::BTreeSet::new();
+        for row in 0..8 {
+            let optional = (if row & 1 != 0 { libc::O_CLOEXEC } else { 0 })
+                | (if row & 2 != 0 { libc::O_NOFOLLOW } else { 0 })
+                | (if row & 4 != 0 { 0o100000 } else { 0 });
+            assert!(raw_rows.insert(optional), "RAW-FLAG-ROWS-MUST-BE-DISTINCT");
+            assert!(open_flags(optional), "read-only raw flag shape {row}");
+            assert!(
+                open_flags(optional | libc::O_NOCTTY),
+                "REGULAR-INPUT-NOCTTY-{row}"
+            );
+            for forbidden in [
+                libc::O_WRONLY,
+                libc::O_RDWR,
+                libc::O_CREAT,
+                libc::O_EXCL,
+                libc::O_TRUNC,
+                libc::O_APPEND,
+                libc::O_DIRECTORY,
+                libc::O_PATH,
+                libc::O_NONBLOCK,
+                libc::O_DIRECT,
+                libc::O_ASYNC,
+            ] {
+                assert!(
+                    !open_flags(optional | libc::O_NOCTTY | forbidden),
+                    "REGULAR-INPUT-NOCTTY-RETAINED-REFUSAL-{row}-{forbidden:#x}"
+                );
+            }
         }
     }
 

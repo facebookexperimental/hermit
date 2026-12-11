@@ -24972,6 +24972,190 @@ mod tests {
         }
     }
 
+    /// The frontend must capture Ready before the first native proof read.
+    /// The scheduler refusal is canned; this is a frontend call-site control.
+    struct ReadyCaptureGuest<'a> {
+        config: &'a Config,
+        thread: crate::ThreadState<()>,
+        requests: Mutex<Vec<GlobalRequest>>,
+        injected: Vec<reverie::syscalls::Sysno>,
+    }
+
+    struct ReadyCaptureMemory;
+    impl reverie::syscalls::MemoryAccess for ReadyCaptureMemory {
+        fn read_native_user_page(
+            &self,
+            address: usize,
+            output: &mut [u8],
+        ) -> Result<(), reverie::syscalls::NativeUserReadError> {
+            assert_eq!(address, 4096, "fixture pathname address");
+            output.fill(0);
+            output[..8].copy_from_slice(b"/missing");
+            Ok(())
+        }
+        fn read_vectored(
+            &self,
+            _: &[std::io::IoSlice<'_>],
+            _: &mut [std::io::IoSliceMut<'_>],
+        ) -> Result<usize, reverie::syscalls::Errno> {
+            panic!("fixture permits only bounded native pathname import")
+        }
+        fn write_vectored(
+            &mut self,
+            _: &[std::io::IoSlice<'_>],
+            _: &mut [std::io::IoSliceMut<'_>],
+        ) -> Result<usize, reverie::syscalls::Errno> {
+            panic!("Ready must precede proof scratch writes")
+        }
+    }
+
+    #[reverie::tool]
+    impl GlobalRPC<GlobalState> for ReadyCaptureGuest<'_> {
+        async fn send_rpc(
+            &self,
+            message: <GlobalState as GlobalTool>::Request,
+        ) -> <GlobalState as GlobalTool>::Response {
+            use crate::parallel_owned::Request;
+            use crate::parallel_owned::Response;
+            let answer = match &message.2 {
+                GlobalRequest::OwnedFile(Request::Status(None)) => Ok(Response::Status {
+                    outstanding: true,
+                    owns: true,
+                    leased: false,
+                }),
+                GlobalRequest::OwnedFile(Request::MetadataCapture { .. }) => {
+                    Err("logical-owned-file-metadata-native-not-ready".into())
+                }
+                other => panic!("unexpected frontend request: {other:?}"),
+            };
+            self.requests.lock().unwrap().push(message.2);
+            (None, GlobalResponse::OwnedFile(answer))
+        }
+        fn config(&self) -> &Config {
+            self.config
+        }
+    }
+
+    #[reverie::tool]
+    impl Guest<Detcore> for ReadyCaptureGuest<'_> {
+        type Memory = ReadyCaptureMemory;
+        type Stack = ExternalRegistrationStack;
+
+        fn tid(&self) -> reverie::Pid {
+            reverie::Pid::from_raw(self.thread.dettid.as_raw())
+        }
+
+        fn pid(&self) -> reverie::Pid {
+            reverie::Pid::from_raw(self.thread.detpid.unwrap().as_raw())
+        }
+
+        fn ppid(&self) -> Option<reverie::Pid> {
+            None
+        }
+
+        fn memory(&self) -> Self::Memory {
+            ReadyCaptureMemory
+        }
+
+        fn thread_state_mut(&mut self) -> &mut crate::ThreadState<()> {
+            &mut self.thread
+        }
+
+        fn thread_state(&self) -> &crate::ThreadState<()> {
+            &self.thread
+        }
+
+        async fn regs(&mut self) -> libc::user_regs_struct {
+            panic!("a canned answer must not read guest registers")
+        }
+
+        async fn stack(&mut self) -> Self::Stack {
+            panic!("a canned answer must not use a guest stack")
+        }
+
+        async fn daemonize(&mut self) {
+            panic!("a canned answer must not daemonize")
+        }
+
+        async fn inject<S: reverie::syscalls::SyscallInfo>(
+            &mut self,
+            syscall: S,
+        ) -> Result<i64, reverie::syscalls::Errno> {
+            self.injected.push(syscall.into_parts().0);
+            Err(reverie::syscalls::Errno::EIO)
+        }
+
+        async fn tail_inject<S: reverie::syscalls::SyscallInfo>(
+            &mut self,
+            _syscall: S,
+        ) -> reverie::Never {
+            panic!("a canned answer must not tail-inject a syscall")
+        }
+
+        fn set_timer(&mut self, _schedule: reverie::TimerSchedule) -> Result<(), reverie::Error> {
+            panic!("a canned answer must not set a timer")
+        }
+
+        fn set_timer_precise(
+            &mut self,
+            _schedule: reverie::TimerSchedule,
+        ) -> Result<(), reverie::Error> {
+            panic!("a canned answer must not set a timer")
+        }
+
+        fn read_clock(&mut self) -> Result<u64, reverie::Error> {
+            panic!("a canned answer must not read a host clock")
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_metadata_frontend_captures_ready_before_native_probe() {
+        use reverie::syscalls::Syscall;
+        use reverie::syscalls::Sysno;
+        for number in [Sysno::stat, Sysno::lstat, Sysno::newfstatat, Sysno::statx] {
+            let (_scheduler_config, _scheduler, proof) =
+                crate::scheduler::parallel_runtime::owned_file_test_support::creator();
+            let config = missing_metadata_test_config(true);
+            let owner = proof.binding().owner;
+            let mut thread = crate::ThreadState::new(owner.thread, &config, ());
+            thread.detpid = Some(owner.process);
+            thread.mm_id = owner.mm;
+            thread.parallel_owned_task = Some(owner.lifetime);
+            let mut guest = ReadyCaptureGuest {
+                config: &config,
+                thread,
+                requests: Mutex::new(Vec::new()),
+                injected: Vec::new(),
+            };
+            let args = match number {
+                Sysno::stat | Sysno::lstat => [4096, 0, 0, 0, 0, 0],
+                Sysno::newfstatat => [libc::AT_FDCWD as usize, 4096, 0, 0, 0, 0],
+                Sysno::statx => [libc::AT_FDCWD as usize, 4096, 0, 0x7ff, 0, 0],
+                _ => unreachable!(),
+            };
+            let call = Syscall::from_raw(number, crate::parallel_metadata::raw_args(args));
+            let tool = <crate::Detcore as reverie::Tool>::new(reverie::Pid::from_raw(3), &config);
+            let reason = crate::parallel_metadata::prepare(&tool, &mut guest, call)
+                .await
+                .err()
+                .map(|error| error.to_string());
+            let requests = guest.requests.lock().unwrap();
+            let captures = requests.iter().filter(|request| matches!(request,
+                GlobalRequest::OwnedFile(crate::parallel_owned::Request::MetadataCapture { owner: got })
+                    if *got == owner)).count();
+            assert_eq!(
+                (reason.as_deref(), captures, guest.injected.as_slice()),
+                (
+                    Some("logical-owned-file-metadata-native-not-ready"),
+                    1,
+                    [].as_slice()
+                ),
+                "MISSING-META-FRONTEND-READY-BEFORE-PROBE-{number}"
+            );
+            assert_eq!(requests.len(), 2, "only Status then MetadataCapture");
+        }
+    }
+
     fn missing_metadata_test_config(enabled: bool) -> Config {
         if !enabled {
             return Config::default();

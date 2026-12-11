@@ -2033,6 +2033,8 @@ mod directory_attribute_callsite_tests {
         change_on: usize,
         mask_override: Option<u64>,
         retain_on_close: Option<i32>,
+        lookup_override: Option<(Vec<u8>, Errno)>,
+        lookup_override_reads: usize,
     }
     #[reverie::tool]
     impl GlobalRPC<GlobalState> for NativeObserver {
@@ -2098,6 +2100,17 @@ mod directory_attribute_callsite_tests {
             if nr == Sysno::close && self.retain_on_close == Some(a.arg0 as i32) {
                 return Ok(0); // test-only observer fault; the test closes it itself
             }
+            if nr == Sysno::openat2 {
+                if let Some((path, errno)) = &self.lookup_override {
+                    // pin_attempt owns this live NUL-terminated scratch path.
+                    let queried =
+                        unsafe { std::ffi::CStr::from_ptr(a.arg1 as *const libc::c_char) };
+                    if queried.to_bytes() == path.as_slice() {
+                        self.lookup_override_reads += 1;
+                        return Err(*errno);
+                    }
+                }
+            }
             // All pointers belong to LocalMemory, and the allowlist excludes
             // namespace, credential, file-content and inode-attribute mutation.
             let result = unsafe {
@@ -2156,11 +2169,112 @@ mod directory_attribute_callsite_tests {
             change_on: 0,
             mask_override: None,
             retain_on_close: None,
+            lookup_override: None,
+            lookup_override_reads: 0,
         }
+    }
+
+    /// These observers inject real close/fcntl calls. Other libtest workers
+    /// share the host fd table and can reuse a pin between close and the final
+    /// EBADF assertion. Keep that production assertion in a private process.
+    fn in_private_fd_process(name: &str) -> bool {
+        const CHILD: &str = "HERMIT_MISSING_METADATA_PRIVATE_FD_TEST";
+        if std::env::var(CHILD).ok().as_deref() == Some(name) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, name)
+            .output()
+            .unwrap();
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "private-fd test child failed: {name}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;"),
+            "private-fd child must execute exactly its named test: {name}"
+        );
+        false
+    }
+
+    #[test]
+    fn missing_metadata_final_errno_recheck_callsite() {
+        if !in_private_fd_process(concat!(
+            "parallel_permission::directory_attribute_callsite_tests::",
+            "missing_metadata_final_errno_recheck_callsite"
+        )) {
+            return;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        futures::executor::block_on(async {
+            for expected in [Errno::ENOENT, Errno::ENOTDIR] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = if expected == Errno::ENOENT {
+                    dir.path().join("missing")
+                } else {
+                    let prefix = dir.path().join("regular");
+                    std::fs::write(&prefix, b"regular prefix").unwrap();
+                    prefix.join("child")
+                };
+                let path = path.as_os_str().as_bytes();
+                let shape = Shape {
+                    dirfd: libc::AT_FDCWD,
+                    path_address: Some(1),
+                    flags: 0,
+                };
+                let mut guest = missing_observer();
+                let tool = Detcore::new(Pid::from_raw(1), &guest.inner.config);
+                let mut retained =
+                    RetainedMissingLookup::select(&tool, &mut guest, shape, path, expected)
+                        .await
+                        .unwrap();
+                retained.capture_ancestry(&tool, &mut guest).await.unwrap();
+                assert!(
+                    retained.validate(&tool, &mut guest).await.is_ok(),
+                    "MISSING-META-FINAL-ERRNO-POSITIVE-{expected}"
+                );
+                // An observer seam changes only the final full-path errno.
+                // All retained kernel objects and their attributes stay real
+                // and unchanged. This is not the runtime appearance control.
+                let changed = if expected == Errno::ENOENT {
+                    Errno::ENOTDIR
+                } else {
+                    Errno::ENOENT
+                };
+                guest.lookup_override = Some((path.to_vec(), changed));
+                let reason = retained
+                    .validate(&tool, &mut guest)
+                    .await
+                    .err()
+                    .map(|error| error.to_string());
+                let cleanup = retained.close(&mut guest).await;
+                let wanted =
+                    format!("logical-owned-file-access-failure-only-lookup-changed-{changed}");
+                assert_eq!(
+                    (reason.as_deref(), guest.lookup_override_reads),
+                    (Some(wanted.as_str()), 1),
+                    "MISSING-META-FINAL-ERRNO-RECHECK-{expected}"
+                );
+                assert!(
+                    cleanup.is_ok(),
+                    "MISSING-META-FINAL-ERRNO-CLEANUP-{cleanup:?}"
+                );
+            }
+        });
     }
 
     #[test]
     fn missing_metadata_real_prefix_replacement_and_appearance_callsite() {
+        if !in_private_fd_process(concat!(
+            "parallel_permission::directory_attribute_callsite_tests::",
+            "missing_metadata_real_prefix_replacement_and_appearance_callsite"
+        )) {
+            return;
+        }
         use std::os::unix::ffi::OsStrExt;
         futures::executor::block_on(async {
             for replace in [false, true] {
@@ -2204,6 +2318,12 @@ mod directory_attribute_callsite_tests {
 
     #[test]
     fn missing_metadata_return_guard_checks_real_occupied_pin() {
+        if !in_private_fd_process(concat!(
+            "parallel_permission::directory_attribute_callsite_tests::",
+            "missing_metadata_return_guard_checks_real_occupied_pin"
+        )) {
+            return;
+        }
         use std::os::unix::ffi::OsStrExt;
         futures::executor::block_on(async {
             let dir = tempfile::tempdir().unwrap();
@@ -2359,6 +2479,8 @@ mod directory_attribute_callsite_tests {
                 change_on: site,
                 mask_override: None,
                 retain_on_close: None,
+                lookup_override: None,
+                lookup_override_reads: 0,
             };
             let tool = <Detcore as Tool>::new(guest.pid(), guest.config());
             let before = DetStat::from(
@@ -2470,6 +2592,8 @@ mod directory_attribute_callsite_tests {
                 change_on: 0,
                 mask_override: None,
                 retain_on_close: None,
+                lookup_override: None,
+                lookup_override_reads: 0,
             };
             let result = crate::parallel_directories::duplicate_proof_pin(&mut guest, pin).await;
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &old) }, 0);
@@ -2592,6 +2716,8 @@ mod directory_attribute_callsite_tests {
                 change_on: 0,
                 mask_override: None,
                 retain_on_close: None,
+                lookup_override: None,
+                lookup_override_reads: 0,
             };
             let tool = <Detcore as Tool>::new(guest.pid(), guest.config());
             let mount = mount_id(&mut guest, pin.as_raw_fd()).await.unwrap();
