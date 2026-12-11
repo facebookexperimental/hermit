@@ -154,9 +154,11 @@
  * out for `sem`.
  *
  * `usr2` needs the `external` sender, which then sends SIGUSR1 and SIGUSR2
- * back to back: SIGUSR2 is caught too, and after the RESULT line the guest
- * waits, boundedly, for both handlers and prints how often each ran on a
- * HANDLED line (`HANDLED usr1=1 usr2=1` when neither signal was lost).
+ * back to back and then writes one byte to the guest's standard input:
+ * SIGUSR2 is caught too, and after the RESULT line the guest reads that byte,
+ * so both signals were sent, then waits, boundedly, for both handlers and
+ * prints how often each ran on a HANDLED line (`HANDLED usr1=1 usr2=1` when
+ * neither signal was lost).
  *
  * `extchld`, `extchldreaped` and `extchldlive` need the `external` sender and
  * the `select` or `rawselect` call, whose wait is then unbounded. The guest
@@ -731,8 +733,11 @@ static void report_poll_to_deadline(int interrupted_on_time, int out_fd) {
                : ret == 0 && elapsed >= PDEATH_POLL_MS &&
                      elapsed < PDEATH_POLL_MS + PDEATH_OVERSHOOT_MS && handled_count == 1;
   char line[160];
-  int n = snprintf(line, sizeof line, "ret=%d errno=%s elapsed=%ld handled=%d ok=%d\n", ret,
-                   ret < 0 ? errno_name(err) : "none", elapsed, handled_count, ok);
+  /* at_return says whether the handler had run when the poll returned: the
+   * signal reached this process inside the poll, not later, in the naps. */
+  int n = snprintf(line, sizeof line, "ret=%d errno=%s elapsed=%ld handled=%d at_return=%d ok=%d\n",
+                   ret, ret < 0 ? errno_name(err) : "none", elapsed, handled_count,
+                   handled_at_return, ok);
   if (n <= 0 || write(out_fd, line, (size_t)n) != n) _exit(83);
   _exit(0);
 }
@@ -1790,8 +1795,15 @@ int main(int argc, char **argv) {
     say(buf);
   }
   if (usr2) {
-    /* Both signals were sent before the wait could return; give a handler
-     * that has not run yet a bounded time before counting. */
+    /* The harness writes one byte to standard input once it has sent both
+     * signals, so both are queued before the bounded wait below for a handler
+     * that has not run yet. End of input or an error means no such word came:
+     * exit 4 instead of counting. */
+    char sent;
+    ssize_t got;
+    while ((got = read(0, &sent, 1)) < 0 && errno == EINTR) {
+    }
+    if (got != 1) return 4;
     for (int i = 0; i < 200 && !(handled && handled_usr2); i++) sleep_ms(10);
     snprintf(buf, sizeof buf, "HANDLED usr1=%d usr2=%d\n", (int)handled, (int)handled_usr2);
     say(buf);

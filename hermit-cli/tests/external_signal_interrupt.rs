@@ -77,7 +77,10 @@
 //! guest mode that prints none (`ReadyLine::Never`), at the first sight of its
 //! process, and the rest ends at `RESULT`; such a guest's teardown after
 //! `RESULT`, until Hermit exits, has a phase of its own, `POST_RESULT_CPU_BOUND`,
-//! and a guest so declared that prints `READY` fails the cell by name. Under
+//! and a guest so declared that prints `READY` fails the cell by name. Such a
+//! guest can live less than one reading of the tree, so the kernel's own record
+//! of its exec, which no reading can miss, is a sight of it too (`ExecWitness`);
+//! a cell whose guest neither shows fails as never seen. Under
 //! `--verify`, Hermit writes the guest's stdout only after both runs and their
 //! comparison, so readings of the cell's process tree mark the phases instead:
 //! each run's startup ends at the first sight of its guest process (by
@@ -830,6 +833,402 @@ fn take_reading(
     Ok(sample.cpu)
 }
 
+/// Data pages in each CPU's ring of the exec witness (`ExecWitness`): 16 KiB,
+/// room for 512 records of the largest kind it holds (`WITNESS_MAX_RECORD`).
+const WITNESS_DATA_PAGES: usize = 4;
+
+/// The largest record the exec witness's event can write, in bytes: a FORK or
+/// EXIT record (an 8-byte header, pid, ppid, tid, ptid and an 8-byte time), or
+/// a COMM record with a 16-byte name (the header, pid, tid and the name with
+/// its NUL, padded to 8 bytes). The event samples nothing and asks for no
+/// sample fields on its side-band records (`sample_id_all` is off).
+const WITNESS_MAX_RECORD: u64 = 32;
+
+/// The longest name the kernel keeps for a program (`TASK_COMM_LEN`, 16, less
+/// its NUL): the name of the file an exec ran, cut to this length.
+const TASK_COMM_MAX: usize = 15;
+
+/// `struct perf_event_attr` up to `PERF_ATTR_SIZE_VER0`, the first 64 bytes,
+/// which hold every field the exec witness sets. The kernel reads a shorter
+/// structure as if the rest were zero.
+#[repr(C)]
+#[derive(Default)]
+struct PerfEventAttr {
+    kind: u32,
+    size: u32,
+    config: u64,
+    sample_period: u64,
+    sample_type: u64,
+    read_format: u64,
+    flags: u64,
+    wakeup_events: u32,
+    bp_type: u32,
+    config1: u64,
+}
+
+/// perf_event_attr's flag bits (include/uapi/linux/perf_event.h).
+const PERF_ATTR_INHERIT: u64 = 1 << 1;
+const PERF_ATTR_EXCLUDE_KERNEL: u64 = 1 << 5;
+const PERF_ATTR_EXCLUDE_HV: u64 = 1 << 6;
+const PERF_ATTR_COMM: u64 = 1 << 9;
+const PERF_ATTR_TASK: u64 = 1 << 13;
+const PERF_ATTR_COMM_EXEC: u64 = 1 << 24;
+const PERF_TYPE_SOFTWARE: u32 = 1;
+const PERF_COUNT_SW_DUMMY: u64 = 9;
+const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
+const PERF_RECORD_LOST: u32 = 2;
+const PERF_RECORD_COMM: u32 = 3;
+const PERF_RECORD_EXIT: u32 = 4;
+const PERF_RECORD_FORK: u32 = 7;
+const PERF_RECORD_MISC_COMM_EXEC: u16 = 1 << 13;
+
+/// `struct perf_event_mmap_page`'s ring fields: their byte offsets in the
+/// ring's first page.
+const MMAP_DATA_HEAD: usize = 1024;
+const MMAP_DATA_TAIL: usize = 1032;
+const MMAP_DATA_OFFSET: usize = 1040;
+const MMAP_DATA_SIZE: usize = 1048;
+
+/// The kernel's own record of every program that Hermit or one of its
+/// descendants executes: the sight of a guest that no reading of the tree can
+/// miss, however briefly it lives.
+///
+/// A perf side-band event on the thread that starts Hermit, one per online
+/// CPU, opened before Hermit starts and inherited by every task that thread
+/// creates afterwards: Hermit, and through Hermit every guest process. It
+/// counts nothing. The kernel writes, into the ring of the CPU it runs on, a
+/// FORK record for each task created and a COMM record flagged as an exec
+/// from inside each exec (`begin_new_exec`, fs/exec.c), before the new
+/// program runs one instruction. So a guest process that executes the guest
+/// program is recorded before it can exit.
+///
+/// A record is never silently missing. The rings are drained at every
+/// reading of the tree and once more after Hermit is reaped. The kernel
+/// writes a record only into free space it leaves one byte short of the tail
+/// (`ring_may_have_dropped`), and only this harness frees ring space, so a
+/// ring whose free space at a drain still holds the largest record dropped
+/// none since the last drain: a ring with less, a LOST record (the kernel's
+/// count of records it dropped), or a record of a kind the event does not
+/// write fails the cell by name. So does a change in the online CPUs, whose
+/// rings the witness would not have, and any error opening or mapping a ring.
+///
+/// The record names the program as the kernel does: the last component of
+/// the path that the exec ran, cut to `TASK_COMM_MAX` bytes. Hermit executes
+/// the guest by the path it is given, which is also the guest's argv[0], so a
+/// guest's record names the trial's link, `esi`; a FORK chain from the
+/// cell's Hermit puts it in this cell's tree (`ExecWitness::guest`).
+struct ExecWitness {
+    rings: Vec<WitnessRing>,
+    /// The online CPUs when the witness opened, as the kernel lists them.
+    online: String,
+    /// Each process a FORK record shows created, and its parent.
+    parents: std::collections::HashMap<u32, u32>,
+    /// Each exec a COMM record shows: the process and the program's name.
+    execs: Vec<(u32, Vec<u8>)>,
+}
+
+/// One CPU's ring of the exec witness.
+struct WitnessRing {
+    cpu: u32,
+    /// The event, held open while its ring is mapped.
+    _event: std::os::fd::OwnedFd,
+    base: *mut u8,
+    len: usize,
+}
+
+impl Drop for WitnessRing {
+    fn drop(&mut self) {
+        // SAFETY: the mapping this ring made, unmapped once.
+        unsafe { libc::munmap(self.base.cast(), self.len) };
+    }
+}
+
+impl WitnessRing {
+    /// A field of the ring's first page, at `offset`, read as the kernel last
+    /// wrote it.
+    fn field(&self, offset: usize) -> &std::sync::atomic::AtomicU64 {
+        // SAFETY: the first page is mapped and 8-byte aligned, and these
+        // offsets are u64 fields of `struct perf_event_mmap_page`.
+        unsafe { &*self.base.add(offset).cast::<std::sync::atomic::AtomicU64>() }
+    }
+}
+
+/// The online CPUs as the kernel lists them (`0-3,8`), and each CPU listed.
+fn online_cpus() -> Result<(String, Vec<u32>), String> {
+    let path = "/sys/devices/system/cpu/online";
+    let listed = fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+    let listed = listed.trim().to_string();
+    let mut cpus = Vec::new();
+    for part in listed.split(',') {
+        let bad = || format!("{path} lists {listed:?}, not CPU ranges");
+        let (low, high) = part.split_once('-').unwrap_or((part, part));
+        let low: u32 = low.parse().map_err(|_| bad())?;
+        let high: u32 = high.parse().map_err(|_| bad())?;
+        if high < low {
+            return Err(bad());
+        }
+        cpus.extend(low..=high);
+    }
+    Ok((listed, cpus))
+}
+
+/// Whether a ring that holds `held` of its `size` data bytes at a drain may
+/// have dropped a record since the last drain. The kernel writes a record of
+/// s bytes only when its free space, CIRC_SPACE = size - 1 - held, is at least
+/// s: it keeps one byte free (kernel/events/ring_buffer.c, perf_output_begin;
+/// include/linux/circ_buf.h). Only this harness frees space, so free space
+/// only shrank since the last drain, and a ring whose free space still holds
+/// the largest record (`WITNESS_MAX_RECORD`) dropped none.
+fn ring_may_have_dropped(held: u64, size: u64) -> bool {
+    size == 0 || held >= size || size - held - 1 < WITNESS_MAX_RECORD
+}
+
+/// The name the kernel gives a program that an exec of `path` runs: its last
+/// component, cut to `TASK_COMM_MAX` bytes.
+fn exec_name(path: &Path) -> Vec<u8> {
+    let name = path
+        .file_name()
+        .map_or(&[][..], |name| name.as_encoded_bytes());
+    name[..name.len().min(TASK_COMM_MAX)].to_vec()
+}
+
+impl ExecWitness {
+    /// Start the witness on this thread, with `data_pages` (a power of two)
+    /// in each CPU's ring. Every task this thread creates from now on is
+    /// recorded.
+    fn open(data_pages: usize) -> Result<Self, String> {
+        assert_eq!(std::mem::size_of::<PerfEventAttr>(), 64);
+        assert!(data_pages.is_power_of_two());
+        let (online, cpus) = online_cpus()?;
+        // SAFETY: sysconf has no preconditions.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+            .map_err(|_| "sysconf(_SC_PAGESIZE) failed".to_string())?;
+        let len = page * (1 + data_pages);
+        let attr = PerfEventAttr {
+            kind: PERF_TYPE_SOFTWARE,
+            size: std::mem::size_of::<PerfEventAttr>() as u32,
+            config: PERF_COUNT_SW_DUMMY,
+            flags: PERF_ATTR_INHERIT
+                | PERF_ATTR_EXCLUDE_KERNEL
+                | PERF_ATTR_EXCLUDE_HV
+                | PERF_ATTR_COMM
+                | PERF_ATTR_TASK
+                | PERF_ATTR_COMM_EXEC,
+            ..Default::default()
+        };
+        let mut rings = Vec::with_capacity(cpus.len());
+        for cpu in cpus {
+            // SAFETY: perf_event_open(2) on this thread (pid 0) and one CPU,
+            // with a valid attribute structure of the size it declares.
+            let fd = unsafe {
+                libc::syscall(
+                    libc::SYS_perf_event_open,
+                    &attr as *const PerfEventAttr,
+                    0 as libc::pid_t,
+                    cpu as libc::c_int,
+                    -1 as libc::c_int,
+                    PERF_FLAG_FD_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let error = std::io::Error::last_os_error();
+                return Err(format!("perf_event_open on CPU {cpu}: {error}"));
+            }
+            // SAFETY: a new descriptor that nothing else owns.
+            let fd = unsafe {
+                <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd as libc::c_int)
+            };
+            // SAFETY: mapping the event's ring, writable so that this harness
+            // owns its tail, as perf_event_open(2) describes.
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    std::os::fd::AsRawFd::as_raw_fd(&fd),
+                    0,
+                )
+            };
+            if base == libc::MAP_FAILED {
+                let error = std::io::Error::last_os_error();
+                return Err(format!("mmap of CPU {cpu}'s ring ({len} bytes): {error}"));
+            }
+            rings.push(WitnessRing {
+                cpu,
+                _event: fd,
+                base: base.cast(),
+                len,
+            });
+        }
+        Ok(Self {
+            rings,
+            online,
+            parents: std::collections::HashMap::new(),
+            execs: Vec::new(),
+        })
+    }
+
+    /// Take every record the rings hold.
+    fn drain(&mut self) -> Result<(), String> {
+        for ring in &self.rings {
+            let head = ring
+                .field(MMAP_DATA_HEAD)
+                .load(std::sync::atomic::Ordering::Acquire);
+            let tail = ring
+                .field(MMAP_DATA_TAIL)
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let offset = ring
+                .field(MMAP_DATA_OFFSET)
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let size = ring
+                .field(MMAP_DATA_SIZE)
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let cpu = ring.cpu;
+            let held = head.wrapping_sub(tail);
+            if ring_may_have_dropped(held, size) {
+                return Err(format!(
+                    "the exec witness's ring for CPU {cpu} holds {held} of {size} bytes, so the \
+                     kernel may have dropped a record"
+                ));
+            }
+            // SAFETY: the data area lies inside the mapping, after its first
+            // page, as the kernel states in data_offset and data_size.
+            let data = unsafe {
+                std::slice::from_raw_parts(ring.base.add(offset as usize), size as usize)
+            };
+            let byte = |at: u64| data[(at % size) as usize];
+            let mut at = tail;
+            while at < head {
+                let mut header = [0u8; 8];
+                for (i, b) in header.iter_mut().enumerate() {
+                    *b = byte(at + i as u64);
+                }
+                let kind = u32::from_ne_bytes(header[0..4].try_into().unwrap());
+                let misc = u16::from_ne_bytes(header[4..6].try_into().unwrap());
+                let len = u16::from_ne_bytes(header[6..8].try_into().unwrap()) as u64;
+                if !(8..=WITNESS_MAX_RECORD).contains(&len) || len > head - at {
+                    return Err(format!(
+                        "the exec witness's ring for CPU {cpu} holds a record of {len} bytes"
+                    ));
+                }
+                // The size of each kind the event writes, at least.
+                let need = match kind {
+                    PERF_RECORD_LOST | PERF_RECORD_COMM => 24,
+                    PERF_RECORD_FORK | PERF_RECORD_EXIT => 32,
+                    _ => 8,
+                };
+                if len < need {
+                    return Err(format!(
+                        "the exec witness's ring for CPU {cpu} holds a record of kind {kind} \
+                         of {len} bytes, short of {need}"
+                    ));
+                }
+                let body: Vec<u8> = (8..len).map(|i| byte(at + i)).collect();
+                let word =
+                    |i: usize| u32::from_ne_bytes(body[4 * i..4 * i + 4].try_into().unwrap());
+                match kind {
+                    PERF_RECORD_LOST => {
+                        let lost = u64::from_ne_bytes(body[8..16].try_into().unwrap());
+                        return Err(format!(
+                            "the kernel dropped {lost} records of the exec witness on CPU {cpu}"
+                        ));
+                    }
+                    PERF_RECORD_FORK => {
+                        let (pid, ppid, tid) = (word(0), word(1), word(2));
+                        if pid == tid {
+                            self.parents.insert(pid, ppid);
+                        }
+                    }
+                    PERF_RECORD_EXIT => {}
+                    PERF_RECORD_COMM => {
+                        if misc & PERF_RECORD_MISC_COMM_EXEC != 0 {
+                            let name = &body[8..];
+                            let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+                            self.execs.push((word(0), name[..end].to_vec()));
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "the exec witness's ring for CPU {cpu} holds a record of kind \
+                             {kind}, which its event does not write"
+                        ));
+                    }
+                }
+                at += len;
+            }
+            ring.field(MMAP_DATA_TAIL)
+                .store(head, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Why the records cannot be complete, if the online CPUs changed since
+    /// the witness opened: a CPU brought online since has no ring.
+    fn cpus_changed(&self) -> Option<String> {
+        match online_cpus() {
+            Ok((online, _)) if online == self.online => None,
+            Ok((online, _)) => Some(format!(
+                "the online CPUs changed from {} to {online} while the exec witness ran",
+                self.online
+            )),
+            Err(why) => Some(why),
+        }
+    }
+
+    /// A process that executed a program named `name` (`exec_name`) and that
+    /// is `root` or descends from it, by the records drained so far.
+    fn guest(&self, root: u32, name: &[u8]) -> Option<u32> {
+        self.guests(root, name).first().copied()
+    }
+
+    /// Every exec of a program named `name` (`exec_name`) by `root` or a
+    /// process that descends from it, by the records drained so far: the
+    /// process of each, in the order drained.
+    fn guests(&self, root: u32, name: &[u8]) -> Vec<u32> {
+        let descends = |mut pid: u32| {
+            // Each step follows one FORK record, so a chain has no more steps
+            // than there are records.
+            for _ in 0..=self.parents.len() {
+                if pid == root {
+                    return true;
+                }
+                match self.parents.get(&pid) {
+                    Some(&parent) => pid = parent,
+                    None => return false,
+                }
+            }
+            false
+        };
+        self.execs
+            .iter()
+            .filter(|(pid, exec)| exec == name && descends(*pid))
+            .map(|&(pid, _)| pid)
+            .collect()
+    }
+}
+
+/// Drain the cell's exec witness, if it runs one, and give `phases` the sight
+/// of a guest that its records show executing the program named `name` in
+/// `root`'s tree, at `at` with `cpu` used.
+fn take_exec_records(
+    witness: Option<&mut ExecWitness>,
+    phases: &mut PhaseClock,
+    root: u32,
+    name: &[u8],
+    at: Instant,
+    cpu: Duration,
+) -> Result<(), String> {
+    let Some(witness) = witness else {
+        return Ok(());
+    };
+    witness.drain()?;
+    if let Some(pid) = witness.guest(root, name) {
+        phases.observe_exec_record(pid, at, cpu);
+    }
+    Ok(())
+}
+
 /// The cell's CPU by process before a failed cell's kill, largest first: did
 /// Hermit, the guest or a helper burn it. A parent scan finds the processes
 /// on every kernel; it runs once per failure. The root's line includes its
@@ -1120,6 +1519,14 @@ impl StdoutClock {
         }
     }
 
+    /// The kernel's exec record of guest process `pid` (`ExecWitness`), taken
+    /// at `at` with `cpu` used: a sight of the guest, as a reading's is.
+    fn observe_exec_record(&mut self, pid: u32, cpu: Duration, at: Instant) {
+        if self.ready_line == ReadyLine::Never && self.ready.is_none() {
+            self.ready = Some((at, cpu, format!("guest pid {pid}'s exec record")));
+        }
+    }
+
     fn startup_failure(&self, cell: usize, cpu: Duration, now: Instant) -> Option<String> {
         if self.ready.is_some() {
             return None;
@@ -1172,7 +1579,8 @@ impl StdoutClock {
     }
 
     /// Why a cell that Hermit finished still fails: a guest that prints no
-    /// `READY` whose process was never seen.
+    /// `READY` whose process was never seen, by a reading of the tree or by
+    /// its exec record.
     fn end_failure(&self) -> Option<String> {
         if self.ready_line == ReadyLine::Printed || self.ready.is_some() {
             return None;
@@ -1646,6 +2054,15 @@ impl PhaseClock {
             CellMode::Streaming => {}
             CellMode::StreamingWithoutReady => self.stdout.observe_guests(guests, cpu, at),
             CellMode::Verified => self.tree.observe_tree(at, tick, cpu, guests),
+        }
+    }
+
+    /// The kernel's exec record of guest process `pid` (`ExecWitness`), taken
+    /// at `at` with `cpu` used. Only a streaming cell whose guest prints no
+    /// `READY` runs the witness.
+    fn observe_exec_record(&mut self, pid: u32, at: Instant, cpu: Duration) {
+        if self.mode == CellMode::StreamingWithoutReady {
+            self.stdout.observe_exec_record(pid, cpu, at);
         }
     }
 
@@ -3018,6 +3435,137 @@ fn a_streaming_guest_without_ready_starts_at_its_process() {
     assert_eq!(unseen.end_failure(1, true).as_deref(), Some(expected));
 }
 
+/// A link to /bin/true named `name` in `dir`, as a trial links its guest.
+fn true_link(dir: &Path, name: &str) -> PathBuf {
+    let link = dir.join(name);
+    std::os::unix::fs::symlink("/bin/true", &link).expect("failed to link /bin/true");
+    link
+}
+
+/// The kernel's exec record (`ExecWitness`) is the sight of a guest that no
+/// reading saw, for a streaming guest that prints no `READY`, only when it
+/// comes from the cell's own tree and names the guest program. The negative
+/// control: a tree in which no process executes the guest program still
+/// fails as never seen, though the witness recorded the same program run
+/// outside it.
+#[test]
+fn an_exec_record_from_the_cells_tree_is_the_sight_of_its_guest() {
+    let dir = tempfile::tempdir().expect("failed to create a scratch directory");
+    let esi = true_link(dir.path(), "esi");
+    let name = exec_name(&esi);
+    assert_eq!(name, b"esi".to_vec());
+    let mut witness =
+        ExecWitness::open(WITNESS_DATA_PAGES).expect("the exec witness did not start");
+    let run = |command: &mut Command| {
+        let mut child = command.spawn().expect("failed to spawn");
+        assert!(child.wait().expect("failed to wait").success());
+        child.id()
+    };
+    // A root whose child executes the guest program, as Hermit's does.
+    let root = run(Command::new("/bin/sh")
+        .args(["-c", "\"$0\"; exit $?"])
+        .arg(&esi));
+    // A root that executes only another program.
+    let other = run(&mut Command::new("/bin/true"));
+    // The guest program, run outside both trees.
+    let outside = run(&mut Command::new(&esi));
+    let t0 = Instant::now();
+    let mut seen = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::StreamingWithoutReady);
+    read_tree(&mut seen, t0, 0.25, &[]);
+    take_exec_records(
+        Some(&mut witness),
+        &mut seen,
+        root,
+        &name,
+        t0,
+        cpu_secs(0.25),
+    )
+    .expect("the exec witness's records were not complete");
+    let guest = witness
+        .guest(root, &name)
+        .expect("no exec of the guest in the root's tree");
+    assert!(guest != root && guest != outside, "guest pid {guest}");
+    seen.observe_stdout(false, true, cpu_secs(0.30), t0 + cpu_secs(0.30));
+    assert_eq!(seen.end_failure(1, true), None);
+    let mut unseen = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::StreamingWithoutReady);
+    read_tree(&mut unseen, t0, 0.25, &[]);
+    take_exec_records(
+        Some(&mut witness),
+        &mut unseen,
+        other,
+        &name,
+        t0,
+        cpu_secs(0.25),
+    )
+    .expect("the exec witness's records were not complete");
+    unseen.observe_stdout(false, true, cpu_secs(0.30), t0 + cpu_secs(0.30));
+    let expected = "cell 1: no guest process with the guest's argv[0] was seen";
+    assert_eq!(unseen.end_failure(1, true).as_deref(), Some(expected));
+    // The records hold both other execs, each under its own name and root.
+    assert_eq!(witness.guest(other, b"true"), Some(other));
+    assert_eq!(witness.guest(outside, &name), Some(outside));
+    // Only a streaming cell without READY takes the sight.
+    let mut verified = PhaseClock::new(t0, 0, far_deadline(t0), CellMode::Verified);
+    verified.observe_exec_record(guest, t0, cpu_secs(0.25));
+    assert!(verified.end_failure(1, true).is_some());
+}
+
+/// The kernel keeps one byte of a ring free, so a ring may have dropped a
+/// record exactly when its free space less that byte cannot hold the largest
+/// record: a dropped 32-byte record can leave 32 bytes unheld.
+#[test]
+fn a_ring_short_of_room_for_the_largest_record_may_have_dropped_one() {
+    let size = 4096;
+    let largest = WITNESS_MAX_RECORD;
+    assert!(ring_may_have_dropped(size - largest, size));
+    assert!(!ring_may_have_dropped(size - largest - 1, size));
+    assert!(!ring_may_have_dropped(size - largest - 8, size));
+    assert!(!ring_may_have_dropped(0, size));
+    assert!(ring_may_have_dropped(size - 1, size));
+    assert!(ring_may_have_dropped(size, size));
+    assert!(ring_may_have_dropped(0, 0));
+}
+
+/// A ring that may have dropped a record fails the cell by name: one data page
+/// cannot hold the records of 200 processes created on one CPU.
+#[test]
+fn the_exec_witness_fails_by_name_when_a_ring_may_have_dropped_a_record() {
+    // SAFETY: a zeroed cpu_set_t is the empty set, filled in by the kernel.
+    let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::cpu_set_t>();
+    // SAFETY: sched_getaffinity(2) on this thread, into a set of `size` bytes.
+    assert_eq!(unsafe { libc::sched_getaffinity(0, size, &mut allowed) }, 0);
+    // SAFETY: CPU_ISSET reads the set, for CPU numbers inside it.
+    let cpu = (0..libc::CPU_SETSIZE as usize)
+        .find(|&cpu| unsafe { libc::CPU_ISSET(cpu, &allowed) })
+        .expect("this thread may run on no CPU");
+    let mut witness = ExecWitness::open(1).expect("the exec witness did not start");
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "i=0; while [ $i -lt 200 ]; do /bin/true; i=$((i+1)); done",
+    ]);
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            let mut one: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(cpu, &mut one);
+            if libc::sched_setaffinity(0, size, &one) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    assert!(command.status().expect("failed to run the shell").success());
+    let why = witness
+        .drain()
+        .expect_err("a one-page ring took the records of 200 processes");
+    assert!(
+        why.contains(&format!("ring for CPU {cpu}")) && why.contains("may have dropped a record"),
+        "{why}"
+    );
+}
+
 /// The cell's phase line says how each phase ended.
 #[test]
 fn the_phase_line_says_how_each_phase_ended() {
@@ -3222,8 +3770,9 @@ fn run_cell(backend: &str, mode: FutexMode, args: &[&str], external: bool) -> Gu
 
 /// Run one cell, sending each of `external_signals`, in order and back to back,
 /// to the guest process from this host process `EXTERNAL_SIGNAL_DELAY` after it
-/// prints `READY`. A cell with no external signal runs under strict
-/// verification instead.
+/// prints `READY`; with more than one, this process then writes one byte to the
+/// guest's standard input, which the guest's `usr2` option waits for. A cell
+/// with no external signal runs under strict verification instead.
 fn run_cell_with_external_signals(
     backend: &str,
     mode: FutexMode,
@@ -3694,10 +4243,32 @@ fn run_cell_attempt(
         .process_group(0)
         .stdout(Stdio::from(stdout_writer))
         .stderr(Stdio::piped());
+    // A guest sent more than one signal (the `usr2` option) waits, before its
+    // bounded wait for their handlers, for one byte on its standard input,
+    // which this process writes once it has sent them all: so every signal is
+    // queued before that wait begins, however the host schedules the kills.
+    let mut sent_word = (external_signals.len() > 1).then(|| {
+        let (read, write) = std::io::pipe().expect("failed to create the guest's stdin pipe");
+        command.stdin(Stdio::from(read));
+        write
+    });
 
     let (cell, test_deadline, test_cpu_before) = begin_cell(&format!(
         "{backend} {mode:?} {args:?} external_signals={external_signals:?} observe={observe:?}"
     ));
+    let cell_mode = match (verify_report.is_some(), ready_line) {
+        (true, _) => CellMode::Verified,
+        (false, ReadyLine::Printed) => CellMode::Streaming,
+        (false, ReadyLine::Never) => CellMode::StreamingWithoutReady,
+    };
+    // Opened on this thread before Hermit starts, so that it records Hermit
+    // and every process Hermit creates (`ExecWitness`). Only a guest that
+    // prints no `READY` is waited for by its sight alone.
+    let mut witness = (cell_mode == CellMode::StreamingWithoutReady).then(|| {
+        ExecWitness::open(WITNESS_DATA_PAGES)
+            .unwrap_or_else(|why| panic!("cell {cell}: the exec witness did not start: {why}"))
+    });
+    let guest_name = exec_name(&program);
     // Read before Hermit starts, so every process of the cell starts after it.
     let spawn_tick = boot_ticks();
     let mut child = command
@@ -3723,11 +4294,6 @@ fn run_cell_attempt(
     });
 
     let started = Instant::now();
-    let cell_mode = match (verify_report.is_some(), ready_line) {
-        (true, _) => CellMode::Verified,
-        (false, ReadyLine::Printed) => CellMode::Streaming,
-        (false, ReadyLine::Never) => CellMode::StreamingWithoutReady,
-    };
     let discovery = ChildDiscovery::for_kernel(child.id());
     let guest_argv0 = (cell_mode != CellMode::Streaming).then_some(program.as_path());
     let mut verify_logs = verify_log_dir.map(VerifyLogs::new);
@@ -3759,6 +4325,17 @@ fn run_cell_attempt(
                     }
                 }
             }
+            if let Err(why) = take_exec_records(
+                witness.as_mut(),
+                &mut phases,
+                child.id(),
+                &guest_name,
+                last_cpu_sample,
+                cell_cpu,
+            ) && failure.is_none()
+            {
+                failure = Some(format!("cell {cell}: {why}"));
+            }
         }
         let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
         phases.observe_stdout(
@@ -3789,6 +4366,14 @@ fn run_cell_attempt(
                         ));
                         break;
                     }
+                }
+                if failure.is_none()
+                    && let Some(word) = sent_word.as_mut()
+                    && let Err(error) = std::io::Write::write_all(word, b"S")
+                {
+                    failure = Some(format!(
+                        "failed to tell the guest that its signals were sent: {error}"
+                    ));
                 }
             } else {
                 failure = Some(format!(
@@ -3899,6 +4484,25 @@ fn run_cell_attempt(
     if let Some(held) = held_run_two.take()
         && let Some(logs) = verify_logs.as_mut()
         && let Err(why) = held.release(None, &mut phases, logs)
+        && failure.is_none()
+    {
+        failure = Some(format!("cell {cell}: {why}"));
+    }
+    // Every exec of the cell's processes was recorded when it happened, so
+    // once Hermit is reaped the rings hold the sight of a guest that lived
+    // between two readings, if no earlier drain took it.
+    if let Err(why) = take_exec_records(
+        witness.as_mut(),
+        &mut phases,
+        child.id(),
+        &guest_name,
+        Instant::now(),
+        cell_cpu,
+    ) && failure.is_none()
+    {
+        failure = Some(format!("cell {cell}: {why}"));
+    }
+    if let Some(why) = witness.as_ref().and_then(ExecWitness::cpus_changed)
         && failure.is_none()
     {
         failure = Some(format!("cell {cell}: {why}"));
@@ -6046,7 +6650,8 @@ fn ptrace_parent_death_sigchld_interrupts_a_childless_poll_as_on_linux() {
 }
 
 /// Runs the guest's `poll <role>` parent-death mode `PDEATH_RUNS` times under
-/// `--strict` without `--verify`; every trial of every run must match.
+/// `--strict` without `--verify`; every trial of every run must match, with
+/// its signal handled by the time its poll returned (the guest's `at_return`).
 fn assert_parent_death_signal_matches_in_every_run(backend: &str, role: &str) {
     let args = ["poll", role];
     let expected =
@@ -6068,7 +6673,26 @@ fn assert_parent_death_signal_matches_in_every_run(backend: &str, role: &str) {
             "{backend} {args:?} run {attempt} of {PDEATH_RUNS}: expected `{expected}`\n{}",
             run.describe()
         );
+        assert_trials_handled_at_return(&format!("{backend} {args:?} run {attempt}"), &run);
     }
+}
+
+/// Each trial's signal must have reached the polling process by the time its
+/// poll returned (the guest's `at_return=1`). One that came later, in the naps
+/// after the poll, would let a poll that keeps its deadline match without the
+/// signal ever landing inside it.
+fn assert_trials_handled_at_return(label: &str, run: &GuestRun) {
+    let late: Vec<&str> = run
+        .stdout
+        .lines()
+        .filter(|line| line.starts_with("TRIAL ") && !line.contains(" at_return=1 "))
+        .collect();
+    assert!(
+        late.is_empty(),
+        "{label}: the signal reached the polling process only after its poll returned, so the \
+         poll was not tested against it: {late:?}\n{}",
+        run.describe()
+    );
 }
 
 /// The same cell with SIGUSR1 as the parent-death signal (the guest's
@@ -6125,6 +6749,7 @@ fn ptrace_child_exit_usr1_keeps_a_poll_to_its_deadline() {
         "{backend} {args:?}: expected `{expected}`\n{}",
         run.describe()
     );
+    assert_trials_handled_at_return(&format!("{backend} {args:?}"), &run);
     assert_verified(backend, FutexMode::Precise, &args, &run);
 }
 
@@ -6155,6 +6780,7 @@ fn ptrace_a_stop_signal_send_keeps_a_sighup_poll_to_its_deadline() {
         "{backend} {args:?}: expected `{expected}`\n{}",
         run.describe()
     );
+    assert_trials_handled_at_return(&format!("{backend} {args:?}"), &run);
     assert_verified(backend, FutexMode::Precise, &args, &run);
 }
 
@@ -6177,9 +6803,11 @@ fn ptrace_a_stop_signal_send_keeps_a_sighup_poll_to_its_deadline() {
 /// chose, 51 to 54 ms in by the guest's clock
 /// (https://github.com/rrnewton/hermit/issues/3146).
 ///
-/// Unverified for the reason given for the parent-death cells: killing a
-/// parked process from another guest is itself host-timed in Hermit, so the
-/// killer's side of two runs' INFO logs differs whatever the child does.
+/// Unverified. Killing the parked leader from another guest is not itself
+/// host-timed: Detcore commits the kill at the killer's turn, and host timing
+/// decides only how long the fence that waits for the leader's physical exit
+/// lasts (detcore/src/scheduler/sigkill_retirement.rs). Whether a strict pair
+/// of this cell matches is not established.
 #[test]
 fn ptrace_terminal_hangup_after_open_keeps_a_poll_to_its_deadline() {
     assert_parent_death_signal_matches_in_every_run("ptrace", "hupopen");
@@ -6197,8 +6825,8 @@ fn ptrace_terminal_hangup_after_tiocsctty_keeps_a_poll_to_its_deadline() {
 /// then this suffix.
 const INHERITED_KEPT_SUFFIX: &str = " handled=1 ok=1";
 
-/// What this process does to the guest of an inherited-terminal cell
-/// `EXTERNAL_SIGNAL_DELAY` after the guest's READY line, from outside the
+/// What this process does to the guest of an inherited-terminal cell once it
+/// sees the guest waiting in its poll (`guest_poll_state`), from outside the
 /// container.
 #[derive(Clone, Copy, Debug)]
 enum TerminalEvent {
@@ -6267,15 +6895,98 @@ impl InheritedTerminalRun {
     }
 }
 
+/// Where a guest of an inherited-terminal cell is, by its current system call
+/// (`/proc/<pid>/syscall`), for the rendezvous that puts the cell's event
+/// inside the guest's poll.
+#[derive(Debug, PartialEq, Eq)]
+enum PollState {
+    /// In its `poll(NULL, 0, INHERITED_POLL_MS)`: a poll of no descriptors,
+    /// the only one these guest modes make. Hermit waits it out with
+    /// nonblocking polls of the same call, so the call's number and its two
+    /// descriptor arguments are the guest's own while it waits.
+    InPoll,
+    /// Running, or stopped outside a system call: no answer yet.
+    Undecided,
+    /// In another system call, or gone: past its poll, or not yet in it.
+    Elsewhere(String),
+}
+
+/// How far an inherited-terminal cell's event has come.
+#[derive(Debug, PartialEq, Eq)]
+enum TerminalSend {
+    /// Waiting for the guest's exec record (`ExecWitness`), which names its
+    /// process.
+    AwaitingGuest,
+    /// Waiting to see guest `pid` in its poll.
+    AwaitingPoll(libc::pid_t),
+    /// Caused while guest `pid` was seen in its poll; waiting to see it there
+    /// still.
+    Sent(libc::pid_t),
+    /// The guest was seen in its poll after the event: the event came while
+    /// the poll waited.
+    Confirmed,
+}
+
+/// The system calls glibc's `poll` issues: poll on x86-64, ppoll elsewhere.
+#[cfg(target_arch = "x86_64")]
+const GUEST_POLL_CALLS: &[libc::c_long] = &[libc::SYS_poll, libc::SYS_ppoll];
+#[cfg(not(target_arch = "x86_64"))]
+const GUEST_POLL_CALLS: &[libc::c_long] = &[libc::SYS_ppoll];
+
+/// Where guest `pid` is (`PollState`). The kernel's line is the call's number
+/// and arguments in hex, `-1` and two addresses outside a call, or `running`.
+fn guest_poll_state(pid: libc::pid_t) -> PollState {
+    let line = match fs::read_to_string(format!("/proc/{pid}/syscall")) {
+        Ok(line) => line,
+        Err(error) => return PollState::Elsewhere(format!("gone ({error})")),
+    };
+    let mut fields = line.split_whitespace();
+    let number = match fields.next() {
+        None | Some("running") | Some("-1") => return PollState::Undecided,
+        Some(number) => number,
+    };
+    let hex = |field: Option<&str>| {
+        field
+            .and_then(|field| field.strip_prefix("0x"))
+            .and_then(|field| u64::from_str_radix(field, 16).ok())
+    };
+    let (descriptors, count) = (hex(fields.next()), hex(fields.next()));
+    match number.parse::<libc::c_long>() {
+        Ok(call)
+            if GUEST_POLL_CALLS.contains(&call) && descriptors == Some(0) && count == Some(0) =>
+        {
+            PollState::InPoll
+        }
+        _ => PollState::Elsewhere(format!("in system call {}", line.trim())),
+    }
+}
+
+/// Where guest `pid` is, read now and again until it answers (`InPoll` or
+/// `Elsewhere`); `Undecided` only if `deadline`, the cell's watchdog, passes
+/// first. While the guest waits in its poll it is only briefly running or
+/// stopped outside the call, so an answer comes at once.
+fn guest_poll_answer(pid: libc::pid_t, deadline: Instant) -> PollState {
+    loop {
+        let state = guest_poll_state(pid);
+        if state != PollState::Undecided || Instant::now() >= deadline {
+            return state;
+        }
+    }
+}
+
 /// Run the guest's mode for `event` under Hermit, started by a shell that
 /// leads a new session whose controlling terminal is a pseudoterminal's slave,
 /// so that Hermit and the guest inherit that terminal and none of the three
-/// standard descriptors is a terminal. `EXTERNAL_SIGNAL_DELAY` after the
-/// guest's READY line this process causes `event`, from outside the
-/// container: it sends the guest SIGHUP, or it checks that the guest's
-/// process group is the terminal's foreground group and sets a new window
-/// size on the master. This process keeps the master open until the run ends,
-/// so the terminal never hangs up.
+/// standard descriptors is a terminal. After the guest's READY line, once this
+/// process sees the guest waiting in its poll (`guest_poll_state`), it causes
+/// `event`, from outside the container: it sends the guest SIGHUP, or it
+/// checks that the guest's process group is the terminal's foreground group
+/// and sets a new window size on the master. Then it must see the guest still
+/// in that poll: that is the proof that the event came while the poll waited.
+/// An event that might have come after the poll returned fails the cell by
+/// name, since a late event would let the poll keep its deadline untested.
+/// This process keeps the master open until the run ends, so the terminal
+/// never hangs up.
 fn run_inherited_terminal_cell(namespace: bool, event: TerminalEvent) -> InheritedTerminalRun {
     // A typed PMU skid-overshoot refusal, and nothing else, runs the cell
     // again with a new terminal and trial directory.
@@ -6378,6 +7089,12 @@ fn run_inherited_terminal_cell_attempt(
     }
 
     let (cell, test_deadline, test_cpu_before) = begin_cell(&describe);
+    // Opened on this thread before the leader starts, so the guest's own exec
+    // record names its pid as soon as it runs, before its READY line, with no
+    // scan of the host's processes (`ExecWitness`).
+    let mut witness = ExecWitness::open(WITNESS_DATA_PAGES)
+        .unwrap_or_else(|why| panic!("cell {cell}: the exec witness did not start: {why}"));
+    let guest_name = exec_name(&program);
     let mut leader = command
         .spawn()
         .unwrap_or_else(|error| panic!("failed to spawn the session leader: {error}"));
@@ -6413,7 +7130,7 @@ fn run_inherited_terminal_cell_attempt(
         .checked_sub(Duration::from_millis(100))
         .unwrap_or_else(Instant::now);
     let mut result_at: Option<Instant> = None;
-    let mut signalled = false;
+    let mut send = TerminalSend::AwaitingGuest;
     let mut lines = Vec::new();
     let mut truncated = false;
     let mut stderr_eof = false;
@@ -6445,6 +7162,33 @@ fn run_inherited_terminal_cell_attempt(
         if result_at.is_none() && stdout.lines().any(|line| line.starts_with("RESULT ")) {
             result_at = Some(now);
         }
+        // Until the event is caused, the leader's tree must hold exactly one
+        // exec of the guest program: the process the event goes to.
+        if failure.is_none()
+            && matches!(
+                send,
+                TerminalSend::AwaitingGuest | TerminalSend::AwaitingPoll(_)
+            )
+        {
+            match witness.drain() {
+                Ok(()) => match witness.guests(leader_pid as u32, &guest_name)[..] {
+                    [] => {}
+                    [pid] => {
+                        if send == TerminalSend::AwaitingGuest {
+                            send = TerminalSend::AwaitingPoll(pid as libc::pid_t);
+                        }
+                    }
+                    ref many => {
+                        failure = Some(format!(
+                            "cell {cell}: expected exactly one exec of the guest program {} in \
+                             the session leader's tree, found processes {many:?}",
+                            program.display()
+                        ));
+                    }
+                },
+                Err(why) => failure = Some(format!("cell {cell}: {why}")),
+            }
+        }
         if failure.is_none()
             && ready_at.is_none()
             && status.is_none()
@@ -6461,24 +7205,39 @@ fn run_inherited_terminal_cell_attempt(
         if let Some(ready) = ready_at {
             // A failure already found in this pass, such as an unreadable
             // tree, is kept: the send below sets `failure` to its own result.
-            if failure.is_none()
-                && !signalled
-                && status.is_none()
-                && ready.elapsed() >= EXTERNAL_SIGNAL_DELAY
-            {
-                let pids = pids_with_argv0(&program);
-                if let [pid] = pids[..] {
-                    failure = match event {
-                        TerminalEvent::Hangup => send_terminal_hangup(pid),
-                        TerminalEvent::Resize => resize_foreground_terminal(&master, pid),
-                    };
-                } else {
-                    failure = Some(format!(
-                        "expected exactly one guest process with argv[0] {}, found {pids:?}",
-                        program.display()
-                    ));
+            if failure.is_none() && status.is_none() {
+                match send {
+                    // The guest's exec record has not been drained yet.
+                    TerminalSend::AwaitingGuest => {}
+                    TerminalSend::AwaitingPoll(pid) => {
+                        if guest_poll_state(pid) == PollState::InPoll {
+                            failure = match event {
+                                TerminalEvent::Hangup => send_terminal_hangup(pid),
+                                TerminalEvent::Resize => resize_foreground_terminal(&master, pid),
+                            };
+                            send = TerminalSend::Sent(pid);
+                        }
+                    }
+                    TerminalSend::Sent(_) | TerminalSend::Confirmed => {}
                 }
-                signalled = true;
+                // The guest's place, read at once once the event's kill or
+                // ioctl has returned, and again until it answers: a guest seen
+                // still in its poll now was in it when the event came.
+                if failure.is_none()
+                    && let TerminalSend::Sent(pid) = send
+                {
+                    match guest_poll_answer(pid, cell_deadline) {
+                        PollState::InPoll => send = TerminalSend::Confirmed,
+                        PollState::Undecided => {}
+                        PollState::Elsewhere(seen) => {
+                            failure = Some(format!(
+                                "cell {cell}: {event:?} caused while guest {pid} was in its \
+                                 poll, but the guest was next seen {seen}, not still in the \
+                                 poll: the event may have come after the poll returned"
+                            ));
+                        }
+                    }
+                }
             }
             let (result_deadline, result_limit) =
                 phase_deadline(ready, RESULT_BOUND, test_deadline);
@@ -6533,6 +7292,14 @@ fn run_inherited_terminal_cell_attempt(
         }
     }
 
+    // A run whose event was never caused, or never seen to come inside the
+    // guest's poll, did not test the poll keeping its deadline.
+    if failure.is_none() && send != TerminalSend::Confirmed {
+        failure = Some(format!(
+            "cell {cell}: {event:?} was not seen to come while the guest waited in its \
+             poll ({send:?} when the run ended)"
+        ));
+    }
     // Where a failed cell's processes were waiting, recorded before the kill
     // (https://github.com/rrnewton/hermit/issues/4820). A leader that had
     // already exited took its process tree with it.
@@ -6661,8 +7428,10 @@ fn resize_foreground_terminal(master: &fs::File, pid: libc::pid_t) -> Option<Str
 /// Hermit, which the guest inherits the session and the terminal from; the
 /// guest neither opens the terminal nor issues TIOCSCTTY, and none of its
 /// standard descriptors is a terminal. The guest catches SIGHUP and polls no
-/// descriptors for 10 s; 500 ms after its READY line this process sends it
-/// SIGHUP. Natively the poll returns EINTR then. Under Hermit that instant is
+/// descriptors for 10 s; once this process sees it waiting in that poll, it
+/// sends it SIGHUP, and it must then see the guest still in the poll, so the
+/// signal came while the poll waited (`guest_poll_state`). Natively the poll
+/// returns EINTR then. Under Hermit that instant is
 /// set by the host, and no traced call gives Detcore a turn in which to record
 /// it, so Hermit records SIGHUP and SIGCONT as host-timed for the whole
 /// container before the guest's first instruction whenever the launch may pass
@@ -6704,10 +7473,10 @@ fn ptrace_an_inherited_terminal_keeps_a_poll_to_its_deadline_through_sighup_in_a
 /// A resize of an inherited controlling terminal while the guest polls (the
 /// guest's `poll winchinherit` mode), with the terminal set up as in the
 /// SIGHUP cells above. The guest catches SIGWINCH and polls no descriptors for
-/// 10 s; 500 ms after its READY line this process checks that the guest's
-/// process group is the terminal's foreground process group and sets a new
-/// window size on the terminal's master, and Linux sends SIGWINCH to that
-/// group. Natively the poll returns EINTR then. Under Hermit that instant is
+/// 10 s; once this process sees it waiting in that poll, it checks that the
+/// guest's process group is the terminal's foreground process group and sets
+/// a new window size on the terminal's master, and Linux sends SIGWINCH to
+/// that group; it must then see the guest still in the poll. Natively the poll returns EINTR then. Under Hermit that instant is
 /// set by the host, so Hermit records SIGWINCH as host-timed for the whole
 /// container before the guest's first instruction whenever the launch may
 /// pass the guest a terminal, with every other signal a terminal sends, and no
