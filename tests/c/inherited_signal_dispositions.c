@@ -18,6 +18,9 @@
  *           child that exits with 3 and waits for it. An ignored SIGCHLD reaps
  *           the child automatically, so the wait fails with ECHILD; otherwise
  *           it returns the child and its status.
+ *   pipe    the disposition of SIGPIPE and its bit in SigIgn; then, only if
+ *           SIGPIPE is ignored, it writes into a pipe with no reader and prints
+ *           the error, EPIPE, where the default action would have killed it.
  * It prints facts about that one signal only, so a runner's other ignores do
  * not change the transcript. */
 
@@ -66,7 +69,7 @@ static const char* disposition(int signal) {
 
 int main(int argc, char** argv) {
   if (argc != 2) {
-    fprintf(stderr, "usage: %s usr1|stkflt|chld\n", argv[0]);
+    fprintf(stderr, "usage: %s usr1|stkflt|chld|pipe\n", argv[0]);
     return 2;
   }
   int signal;
@@ -80,6 +83,9 @@ int main(int argc, char** argv) {
   } else if (strcmp(argv[1], "chld") == 0) {
     signal = SIGCHLD;
     name = "SIGCHLD";
+  } else if (strcmp(argv[1], "pipe") == 0) {
+    signal = SIGPIPE;
+    name = "SIGPIPE";
   } else {
     fprintf(stderr, "unknown signal %s\n", argv[1]);
     return 2;
@@ -109,6 +115,20 @@ int main(int argc, char** argv) {
       printf("waitpid: -1 %s\n", errno == ECHILD ? "ECHILD" : strerror(errno));
     } else {
       printf("waitpid: the child, exit status %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    }
+  }
+  if (signal == SIGPIPE && strcmp(disposition(SIGPIPE), "SIG_IGN") == 0) {
+    int ends[2];
+    if (pipe(ends) != 0) {
+      printf("pipe: -1 %s\n", strerror(errno));
+      return 1;
+    }
+    close(ends[0]);
+    ssize_t written = write(ends[1], "x", 1);
+    if (written < 0) {
+      printf("write: -1 %s\n", errno == EPIPE ? "EPIPE" : strerror(errno));
+    } else {
+      printf("write: %zd\n", written);
     }
   }
   return 0;

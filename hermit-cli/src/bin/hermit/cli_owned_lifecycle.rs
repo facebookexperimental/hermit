@@ -483,6 +483,7 @@ fn containment_control(mode: &str, deadline: Instant, end: u64) -> i32 {
         .unwrap();
     let parent = unsafe { libc::getpid() };
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    reverie::process::launcher_signals::with_launcher_dispositions(&mut command);
     command
         .env("HERMIT_INTERNAL_CLI_LIFECYCLE", "1")
         .args(["__hermit-cli-lifecycle", selected, &end.to_string()])

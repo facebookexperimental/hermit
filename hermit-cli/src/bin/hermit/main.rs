@@ -19,6 +19,10 @@
 #[used]
 #[unsafe(link_section = ".preinit_array")]
 static CAPTURE_STARTUP_STDIN: unsafe extern "C" fn() = hermit::app::capture_startup_stdin;
+// Before every constructor: the signal dispositions Hermit's launcher left,
+// which guests and the programs Hermit starts get back. Hermit refuses to run
+// without this record (`executable_entry`).
+hermit::process::register_before_constructors!();
 
 fn main() {
     if let Some(status) = hermit::app::executable_entry() {

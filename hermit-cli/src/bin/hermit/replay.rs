@@ -354,14 +354,16 @@ impl ReplayOpts {
                 )
             },
         );
-        let error = std::process::Command::new(&exe)
-            .args(&self.global_argv)
-            .arg("run")
-            .args(self.pinned_cpu_placement.to_args())
-            .arg("--from")
-            .arg(path)
-            .env("HERMIT_DATA_DIR", data_dir)
-            .exec();
+        let error = reverie::process::launcher_signals::with_launcher_dispositions(
+            &mut std::process::Command::new(&exe),
+        )
+        .args(&self.global_argv)
+        .arg("run")
+        .args(self.pinned_cpu_placement.to_args())
+        .arg("--from")
+        .arg(path)
+        .env("HERMIT_DATA_DIR", data_dir)
+        .exec();
         Error::from(error).context(format!("Failed to execute {}", exe.display()))
     }
 
@@ -399,6 +401,7 @@ impl ReplayOpts {
         address: &str,
     ) -> std::process::Command {
         let mut command = std::process::Command::new(adapter);
+        reverie::process::launcher_signals::with_launcher_dispositions(&mut command);
         command
             .arg("--listen")
             .arg(address)

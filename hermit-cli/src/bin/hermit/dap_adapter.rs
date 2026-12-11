@@ -474,6 +474,7 @@ impl ListeningAdapter {
     pub fn spawn(adapter: &Path, listener: TcpListener, gdb: Option<&Path>) -> Result<Self, Error> {
         let listener_fd = listener.as_raw_fd();
         let mut command = Command::new(adapter);
+        reverie::process::launcher_signals::with_launcher_dispositions(&mut command);
         command
             .arg("--listen-fd")
             .arg(LISTEN_FD.to_string())

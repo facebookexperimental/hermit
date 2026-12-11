@@ -84,6 +84,7 @@ impl ClientCommand {
 
     fn command(&self) -> Command {
         let mut command = Command::new(OsString::from_vec(self.program.clone()));
+        reverie::process::launcher_signals::with_launcher_dispositions(&mut command);
         command.args(self.args.iter().cloned().map(OsString::from_vec));
         for (key, value) in &self.env {
             let key = OsString::from_vec(key.clone());
@@ -403,6 +404,7 @@ pub(super) fn helper_command(control: RawFd, parent: RawFd) -> Command {
     // Resolving current_exe() to a pathname would reopen whichever image now
     // owns that name. This project and its pidfd contract are Linux-specific.
     let mut command = Command::new("/proc/self/exe");
+    reverie::process::launcher_signals::with_launcher_dispositions(&mut command);
     #[cfg(not(test))]
     command
         .arg(ENTRY)
