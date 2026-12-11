@@ -1118,6 +1118,215 @@ mod tests {
         }
     }
 
+    /// A slice-boundary schedule that cannot be decoded is refused at
+    /// preparation as the policy refusal, never as an unreadable file (the
+    /// loader's panic class), on both replay inputs, when its header states a
+    /// version this build does not read, or version 2, whatever else fails,
+    /// keyed or positional. A version-1 schedule that fails keeps the loader's
+    /// class, keyed or positional. Every case also runs with the identity
+    /// envelope's body, or its recording, in positional form. The control, a
+    /// valid version 1, prepares on the strict `--replay-schedule-from` in
+    /// every shape; `--replay-preemptions-from` takes no slice-boundary
+    /// recording, so it refuses that one by its own rule, never by a header.
+    #[test]
+    fn an_undecodable_schedule_is_refused_by_its_header_at_preparation() {
+        use detcore_model::schedule::SchedEvent;
+        use detcore_model::schedule::boundary::AnchorMark;
+        use detcore_model::schedule::boundary::Record;
+        use detcore_model::schedule::boundary::Schedule;
+
+        use crate::preemptions::boundary_recording::BoundaryRecording;
+        use crate::types::DetTid;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tid = DetTid::from_raw(1);
+        let records = vec![
+            Record::Event(SchedEvent::branches(tid, 1)),
+            Record::Event(SchedEvent::branches(tid, 2)),
+        ];
+        let written = dir.path().join("v1.json");
+        Recording::Boundaries(
+            BoundaryRecording::new(
+                PreemptionRecord::from_sched_events_with_identity(Vec::new(), Some(V1)),
+                Schedule::new(records.clone()).unwrap(),
+            )
+            .unwrap(),
+        )
+        .write(&written)
+        .unwrap();
+        let v1: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&written).unwrap()).unwrap();
+        let envelope = "/rcb_history/recording/slice_boundary_recording";
+        let schedule = format!("{envelope}/schedule");
+        let anchored = serde_json::to_value(
+            Schedule::with_anchors(
+                records,
+                vec![AnchorMark {
+                    index: 1,
+                    granted: Some(1),
+                    committed_time: None,
+                }],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut v3 = v1.clone();
+        v3.pointer_mut(&schedule).unwrap()["version"] = 3.into();
+        let mut no_table = v1.clone();
+        no_table.pointer_mut(&schedule).unwrap()["version"] = 2.into();
+        let mut bad_preemptions = v1.clone();
+        *bad_preemptions.pointer_mut(&schedule).unwrap() = anchored;
+        bad_preemptions.pointer_mut(envelope).unwrap()["preemptions"] = 17.into();
+        let mut broken_v1 = v1.clone();
+        broken_v1.pointer_mut(&schedule).unwrap()["record_count"] = 99.into();
+        // The schedule in the positional encoding its reader also takes: the
+        // five version-1 fields in order.
+        let keyed = v1.pointer(&schedule).unwrap().clone();
+        let positional = |edit: (usize, serde_json::Value)| {
+            let mut elements: Vec<serde_json::Value> = [
+                "protocol",
+                "version",
+                "record_count",
+                "boundary_count",
+                "records",
+            ]
+            .iter()
+            .map(|field| keyed[*field].clone())
+            .collect();
+            elements[edit.0] = edit.1;
+            let mut value = v1.clone();
+            *value.pointer_mut(&schedule).unwrap() = serde_json::Value::Array(elements);
+            value
+        };
+        let mut misclassified = Vec::new();
+        /// What preparation must make of a case.
+        #[derive(Clone, Copy)]
+        enum Want {
+            /// The policy refusal, naming this, on both replay inputs.
+            Refused(&'static str),
+            /// The loader's class, an unreadable file, on both replay inputs.
+            Unreadable,
+            /// A valid recording, the control: prepared on the strict
+            /// `--replay-schedule-from`. `--replay-preemptions-from` takes no
+            /// slice-boundary recording, so it refuses this one by that rule
+            /// (`Recording::require_strict_mode`), never by its header.
+            Valid,
+        }
+        let cases = [
+            (
+                "positional version 3",
+                positional((1, 3.into())),
+                Want::Refused("UnsupportedProtocol"),
+            ),
+            (
+                "positional, another protocol",
+                positional((0, "someone-else".into())),
+                Want::Refused("UnsupportedProtocol"),
+            ),
+            (
+                "positional version 2 with no table",
+                positional((1, 2.into())),
+                Want::Refused("version-2 stream"),
+            ),
+            (
+                "positional version 1, broken",
+                positional((2, 99.into())),
+                Want::Unreadable,
+            ),
+            ("version 3", v3, Want::Refused("UnsupportedProtocol")),
+            (
+                "version 2 with no table",
+                no_table,
+                Want::Refused("version-2 stream"),
+            ),
+            (
+                "version 2 with bad preemptions",
+                bad_preemptions,
+                Want::Refused("version-2 stream"),
+            ),
+            ("version 1, broken", broken_v1, Want::Unreadable),
+            ("version 1", v1.clone(), Want::Valid),
+        ];
+        // Each case also with the identity envelope's body, or its recording,
+        // in the positional form the reader also takes: [format, identity,
+        // recording] and [slice_boundary_recording].
+        let reshape = |shape: &str, value: &serde_json::Value| {
+            let mut value = value.clone();
+            match shape {
+                "a positional identity body" => {
+                    let body = value["rcb_history"].take();
+                    value["rcb_history"] = serde_json::Value::Array(vec![
+                        body["format"].clone(),
+                        body["identity"].clone(),
+                        body["recording"].clone(),
+                    ]);
+                }
+                "a positional identity recording" => {
+                    let recording = value["rcb_history"]["recording"].take();
+                    value["rcb_history"]["recording"] = serde_json::Value::Array(vec![
+                        recording["slice_boundary_recording"].clone(),
+                    ]);
+                }
+                _ => {}
+            }
+            value
+        };
+        let shaped = [
+            "keyed",
+            "a positional identity body",
+            "a positional identity recording",
+        ]
+        .into_iter()
+        .flat_map(|shape| {
+            cases.iter().map(move |(name, value, named)| {
+                (format!("{name}, {shape}"), reshape(shape, value), *named)
+            })
+        });
+        for (name, value, named) in shaped {
+            let path = dir.path().join("case.json");
+            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            for (route, strict) in [
+                ("--replay-schedule-from", true),
+                ("--replay-preemptions-from", false),
+            ] {
+                let state = PmuState::new();
+                let mut cfg = prepared(&amd());
+                if strict {
+                    // A strict slice-boundary replay.
+                    cfg.sequentialize_threads = true;
+                    cfg.strict_schedule_boundaries = true;
+                    cfg.replay_schedule_from = Some(path.clone());
+                } else {
+                    cfg.replay_preemptions_from = Some(path.clone());
+                }
+                let result = prepare_run_with(&cfg, &on(&amd(), &state));
+                let classified = match (named, &result) {
+                    (Want::Refused(named), Err(PrepareError::Refused(reason))) => {
+                        reason.contains(named)
+                    }
+                    (Want::Unreadable, Err(PrepareError::Unreadable(_))) => true,
+                    (Want::Valid, Ok(_)) => strict,
+                    (Want::Valid, Err(PrepareError::Refused(reason))) => {
+                        !strict
+                            && reason.contains("requires --strict-schedule-boundaries")
+                            && !reason.contains("version-2 stream")
+                            && !reason.contains("UnsupportedProtocol")
+                    }
+                    _ => false,
+                };
+                if !classified {
+                    misclassified.push(format!("{name}, {route}: {:?}", result.err()));
+                }
+            }
+        }
+        assert!(
+            misclassified.is_empty(),
+            "{} cases and routes misclassified:\n{}",
+            misclassified.len(),
+            misclassified.join("\n")
+        );
+    }
+
     /// A legacy schedule's `--stacktrace-event` indices are resolved before
     /// the pin too. On current main an index at or past the end names the
     /// events the run makes after the schedule runs out, so it resolves

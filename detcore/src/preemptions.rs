@@ -656,9 +656,15 @@ pub(crate) fn reads_format(format: Option<u32>) -> bool {
     format.is_none_or(|format| (TIME_SKIPS_FORMAT..=PREEMPTION_RECORD_FORMAT_MAX).contains(&format))
 }
 
-/// A record whose format, or jumps of global time, this Hermit refuses to
-/// replay (`PreemptionRecord::validate_format`): a policy refusal, not a
-/// malformed file.
+/// A record this Hermit refuses to replay by its format: a record format, or
+/// jumps of global time, that it does not read
+/// (`PreemptionRecord::validate_format`); or a slice-boundary stream of another
+/// protocol, of a version it does not read, or of version 2 (a stop-anchor
+/// table), whether or not that stream decodes. A policy refusal, named by its
+/// reason. That classification covers syntactically complete JSON only: a
+/// file that is not JSON, a record truncated anywhere (even after a complete
+/// stream header) or followed by trailing data, a version-1 stream that fails
+/// its checks, and a read that fails with an I/O error keep their own errors.
 #[derive(Debug)]
 pub struct RecordFormatRefusal(pub String);
 

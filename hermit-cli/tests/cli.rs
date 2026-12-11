@@ -45190,6 +45190,385 @@ stderr:
     );
 }
 
+/// A replayed recording that cannot be decoded, and whose slice-boundary stream
+/// header states a version this Hermit does not read or version 2, is refused by
+/// `hermit run` as the policy refusal (exit 122), named, before argument
+/// validation reads its settings and before any guest starts. That holds on both
+/// replay options, plain and identity-wrapped, wherever the record fails: its
+/// schedule, keyed or positional, its preemptions, an unknown envelope key, or a
+/// duplicated outer key that fails the first parsing pass. A version-1 recording
+/// that fails keeps its settings error. `--namespace-only` skips the check by
+/// format but does not ignore the inputs: its argument validation reads each
+/// record's settings, so every one of these records fails there, on both replay
+/// options, with that reader's parse error (exit 125), never a refusal by
+/// format, and no guest starts. The control, a valid version 1 that the guest
+/// records on the strict route, replays there to the guest's exit in each form
+/// that states its identity. The other two routes, and plain on every route,
+/// refuse it by their own rules, never by its header.
+#[test]
+fn undecodable_stream_records_are_policy_refusals_before_validation() {
+    let directory = tempfile::tempdir().unwrap();
+    let marker = directory.path().join("guest-started");
+    let mount = format!(
+        "--mount=type=bind,source={},target={}",
+        directory.path().display(),
+        directory.path().display()
+    );
+    let plain = serde_json::json!({
+        "slice_boundary_recording": {
+            "preemptions": {
+                "per_thread": {}, "global": [],
+                "guest_ids": detcore_model::pid::GuestIds::Namespace
+            },
+            "schedule": {
+                "protocol": "hermit-slice-boundaries", "version": 1,
+                "record_count": 0, "boundary_count": 0, "records": []
+            }
+        }
+    });
+    let wrapped = serde_json::json!({
+        "rcb_history": {
+            "format": 2, "identity": "rcb:cond-retired:user:v1", "recording": plain.clone()
+        }
+    });
+    let run = |option: &str, schedule: &std::path::Path, namespace_only: bool| {
+        // --namespace-only arms no timer, so it is given no timer option.
+        let mut args = vec!["run"];
+        args.push(if namespace_only {
+            "--namespace-only"
+        } else {
+            "--max-timeslice=disabled"
+        });
+        args.push(&mount);
+        args.extend([
+            option,
+            schedule.to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf started > \"$1\"",
+            "format-marker",
+            marker.to_str().unwrap(),
+        ]);
+        (format!("{args:?}"), hermit(&args))
+    };
+    // The identity envelope's body, and its recording, in the positional
+    // forms the reader also takes: [format, identity, recording] and
+    // [slice_boundary_recording].
+    let positional_body = serde_json::json!({
+        "rcb_history": [2, "rcb:cond-retired:user:v1", plain.clone()]
+    });
+    let positional_recording = serde_json::json!({
+        "rcb_history": {
+            "format": 2, "identity": "rcb:cond-retired:user:v1",
+            "recording": [plain["slice_boundary_recording"].clone()]
+        }
+    });
+    let mut unrefused = Vec::new();
+    let mut unsettled = Vec::new();
+    for (form, base, envelope) in [
+        ("plain", plain, "/slice_boundary_recording"),
+        (
+            "wrapped",
+            wrapped,
+            "/rcb_history/recording/slice_boundary_recording",
+        ),
+        (
+            "positional-body",
+            positional_body,
+            "/rcb_history/2/slice_boundary_recording",
+        ),
+        (
+            "positional-recording",
+            positional_recording,
+            "/rcb_history/recording/0",
+        ),
+    ] {
+        let schedule_at = format!("{envelope}/schedule");
+        let edited = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = base.clone();
+            edit(&mut value);
+            serde_json::to_vec(&value).unwrap()
+        };
+        let set_version = |value: &mut serde_json::Value, version: u32, table: bool| {
+            let schedule = value.pointer_mut(&schedule_at).unwrap();
+            schedule["version"] = version.into();
+            if table {
+                schedule["anchors"] = serde_json::json!([]);
+            }
+        };
+        let cases = [
+            (
+                "version 3",
+                edited(&|value| set_version(value, 3, false)),
+                "UnsupportedProtocol",
+            ),
+            (
+                "version 2 with no table",
+                edited(&|value| set_version(value, 2, false)),
+                "version-2 stream",
+            ),
+            (
+                "version 2 with bad preemptions",
+                edited(&|value| {
+                    set_version(value, 2, true);
+                    value.pointer_mut(envelope).unwrap()["preemptions"] = 17.into();
+                }),
+                "version-2 stream",
+            ),
+            (
+                "version 2 with an unknown envelope key",
+                edited(&|value| {
+                    set_version(value, 2, true);
+                    value.pointer_mut(envelope).unwrap()["extra"] = 1.into();
+                }),
+                "version-2 stream",
+            ),
+            (
+                "version 2 with a duplicated outer key",
+                {
+                    let text =
+                        String::from_utf8(edited(&|value| set_version(value, 2, true))).unwrap();
+                    format!(
+                        "{{\"incomplete_preemption_record\":null,\
+                         \"incomplete_preemption_record\":null,{}",
+                        &text[1..]
+                    )
+                    .into_bytes()
+                },
+                "version-2 stream",
+            ),
+            // The positional encoding the schedule's reader also takes.
+            (
+                "positional version 3",
+                edited(&|value| {
+                    *value.pointer_mut(&schedule_at).unwrap() =
+                        serde_json::json!(["hermit-slice-boundaries", 3, 0, 0, []]);
+                }),
+                "UnsupportedProtocol",
+            ),
+            (
+                "positional version 2 with no table",
+                edited(&|value| {
+                    *value.pointer_mut(&schedule_at).unwrap() =
+                        serde_json::json!(["hermit-slice-boundaries", 2, 0, 0, []]);
+                }),
+                "version-2 stream",
+            ),
+        ];
+        for (case, bytes, named) in &cases {
+            let schedule = directory.path().join(format!("{form}-case.json"));
+            fs::write(&schedule, bytes).unwrap();
+            for option in ["--replay-schedule-from", "--replay-preemptions-from"] {
+                let (args, output) = run(option, &schedule, false);
+                let diagnostic = stderr(&output);
+                let guest_ran = marker.exists();
+                if guest_ran {
+                    fs::remove_file(&marker).unwrap();
+                }
+                let refused = output.status.code() == Some(HERMIT_POLICY_REFUSAL_EXIT)
+                    && diagnostic.contains(named)
+                    && diagnostic.contains("HERMIT_POLICY_REFUSAL class=policy-refusal")
+                    && !diagnostic.contains("HERMIT_INTERNAL_FAILURE")
+                    && stdout(&output).is_empty()
+                    && !guest_ran;
+                if !refused {
+                    unrefused.push(format!(
+                        "{form}, {case}: {args}: {}, guest ran: {guest_ran}: {diagnostic}",
+                        output.status
+                    ));
+                }
+                assert_eq!(&fs::read(&schedule).unwrap(), bytes, "{form}, {case}");
+            }
+        }
+        // --namespace-only skips the check by format, but its argument
+        // validation still reads each replayed record's settings: every one of
+        // these records fails there, on either replay option, with that
+        // reader's parse error (exit 125), never a refusal by format, and no
+        // guest starts.
+        let schedule = directory.path().join(format!("{form}-namespace-only.json"));
+        for (case, bytes, _) in &cases {
+            fs::write(&schedule, bytes).unwrap();
+            for option in ["--replay-schedule-from", "--replay-preemptions-from"] {
+                let (args, output) = run(option, &schedule, true);
+                let diagnostic = stderr(&output);
+                let guest_ran = marker.exists();
+                if guest_ran {
+                    fs::remove_file(&marker).unwrap();
+                }
+                let settings_error = output.status.code() == Some(HERMIT_INTERNAL_FAILURE_EXIT)
+                    && diagnostic.contains("cannot parse preemption record")
+                    && !diagnostic.contains("HERMIT_POLICY_REFUSAL")
+                    && !diagnostic.contains("version-2 stream")
+                    && stdout(&output).is_empty()
+                    && !guest_ran;
+                if !settings_error {
+                    unsettled.push(format!(
+                        "{form}, {case}: {args}: {}, guest ran: {guest_ran}: {diagnostic}",
+                        output.status
+                    ));
+                }
+                assert_eq!(&fs::read(&schedule).unwrap(), bytes, "{form}, {case}");
+            }
+        }
+        // A version-1 recording that fails keeps its settings error.
+        let broken = edited(&|value| {
+            value.pointer_mut(&schedule_at).unwrap()["record_count"] = 99.into();
+        });
+        let schedule = directory.path().join(format!("{form}-v1-broken.json"));
+        fs::write(&schedule, &broken).unwrap();
+        let (args, output) = run("--replay-schedule-from", &schedule, false);
+        assert_eq!(
+            output.status.code(),
+            Some(HERMIT_INTERNAL_FAILURE_EXIT),
+            "{form}: {args}: {output:?}"
+        );
+        let diagnostic = stderr(&output);
+        assert!(
+            diagnostic.contains("cannot parse preemption record"),
+            "{form}: {args}: {diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains("HERMIT_POLICY_REFUSAL"),
+            "{form}: {diagnostic}"
+        );
+        assert!(!marker.exists(), "{form}: the guest ran on a broken record");
+    }
+    // The control, a valid version 1. A recording with no records cannot be
+    // it: an empty schedule is exhausted at the guest's first event. So the
+    // guest is recorded on the strict route, and that recording replays there
+    // to the guest's exit in each form that states its identity, keyed or
+    // positional. The two other routes take no slice-boundary recording and
+    // refuse it by that rule (`Recording::require_strict_mode`); plain states
+    // no identity, so every route refuses it (`admit_identity`). None is
+    // refused by its header.
+    let guest = directory.path().join("control");
+    fs::create_dir(&guest).unwrap();
+    let written = guest.join("guest-started");
+    let control_mount = format!(
+        "--mount=type=bind,source={},target={}",
+        guest.display(),
+        guest.display()
+    );
+    // Every control call has the same guest, mount and environment, so a
+    // replay sees what the record saw. The guest appends, so its marker
+    // counts the calls whose guest ran.
+    let control = |route: &[&str]| {
+        let mut args = vec![
+            "run",
+            "--base-env=minimal",
+            "--max-timeslice=disabled",
+            &control_mount,
+        ];
+        args.extend_from_slice(route);
+        args.extend([
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf started >> \"$1\"",
+            "format-marker",
+            written.to_str().unwrap(),
+        ]);
+        let output = hermit(&args);
+        let runs = fs::read_to_string(&written)
+            .unwrap_or_default()
+            .matches("started")
+            .count();
+        (format!("{args:?}"), output, runs)
+    };
+    let recorded = directory.path().join("control-recorded.json");
+    let (args, output, runs) = control(&[
+        "--strict-schedule-boundaries",
+        "--record-preemptions-to",
+        recorded.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{args}: {output:?}");
+    assert_eq!(runs, 1, "{args}: the record's guest");
+    let wrapped: serde_json::Value = serde_json::from_slice(&fs::read(&recorded).unwrap()).unwrap();
+    let body = &wrapped["rcb_history"];
+    let recording = &body["recording"];
+    let mut ran = 1;
+    for (form, value) in [
+        ("wrapped", wrapped.clone()),
+        (
+            "positional-body",
+            serde_json::json!({
+                "rcb_history": [&body["format"], &body["identity"], recording]
+            }),
+        ),
+        (
+            "positional-recording",
+            serde_json::json!({
+                "rcb_history": {
+                    "format": &body["format"], "identity": &body["identity"],
+                    "recording": [&recording["slice_boundary_recording"]]
+                }
+            }),
+        ),
+        ("plain", recording.clone()),
+    ] {
+        let schedule = directory.path().join(format!("{form}-control.json"));
+        let bytes = serde_json::to_vec(&value).unwrap();
+        fs::write(&schedule, &bytes).unwrap();
+        let path = schedule.to_str().unwrap();
+        for route in [
+            &[
+                "--strict-schedule-boundaries",
+                "--replay-schedule-from",
+                path,
+            ][..],
+            &["--replay-schedule-from", path][..],
+            &["--replay-preemptions-from", path][..],
+        ] {
+            let strict = route[0] == "--strict-schedule-boundaries";
+            let (args, output, runs) = control(route);
+            let diagnostic = stderr(&output);
+            let refusal = match (form, strict) {
+                ("plain", _) => Some("states no RCB coordinate identity"),
+                (_, true) => None,
+                (_, false) => {
+                    Some("complete boundary recording requires --strict-schedule-boundaries")
+                }
+            };
+            if let Some(refusal) = refusal {
+                assert_eq!(
+                    output.status.code(),
+                    Some(HERMIT_POLICY_REFUSAL_EXIT),
+                    "{form}: {args}: {diagnostic}"
+                );
+                assert!(diagnostic.contains(refusal), "{form}: {args}: {diagnostic}");
+            } else {
+                ran += 1;
+                assert!(output.status.success(), "{form}: {args}: {diagnostic}");
+            }
+            assert!(
+                !diagnostic.contains("version-2 stream")
+                    && !diagnostic.contains("UnsupportedProtocol"),
+                "{form}: {args}: refused by its header: {diagnostic}"
+            );
+            assert_eq!(runs, ran, "{form}: {args}: the guest's runs");
+            assert_eq!(fs::read(&schedule).unwrap(), bytes, "{form}: {args}");
+        }
+    }
+    assert_eq!(
+        ran, 4,
+        "the record and the three strict replays ran the guest"
+    );
+    assert!(
+        unrefused.is_empty(),
+        "{} cases and options not refused by name:\n{}",
+        unrefused.len(),
+        unrefused.join("\n")
+    );
+    assert!(
+        unsettled.is_empty(),
+        "{} cases and options under --namespace-only without the settings reader's \
+         error:\n{}",
+        unsettled.len(),
+        unsettled.join("\n")
+    );
+}
+
 /// A guest must not be able to escape the deterministic pipe-capacity pin, and
 /// must not be able to read the host's ceiling.
 ///

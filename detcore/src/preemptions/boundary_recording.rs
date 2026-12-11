@@ -398,21 +398,247 @@ pub(super) struct ProbedFormat {
     pub(super) time_skips: usize,
 }
 
+/// A struct the reader decodes with serde's derived reader, as the probes read
+/// it: its fields in declaration order, which is also the order of its
+/// positional (sequence) form, and the one field a probe reads. Each `FIELDS`
+/// is the real type's own list, and a test pins one to the other.
+trait Shape {
+    const FIELDS: &'static [&'static str];
+    const READS: &'static str;
+}
+
+/// [`FormatProbe`]'s fields: the reader's dispatch reads a record's protocol
+/// markers first.
+const FORMAT_PROBE_FIELDS: &[&str] = &[
+    "slice_boundary_recording",
+    "incomplete_preemption_record",
+    "rcb_history",
+];
+/// [`IdentityEnvelope`]'s fields.
+const IDENTITY_ENVELOPE_FIELDS: &[&str] = &["rcb_history"];
+/// [`IdentityBody`]'s fields.
+const IDENTITY_BODY_FIELDS: &[&str] = &["format", "identity", "recording"];
+/// [`Envelope`]'s fields.
+const ENVELOPE_FIELDS: &[&str] = &["slice_boundary_recording"];
+/// [`BoundaryWire`]'s fields.
+const BOUNDARY_FIELDS: &[&str] = &["preemptions", "schedule"];
+/// The incomplete-record envelope's fields (`record_serde::Marked`).
+const MARKED_FIELDS: &[&str] = &["version", "replay_departed_at", "record"];
+/// The places, among the legacy positional record's deserialized fields
+/// (`record_serde::RawRecord`), of the two fields the format probe reads.
+const RAW_FORMAT_VERSION_AT: usize = 19;
+const RAW_TIME_SKIPS_AT: usize = 20;
+
+/// A record's identity-envelope marker, as the reader's dispatch reads it.
+enum IdentityMarker {}
+impl Shape for IdentityMarker {
+    const FIELDS: &'static [&'static str] = FORMAT_PROBE_FIELDS;
+    const READS: &'static str = "rcb_history";
+}
+/// A record's slice-boundary marker, as the reader's dispatch reads it.
+enum BoundaryMarker {}
+impl Shape for BoundaryMarker {
+    const FIELDS: &'static [&'static str] = FORMAT_PROBE_FIELDS;
+    const READS: &'static str = "slice_boundary_recording";
+}
+/// The identity envelope's body.
+enum IdentityTop {}
+impl Shape for IdentityTop {
+    const FIELDS: &'static [&'static str] = IDENTITY_ENVELOPE_FIELDS;
+    const READS: &'static str = "rcb_history";
+}
+/// The identity body's recording.
+enum IdentityRecording {}
+impl Shape for IdentityRecording {
+    const FIELDS: &'static [&'static str] = IDENTITY_BODY_FIELDS;
+    const READS: &'static str = "recording";
+}
+/// The slice-boundary envelope's recording.
+enum EnvelopeRecording {}
+impl Shape for EnvelopeRecording {
+    const FIELDS: &'static [&'static str] = ENVELOPE_FIELDS;
+    const READS: &'static str = "slice_boundary_recording";
+}
+/// A slice-boundary recording's preemptions.
+enum BoundaryPreemptions {}
+impl Shape for BoundaryPreemptions {
+    const FIELDS: &'static [&'static str] = BOUNDARY_FIELDS;
+    const READS: &'static str = "preemptions";
+}
+/// A slice-boundary recording's schedule.
+enum BoundarySchedule {}
+impl Shape for BoundarySchedule {
+    const FIELDS: &'static [&'static str] = BOUNDARY_FIELDS;
+    const READS: &'static str = "schedule";
+}
+/// The incomplete-record envelope's record.
+enum MarkedRecord {}
+impl Shape for MarkedRecord {
+    const FIELDS: &'static [&'static str] = MARKED_FIELDS;
+    const READS: &'static str = "record";
+}
+
+/// The field `S::READS` of a struct of shape `S`, read as serde's derived
+/// reader reads either form of the struct: keyed, by name, or positional, at
+/// the field's place in `S::FIELDS`. Every other value is skipped unread, so a
+/// record that fails anywhere else still shows this field; a second keyed
+/// `S::READS` is an error, as in the derived reader. `None` when the field is
+/// absent.
+struct Picked<S, T>(Option<T>, std::marker::PhantomData<S>);
+
+impl<'de, S: Shape, T: Deserialize<'de>> Deserialize<'de> for Picked<S, T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// A keyed field's name: whether it is the one read.
+        struct IsRead(&'static str);
+        impl<'de> serde::de::DeserializeSeed<'de> for IsRead {
+            type Value = bool;
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<bool, D::Error> {
+                struct NameVisitor(&'static str);
+                impl serde::de::Visitor<'_> for NameVisitor {
+                    type Value = bool;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a field name")
+                    }
+                    fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<bool, E> {
+                        Ok(name == self.0)
+                    }
+                }
+                deserializer.deserialize_identifier(NameVisitor(self.0))
+            }
+        }
+        struct PickVisitor<S, T>(std::marker::PhantomData<(S, T)>);
+        impl<'de, S: Shape, T: Deserialize<'de>> serde::de::Visitor<'de> for PickVisitor<S, T> {
+            type Value = Picked<S, T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(
+                    f,
+                    "a struct with a field `{}`, keyed or positional",
+                    S::READS
+                )
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut picked = None;
+                while let Some(read) = map.next_key_seed(IsRead(S::READS))? {
+                    if !read {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    } else if picked.is_some() {
+                        return Err(serde::de::Error::duplicate_field(S::READS));
+                    } else {
+                        picked = Some(map.next_value()?);
+                    }
+                }
+                Ok(Picked(picked, std::marker::PhantomData))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut picked = None;
+                let mut at = 0;
+                loop {
+                    if S::FIELDS.get(at) == Some(&S::READS) {
+                        match seq.next_element()? {
+                            Some(value) => picked = Some(value),
+                            None => break,
+                        }
+                    } else if seq.next_element::<serde::de::IgnoredAny>()?.is_none() {
+                        break;
+                    }
+                    at += 1;
+                }
+                Ok(Picked(picked, std::marker::PhantomData))
+            }
+        }
+        deserializer.deserialize_struct(
+            "Picked",
+            S::FIELDS,
+            PickVisitor::<S, T>(std::marker::PhantomData),
+        )
+    }
+}
+
+/// The recording in a record, found as the reader finds it
+/// (`Recording::read_fingerprinted`): an `rcb_history` marker first, then a
+/// `slice_boundary_recording` one, each at its place in [`FormatProbe`],
+/// keyed or positional; otherwise a legacy record. Inside the identity
+/// envelope, the recording's own markers decide again. Only those two markers
+/// are read, so a duplicated field the dispatch does not need (one the real
+/// probe refuses) does not hide the recording.
+enum Found<B, L> {
+    /// A slice-boundary recording, read as `B`.
+    Boundary(B),
+    /// A legacy record, read as `L`.
+    Legacy(L),
+    /// An identity envelope or a slice-boundary envelope that holds none.
+    Nothing,
+}
+
+fn find_recording<B: serde::de::DeserializeOwned, L: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> serde_json::Result<Found<B, L>> {
+    type Marker<S> = Picked<S, serde::de::IgnoredAny>;
+    type InIdentity<R> = Picked<IdentityTop, Option<Picked<IdentityRecording, Option<R>>>>;
+    type InEnvelope<E> = Picked<EnvelopeRecording, Option<E>>;
+    fn recording<R>(identity: InIdentity<R>) -> Option<R> {
+        identity.0.flatten().and_then(|body| body.0.flatten())
+    }
+    if serde_json::from_slice::<Marker<IdentityMarker>>(bytes)?
+        .0
+        .is_some()
+    {
+        let Some(inner) =
+            recording(serde_json::from_slice::<InIdentity<Marker<BoundaryMarker>>>(bytes)?)
+        else {
+            return Ok(Found::Nothing);
+        };
+        if inner.0.is_some() {
+            return Ok(
+                recording(serde_json::from_slice::<InIdentity<InEnvelope<B>>>(bytes)?)
+                    .and_then(|envelope| envelope.0.flatten())
+                    .map_or(Found::Nothing, Found::Boundary),
+            );
+        }
+        return Ok(recording(serde_json::from_slice::<InIdentity<L>>(bytes)?)
+            .map_or(Found::Nothing, Found::Legacy));
+    }
+    if serde_json::from_slice::<Marker<BoundaryMarker>>(bytes)?
+        .0
+        .is_some()
+    {
+        return Ok(serde_json::from_slice::<InEnvelope<B>>(bytes)?
+            .0
+            .flatten()
+            .map_or(Found::Nothing, Found::Boundary));
+    }
+    serde_json::from_slice::<L>(bytes).map(Found::Legacy)
+}
+
 /// The format a preemption record states (`PreemptionRecord::format_version`),
 /// and the number of its time skips, read from its bytes without decoding the
-/// record: at the top level of a legacy record, and only in the preemptions of
-/// a slice-boundary one (a field beside the envelope is the envelope decoder's
-/// to refuse). [`Recording::decode`] consults it only when the record cannot
-/// be decoded, so that a record of a format this Hermit does not read is
-/// refused as such ([`super::RecordFormatRefusal`]) even when its body is one
-/// this Hermit cannot read; a record it can decode is refused, or not, by
+/// record, in the recording the reader would read ([`find_recording`]): at
+/// the top level of a legacy record, and only in the preemptions of a
+/// slice-boundary one (a field beside the envelope is the envelope decoder's
+/// to refuse). Either may sit in an `rcb_history` identity envelope, which is
+/// then read as its `recording` alone, as the reader reads it, so a field
+/// beside that envelope is likewise the envelope decoder's to refuse. Every
+/// envelope level, and the preemptions, are read keyed or positional, as their
+/// readers take them. [`Recording::decode`] consults it only when the record
+/// cannot be decoded, so that a record of a format this Hermit does not read
+/// is refused as such ([`super::RecordFormatRefusal`]) even when its body is
+/// one this Hermit cannot read; a record it can decode is refused, or not, by
 /// `validate_format` alone. The probe is typed, so a duplicated
-/// `format_version` or `preemptions` is an error here, as in the strict
-/// decoders, never a format; every other field is skipped unread. A format
-/// that is not a number, or a null envelope, reads as none, and an envelope
-/// that is not an object is an error, each left to the record's ordinary
-/// decoding to report. A record marked incomplete
-/// (`PreemptionRecord::replay_departed_at`) is written inside an
+/// `format_version`, `preemptions`, `rcb_history` or `recording` is an error
+/// here, as in the strict decoders, never a format; every other field is
+/// skipped unread. A format that is not a number, or a null envelope, reads as
+/// none, and an envelope that is neither an object nor an array is an error,
+/// each left to the record's ordinary decoding to report. A record marked
+/// incomplete (`PreemptionRecord::replay_departed_at`) is written inside an
 /// `incomplete_preemption_record` envelope, as a legacy record or as a
 /// slice-boundary recording's preemptions, and states its format only in that
 /// envelope's record.
@@ -424,28 +650,25 @@ pub(super) fn probe_format(bytes: &[u8]) -> Result<ProbedFormat, serde_json::Err
         #[serde(default)]
         time_skips: Option<Vec<serde::de::IgnoredAny>>,
     }
+    type Stated = (Option<StatedFormat>, Option<Vec<serde::de::IgnoredAny>>);
+    /// A keyed preemption record's own fields, or its incomplete-record
+    /// envelope.
     #[derive(Deserialize)]
-    struct Marked {
-        #[serde(default)]
-        record: Option<Payload>,
-    }
-    #[derive(Deserialize)]
-    struct Preemptions {
+    struct Keyed {
         #[serde(default)]
         format_version: Option<StatedFormat>,
         #[serde(default)]
         time_skips: Option<Vec<serde::de::IgnoredAny>>,
         #[serde(default, deserialize_with = "present_envelope")]
-        incomplete_preemption_record: Option<Option<Marked>>,
+        incomplete_preemption_record: Option<Option<Picked<MarkedRecord, Option<Payload>>>>,
     }
-    type Stated = (Option<StatedFormat>, Option<Vec<serde::de::IgnoredAny>>);
-    impl Preemptions {
+    impl Keyed {
         // A field beside the incomplete-record envelope is the decoder's to
         // refuse, as one beside the slice-boundary envelope is.
         fn stated(self) -> Stated {
             match self.incomplete_preemption_record {
                 Some(marked) => marked
-                    .and_then(|marked| marked.record)
+                    .and_then(|marked| marked.0.flatten())
                     .map_or((None, None), |record| {
                         (record.format_version, record.time_skips)
                     }),
@@ -453,52 +676,265 @@ pub(super) fn probe_format(bytes: &[u8]) -> Result<ProbedFormat, serde_json::Err
             }
         }
     }
-    #[derive(Deserialize)]
-    struct Envelope {
-        #[serde(default)]
-        preemptions: Option<Preemptions>,
-    }
-    #[derive(Deserialize)]
-    struct Probe {
-        #[serde(default)]
-        format_version: Option<StatedFormat>,
-        #[serde(default)]
-        time_skips: Option<Vec<serde::de::IgnoredAny>>,
-        #[serde(default, deserialize_with = "present_envelope")]
-        incomplete_preemption_record: Option<Option<Marked>>,
-        #[serde(default, deserialize_with = "present_envelope")]
-        slice_boundary_recording: Option<Option<Envelope>>,
-    }
-    let probe: Probe = serde_json::from_slice(bytes)?;
-    let (stated, skips) = match probe.slice_boundary_recording {
-        Some(envelope) => envelope
-            .and_then(|envelope| envelope.preemptions)
-            .map_or((None, None), Preemptions::stated),
-        None => Preemptions {
-            format_version: probe.format_version,
-            time_skips: probe.time_skips,
-            incomplete_preemption_record: probe.incomplete_preemption_record,
+    /// A preemption record, keyed ([`Keyed`]) or in the legacy positional
+    /// form (`record_serde::RawRecord`'s field order).
+    struct Record(Stated);
+    impl<'de> Deserialize<'de> for Record {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct RecordVisitor;
+            impl<'de> serde::de::Visitor<'de> for RecordVisitor {
+                type Value = Record;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a preemption record, keyed or positional")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    map: A,
+                ) -> Result<Record, A::Error> {
+                    Keyed::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                        .map(|keyed| Record(keyed.stated()))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Record, A::Error> {
+                    let (mut format, mut skips) = (None, None);
+                    let mut at = 0;
+                    loop {
+                        if at == RAW_FORMAT_VERSION_AT {
+                            match seq.next_element::<StatedFormat>()? {
+                                Some(stated) => format = Some(stated),
+                                None => break,
+                            }
+                        } else if at == RAW_TIME_SKIPS_AT {
+                            match seq.next_element::<Option<Vec<serde::de::IgnoredAny>>>()? {
+                                Some(stated) => skips = stated,
+                                None => break,
+                            }
+                        } else if seq.next_element::<serde::de::IgnoredAny>()?.is_none() {
+                            break;
+                        }
+                        at += 1;
+                    }
+                    Ok(Record((format, skips)))
+                }
+            }
+            deserializer.deserialize_any(RecordVisitor)
         }
-        .stated(),
-    };
+    }
+    let (stated, skips) =
+        match find_recording::<Picked<BoundaryPreemptions, Option<Record>>, Record>(bytes)? {
+            Found::Boundary(boundary) => {
+                boundary.0.flatten().map_or((None, None), |record| record.0)
+            }
+            Found::Legacy(record) => record.0,
+            Found::Nothing => (None, None),
+        };
     Ok(ProbedFormat {
         format: stated.and_then(|format| format.0),
         time_skips: skips.map_or(0, |skips| skips.len()),
     })
 }
 
-/// The error for a record that `serde` could not decode: a refusal by its
-/// format (`super::RecordFormatRefusal`, with `validate_format`'s message) when
-/// it states a format this Hermit does not read, else `error` itself.
+/// The error for a record that `serde` could not decode, classified from
+/// `bytes`: a refusal by its format (`super::RecordFormatRefusal`) when it
+/// states a record format this Hermit does not read (`validate_format`'s
+/// message), which is tested first and wins; or when its slice-boundary
+/// stream's header states a protocol or version this Hermit does not read, or
+/// version 2, a stop-anchor table, which this build refuses whether or not the
+/// stream decodes. Otherwise `error` itself: a version-1 stream that fails its
+/// checks keeps its decoding error. The refusal is built afresh, so no decoding
+/// error stays in its chain. The classification covers syntactically complete
+/// JSON only: each probe parses the whole document (`serde_json::from_slice`),
+/// so text that is not JSON, a record truncated anywhere (even after a complete
+/// header), and a record followed by trailing data show no format and no
+/// header, and keep their decoding error.
 fn refuse_undecodable_format(bytes: &[u8], error: anyhow::Error) -> anyhow::Error {
-    match probe_format(bytes) {
-        Ok(probed) if !super::reads_format(probed.format) => {
-            anyhow::Error::new(super::RecordFormatRefusal(super::unread_format_message(
-                probed.format,
-                probed.time_skips,
-            )))
+    if let Ok(probed) = probe_format(bytes)
+        && !super::reads_format(probed.format)
+    {
+        return anyhow::Error::new(super::RecordFormatRefusal(super::unread_format_message(
+            probed.format,
+            probed.time_skips,
+        )));
+    }
+    match probe_schedule_header(bytes) {
+        ScheduleHeader::Unread { protocol, version } => format_refusal(
+            detcore_model::schedule::boundary::Error::UnsupportedProtocol { protocol, version }
+                .to_string(),
+        ),
+        ScheduleHeader::Ours(version)
+            if version == detcore_model::schedule::boundary::ANCHORED_VERSION =>
+        {
+            format_refusal(format!(
+                "slice-boundary recording with a version-2 stream (stop-anchor table) refused: \
+                 it cannot be decoded: {error:#}"
+            ))
         }
-        _ => error,
+        ScheduleHeader::Absent | ScheduleHeader::Ours(_) => error,
+    }
+}
+
+/// The error for a record whose typed parse failed, classified from `bytes`,
+/// the whole input read again after the failure. The typed parse runs again on
+/// that one buffer. If it succeeds, the input changed between passes, and that
+/// is the error. Otherwise the buffer's own failure is classified
+/// ([`refuse_undecodable_format`]). So a classification is always of the bytes
+/// that failed, even when the first pass failed before it could fingerprint
+/// the input. A first pass that failed reading its input never comes here
+/// ([`is_undecodable`]).
+fn classify_undecodable(bytes: &[u8]) -> anyhow::Error {
+    match Recording::read_fingerprinted(&mut Cursor::new(bytes), true) {
+        Ok(_) => anyhow::anyhow!(INPUT_CHANGED),
+        Err(again) if is_undecodable(&again) => refuse_undecodable_format(bytes, again),
+        Err(again) => again,
+    }
+}
+
+/// Whether `error`, from a failed read of a record, is a failure to decode
+/// bytes that were read: the first `serde_json` error in its chain is one of
+/// syntax, data or a premature end, not an I/O failure. Only such an error is
+/// classified from the record's bytes. An I/O failure stands as itself, at
+/// once: the bytes it did not read say nothing of the record, and reading them
+/// again could read others, so it is never reported as a changed input or a
+/// refusal of bytes the failed pass did not read.
+fn is_undecodable(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<serde_json::Error>())
+        .is_some_and(|parse| !parse.is_io())
+}
+
+/// What a slice-boundary recording's schedule header states, read from the
+/// record's bytes without decoding it ([`probe_schedule_header`]).
+#[derive(Debug, PartialEq, Eq)]
+enum ScheduleHeader {
+    /// No header could be read: no slice-boundary recording, no protocol or no
+    /// version, a probed value of the wrong type, or a duplicated probed key.
+    Absent,
+    /// A protocol, or a version, this build does not read.
+    Unread { protocol: String, version: u32 },
+    /// This build's protocol, at a version it reads.
+    Ours(u32),
+}
+
+/// The `protocol` and `version` of the schedule in a slice-boundary recording,
+/// plain or inside an `rcb_history` envelope, read in the recording the reader
+/// would read ([`find_recording`]): when that envelope is present, only its
+/// recording's schedule. Every envelope level is read keyed or positional, as
+/// serde's derived readers take it, and the schedule in both encodings its
+/// reader takes (`detcore_model::schedule::boundary`): keyed, by name, or
+/// positional, as its first two elements. Every other value is skipped
+/// unread, whatever its key order or shape, so a record that fails anywhere
+/// else (its preemptions, an unknown envelope key or element, a duplicated key
+/// the probe does not read, a body this build cannot parse) still shows its
+/// header. A duplicated probed key, or a probed value of the wrong type, reads
+/// as [`ScheduleHeader::Absent`], and the record's own decoding error then
+/// stands.
+fn probe_schedule_header(bytes: &[u8]) -> ScheduleHeader {
+    /// A schedule's header, keyed or positional.
+    struct HeadHeader {
+        protocol: Option<String>,
+        version: Option<u32>,
+    }
+    /// A keyed schedule's field: one of the two the probe reads, or another,
+    /// skipped unread.
+    enum HeadKey {
+        Protocol,
+        Version,
+        Other,
+    }
+    impl<'de> Deserialize<'de> for HeadKey {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct KeyVisitor;
+            impl serde::de::Visitor<'_> for KeyVisitor {
+                type Value = HeadKey;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a schedule field name")
+                }
+                fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<HeadKey, E> {
+                    Ok(match name {
+                        "protocol" => HeadKey::Protocol,
+                        "version" => HeadKey::Version,
+                        _ => HeadKey::Other,
+                    })
+                }
+            }
+            deserializer.deserialize_identifier(KeyVisitor)
+        }
+    }
+    impl<'de> Deserialize<'de> for HeadHeader {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct HeaderVisitor;
+            impl<'de> serde::de::Visitor<'de> for HeaderVisitor {
+                type Value = HeadHeader;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a slice-boundary schedule, keyed or positional")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<HeadHeader, A::Error> {
+                    // A field seen, even as null, so that a second is refused.
+                    let mut protocol: Option<Option<String>> = None;
+                    let mut version: Option<Option<u32>> = None;
+                    while let Some(key) = map.next_key::<HeadKey>()? {
+                        match key {
+                            HeadKey::Protocol if protocol.is_some() => {
+                                return Err(serde::de::Error::duplicate_field("protocol"));
+                            }
+                            HeadKey::Version if version.is_some() => {
+                                return Err(serde::de::Error::duplicate_field("version"));
+                            }
+                            HeadKey::Protocol => protocol = Some(map.next_value()?),
+                            HeadKey::Version => version = Some(map.next_value()?),
+                            HeadKey::Other => {
+                                map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    Ok(HeadHeader {
+                        protocol: protocol.flatten(),
+                        version: version.flatten(),
+                    })
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<HeadHeader, A::Error> {
+                    let protocol = seq.next_element::<Option<String>>()?.flatten();
+                    let version = seq.next_element::<Option<u32>>()?.flatten();
+                    // The body, skipped unread, so that the end of the
+                    // sequence finds no element left.
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(HeadHeader { protocol, version })
+                }
+            }
+            deserializer.deserialize_struct("Wire", &["protocol", "version"], HeaderVisitor)
+        }
+    }
+    // The reader reads a record in the identity envelope as the envelope's
+    // recording alone, and refuses a slice-boundary recording beside it.
+    let header = match find_recording::<
+        Picked<BoundarySchedule, Option<HeadHeader>>,
+        serde::de::IgnoredAny,
+    >(bytes)
+    {
+        Ok(Found::Boundary(boundary)) => boundary.0.flatten(),
+        Ok(Found::Legacy(_) | Found::Nothing) | Err(_) => None,
+    };
+    match header {
+        Some(HeadHeader {
+            protocol: Some(protocol),
+            version: Some(version),
+        }) => {
+            if detcore_model::schedule::boundary::reads_stream(&protocol, version) {
+                ScheduleHeader::Ours(version)
+            } else {
+                ScheduleHeader::Unread { protocol, version }
+            }
+        }
+        _ => ScheduleHeader::Absent,
     }
 }
 
@@ -555,9 +991,12 @@ fn format_refusal(message: String) -> anyhow::Error {
     anyhow::Error::new(super::RecordFormatRefusal(message))
 }
 
+/// Complete parsing passes of one input read different bytes.
+const INPUT_CHANGED: &str = "schedule input changed between complete parsing passes";
+
 fn require_same_input(probe: [u8; 32], typed: [u8; 32]) -> anyhow::Result<()> {
     if probe != typed {
-        bail!("schedule input changed between complete parsing passes");
+        bail!(INPUT_CHANGED);
     }
     Ok(())
 }
@@ -781,7 +1220,7 @@ impl Recording {
         // Hermit does not read (`probe_format`); one that can is refused, or
         // not, by `validate_format` below.
         Self::read_from(&mut Cursor::new(bytes)).map_err(|error| {
-            if error.chain().any(|cause| cause.is::<serde_json::Error>()) {
+            if is_undecodable(&error) {
                 refuse_undecodable_format(bytes, error)
             } else {
                 error
@@ -793,14 +1232,18 @@ impl Recording {
     /// reaches EOF, and hashes must match before the typed result is exposed.
     /// This rejects inconsistent passes; it is not a filesystem snapshot.
     /// A record whose format this Hermit refuses fails with a
-    /// `RecordFormatRefusal` in its chain, whichever format it is in.
+    /// `RecordFormatRefusal` in its chain, whichever format it is in. A read
+    /// that fails with an I/O error fails with that error, unclassified.
     pub fn read_from<R: Read + Seek>(input: &mut R) -> anyhow::Result<Self> {
         let start = input.stream_position()?;
         let (recording, _) = Self::read_fingerprinted(input, true).map_err(|error| {
-            if error.chain().any(|cause| cause.is::<serde_json::Error>()) {
+            if is_undecodable(&error) {
                 // As in `decode`: a record that cannot be decoded is still
-                // refused by a format this Hermit does not read, probed from
-                // its bytes, rather than reporting the decoding error.
+                // refused by a format this Hermit does not read, rather than
+                // reporting the decoding error. The whole input is read once
+                // more, and parsed and classified from that one buffer. A
+                // pass that failed reading its input is not read again: its
+                // I/O error stands as it is (`is_undecodable`).
                 let probed = (|| {
                     input.seek(SeekFrom::Start(start))?;
                     let mut bytes = Vec::new();
@@ -808,7 +1251,7 @@ impl Recording {
                     anyhow::Ok(bytes)
                 })();
                 match probed {
-                    Ok(bytes) => refuse_undecodable_format(&bytes, error),
+                    Ok(bytes) => classify_undecodable(&bytes),
                     Err(_) => error,
                 }
             } else {
@@ -1426,6 +1869,45 @@ pub(super) mod tests {
         let inside = inside.to_string();
         assert_eq!(probe_format(inside.as_bytes()).unwrap().format, Some(99));
         assert!(refused(inside.as_bytes()));
+        // In the identity envelope, its recording alone states the format, as
+        // the reader reads it; one beside that envelope is the envelope
+        // decoder's to refuse.
+        let Recording::Boundaries(valid) = sample(false) else {
+            unreachable!()
+        };
+        let wrapped: serde_json::Value = serde_json::from_slice(
+            &Recording::Boundaries(
+                BoundaryRecording::new(
+                    PreemptionRecord::from_sched_events_with_identity(
+                        vec![],
+                        Some(crate::clock_identity::test_sources::known()),
+                    ),
+                    Schedule::new(valid.schedule().records().to_vec()).unwrap(),
+                )
+                .unwrap(),
+            )
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+        let mut wrapped_inside = wrapped.clone();
+        wrapped_inside["rcb_history"]["recording"]["slice_boundary_recording"]["preemptions"]["format_version"] =
+            serde_json::json!(99);
+        let wrapped_inside = wrapped_inside.to_string();
+        assert_eq!(
+            probe_format(wrapped_inside.as_bytes()).unwrap().format,
+            Some(99)
+        );
+        assert!(refused(wrapped_inside.as_bytes()));
+        let mut wrapped_beside = wrapped.clone();
+        wrapped_beside["format_version"] = serde_json::json!(99);
+        let wrapped_beside = wrapped_beside.to_string();
+        assert_eq!(
+            probe_format(wrapped_beside.as_bytes()).unwrap().format,
+            None
+        );
+        let error = Recording::decode(wrapped_beside.as_bytes()).unwrap_err();
+        assert!(!refused(wrapped_beside.as_bytes()), "{error:#}");
         // A null or malformed envelope: ordinary decoding reports it, never
         // a format refusal (the probe reads none, or cannot read it at all).
         for broken in [
@@ -2065,6 +2547,1352 @@ pub(super) mod tests {
             );
         }
         assert!(BoundaryRecording::new(valid.preemptions.clone(), anchored).is_ok());
+    }
+
+    /// A record that cannot be decoded is refused by its slice-boundary
+    /// stream's header when that header states a protocol or version this
+    /// build does not read, or version 2, whatever else fails, plain and
+    /// identity-wrapped, with its schedule keyed or positional, through `read`
+    /// and `decode`: always the policy refusal (`RecordFormatRefusal`), never a
+    /// bare decoding error. That holds when the first parsing pass fails before
+    /// it fingerprints the input (a duplicated outer key). A version-1 stream
+    /// that fails keeps its decoding error, keyed or positional, and a
+    /// positional version-1 stream still decodes. A record format this Hermit
+    /// does not read is refused first, by that format, plain and wrapped. Every
+    /// case and route is tried, and all that are not refused by name are
+    /// reported together.
+    #[test]
+    fn an_undecodable_record_is_refused_by_its_stream_header() {
+        use detcore_model::schedule::boundary::AnchorMark;
+        let Recording::Boundaries(valid) = sample(true) else {
+            unreachable!()
+        };
+        let records = valid.schedule().records().to_vec();
+        let anchored = serde_json::to_value(
+            Schedule::with_anchors(
+                records.clone(),
+                vec![AnchorMark {
+                    index: 0,
+                    granted: Some(1),
+                    committed_time: Some(LogicalTime::from_nanos(123)),
+                }],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let wrapped = Recording::Boundaries(
+            BoundaryRecording::new(
+                PreemptionRecord::from_sched_events_with_identity(
+                    vec![],
+                    Some(crate::clock_identity::test_sources::known()),
+                ),
+                Schedule::new(records).unwrap(),
+            )
+            .unwrap(),
+        );
+        let wrapped_encoded = wrapped.encode().unwrap();
+        let is_refusal = |error: &anyhow::Error| {
+            error
+                .chain()
+                .any(|cause| cause.is::<crate::preemptions::RecordFormatRefusal>())
+        };
+        let edited = |base: &serde_json::Value, at: &str, field: &str, new: serde_json::Value| {
+            let mut value = base.clone();
+            value.pointer_mut(at).unwrap()[field] = new;
+            serde_json::to_vec(&value).unwrap()
+        };
+        // A keyed schedule's fields in the positional encoding its reader also
+        // takes: the five version-1 fields in order, then the anchor table
+        // when the keyed schedule has one.
+        let positional = |keyed: &serde_json::Value| {
+            let mut elements: Vec<serde_json::Value> = [
+                "protocol",
+                "version",
+                "record_count",
+                "boundary_count",
+                "records",
+            ]
+            .iter()
+            .map(|field| keyed[*field].clone())
+            .collect();
+            if let Some(anchors) = keyed.get("anchors") {
+                elements.push(anchors.clone());
+            }
+            elements
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut unrefused = Vec::new();
+        for (name, recording, envelope) in [
+            ("plain", sample(true), "/slice_boundary_recording"),
+            (
+                "wrapped",
+                wrapped,
+                "/rcb_history/recording/slice_boundary_recording",
+            ),
+        ] {
+            let path = directory.path().join(format!("{name}.json"));
+            recording.write(&path).unwrap();
+            let v1: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let schedule = format!("{envelope}/schedule");
+            let mut v2 = v1.clone();
+            *v2.pointer_mut(&schedule).unwrap() = anchored.clone();
+            // The same record with its schedule in the positional encoding.
+            let place = |elements: Vec<serde_json::Value>| {
+                let mut value = v1.clone();
+                *value.pointer_mut(&schedule).unwrap() = serde_json::Value::Array(elements);
+                serde_json::to_vec(&value).unwrap()
+            };
+            let (keyed_v1, keyed_v2) = (
+                v1.pointer(&schedule).unwrap().clone(),
+                v2.pointer(&schedule).unwrap().clone(),
+            );
+            let mut positional_v3 = positional(&keyed_v1);
+            positional_v3[1] = 3.into();
+            let mut positional_foreign = positional(&keyed_v1);
+            positional_foreign[0] = "someone-else".into();
+            let mut positional_no_table = positional(&keyed_v2);
+            positional_no_table.truncate(5);
+            let mut positional_past_end = positional(&keyed_v2);
+            positional_past_end[5][0]["index"] = 9999.into();
+            let unread = [
+                ("version 3, reshaped", {
+                    let mut value = v1.clone();
+                    let header = value.pointer_mut(&schedule).unwrap();
+                    header["version"] = 3.into();
+                    header["records"] = "reshaped".into();
+                    serde_json::to_vec(&value).unwrap()
+                }),
+                ("version 0", edited(&v1, &schedule, "version", 0.into())),
+                (
+                    "another protocol",
+                    edited(&v1, &schedule, "protocol", "someone-else".into()),
+                ),
+                ("positional version 3", place(positional_v3)),
+                ("positional, another protocol", place(positional_foreign)),
+            ];
+            let version_2 = [
+                ("an anchor past the end", {
+                    let mut value = v2.clone();
+                    value.pointer_mut(&schedule).unwrap()["anchors"][0]["index"] = 9999.into();
+                    serde_json::to_vec(&value).unwrap()
+                }),
+                ("no table", {
+                    let mut value = v2.clone();
+                    let header = value.pointer_mut(&schedule).unwrap();
+                    header.as_object_mut().unwrap().remove("anchors");
+                    serde_json::to_vec(&value).unwrap()
+                }),
+                (
+                    "a record-count mismatch",
+                    edited(&v2, &schedule, "record_count", 999.into()),
+                ),
+                (
+                    "an anchor table of the wrong type",
+                    edited(&v2, &schedule, "anchors", true.into()),
+                ),
+                (
+                    "preemptions of the wrong type",
+                    edited(&v2, envelope, "preemptions", 17.into()),
+                ),
+                (
+                    "an unknown envelope key",
+                    edited(&v2, envelope, "extra", 1.into()),
+                ),
+                ("a duplicated outer key", {
+                    let text = serde_json::to_string(&v2).unwrap();
+                    format!(
+                        "{{\"incomplete_preemption_record\":null,\
+                         \"incomplete_preemption_record\":null,{}",
+                        &text[1..]
+                    )
+                    .into_bytes()
+                }),
+                ("positional, no table", place(positional_no_table)),
+                (
+                    "positional, an anchor past the end",
+                    place(positional_past_end),
+                ),
+            ];
+            for (cases, named) in [
+                (&unread[..], "UnsupportedProtocol"),
+                (&version_2[..], "version-2 stream"),
+            ] {
+                for (case, bytes) in cases {
+                    let file = directory.path().join(format!("{name}-case.json"));
+                    std::fs::write(&file, bytes).unwrap();
+                    for (route, result) in [
+                        ("read", Recording::read(&file)),
+                        ("decode", Recording::decode(bytes)),
+                    ] {
+                        match result {
+                            Ok(_) => unrefused.push(format!("{name}, {case}, {route}: decoded")),
+                            Err(error) => {
+                                let text = format!("{error:#}");
+                                if !is_refusal(&error) || !text.contains(named) {
+                                    unrefused.push(format!("{name}, {case}, {route}: {text}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Version 1 that fails keeps its decoding error, keyed or
+            // positional, and a positional version 1 still decodes.
+            let mut positional_broken = positional(&keyed_v1);
+            positional_broken[2] = 999.into();
+            for (form, broken) in [
+                ("keyed", edited(&v1, &schedule, "record_count", 999.into())),
+                ("positional", place(positional_broken)),
+            ] {
+                let file = directory.path().join(format!("{name}-v1-broken.json"));
+                std::fs::write(&file, &broken).unwrap();
+                for error in [
+                    Recording::read(&file).unwrap_err(),
+                    Recording::decode(&broken).unwrap_err(),
+                ] {
+                    assert!(!is_refusal(&error), "{name}, version 1, {form}: {error:#}");
+                }
+            }
+            let positional_v1 = place(positional(&keyed_v1));
+            let file = directory.path().join(format!("{name}-v1-positional.json"));
+            std::fs::write(&file, &positional_v1).unwrap();
+            Recording::read(&file)
+                .unwrap_or_else(|e| panic!("{name}, positional version 1, read: {e:#}"));
+            Recording::decode(&positional_v1)
+                .unwrap_or_else(|e| panic!("{name}, positional version 1, decode: {e:#}"));
+        }
+        // A record format this Hermit does not read wins over the header,
+        // plain and identity-wrapped, through `read` and `decode`.
+        for (name, encoded, envelope) in [
+            (
+                "plain",
+                sample(true).encode().unwrap(),
+                "/slice_boundary_recording",
+            ),
+            (
+                "wrapped",
+                wrapped_encoded,
+                "/rcb_history/recording/slice_boundary_recording",
+            ),
+        ] {
+            let mut both: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+            let at = both.pointer_mut(envelope).unwrap();
+            at["schedule"]["version"] = 3.into();
+            at["preemptions"]["format_version"] = 999.into();
+            let bytes = serde_json::to_vec(&both).unwrap();
+            let file = directory.path().join(format!("{name}-both.json"));
+            std::fs::write(&file, &bytes).unwrap();
+            for (route, result) in [
+                ("read", Recording::read(&file)),
+                ("decode", Recording::decode(&bytes)),
+            ] {
+                let case = "a record format and a header";
+                match result {
+                    Ok(_) => unrefused.push(format!("{name}, {case}, {route}: decoded")),
+                    Err(error) => {
+                        let text = format!("{error:#}");
+                        if !is_refusal(&error) || !text.contains("record format Some(999)") {
+                            unrefused.push(format!("{name}, {case}, {route}: {text}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            unrefused.is_empty(),
+            "{} cases and routes not refused by name:\n{}",
+            unrefused.len(),
+            unrefused.join("\n")
+        );
+    }
+
+    /// The reader takes every envelope level in its positional form too, as
+    /// serde's derived readers do: a whole slice-boundary record as
+    /// [slice_boundary_recording], the recording as [preemptions, schedule],
+    /// the identity envelope's body as [format, identity, recording] and its
+    /// recording as [slice_boundary_recording]; the preemptions as the legacy
+    /// positional record, and the incomplete-record envelope as [version,
+    /// replay_departed_at, record]. A record that cannot be decoded in any of
+    /// those shapes is refused by its stream header, or first by a record
+    /// format this Hermit does not read, exactly as a keyed one is, through
+    /// `read` and `decode`. Controls in each shape: a valid version-1 record
+    /// decodes and its header reads as ours, and a broken version 1 keeps its
+    /// decoding error. And in each shape the probes read what the reader
+    /// decodes, for a valid version 1 and a decodable version 2: the stream's
+    /// version, the record format and the number of time skips.
+    #[test]
+    fn an_undecodable_record_in_a_positional_envelope_is_refused_by_its_header() {
+        use detcore_model::schedule::boundary::AnchorMark;
+        let Recording::Boundaries(valid) = sample(true) else {
+            unreachable!()
+        };
+        let records = valid.schedule().records().to_vec();
+        let anchored = serde_json::to_value(
+            Schedule::with_anchors(
+                records.clone(),
+                vec![AnchorMark {
+                    index: 0,
+                    granted: Some(1),
+                    committed_time: Some(LogicalTime::from_nanos(123)),
+                }],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let wrapped = Recording::Boundaries(
+            BoundaryRecording::new(
+                PreemptionRecord::from_sched_events_with_identity(
+                    vec![],
+                    Some(crate::clock_identity::test_sources::known()),
+                ),
+                Schedule::new(records).unwrap(),
+            )
+            .unwrap(),
+        );
+        let is_refusal = |error: &anyhow::Error| {
+            error
+                .chain()
+                .any(|cause| cause.is::<crate::preemptions::RecordFormatRefusal>())
+        };
+        // The object at `at` (the whole record for "") in its positional form:
+        // `fields` in their declared order, then any other value, which the
+        // reader refuses and the probes skip.
+        let positional = |value: &mut serde_json::Value, at: &str, fields: &[&str]| {
+            let target = value.pointer_mut(at).unwrap();
+            let mut object = target.take();
+            let object = object.as_object_mut().unwrap();
+            let mut elements: Vec<serde_json::Value> = fields
+                .iter()
+                .map(|field| object.remove(*field).unwrap_or(serde_json::Value::Null))
+                .collect();
+            elements.extend(object.values().cloned());
+            *target = serde_json::Value::Array(elements);
+        };
+        const ENVELOPE: &[&str] = &["slice_boundary_recording"];
+        const BOUNDARY: &[&str] = &["preemptions", "schedule"];
+        const BODY: &[&str] = &["format", "identity", "recording"];
+        // The legacy positional record's place of `format_version`: the
+        // twentieth of `record_serde::RawRecord`'s deserialized fields.
+        const RAW_FORMAT_VERSION_AT: usize = 19;
+        let plain_boundary = "/slice_boundary_recording";
+        let wrapped_boundary = "/rcb_history/recording/slice_boundary_recording";
+        // Each shape lists its levels made positional, innermost first, so
+        // that every outer pointer still meets a keyed object.
+        let bases = [
+            (
+                "plain",
+                sample(true),
+                plain_boundary,
+                vec![
+                    ("the whole record", vec![("", ENVELOPE)]),
+                    ("the recording", vec![(plain_boundary, BOUNDARY)]),
+                    (
+                        "the whole record and the recording",
+                        vec![(plain_boundary, BOUNDARY), ("", ENVELOPE)],
+                    ),
+                ],
+            ),
+            (
+                "wrapped",
+                wrapped,
+                wrapped_boundary,
+                vec![
+                    ("the identity body", vec![("/rcb_history", BODY)]),
+                    (
+                        "the identity recording",
+                        vec![("/rcb_history/recording", ENVELOPE)],
+                    ),
+                    ("the recording", vec![(wrapped_boundary, BOUNDARY)]),
+                    (
+                        "every level",
+                        vec![
+                            (wrapped_boundary, BOUNDARY),
+                            ("/rcb_history/recording", ENVELOPE),
+                            ("/rcb_history", BODY),
+                        ],
+                    ),
+                ],
+            ),
+        ];
+        let directory = tempfile::tempdir().unwrap();
+        let mut unrefused = Vec::new();
+        for (name, recording, envelope, shapes) in bases {
+            let path = directory.path().join(format!("{name}.json"));
+            recording.write(&path).unwrap();
+            let v1: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let schedule = format!("{envelope}/schedule");
+            let preemptions = format!("{envelope}/preemptions");
+            let mut v2 = v1.clone();
+            *v2.pointer_mut(&schedule).unwrap() = anchored.clone();
+            let edit = |base: &serde_json::Value, change: &dyn Fn(&mut serde_json::Value)| {
+                let mut value = base.clone();
+                change(&mut value);
+                value
+            };
+            let header_cases = [
+                (
+                    "version 3",
+                    edit(&v1, &|value| {
+                        value.pointer_mut(&schedule).unwrap()["version"] = 3.into();
+                    }),
+                    "UnsupportedProtocol",
+                ),
+                (
+                    "another protocol",
+                    edit(&v1, &|value| {
+                        value.pointer_mut(&schedule).unwrap()["protocol"] = "someone-else".into();
+                    }),
+                    "UnsupportedProtocol",
+                ),
+                (
+                    "version 2 with no table",
+                    edit(&v2, &|value| {
+                        value
+                            .pointer_mut(&schedule)
+                            .unwrap()
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("anchors");
+                    }),
+                    "version-2 stream",
+                ),
+                (
+                    "version 2 with an anchor past the end",
+                    edit(&v2, &|value| {
+                        value.pointer_mut(&schedule).unwrap()["anchors"][0]["index"] = 9999.into();
+                    }),
+                    "version-2 stream",
+                ),
+            ];
+            // A record format this Hermit does not read, stated in each form
+            // the preemptions take, beside an unread stream header: the format
+            // wins.
+            let unread_header = &header_cases[0].1;
+            let format_cases = [
+                (
+                    "keyed preemptions",
+                    edit(unread_header, &|value| {
+                        value.pointer_mut(&preemptions).unwrap()["format_version"] = 999.into();
+                    }),
+                ),
+                (
+                    "positional preemptions",
+                    edit(unread_header, &|value| {
+                        let keyed = value.pointer(&preemptions).unwrap().clone();
+                        let mut elements =
+                            vec![keyed["per_thread"].clone(), keyed["global"].clone()];
+                        elements.resize(RAW_FORMAT_VERSION_AT, serde_json::Value::Null);
+                        elements.push(999.into());
+                        *value.pointer_mut(&preemptions).unwrap() =
+                            serde_json::Value::Array(elements);
+                    }),
+                ),
+                (
+                    "a positional incomplete-record envelope",
+                    edit(unread_header, &|value| {
+                        *value.pointer_mut(&preemptions).unwrap() = serde_json::json!({
+                            "incomplete_preemption_record": [
+                                1,
+                                7,
+                                {"per_thread": {}, "global": [], "format_version": 999}
+                            ]
+                        });
+                    }),
+                ),
+            ];
+            let mut routes = |shape: &str, case: &str, bytes: &[u8], named: &str| {
+                let file = directory.path().join(format!("{name}-case.json"));
+                std::fs::write(&file, bytes).unwrap();
+                for (route, result) in [
+                    ("read", Recording::read(&file)),
+                    ("decode", Recording::decode(bytes)),
+                ] {
+                    match result {
+                        Ok(_) => {
+                            unrefused.push(format!("{name}, {shape}, {case}, {route}: decoded"))
+                        }
+                        Err(error) => {
+                            let text = format!("{error:#}");
+                            if !is_refusal(&error) || !text.contains(named) {
+                                unrefused.push(format!("{name}, {shape}, {case}, {route}: {text}"));
+                            }
+                        }
+                    }
+                }
+            };
+            // The positional preemption forms in a keyed envelope too.
+            for (case, value) in &format_cases[1..] {
+                let bytes = serde_json::to_vec(value).unwrap();
+                routes("keyed", case, &bytes, "record format Some(999)");
+            }
+            // A valid version 1 whose header the probe does not read as ours.
+            let mut misread = Vec::new();
+            for (shape, levels) in &shapes {
+                let reshaped = |base: &serde_json::Value| {
+                    let mut value = base.clone();
+                    for (at, fields) in levels {
+                        positional(&mut value, at, fields);
+                    }
+                    serde_json::to_vec(&value).unwrap()
+                };
+                for (case, value, named) in &header_cases {
+                    routes(shape, case, &reshaped(value), named);
+                }
+                for (case, value) in &format_cases {
+                    routes(shape, case, &reshaped(value), "record format Some(999)");
+                }
+                // Controls: a valid version 1 decodes, and its header reads as
+                // ours; a broken version 1 keeps its decoding error.
+                let valid = reshaped(&v1);
+                let file = directory.path().join(format!("{name}-v1.json"));
+                std::fs::write(&file, &valid).unwrap();
+                Recording::read(&file)
+                    .unwrap_or_else(|e| panic!("{name}, {shape}, version 1, read: {e:#}"));
+                Recording::decode(&valid)
+                    .unwrap_or_else(|e| panic!("{name}, {shape}, version 1, decode: {e:#}"));
+                let header = probe_schedule_header(&valid);
+                if header != ScheduleHeader::Ours(1) {
+                    misread.push(format!("{name}, {shape}, version 1, header: {header:?}"));
+                }
+                // The probes read what the reader decodes, in every shape: the
+                // stream's version (1, or 2 with its table), and the record
+                // format and time-skip count.
+                let anchored_version = detcore_model::schedule::boundary::ANCHORED_VERSION;
+                for (version, bytes) in [(1, valid.clone()), (anchored_version, reshaped(&v2))] {
+                    let decoded = Recording::read_fingerprinted(&mut Cursor::new(&bytes[..]), true)
+                        .map(|(decoded, _)| decoded)
+                        .unwrap_or_else(|e| panic!("{name}, {shape}, version {version}: {e:#}"));
+                    let Recording::Boundaries(boundary) = &decoded else {
+                        panic!("{name}, {shape}, version {version}: no slice-boundary recording")
+                    };
+                    let decoded_version = if boundary.schedule().anchors().is_some() {
+                        anchored_version
+                    } else {
+                        1
+                    };
+                    let header = probe_schedule_header(&bytes);
+                    if decoded_version != version || header != ScheduleHeader::Ours(version) {
+                        misread.push(format!(
+                            "{name}, {shape}, version {version}: decoded as version \
+                             {decoded_version}, header {header:?}"
+                        ));
+                    }
+                    let expected = ProbedFormat {
+                        format: decoded.format_version(),
+                        time_skips: decoded.time_skips().map_or(0, <[_]>::len),
+                    };
+                    match probe_format(&bytes) {
+                        Ok(probed) if probed == expected => {}
+                        probed => misread.push(format!(
+                            "{name}, {shape}, version {version}: format {probed:?}, decoded \
+                             {expected:?}"
+                        )),
+                    }
+                }
+                let broken = reshaped(&edit(&v1, &|value| {
+                    value.pointer_mut(&schedule).unwrap()["record_count"] = 999.into();
+                }));
+                let file = directory.path().join(format!("{name}-v1-broken.json"));
+                std::fs::write(&file, &broken).unwrap();
+                for error in [
+                    Recording::read(&file).unwrap_err(),
+                    Recording::decode(&broken).unwrap_err(),
+                ] {
+                    assert!(
+                        !is_refusal(&error),
+                        "{name}, {shape}, version 1, broken: {error:#}"
+                    );
+                }
+            }
+            unrefused.extend(misread);
+        }
+        assert!(
+            unrefused.is_empty(),
+            "{} cases and routes not refused by name:\n{}",
+            unrefused.len(),
+            unrefused.join("\n")
+        );
+    }
+
+    /// A deserializer that reads nothing: it records the field list a
+    /// serde-derived struct's reader passes to `deserialize_struct`.
+    #[derive(Default)]
+    struct FieldCapture(std::cell::Cell<&'static [&'static str]>);
+
+    impl<'de> serde::Deserializer<'de> for &FieldCapture {
+        type Error = serde::de::value::Error;
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom(
+                "only a struct's field list is read",
+            ))
+        }
+        fn deserialize_struct<V: serde::de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.0.set(fields);
+            Err(serde::de::Error::custom("the field list is read"))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    /// The probes read each envelope level by the reader's own field list:
+    /// every mirror's list is the real type's, as serde's derived reader
+    /// states it, so a field's positional place in the probe is its place in
+    /// the reader, and a reordered or renamed field fails here instead of
+    /// moving a probe silently. Each mirror reads a field of its own list.
+    #[test]
+    fn the_probes_read_each_envelope_by_the_readers_field_list() {
+        use serde::de::IgnoredAny;
+        let fields = |read: &dyn Fn(&FieldCapture)| {
+            let capture = FieldCapture::default();
+            read(&capture);
+            capture.0.get()
+        };
+        assert_eq!(
+            fields(&|d| {
+                let _ = FormatProbe::deserialize(d);
+            }),
+            FORMAT_PROBE_FIELDS
+        );
+        assert_eq!(
+            fields(&|d| {
+                let _ = IdentityEnvelope::<IgnoredAny>::deserialize(d);
+            }),
+            IDENTITY_ENVELOPE_FIELDS
+        );
+        assert_eq!(
+            fields(&|d| {
+                let _ = IdentityBody::<IgnoredAny>::deserialize(d);
+            }),
+            IDENTITY_BODY_FIELDS
+        );
+        assert_eq!(
+            fields(&|d| {
+                let _ = Envelope::deserialize(d);
+            }),
+            ENVELOPE_FIELDS
+        );
+        assert_eq!(
+            fields(&|d| {
+                let _ = BoundaryWire::deserialize(d);
+            }),
+            BOUNDARY_FIELDS
+        );
+        assert_eq!(
+            fields(&|d| {
+                let _ = crate::preemptions::record_serde::deserialize_marked(d);
+            }),
+            MARKED_FIELDS
+        );
+        let raw = fields(&|d| {
+            let _ = crate::preemptions::record_serde::deserialize_raw_record(d);
+        });
+        assert_eq!(
+            raw.get(RAW_FORMAT_VERSION_AT),
+            Some(&"format_version"),
+            "{raw:?}"
+        );
+        assert_eq!(raw.get(RAW_TIME_SKIPS_AT), Some(&"time_skips"), "{raw:?}");
+        for (fields, reads) in [
+            (IdentityMarker::FIELDS, IdentityMarker::READS),
+            (BoundaryMarker::FIELDS, BoundaryMarker::READS),
+            (IdentityTop::FIELDS, IdentityTop::READS),
+            (IdentityRecording::FIELDS, IdentityRecording::READS),
+            (EnvelopeRecording::FIELDS, EnvelopeRecording::READS),
+            (BoundaryPreemptions::FIELDS, BoundaryPreemptions::READS),
+            (BoundarySchedule::FIELDS, BoundarySchedule::READS),
+            (MarkedRecord::FIELDS, MarkedRecord::READS),
+        ] {
+            assert!(fields.contains(&reads), "{reads} is not in {fields:?}");
+        }
+    }
+
+    /// A buffer that parses when it is classified after a failed read means
+    /// the input changed between the passes. That is the error, not a refusal.
+    #[test]
+    fn a_failed_read_whose_buffer_parses_is_an_input_change() {
+        let changed = classify_undecodable(&sample(true).encode().unwrap());
+        assert_eq!(changed.to_string(), INPUT_CHANGED);
+        assert!(
+            !changed
+                .chain()
+                .any(|cause| cause.is::<crate::preemptions::RecordFormatRefusal>()),
+            "{changed:#}"
+        );
+    }
+
+    /// A first parsing pass that fails reading its input stands as that I/O
+    /// error (`serde_json` reports it in its I/O category): the input is not
+    /// read again to classify it. So when a second read would parse, the
+    /// failure is not reported as a changed input, and when a second read
+    /// would hold an undecodable version-2 stream, it is not refused by a
+    /// header the failed pass did not read. The reader fails once with EIO and
+    /// then reads its bytes in full; the controls read the same bytes without
+    /// the failure.
+    #[test]
+    fn a_first_pass_io_failure_stands_as_itself() {
+        /// A seekable input whose first read fails with EIO.
+        struct FailsOnce {
+            input: Cursor<Vec<u8>>,
+            failed: bool,
+        }
+        impl Read for FailsOnce {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                if !self.failed {
+                    self.failed = true;
+                    return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                }
+                self.input.read(bytes)
+            }
+        }
+        impl Seek for FailsOnce {
+            fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+                self.input.seek(position)
+            }
+        }
+        let is_refusal = |error: &anyhow::Error| {
+            error
+                .chain()
+                .any(|cause| cause.is::<crate::preemptions::RecordFormatRefusal>())
+        };
+        let decodable = sample(true).encode().unwrap();
+        let mut version_2: serde_json::Value = serde_json::from_slice(&decodable).unwrap();
+        version_2["slice_boundary_recording"]["schedule"]["version"] = 2.into();
+        let version_2 = serde_json::to_vec(&version_2).unwrap();
+        // Controls: read without the failure, the first decodes and the second
+        // is refused as a version-2 stream.
+        Recording::read_from(&mut Cursor::new(decodable.clone())).unwrap();
+        let refusal = Recording::read_from(&mut Cursor::new(version_2.clone())).unwrap_err();
+        assert!(
+            is_refusal(&refusal) && format!("{refusal:#}").contains("version-2 stream"),
+            "{refusal:#}"
+        );
+        for (case, bytes) in [
+            ("a record that decodes", decodable),
+            ("an undecodable version-2 record", version_2),
+        ] {
+            let mut input = FailsOnce {
+                input: Cursor::new(bytes),
+                failed: false,
+            };
+            let error = Recording::read_from(&mut input).unwrap_err();
+            assert!(
+                error
+                    .chain()
+                    .filter_map(|cause| cause.downcast_ref::<serde_json::Error>())
+                    .any(serde_json::Error::is_io),
+                "{case}: not the I/O error: {error:#}"
+            );
+            assert!(!is_refusal(&error), "{case}: refused: {error:#}");
+            assert!(
+                !format!("{error:#}").contains(INPUT_CHANGED),
+                "{case}: reported as a changed input: {error:#}"
+            );
+        }
+    }
+
+    /// The classification by header covers syntactically complete JSON only.
+    /// A record truncated after a complete stream header (an unread version
+    /// 3, or version 2), its schedule keyed or positional, plain and
+    /// identity-wrapped, and the same record followed by trailing data, keep
+    /// their decoding errors through `read` and `decode`, never a refusal by
+    /// that header: every probe parses the whole document. Each record is
+    /// written with its header first, as every writer writes it, and cut just
+    /// after that header, halfway through the rest (inside its body), and
+    /// before its last byte. The control: each record whole is refused by its
+    /// header.
+    #[test]
+    fn a_record_that_is_not_complete_json_keeps_its_decoding_error() {
+        use detcore_model::schedule::boundary::AnchorMark;
+        let Recording::Boundaries(valid) = sample(true) else {
+            unreachable!()
+        };
+        let records = valid.schedule().records().to_vec();
+        let anchored = serde_json::to_value(
+            Schedule::with_anchors(
+                records.clone(),
+                vec![AnchorMark {
+                    index: 0,
+                    granted: Some(1),
+                    committed_time: Some(LogicalTime::from_nanos(123)),
+                }],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let wrapped = Recording::Boundaries(
+            BoundaryRecording::new(
+                PreemptionRecord::from_sched_events_with_identity(
+                    vec![],
+                    Some(crate::clock_identity::test_sources::known()),
+                ),
+                Schedule::new(records).unwrap(),
+            )
+            .unwrap(),
+        );
+        let is_refusal = |error: &anyhow::Error| {
+            error
+                .chain()
+                .any(|cause| cause.is::<crate::preemptions::RecordFormatRefusal>())
+        };
+        // A schedule's text with its header written first, as every writer
+        // writes it, whatever order `serde_json` gives an object's keys: keyed,
+        // its protocol and version before its other fields; positional, as its
+        // first two elements. With it, the header's own text, which the
+        // schedule's text starts with.
+        let header_first = |schedule: &serde_json::Value, version: u32| -> (String, String) {
+            let Some(fields) = schedule.as_object() else {
+                let header = format!(r#"["hermit-slice-boundaries",{version}"#);
+                return (serde_json::to_string(schedule).unwrap(), header);
+            };
+            let header = format!(r#"{{"protocol":"hermit-slice-boundaries","version":{version}"#);
+            let mut body = fields.clone();
+            body.remove("protocol");
+            body.remove("version");
+            let body = serde_json::to_string(&serde_json::Value::Object(body)).unwrap();
+            (format!("{header},{}", &body[1..]), header)
+        };
+        // A keyed schedule in the positional encoding its reader also takes.
+        let positional = |keyed: &serde_json::Value| {
+            serde_json::Value::Array(
+                [
+                    "protocol",
+                    "version",
+                    "record_count",
+                    "boundary_count",
+                    "records",
+                ]
+                .iter()
+                .map(|field| keyed[*field].clone())
+                .chain(keyed.get("anchors").cloned())
+                .collect(),
+            )
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("record.json");
+        let mut wrong = Vec::new();
+        for (name, recording, envelope) in [
+            ("plain", sample(true), "/slice_boundary_recording"),
+            (
+                "wrapped",
+                wrapped,
+                "/rcb_history/recording/slice_boundary_recording",
+            ),
+        ] {
+            let v1: serde_json::Value =
+                serde_json::from_slice(&recording.encode().unwrap()).unwrap();
+            let at = format!("{envelope}/schedule");
+            let mut keyed_v3 = v1.pointer(&at).unwrap().clone();
+            keyed_v3["version"] = 3.into();
+            for (case, schedule, version, named) in [
+                (
+                    "keyed version 3",
+                    keyed_v3.clone(),
+                    3,
+                    "UnsupportedProtocol",
+                ),
+                ("keyed version 2", anchored.clone(), 2, "stop-anchor table"),
+                (
+                    "positional version 3",
+                    positional(&keyed_v3),
+                    3,
+                    "UnsupportedProtocol",
+                ),
+                (
+                    "positional version 2",
+                    positional(&anchored),
+                    2,
+                    "stop-anchor table",
+                ),
+            ] {
+                let (schedule_text, header) = header_first(&schedule, version);
+                assert!(schedule_text.starts_with(&header), "{name}, {case}");
+                let mut value = v1.clone();
+                *value.pointer_mut(&at).unwrap() = "@@SCHEDULE@@".into();
+                let whole = serde_json::to_string(&value)
+                    .unwrap()
+                    .replace("\"@@SCHEDULE@@\"", &schedule_text);
+                assert_eq!(whole.matches(&schedule_text).count(), 1, "{name}, {case}");
+                // Just after the header.
+                let end = whole.find(&schedule_text).unwrap() + header.len();
+                let whole = whole.into_bytes();
+                // The control: whole, the record is refused by its header.
+                std::fs::write(&file, &whole).unwrap();
+                for (route, result) in [
+                    ("read", Recording::read(&file)),
+                    ("decode", Recording::decode(&whole)),
+                ] {
+                    let refused = match &result {
+                        Ok(_) => false,
+                        Err(error) => is_refusal(error) && format!("{error:#}").contains(named),
+                    };
+                    if !refused {
+                        wrong.push(format!("{name}, {case}, whole, {route}: {result:?}"));
+                    }
+                }
+                let cuts = [end, (end + whole.len()) / 2, whole.len() - 1];
+                let mut broken: Vec<(String, Vec<u8>)> = cuts
+                    .into_iter()
+                    .map(|cut| (format!("cut at byte {cut}"), whole[..cut].to_vec()))
+                    .collect();
+                for trailing in [&b" x"[..], &b" {}"[..], &b"\n0"[..]] {
+                    let mut bytes = whole.clone();
+                    bytes.extend_from_slice(trailing);
+                    broken.push((format!("followed by {trailing:?}"), bytes));
+                }
+                for (how, bytes) in broken {
+                    std::fs::write(&file, &bytes).unwrap();
+                    for (route, result) in [
+                        ("read", Recording::read(&file)),
+                        ("decode", Recording::decode(&bytes)),
+                    ] {
+                        let kept = match &result {
+                            Ok(_) => false,
+                            Err(error) => !is_refusal(error),
+                        };
+                        if !kept {
+                            wrong.push(format!("{name}, {case}, {how}, {route}: {result:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} cases and routes with the wrong outcome:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// A duplicated key decides the classification by the reader's actual
+    /// dispatch (`find_recording`), with no dispatch of its own and no
+    /// admission. The probes read only the markers and fields the reader
+    /// reads, and refuse a second of one of those, so then the decoding error
+    /// stands: a duplicated schedule, and a duplicated version in one
+    /// schedule, each with versions 1 and 3 in both orders, a duplicated
+    /// `rcb_history`, and a duplicated `slice_boundary_recording` with no
+    /// `rcb_history`. A duplicated `slice_boundary_recording` beside
+    /// `rcb_history` is not read (the reader reads the identity envelope's
+    /// recording alone), so the inner recording still classifies: its unread
+    /// header, its version 2 and its unread record format are refused by
+    /// name, and its broken version 1 keeps its decoding error. A duplicated
+    /// `format_version`, 999 and 1 in both orders, is no format, so beside an
+    /// unread header the header refusal wins. Plain and identity-wrapped where
+    /// the case allows, through `read` and `decode`. Every case is tried, and
+    /// all with the wrong outcome are reported together.
+    #[test]
+    fn duplicated_keys_keep_the_readers_dispatch() {
+        let Recording::Boundaries(valid) = sample(true) else {
+            unreachable!()
+        };
+        let wrapped = Recording::Boundaries(
+            BoundaryRecording::new(
+                PreemptionRecord::from_sched_events_with_identity(
+                    vec![],
+                    Some(crate::clock_identity::test_sources::known()),
+                ),
+                Schedule::new(valid.schedule().records().to_vec()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let is_refusal = |error: &anyhow::Error| {
+            error
+                .chain()
+                .any(|cause| cause.is::<crate::preemptions::RecordFormatRefusal>())
+        };
+        let text = |value: &serde_json::Value| serde_json::to_string(value).unwrap();
+        // `object`'s text with `keys` (each a name and a value's text) written
+        // before its own: a duplicated key, which a `serde_json::Value` cannot
+        // hold.
+        let prepend = |object: &serde_json::Value, keys: &[(&str, String)]| {
+            let head = keys
+                .iter()
+                .map(|(name, value)| format!("\"{name}\":{value}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let rest = text(object);
+            if rest == "{}" {
+                format!("{{{head}}}")
+            } else {
+                format!("{{{head},{}", &rest[1..])
+            }
+        };
+        // `base`'s text with the value at `at` replaced by the text
+        // `replacement`.
+        let splice = |base: &serde_json::Value, at: &str, replacement: &str| {
+            let mut value = base.clone();
+            *value.pointer_mut(at).unwrap() = "@@SPLICED@@".into();
+            let written = text(&value);
+            assert_eq!(written.matches("\"@@SPLICED@@\"").count(), 1, "{written}");
+            written.replace("\"@@SPLICED@@\"", replacement)
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("record.json");
+        let mut wrong = Vec::new();
+        // Each case's outcome: a refusal naming `named`, or with `None` the
+        // decoding error; never a decoded record.
+        let mut check = |case: String, written: String, named: Option<&str>| {
+            std::fs::write(&file, &written).unwrap();
+            for (route, result) in [
+                ("read", Recording::read(&file)),
+                ("decode", Recording::decode(written.as_bytes())),
+            ] {
+                let (right, shown) = match &result {
+                    Ok(_) => (false, "decoded".to_owned()),
+                    Err(error) => {
+                        let shown = format!("{error:#}");
+                        let right = match named {
+                            Some(named) => is_refusal(error) && shown.contains(named),
+                            None => !is_refusal(error),
+                        };
+                        (right, shown)
+                    }
+                };
+                if !right {
+                    wrong.push(format!("{case}, {route}, expected {named:?}: {shown}"));
+                }
+            }
+        };
+        for (name, recording, envelope) in [
+            ("plain", sample(true), "/slice_boundary_recording"),
+            (
+                "wrapped",
+                wrapped,
+                "/rcb_history/recording/slice_boundary_recording",
+            ),
+        ] {
+            let v1: serde_json::Value =
+                serde_json::from_slice(&recording.encode().unwrap()).unwrap();
+            let schedule = format!("{envelope}/schedule");
+            let preemptions = format!("{envelope}/preemptions");
+            let with = |at: &str, field: &str, new: serde_json::Value| {
+                let mut value = v1.clone();
+                value.pointer_mut(at).unwrap()[field] = new;
+                value
+            };
+            let unread = with(&schedule, "version", 3.into());
+            let version_2 = with(&schedule, "version", 2.into());
+            let unread_format = with(&preemptions, "format_version", 999.into());
+            let broken = with(&schedule, "record_count", 999.into());
+            // Controls: the record decodes, and each variant, with no key
+            // duplicated, is refused by name or keeps its decoding error.
+            Recording::decode(text(&v1).as_bytes())
+                .unwrap_or_else(|e| panic!("{name}, version 1: {e:#}"));
+            let variants = [
+                ("an unread header", &unread, Some("UnsupportedProtocol")),
+                ("version 2", &version_2, Some("version-2 stream")),
+                (
+                    "an unread record format",
+                    &unread_format,
+                    Some("record format Some(999)"),
+                ),
+                ("a broken version 1", &broken, None),
+            ];
+            for (case, value, named) in variants {
+                check(format!("{name}, {case}"), text(value), named);
+            }
+            // A duplicated schedule, and a duplicated version in one schedule,
+            // versions 1 and 3 in both orders: the decoding error stands.
+            let keyed_v1 = v1.pointer(&schedule).unwrap();
+            let keyed_v3 = unread.pointer(&schedule).unwrap();
+            let mut beside_schedule = v1.pointer(envelope).unwrap().clone();
+            beside_schedule.as_object_mut().unwrap().remove("schedule");
+            let mut versionless = keyed_v1.clone();
+            versionless.as_object_mut().unwrap().remove("version");
+            for (order, (first, first_version), (second, second_version)) in [
+                ("1, then 3", (keyed_v1, 1), (keyed_v3, 3)),
+                ("3, then 1", (keyed_v3, 3), (keyed_v1, 1)),
+            ] {
+                let schedules = prepend(
+                    &beside_schedule,
+                    &[("schedule", text(first)), ("schedule", text(second))],
+                );
+                check(
+                    format!("{name}, a duplicated schedule, versions {order}"),
+                    splice(&v1, envelope, &schedules),
+                    None,
+                );
+                let versions = prepend(
+                    &versionless,
+                    &[
+                        ("version", first_version.to_string()),
+                        ("version", second_version.to_string()),
+                    ],
+                );
+                check(
+                    format!("{name}, a duplicated schedule version, {order}"),
+                    splice(&v1, &schedule, &versions),
+                    None,
+                );
+            }
+            // A duplicated `format_version`, 999 and 1 in both orders, is no
+            // format, so beside an unread header the header refusal wins.
+            let mut formatless = unread.pointer(&preemptions).unwrap().clone();
+            formatless.as_object_mut().unwrap().remove("format_version");
+            for (first, second) in [(999, 1), (1, 999)] {
+                let formats = prepend(
+                    &formatless,
+                    &[
+                        ("format_version", first.to_string()),
+                        ("format_version", second.to_string()),
+                    ],
+                );
+                check(
+                    format!(
+                        "{name}, a duplicated format_version, {first} then {second}, beside an \
+                         unread header"
+                    ),
+                    splice(&unread, &preemptions, &formats),
+                    Some("UnsupportedProtocol"),
+                );
+            }
+            if name == "plain" {
+                // A duplicated `slice_boundary_recording` with no
+                // `rcb_history`: the dispatch reads that marker, so the
+                // decoding error stands.
+                let inner = text(&unread["slice_boundary_recording"]);
+                check(
+                    format!("{name}, a duplicated slice_boundary_recording"),
+                    format!(
+                        "{{\"slice_boundary_recording\":{inner},\
+                         \"slice_boundary_recording\":{inner}}}"
+                    ),
+                    None,
+                );
+                continue;
+            }
+            // A duplicated `rcb_history`: the dispatch reads that marker, so
+            // the decoding error stands.
+            let body = text(&unread["rcb_history"]);
+            check(
+                format!("{name}, a duplicated rcb_history"),
+                format!("{{\"rcb_history\":{body},\"rcb_history\":{body}}}"),
+                None,
+            );
+            // A duplicated `slice_boundary_recording` beside `rcb_history` is
+            // not read, so the identity envelope's recording still classifies
+            // as the reader reads it.
+            let stray = text(&v1["rcb_history"]["recording"]["slice_boundary_recording"]);
+            for (case, value, named) in variants {
+                let body = text(&value["rcb_history"]);
+                check(
+                    format!(
+                        "{name}, a duplicated slice_boundary_recording beside rcb_history, {case}"
+                    ),
+                    format!(
+                        "{{\"slice_boundary_recording\":{stray},\
+                         \"slice_boundary_recording\":{stray},\"rcb_history\":{body}}}"
+                    ),
+                    named,
+                );
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} cases and routes with the wrong outcome:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// One rule refuses a version-2 stream, a stop-anchor table this build
+    /// does not check, whether or not the stream decodes
+    /// (`Recording::refuse_unchecked_stop_anchors` for one that decodes,
+    /// `refuse_undecodable_format` for one that does not). For each stream
+    /// version this build reads, plain and identity-wrapped, through `read`
+    /// and `decode`, a record that decodes is refused by policy exactly when
+    /// the same record made undecodable (a record-count mismatch) is: version
+    /// 2 both ways, version 1 neither way. A build that stopped refusing one
+    /// without the other fails here.
+    #[test]
+    fn decodable_and_undecodable_streams_of_one_version_are_refused_alike() {
+        use detcore_model::schedule::boundary::ANCHORED_VERSION;
+        use detcore_model::schedule::boundary::AnchorMark;
+        let Recording::Boundaries(valid) = sample(true) else {
+            unreachable!()
+        };
+        let records = valid.schedule().records().to_vec();
+        let schedule = |version: u32| {
+            if version == ANCHORED_VERSION {
+                Schedule::with_anchors(
+                    records.clone(),
+                    vec![AnchorMark {
+                        index: 0,
+                        granted: Some(1),
+                        committed_time: Some(LogicalTime::from_nanos(123)),
+                    }],
+                )
+                .unwrap()
+            } else {
+                Schedule::new(records.clone()).unwrap()
+            }
+        };
+        let identified = PreemptionRecord::from_sched_events_with_identity(
+            vec![],
+            Some(crate::clock_identity::test_sources::known()),
+        );
+        let is_refusal = |error: &anyhow::Error| {
+            error
+                .chain()
+                .any(|cause| cause.is::<crate::preemptions::RecordFormatRefusal>())
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("record.json");
+        for version in [1, ANCHORED_VERSION] {
+            for (name, preemptions, at) in [
+                (
+                    "plain",
+                    valid.preemptions.clone(),
+                    "/slice_boundary_recording/schedule",
+                ),
+                (
+                    "wrapped",
+                    identified.clone(),
+                    "/rcb_history/recording/slice_boundary_recording/schedule",
+                ),
+            ] {
+                let decodable = Recording::Boundaries(
+                    BoundaryRecording::new(preemptions, schedule(version)).unwrap(),
+                )
+                .encode()
+                .unwrap();
+                let mut broken: serde_json::Value = serde_json::from_slice(&decodable).unwrap();
+                broken.pointer_mut(at).unwrap()["record_count"] = 999.into();
+                let undecodable = serde_json::to_vec(&broken).unwrap();
+                assert!(
+                    Recording::read_fingerprinted(&mut Cursor::new(&decodable[..]), true).is_ok(),
+                    "{name}, version {version}: the record does not decode"
+                );
+                assert!(
+                    Recording::read_fingerprinted(&mut Cursor::new(&undecodable[..]), true)
+                        .is_err(),
+                    "{name}, version {version}: the broken record decodes"
+                );
+                let refused = |bytes: &[u8]| {
+                    std::fs::write(&file, bytes).unwrap();
+                    let by_read = Recording::read(&file).is_err_and(|error| is_refusal(&error));
+                    let by_decode = Recording::decode(bytes).is_err_and(|error| is_refusal(&error));
+                    assert_eq!(
+                        by_read, by_decode,
+                        "{name}, version {version}: read and decode disagree"
+                    );
+                    by_read
+                };
+                let (decodable_refused, undecodable_refused) =
+                    (refused(&decodable), refused(&undecodable));
+                assert_eq!(
+                    decodable_refused, undecodable_refused,
+                    "{name}, version {version}: a record that decodes is refused: \
+                     {decodable_refused}; one that does not: {undecodable_refused}"
+                );
+                assert_eq!(
+                    decodable_refused,
+                    version == ANCHORED_VERSION,
+                    "{name}, version {version}"
+                );
+            }
+        }
+    }
+
+    /// The header probe reads only a slice-boundary schedule's protocol and
+    /// version, plain or identity-wrapped (then only the envelope's), keyed or
+    /// positional, whatever else the record holds. Anything it cannot read for
+    /// certain (no header, a short positional one, a probed value of the wrong
+    /// type, a duplicated probed key, a null identity envelope, text that is
+    /// not JSON) is Absent.
+    #[test]
+    fn the_schedule_header_probe_reads_only_the_header() {
+        let header = |text: &str| probe_schedule_header(text.as_bytes());
+        let ours = r#""protocol":"hermit-slice-boundaries""#;
+        assert_eq!(
+            header(&format!(
+                r#"{{"slice_boundary_recording":{{"x":[1,{{}}],"schedule":{{{ours},"version":1,"records":7}}}}}}"#
+            )),
+            ScheduleHeader::Ours(1)
+        );
+        assert_eq!(
+            header(&format!(
+                r#"{{"rcb_history":{{"recording":{{"slice_boundary_recording":{{"schedule":{{"version":2,{ours}}}}}}}}}}}"#
+            )),
+            ScheduleHeader::Ours(2)
+        );
+        assert_eq!(
+            header(&format!(
+                r#"{{"slice_boundary_recording":{{"schedule":{{{ours},"version":3}}}}}}"#
+            )),
+            ScheduleHeader::Unread {
+                protocol: "hermit-slice-boundaries".to_owned(),
+                version: 3
+            }
+        );
+        // Positional, as the schedule's reader also takes it, its body skipped.
+        assert_eq!(
+            header(
+                r#"{"slice_boundary_recording":{"schedule":["hermit-slice-boundaries",3,0,0,[]]}}"#
+            ),
+            ScheduleHeader::Unread {
+                protocol: "hermit-slice-boundaries".to_owned(),
+                version: 3
+            }
+        );
+        assert_eq!(
+            header(
+                r#"{"rcb_history":{"recording":{"slice_boundary_recording":{"schedule":["hermit-slice-boundaries",2,1,0,[{"x":1}],null]}}}}"#
+            ),
+            ScheduleHeader::Ours(2)
+        );
+        assert_eq!(
+            header(r#"{"slice_boundary_recording":{"schedule":["someone-else",1]}}"#),
+            ScheduleHeader::Unread {
+                protocol: "someone-else".to_owned(),
+                version: 1
+            }
+        );
+        // In the identity envelope, only its recording's header is read, as the
+        // reader reads the record.
+        assert_eq!(
+            header(
+                r#"{"slice_boundary_recording":{"schedule":{"protocol":"hermit-slice-boundaries","version":1}},"rcb_history":{"recording":{"slice_boundary_recording":{"schedule":{"protocol":"hermit-slice-boundaries","version":3}}}}}"#
+            ),
+            ScheduleHeader::Unread {
+                protocol: "hermit-slice-boundaries".to_owned(),
+                version: 3
+            }
+        );
+        for absent in [
+            r#"{"per_thread":{},"global":[]}"#.to_owned(),
+            r#"{"slice_boundary_recording":{"schedule":["hermit-slice-boundaries"]}}"#.to_owned(),
+            r#"{"slice_boundary_recording":{"schedule":["hermit-slice-boundaries","1",0]}}"#
+                .to_owned(),
+            r#"{"slice_boundary_recording":{"schedule":[7,1]}}"#.to_owned(),
+            format!(
+                r#"{{"slice_boundary_recording":{{"schedule":{{{ours},"version":3}}}},"rcb_history":null}}"#
+            ),
+            format!(
+                r#"{{"slice_boundary_recording":{{"schedule":{{{ours},{ours},"version":1}}}}}}"#
+            ),
+            format!(r#"{{"slice_boundary_recording":{{"schedule":{{{ours}}}}}}}"#),
+            format!(r#"{{"slice_boundary_recording":{{"schedule":{{{ours},"version":"1"}}}}}}"#),
+            format!(
+                r#"{{"slice_boundary_recording":{{"schedule":{{{ours},"version":1,"version":2}}}}}}"#
+            ),
+            "not json".to_owned(),
+        ] {
+            assert_eq!(header(&absent), ScheduleHeader::Absent, "{absent}");
+        }
     }
 
     /// A boundary replay takes no background starts, so a boundary recording

@@ -1866,3 +1866,77 @@ fn a_budget_ends_analyze_with_a_partial_report_that_resume_finishes() {
     }
     assert_no_workspace_left(label, &tmp_dir, &said);
 }
+
+/// A recording that cannot be decoded, whose slice-boundary stream header states
+/// version 2, is refused by `hermit analyze` (`--run1-preemptions`) and by
+/// `hermit bisect` (`--good`, `--bad`) as the policy refusal, named, by their
+/// format pre-check (`refuse_unread_record_formats`), before either reads the
+/// recording's settings.
+#[test]
+#[ignore = "requires PMU and mount namespaces; selected by the calibrated analyze validation node"]
+fn analyze_and_bisect_refuse_an_undecodable_stream_record_by_its_header() {
+    let _guard = analyze_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("version-2-no-table.json");
+    fs::write(
+        &record,
+        serde_json::to_vec(&serde_json::json!({
+            "slice_boundary_recording": {
+                "preemptions": {"per_thread": {}, "global": []},
+                "schedule": {
+                    "protocol": "hermit-slice-boundaries", "version": 2,
+                    "record_count": 0, "boundary_count": 0, "records": []
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let path = record.to_str().unwrap();
+    let run1 = format!("--run1-preemptions={path}");
+    let good = format!("--good={path}");
+    let bad = format!("--bad={path}");
+    for (label, args) in [
+        (
+            "analyze",
+            vec![
+                "analyze",
+                "--target-exit-code=0",
+                run1.as_str(),
+                "--",
+                "--",
+                "/bin/true",
+            ],
+        ),
+        (
+            "bisect",
+            vec![
+                "bisect",
+                good.as_str(),
+                bad.as_str(),
+                "--target-exit-code=0",
+                "--",
+                "--",
+                "/bin/true",
+            ],
+        ),
+    ] {
+        let mut command = Command::new("timeout");
+        command
+            .args(["--signal=KILL", "30s"])
+            .arg(hermit_test::hermit_binary())
+            .args(&args);
+        let output = hermit_test::hermit_output(label, &mut command);
+        let combined = combined_output(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+            "{label}: {combined}"
+        );
+        assert!(combined.contains("version-2 stream"), "{label}: {combined}");
+        assert!(
+            combined.contains("HERMIT_POLICY_REFUSAL class=policy-refusal"),
+            "{label}: {combined}"
+        );
+    }
+}

@@ -15462,6 +15462,31 @@ impl RunOpts {
         Ok(())
     }
 
+    /// Refuse (exit 122) a replayed record this Hermit refuses by its format
+    /// (`refuse_unread_record_format_of`) before argument validation, whose
+    /// timeslice resolution (`resolve_chaos_timeslice_range`) reads the
+    /// records' settings and would otherwise report such a record as that
+    /// reader's parse error. Skipped under `--namespace-only`, which replays no
+    /// schedule, as `refuse_an_invalid_replayed_record` is. That mode does not
+    /// ignore the inputs entirely: its argument validation still reads each
+    /// replayed record's settings, so a record that reader cannot parse fails
+    /// there with its parse error (exit 125), as before this check.
+    fn refuse_unread_replayed_record_formats(&self) -> Result<(), Error> {
+        if self.namespace_only {
+            return Ok(());
+        }
+        let config = &self.det_opts.det_config;
+        for (option, path) in [
+            ("--replay-preemptions-from", &config.replay_preemptions_from),
+            ("--replay-schedule-from", &config.replay_schedule_from),
+        ] {
+            if let Some(path) = path {
+                refuse_unread_record_format_of(option, path)?;
+            }
+        }
+        Ok(())
+    }
+
     fn main_without_core_cleanup<A: super::backend_hook::BackendAdapter>(
         &mut self,
         global: &GlobalOpts,
@@ -15529,7 +15554,9 @@ impl RunOpts {
 
         // Argument validation and epoch reconciliation also come before stdin
         // is read: neither needs the input, and a run they refuse must not wait
-        // for it.
+        // for it. A record refused by its format is refused first, typed,
+        // since validation reads the replayed records' settings.
+        self.refuse_unread_replayed_record_formats()?;
         self.validate_args()?;
         // Right after validation, which may have turned the preemption timer
         // off, and still before stdin is read or anything is launched.
@@ -15550,7 +15577,7 @@ impl RunOpts {
         // on the Detcore route: a record failing its provenance is refused
         // for that specific reason even where its identity would also
         // refuse. The launch path validates again below. Namespace-only
-        // ignores schedule inputs entirely.
+        // replays no schedule, so it checks no provenance.
         if !self.namespace_only {
             detcore::preemptions::validate_chosen_provenance(&self.effective_det_config())?;
         }

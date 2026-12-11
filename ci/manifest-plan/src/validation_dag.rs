@@ -1,8 +1,10 @@
-// Copyright (c) Meta Platforms, Inc. and affiliates.
-// All rights reserved.
-//
-// This source code is licensed under the BSD-style license found in the
-// LICENSE file in the root directory of this source tree.
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
 
 //! Refresh and audit the generated partition of the committed validation DAG.
 
@@ -8860,8 +8862,9 @@ the host syscall-table test will fail by name\n"
     /// integrations (the six refusal/workspace/timeout cases, the
     /// racewrite selfcheck regression, the race finder's fd_reuse
     /// case and the verdict change's two) plus the resume change's
-    /// one, while hello-race pinpointing and the race-candidates
-    /// case are excluded for their tracked reasons.
+    /// one and the undecodable-record refusal's one, while hello-race
+    /// pinpointing and the race-candidates case are excluded for their
+    /// tracked reasons.
     #[test]
     fn the_pmu_analyze_node_runs_the_ignored_analyze_integrations() {
         let source = include_str!("../../../hermit-cli/tests/analyze.rs");
@@ -8880,6 +8883,8 @@ the host syscall-table test will fail by name\n"
             "analyze_reports_a_target_met_without_chaos_as_reproduced_without_the_schedule",
             // The resume change's.
             "a_budget_ends_analyze_with_a_partial_report_that_resume_finishes",
+            // The undecodable-record refusal's (analyze and bisect).
+            "analyze_and_bisect_refuse_an_undecodable_stream_record_by_its_header",
         ];
         for case in cases {
             assert!(

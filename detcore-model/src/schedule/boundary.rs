@@ -254,7 +254,7 @@ const PROTOCOL: &str = "hermit-slice-boundaries";
 /// A stream without a stop-anchor table.
 const VERSION: u32 = 1;
 /// A stream with a stop-anchor table.
-const ANCHORED_VERSION: u32 = 2;
+pub const ANCHORED_VERSION: u32 = 2;
 
 /// Named failures, carrying the stored stream index where applicable. These
 /// are errors, not recovery hints, skipped edits or successful partial replays.
@@ -321,6 +321,17 @@ impl std::error::Error for Error {}
 /// Whether this build reads streams of `protocol` at `version`.
 fn supported(protocol: &str, version: u32) -> bool {
     protocol == PROTOCOL && (version == VERSION || version == ANCHORED_VERSION)
+}
+
+/// Whether this build reads a slice-boundary stream whose header states
+/// `protocol` and `version`. A reader that cannot decode a stream can still
+/// refuse it by its header alone. That reaches further than decoding: decoding
+/// refuses a foreign stream by name only when no other error comes before its
+/// header, while a refusal by header alone also names a stream whose decoding
+/// fails first elsewhere (for example a body read before its header that this
+/// build cannot parse).
+pub fn reads_stream(protocol: &str, version: u32) -> bool {
+    supported(protocol, version)
 }
 
 /// Reads the header before the body, under this compatibility contract:

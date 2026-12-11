@@ -262,3 +262,71 @@ fn chaos_stress_stops_when_hermit_itself_fails() {
         "{stderr}"
     );
 }
+
+/// `sched-trace interpolate` refuses an input that cannot be decoded, and whose
+/// slice-boundary stream header states a version this Hermit does not read or
+/// version 2 (a stop-anchor table), as the policy refusal (exit 122), named, in
+/// either position. A version-1 input that fails keeps its own error.
+#[test]
+fn interpolate_refuses_an_undecodable_stream_record_by_its_header() {
+    let directory = tempfile::tempdir().unwrap();
+    let valid = schedule(PASSING_SCHEDULE);
+    let record = |name: &str, version: u32, record_count: u32| {
+        let path = directory.path().join(name);
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "slice_boundary_recording": {
+                    "preemptions": {"per_thread": {}, "global": []},
+                    "schedule": {
+                        "protocol": "hermit-slice-boundaries", "version": version,
+                        "record_count": record_count, "boundary_count": 0, "records": []
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        path
+    };
+    let interpolate = |a: &PathBuf, b: &PathBuf| {
+        hermit_verify(&[
+            "sched-trace",
+            "interpolate",
+            "50",
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+        ])
+    };
+    let mut unrefused = Vec::new();
+    for (refused, named) in [
+        (record("version-3.json", 3, 0), "UnsupportedProtocol"),
+        (record("version-2-no-table.json", 2, 0), "version-2 stream"),
+    ] {
+        for (a, b) in [(&refused, &valid), (&valid, &refused)] {
+            let output = interpolate(a, b);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if output.status.code() != Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT)
+                || !stderr.contains(named)
+            {
+                unrefused.push(format!("{a:?} {b:?}: {}: {stderr}", output.status));
+            }
+        }
+    }
+    assert!(
+        unrefused.is_empty(),
+        "{} inputs not refused by name:\n{}",
+        unrefused.len(),
+        unrefused.join("\n")
+    );
+    let broken = record("version-1-broken.json", 1, 99);
+    let output = interpolate(&broken, &valid);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert_ne!(
+        output.status.code(),
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("version-2 stream"), "{stderr}");
+}

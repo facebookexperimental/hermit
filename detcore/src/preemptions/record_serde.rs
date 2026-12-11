@@ -240,6 +240,23 @@ struct Marked {
     record: PreemptionRecord,
 }
 
+/// The legacy positional record's own reader, for the test that pins the
+/// format probe's positions to its field list (`boundary_recording`).
+#[cfg(test)]
+pub(super) fn deserialize_raw_record<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PreemptionRecord, D::Error> {
+    RawRecord::deserialize(deserializer)
+}
+
+/// The incomplete-record envelope's own reader, for the same test.
+#[cfg(test)]
+pub(super) fn deserialize_marked<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(), D::Error> {
+    Marked::deserialize(deserializer).map(|_| ())
+}
+
 impl Serialize for PreemptionRecord {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let Some(replay_departed_at) = self.replay_departed_at else {
