@@ -366,8 +366,10 @@ def rust_binary(
     unittests = None,
     allocator = None,
     default_strip_mode = None,
+    compile_env = None,
     test_deps = None,
     test_env = None,
+    test_compile_env = None,
     test_labels = None,
     test_srcs = None,
     test_run_env = None,
@@ -379,6 +381,8 @@ def rust_binary(
 ):
     _unused = (allocator, default_strip_mode, autocargo, unittests_miri)  # @unused
     deps = _fix_deps(deps or [])
+    if compile_env:
+        kwargs["env"] = compile_env
 
     # @lint-ignore BUCKLINT: avoid "Direct usage of native rules is not allowed."
     prelude.rust_binary(
@@ -397,7 +401,7 @@ def rust_binary(
             edition or _default_rust_edition(),
             rustc_flags + [_CFG_BUCK_BUILD],
             test_deps,
-            test_env,
+            test_compile_env or test_env,
             test_rustc_flags,
             test_srcs,
             test_labels,
