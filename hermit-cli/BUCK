@@ -200,7 +200,7 @@ rust_library(
                     ("reverie-loader", "//hermetic_infra/reverie:reverie-loader"),
                     ("ruzstd", "fbsource//third-party/rust:ruzstd"),
                     ("sha2", "fbsource//third-party/rust:sha2"),
-                    ("syn", "fbsource//third-party/rust:syn2"),
+                    ("syn", "fbsource//third-party/rust:syn-2"),
                 ],
             },
             # The OSS package's backend features (Cargo.toml), declared but
