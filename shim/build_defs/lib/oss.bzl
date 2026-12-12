@@ -136,7 +136,7 @@ IMPLICIT_REWRITE_RULES = {
         # Reindeer names its alias without the suffix.
         # scripts/check-buck-graph-drift.rs reads these entries.
         exact = {
-            "third-party/rust:sha2-010": "third-party/rust:sha2",
+            "third-party/rust:sha2-0-10": "third-party/rust:sha2",
         },
         dirs = [
             ("third-party", "third-party"),

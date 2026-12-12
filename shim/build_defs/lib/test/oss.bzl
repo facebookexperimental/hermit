@@ -129,7 +129,7 @@ def test_real_rules():
     # Spelled in two parts so that scripts/check-buck-graph-drift.rs, which
     # requires every third-party label in a tracked file to name a Reindeer
     # target, does not read this test's input as a dependency.
-    _test_target("fbsource//third-party/rust:" + "sha2-010", shim + "//third-party/rust:sha2", DEFAULT_REWRITE_CTX)
+    _test_target("fbsource//third-party/rust:" + "sha2-0-10", shim + "//third-party/rust:sha2", DEFAULT_REWRITE_CTX)
     _test_target("fbsource//third-party/rust:serde", shim + "//third-party/rust:serde", DEFAULT_REWRITE_CTX)
 
 def _test_macros(s: str, expected: str):
