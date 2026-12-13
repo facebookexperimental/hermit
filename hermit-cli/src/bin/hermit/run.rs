@@ -19910,7 +19910,12 @@ impl RunOpts {
             .context("Failed to create verification log files")?;
 
         let (log1_file, log1_path) = log1.into_parts();
-        let (log2_file, log2_path) = log2.into_parts();
+        // Run 2's log is kept by its path alone until run 2 starts. Open now,
+        // its descriptor would be inherited by run 1's container processes,
+        // which fork without an exec, so close-on-exec does not apply: the
+        // guest's PID 1 would hold run 2's log in run 1, one descriptor more
+        // than in run 2, which the guest reads as the size of /proc/1/fd.
+        let log2_path = log2.into_temp_path();
         let forwarded1_for_run = self.forwarded_detlog_plan_for_transport(transport)?;
         let forwarded2_for_run = self.forwarded_detlog_plan_for_transport(transport)?;
         let (forwarded1, forwarded2) = (
@@ -20211,6 +20216,11 @@ impl RunOpts {
         // housekeeping, and the comparison reports the divergence as before.
         restore_standard_fd_status_flags(fd_flags_before_run1);
 
+        let log2_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&log2_path)
+            .context("Failed to open the second run's verification log")?;
         crate::app::tracing::diagnostic_eprintln!(":: {}", "Run2...".yellow().bold());
         let super::backend_hook::PhysicalRun {
             output: out2,

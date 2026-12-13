@@ -59870,6 +59870,55 @@ fn analyze_refuses_a_virtual_timeout_before_accepting_a_target() {
     );
 }
 
+/// `--verify`'s two runs give the guest's PID 1 the same number of open
+/// descriptors, so a guest that stats `/proc/1/fd` reads the same size in
+/// both. Only the count is compared: the two runs' descriptor numbers can
+/// still differ (the pinned-CPU file and its socket). Linux reports a
+/// process's open descriptor count as the size of `/proc/<pid>/fd`, with no
+/// access check on the directory itself (fs/proc/fd.c `proc_fd_getattr`,
+/// `proc_readfd_count`); a kernel without that reports 0, so the test skips
+/// by name where the host's own `/proc/self/fd` reads 0.
+/// Before, the controller held run 2's log open while run 1 ran. Run 1's
+/// container processes fork without an exec, so close-on-exec does not apply,
+/// and run 1's PID 1 held run 2's log as well as its own: one descriptor more
+/// than in run 2, a divergence at L2.
+#[test]
+fn verify_gives_the_guests_pid_1_the_same_descriptor_count_in_both_runs() {
+    let test = "verify_gives_the_guests_pid_1_the_same_descriptor_count_in_both_runs";
+    // The test process holds descriptors of its own, so a size of 0 for its
+    // own descriptor directory means the kernel does not report the count.
+    let host_count = match fs::metadata("/proc/self/fd") {
+        Ok(meta) => meta.len(),
+        Err(err) => panic!("{test}: cannot read the metadata of /proc/self/fd: {err}"),
+    };
+    if host_count == 0 {
+        let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
+            .unwrap_or_else(|err| panic!("{test}: cannot read /proc/sys/kernel/osrelease: {err}"));
+        let reason = format!(
+            "this kernel ({}) does not report /proc/<pid>/fd's open-descriptor count as its \
+             size (minimum kernel unverified)",
+            kernel.trim()
+        );
+        // The SKIPPED line goes to the stderr handle itself, not through
+        // eprintln!, so libtest's capture cannot hide it on a passing test;
+        // record_test_skip makes the CI runner record a skip, never a pass.
+        writeln!(std::io::stderr(), "SKIPPED {test}: {reason}")
+            .expect("write the SKIPPED line to stderr");
+        record_test_skip(test, &reason);
+        return;
+    }
+    let size = guest_transcript_at_l2(
+        "ptrace",
+        Path::new("/usr/bin/stat"),
+        &["-c", "%s", "/proc/1/fd"],
+    );
+    assert!(
+        size.trim().parse::<u32>().is_ok_and(|count| count > 0),
+        "{size:?}: the guest read this for /proc/1/fd under Hermit, while the host's own \
+         /proc/self/fd reported {host_count}"
+    );
+}
+
 /// With an explicit `--verify-allow=failure`, two runs of a guest that
 /// deadlocks reach the same deadlock under Hermit's model, so `--verify
 /// --verify-strict` compares them and establishes bitwise parity: the
