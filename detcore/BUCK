@@ -187,20 +187,17 @@ rust_library(
 # Here we compile several single rust files into separate binary targets.
 # This is because they are SLOW to compile/link and it speeds.
 
-test_env = {
+test_run_env = {
     "ASAN_OPTIONS": "detect_leaks=0",
     "RUST_BACKTRACE": "full",
+    # The tests' tracers run on the test thread, whose default 2 MiB stack the
+    # unoptimized fbcode build overflows ("has overflowed its stack" after a
+    # test passes). 16 MiB, as upstream's ci/prepare-rust-scripts.sh sets for
+    # the same overflow.
+    "RUST_MIN_STACK": "16777216",
     # N.B. flip on for debugging:
     # "RUST_LOG": "detcore=trace",
     # "RUST_LOG_FILE": "/tmp/detcore_tests.log",
-}
-
-# The tests' tracers run on the test thread, whose default 2 MiB stack the
-# unoptimized fbcode build overflows ("has overflowed its stack" after a test
-# passes). 16 MiB, as upstream's ci/prepare-rust-scripts.sh sets for the same
-# overflow.
-test_run_env = {
-    "RUST_MIN_STACK": "16777216",
 }
 
 rust_unittest(
@@ -211,7 +208,7 @@ rust_unittest(
     labels = run_gated_only(),
     link_style = "static_pic",  # T196869422: [global_allocator] requires static linkage to function
     named_deps = {"reverie": "//hermetic_infra/reverie:reverie"},
-    run_env = test_env | test_run_env,
+    run_env = test_run_env,
     rustc_flags = sanitized_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
@@ -232,7 +229,7 @@ rust_unittest(
 
 gated_test(
     name = "tests_misc-gated",
-    env = test_env | test_run_env,
+    env = test_run_env,
     test = "//hermetic_infra/hermit/detcore:tests_misc",
 )
 
@@ -246,7 +243,7 @@ rust_unittest(
     labels = [tpx_labels.long_running] + run_gated_only(),
     link_style = "static_pic",  # T196869422: [global_allocator] requires static linkage to function
     named_deps = {"reverie": "//hermetic_infra/reverie:reverie"},
-    run_env = test_env | test_run_env,
+    run_env = test_run_env,
     rustc_flags = sanitized_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
@@ -262,7 +259,7 @@ rust_unittest(
 
 gated_test(
     name = "tests_parallelism-gated",
-    env = test_env | test_run_env,
+    env = test_run_env,
     test = "//hermetic_infra/hermit/detcore:tests_parallelism",
 )
 
@@ -272,7 +269,7 @@ gated_test(
 #    srcs = ["tests/stats/mod.rs"],
 #    crate_root = "tests/stats/mod.rs",
 #    link_style = "static_pic",  # [global_allocator] requires static linkage to function
-#    run_env = test_env,
+#    run_env = test_run_env,
 #    rustc_flags = sanitized_feature,
 #    deps = [
 #        "fbsource//third-party/rust:libc",
@@ -295,7 +292,7 @@ rust_unittest(
     labels = run_gated_only(),
     link_style = "static_pic",  # [global_allocator] requires static linkage to function
     named_deps = {"reverie": "//hermetic_infra/reverie:reverie"},
-    run_env = test_env | test_run_env,
+    run_env = test_run_env,
     rustc_flags = sanitized_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
@@ -314,7 +311,7 @@ gated_test(
     name = "tests_time-gated",
     # tod_clock_getres_2 fails on RE workers (measured 2026-10-28, re-cpuid RE pass); keep local pending investigation.
     allow_cpuid_re = False,
-    env = test_env | test_run_env,
+    env = test_run_env,
     test = "//hermetic_infra/hermit/detcore:tests_time",
 )
 
