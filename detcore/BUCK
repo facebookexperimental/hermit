@@ -207,12 +207,11 @@ rust_unittest(
     name = "tests_misc",
     srcs = glob(["tests/misc/**/*.rs"]),
     crate_root = "tests/misc/mod.rs",
-    env = test_env,
     # Run by :tests_misc-gated (fb-only/gated_tests).
     labels = run_gated_only(),
     link_style = "static_pic",  # T196869422: [global_allocator] requires static linkage to function
     named_deps = {"reverie": "//hermetic_infra/reverie:reverie"},
-    run_env = test_run_env,
+    run_env = test_env | test_run_env,
     rustc_flags = sanitized_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
@@ -241,14 +240,13 @@ rust_unittest(
     name = "tests_parallelism",
     srcs = ["tests/parallelism/mod.rs"],
     crate_root = "tests/parallelism/mod.rs",
-    env = test_env,
     # TODO(T290458853): three mem_race tests take over 700 s in mode/dev-nosan,
     # past the default 600 s test timeout.
     # Run by :tests_parallelism-gated (fb-only/gated_tests).
     labels = [tpx_labels.long_running] + run_gated_only(),
     link_style = "static_pic",  # T196869422: [global_allocator] requires static linkage to function
     named_deps = {"reverie": "//hermetic_infra/reverie:reverie"},
-    run_env = test_run_env,
+    run_env = test_env | test_run_env,
     rustc_flags = sanitized_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
@@ -273,8 +271,8 @@ gated_test(
 #    name = "tests_stats",
 #    srcs = ["tests/stats/mod.rs"],
 #    crate_root = "tests/stats/mod.rs",
-#    env = test_env,
 #    link_style = "static_pic",  # [global_allocator] requires static linkage to function
+#    run_env = test_env,
 #    rustc_flags = sanitized_feature,
 #    deps = [
 #        "fbsource//third-party/rust:libc",
@@ -293,12 +291,11 @@ rust_unittest(
     name = "tests_time",
     srcs = ["tests/time/mod.rs"],
     crate_root = "tests/time/mod.rs",
-    env = test_env,
     # Run by :tests_time-gated (fb-only/gated_tests).
     labels = run_gated_only(),
     link_style = "static_pic",  # [global_allocator] requires static linkage to function
     named_deps = {"reverie": "//hermetic_infra/reverie:reverie"},
-    run_env = test_run_env,
+    run_env = test_env | test_run_env,
     rustc_flags = sanitized_feature + HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],
