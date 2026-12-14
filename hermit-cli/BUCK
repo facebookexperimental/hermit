@@ -245,8 +245,8 @@ rust_library(
             ],
         },
     },
+    compile_env = LIBHERMIT_ENV,
     crate = "hermit",
-    env = LIBHERMIT_ENV,
     # The LiteInst backend and its exec-stop launcher, as upstream's Cargo
     # build of this library with both features. Each target spells out its
     # features: the open-source tree's
@@ -283,9 +283,9 @@ rust_unittest(
     # main thread runs beside it (src/bin/hermit/test_isolation.rs).
     allocator = "malloc",
     autocargo = {"ignore_rule": True},
+    compile_env = LIBHERMIT_ENV,
     crate = "hermit",
     crate_root = "hermit-cli/src/lib.rs",
-    env = LIBHERMIT_ENV,
     features = ["liteinst"],
     # Run by :libhermit-unittest-gated (fb-only/gated_tests).
     labels = run_gated_only(),
@@ -327,9 +327,9 @@ rust_binary(
     # The system allocator, for the reason given at :libhermit-unittest.
     allocator = "malloc",
     autocargo = {"ignore_rule": True},
+    compile_env = LIBHERMIT_ENV,
     crate = "hermit",
     crate_root = "hermit-cli/src/lib.rs",
-    env = LIBHERMIT_ENV,
     features = [
         "liteinst",
         "kvm-execution-tests",
@@ -666,14 +666,14 @@ hermit_host_lit_test(
 rust_binary(
     name = "cpu-profile-v2-rootfs-test",
     autocargo = {"ignore_rule": True},
-    crate = "cpu_profile_v2_rootfs",
-    crate_root = "hermit-cli/tests/cpu_profile_v2_rootfs.rs",
-    env = {
+    compile_env = {
         # Cargo always sets this.
         "CARGO": "cargo",
         # Hermit isolates guest /tmp, so scratch space must not be under /tmp.
         "CARGO_TARGET_TMPDIR": "/var/tmp/hermit-v2-rootfs-test",
     },
+    crate = "cpu_profile_v2_rootfs",
+    crate_root = "hermit-cli/tests/cpu_profile_v2_rootfs.rs",
     mapped_srcs = {
         src.removeprefix("hermit-cli/"): src
         for src in [
@@ -742,14 +742,14 @@ rust_binary(
 rust_binary(
     name = "integration-audit",
     autocargo = {"ignore_rule": True},
-    crate = "integration_audit",
-    crate_root = "hermit-cli/tests/audit.rs",
-    env = {
+    compile_env = {
         # Cargo always sets this.
         "CARGO": "cargo",
         # Hermit isolates guest /tmp, so scratch space must not be under /tmp.
         "CARGO_TARGET_TMPDIR": "/var/tmp/hermit-audit-test",
     },
+    crate = "integration_audit",
+    crate_root = "hermit-cli/tests/audit.rs",
     mapped_srcs = {
         src.removeprefix("hermit-cli/"): src
         for src in [

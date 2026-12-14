@@ -276,11 +276,11 @@ rust_binary(
     name = "stage-detcore-liteinst",
     srcs = ["hermit-install/src/bin/stage-detcore-liteinst.rs"],
     autocargo = {"ignore_rule": True},
-    crate_root = "hermit-install/src/bin/stage-detcore-liteinst.rs",
     # env!("CARGO_MANIFEST_DIR") is compile-time: name hermit-install/ the
     # way Cargo does (fbcode-relative, as Reverie's self-checks name their
     # crates), so the parent the binary derives is the Hermit root.
-    env = {"CARGO_MANIFEST_DIR": "hermetic_infra/hermit/hermit-install"},
+    compile_env = {"CARGO_MANIFEST_DIR": "hermetic_infra/hermit/hermit-install"},
+    crate_root = "hermit-install/src/bin/stage-detcore-liteinst.rs",
     # The binary include!s the pin reader by its repository-relative path
     # (../../../hermit-cli/reverie_pin.rs) -- map it to that same virtual
     # path, as :detcore-liteinst maps glibc_compat.rs. The fbsource tree's

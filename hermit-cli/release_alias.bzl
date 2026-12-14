@@ -80,7 +80,7 @@ def hermit_release_targets(srcs, deps, unstamped_env):
         srcs = srcs,
         autocargo = {"ignore_rule": True},
         crate = "hermit",
-        env = release_build_env,
+        compile_env = release_build_env,
         named_deps = {
             "reverie": "//hermetic_infra/reverie:reverie",
             # As :libhermit: the `exec-stop-launcher` inguest dependency.
@@ -120,7 +120,7 @@ def hermit_release_targets(srcs, deps, unstamped_env):
         autocargo = {"ignore_rule": True},
         crate = "hermit",
         crate_root = "src/bin/hermit/main.rs",
-        env = release_build_env,
+        compile_env = release_build_env,
         link_group_map = [],
         link_style = "static_pic",
         # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
