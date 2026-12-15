@@ -17,6 +17,9 @@
 #[path = "../../scripts/lib/rust_script_prelude.rs"]
 mod rust_script_prelude;
 
+#[path = "../../scripts/lib/hermit_test_ledger.rs"]
+mod hermit_test_ledger;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -100,7 +103,7 @@ const PRESSURE_SUMMARY_SCHEMA: u64 = 5;
 const CELL_RESULT_SCHEMA: u64 = 4;
 const SCORECARD_SERIES_SNAPSHOT_SCHEMA: &str = "scorecard-series-snapshot/v1";
 const SCORECARD_SERIES_SNAPSHOT_SOURCE: &str = "series";
-const TEST_LEDGER_REPOSITORY: &str = "https://github.com/rrnewton/hermit_test_ledger.git";
+const TEST_LEDGER_REPOSITORY: &str = hermit_test_ledger::TEST_LEDGER_REPOSITORY;
 /// `scorecard/parity.json`, the one parity summary both the ledger scorecard
 /// and the compatibility website read. See
 /// <https://github.com/rrnewton/hermit/issues/3301>. Version 2 adds each
@@ -9255,21 +9258,16 @@ fn record_ledger_identity_verified_in_command(key: VerifiedLedgerKey) {
 }
 
 fn ledger_root(root: &Path, writing: bool) -> Result<PathBuf, String> {
-    let explicit = env::var_os("DEV_HERMIT_TEST_LEDGER_ROOT");
-    if writing && explicit.is_none() {
+    // History writes require the explicit variable itself, never a parent or
+    // ancestor checkout.
+    if writing && env::var_os(hermit_test_ledger::TEST_LEDGER_ROOT_ENV).is_none() {
         return Err("history writes require the parent ledger publisher; run ci-hub/series/mirror.py with this checkout and retained results (DEV_HERMIT_TEST_LEDGER_ROOT is unset)".into());
     }
-    let candidate = explicit
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var_os("DEV_HERMIT_PARENT")
-                .map(|parent| PathBuf::from(parent).join("hermit_test_ledger"))
-        })
-        .or_else(|| {
-            root.ancestors()
-                .map(|parent| parent.join("hermit_test_ledger"))
-                .find(|path| path.join(".git").exists())
-        })
+    // The selection is shared with the validation driver's corpus admission
+    // (scripts/lib/hermit_test_ledger.rs): a variable that is set but empty is
+    // refused by name in both.
+    let (candidate, _rule) = hermit_test_ledger::select_test_ledger(root, |name| env::var_os(name))
+        .map_err(|error| format!("history unavailable: {error}"))?
         .ok_or("history unavailable: the existing hermit_test_ledger checkout was not found")?;
     let ledger = fs::canonicalize(&candidate)
         .map_err(|error| format!("history unavailable at {}: {error}", candidate.display()))?;
@@ -9280,28 +9278,22 @@ fn ledger_root(root: &Path, writing: bool) -> Result<PathBuf, String> {
     {
         return Ok(ledger);
     }
-    let git = |args: &[&str]| -> Result<String, String> {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(&ledger)
-            .output()
-            .map_err(|error| format!("cannot inspect history repository: {error}"))?;
-        if !output.status.success() {
-            return Err("history unavailable: ledger Git identity could not be read".into());
+    // The identity rule is shared with the validation driver's corpus admission
+    // (scripts/lib/hermit_test_ledger.rs), so admission accepts exactly the
+    // checkouts read here.
+    hermit_test_ledger::verify_test_ledger_identity(&ledger).map_err(|error| match error {
+        hermit_test_ledger::LedgerIdentityError::Inspect(error) => {
+            format!("cannot inspect history repository: {error}")
         }
-        String::from_utf8(output.stdout)
-            .map(|text| text.trim().into())
-            .map_err(|error| error.to_string())
-    };
-    if fs::canonicalize(git(&["rev-parse", "--show-toplevel"])?)
-        .map_err(|error| error.to_string())?
-        != ledger
-        // Repository identity is the configured URL. `remote get-url` expands
-        // transport-only insteadOf routing, including normal proxy routes.
-        || git(&["config", "--get", "remote.origin.url"])? != TEST_LEDGER_REPOSITORY
-    {
-        return Err("history repository is not the expected hermit_test_ledger checkout".into());
-    }
+        hermit_test_ledger::LedgerIdentityError::Unreadable { .. } => {
+            "history unavailable: ledger Git identity could not be read".to_string()
+        }
+        hermit_test_ledger::LedgerIdentityError::Malformed(error) => error,
+        hermit_test_ledger::LedgerIdentityError::NotTopLevel { .. }
+        | hermit_test_ledger::LedgerIdentityError::WrongOrigin { .. } => {
+            "history repository is not the expected hermit_test_ledger checkout".to_string()
+        }
+    })?;
     if let Some(key) = verified_key {
         if verified_ledger_key(&ledger).as_ref() == Some(&key) {
             record_ledger_identity_verified_in_command(key);

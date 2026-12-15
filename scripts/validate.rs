@@ -88,6 +88,9 @@ mod validate_plan;
 #[path = "lib/validate_admission.rs"]
 mod validate_admission;
 
+#[path = "lib/hermit_test_ledger.rs"]
+mod hermit_test_ledger;
+
 #[path = "lib/validate_pinned_image.rs"]
 mod validate_pinned_image;
 
@@ -922,7 +925,7 @@ fn validation_step_identity(step: &Step) -> ValidationStepIdentity {
 }
 
 const LEDGER_ENV: &str = "HERMIT_VALIDATE_LEDGER";
-const PARENT_ENV: &str = "DEV_HERMIT_PARENT";
+const PARENT_ENV: &str = hermit_test_ledger::PARENT_ENV;
 const TOOL_ROOT_ENV: &str = "DEV_HERMIT_TOOL_ROOT";
 const TOOL_AUTHORITY_ENV: &str = "DEV_HERMIT_TOOL_AUTHORITY";
 const TOOL_CONTENT_SHA256_ENV: &str = "DEV_HERMIT_TOOL_CONTENT_SHA256";
@@ -9497,31 +9500,39 @@ mod scorecard_corpus_tests {
         assert_eq!(readers, expected);
     }
 
-    /// The lookup follows scorecard.rs's order, and finds nothing for a
-    /// fresh clone.
+    /// The shared selection (the one scorecard.rs uses) follows its order, and
+    /// finds nothing for a fresh clone.
     #[test]
     fn an_existing_ledger_is_found_where_the_scorecard_looks() {
+        use hermit_test_ledger::LedgerRule;
+        use hermit_test_ledger::select_test_ledger;
         let temp = tempfile::tempdir().unwrap();
         let checkout = temp.path().join("work/hermit");
         std::fs::create_dir_all(&checkout).unwrap();
         let none = |_: &str| None;
-        assert_eq!(existing_test_ledger(&checkout, none), None);
+        assert_eq!(select_test_ledger(&checkout, none), Ok(None));
         let sibling = temp.path().join("work/hermit_test_ledger");
         std::fs::create_dir_all(sibling.join(".git")).unwrap();
-        assert_eq!(existing_test_ledger(&checkout, none), Some(sibling));
+        assert_eq!(
+            select_test_ledger(&checkout, none),
+            Ok(Some((sibling, LedgerRule::Ancestor)))
+        );
         let env = |name: &str| match name {
             TEST_LEDGER_ROOT_ENV => Some(std::ffi::OsString::from("/explicit")),
             PARENT_ENV => Some(std::ffi::OsString::from("/parent")),
             _ => None,
         };
         assert_eq!(
-            existing_test_ledger(&checkout, env),
-            Some(PathBuf::from("/explicit"))
+            select_test_ledger(&checkout, env),
+            Ok(Some((PathBuf::from("/explicit"), LedgerRule::Explicit)))
         );
         let parent_only = |name: &str| (name == PARENT_ENV).then(|| "/parent".into());
         assert_eq!(
-            existing_test_ledger(&checkout, parent_only),
-            Some(PathBuf::from("/parent/hermit_test_ledger"))
+            select_test_ledger(&checkout, parent_only),
+            Ok(Some((
+                PathBuf::from("/parent/hermit_test_ledger"),
+                LedgerRule::Parent
+            )))
         );
     }
 
@@ -9532,10 +9543,9 @@ mod scorecard_corpus_tests {
         let temp = tempfile::tempdir().unwrap();
         let script = |name: &str, body: &str| {
             let path = temp.path().join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            let mut perms = std::fs::metadata(&path).unwrap().permissions();
-            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-            std::fs::set_permissions(&path, perms).unwrap();
+            // exec_safe_fs: a script written in-process and then run can be
+            // refused with ETXTBSY while sibling tests spawn.
+            exec_safe_fs::write_executable(&path, format!("#!/bin/sh\n{body}\n"), 0o755).unwrap();
             path
         };
         let failing = script(
@@ -9567,6 +9577,271 @@ mod scorecard_corpus_tests {
             assert!(text.contains(needle), "{needle}: {text}");
         }
         assert_eq!(summary.exit_code, 75);
+    }
+
+    /// git for a fixture repository, without the system or user configuration.
+    fn ledger_fixture_git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} in {}", dir.display());
+    }
+
+    /// A preparer that leaves a marker when it runs and prepares a
+    /// repository-shaped directory, as SCORECARD_CORPUS_PREPARER does.
+    fn ledger_fixture_preparer(dir: &Path) -> (PathBuf, PathBuf) {
+        let marker = dir.join("preparer-ran");
+        let path = dir.join("prepare.sh");
+        exec_safe_fs::write_executable(
+            &path,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nd=\"$1/corpus\"; mkdir -p \"$d/.git\"; echo \"$d\"\n",
+                marker.display()
+            ),
+            0o755,
+        )
+        .unwrap();
+        (path, marker)
+    }
+
+    /// A ledger repository at `dir` whose configured origin is `origin`.
+    fn ledger_fixture_repository(dir: &Path, origin: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        ledger_fixture_git(dir, &["init", "--quiet"]);
+        ledger_fixture_git(dir, &["remote", "add", "origin", origin]);
+    }
+
+    fn ledger_fixture_readers() -> Vec<String> {
+        vec!["selftest.scorecard_commands".to_string()]
+    }
+
+    /// A configured candidate whose origin is another repository is refused
+    /// before any node runs, naming the path, the variable that chose it and
+    /// the origin it has. It is not replaced by a fetch: scorecard.rs would
+    /// still read the configured candidate and refuse it.
+    #[test]
+    fn ledger_admission_refuses_a_candidate_with_another_origin() {
+        let temp = tempfile::tempdir().unwrap();
+        let ledger = temp.path().join("ledger");
+        ledger_fixture_repository(&ledger, "https://example.invalid/foreign.git");
+        let (preparer, marker) = ledger_fixture_preparer(temp.path());
+        let configured = ledger.clone();
+        let env = move |name: &str| {
+            (name == TEST_LEDGER_ROOT_ENV).then(|| configured.clone().into_os_string())
+        };
+        let summary = admit_scorecard_corpus_for(
+            &temp.path().join("work/hermit"),
+            &ledger_fixture_readers(),
+            "full",
+            env,
+            &preparer,
+            temp.path(),
+        )
+        .unwrap_err();
+        let text = format!("{:?}", summary.detail);
+        for needle in [
+            ledger.display().to_string().as_str(),
+            TEST_LEDGER_ROOT_ENV,
+            "https://example.invalid/foreign.git",
+            "https://github.com/rrnewton/hermit_test_ledger.git",
+            "selftest.scorecard_commands",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        assert_eq!(summary.exit_code, 75);
+        assert!(
+            !marker.exists(),
+            "a refused candidate must not be fetched over"
+        );
+    }
+
+    /// $DEV_HERMIT_PARENT/hermit_test_ledger that is a plain directory inside
+    /// another repository is not a ledger checkout: it is refused, naming the
+    /// path and the top-level Git actually reports for it.
+    #[test]
+    fn ledger_admission_refuses_a_candidate_that_is_not_its_own_top_level() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("parent");
+        let candidate = parent.join("hermit_test_ledger");
+        std::fs::create_dir_all(&candidate).unwrap();
+        ledger_fixture_git(&parent, &["init", "--quiet"]);
+        let (preparer, marker) = ledger_fixture_preparer(temp.path());
+        let configured = parent.clone();
+        let env =
+            move |name: &str| (name == PARENT_ENV).then(|| configured.clone().into_os_string());
+        let summary = admit_scorecard_corpus_for(
+            &temp.path().join("work/hermit"),
+            &ledger_fixture_readers(),
+            "full",
+            env,
+            &preparer,
+            temp.path(),
+        )
+        .unwrap_err();
+        let text = format!("{:?}", summary.detail);
+        let toplevel = std::fs::canonicalize(&parent).unwrap();
+        for needle in [
+            candidate.display().to_string().as_str(),
+            PARENT_ENV,
+            toplevel.display().to_string().as_str(),
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        assert_eq!(summary.exit_code, 75);
+        assert!(
+            !marker.exists(),
+            "a refused candidate must not be fetched over"
+        );
+    }
+
+    /// A configured candidate that does not exist is refused by name.
+    #[test]
+    fn ledger_admission_refuses_a_configured_candidate_that_does_not_exist() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("no-such-ledger");
+        let (preparer, marker) = ledger_fixture_preparer(temp.path());
+        let configured = missing.clone();
+        let env = move |name: &str| {
+            (name == TEST_LEDGER_ROOT_ENV).then(|| configured.clone().into_os_string())
+        };
+        let summary = admit_scorecard_corpus_for(
+            &temp.path().join("work/hermit"),
+            &ledger_fixture_readers(),
+            "full",
+            env,
+            &preparer,
+            temp.path(),
+        )
+        .unwrap_err();
+        let text = format!("{:?}", summary.detail);
+        for needle in [missing.display().to_string().as_str(), TEST_LEDGER_ROOT_ENV] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        assert_eq!(summary.exit_code, 75);
+        assert!(!marker.exists());
+    }
+
+    /// The expected checkout (its own top-level, origin the ledger repository)
+    /// is admitted as it is, with no fetch.
+    #[test]
+    fn ledger_admission_admits_the_expected_checkout_without_fetching() {
+        let temp = tempfile::tempdir().unwrap();
+        let ledger = temp.path().join("ledger");
+        ledger_fixture_repository(
+            &ledger,
+            "https://github.com/rrnewton/hermit_test_ledger.git",
+        );
+        let (preparer, marker) = ledger_fixture_preparer(temp.path());
+        let configured = ledger.clone();
+        let env = move |name: &str| {
+            (name == TEST_LEDGER_ROOT_ENV).then(|| configured.clone().into_os_string())
+        };
+        let admitted = admit_scorecard_corpus_for(
+            &temp.path().join("work/hermit"),
+            &ledger_fixture_readers(),
+            "full",
+            env,
+            &preparer,
+            temp.path(),
+        );
+        assert!(
+            matches!(admitted, Ok(None)),
+            "{:?}",
+            admitted.err().map(|s| s.detail)
+        );
+        assert!(!marker.exists(), "an admitted checkout needs no fetch");
+    }
+
+    /// With no candidate at all (a fresh clone), the pinned corpus is fetched
+    /// with the preparer, as before.
+    #[test]
+    fn ledger_admission_fetches_the_pinned_corpus_when_no_candidate_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        let (preparer, marker) = ledger_fixture_preparer(temp.path());
+        let admitted = admit_scorecard_corpus_for(
+            &temp.path().join("work/hermit"),
+            &ledger_fixture_readers(),
+            "full",
+            |_: &str| None,
+            &preparer,
+            temp.path(),
+        );
+        let dir = match admitted {
+            Ok(Some(dir)) => dir,
+            Ok(None) => panic!("no candidate exists, so the corpus must be fetched"),
+            Err(summary) => panic!("refused: {:?}", summary.detail),
+        };
+        assert!(dir.join(".git").is_dir(), "{}", dir.display());
+        assert!(marker.exists(), "the preparer must have run");
+    }
+
+    /// $DEV_HERMIT_TEST_LEDGER_ROOT set but empty names no checkout. It is
+    /// refused by name; it is not skipped in favour of $DEV_HERMIT_PARENT's
+    /// candidate (a valid checkout here), because scorecard.rs makes the same
+    /// selection and must not read anything else.
+    #[test]
+    fn ledger_admission_refuses_an_explicit_root_that_is_set_but_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("parent");
+        ledger_fixture_repository(
+            &parent.join("hermit_test_ledger"),
+            "https://github.com/rrnewton/hermit_test_ledger.git",
+        );
+        let (preparer, marker) = ledger_fixture_preparer(temp.path());
+        let env = move |name: &str| match name {
+            TEST_LEDGER_ROOT_ENV => Some(std::ffi::OsString::new()),
+            PARENT_ENV => Some(parent.clone().into_os_string()),
+            _ => None,
+        };
+        let summary = admit_scorecard_corpus_for(
+            &temp.path().join("work/hermit"),
+            &ledger_fixture_readers(),
+            "full",
+            env,
+            &preparer,
+            temp.path(),
+        )
+        .unwrap_err();
+        let text = format!("{:?}", summary.detail);
+        assert!(text.contains(TEST_LEDGER_ROOT_ENV), "{text}");
+        assert!(text.contains("set but empty"), "{text}");
+        assert_eq!(summary.exit_code, 75);
+        assert!(!marker.exists());
+    }
+
+    /// $DEV_HERMIT_PARENT set but empty is refused by name; it is not skipped
+    /// in favour of the valid checkout beside an ancestor of the checkout.
+    #[test]
+    fn ledger_admission_refuses_a_parent_that_is_set_but_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("work/hermit");
+        std::fs::create_dir_all(&root).unwrap();
+        ledger_fixture_repository(
+            &temp.path().join("work/hermit_test_ledger"),
+            "https://github.com/rrnewton/hermit_test_ledger.git",
+        );
+        let (preparer, marker) = ledger_fixture_preparer(temp.path());
+        let env = |name: &str| (name == PARENT_ENV).then(std::ffi::OsString::new);
+        let summary = admit_scorecard_corpus_for(
+            &root,
+            &ledger_fixture_readers(),
+            "full",
+            env,
+            &preparer,
+            temp.path(),
+        )
+        .unwrap_err();
+        let text = format!("{:?}", summary.detail);
+        assert!(text.contains(PARENT_ENV), "{text}");
+        assert!(text.contains("set but empty"), "{text}");
+        assert_eq!(summary.exit_code, 75);
+        assert!(!marker.exists());
     }
 }
 
@@ -14040,7 +14315,7 @@ fn local_off_the_record_refusal_with(
 /// and prints the directory it prepared.
 const SCORECARD_CORPUS_PREPARER: &str = "ci/prepare-scorecard-self-test-corpus.sh";
 /// Where scorecard.rs reads that corpus when it is outside the parent workspace.
-const TEST_LEDGER_ROOT_ENV: &str = "DEV_HERMIT_TEST_LEDGER_ROOT";
+const TEST_LEDGER_ROOT_ENV: &str = hermit_test_ledger::TEST_LEDGER_ROOT_ENV;
 
 /// A node that reads the scorecard self-test corpus: the commands tier of the
 /// scorecard self-test, or the script unit tests, which run that tier too.
@@ -14050,23 +14325,64 @@ fn reads_scorecard_corpus(step: &Step) -> bool {
         || step.cmd.contains("./scripts/run-script-tests.sh")
 }
 
-/// The ledger scorecard.rs's ledger_root would read without fetching, in its
-/// own order: DEV_HERMIT_TEST_LEDGER_ROOT, then
-/// $DEV_HERMIT_PARENT/hermit_test_ledger, then a hermit_test_ledger checkout
-/// beside an ancestor of the checkout. None for a fresh clone.
-fn existing_test_ledger(
-    root: &Path,
-    var: impl Fn(&str) -> Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
-    if let Some(explicit) = var(TEST_LEDGER_ROOT_ENV).filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(explicit));
-    }
-    if let Some(parent) = var(PARENT_ENV).filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(parent).join("hermit_test_ledger"));
-    }
-    root.ancestors()
-        .map(|parent| parent.join("hermit_test_ledger"))
-        .find(|path| path.join(".git").exists())
+/// The refusal for a ledger configuration that names no checkout (a variable
+/// set but empty). scorecard.rs makes the same selection
+/// (hermit_test_ledger::select_test_ledger) and would refuse it in every
+/// reader, so the run refuses before any node runs, naming it.
+fn scorecard_ledger_selection_refusal(
+    profile: &str,
+    readers: &[String],
+    error: &str,
+) -> Box<RunSummary> {
+    Box::new(RunSummary::refused(
+        75,
+        profile,
+        "scorecard self-test corpus",
+        vec![
+            format!(
+                "{} cannot read the scorecard self-test corpus: {error}",
+                readers.join(", ")
+            ),
+            format!(
+                "remedy: unset the empty variable, or set it to a clone of {}",
+                hermit_test_ledger::TEST_LEDGER_REPOSITORY
+            ),
+        ],
+    ))
+}
+
+/// The refusal for a ledger candidate that is not the expected checkout.
+/// scorecard.rs reads that same candidate and would refuse it in every reader,
+/// so the run refuses before any node runs, naming the candidate, the rule
+/// that chose it and what it actually is.
+fn scorecard_ledger_candidate_refusal(
+    profile: &str,
+    readers: &[String],
+    candidate: &Path,
+    rule: &str,
+    why: &str,
+) -> Box<RunSummary> {
+    Box::new(RunSummary::refused(
+        75,
+        profile,
+        "scorecard self-test corpus",
+        vec![
+            format!(
+                "{} read the scorecard self-test corpus from {} (chosen by {rule}), which is \
+                 not the expected hermit_test_ledger checkout: {why}",
+                readers.join(", "),
+                candidate.display()
+            ),
+            format!(
+                "remedy: make {} a clone of {} (its own top-level, with that origin \
+                 configured) or point {TEST_LEDGER_ROOT_ENV} at one; validate fetches the \
+                 pinned corpus with {SCORECARD_CORPUS_PREPARER} only when no candidate is \
+                 configured",
+                candidate.display(),
+                hermit_test_ledger::TEST_LEDGER_REPOSITORY
+            ),
+        ],
+    ))
 }
 
 /// Fetch the pinned corpus into a fresh directory under `scratch` with
@@ -14113,9 +14429,10 @@ fn scorecard_corpus_refusal(profile: &str, readers: &[String], error: &str) -> B
                 readers.join(", ")
             ),
             format!(
-                "remedy: clone https://github.com/rrnewton/hermit_test_ledger.git and export \
-                 {TEST_LEDGER_ROOT_ENV}=<that checkout>, or run `{SCORECARD_CORPUS_PREPARER} DIR` \
-                 and export {TEST_LEDGER_ROOT_ENV}=<the directory it prints>"
+                "remedy: clone {} and export {TEST_LEDGER_ROOT_ENV}=<that checkout>, or run \
+                 `{SCORECARD_CORPUS_PREPARER} DIR` and export {TEST_LEDGER_ROOT_ENV}=<the \
+                 directory it prints>",
+                hermit_test_ledger::TEST_LEDGER_REPOSITORY
             ),
         ],
     ))
@@ -14123,7 +14440,10 @@ fn scorecard_corpus_refusal(profile: &str, readers: &[String], error: &str) -> B
 
 /// Before any node runs: a selected node that reads the scorecard self-test
 /// corpus needs the pinned hermit_test_ledger objects. Inside the dev-hermit
-/// harness they are its checkout. A fresh clone has none, so they are fetched
+/// harness they are its checkout, which must pass the identity rule
+/// scorecard.rs applies (scripts/lib/hermit_test_ledger.rs); a configured
+/// candidate that does not is refused here, naming it, because every reader
+/// would refuse it. A fresh clone has no candidate, so the objects are fetched
 /// anonymously into this run's TMPDIR and DEV_HERMIT_TEST_LEDGER_ROOT is
 /// exported to the nodes (they all run on the host). If the fetch fails, the
 /// run refuses at once, naming the remedy, instead of failing those nodes as
@@ -14141,22 +14461,67 @@ fn admit_scorecard_corpus(
         .filter(|step| reads_scorecard_corpus(step))
         .map(Step::tag)
         .collect::<Vec<_>>();
-    if readers.is_empty() || existing_test_ledger(root, |name| std::env::var_os(name)).is_some() {
-        return Ok(());
+    let prepared = admit_scorecard_corpus_for(
+        root,
+        &readers,
+        profile,
+        |name| std::env::var_os(name),
+        &root.join(SCORECARD_CORPUS_PREPARER),
+        &std::env::temp_dir(),
+    )?;
+    if let Some(dir) = prepared {
+        eprintln!(
+            "validate: no hermit_test_ledger checkout here; fetched its pinned scorecard \
+             self-test corpus into {} for {}",
+            dir.display(),
+            readers.join(", ")
+        );
+        std::env::set_var(TEST_LEDGER_ROOT_ENV, &dir);
     }
-    match prepare_scorecard_corpus(&root.join(SCORECARD_CORPUS_PREPARER), &std::env::temp_dir()) {
-        Ok(dir) => {
-            eprintln!(
-                "validate: no hermit_test_ledger checkout here; fetched its pinned scorecard \
-                 self-test corpus into {} for {}",
-                dir.display(),
-                readers.join(", ")
-            );
-            std::env::set_var(TEST_LEDGER_ROOT_ENV, &dir);
-            Ok(())
-        }
-        Err(error) => Err(scorecard_corpus_refusal(profile, &readers, &error)),
+    Ok(())
+}
+
+/// admit_scorecard_corpus's decision, with the environment, the preparer and
+/// the scratch directory passed in: Ok(None) when the readers can use what is
+/// already here, Ok(Some(dir)) for the corpus it fetched into dir, or the
+/// refusal.
+fn admit_scorecard_corpus_for(
+    root: &Path,
+    readers: &[String],
+    profile: &str,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    preparer: &Path,
+    scratch: &Path,
+) -> Result<Option<PathBuf>, Box<RunSummary>> {
+    if readers.is_empty() {
+        return Ok(None);
     }
+    // The selection and identity rules are scorecard.rs's own
+    // (hermit_test_ledger.rs), so admission accepts exactly what it reads.
+    let selected = hermit_test_ledger::select_test_ledger(root, &var)
+        .map_err(|error| scorecard_ledger_selection_refusal(profile, readers, &error))?;
+    if let Some((candidate, rule)) = selected {
+        // A candidate that fails the identity rule is refused here, by name,
+        // not fetched over: exporting a fetched corpus would silently replace
+        // the configured checkout.
+        let why = match std::fs::canonicalize(&candidate) {
+            Err(error) => format!("it cannot be resolved: {error}"),
+            Ok(ledger) => match hermit_test_ledger::verify_test_ledger_identity(&ledger) {
+                Ok(()) => return Ok(None),
+                Err(error) => error.to_string(),
+            },
+        };
+        return Err(scorecard_ledger_candidate_refusal(
+            profile,
+            readers,
+            &candidate,
+            &rule.to_string(),
+            &why,
+        ));
+    }
+    prepare_scorecard_corpus(preparer, scratch)
+        .map(Some)
+        .map_err(|error| scorecard_corpus_refusal(profile, readers, &error))
 }
 
 /// The census base a counted node compares its listed tests against
