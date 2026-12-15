@@ -188,6 +188,10 @@ struct Config {
     /// A caller with no such ref (a fresh clone, an isolated fixture) simply
     /// gets no floor asserted.
     base_ref: String,
+    /// Explicit sanctioned local mirror state directory (containing work.git
+    /// and FRESHNESS). Never an insteadOf rewrite: the stamp is judged first
+    /// and a missing, stale, foreign or mismatched stamp refuses by name.
+    authority_mirror: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -214,6 +218,8 @@ fn usage() -> &'static str {
        --offline                           Local consistency only; no networked policy checks\n\
        --no-base                           Declare there is no monotonicity base (skip it)\n\
        --staged-pin-advisory               Pre-commit advisory on a STAGED pin edit\n\
+       --authority-mirror PATH             Judge against a sanctioned local mirror state dir\n\
+                                           (work.git + FRESHNESS, at most 30 minutes old)\n\
        -h, --help                          Show this help\n\
      \n\
      Canonical pin: the reverie submodule gitlink. Coherence scope:\n\
@@ -234,7 +240,10 @@ fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, Stri
 }
 
 fn parse_args() -> Result<Config, String> {
-    let args: Vec<String> = env::args().collect();
+    parse_args_from(env::args().collect())
+}
+
+fn parse_args_from(args: Vec<String>) -> Result<Config, String> {
     let mut config = Config::default();
     let mut i = 1;
     while i < args.len() {
@@ -251,6 +260,16 @@ fn parse_args() -> Result<Config, String> {
             "--offline" => config.offline = true,
             "--no-base" => config.no_base = true,
             "--staged-pin-advisory" => config.staged_advisory = true,
+            "--authority-mirror" => {
+                if config.authority_mirror.is_some() {
+                    return Err("--authority-mirror may be given only once".to_string());
+                }
+                config.authority_mirror = Some(PathBuf::from(take_value(
+                    &args,
+                    &mut i,
+                    "--authority-mirror",
+                )?))
+            }
             "--update-to-latest" => config.update_to_latest = true,
             "--no-verify-build" => config.skip_verify_build = true,
             "-h" | "--help" => {
@@ -1002,6 +1021,123 @@ fn staged_pin_advisory(root: &Path, remote: &str, branch: &str) -> Result<i32, S
     eprintln!("Or acknowledge:      {ACK_ENV}=1 git commit ...");
     eprintln!("  (The environment variable keeps its historical name for compatibility.)");
     Ok(1)
+}
+
+const AUTHORITY_MIRROR_MAX_AGE_SECS: i64 = 30 * 60;
+
+/// Judge a sanctioned local mirror's FRESHNESS stamp and return its bare
+/// repo and the checked sha. Invariant, over every stamp and mirror state:
+/// this returns only when the stamp names exactly the canonical authority
+/// and landing ref, is at most 30 minutes old and not from the future, and
+/// its sha equals the mirror's main. Everything else refuses by name.
+fn authority_mirror_remote(dir: &Path, branch: &str) -> Result<(String, String), String> {
+    // A clock, not a sample: sampled after the stamp is read, so a stamp
+    // replaced across a second boundary cannot look like the future.
+    authority_mirror_remote_at(dir, branch, &|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| format!("authority mirror stamp malformed: system time: {error}"))
+            .map(|age| age.as_secs() as i64)
+    })
+}
+
+fn authority_mirror_remote_at(
+    dir: &Path,
+    branch: &str,
+    clock: &dyn Fn() -> Result<i64, String>,
+) -> Result<(String, String), String> {
+    let stamp_path = dir.join("FRESHNESS");
+    let text = fs::read_to_string(&stamp_path).map_err(|error| {
+        let kind = if error.kind() == std::io::ErrorKind::NotFound {
+            "missing"
+        } else {
+            "unreadable"
+        };
+        format!(
+            "authority mirror stamp {kind}: cannot read {}: {error}",
+            stamp_path.display()
+        )
+    })?;
+    let now = clock()?;
+    let mut fields: BTreeMap<&str, &str> = BTreeMap::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("authority mirror stamp malformed: {line:?}"));
+        };
+        if fields.insert(key, value).is_some() {
+            return Err(format!("authority mirror stamp malformed: duplicate {key}"));
+        }
+    }
+    let expected: BTreeSet<&str> = ["authority", "fetched_at_unix", "ref", "sha", "tool"]
+        .into_iter()
+        .collect();
+    if fields.keys().copied().collect::<BTreeSet<_>>() != expected {
+        return Err("authority mirror stamp malformed: keys are not exactly \
+                    authority, ref, sha, fetched_at_unix, tool"
+            .to_string());
+    }
+    if fields["authority"] != DEFAULT_REMOTE || fields["tool"] != "upstream-mirror/1" {
+        return Err(format!(
+            "authority mirror wrong authority: stamp names {:?} by {:?}, expected {DEFAULT_REMOTE:?} by upstream-mirror/1",
+            fields["authority"], fields["tool"]
+        ));
+    }
+    // Main-only contract: the producer stamps refs/heads/main only, so any
+    // other landing branch refuses here as the wrong ref. The key set and
+    // tool string are a cross-repository copy; drift fails closed.
+    let want_ref = format!("refs/heads/{branch}");
+    if fields["ref"] != want_ref {
+        return Err(format!(
+            "authority mirror wrong authority: stamp ref {:?}, expected {want_ref:?}",
+            fields["ref"]
+        ));
+    }
+    let fetched: i64 = fields["fetched_at_unix"].parse().map_err(|_| {
+        "authority mirror stamp malformed: fetched_at_unix is not an integer".to_string()
+    })?;
+    let Some(age) = now.checked_sub(fetched) else {
+        return Err(
+            "authority mirror stamp stale: fetched_at_unix is outside the representable age"
+                .to_string(),
+        );
+    };
+    if age < 0 {
+        return Err(format!(
+            "authority mirror stamp malformed: fetched_at_unix is {} seconds in the future",
+            age.unsigned_abs()
+        ));
+    }
+    if age > AUTHORITY_MIRROR_MAX_AGE_SECS {
+        return Err(format!(
+            "authority mirror stamp stale: {age} seconds old, limit {AUTHORITY_MIRROR_MAX_AGE_SECS}"
+        ));
+    }
+    if !is_full_sha(fields["sha"]) {
+        return Err("authority mirror stamp malformed: sha is not a full sha".to_string());
+    }
+    let work = dir.join("work.git");
+    let output = authority_git_in(&work, &["rev-parse", "--verify", &want_ref]).map_err(|error| {
+        format!(
+            "authority mirror sha mismatch: stamp {}, mirror {want_ref} <absent or unreadable: {error}>",
+            fields["sha"]
+        )
+    })?;
+    let mirror_sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() || mirror_sha != fields["sha"] {
+        return Err(format!(
+            "authority mirror sha mismatch: stamp {}, mirror {want_ref} {}",
+            fields["sha"],
+            if mirror_sha.is_empty() {
+                "<unreadable>"
+            } else {
+                &mirror_sha
+            }
+        ));
+    }
+    Ok((
+        work.to_string_lossy().into_owned(),
+        fields["sha"].to_string(),
+    ))
 }
 
 fn query_main(remote: &str, branch: &str) -> Result<String, String> {
@@ -2867,6 +3003,15 @@ fn check_buck_release_version(root: &Path) -> Result<i32, String> {
 }
 
 fn run_with_config(config: Config) -> Result<i32, String> {
+    if config.authority_mirror.is_some()
+        && (config.offline || config.update_to_latest || config.staged_advisory || config.print_pin)
+    {
+        return Err(
+            "--authority-mirror judges remote policy only; it cannot combine with \
+             --offline, --update-to-latest, --staged-pin-advisory or --print-pin"
+                .to_string(),
+        );
+    }
     let root = config.repo.clone().map_or_else(git_root, Ok)?;
     let branches = LandingBranches::for_run(&root)?;
     let scan = read_pins(&root)?;
@@ -2951,13 +3096,22 @@ fn run_with_config(config: Config) -> Result<i32, String> {
         return Ok(1);
     }
 
-    // Production has no CLI/env/recorded-value override for the authority.
-    // Tests substitute only the remote transport, then exercise this same
-    // refs/heads/main dereference rather than injecting a well-shaped SHA.
+    // Production has no env/recorded-value override for the authority. The
+    // one CLI alternative is an explicit sanctioned mirror whose stamp was
+    // judged above; tests substitute only the remote transport, then exercise
+    // this same refs/heads/main dereference rather than injecting a SHA.
     #[cfg(not(test))]
-    let remote = DEFAULT_REMOTE;
+    let default_remote = DEFAULT_REMOTE;
     #[cfg(test)]
-    let remote = config.remote.as_deref().unwrap_or(DEFAULT_REMOTE);
+    let default_remote = config.remote.as_deref().unwrap_or(DEFAULT_REMOTE);
+    let mirror_remote = match &config.authority_mirror {
+        Some(dir) => Some(authority_mirror_remote(dir, &branches.reverie)?),
+        None => None,
+    };
+    let remote = mirror_remote
+        .as_ref()
+        .map(|(path, _sha)| path.as_str())
+        .unwrap_or(default_remote);
     let default_base_ref = format!("origin/{}", branches.hermit);
     let base_ref = match config.base_ref.as_str() {
         "" => default_base_ref.as_str(),
@@ -2969,7 +3123,12 @@ fn run_with_config(config: Config) -> Result<i32, String> {
     // failed lookup there refused every commit before the binding checks below
     // ran. Every other mode that reaches this point looks main up here, at the
     // same point as before.
-    let main = if config.offline && !config.update_to_latest {
+    let main = if let Some((_path, sha)) = &mirror_remote {
+        // Main and every verdict comparison use this checked sha; the graph
+        // fetch still re-reads the mirror branch for objects, and a rewrite
+        // that loses the checked sha refuses rather than passes.
+        Some(sha.clone())
+    } else if config.offline && !config.update_to_latest {
         None
     } else {
         match query_main(remote, &branches.reverie) {
@@ -4370,6 +4529,270 @@ mod tests {
         assert_eq!(code, 0, "an exact latest-main pin must pass");
         fs::remove_dir_all(root).expect("remove fixture repository");
         fs::remove_dir_all(remote).expect("remove Reverie fixture repository");
+    }
+
+    #[test]
+    fn authority_mirror_fresh_passes_and_each_bad_stamp_refuses_by_name() {
+        let root = temp_path("mirror-hermit");
+        let remote = temp_path("mirror-reverie");
+        let state = temp_path("mirror-state");
+        init_fixture_repo(&root);
+        init_fixture_repo(&remote);
+        let current = commit_file(&remote, "revision", "current\n");
+        assert!(
+            git_in(&remote, &["branch", "-M", "main"])
+                .unwrap()
+                .status
+                .success()
+        );
+        fs::create_dir_all(&state).expect("mirror state");
+        assert!(
+            git_in(
+                &state,
+                &[
+                    "clone",
+                    "-q",
+                    "--bare",
+                    remote.to_str().unwrap(),
+                    "work.git"
+                ],
+            )
+            .unwrap()
+            .status
+            .success()
+        );
+        fs::write(
+            root.join("Cargo.toml"),
+            format!(
+                "[dependencies]\nreverie = {{ git = \"https://github.com/facebookexperimental/reverie.git\", rev = \"{current}\" }}\n"
+            ),
+        )
+        .expect("write fixture manifest");
+        assert!(
+            git_in(&root, &["add", "Cargo.toml"])
+                .unwrap()
+                .status
+                .success()
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let stamp = |authority: &str, sha: &str, fetched: i64| {
+            fs::write(
+                state.join("FRESHNESS"),
+                format!(
+                    "authority={authority}\nref=refs/heads/main\nsha={sha}\n\
+                     fetched_at_unix={fetched}\ntool=upstream-mirror/1\n"
+                ),
+            )
+            .expect("write stamp")
+        };
+        let judge = || {
+            run_with_config(Config {
+                repo: Some(root.clone()),
+                authority_mirror: Some(state.clone()),
+                no_base: true,
+                ..Config::default()
+            })
+        };
+        let missing = judge().expect_err("missing stamp must refuse");
+        assert!(
+            missing.contains("authority mirror stamp missing"),
+            "{missing}"
+        );
+        stamp(
+            DEFAULT_REMOTE,
+            &current,
+            now - AUTHORITY_MIRROR_MAX_AGE_SECS - 1,
+        );
+        let stale = judge().expect_err("stale stamp must refuse");
+        assert!(stale.contains("authority mirror stamp stale"), "{stale}");
+        stamp("https://github.com/rrnewton/reverie", &current, now);
+        let wrong = judge().expect_err("wrong authority must refuse");
+        assert!(
+            wrong.contains("authority mirror wrong authority"),
+            "{wrong}"
+        );
+        stamp(DEFAULT_REMOTE, &"0".repeat(40), now);
+        let mismatch = judge().expect_err("sha mismatch must refuse");
+        assert!(
+            mismatch.contains("authority mirror sha mismatch"),
+            "{mismatch}"
+        );
+        let good = format!(
+            "authority={DEFAULT_REMOTE}\nref=refs/heads/main\nsha={current}\n\
+             fetched_at_unix={now}\ntool=upstream-mirror/1\n"
+        );
+        for (label, text, needle) in [
+            ("malformed", "not a stamp\n".to_string(), "stamp malformed"),
+            (
+                "duplicate",
+                format!("{good}sha={current}\n"),
+                "duplicate sha",
+            ),
+            ("extra", format!("{good}extra=1\n"), "stamp malformed"),
+            (
+                "wrong ref",
+                good.replace("refs/heads/main", "refs/heads/other"),
+                "wrong authority",
+            ),
+            (
+                "wrong tool",
+                good.replace("upstream-mirror/1", "other/1"),
+                "wrong authority",
+            ),
+            (
+                "future",
+                good.replace(&now.to_string(), &(now + 3600).to_string()),
+                "in the future",
+            ),
+            (
+                "extreme",
+                good.replace(&now.to_string(), &i64::MIN.to_string()),
+                "stamp stale",
+            ),
+        ] {
+            fs::write(state.join("FRESHNESS"), text).expect(label);
+            let error = judge().expect_err(label);
+            assert!(error.contains(needle), "{label}: {error}");
+        }
+        fs::remove_file(state.join("FRESHNESS")).expect("remove stamp");
+        fs::create_dir(state.join("FRESHNESS")).expect("stamp directory");
+        let unreadable = judge().expect_err("directory stamp must refuse");
+        assert!(unreadable.contains("stamp unreadable"), "{unreadable}");
+        fs::remove_dir(state.join("FRESHNESS")).expect("remove stamp directory");
+        let absent = temp_path("mirror-absent");
+        fs::create_dir_all(&absent).expect("absent state");
+        fs::write(absent.join("FRESHNESS"), &good).expect("absent stamp");
+        let error = run_with_config(Config {
+            repo: Some(root.clone()),
+            authority_mirror: Some(absent.clone()),
+            no_base: true,
+            ..Config::default()
+        })
+        .expect_err("absent mirror must refuse");
+        assert!(error.contains("sha mismatch"), "{error}");
+        fs::remove_dir_all(absent).expect("remove absent");
+        let forbidden = run_with_config(Config {
+            repo: Some(root.clone()),
+            authority_mirror: Some(state.clone()),
+            offline: true,
+            ..Config::default()
+        })
+        .expect_err("forbidden combination must refuse");
+        assert!(forbidden.contains("cannot combine"), "{forbidden}");
+        // Independent bound: exactly 1800 seconds passes, 1801 refused above
+        // by the constant-relative case only if the constant is still 1800.
+        assert_eq!(AUTHORITY_MIRROR_MAX_AGE_SECS, 1800);
+        stamp(DEFAULT_REMOTE, &current, 1_000_000);
+        assert_eq!(
+            authority_mirror_remote_at(&state, "main", &|| Ok(1_001_800))
+                .expect("exactly 1800 seconds")
+                .1,
+            current
+        );
+        assert!(
+            authority_mirror_remote_at(&state, "main", &|| Ok(1_001_801))
+                .expect_err("1801 seconds")
+                .contains("stamp stale")
+        );
+        // Absent ref inside an existing bare repo.
+        let no_ref = temp_path("mirror-no-ref");
+        fs::create_dir_all(&no_ref).expect("no-ref state");
+        assert!(
+            git_in(
+                &no_ref,
+                &[
+                    "clone",
+                    "-q",
+                    "--bare",
+                    remote.to_str().unwrap(),
+                    "work.git"
+                ],
+            )
+            .unwrap()
+            .status
+            .success()
+        );
+        assert!(
+            git_in(
+                &no_ref.join("work.git"),
+                &["update-ref", "-d", "refs/heads/main"]
+            )
+            .unwrap()
+            .status
+            .success()
+        );
+        fs::write(no_ref.join("FRESHNESS"), &good).expect("no-ref stamp");
+        assert!(
+            authority_mirror_remote_at(&no_ref, "main", &|| Ok(now))
+                .expect_err("absent ref")
+                .contains("sha mismatch")
+        );
+        fs::remove_dir_all(no_ref).expect("remove no-ref");
+        for config in [
+            Config {
+                update_to_latest: true,
+                ..Config::default()
+            },
+            Config {
+                staged_advisory: true,
+                ..Config::default()
+            },
+            Config {
+                print_pin: true,
+                ..Config::default()
+            },
+        ] {
+            let error = run_with_config(Config {
+                repo: Some(root.clone()),
+                authority_mirror: Some(state.clone()),
+                ..config
+            })
+            .expect_err("forbidden combination");
+            assert!(error.contains("cannot combine"), "{error}");
+        }
+        assert!(
+            parse_args_from(vec![
+                "check-reverie-pin".into(),
+                "--authority-mirror".into(),
+                "/a".into(),
+                "--authority-mirror".into(),
+                "/b".into(),
+            ])
+            .err()
+            .expect("repeated flag")
+            .contains("only once")
+        );
+        stamp(DEFAULT_REMOTE, &current, now);
+        assert_eq!(judge().expect("fresh mirror should judge"), 0);
+        // Lagging pin: graph and ancestry reads go through the mirror, while
+        // main stays the checked stamp sha.
+        let newer = commit_file(&remote, "revision", "newer\n");
+        assert!(
+            git_in(
+                &state.join("work.git"),
+                &[
+                    "fetch",
+                    "-q",
+                    remote.to_str().unwrap(),
+                    "refs/heads/main:refs/heads/main"
+                ],
+            )
+            .unwrap()
+            .status
+            .success()
+        );
+        stamp(DEFAULT_REMOTE, &newer, now);
+        assert_eq!(judge().expect("lagging pin from mirror"), 0);
+        assert_eq!(
+            DEFAULT_REMOTE,
+            "https://github.com/facebookexperimental/reverie"
+        );
+        fs::remove_dir_all(root).expect("remove fixture");
+        fs::remove_dir_all(remote).expect("remove remote fixture");
+        fs::remove_dir_all(state).expect("remove mirror fixture");
     }
 
     #[test]

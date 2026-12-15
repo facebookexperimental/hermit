@@ -60,7 +60,7 @@
         "quick",
         "super"
       ],
-      "cmd": "export PATH=\"$PWD/ci/rust-script-bin:$PATH\"; export HERMIT_RUST_SCRIPT_ARTIFACT_ROOT=\"$PWD/target/ci/rust-scripts\"; export HERMIT_PREBUILT_RUST_SCRIPTS_REQUIRED=1; hermit_run_pin_check() { if command -v with-proxy >/dev/null 2>&1; then with-proxy \"$@\"; else \"$@\"; fi; }; hermit_run_pin_check ./ci/run-reverie-pin-check.sh --repo \"$PWD\"",
+      "cmd": "export PATH=\"$PWD/ci/rust-script-bin:$PATH\"; export HERMIT_RUST_SCRIPT_ARTIFACT_ROOT=\"$PWD/target/ci/rust-scripts\"; export HERMIT_PREBUILT_RUST_SCRIPTS_REQUIRED=1; hermit_run_pin_check() { if [ -n \"${HERMIT_REVERIE_AUTHORITY_MIRROR:-}\" ]; then \"$@\" --authority-mirror \"$HERMIT_REVERIE_AUTHORITY_MIRROR\"; elif command -v with-proxy >/dev/null 2>&1; then with-proxy \"$@\"; else \"$@\"; fi; }; hermit_run_pin_check ./ci/run-reverie-pin-check.sh --repo \"$PWD\"",
       "result_manifests": [],
       "deps": [
         "pre.submodules"
@@ -42953,7 +42953,7 @@
       "labels": [
         "hosted-privileged"
       ],
-      "cmd": "export PATH=\"$PWD/ci/rust-script-bin:$PATH\"; export HERMIT_RUST_SCRIPT_ARTIFACT_ROOT=\"$PWD/target/ci/rust-scripts\"; export HERMIT_PREBUILT_RUST_SCRIPTS_REQUIRED=1; hermit_run_pin_check() { if command -v with-proxy >/dev/null 2>&1; then with-proxy \"$@\"; else \"$@\"; fi; }; hermit_run_pin_check ./ci/run-reverie-pin-check.sh --repo \"$PWD\"",
+      "cmd": "export PATH=\"$PWD/ci/rust-script-bin:$PATH\"; export HERMIT_RUST_SCRIPT_ARTIFACT_ROOT=\"$PWD/target/ci/rust-scripts\"; export HERMIT_PREBUILT_RUST_SCRIPTS_REQUIRED=1; hermit_run_pin_check() { if [ -n \"${HERMIT_REVERIE_AUTHORITY_MIRROR:-}\" ]; then \"$@\" --authority-mirror \"$HERMIT_REVERIE_AUTHORITY_MIRROR\"; elif command -v with-proxy >/dev/null 2>&1; then with-proxy \"$@\"; else \"$@\"; fi; }; hermit_run_pin_check ./ci/run-reverie-pin-check.sh --repo \"$PWD\"",
       "result_manifests": [],
       "deps": [],
       "env": {},
