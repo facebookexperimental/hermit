@@ -2477,7 +2477,7 @@ const BUCK_BUILD_ENV: &str = "LIBHERMIT_ENV";
 /// definition, [`BUCK_BUILD_ENV_CONSUMERS`] targets that compile libhermit's
 /// sources with it, and at most one [`UNSTAMPED_RELEASE_ALIAS`].
 const BUCK_BUILD_ENV_OPENER: &str = "LIBHERMIT_ENV = {";
-const BUCK_BUILD_ENV_CONSUMER: &str = "env = LIBHERMIT_ENV,";
+const BUCK_BUILD_ENV_CONSUMER: &str = "compile_env = LIBHERMIT_ENV,";
 
 /// libhermit, its unit tests and the KVM integration harness: each compiles
 /// libhermit's sources, so each reads the environment.
@@ -5750,7 +5750,7 @@ mod tests {
     /// name, and its three consumers.
     fn release_buck(extra: &str) -> String {
         format!(
-            "{BUCK_RELEASE_VALUES_LOAD}\n{extra}LIBHERMIT_ENV = {{\n    \"CARGO_PKG_VERSION\": HERMIT_VERSION,\n    \"HERMIT_REVERIE_PIN\": HERMIT_REVERIE_PIN,\n}}\nrust_library(\n    env = LIBHERMIT_ENV,\n)\nrust_unittest(\n    env = LIBHERMIT_ENV,\n)\nrust_binary(\n    env = LIBHERMIT_ENV,\n)\n"
+            "{BUCK_RELEASE_VALUES_LOAD}\n{extra}LIBHERMIT_ENV = {{\n    \"CARGO_PKG_VERSION\": HERMIT_VERSION,\n    \"HERMIT_REVERIE_PIN\": HERMIT_REVERIE_PIN,\n}}\nrust_library(\n    compile_env = LIBHERMIT_ENV,\n)\nrust_unittest(\n    compile_env = LIBHERMIT_ENV,\n)\nrust_binary(\n    compile_env = LIBHERMIT_ENV,\n)\n"
         )
     }
 
@@ -5777,7 +5777,7 @@ mod tests {
         let check = |what: &str| check_buck_build_pin_binding(&root, pin).expect(what);
         let consumed = |body: String| {
             format!(
-                "{BUCK_RELEASE_VALUES_LOAD}\n{body}rust_library(\n    env = LIBHERMIT_ENV,\n)\nrust_unittest(\n    env = LIBHERMIT_ENV,\n)\nrust_binary(\n    env = LIBHERMIT_ENV,\n)\n"
+                "{BUCK_RELEASE_VALUES_LOAD}\n{body}rust_library(\n    compile_env = LIBHERMIT_ENV,\n)\nrust_unittest(\n    compile_env = LIBHERMIT_ENV,\n)\nrust_binary(\n    compile_env = LIBHERMIT_ENV,\n)\n"
             )
         };
         write_release_values(&root, &release_values("0.5.7", pin));
@@ -5973,19 +5973,27 @@ mod tests {
                 "an unconsumed build environment must not satisfy the provenance gate",
             ),
             (
-                "rust_library(\n    env = LIBHERMIT_ENV,\n)\n",
+                "rust_library(\n    compile_env = LIBHERMIT_ENV,\n)\n",
                 "every current Buck consumer must consume the checked build environment",
             ),
             (
-                "rust_library(\n    env = LIBHERMIT_ENV,\n)\nrust_binary(\n    env = LIBHERMIT_ENV,\n)\n",
+                "rust_library(\n    compile_env = LIBHERMIT_ENV,\n)\nrust_binary(\n    compile_env = LIBHERMIT_ENV,\n)\n",
                 "a dropped consumer must fail closed rather than pass on a smaller count",
+            ),
+            (
+                "rust_library(\n    env = LIBHERMIT_ENV,\n)\nrust_unittest(\n    env = LIBHERMIT_ENV,\n)\nrust_binary(\n    env = LIBHERMIT_ENV,\n)\n",
+                "the retired combined `env` attribute is not a consumer",
+            ),
+            (
+                "rust_library(\n    compile_env = LIBHERMIT_ENV,\n)\nrust_unittest(\n    compile_env = LIBHERMIT_ENV,\n)\nrust_binary(\n    compile_env = LIBHERMIT_ENV,\n)\nrust_binary(\n    env = LIBHERMIT_ENV,\n)\n",
+                "a stray retired `env` consumer beside the three current ones must fail closed",
             ),
         ] {
             fs::write(
                 &buck,
                 format!("{BUCK_RELEASE_VALUES_LOAD}\n{block}{consumers}"),
             )
-            .expect("write build environment with too few consumers");
+            .expect("write build environment with too few or unsupported consumers");
             assert_eq!(check("check consumer count"), 1, "{what}");
         }
 
