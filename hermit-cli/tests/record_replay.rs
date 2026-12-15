@@ -5276,20 +5276,10 @@ fn record_replay_posix_timer_rows_replay_but_diverge_from_linux() {
     }
 }
 
-/// Every mode of `tests/c/timer_exec_flush.c` under record and replay
-/// (https://github.com/rrnewton/hermit/issues/4262): a POSIX timer's copy is
-/// sent as an `SI_TIMER` record, which exec's own flush removes, so each
-/// mode records and replays Linux's output identically (`record start
-/// --verify --verify-strict`; native, 5 runs each, 2026-10-16). In two modes a
-/// signalfd may have read a timer copy before the guest sent its own copy of
-/// the signal; a replayed signalfd read dequeues nothing, so the exec would
-/// replay another flush than the recording's, and the recording is refused by
-/// name, as it was on main (the Claude review of
-/// https://github.com/rrnewton/hermit/pull/4491, P1-2: replay had printed
-/// `hits=0` where the recording printed `hits=1`, with exit 0).
-#[test]
-fn record_exec_discards_posix_timer_copies_as_on_linux() {
-    let _guard = hermit_record_lock();
+/// `tests/c/timer_exec_flush.c`, built as every
+/// `record_exec_discards_posix_timer_copies_as_on_linux_*` case runs it; the
+/// returned directory owns the guest, so the caller keeps it alive.
+fn timer_exec_flush_guest() -> (tempfile::TempDir, PathBuf) {
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("hermit-cli should be inside the repository");
@@ -5308,42 +5298,16 @@ fn record_exec_discards_posix_timer_copies_as_on_linux() {
         "guest compilation failed:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    for (mode, expected) in [
-        ("thread", "thread pending_after_exec=0 hits=0\n"),
-        ("process", "process pending_after_exec=0 hits=0\n"),
-        ("kill", "kill pending_after_exec=1 hits=1\n"),
-        ("both", "both pending_after_exec=1 hits=1\n"),
-        (
-            "taken_then_kill",
-            "taken_then_kill before_exec hits=1\ntaken_then_kill pending_after_exec=1 hits=1\n",
-        ),
-        ("rt_process", "rt_process pending_after_exec=0 hits=0\n"),
-        ("worker_timer", "worker_timer pending_after_exec=0 hits=0\n"),
-        ("leader_exec", "leader_exec pending_after_exec=1 hits=1\n"),
-        (
-            "stw_taken",
-            "stw_taken took=1\nstw_taken pending_after_exec=1 hits=1\n",
-        ),
-        (
-            "dead_armer",
-            "dead_armer retired=1 pending_at_retirement=0 pending_before_exec=1\n\
-             dead_armer pending_after_exec=0 hits=0\n",
-        ),
-        (
-            "shared_sfd_no_timer",
-            "shared_sfd_no_timer pending_after_exec=1 hits=1\n",
-        ),
-        ("sfd_process", "sfd_process pending_after_exec=0 hits=0\n"),
-        ("cont_flush", "cont_flush pending_after_exec=1 hits=1\n"),
-        ("stw_other", "stw_other pending_after_exec=0 hits=0\n"),
-        (
-            "cont_flush_process",
-            "cont_flush_process pending_after_exec=1 hits=1\n",
-        ),
-    ] {
+    (build, guest)
+}
+
+/// Records and replays each `(mode, expected)` of the timer_exec_flush guest
+/// canonically, and requires the guest to print `expected` for that mode.
+fn assert_timer_exec_flush_modes(guest: &Path, modes: &[(&str, &str)]) {
+    for &(mode, expected) in modes {
         let output = canonical_record_replay_command(
             &format!("timer_exec_flush, {mode}"),
-            &guest,
+            guest,
             &[OsStr::new(mode)],
         );
         assert!(
@@ -5351,10 +5315,12 @@ fn record_exec_discards_posix_timer_copies_as_on_linux() {
             "{mode}: the guest must print {expected:?}:\n{output}"
         );
     }
-    // worker_sfd_thread: the same as sfd_thread, by a non-leader that execs,
-    // so its queue moves to the leader's tid (the Codex re-review of
-    // https://github.com/rrnewton/hermit/pull/4491, P1).
-    for mode in ["sfd_thread", "shared_sfd", "worker_sfd_thread"] {
+}
+
+/// Requires `record start --strict` to refuse each timer_exec_flush mode by
+/// name, as a recording whose replay would flush another set of signals.
+fn assert_timer_exec_flush_refusals(guest: &Path, modes: &[&str]) {
+    for &mode in modes {
         let data_dir = tempfile::tempdir().expect("failed to create Hermit recording directory");
         let mut record = Command::new(env!("CARGO_BIN_EXE_hermit"));
         record
@@ -5362,7 +5328,7 @@ fn record_exec_discards_posix_timer_copies_as_on_linux() {
             .args(["--backend=ptrace", "record", "start", "--strict"])
             .arg(format!("--data-dir={}", data_dir.path().display()))
             .arg("--")
-            .arg(&guest)
+            .arg(guest)
             .arg(mode);
         let output = hermit_test::hermit_output(&format!("{record:?}"), &mut record);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -5377,6 +5343,109 @@ fn record_exec_discards_posix_timer_copies_as_on_linux() {
             "{mode}: {stderr}"
         );
     }
+}
+
+/// Every mode of `tests/c/timer_exec_flush.c` under record and replay
+/// (https://github.com/rrnewton/hermit/issues/4262): a POSIX timer's copy is
+/// sent as an `SI_TIMER` record, which exec's own flush removes, so each
+/// mode records and replays Linux's output identically (`record start
+/// --verify --verify-strict`; native, 5 runs each, 2026-10-16). In two modes a
+/// signalfd may have read a timer copy before the guest sent its own copy of
+/// the signal; a replayed signalfd read dequeues nothing, so the exec would
+/// replay another flush than the recording's, and the recording is refused by
+/// name, as it was on main (the Claude review of
+/// https://github.com/rrnewton/hermit/pull/4491, P1-2: replay had printed
+/// `hits=0` where the recording printed `hits=1`, with exit 0).
+///
+/// The modes are split over this case and the three other
+/// `record_exec_discards_posix_timer_copies_as_on_linux_*` cases below, so that
+/// each case stays well within the per-case CPU budget of an unoptimized build;
+/// together they run every mode and every check once. This case: the thread,
+/// process and kill modes.
+#[test]
+fn record_exec_discards_posix_timer_copies_as_on_linux_thread_process_and_kill_modes() {
+    let _guard = hermit_record_lock();
+    let (_build, guest) = timer_exec_flush_guest();
+    assert_timer_exec_flush_modes(
+        &guest,
+        &[
+            ("thread", "thread pending_after_exec=0 hits=0\n"),
+            ("process", "process pending_after_exec=0 hits=0\n"),
+            ("kill", "kill pending_after_exec=1 hits=1\n"),
+            ("both", "both pending_after_exec=1 hits=1\n"),
+        ],
+    );
+}
+
+/// As `record_exec_discards_posix_timer_copies_as_on_linux_thread_process_and_kill_modes`,
+/// for the taken, real-time, worker, leader and dead-armer modes.
+#[test]
+fn record_exec_discards_posix_timer_copies_as_on_linux_taken_rt_worker_leader_and_armer_modes() {
+    let _guard = hermit_record_lock();
+    let (_build, guest) = timer_exec_flush_guest();
+    assert_timer_exec_flush_modes(
+        &guest,
+        &[
+            (
+                "taken_then_kill",
+                "taken_then_kill before_exec hits=1\ntaken_then_kill pending_after_exec=1 hits=1\n",
+            ),
+            ("rt_process", "rt_process pending_after_exec=0 hits=0\n"),
+            ("worker_timer", "worker_timer pending_after_exec=0 hits=0\n"),
+            ("leader_exec", "leader_exec pending_after_exec=1 hits=1\n"),
+            (
+                "dead_armer",
+                "dead_armer retired=1 pending_at_retirement=0 pending_before_exec=1\n\
+                 dead_armer pending_after_exec=0 hits=0\n",
+            ),
+        ],
+    );
+}
+
+/// As `record_exec_discards_posix_timer_copies_as_on_linux_thread_process_and_kill_modes`,
+/// for the sigtimedwait and SIGCONT-flush modes.
+#[test]
+fn record_exec_discards_posix_timer_copies_as_on_linux_sigtimedwait_and_sigcont_modes() {
+    let _guard = hermit_record_lock();
+    let (_build, guest) = timer_exec_flush_guest();
+    assert_timer_exec_flush_modes(
+        &guest,
+        &[
+            (
+                "stw_taken",
+                "stw_taken took=1\nstw_taken pending_after_exec=1 hits=1\n",
+            ),
+            ("cont_flush", "cont_flush pending_after_exec=1 hits=1\n"),
+            ("stw_other", "stw_other pending_after_exec=0 hits=0\n"),
+            (
+                "cont_flush_process",
+                "cont_flush_process pending_after_exec=1 hits=1\n",
+            ),
+        ],
+    );
+}
+
+/// As `record_exec_discards_posix_timer_copies_as_on_linux_thread_process_and_kill_modes`,
+/// for the signalfd modes, and the signalfd modes `record start --strict`
+/// refuses by name.
+#[test]
+fn record_exec_discards_posix_timer_copies_as_on_linux_signalfd_modes_and_refusals() {
+    let _guard = hermit_record_lock();
+    let (_build, guest) = timer_exec_flush_guest();
+    assert_timer_exec_flush_modes(
+        &guest,
+        &[
+            (
+                "shared_sfd_no_timer",
+                "shared_sfd_no_timer pending_after_exec=1 hits=1\n",
+            ),
+            ("sfd_process", "sfd_process pending_after_exec=0 hits=0\n"),
+        ],
+    );
+    // worker_sfd_thread: the same as sfd_thread, by a non-leader that execs,
+    // so its queue moves to the leader's tid (the Codex re-review of
+    // https://github.com/rrnewton/hermit/pull/4491, P1).
+    assert_timer_exec_flush_refusals(&guest, &["sfd_thread", "shared_sfd", "worker_sfd_thread"]);
 }
 
 /// A guest in a nested PID namespace gets its own namespace's pids from fork
