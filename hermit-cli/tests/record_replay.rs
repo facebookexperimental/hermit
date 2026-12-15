@@ -884,18 +884,18 @@ fn section_contents<'a>(output: &'a str, name: &str) -> &'a str {
         .unwrap_or_else(|| panic!("missing {name} section in public recording output"))
 }
 
-const BASELINE_RECORD_WORKLOADS: [&str; 10] = [
+// The ten baseline workloads, in the three groups the
+// `record_replay_matrix_*` cases run.
+const BASELINE_RECORD_GETPID_IOCTL_AND_SCM_RIGHTS_WORKLOADS: [&str; 4] = [
     "c_getpid",
     "c_ioctl_fioclex",
     "c_ioctl_siocethtool",
     "c_recvmsg_scm_rights_mmap",
-    "c_ppoll_readv",
-    "c_uname",
-    "c_sysinfo",
-    "c_wait_on_child",
-    "c_nanosleep_parallel",
-    "rs_clock_gettime",
 ];
+const BASELINE_RECORD_POLL_UNAME_SYSINFO_AND_WAIT_WORKLOADS: [&str; 4] =
+    ["c_ppoll_readv", "c_uname", "c_sysinfo", "c_wait_on_child"];
+const BASELINE_RECORD_SLEEP_AND_CLOCK_WORKLOADS: [&str; 2] =
+    ["c_nanosleep_parallel", "rs_clock_gettime"];
 
 #[path = "../../ci/record-replay-workloads.rs"]
 pub mod record_workloads;
@@ -2815,14 +2815,38 @@ fn replay_rejects_an_unsupported_syscall_by_name() {
     );
 }
 
-#[test]
-fn record_replay_matrix() {
+/// Records and replays each of `names` (`record start --verify`), under one
+/// hold of the record lock.
+fn record_replay_baseline_workloads(names: &[&str]) {
     // Record/replay does not enable PMU-backed preemption, so these workloads
     // also run on GitHub-managed portable runners without performance-counter access.
     let _guard = hermit_record_lock();
-    for name in BASELINE_RECORD_WORKLOADS {
+    for &name in names {
         record_replay(workload(name));
     }
+}
+
+/// The ten baseline workloads are split over this case and the two other
+/// `record_replay_matrix_*` cases below, so that each case stays well within
+/// the per-case CPU budget of an unoptimized build; together they run every
+/// workload once. This case: getpid, the two ioctls and SCM_RIGHTS passing.
+#[test]
+fn record_replay_matrix_getpid_ioctl_and_scm_rights_workloads() {
+    record_replay_baseline_workloads(&BASELINE_RECORD_GETPID_IOCTL_AND_SCM_RIGHTS_WORKLOADS);
+}
+
+/// As `record_replay_matrix_getpid_ioctl_and_scm_rights_workloads`, for the
+/// ppoll, uname, sysinfo and child-wait workloads.
+#[test]
+fn record_replay_matrix_poll_uname_sysinfo_and_wait_workloads() {
+    record_replay_baseline_workloads(&BASELINE_RECORD_POLL_UNAME_SYSINFO_AND_WAIT_WORKLOADS);
+}
+
+/// As `record_replay_matrix_getpid_ioctl_and_scm_rights_workloads`, for the
+/// parallel nanosleep and clock_gettime workloads.
+#[test]
+fn record_replay_matrix_sleep_and_clock_workloads() {
+    record_replay_baseline_workloads(&BASELINE_RECORD_SLEEP_AND_CLOCK_WORKLOADS);
 }
 
 #[test]
@@ -6025,38 +6049,51 @@ fn record_pselect_whose_mask_a_sibling_rewrites_before_the_call_runs() {
     record_select_mode("pselect-mask-sibling-rewrite");
 }
 
+/// Records and replays the sigtimedwait child-exit workload canonically in
+/// `mode`, under one hold of the record lock.
+fn record_sigtimedwait_child_exit_mode(mode: &str) {
+    let _guard = hermit_record_lock();
+    canonical_record_replay_command(
+        &format!("sigtimedwait child exit {mode}"),
+        &workload("c_record_replay_sigtimedwait_child_exit").path,
+        &[OsStr::new(mode)],
+    );
+}
+
 /// rt_sigtimedwait ends with EINTR for a caught, unblocked SIGCHLD from a
 /// child's exit, and times out with EAGAIN when SIGCHLD is blocked or keeps its
 /// default action; the guest checks each against Linux's result. Record and
 /// replay returned EAGAIN for the caught case once their waits held SIGCHLD as
 /// `hermit run` does (Codex review of
 /// https://github.com/rrnewton/hermit/pull/3989).
+///
+/// The three modes are split over this case and the two other
+/// `record_sigtimedwait_ends_for_a_caught_sigchld_from_a_child_exit_*` cases
+/// below, one mode each, so that each case stays well within the per-case CPU
+/// budget of an unoptimized build. This case: the caught mode.
 #[test]
-fn record_sigtimedwait_ends_for_a_caught_sigchld_from_a_child_exit() {
-    for mode in ["caught", "blocked", "default"] {
-        let _guard = hermit_record_lock();
-        canonical_record_replay_command(
-            &format!("sigtimedwait child exit {mode}"),
-            &workload("c_record_replay_sigtimedwait_child_exit").path,
-            &[OsStr::new(mode)],
-        );
-    }
+fn record_sigtimedwait_ends_for_a_caught_sigchld_from_a_child_exit_caught_mode() {
+    record_sigtimedwait_child_exit_mode("caught");
 }
 
-/// A child-exit SIGCHLD that wakes a sleeping main thread ends its `pause` or
-/// `nanosleep` with EINTR and runs main's handler in record and replay, as on
-/// Linux and as `hermit run` does (https://github.com/rrnewton/hermit/issues/4343).
-/// The guest holds a signalfd for SIGCHLD it never reads, so the send window
-/// is unusable and the woken sleep claims the copy itself; a sibling that
-/// blocks SIGCHLD sits outside the schedule in a read of a second signalfd,
-/// for SIGUSR2 only, which cannot take it. Before, the recording returned 0
-/// from the `nanosleep` with the handler run afterwards, and the `pause`
-/// never returned. Each mode also runs with the sibling's background read
-/// started late and finished late (race probes, docs/RACE_PROBES.md), host
-/// orders under which the claim must decide the same in the recording and
-/// its replay. A sibling reading the SIGCHLD signalfd keeps the claim off.
+/// As `record_sigtimedwait_ends_for_a_caught_sigchld_from_a_child_exit_caught_mode`,
+/// for the blocked mode.
 #[test]
-fn record_a_childs_sigchld_that_wakes_a_sleep() {
+fn record_sigtimedwait_ends_for_a_caught_sigchld_from_a_child_exit_blocked_mode() {
+    record_sigtimedwait_child_exit_mode("blocked");
+}
+
+/// As `record_sigtimedwait_ends_for_a_caught_sigchld_from_a_child_exit_caught_mode`,
+/// for the default-action mode.
+#[test]
+fn record_sigtimedwait_ends_for_a_caught_sigchld_from_a_child_exit_default_mode() {
+    record_sigtimedwait_child_exit_mode("default");
+}
+
+/// `tests/c/sigchld_bookkeeping.c`, built as every
+/// `record_a_childs_sigchld_that_wakes_a_sleep_*` case runs it; the returned
+/// directory owns the guest, so the caller keeps it alive.
+fn sigchld_bookkeeping_guest() -> (tempfile::TempDir, PathBuf) {
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("hermit-cli should be inside the repository");
@@ -6075,28 +6112,15 @@ fn record_a_childs_sigchld_that_wakes_a_sleep() {
         "guest compilation failed:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    for (args, line) in [
-        (
-            &["sfdheld-nano"][..],
-            "sfdheld-nano: nanosleep EINTR, main handler 1\n",
-        ),
-        (
-            &["sfdheld-pause"],
-            "sfdheld-pause: pause EINTR, main handler 1\n",
-        ),
-        (
-            &["sfdheld-nano", "restart"],
-            "sfdheld-nano restart: nanosleep EINTR, main handler 1\n",
-        ),
-        (
-            &["sfdheld-pause", "yield"],
-            "sfdheld-pause yield: pause EINTR, main handler 1, yielder gave up 0\n",
-        ),
-        (
-            &["sfdheld-nano", "yield"],
-            "sfdheld-nano yield: nanosleep EINTR, main handler 1, yielder gave up 0\n",
-        ),
-    ] {
+    (build, guest)
+}
+
+/// Records and replays the sigchld_bookkeeping guest canonically with each
+/// `(args, line)`, once without a race probe and once under each of the
+/// sibling's two background-read probes, and requires the guest to print
+/// `line` every time.
+fn assert_sigchld_wakes_a_sleep_modes(guest: &Path, modes: &[(&[&str], &str)]) {
+    for &(args, line) in modes {
         for probe in [None, Some("bg_pre_call=10-60"), Some("bg_post_call=10-60")] {
             let _guard = hermit_record_lock();
             let label = format!("{} (probe {probe:?})", args.join(" "));
@@ -6113,7 +6137,7 @@ fn record_a_childs_sigchld_that_wakes_a_sleep() {
             let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
             let output = canonical_record_replay_command_retrying_skid(
                 &format!("sigchld {label}"),
-                &guest,
+                guest,
                 &args,
                 1,
                 &env,
@@ -6124,6 +6148,81 @@ fn record_a_childs_sigchld_that_wakes_a_sleep() {
             );
         }
     }
+}
+
+/// A child-exit SIGCHLD that wakes a sleeping main thread ends its `pause` or
+/// `nanosleep` with EINTR and runs main's handler in record and replay, as on
+/// Linux and as `hermit run` does (https://github.com/rrnewton/hermit/issues/4343).
+/// The guest holds a signalfd for SIGCHLD it never reads, so the send window
+/// is unusable and the woken sleep claims the copy itself; a sibling that
+/// blocks SIGCHLD sits outside the schedule in a read of a second signalfd,
+/// for SIGUSR2 only, which cannot take it. Before, the recording returned 0
+/// from the `nanosleep` with the handler run afterwards, and the `pause`
+/// never returned. Each mode also runs with the sibling's background read
+/// started late and finished late (race probes, docs/RACE_PROBES.md), host
+/// orders under which the claim must decide the same in the recording and
+/// its replay. A sibling reading the SIGCHLD signalfd keeps the claim off.
+///
+/// The modes are split over this case and the three other
+/// `record_a_childs_sigchld_that_wakes_a_sleep_*` cases below, so that each
+/// case stays well within the per-case CPU budget of an unoptimized build;
+/// together they run every mode, probe and check once. This case: the
+/// nanosleep, pause and restarted-nanosleep modes.
+#[test]
+fn record_a_childs_sigchld_that_wakes_a_sleep_nanosleep_pause_and_restart_modes() {
+    let (_build, guest) = sigchld_bookkeeping_guest();
+    assert_sigchld_wakes_a_sleep_modes(
+        &guest,
+        &[
+            (
+                &["sfdheld-nano"][..],
+                "sfdheld-nano: nanosleep EINTR, main handler 1\n",
+            ),
+            (
+                &["sfdheld-pause"],
+                "sfdheld-pause: pause EINTR, main handler 1\n",
+            ),
+            (
+                &["sfdheld-nano", "restart"],
+                "sfdheld-nano restart: nanosleep EINTR, main handler 1\n",
+            ),
+        ],
+    );
+}
+
+/// As `record_a_childs_sigchld_that_wakes_a_sleep_nanosleep_pause_and_restart_modes`,
+/// for the pause yield mode.
+#[test]
+fn record_a_childs_sigchld_that_wakes_a_sleep_pause_yield_mode() {
+    let (_build, guest) = sigchld_bookkeeping_guest();
+    assert_sigchld_wakes_a_sleep_modes(
+        &guest,
+        &[(
+            &["sfdheld-pause", "yield"],
+            "sfdheld-pause yield: pause EINTR, main handler 1, yielder gave up 0\n",
+        )],
+    );
+}
+
+/// As `record_a_childs_sigchld_that_wakes_a_sleep_nanosleep_pause_and_restart_modes`,
+/// for the nanosleep yield mode.
+#[test]
+fn record_a_childs_sigchld_that_wakes_a_sleep_nanosleep_yield_mode() {
+    let (_build, guest) = sigchld_bookkeeping_guest();
+    assert_sigchld_wakes_a_sleep_modes(
+        &guest,
+        &[(
+            &["sfdheld-nano", "yield"],
+            "sfdheld-nano yield: nanosleep EINTR, main handler 1, yielder gave up 0\n",
+        )],
+    );
+}
+
+/// As `record_a_childs_sigchld_that_wakes_a_sleep_nanosleep_pause_and_restart_modes`,
+/// for the modes with a sibling reading the SIGCHLD signalfd.
+#[test]
+fn record_a_childs_sigchld_that_wakes_a_sleep_sibling_signalfd_reader_modes() {
+    let (_build, guest) = sigchld_bookkeeping_guest();
     // With a sibling blocked in a read of the SIGCHLD signalfd, outside the
     // schedule, the claim stays off and the sibling takes the signal, also when
     // its read starts late, and also when it reads a copy of the descriptor

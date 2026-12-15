@@ -298,7 +298,7 @@ root.
 | chaos schedule-bisection tests (`--ignored`) | `hermit-cli/tests/analyze.rs` | PMU **and** mount/user namespaces | `#[ignore]`: "requires PMU branch counters and working mount namespaces" |
 | `strict_mode_matrix` PMU case (`--ignored`) | `hermit-cli/tests/hermit_modes.rs` | PMU and namespaces | |
 | PMU-dependent slow stress tier (`--ignored`) | `hermit-cli/tests/stress_suite.rs` | PMU and namespaces | Also fast/slow stress tiers gated `#[ignore]` |
-| `*_determinism`, `arbitrary_binaries`, `record_replay_matrix` | `hermit-cli/tests/` | User/mount namespaces (PMU for scheduling fidelity) | |
+| `*_determinism`, `arbitrary_binaries`, `record_replay_matrix_*` | `hermit-cli/tests/` | User/mount namespaces (PMU for scheduling fidelity) | |
 | language-runtime determinism | `hermit-cli/tests/language_runtime_determinism.rs` | Optional toolchains (Go, Ruby, Node.js, OpenJDK, OCaml, CPython) | `#[ignore]` per missing toolchain |
 | `python_stdlib` | `hermit-cli/tests/python_stdlib.rs` | System CPython 3 + full `Lib/test` | |
 | `redis_strict`, `sqlite_veryquick` | `hermit-cli/tests/` | Network/build to fetch+build pinned Redis/SQLite | Slow; `#[ignore]` by default |
