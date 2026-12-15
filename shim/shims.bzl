@@ -262,9 +262,9 @@ def _inline_unittest(
         "crate": kwargs.get("crate") or name.replace("-", "_"),
         "deps": deps + _fix_deps(test_deps or []),
         "edition": edition,
-        "env": (kwargs.get("env") or {}) | (test_env or {}),
+        "env": (kwargs.get("env") or {}) | (_translate_env(test_env) or {}),
         "labels": test_labels or [],
-        "run_env": test_run_env or {},
+        "run_env": _translate_env(test_run_env) or {},
         "rustc_flags": rustc_flags + (test_rustc_flags or []),
         "srcs": kwargs.get("srcs", []) + (test_srcs or []),
         "visibility": ["PUBLIC"],
@@ -326,7 +326,7 @@ def rust_library(
         kwargs["named_deps"] = _maybe_select_map(named_deps, _fix_named_deps)
     _fix_compatible_with(kwargs)
     if compile_env:
-        kwargs["env"] = compile_env
+        kwargs["env"] = _translate_env(compile_env)
 
     # Reset visibility because internal and external paths are different.
     visibility = ["PUBLIC"]
@@ -440,9 +440,18 @@ def _fix_rust_labels(kwargs):
     if kwargs.get("resources"):
         kwargs["resources"] = _fix_resources(kwargs["resources"])
     for attr in ("env", "run_env"):
-        if kwargs.get(attr) and not is_select(kwargs[attr]):
-            kwargs[attr] = {k: translate_macros(v) for (k, v) in kwargs[attr].items()}
+        if kwargs.get(attr):
+            kwargs[attr] = _translate_env(kwargs[attr])
     return kwargs
+
+def _translate_env(env):
+    """`env` with the targets named inside the macros of its values translated,
+    for every environment a Rust rule or its implicit unittest receives:
+    `compile_env` (as `env`), `run_env`, `test_compile_env` (or `test_env`) and
+    `test_run_env`. A select() is passed through untranslated."""
+    if not env or is_select(env):
+        return env
+    return {k: translate_macros(v) for (k, v) in env.items()}
 
 def rust_protobuf_library(
     name,

@@ -113,7 +113,13 @@ const HELP: &str = "Refuse Buck graph drift (shim test-parameter gap, stale or m
 /// How BUCK files spell an unsuffixed third-party Rust target.
 const REF_PREFIX: &str = "fbsource//third-party/rust:";
 /// The Meta-only test parameters both shim entry points must swallow.
-const SWALLOWED_TEST_PARAMS: [&str; 3] = ["test_deps", "test_env", "test_srcs"];
+const SWALLOWED_TEST_PARAMS: [&str; 5] = [
+    "test_compile_env",
+    "test_deps",
+    "test_env",
+    "test_run_env",
+    "test_srcs",
+];
 /// Referenced crates with no Reindeer target; resolution undecided.
 /// `io-uring` is a dependency of Reverie's KVM unit tests
 /// (reverie-kvm-unittest).
