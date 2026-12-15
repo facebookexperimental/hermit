@@ -470,7 +470,8 @@ fn guest() -> &'static Path {
         ));
         let diagnostics =
             fs::File::create(&diagnostics_path).expect("failed to create the compiler's stderr");
-        let mut compiler = Command::new("cc")
+        let mut command = Command::new("cc");
+        command
             .args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread"])
             .arg(&source)
             .arg("-o")
@@ -478,15 +479,14 @@ fn guest() -> &'static Path {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(diagnostics))
-            .process_group(0)
-            .spawn()
+            .process_group(0);
+        let (mut compiler, compiler_tree) = CellTree::spawn(&mut command)
             .unwrap_or_else(|error| panic!("failed to start the guest's compiler: {error}"));
-        let compiler_pgid = compiler.id();
         let status = loop {
             match compiler.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
-                    let cpu = pgid_cpu(compiler_pgid);
+                    let cpu = compiler_tree.cpu();
                     if Instant::now() < deadline
                         && cpu.as_ref().is_ok_and(|cpu| *cpu < GUEST_COMPILE_CPU)
                     {
@@ -494,8 +494,8 @@ fn guest() -> &'static Path {
                         continue;
                     }
                     // Over budget, past the backstop, or its CPU unreadable:
-                    // stop the compiler first, then report.
-                    let _ = compiler.kill();
+                    // stop the compiler's whole tree first, then report.
+                    compiler_tree.kill(&mut compiler);
                     let reaped = compiler.wait();
                     let used = match &cpu {
                         Ok(cpu) => format!("{:.2}s CPU used", cpu.as_secs_f64()),
@@ -503,10 +503,11 @@ fn guest() -> &'static Path {
                     };
                     panic!(
                         "compiling {} did not finish within its {:.1}s CPU budget \
-                         ({used}) or the test's wall backstop; \
+                         ({used}, its tree found by {}) or the test's wall backstop; \
                          the compiler was killed and reaped ({reaped:?})",
                         source.display(),
                         GUEST_COMPILE_CPU.as_secs_f64(),
+                        compiler_tree.describe(),
                     );
                 }
                 Err(error) => panic!("failed to wait for the guest's compiler: {error}"),
@@ -514,8 +515,9 @@ fn guest() -> &'static Path {
         };
         assert!(
             status.success(),
-            "failed to compile {} ({status})\nstderr:\n{}",
+            "failed to compile {} ({status}; its tree found by {})\nstderr:\n{}",
             source.display(),
+            compiler_tree.describe(),
             fs::read_to_string(&diagnostics_path).unwrap_or_default(),
         );
         let _ = fs::remove_file(&diagnostics_path);
@@ -528,38 +530,6 @@ fn guest() -> &'static Path {
         });
         guest
     })
-}
-
-fn kill_process_group(child: &mut std::process::Child) {
-    // The group contains Hermit and every guest process it started.
-    unsafe {
-        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-    }
-    let _ = child.kill();
-}
-
-/// Every host pid whose `argv[0]` is exactly `argv0`.
-fn pids_with_argv0(argv0: &Path) -> Vec<libc::pid_t> {
-    let want = argv0.as_os_str().as_encoded_bytes();
-    let mut pids = Vec::new();
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return pids;
-    };
-    for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<libc::pid_t>().ok())
-        else {
-            continue;
-        };
-        if let Ok(cmdline) = fs::read(entry.path().join("cmdline"))
-            && cmdline.split(|byte| *byte == 0).next() == Some(want)
-        {
-            pids.push(pid);
-        }
-    }
-    pids
 }
 
 enum StderrEvent {
@@ -602,26 +572,14 @@ fn children_cpu() -> Duration {
     tv(usage.ru_utime) + tv(usage.ru_stime)
 }
 
-/// CPU time summed over the process tree rooted at `root` (each cell's
-/// Hermit starts its own process group, or its own session as leader, so
-/// the tree is the cell). Walking `children` files costs O(tree); a full
-/// `/proc` scan every 50 ms measured more CPU than the cell itself. A kernel
-/// without `CONFIG_PROC_CHILDREN` has no `children` files, and a walk of them
-/// would see the root alone, so there the walk scans `/proc` for parents
-/// instead (`ChildDiscovery`), at that cost.
-///
-/// Each live process contributes only its own utime+stime; waited-for
-/// descendant CPU (cutime+cstime) is taken at the root alone, whose
-/// cutime accumulates the whole tree's reaped CPU as exits propagate.
-/// Summing cutime at every ancestor instead counts a reaped descendant
-/// once per ancestor the walk reads after each reap — the walk is not
-/// atomic, and cell teardown cascades exits through it — which
-/// inflated the reading and tripped the CPU budget on healthy cells.
-///
-/// A tree that cannot be found is an error, which the caller reports by name
-/// after it has stopped its child.
-fn pgid_cpu(root: u32) -> Result<Duration, String> {
-    cell_tree(root, None).map(|sample| sample.cpu)
+/// The CPU this thread has used, user and system (`RUSAGE_THREAD`): what the
+/// harness itself spends, for example on a reading of a cell's tree.
+fn thread_cpu() -> Duration {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) };
+    assert_eq!(rc, 0, "getrusage(RUSAGE_THREAD) failed");
+    let tv = |tv: libc::timeval| Duration::new(tv.tv_sec as u64, (tv.tv_usec as u32) * 1_000);
+    tv(usage.ru_utime) + tv(usage.ru_stime)
 }
 
 /// Clock ticks per second (`_SC_CLK_TCK`), the unit of `/proc/<pid>/stat`'s
@@ -641,6 +599,19 @@ struct ProcStat {
     reaped_ticks: u64,
     /// When it started, in clock ticks after boot.
     start: u64,
+    /// Its state: `Z` for a zombie (exited, not yet reaped), `X` for dead.
+    state: char,
+}
+
+/// Whether the process `pid` that started at `start` (clock ticks after boot)
+/// is still alive: its `/proc/<pid>/stat` shows the same start time, so the
+/// pid was not reused, in a state other than Z (a zombie, exited but not yet
+/// reaped: its parent, a child subreaper or the pid namespace's init, may
+/// reap it only later) or X (dead). Z means the whole process exited only
+/// for a single-threaded process, such as the `sleep` probe: a
+/// multi-threaded leader can show Z while its other threads still run.
+fn process_alive(pid: u32, start: u64) -> bool {
+    proc_stat(pid).is_some_and(|stat| stat.start == start && !matches!(stat.state, 'Z' | 'X'))
 }
 
 /// `pid`'s `/proc/<pid>/stat`, or `None` once it has gone. A field that does
@@ -663,6 +634,7 @@ fn proc_stat(pid: u32) -> Option<ProcStat> {
         own_ticks: field(11).saturating_add(field(12)),
         reaped_ticks: field(13).saturating_add(field(14)),
         start: field(19),
+        state: fields[0].chars().next().unwrap_or('?'),
     })
 }
 
@@ -705,6 +677,7 @@ enum ChildDiscovery {
     ChildrenFiles,
     /// Each process's parent, from a scan of all of `/proc`: for a kernel
     /// without `children` files, where a walk of them would see the root alone.
+    /// Each reading costs a stat read of every process on the host.
     ParentScan,
 }
 
@@ -717,6 +690,366 @@ impl ChildDiscovery {
             Self::ChildrenFiles
         } else {
             Self::ParentScan
+        }
+    }
+
+    /// The path's name, as a cell's report gives it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::ChildrenFiles => "ChildrenFiles",
+            Self::ParentScan => "ParentScan",
+        }
+    }
+}
+
+/// Where a reading of a cell's tree finds the tree's processes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TreeSource<'a> {
+    /// The cell's own cgroup v2 leaf (`CellCgroup`): its `cgroup.procs` lists
+    /// exactly the cell's live processes, and its `cpu.stat` is the CPU of
+    /// every process the cell has had. Neither read grows with the number of
+    /// processes on the host.
+    Leaf(&'a CellCgroup),
+    /// A walk from the root, finding children as the `ChildDiscovery` says.
+    Walk(ChildDiscovery),
+}
+
+impl TreeSource<'_> {
+    /// The path's name, as a cell's report gives it.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Leaf(_) => "Cgroup",
+            Self::Walk(discovery) => discovery.name(),
+        }
+    }
+}
+
+/// The magic number of a cgroup v2 filesystem (`CGROUP2_SUPER_MAGIC`).
+const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
+
+/// A cell's own cgroup v2 leaf, made in this test process's cgroup just before
+/// the cell's root process starts. The root joins it before it execs
+/// (`CellTree::spawn`) and every process the cell starts inherits it, so the
+/// leaf holds exactly the cell's processes: one read of its `cpu.stat` is the
+/// CPU of every process the cell has had, exited or alive, and its
+/// `cgroup.procs` lists the cell's live processes, at a cost that does not
+/// grow with the host's process count. Dropping it kills whatever is still in
+/// it (`kill`) and removes it.
+#[derive(Debug, PartialEq, Eq)]
+struct CellCgroup {
+    /// The leaf's directory in the mounted hierarchy.
+    dir: PathBuf,
+}
+
+impl CellCgroup {
+    /// A new, empty leaf in this process's own cgroup v2, or why this host
+    /// gives the test none:
+    /// - no cgroup v2 hierarchy is mounted at `/sys/fs/cgroup`;
+    /// - the mount's view is not this process's (as in a private cgroup
+    ///   namespace, where `/proc/self/cgroup` names a path relative to another
+    ///   root): the cgroup it names must list this process;
+    /// - this process may not create a child cgroup there;
+    /// - the kernel has no `cgroup.kill`, the leaf's only way to end the whole
+    ///   cell at once.
+    fn create() -> Result<Self, String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mount = Path::new("/sys/fs/cgroup");
+        let mut fs_info: libc::statfs = unsafe { std::mem::zeroed() };
+        let mount_c = std::ffi::CString::new("/sys/fs/cgroup").expect("no NUL in a literal");
+        // SAFETY: statfs(2) on a NUL-terminated path, into a zeroed struct.
+        if unsafe { libc::statfs(mount_c.as_ptr(), &mut fs_info) } != 0 {
+            return Err(format!(
+                "cannot statfs {}: {}",
+                mount.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        if fs_info.f_type as i64 != CGROUP2_SUPER_MAGIC {
+            return Err(format!("{} is not a cgroup v2 hierarchy", mount.display()));
+        }
+        let own = fs::read_to_string("/proc/self/cgroup")
+            .map_err(|error| format!("cannot read /proc/self/cgroup: {error}"))?;
+        let parent = own
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .ok_or("this process is in no cgroup v2 hierarchy")?;
+        let own_dir = mount.join(parent.trim_start_matches('/'));
+        let me = std::process::id();
+        let procs = own_dir.join("cgroup.procs");
+        let listed = fs::read_to_string(&procs)
+            .map_err(|error| format!("cannot read {}: {error}", procs.display()))?;
+        if !listed
+            .split_whitespace()
+            .any(|pid| pid.parse::<u32>() == Ok(me))
+        {
+            return Err(format!(
+                "{} does not list this process ({me}): the cgroup v2 hierarchy mounted at {} \
+                 is not this process's view",
+                procs.display(),
+                mount.display()
+            ));
+        }
+        let dir = own_dir.join(format!(
+            "esi-cell-{me}-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir)
+            .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+        let leaf = Self { dir };
+        if !leaf.dir.join("cgroup.kill").exists() {
+            return Err(format!(
+                "{} has no cgroup.kill (Linux 5.14 or later)",
+                leaf.dir.display()
+            ));
+        }
+        Ok(leaf)
+    }
+
+    /// A `pre_exec` hook by which the child moves itself into the leaf:
+    /// writing 0 to `cgroup.procs` moves the writing process. It makes only
+    /// async-signal-safe calls (open, write, close), and a join that fails is
+    /// not an error here: `CellTree::spawn_with` asks the leaf whether the
+    /// root landed (`landed`).
+    fn join_hook(&self) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
+        use std::os::unix::ffi::OsStrExt;
+        let procs = std::ffi::CString::new(self.dir.join("cgroup.procs").as_os_str().as_bytes())
+            .expect("a cgroup path holds no NUL");
+        move || {
+            // SAFETY: open(2), write(2) and close(2) on a NUL-terminated path
+            // and a static byte, all async-signal-safe.
+            unsafe {
+                let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if fd >= 0 {
+                    libc::write(fd, b"0".as_ptr().cast(), 1);
+                    libc::close(fd);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Whether `root`, the process this leaf was made for, is in it: listed in
+    /// the leaf's own `cgroup.procs`, or, if it has already gone, shown by the
+    /// leaf's CPU, since a leaf no process has entered has used none. Otherwise
+    /// why not, by name: the root did not join (the leaf is then empty), or the
+    /// leaf could not be read, so whether it joined is unknown.
+    fn landed(&self, root: u32) -> Result<(), String> {
+        let joined = self
+            .procs()
+            .and_then(|procs| Ok(procs.contains(&root) || self.cpu()? > Duration::ZERO))
+            .map_err(|why| {
+                format!(
+                    "cannot tell whether the root joined {}: {why}",
+                    self.dir.display()
+                )
+            })?;
+        if joined {
+            Ok(())
+        } else {
+            Err(format!("the root did not join {}", self.dir.display()))
+        }
+    }
+
+    /// The CPU of every process the leaf has held, exited or alive.
+    fn cpu(&self) -> Result<Duration, String> {
+        let path = self.dir.join("cpu.stat");
+        let text = fs::read_to_string(&path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        text.lines()
+            .find_map(|line| line.strip_prefix("usage_usec "))
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(Duration::from_micros)
+            .ok_or_else(|| format!("{} has no usage_usec", path.display()))
+    }
+
+    /// The leaf's live processes, each once: `cgroup.procs` may list a pid
+    /// twice (a process moved out and back, or a pid recycled while the file
+    /// is read).
+    fn procs(&self) -> Result<Vec<u32>, String> {
+        let path = self.dir.join("cgroup.procs");
+        let text = fs::read_to_string(&path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let mut pids = text
+            .split_whitespace()
+            .map(|pid| {
+                pid.parse::<u32>()
+                    .map_err(|_| format!("{} lists {pid:?}, not a pid", path.display()))
+            })
+            .collect::<Result<Vec<u32>, String>>()?;
+        pids.sort_unstable();
+        pids.dedup();
+        Ok(pids)
+    }
+
+    /// Whether any process is in the leaf, by the kernel's `cgroup.events`.
+    fn populated(&self) -> bool {
+        fs::read_to_string(self.dir.join("cgroup.events"))
+            .map(|events| events.lines().any(|line| line == "populated 1"))
+            .unwrap_or(false)
+    }
+
+    /// Kill every process in the leaf at once (`cgroup.kill`).
+    fn kill(&self) -> Result<(), String> {
+        use std::io::Write;
+        let path = self.dir.join("cgroup.kill");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(b"1"))
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))
+    }
+}
+
+impl Drop for CellCgroup {
+    /// Remove the leaf. It never kills: a leaf a cell landed in is emptied by
+    /// that cell's `CellTree` first, and one it did not land in holds nothing
+    /// that is known to be the cell's. A leaf that still holds a process stays,
+    /// by name; one that is already gone is removed.
+    fn drop(&mut self) {
+        match fs::remove_dir(&self.dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!(
+                "[esi] the cell's cgroup leaf {} was not removed: {error}",
+                self.dir.display()
+            ),
+        }
+    }
+}
+
+/// A cell's root process, and where a reading finds the rest of its tree.
+enum CellTree {
+    /// In the cell's own leaf.
+    Leaf { root: u32, leaf: CellCgroup },
+    /// Found by a walk from the root, with why the cell has no leaf.
+    Walk {
+        root: u32,
+        discovery: ChildDiscovery,
+        why: String,
+    },
+}
+
+impl CellTree {
+    /// Spawn `command` as a cell's root, in a cgroup v2 leaf of its own when
+    /// this host lets the test make one (`CellCgroup::create`).
+    fn spawn(command: &mut Command) -> std::io::Result<(std::process::Child, Self)> {
+        Self::spawn_with(command, CellCgroup::create())
+    }
+
+    /// `spawn` with the leaf, or the reason there is none, given. The cell
+    /// uses the leaf only if the leaf says the root landed in it (`landed`);
+    /// otherwise the leaf is removed without a kill (`CellCgroup`'s drop never
+    /// kills), and the tree is found as the kernel allows
+    /// (`ChildDiscovery::for_kernel`), with the reason kept for the cell's
+    /// report.
+    fn spawn_with(
+        command: &mut Command,
+        leaf: Result<CellCgroup, String>,
+    ) -> std::io::Result<(std::process::Child, Self)> {
+        if let Ok(leaf) = &leaf {
+            // SAFETY: the hook makes only async-signal-safe calls.
+            unsafe {
+                command.pre_exec(leaf.join_hook());
+            }
+        }
+        let child = command.spawn()?;
+        let root = child.id();
+        let walk = |why: String| Self::Walk {
+            root,
+            discovery: ChildDiscovery::for_kernel(root),
+            why,
+        };
+        let tree = match leaf {
+            Ok(leaf) => match leaf.landed(root) {
+                Ok(()) => Self::Leaf { root, leaf },
+                Err(why) => walk(why),
+            },
+            Err(why) => walk(why),
+        };
+        Ok((child, tree))
+    }
+
+    /// The cell's root.
+    fn root(&self) -> u32 {
+        match self {
+            Self::Leaf { root, .. } | Self::Walk { root, .. } => *root,
+        }
+    }
+
+    /// Where a reading finds the tree's processes.
+    fn source(&self) -> TreeSource<'_> {
+        match self {
+            Self::Leaf { leaf, .. } => TreeSource::Leaf(leaf),
+            Self::Walk { discovery, .. } => TreeSource::Walk(*discovery),
+        }
+    }
+
+    /// The path a reading takes, and why the cell has no leaf if it has none.
+    fn describe(&self) -> String {
+        match self {
+            Self::Leaf { .. } => self.source().name().to_string(),
+            Self::Walk { discovery, why, .. } => {
+                format!("{} (no cell cgroup: {why})", discovery.name())
+            }
+        }
+    }
+
+    /// The tree's CPU now (`cell_tree_by`).
+    fn cpu(&self) -> Result<Duration, String> {
+        cell_tree_by(self.root(), None, self.source()).map(|sample| sample.cpu)
+    }
+
+    /// The tree's live processes whose argv[0] is exactly `argv0`.
+    fn pids_with_argv0(&self, argv0: &Path) -> Result<Vec<libc::pid_t>, String> {
+        let sample = cell_tree_by(self.root(), Some(argv0), self.source())?;
+        Ok(sample
+            .guests
+            .iter()
+            .map(|&(pid, _)| pid as libc::pid_t)
+            .collect())
+    }
+
+    /// Kill the whole cell: its leaf at once, or else the root's process
+    /// group, which holds the root and every process it started.
+    fn kill(&self, child: &mut std::process::Child) {
+        match self {
+            Self::Leaf { root, leaf } => Self::kill_leaf(*root, leaf),
+            Self::Walk { root, .. } => Self::kill_group(*root),
+        }
+        let _ = child.kill();
+    }
+
+    /// Kill everything in `leaf` at once; where `cgroup.kill` cannot be
+    /// written, say so and kill `root`'s process group instead.
+    fn kill_leaf(root: u32, leaf: &CellCgroup) {
+        if let Err(why) = leaf.kill() {
+            eprintln!("[esi] {why}; killing the root's process group instead");
+            Self::kill_group(root);
+        }
+    }
+
+    /// Kill `root`'s process group.
+    fn kill_group(root: u32) {
+        // SAFETY: plain kill(2) on the root's process group.
+        unsafe {
+            libc::kill(-(root as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+impl Drop for CellTree {
+    /// For a cell in its own leaf, kill whatever is still in the leaf
+    /// (`kill_leaf`) and wait (a wall backstop of 10 s) for the kernel to empty
+    /// it, so that the leaf's own drop can remove it.
+    fn drop(&mut self) {
+        if let Self::Leaf { root, leaf } = self {
+            if leaf.populated() {
+                Self::kill_leaf(*root, leaf);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while leaf.populated() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 }
@@ -769,6 +1102,27 @@ fn walk_tree(
     Ok(())
 }
 
+/// Visit each process of the tree that `source` finds, once, with its stat;
+/// or say why the tree could not be found.
+fn visit_tree(
+    root: u32,
+    source: TreeSource,
+    mut visit: impl FnMut(u32, &ProcStat),
+) -> Result<(), String> {
+    match source {
+        // The leaf lists the cell's processes itself: there is nothing to walk.
+        TreeSource::Leaf(leaf) => {
+            for pid in leaf.procs()? {
+                if let Some(stat) = proc_stat(pid) {
+                    visit(pid, &stat);
+                }
+            }
+            Ok(())
+        }
+        TreeSource::Walk(discovery) => walk_tree(root, discovery, visit),
+    }
+}
+
 /// One reading of a cell's process tree.
 struct Sample {
     /// When the walk began, on this process's clock.
@@ -776,30 +1130,45 @@ struct Sample {
     /// When the walk began, in clock ticks after boot (the clock of a
     /// `Guest`'s start time).
     tick: u64,
-    /// The tree's CPU, as `pgid_cpu` sums it.
+    /// The tree's CPU, as `cell_tree_by` reads it.
     cpu: Duration,
-    /// The processes in the tree whose argv[0] is the guest's path, compared
-    /// as `pids_with_argv0` compares it.
+    /// The processes in the tree whose argv[0] is exactly the guest's path.
     guests: Vec<Guest>,
 }
 
 /// Read the tree rooted at `root`, finding children as this kernel allows.
 fn cell_tree(root: u32, guest_argv0: Option<&Path>) -> Result<Sample, String> {
-    cell_tree_by(root, guest_argv0, ChildDiscovery::for_kernel(root))
+    cell_tree_by(
+        root,
+        guest_argv0,
+        TreeSource::Walk(ChildDiscovery::for_kernel(root)),
+    )
 }
 
-/// Read the tree rooted at `root`, finding children as `discovery` says.
+/// Read the tree rooted at `root`, finding its processes as `source` says.
+///
+/// The tree's CPU: for a cell's own leaf, its `cpu.stat`, which counts every
+/// process the cell has had, however it ended. For a walk, each live
+/// process's own utime+stime, with waited-for descendant CPU (cutime+cstime)
+/// taken at the root alone, whose cutime accumulates the whole tree's reaped
+/// CPU as exits propagate. Summing cutime at every ancestor instead counts a
+/// reaped descendant once per ancestor the walk reads after each reap — the
+/// walk is not atomic, and cell teardown cascades exits through it — which
+/// inflated the reading and tripped the CPU budget on healthy cells.
+///
+/// A tree that cannot be found is an error, which the caller reports by name
+/// after it has stopped its child.
 fn cell_tree_by(
     root: u32,
     guest_argv0: Option<&Path>,
-    discovery: ChildDiscovery,
+    source: TreeSource,
 ) -> Result<Sample, String> {
     let at = Instant::now();
     let tick = boot_ticks();
     let want = guest_argv0.map(|path| path.as_os_str().as_encoded_bytes());
     let mut ticks: u64 = 0;
     let mut guests = Vec::new();
-    walk_tree(root, discovery, |pid, stat| {
+    visit_tree(root, source, |pid, stat| {
         // utime, stime for every process; cutime, cstime at the root only.
         ticks = ticks.saturating_add(stat.own_ticks);
         if pid == root {
@@ -812,23 +1181,66 @@ fn cell_tree_by(
             guests.push((pid, stat.start));
         }
     })?;
+    let cpu = match source {
+        TreeSource::Leaf(leaf) => leaf.cpu()?,
+        TreeSource::Walk(_) => {
+            Duration::from_secs_f64(ticks as f64 / clock_ticks_per_second() as f64)
+        }
+    };
     Ok(Sample {
         at,
         tick,
-        cpu: Duration::from_secs_f64(ticks as f64 / clock_ticks_per_second() as f64),
+        cpu,
         guests,
     })
 }
 
+/// The harness's own CPU spent reading a cell's tree (`thread_cpu`), and how
+/// many readings it took: the per-reading cost each source has.
+#[derive(Clone, Copy, Debug, Default)]
+struct ReadingCost {
+    readings: u32,
+    cpu: Duration,
+}
+
+impl ReadingCost {
+    /// Take one reading with `read`, adding its own CPU to the cost.
+    fn measure<T>(&mut self, read: impl FnOnce() -> T) -> T {
+        let before = thread_cpu();
+        let reading = read();
+        self.readings += 1;
+        self.cpu += thread_cpu().saturating_sub(before);
+        reading
+    }
+}
+
+impl std::fmt::Display for ReadingCost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let each = if self.readings == 0 {
+            Duration::ZERO
+        } else {
+            self.cpu / self.readings
+        };
+        write!(
+            f,
+            "{} readings, {:.3} ms harness CPU each",
+            self.readings,
+            each.as_secs_f64() * 1e3
+        )
+    }
+}
+
 /// Take one reading of the cell's tree and give it to `phases`: the tree's
-/// CPU, or why the tree could not be read.
+/// CPU, or why the tree could not be read. The reading's own CPU goes to
+/// `cost`.
 fn take_reading(
     phases: &mut PhaseClock,
     root: u32,
     guest_argv0: Option<&Path>,
-    discovery: ChildDiscovery,
+    source: TreeSource,
+    cost: &mut ReadingCost,
 ) -> Result<Duration, String> {
-    let sample = cell_tree_by(root, guest_argv0, discovery)?;
+    let sample = cost.measure(|| cell_tree_by(root, guest_argv0, source))?;
     phases.observe_tree(sample.at, sample.tick, sample.cpu, &sample.guests);
     Ok(sample.cpu)
 }
@@ -1230,13 +1642,13 @@ fn take_exec_records(
 }
 
 /// The cell's CPU by process before a failed cell's kill, largest first: did
-/// Hermit, the guest or a helper burn it. A parent scan finds the processes
-/// on every kernel; it runs once per failure. The root's line includes its
-/// waited-for descendants, so the lines sum to the tree's CPU.
-fn cpu_breakdown(root: u32) -> String {
+/// Hermit, the guest or a helper burn it. It finds the processes as the cell's
+/// readings do (`source`); it runs once per failure. The root's line includes
+/// its waited-for descendants.
+fn cpu_breakdown(root: u32, source: TreeSource) -> String {
     let tck = clock_ticks_per_second() as f64;
     let mut entries: Vec<(u32, String, Duration)> = Vec::new();
-    let walked = walk_tree(root, ChildDiscovery::ParentScan, |pid, stat| {
+    let walked = visit_tree(root, source, |pid, stat| {
         let ticks = if pid == root {
             stat.own_ticks.saturating_add(stat.reaped_ticks)
         } else {
@@ -3302,7 +3714,7 @@ fn cell_tree_finds_a_guest_by_argv0_on_either_discovery_path() {
         .expect("failed to spawn sleep");
     let pid = child.id();
     let found = |discovery| {
-        let sample = cell_tree_by(root, Some(argv0.as_path()), discovery);
+        let sample = cell_tree_by(root, Some(argv0.as_path()), TreeSource::Walk(discovery));
         let guests = sample.map(|sample| sample.guests).unwrap_or_default();
         guests
             .iter()
@@ -3316,7 +3728,7 @@ fn cell_tree_finds_a_guest_by_argv0_on_either_discovery_path() {
         .unwrap_or_default()
         .iter()
         .any(|&(pid, _)| pid == child.id());
-    let unnamed = cell_tree_by(root, None, ChildDiscovery::ParentScan)
+    let unnamed = cell_tree_by(root, None, TreeSource::Walk(ChildDiscovery::ParentScan))
         .expect("the parent scan failed")
         .guests;
     let probe_alive = child
@@ -3334,6 +3746,307 @@ fn cell_tree_finds_a_guest_by_argv0_on_either_discovery_path() {
     assert_ne!(by_files, Some(false), "children files missed pid {pid}");
     assert!(by_kernel, "this kernel's choice missed pid {pid}");
     assert!(unnamed.is_empty(), "{unnamed:?}");
+}
+
+/// The first `sleep` on this process's PATH.
+fn sleep_binary() -> PathBuf {
+    std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("sleep"))
+                .find(|candidate| candidate.is_file())
+        })
+        .expect("no sleep on PATH")
+}
+
+/// A cell's own leaf (`CellCgroup`) holds every process the cell starts: a
+/// reading through the leaf finds a grandchild by its argv[0] with no walk, as
+/// the parent scan does, and the grandchild's parent, read while it is alive,
+/// is in the leaf and is not the root; the leaf's CPU covers what the root has
+/// reaped, so it counts processes that have exited; the CPU breakdown through
+/// the leaf names the cell's processes; `kill` ends the whole cell; dropping
+/// the cell removes its leaf. It also reports what one reading costs the
+/// harness on each source, on the same tree. Where this host gives the test no
+/// leaf, the test records a named skip (the cells then fall back, which
+/// `a_cell_without_a_cgroup_falls_back_by_name` plants); a leaf that was made
+/// but that the root did not join fails the test, since that is a broken join.
+#[test]
+fn a_cell_cgroup_holds_every_process_of_the_cell() {
+    const TEST: &str = "a_cell_cgroup_holds_every_process_of_the_cell";
+    let leaf = match CellCgroup::create() {
+        Ok(leaf) => leaf,
+        Err(why) => {
+            hermit_binary::test_skip::record_test_skip(
+                TEST,
+                &format!("this host gives the test no cell cgroup: {why}"),
+            );
+            return;
+        }
+    };
+    // A multicall `sleep` dispatches on the basename of argv[0] (see
+    // `cell_tree_finds_a_guest_by_argv0_on_either_discovery_path`), so the
+    // probe is a link named `sleep` at a path unique to this test process.
+    let probe_dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("esi-cgroup-probe-{}", std::process::id()));
+    fs::create_dir_all(&probe_dir).expect("failed to create the probe's directory");
+    let probe = probe_dir.join("sleep");
+    let _ = fs::remove_file(&probe);
+    std::os::unix::fs::symlink(sleep_binary(), &probe).expect("failed to link the probe");
+    // The root burns some CPU in a subshell it waits for, then starts a
+    // subshell that starts the probe and waits for it: the probe is the root's
+    // grandchild.
+    let mut command = Command::new("sh");
+    command
+        .args([
+            "-c",
+            "(i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done); ( \"$0\" 30 & wait ) & wait",
+        ])
+        .arg(&probe)
+        .stdin(Stdio::null())
+        .process_group(0);
+    let (mut child, tree) =
+        CellTree::spawn_with(&mut command, Ok(leaf)).expect("failed to spawn the cell");
+    let root = child.id();
+    let described = tree.describe();
+    let leaf = match &tree {
+        CellTree::Leaf { leaf, .. } => leaf,
+        CellTree::Walk { .. } => {
+            tree.kill(&mut child);
+            let _ = child.wait();
+            let _ = fs::remove_file(&probe);
+            let _ = fs::remove_dir(&probe_dir);
+            panic!("a leaf was made, but the cell did not land in it: {described}");
+        }
+    };
+    let leaf_dir = leaf.dir.clone();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let found = |source: TreeSource| {
+        cell_tree_by(root, Some(probe.as_path()), source)
+            .map(|sample| sample.guests)
+            .unwrap_or_default()
+    };
+    let mut by_leaf = Vec::new();
+    while by_leaf.is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+        by_leaf = found(tree.source());
+    }
+    // Read while the probe and its parent are alive.
+    let probe_parent = by_leaf
+        .first()
+        .and_then(|&(pid, _)| proc_stat(pid))
+        .map(|stat| stat.ppid);
+    let leaf_members = leaf.procs();
+    let by_scan = found(TreeSource::Walk(ChildDiscovery::ParentScan));
+    let leaf_cpu = tree.cpu();
+    let root_cpu = proc_stat(root).map(|stat| {
+        Duration::from_secs_f64(
+            stat.own_ticks.saturating_add(stat.reaped_ticks) as f64
+                / clock_ticks_per_second() as f64,
+        )
+    });
+    let breakdown = cpu_breakdown(root, tree.source());
+    let cost = |source: TreeSource, readings: u32| {
+        let mut cost = ReadingCost::default();
+        for _ in 0..readings {
+            let _ = cost.measure(|| cell_tree_by(root, Some(probe.as_path()), source));
+        }
+        cost
+    };
+    let leaf_cost = cost(tree.source(), 20);
+    let scan_cost = cost(TreeSource::Walk(ChildDiscovery::ParentScan), 3);
+    let processes = fs::read_dir("/proc")
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.parse::<u32>().is_ok())
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    eprintln!(
+        "[esi] one reading's harness CPU on this host ({processes} processes): \
+         Cgroup ({leaf_cost}), ParentScan ({scan_cost})"
+    );
+    let probe_pids: Vec<u32> = by_leaf.iter().map(|&(pid, _)| pid).collect();
+    tree.kill(&mut child);
+    let _ = child.wait();
+    // The killed probe is an orphan: its new parent, a child subreaper above
+    // this test or the pid namespace's init, may reap it only later, so a
+    // zombie is not alive (`process_alive`).
+    let mut alive = by_leaf.clone();
+    while !alive.is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+        alive.retain(|&(pid, start)| process_alive(pid, start));
+    }
+    drop(tree);
+    let _ = fs::remove_file(&probe);
+    let _ = fs::remove_dir(&probe_dir);
+    assert_eq!(described, "Cgroup");
+    assert_eq!(by_leaf.len(), 1, "the leaf's reading found {by_leaf:?}");
+    assert_eq!(
+        by_scan.iter().map(|&(pid, _)| pid).collect::<Vec<_>>(),
+        probe_pids,
+        "the parent scan and the leaf disagree"
+    );
+    let probe_pid = probe_pids[0];
+    let probe_parent =
+        probe_parent.unwrap_or_else(|| panic!("the probe {probe_pid} had no stat while alive"));
+    assert_ne!(
+        probe_parent, root,
+        "the probe {probe_pid} is the root's child, not its grandchild"
+    );
+    let leaf_members = leaf_members.expect("the leaf's processes");
+    assert!(
+        leaf_members.contains(&probe_parent) && leaf_members.contains(&root),
+        "the leaf lists {leaf_members:?}, not the root {root} and the probe's parent \
+         {probe_parent}"
+    );
+    for pid in [root, probe_pid] {
+        assert!(
+            breakdown.contains(&format!("pid {pid} (")),
+            "the breakdown through the leaf misses pid {pid}: {breakdown}"
+        );
+    }
+    let (leaf_cpu, root_cpu) = (
+        leaf_cpu.expect("the leaf's CPU"),
+        root_cpu.expect("the root's stat"),
+    );
+    // To the clock-tick precision of the root's stat.
+    let tick = Duration::from_secs_f64(1.0 / clock_ticks_per_second() as f64);
+    assert!(
+        leaf_cpu + tick >= root_cpu,
+        "the leaf counts {leaf_cpu:?}, less than the root's own and reaped {root_cpu:?}"
+    );
+    assert!(alive.is_empty(), "kill left {alive:?} alive");
+    assert!(!leaf_dir.exists(), "{} was not removed", leaf_dir.display());
+}
+
+/// A real leaf tells whether a root joined it (`CellCgroup::landed`), by name:
+/// a process started without the join hook did not join, and the leaf, which
+/// has used no CPU, says so exactly and is removed without touching that
+/// process; a short busy process started with the hook and already reaped has
+/// left the leaf's `cgroup.procs`, but the leaf's CPU shows that it joined (it
+/// runs for several clock ticks, so the leaf is charged before it exits). A
+/// cell given a leaf that is gone before its root starts cannot tell whether
+/// the root joined, so it falls back by name without a kill. Where this host
+/// gives the test no leaf, it records a named skip.
+#[test]
+fn a_cell_leaf_tells_whether_its_root_joined() {
+    const TEST: &str = "a_cell_leaf_tells_whether_its_root_joined";
+    let create = || match CellCgroup::create() {
+        Ok(leaf) => Some(leaf),
+        Err(why) => {
+            hermit_binary::test_skip::record_test_skip(
+                TEST,
+                &format!("this host gives the test no cell cgroup: {why}"),
+            );
+            None
+        }
+    };
+    let Some(leaf) = create() else {
+        return;
+    };
+    let dir = leaf.dir.clone();
+    let mut outside = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("failed to spawn sleep");
+    let not_joined = leaf.landed(outside.id());
+    let unused = leaf.cpu();
+    drop(leaf);
+    let alive = outside.try_wait().expect("failed to poll sleep").is_none();
+    let _ = outside.kill();
+    let _ = outside.wait();
+    assert_eq!(
+        not_joined,
+        Err(format!("the root did not join {}", dir.display()))
+    );
+    assert_eq!(unused, Ok(Duration::ZERO));
+    assert!(!dir.exists(), "{} was not removed", dir.display());
+    assert!(
+        alive,
+        "a process outside the leaf died when the leaf was removed"
+    );
+
+    let Some(leaf) = create() else {
+        return;
+    };
+    let dir = leaf.dir.clone();
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done"])
+        .stdin(Stdio::null());
+    // SAFETY: the hook makes only async-signal-safe calls.
+    unsafe {
+        command.pre_exec(leaf.join_hook());
+    }
+    let mut joined = command.spawn().expect("failed to spawn sh");
+    let pid = joined.id();
+    let status = joined.wait().expect("failed to wait for sh");
+    let procs = leaf.procs();
+    let used = leaf.cpu();
+    let landed = leaf.landed(pid);
+    drop(leaf);
+    assert!(status.success(), "{status}");
+    assert_eq!(procs, Ok(Vec::new()));
+    assert!(
+        used.as_ref().is_ok_and(|cpu| *cpu > Duration::ZERO),
+        "{used:?}"
+    );
+    assert_eq!(landed, Ok(()));
+    assert!(!dir.exists(), "{} was not removed", dir.display());
+
+    let Some(leaf) = create() else {
+        return;
+    };
+    let dir = leaf.dir.clone();
+    fs::remove_dir(&dir).expect("failed to remove the fresh leaf");
+    let mut command = Command::new("sleep");
+    command.arg("30").stdin(Stdio::null()).process_group(0);
+    let (mut child, tree) =
+        CellTree::spawn_with(&mut command, Ok(leaf)).expect("failed to spawn sleep");
+    let described = tree.describe();
+    let walked = matches!(tree, CellTree::Walk { .. });
+    drop(tree);
+    let alive = child.try_wait().expect("failed to poll sleep").is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(walked, "{described}");
+    assert!(
+        described.contains(&format!(
+            " (no cell cgroup: cannot tell whether the root joined {}: cannot read ",
+            dir.display()
+        )),
+        "{described}"
+    );
+    assert!(alive, "the root was killed although the cell fell back");
+}
+
+/// Where the host gives the test no leaf, `CellTree` finds the tree as the
+/// kernel allows and names why in the cell's report.
+#[test]
+fn a_cell_without_a_cgroup_falls_back_by_name() {
+    let mut command = Command::new("sleep");
+    command.arg("30").stdin(Stdio::null()).process_group(0);
+    let (mut child, tree) = CellTree::spawn_with(&mut command, Err("planted: no leaf".to_string()))
+        .expect("failed to spawn sleep");
+    let described = tree.describe();
+    let walked =
+        matches!(tree, CellTree::Walk { .. }) && matches!(tree.source(), TreeSource::Walk(_));
+    let cpu = tree.cpu();
+    tree.kill(&mut child);
+    let _ = child.wait();
+    assert!(walked, "{described}");
+    assert!(
+        described.ends_with(" (no cell cgroup: planted: no leaf)"),
+        "{described}"
+    );
+    assert!(cpu.is_ok(), "{cpu:?}");
 }
 
 /// The stderr of one failing verified CI cell (2026-11-29), copied line for
@@ -3627,7 +4340,8 @@ fn the_cpu_breakdown_names_the_trees_processes() {
         .stdin(Stdio::null())
         .spawn()
         .expect("failed to spawn sleep");
-    let breakdown = cpu_breakdown(root);
+    // The test process is in no leaf of its own, so the scan finds its tree.
+    let breakdown = cpu_breakdown(root, TreeSource::Walk(ChildDiscovery::ParentScan));
     let _ = child.kill();
     let _ = child.wait();
     assert!(
@@ -3651,7 +4365,7 @@ fn the_cpu_breakdown_names_the_trees_processes() {
     );
     // A root that has gone says so, rather than reporting 0 s over 0 processes.
     assert_eq!(
-        cpu_breakdown(u32::MAX),
+        cpu_breakdown(u32::MAX, TreeSource::Walk(ChildDiscovery::ParentScan)),
         "no process-tree CPU before the kill: Hermit had already exited"
     );
 }
@@ -4285,8 +4999,7 @@ fn run_cell_attempt(
     let guest_name = exec_name(&program);
     // Read before Hermit starts, so every process of the cell starts after it.
     let spawn_tick = boot_ticks();
-    let mut child = command
-        .spawn()
+    let (mut child, tree) = CellTree::spawn(&mut command)
         .unwrap_or_else(|error| panic!("failed to spawn hermit: {error}"));
     let stderr = child.stderr.take().expect("stderr was piped");
     let (send, receive) = mpsc::channel();
@@ -4308,7 +5021,8 @@ fn run_cell_attempt(
     });
 
     let started = Instant::now();
-    let discovery = ChildDiscovery::for_kernel(child.id());
+    let source = tree.source();
+    let mut reading_cost = ReadingCost::default();
     let guest_argv0 = (cell_mode != CellMode::Streaming).then_some(program.as_path());
     let mut verify_logs = verify_log_dir.map(VerifyLogs::new);
     let mut held_run_two: Option<HeldRunTwo> = None;
@@ -4331,7 +5045,13 @@ fn run_cell_attempt(
         }
         if status.is_none() && last_cpu_sample.elapsed() >= Duration::from_millis(50) {
             last_cpu_sample = Instant::now();
-            match take_reading(&mut phases, child.id(), guest_argv0, discovery) {
+            match take_reading(
+                &mut phases,
+                child.id(),
+                guest_argv0,
+                source,
+                &mut reading_cost,
+            ) {
                 Ok(cpu) => cell_cpu = cpu,
                 Err(why) => {
                     if failure.is_none() {
@@ -4369,31 +5089,37 @@ fn run_cell_attempt(
             && !signalled
             && ready.elapsed() >= EXTERNAL_SIGNAL_DELAY
         {
-            let pids = pids_with_argv0(&program);
-            if let [pid] = pids[..] {
-                for &signal in external_signals {
-                    // SAFETY: plain kill(2) on a pid read from /proc.
-                    if unsafe { libc::kill(pid, signal) } != 0 {
+            // The guest is looked for in this cell's tree only.
+            match tree.pids_with_argv0(&program) {
+                Ok(pids) if pids.len() == 1 => {
+                    let pid = pids[0];
+                    for &signal in external_signals {
+                        // SAFETY: plain kill(2) on a pid read from the cell's tree.
+                        if unsafe { libc::kill(pid, signal) } != 0 {
+                            failure = Some(format!(
+                                "kill({pid}, {signal}) failed: {}",
+                                std::io::Error::last_os_error()
+                            ));
+                            break;
+                        }
+                    }
+                    if failure.is_none()
+                        && let Some(word) = sent_word.as_mut()
+                        && let Err(error) = std::io::Write::write_all(word, b"S")
+                    {
                         failure = Some(format!(
-                            "kill({pid}, {signal}) failed: {}",
-                            std::io::Error::last_os_error()
+                            "failed to tell the guest that its signals were sent: {error}"
                         ));
-                        break;
                     }
                 }
-                if failure.is_none()
-                    && let Some(word) = sent_word.as_mut()
-                    && let Err(error) = std::io::Write::write_all(word, b"S")
-                {
+                Ok(pids) => {
                     failure = Some(format!(
-                        "failed to tell the guest that its signals were sent: {error}"
+                        "expected exactly one guest process with argv[0] {} in the cell, \
+                         found {pids:?}",
+                        program.display()
                     ));
                 }
-            } else {
-                failure = Some(format!(
-                    "expected exactly one guest process with argv[0] {}, found {pids:?}",
-                    program.display()
-                ));
+                Err(why) => failure = Some(format!("cell {cell}: {why}")),
             }
             signalled = true;
         }
@@ -4423,7 +5149,13 @@ fn run_cell_attempt(
                     // reading would, never decide one, and it cannot help the
                     // check this line triggers: Hermit prints a run line only
                     // after that run's guest is gone.
-                    match take_reading(&mut phases, child.id(), guest_argv0, discovery) {
+                    match take_reading(
+                        &mut phases,
+                        child.id(),
+                        guest_argv0,
+                        source,
+                        &mut reading_cost,
+                    ) {
                         Ok(cpu) => cell_cpu = cpu,
                         Err(why) => {
                             if failure.is_none() {
@@ -4485,9 +5217,9 @@ fn run_cell_attempt(
     }
 
     // Who burned the tree's CPU, read before the kill scatters it.
-    let breakdown = failure.is_some().then(|| cpu_breakdown(child.id()));
+    let breakdown = failure.is_some().then(|| cpu_breakdown(child.id(), source));
     if failure.is_some() {
-        kill_process_group(&mut child);
+        tree.kill(&mut child);
     }
     // Always reap the process here, on timeout, normal exit, and failure.
     let waited_status = child.wait().expect("failed to wait for hermit");
@@ -4539,9 +5271,10 @@ fn run_cell_attempt(
     }
     eprintln!(
         "[esi] cell {cell} ended: {:.2}s CPU by rusage after Hermit exited ({:.1}s wall); \
-         children found by {discovery:?}; phases by tree readings: {}",
+         children found by {} ({reading_cost}); phases by tree readings: {}",
         cell_total.as_secs_f64(),
         started.elapsed().as_secs_f64(),
+        tree.describe(),
         phases.summary(cell_cpu),
     );
     let stdout = fs::read_to_string(&stdout_path).expect("failed to read guest stdout");
@@ -7109,8 +7842,7 @@ fn run_inherited_terminal_cell_attempt(
     let mut witness = ExecWitness::open(WITNESS_DATA_PAGES)
         .unwrap_or_else(|why| panic!("cell {cell}: the exec witness did not start: {why}"));
     let guest_name = exec_name(&program);
-    let mut leader = command
-        .spawn()
+    let (mut leader, tree) = CellTree::spawn(&mut command)
         .unwrap_or_else(|error| panic!("failed to spawn the session leader: {error}"));
     drop(slave);
     let leader_pid = leader.id() as libc::pid_t;
@@ -7140,6 +7872,7 @@ fn run_inherited_terminal_cell_attempt(
     let mut ready_at: Option<Instant> = None;
     let mut ready_cpu = None;
     let mut cell_cpu = Duration::ZERO;
+    let mut reading_cost = ReadingCost::default();
     let mut last_cpu_sample = Instant::now()
         .checked_sub(Duration::from_millis(100))
         .unwrap_or_else(Instant::now);
@@ -7158,7 +7891,7 @@ fn run_inherited_terminal_cell_attempt(
         }
         if status.is_none() && last_cpu_sample.elapsed() >= Duration::from_millis(50) {
             last_cpu_sample = Instant::now();
-            match pgid_cpu(leader_pid as u32) {
+            match reading_cost.measure(|| tree.cpu()) {
                 Ok(cpu) => cell_cpu = cpu,
                 Err(why) => {
                     if failure.is_none() {
@@ -7322,12 +8055,9 @@ fn run_inherited_terminal_cell_attempt(
         None => process_tree::process_tree_snapshot(leader_pid as u32),
     });
     if failure.is_some() {
-        // The leader's process group holds Hermit and every guest process.
-        // SAFETY: plain kill(2).
-        unsafe {
-            libc::kill(-leader_pid, libc::SIGKILL);
-        }
-        let _ = leader.kill();
+        // The cell's leaf, or else the leader's process group, holds Hermit and
+        // every guest process.
+        tree.kill(&mut leader);
     }
     // Always reap the leader here, on normal exit and failure alike.
     let status = match status {
@@ -7342,9 +8072,11 @@ fn run_inherited_terminal_cell_attempt(
     // is counted.
     let cell_total = test_cpu_used().saturating_sub(test_cpu_before);
     eprintln!(
-        "[esi] cell {cell} ended: {:.2}s CPU by rusage after the leader exited ({:.1}s wall)",
+        "[esi] cell {cell} ended: {:.2}s CPU by rusage after the leader exited ({:.1}s wall); \
+         children found by {} ({reading_cost})",
         cell_total.as_secs_f64(),
         started.elapsed().as_secs_f64(),
+        tree.describe(),
     );
     let stdout = fs::read_to_string(&stdout_path).expect("failed to read guest stdout");
     let mut stderr = lines.join("\n");
