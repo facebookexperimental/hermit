@@ -402,9 +402,19 @@ const REUSE_INNER: &str = "HERMIT_INODE_REUSE_TEST_INNER";
 /// `/test`, so the re-executed process runs without it.
 const ISOLATED_WORKDIR_ENV: &str = "HERMIT_E2E_EMPTY_WORKDIR";
 
-/// Reuse cycles per run. The host reuses the device number only when nothing
-/// else takes it between the unmount and the mount, so one cycle could miss.
+/// Reuse cycles every run makes. The host reuses the device number only when
+/// nothing else takes it between the unmount and the mount, so one cycle could
+/// miss.
 const REUSE_CYCLES: usize = 4;
+
+/// The most cycles a run makes while it has seen no reuse. Copies of this test
+/// that run at once on one host draw device numbers from the same allocator
+/// and take each other's freed numbers, so every one of the first
+/// [`REUSE_CYCLES`] can miss; a run keeps cycling, up to this cap, until a
+/// cycle has seen the host reuse the device number at the remount its
+/// assertion compares across. Every reuse is still checked, and a run that
+/// sees none within the cap fails.
+const REUSE_CYCLE_CAP: usize = 32;
 
 /// How the guest first reaches the file the host gave the freed inode, which
 /// is also what discards the retired number.
@@ -428,8 +438,11 @@ enum FirstReach {
 }
 
 /// Mount a fresh tmpfs at `mount_point`, replacing the one there, if any.
-fn mount_fresh_tmpfs(mount_point: &Path, replace: bool) {
+/// Returns whether the new tmpfs has the device number of the one it replaced,
+/// which is when the host gives its first entry the removed entry's inode.
+fn mount_fresh_tmpfs(mount_point: &Path, replace: bool) -> bool {
     let target = CString::new(mount_point.as_os_str().as_bytes()).unwrap();
+    let before = replace.then(|| dev_of_path(mount_point));
     if replace {
         let rc = unsafe { libc::umount2(target.as_ptr(), 0) };
         assert_eq!(rc, 0, "umount: {}", std::io::Error::last_os_error());
@@ -445,6 +458,14 @@ fn mount_fresh_tmpfs(mount_point: &Path, replace: bool) {
         )
     };
     assert_eq!(rc, 0, "mount tmpfs: {}", std::io::Error::last_os_error());
+    before == Some(dev_of_path(mount_point))
+}
+
+/// The device number of the file system `path` is on.
+fn dev_of_path(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .unwrap_or_else(|error| panic!("stat {}: {error}", path.display()))
+        .dev()
 }
 
 /// `CLOCK_REALTIME_COARSE` as (seconds, nanoseconds): Linux stamps a new
@@ -459,10 +480,11 @@ fn coarse_realtime() -> (i64, i64) {
     (now.tv_sec, now.tv_nsec)
 }
 
-/// Ask the test process to replace the tmpfs, and wait until it has. The
-/// guest opens both FIFOs itself: Detcore refuses I/O on a descriptor it never
-/// saw opened.
-fn remount(request: i32, done: i32) {
+/// Ask the test process to replace the tmpfs, and wait until it has. Returns
+/// whether the host gave the new tmpfs the old one's device number. The guest
+/// opens both FIFOs itself: Detcore refuses I/O on a descriptor it never saw
+/// opened.
+fn remount(request: i32, done: i32) -> bool {
     assert_eq!(unsafe { libc::write(request, b"r".as_ptr().cast(), 1) }, 1);
     let mut byte = 0_u8;
     assert_eq!(
@@ -470,11 +492,18 @@ fn remount(request: i32, done: i32) {
         1,
         "remount acknowledgement"
     );
+    match byte {
+        b'y' => true,
+        b'n' => false,
+        other => panic!("remount acknowledgement {other:?}"),
+    }
 }
 
 /// Each cycle numbers the first entry of a fresh tmpfs, removes its last name,
 /// has the tmpfs replaced, and reaches the new tmpfs's first entry, which the
-/// host gives the same device and inode number.
+/// host gives the same device and inode number when it reuses the device
+/// number. A run makes [`REUSE_CYCLES`] cycles, and more, up to
+/// [`REUSE_CYCLE_CAP`], until one of them has seen that reuse.
 // Guest code: a guest's own directory reads are what this exercises.
 #[allow(clippy::disallowed_methods)]
 fn reuse_guest(mount_point: &Path, fifos: &Path, reach: FirstReach) {
@@ -486,7 +515,11 @@ fn reuse_guest(mount_point: &Path, fifos: &Path, reach: FirstReach) {
         .unwrap();
     let done = File::open(fifos.join("done")).unwrap();
     let (request, done) = (request.as_raw_fd(), done.as_raw_fd());
-    for cycle in 0..REUSE_CYCLES {
+    let mut reused = false;
+    for cycle in 0..REUSE_CYCLE_CAP {
+        if cycle >= REUSE_CYCLES && reused {
+            break;
+        }
         remount(request, done);
         let old = mount_point.join(format!("old-{cycle}"));
         let new = mount_point.join(format!("new-{cycle}"));
@@ -506,7 +539,7 @@ fn reuse_guest(mount_point: &Path, fifos: &Path, reach: FirstReach) {
             FirstReach::WrittenThenRemoved => {
                 std::io::Write::write_all(&mut File::create(&old).unwrap(), b"x").unwrap();
                 std::fs::remove_file(&old).unwrap();
-                remount(request, done);
+                reused |= remount(request, done);
                 // A new directory reads its creation time, as on Linux
                 // (https://github.com/facebookexperimental/hermit/issues/433):
                 // no earlier than the coarse clock read just before it is
@@ -533,7 +566,7 @@ fn reuse_guest(mount_point: &Path, fifos: &Path, reach: FirstReach) {
                 continue;
             }
         };
-        remount(request, done);
+        reused |= remount(request, done);
         let new_number = match reach {
             FirstReach::CreatingDescriptor => {
                 let file = File::create(&new).unwrap();
@@ -568,11 +601,20 @@ fn reuse_guest(mount_point: &Path, fifos: &Path, reach: FirstReach) {
             "{reach:?}, cycle {cycle}: the new file took the removed file's number"
         );
     }
+    // The same in-cycle flag the loop stops on: Detcore's reused-inode count
+    // also counts a later cycle's file landing on an earlier cycle's retired
+    // number, which no assertion above compared.
+    assert!(
+        reused,
+        "{reach:?}: the host reused the device number at none of {REUSE_CYCLE_CAP} checked \
+         remounts, so nothing was checked"
+    );
 }
 
 /// Run [`reuse_guest`] under Detcore while this thread replaces the tmpfs on
-/// request, and return how many retired numbers the run saw reused.
-fn run_reuse_guest(reach: FirstReach) -> u64 {
+/// request, and return how many retired numbers the run saw reused and how
+/// many cycles it made.
+fn run_reuse_guest(reach: FirstReach) -> (u64, usize) {
     let root = tempfile::tempdir().unwrap();
     let mount_point = root.path().join("tmpfs");
     std::fs::create_dir(&mount_point).unwrap();
@@ -602,14 +644,21 @@ fn run_reuse_guest(reach: FirstReach) -> u64 {
         virtualize_metadata: true,
         ..Default::default()
     };
-    let (output, state) = std::thread::scope(|scope| {
+    let (output, state, remounts) = std::thread::scope(|scope| {
         let mount_point = &mount_point;
-        scope.spawn(move || {
+        let remounter = scope.spawn(move || {
             let mut byte = 0_u8;
+            let mut remounts = 0_usize;
             while unsafe { libc::read(request, (&raw mut byte).cast(), 1) } == 1 && byte == b'r' {
-                mount_fresh_tmpfs(mount_point, true);
-                assert_eq!(unsafe { libc::write(done, b"d".as_ptr().cast(), 1) }, 1);
+                let reply = if mount_fresh_tmpfs(mount_point, true) {
+                    b"y"
+                } else {
+                    b"n"
+                };
+                remounts += 1;
+                assert_eq!(unsafe { libc::write(done, reply.as_ptr().cast(), 1) }, 1);
             }
+            remounts
         });
         let (guest_mount, guest_fifos) = (
             Arc::new(mount_point.to_path_buf()),
@@ -622,7 +671,8 @@ fn run_reuse_guest(reach: FirstReach) -> u64 {
         );
         // Ends the remount thread.
         assert_eq!(unsafe { libc::write(request, b"q".as_ptr().cast(), 1) }, 1);
-        run.unwrap()
+        let (output, state) = run.unwrap();
+        (output, state, remounter.join().unwrap())
     });
     drop(held);
     assert_eq!(
@@ -634,7 +684,8 @@ fn run_reuse_guest(reach: FirstReach) -> u64 {
     );
     let target = CString::new(mount_point.as_os_str().as_bytes()).unwrap();
     unsafe { libc::umount2(target.as_ptr(), 0) };
-    state.reused_inode_count()
+    // Two remounts a cycle.
+    (state.reused_inode_count(), remounts / 2)
 }
 
 /// The host reuses an inode for real, and the new file must not take the
@@ -677,11 +728,17 @@ fn a_reused_inode_gets_a_fresh_number_however_it_is_first_reached() {
         FirstReach::WorkingDirectory,
         FirstReach::WrittenThenRemoved,
     ] {
-        let reused = run_reuse_guest(reach);
+        let (reused, cycles) = run_reuse_guest(reach);
         assert!(
             reused > 0,
-            "{reach:?}: the host reused no inode in {REUSE_CYCLES} cycles, so nothing was checked"
+            "{reach:?}: Detcore counted no reused inode in {cycles} cycles, though the guest saw \
+             the host reuse a device number"
         );
+        writeln!(
+            std::io::stdout(),
+            "inode reuse: {reach:?} saw {reused} reused inode(s) in {cycles} cycles"
+        )
+        .unwrap();
     }
     writeln!(std::io::stdout(), "inode reuse: checked 5 ways").unwrap();
 }
