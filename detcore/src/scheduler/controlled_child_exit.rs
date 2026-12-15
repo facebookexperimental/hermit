@@ -58,6 +58,7 @@ use std::collections::BTreeMap;
 
 use reverie::ChildExitPublication;
 use reverie::ChildExitPublicationEffect;
+use tracing::debug;
 use tracing::info;
 
 use super::ChildExitNotification;
@@ -377,7 +378,11 @@ impl Scheduler {
                     self.discard_child_exit_sigchld(dettid, signal, named);
                 }
                 QueuedSigchld::StaysPending => {
-                    info!(
+                    // No INFO record: the ptrace send path logs no blocked-fate INFO for
+                    // a blocked copy, and the INFO log is one envelope
+                    // across backends. The state is the same either way:
+                    // the copy is pending and no thread is woken.
+                    debug!(
                         target: "detcore::scheduler",
                         "[dtid {}] SIGCHLD blocked by its receiver stays pending; waking no thread.",
                         dettid
