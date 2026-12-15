@@ -487,11 +487,118 @@ def test_wired_no_base_reports_and_passes(tmp_path):
 
 
 def test_declared_drop_passes_and_unreasoned_skip_fails(tmp_path):
-    r = _run(tmp_path, {"s": ["a", "old"]}, {"s": [_row("a")]},
-             dropped="Test-Dropped: old -- removed with its backend, #999\n")
+    r = _run(tmp_path, {"s": ["a", "pkg/pkg/old"]}, {"s": [_row("a")]},
+             dropped="Test-Dropped: pkg/pkg/old -- removed with its backend, #999\n")
     assert r.returncode == 0 and "omitted=1" in r.stdout
     r2 = _run(tmp_path, {"s": ["a"]}, {"s": [_row("a", "skipped")]})
     assert r2.returncode == 1 and "without a reason" in r2.stderr
+
+
+# The trailer hermit a4ea58535823 landed, verbatim: the nextest filter form
+# of the test, which no census ID can equal, so it dropped nothing.
+FILTER_FORM_TRAILER = (
+    "Test-Dropped: hermit-run::external_signal_interrupt$a_verified_cell_over_ten_seconds"
+    "_fails_by_the_cell_bound -- renamed to a_verified_cell_over_its_cell_bound_fails_by"
+    "_the_cell_bound (the name embedded the former 10 s bound)")
+
+
+def test_nextest_filter_form_drop_record_fails_naming_it(tmp_path):
+    # Every base ID has an outcome, so only the drop record itself can fail.
+    r = _run(tmp_path, {"s": ["pkg/pkg/a"]}, {"s": [_row("pkg/pkg/a")]},
+             dropped=FILTER_FORM_TRAILER + "\n")
+    _assert_named_failure(
+        r, "malformed drop record",
+        "hermit-run::external_signal_interrupt$a_verified_cell_over_ten_seconds"
+        "_fails_by_the_cell_bound")
+
+
+def test_every_malformed_drop_record_is_named(tmp_path):
+    # Each record no census ID can equal fails by name, and one bad record
+    # does not hide the next. A trailer with no reason is malformed too.
+    malformed = [
+        "Test-Dropped: old -- bare test name",
+        "Test-Dropped: pkg/old -- no binary part",
+        "Test-Dropped: pkg/bin/old -- binary part is not its package's",
+        "Test-Dropped: pkg//old -- empty binary part",
+        "Test-Dropped: pkg/pkg::bni/name/t -- kind word not bin, example or bench",
+        "Test-Dropped: pkg/pkg/ -- empty test part",
+        "Test-Dropped: pkg/pkg/a$b -- dollar inside the test part",
+        "Test-Dropped: pkg/pkg/two words -- whitespace inside the ID",
+        "Test-Dropped: reverie-process-unittest::error::tests::to_bytes -- Buck name",
+        "Test-Dropped: e2e:only|three|fields -- short e2e cell",
+        "Test-Dropped: pkg/pkg/no_reason",
+        "Test-Dropped: pkg/pkg/empty_reason -- ",
+    ]
+    r = _run(tmp_path, {"s": ["pkg/pkg/a"]}, {"s": [_row("pkg/pkg/a")]},
+             dropped="".join(f"{ln}\n" for ln in malformed))
+    _assert_named_failure(r, "malformed drop record")
+    for ln in malformed:
+        assert repr(ln.strip()) in r.stderr, (ln, r.stderr)
+    assert f"census-diff: {len(malformed)} " in r.stderr, r.stderr
+
+
+def test_malformed_drop_record_report_only_reports(tmp_path):
+    import uuid
+    root = tmp_path / uuid.uuid4().hex
+    b, c = root / "base", root / "cand"
+    b.mkdir(parents=True); c.mkdir()
+    (b / "s.listed-ids").write_text("pkg/pkg/a\n")
+    (c / "s.outcomes.json").write_text(json.dumps({"outcomes": [_row("pkg/pkg/a")]}))
+    (root / "dropped.txt").write_text(FILTER_FORM_TRAILER + "\n")
+    r = subprocess.run([sys.executable, str(TOOL), "--base", str(b),
+                        "--candidate", str(c), "--dropped", str(root / "dropped.txt"),
+                        "--report-only"], capture_output=True, text=True)
+    _assert_named_failure(r, "malformed drop record", "external_signal_interrupt$",
+                          returncode=0)
+    assert "report-only" in r.stderr
+
+
+def test_only_test_dropped_trailers_are_drop_records(tmp_path):
+    # The dropped file may hold whole commit bodies (git log base..head):
+    # prose containing ' -- ' is not a record and never fails the census,
+    # and an unprefixed '<id> -- <reason>' line drops nothing.
+    dropped = (
+        "run buck test foo -- --nocapture\n"
+        "pkg/pkg/unprefixed -- not a trailer, so not a drop record\n"
+        "Test-Dropped: pkg/pkg/old -- removed with its backend\n"
+    )
+    r = _run(tmp_path, {"s": ["pkg/pkg/a", "pkg/pkg/old", "pkg/pkg/unprefixed"]},
+             {"s": [_row("pkg/pkg/a")]}, dropped=dropped)
+    _assert_named_failure(r, "pkg/pkg/unprefixed: MISSING")
+    assert "malformed" not in r.stderr and "--nocapture" not in r.stderr, r.stderr
+    assert "census-diff: 1 " in r.stderr and "omitted=1" in r.stdout, (r.stdout, r.stderr)
+
+
+def test_malformed_drop_record_is_named_beside_an_input_error(tmp_path):
+    # A base or candidate input error stops the comparison; the malformed
+    # drop records are still named beside it, and both count as failures.
+    r = _run(tmp_path, {"s": ["pkg/pkg/a", "pkg/pkg/a"]}, {"s": [_row("pkg/pkg/a")]},
+             dropped=FILTER_FORM_TRAILER + "\n")
+    _assert_named_failure(r, "duplicate base id", "malformed drop record",
+                          "external_signal_interrupt$")
+    assert "census-diff: 2 " in r.stderr, r.stderr
+
+
+def test_census_form_drop_records_of_every_binary_kind_drop_their_ids(tmp_path):
+    # The listed-ids writer (manifest-plan nextest_cpu::listed_identities)
+    # makes <package>/<binary-id>/<test>, and nextest's binary-id is the
+    # package (lib, proc-macro), <package>::<target> (integration test) or
+    # <package>::<kind>/<target> (bin, example, bench). The lib, test and bin
+    # IDs are real census IDs; no example or bench is in the census, so those
+    # two follow the grammar. An e2e cell is the e2e census's record in the
+    # same trailer stream: accepted, never one of these IDs.
+    dropped_ids = [
+        "detcore-model/detcore-model/access_trace::tests::an_open_note_reads_with_or_without_its_kind",
+        "detcore-testutils/detcore-testutils::bootstrap_rule/each_bootstrap_value_decides_as_rustc_does_on_each_channel",
+        "hermit-install/hermit-install::bin/stage-detcore-liteinst/tests::arguments_refuse_every_other_shape",
+        "pkg/pkg::example/demo/tests::case",
+        "pkg/pkg::bench/speed/tests::case",
+    ]
+    e2e = "Test-Dropped: e2e:language-runtimes/go-os-exec-output|kvm|verify|portable -- dh-mq9jsx\n"
+    r = _run(tmp_path, {"s": ["pkg/pkg/kept"] + dropped_ids}, {"s": [_row("pkg/pkg/kept")]},
+             dropped="".join(f"Test-Dropped: {i} -- removed on purpose\n" for i in dropped_ids) + e2e)
+    assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+    assert f"omitted={len(dropped_ids)}" in r.stdout and "census FAIL" not in r.stderr
 
 
 if __name__ == "__main__":

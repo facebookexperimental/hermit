@@ -19,16 +19,37 @@ Candidate DIR: per suite either <suite>.outcomes.json
                  "reason": "..."}]}
   or <suite>.listed-ids (every listed ID counts as passed).
 Drop records: lines "Test-Dropped: <id> -- <reason>" (commit trailers
-  dumped from `git log base..head`, or an UNSELECTED-style table file).
-Exit: 0 pass, 1 unrecorded disappearance / unreasoned skip|omit, 2 usage.
+  dumped from `git log base..head`); every other line is ignored.
+  <id> is a census ID, <package>/<binary-id>/<test>, or an e2e cell,
+  e2e:<test>|<backend>|<mode>|<lane>; a record with any other ID, or
+  with no reason, fails naming the record.
+Exit: 0 pass, 1 unrecorded disappearance / unreasoned skip|omit /
+  malformed drop record, 2 usage.
 """
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
 OUTCOMES = {"passed", "failed", "skipped", "omitted"}
+
+# The census ID the listed-ids writer makes (ci/manifest-plan/src/
+# nextest_cpu.rs, listed_identities): <package>/<binary-id>/<test>, where
+# nextest's binary-id is the package itself (lib, proc-macro),
+# <package>::<target> (integration test) or <package>::<kind>/<target>
+# (bin, example, bench). A record in any other form, such as the nextest
+# filter form <binary>$<test>, can never equal a listed ID.
+CENSUS_ID = re.compile(
+    r"(?P<package>[A-Za-z0-9_-]+)/(?P=package)"
+    r"(?:::(?:(?:bin|example|bench)/)?[^/\s$]+)?/[^/\s$]+"
+)
+# An e2e cell (ci-hub census_gate.py) is dropped by the same trailer, so its
+# records reach every counted node too: the form is checked here, and no
+# nextest census ID can equal one.
+E2E_CELL_ID = re.compile(r"e2e:[^|\s$]+(?:\|[^|\s$]+){3}")
+DROP_PREFIX = "Test-Dropped:"
 
 
 class CensusInputError(ValueError):
@@ -119,19 +140,36 @@ def candidate_outcomes(cand: Path) -> dict[str, dict[str, tuple[str, str]]]:
     return out
 
 
-def dropped_records(path: Path | None) -> dict[str, str]:
+def dropped_records(path: Path | None) -> tuple[dict[str, str], list[str]]:
+    """The drop records by ID, and every malformed record, by its line."""
     if path is None or not path.exists():
-        return {}
+        return {}, []
     recs: dict[str, str] = {}
-    for ln in path.read_text().splitlines():
-        ln = ln.strip()
-        if ln.startswith("Test-Dropped:"):
-            ln = ln[len("Test-Dropped:"):].strip()
-        if " -- " in ln:
-            ident, reason = ln.split(" -- ", 1)
-            if ident.strip() and reason.strip():
-                recs[ident.strip()] = reason.strip()
-    return recs
+    malformed: list[str] = []
+    for raw in path.read_text().splitlines():
+        raw = raw.strip()
+        # Only a Test-Dropped: trailer is a drop record. Any other line, such
+        # as commit prose in a git log dump, is not one, whatever it holds.
+        if not raw.startswith(DROP_PREFIX):
+            continue
+        ln = raw[len(DROP_PREFIX):].strip()
+        if " -- " not in ln:
+            malformed.append(raw)
+            continue
+        ident, reason = (part.strip() for part in ln.split(" -- ", 1))
+        if not reason or not (CENSUS_ID.fullmatch(ident) or E2E_CELL_ID.fullmatch(ident)):
+            malformed.append(raw)
+            continue
+        recs[ident] = reason
+    return recs, malformed
+
+
+def malformed_drop_failure(raw: str) -> str:
+    return (
+        f"malformed drop record {raw!r}: the ID must be a census ID "
+        "<package>/<binary-id>/<test> or an e2e cell "
+        "e2e:<test>|<backend>|<mode>|<lane>, followed by ' -- <reason>'"
+    )
 
 
 def main(argv: list[str]) -> int:
@@ -143,17 +181,19 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 2
     report_only = "--report-only" in argv
-    dropped = dropped_records(Path(arg("--dropped")) if arg("--dropped") else None)
+    dropped, malformed = dropped_records(Path(arg("--dropped")) if arg("--dropped") else None)
+    failures: list[str] = [malformed_drop_failure(raw) for raw in malformed]
     try:
         base, cand = base_populations(Path(base_s)), candidate_outcomes(Path(cand_s))
     except CensusInputError as e:
-        print(f"census FAIL: {e}", file=sys.stderr)
+        failures.insert(0, str(e))
+        for f in failures:
+            print(f"census FAIL: {f}", file=sys.stderr)
         if report_only:
             print("census-diff: report-only, not failing", file=sys.stderr)
             return 0
-        print("census-diff: 1 unrecorded disappearance(s)/bad outcome(s)", file=sys.stderr)
+        print(f"census-diff: {len(failures)} unrecorded disappearance(s)/bad outcome(s)", file=sys.stderr)
         return 1
-    failures: list[str] = []
     totals = {"passed": 0, "failed": 0, "skipped": 0, "omitted": 0, "added": 0}
     for suite in sorted(set(base) | set(cand)):
         b_ids, c = base.get(suite, []), cand.get(suite, {})
