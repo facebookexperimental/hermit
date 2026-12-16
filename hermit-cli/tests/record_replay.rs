@@ -5844,6 +5844,198 @@ fn record_refuses_a_removed_working_directory() {
     );
 }
 
+/// The labels of the three replay hints `hermit record start` prints after a
+/// finished recording, each above its `hermit replay` command.
+const REPLAY_HINT_LABELS: [&str; 3] = [
+    "To replay it to the end",
+    "To replay it under GDB for debugging",
+    "To debug it from an editor or another DAP client, with stepBack",
+];
+
+/// `hermit record start --data-dir DATA_DIR ARGS`, bounded by `timeout` as
+/// the other record start tests are, and its rendered command line.
+fn record_start_output(data_dir: &Path, args: &[&str]) -> (Output, String) {
+    let mut command = Command::new("timeout");
+    command
+        .args(["--kill-after=5s", "60s"])
+        .arg(env!("CARGO_BIN_EXE_hermit"))
+        .args(["record", "start", "--data-dir"])
+        .arg(data_dir)
+        .args(args);
+    let rendered = format!("{command:?}");
+    (
+        hermit_test::hermit_output(&rendered, &mut command),
+        rendered,
+    )
+}
+
+/// A launch Hermit refuses before any guest runs leaves nothing to replay, so
+/// `hermit record start` prints the refusal, no "RECORDING COMPLETE!" and no
+/// replay hint, and keeps no recording. The refusal is the recorder's own:
+/// the legacy x86-64-v2 CPUID table cannot be recorded, which record start
+/// refuses before any host qualification or container work, on any host.
+#[test]
+fn record_start_prints_no_replay_hint_for_a_launch_refused_before_any_guest_ran() {
+    let _guard = hermit_record_lock();
+    let data_dir = tempfile::tempdir().expect("failed to create recording directory");
+    let (output, rendered) = record_start_output(
+        data_dir.path(),
+        &["--cpu-profile=x86-64-v2-legacy", "--", "/bin/true"],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(detcore_model::HERMIT_POLICY_REFUSAL_EXIT),
+        "the legacy-table recording was not refused as a policy refusal: {rendered}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("HERMIT_POLICY_REFUSAL class=policy-refusal")
+            && stderr.contains("--cpu-profile x86-64-v2-legacy refused"),
+        "the refusal did not name its class and reason:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("RECORDING COMPLETE"),
+        "a refused launch claimed a finished recording:\n{stderr}"
+    );
+    for label in REPLAY_HINT_LABELS {
+        assert!(
+            !stderr.contains(label),
+            "a refused launch printed the replay hint {label:?}:\n{stderr}"
+        );
+    }
+    assert!(
+        !stderr.contains("hermit replay"),
+        "a refused launch printed a replay command:\n{stderr}"
+    );
+    let left: Vec<PathBuf> = fs::read_dir(data_dir.path())
+        .expect("failed to list the recording directory")
+        .map(|entry| entry.expect("failed to read a directory entry").path())
+        .collect();
+    assert!(
+        left.is_empty(),
+        "a refused launch left {left:?} in its --data-dir"
+    );
+}
+
+/// Whether DATA_DIR holds a committed recording: a `last` entry, or a
+/// directory named like a recording id (32 hexadecimal digits). A refused
+/// container run may leave the data directory's own `tmp/` behind, which is
+/// not a recording.
+fn committed_recordings(data_dir: &Path) -> Vec<String> {
+    fs::read_dir(data_dir)
+        .expect("failed to list the recording directory")
+        .map(|entry| {
+            entry
+                .expect("failed to read a directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| {
+            name == "last"
+                || (name.len() == 32 && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        })
+        .collect()
+}
+
+/// The same as the test above for a launch refused INSIDE the recording
+/// container, which reaches record start as the container run's error rather
+/// than before it: a guest with the exec bit and no recognized executable
+/// format, which the recorder refuses before the guest's first instruction
+/// (it supports no execvpe shell fallback for an initial executable).
+#[test]
+fn record_start_prints_no_replay_hint_for_a_launch_refused_in_its_container() {
+    let _guard = hermit_record_lock();
+    let data_dir = tempfile::tempdir().expect("failed to create recording directory");
+    let guest_dir = tempfile::tempdir().expect("failed to create the guest's directory");
+    let guest = guest_dir.path().join("not-an-elf");
+    fs::write(&guest, b"not an executable format\0\x01\x02").expect("failed to write the guest");
+    fs::set_permissions(&guest, fs::Permissions::from_mode(0o755))
+        .expect("failed to make the guest executable");
+    let (output, rendered) = record_start_output(
+        data_dir.path(),
+        &["--", guest.to_str().expect("the guest's path is UTF-8")],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(HERMIT_INTERNAL_FAILURE_EXIT),
+        "the non-executable guest was not refused in its container: {rendered}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("does not support execvpe shell fallback"),
+        "the refusal is not the recorder's refusal of the guest's format:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("RECORDING COMPLETE"),
+        "a launch refused in its container claimed a finished recording:\n{stderr}"
+    );
+    for label in REPLAY_HINT_LABELS {
+        assert!(
+            !stderr.contains(label),
+            "a launch refused in its container printed the replay hint {label:?}:\n{stderr}"
+        );
+    }
+    assert!(
+        !stderr.contains("hermit replay"),
+        "a launch refused in its container printed a replay command:\n{stderr}"
+    );
+    let committed = committed_recordings(data_dir.path());
+    assert!(
+        committed.is_empty(),
+        "a launch refused in its container left {committed:?} in its --data-dir"
+    );
+}
+
+/// The control for the tests above: a finished recording prints
+/// "RECORDING COMPLETE!" and all three replay hints, each with its command,
+/// so the absence those tests assert is checked against the real text, and
+/// the recording the hints name is committed in the --data-dir they read.
+#[test]
+fn record_start_prints_its_three_replay_hints_after_a_finished_recording() {
+    let _guard = hermit_record_lock();
+    let data_dir = tempfile::tempdir().expect("failed to create recording directory");
+    let (output, rendered) = record_start_output(data_dir.path(), &["--", "/bin/true"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "recording /bin/true did not succeed: {rendered}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("RECORDING COMPLETE!"),
+        "a finished recording did not say so:\n{stderr}"
+    );
+    for label in REPLAY_HINT_LABELS {
+        assert!(
+            stderr.contains(label),
+            "a finished recording did not print the replay hint {label:?}:\n{stderr}"
+        );
+    }
+    for command in [
+        "hermit replay --autopilot --data-dir=",
+        "hermit replay --dap-listen=4711 --data-dir=",
+    ] {
+        assert!(
+            stderr.contains(command),
+            "a finished recording did not print {command:?}:\n{stderr}"
+        );
+    }
+    assert_eq!(
+        stderr.matches("hermit replay").count(),
+        3,
+        "a finished recording did not print exactly three replay commands:\n{stderr}"
+    );
+    let committed = committed_recordings(data_dir.path());
+    assert!(
+        committed.iter().any(|name| name == "last")
+            && committed
+                .iter()
+                .any(|name| name != "last" && stderr.contains(name.as_str())),
+        "the finished recording the hints name is not committed in its --data-dir: {committed:?}\n{stderr}"
+    );
+}
+
 /// select and pselect6 must replay the recorded result, fd sets, and remaining
 /// timeout. Replay does not refill pipes, so before
 /// https://github.com/rrnewton/hermit/issues/3569 a pipe that held data while
