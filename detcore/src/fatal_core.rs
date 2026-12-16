@@ -330,13 +330,35 @@ fn run_within(
             let _ = send.send(work(&flag));
         })
         .map_err(|error| anyhow::anyhow!("cannot start the capture thread: {error}"))?;
-    match receive.recv_timeout(end.saturating_duration_since(Instant::now())) {
+    receive_by(
+        end,
+        Instant::now(),
+        &abandoned,
+        |left| receive.recv_timeout(left),
+        || receive.try_recv().ok(),
+    )
+}
+
+/// [`run_within`]'s receive step, with the current instant and the channel
+/// supplied. `receive` is handed exactly the time left until `end`, which
+/// is zero once `end` has passed, so a test can record that typed
+/// `Duration` from synthetic instants instead of measuring how long a
+/// loaded host took to schedule it. On timeout the flag is set before
+/// `try_receive` is asked, and a result that arrived in between still wins.
+fn receive_by(
+    end: Instant,
+    now: Instant,
+    abandoned: &AtomicBool,
+    receive: impl FnOnce(Duration) -> Result<anyhow::Result<Outcome>, RecvTimeoutError>,
+    try_receive: impl FnOnce() -> Option<anyhow::Result<Outcome>>,
+) -> anyhow::Result<Outcome> {
+    match receive(end.saturating_duration_since(now)) {
         Ok(result) => result,
         Err(RecvTimeoutError::Timeout) => {
             abandoned.store(true, Ordering::SeqCst);
-            match receive.try_recv() {
-                Ok(result) => result,
-                Err(_) => anyhow::bail!("gave up: a read or write blocked past the time limit"),
+            match try_receive() {
+                Some(result) => result,
+                None => anyhow::bail!("gave up: a read or write blocked past the time limit"),
             }
         }
         Err(RecvTimeoutError::Disconnected) => anyhow::bail!("the capture thread panicked"),
@@ -2266,25 +2288,92 @@ mod tests {
 
     #[test]
     fn the_tracer_stops_waiting_at_the_end_and_the_helper_then_keeps_nothing() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
         let (tell, told) = std::sync::mpsc::channel();
         let start = Instant::now();
         let outcome = run_within(start + Duration::from_millis(100), move |abandoned| {
-            // Stands in for a read blocked in the kernel.
-            std::thread::sleep(Duration::from_millis(600));
+            // Stands in for a read blocked in the kernel: it cannot finish
+            // until the test releases it, and the test does that only after
+            // `run_within` returns. Returning at all therefore proves the
+            // tracer gave up on the helper, with no bound on how long a
+            // loaded host takes to schedule either thread. A `run_within`
+            // that waited for the helper would deadlock here, which the
+            // runner's own timeout reports.
+            let _ = released.recv();
             tell.send(abandoned.load(Ordering::SeqCst)).unwrap();
             Ok(Outcome::NoRoom { budget: 0 })
         });
-        let waited = start.elapsed();
         let error = outcome.expect_err("a blocked capture was reported as done");
         assert!(error.to_string().contains("gave up"), "{error:#}");
+        release.send(()).unwrap();
         assert!(
-            waited < Duration::from_millis(500),
-            "the tracer waited {waited:?}"
-        );
-        assert!(
-            told.recv_timeout(Duration::from_secs(5)).unwrap(),
+            told.recv().unwrap(),
             "the helper was not told it was abandoned"
         );
+    }
+
+    #[test]
+    fn the_receive_is_handed_exactly_the_time_left_until_the_end() {
+        // Time is an input here, not a measurement. The recording receiver
+        // doesn't wait, so host load can't move the result and no margin is
+        // needed, while a give-up 30 s past the end fails on the value it
+        // was handed rather than by reaching the runner's timeout. The
+        // channel test above proves the tracer returns; this one proves
+        // the receive it returns from was bounded by the end itself.
+        let now = Instant::now() + Duration::from_secs(60);
+        for (end, expected) in [
+            (now + Duration::from_millis(100), Duration::from_millis(100)),
+            (now + Duration::from_secs(30), Duration::from_secs(30)),
+            (now, Duration::ZERO),
+            (now - Duration::from_secs(5), Duration::ZERO),
+        ] {
+            let abandoned = AtomicBool::new(false);
+            let mut handed = None;
+            let outcome = receive_by(
+                end,
+                now,
+                &abandoned,
+                |left| {
+                    handed = Some(left);
+                    Err(RecvTimeoutError::Timeout)
+                },
+                || None,
+            );
+            assert_eq!(
+                handed,
+                Some(expected),
+                "the receive was not handed the time left until the end"
+            );
+            let error = outcome.expect_err("a timed-out capture was reported as done");
+            assert!(error.to_string().contains("gave up"), "{error:#}");
+            assert!(
+                abandoned.load(Ordering::SeqCst),
+                "the helper was not told it was abandoned"
+            );
+        }
+    }
+
+    #[test]
+    fn a_result_that_arrives_with_the_timeout_still_wins() {
+        let now = Instant::now();
+        let abandoned = AtomicBool::new(false);
+        let mut flag_when_asked_again = None;
+        let outcome = receive_by(
+            now + Duration::from_millis(100),
+            now,
+            &abandoned,
+            |_| Err(RecvTimeoutError::Timeout),
+            || {
+                flag_when_asked_again = Some(abandoned.load(Ordering::SeqCst));
+                Some(Ok(Outcome::NoRoom { budget: 0 }))
+            },
+        );
+        assert_eq!(
+            flag_when_asked_again,
+            Some(true),
+            "the flag was not set before the channel was asked again"
+        );
+        assert_eq!(outcome.unwrap(), Outcome::NoRoom { budget: 0 });
     }
 
     #[test]
