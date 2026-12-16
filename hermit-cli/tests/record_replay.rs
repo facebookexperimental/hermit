@@ -8349,9 +8349,10 @@ const ACCEPT_SLOT_REFUSAL: &str = "replay refused: an accepted connection's \
 /// catches it at one of two points: at the accept, when its recorded slot is
 /// taken, or at the other thread's open, when the accept's stand-in holds the
 /// slot that open recorded. Both refuse with the same named message. The test
-/// requires the recording to succeed, the replays to agree, and their common
-/// outcome to be either the recorded output or that refusal. Any other
-/// descriptor-slot divergence panics with a different message and fails it.
+/// requires the recording to succeed, the replays to agree, and every replay
+/// to end, on its own evidence, with either the recorded output or that
+/// refusal. Any other descriptor-slot divergence panics with a different
+/// message and fails it, though it exits with the refusal's status.
 #[test]
 #[ignore = "CPU budget exceeded under the host's per-open security hook (system CPU); re-enable once Hermit's descriptor cache cuts its file opens"]
 fn replays_of_a_threaded_tcp_accept_recording_agree() {
@@ -8416,6 +8417,29 @@ fn assert_threaded_accept_replays_agree(guest_args: &[&str]) {
         outcomes[0].2,
         disagreeing.len(),
         disagreeing.join("\n"),
+    );
+    // Each replay must show its own outcome. Replay refuses by panicking with the named
+    // message, at either point, so a replay that panicked for another reason exits with
+    // the same status, and its empty stdout agrees with a refusal's.
+    let unexplained: Vec<String> = outcomes
+        .iter()
+        .enumerate()
+        .filter(|(_, (status, stdout, stderr))| {
+            let finished = *status == Some(0) && *stdout == recorded_stdout;
+            let refused = *status == Some(HERMIT_INTERNAL_FAILURE_EXIT)
+                && stderr.contains(ACCEPT_SLOT_REFUSAL);
+            !(finished || refused)
+        })
+        .map(|(index, (status, stdout, stderr))| {
+            format!("replay {index}: status {status:?}\nstdout:\n{stdout}stderr:\n{stderr}")
+        })
+        .collect();
+    assert!(
+        unexplained.is_empty(),
+        "{} of {REPLAYS} replays ended with neither the recorded output nor the \
+         descriptor-order refusal:\n{}",
+        unexplained.len(),
+        unexplained.join("\n"),
     );
     let finished = *first_status == Some(0) && *first_stdout == recorded_stdout;
     let refused = *first_status == Some(HERMIT_INTERNAL_FAILURE_EXIT)

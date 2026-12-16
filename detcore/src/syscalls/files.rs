@@ -21785,6 +21785,22 @@ impl<T: RecordOrReplay> Detcore<T> {
         Ok(fd as i64)
     }
 
+    /// Whether the blocking accept `call` runs in the caller's turn
+    /// (`Self::accept_in_turn`) rather than in the background: under record
+    /// and replay, on a listener that is eligible and was never passed over
+    /// `SCM_RIGHTS` (`DetFd::is_accept_in_turn_listener`).
+    pub(crate) fn accept_runs_in_turn<G: Guest<Self>>(
+        &self,
+        guest: &mut G,
+        call: syscalls::Accept4,
+    ) -> bool {
+        self.accept_in_turn_enabled()
+            && guest
+                .thread_state()
+                .with_detfd(call.sockfd(), |detfd| detfd.is_accept_in_turn_listener())
+                .unwrap_or(false)
+    }
+
     /// accept4 system call (MAYHANG).
     ///
     /// Category: External OR Internal IO
@@ -21814,11 +21830,7 @@ impl<T: RecordOrReplay> Detcore<T> {
         } else {
             call
         };
-        let in_turn = self.accept_in_turn_enabled()
-            && guest
-                .thread_state()
-                .with_detfd(call.sockfd(), |detfd| detfd.is_accept_in_turn_listener())
-                .unwrap_or(false);
+        let in_turn = self.accept_runs_in_turn(guest, call);
         let completes_in_turn = in_turn || self.completes_in_turn(guest, call2);
         // A connection reads its error queue as its listener does. Read before
         // the accept, which may wait while other threads change the table.

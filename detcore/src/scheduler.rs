@@ -36981,6 +36981,87 @@ mod test {
         assert_eq!(at, vec![(31, 12), (33, 13), (35, 14)]);
     }
 
+    /// Replay runs a call it serves from the recording in the background, as
+    /// record ran it, and the stand-in it makes for an accepted connection
+    /// takes a descriptor slot while the call runs. Until every such call has
+    /// finished, step 2c commits no turn, even with another thread runnable:
+    /// it readmits nothing and leaves the run queue as it was. Under
+    /// `hermit replay`
+    /// the earlier check in step 2 (`replay_waits_before_maintenance`) ends
+    /// the pass first, so this checks step 2c's own wait, with and without a
+    /// rejoin log. The same state without the log-served call lets the
+    /// worker run.
+    #[test]
+    fn replay_step2c_commits_no_turn_while_a_log_served_call_is_unfinished() {
+        let op_id = ExternalOpId::new(DetTid::from_raw(25), 4);
+        let worker = DetTid::from_raw(9);
+        for with_rejoin_log in [false, true] {
+            for log_served in [true, false] {
+                let mut scheduler = rejoin_fixture(op_id, None, false);
+                if log_served {
+                    scheduler.blocked.replay_log_served.insert(op_id.tid);
+                }
+                queue_worker(&mut scheduler, worker);
+                if with_rejoin_log {
+                    replaying(&mut scheduler, &[]);
+                }
+                let result = scheduler.step2c_process_io_blockers();
+                assert_eq!(
+                    result.is_err(),
+                    log_served,
+                    "log-served {log_served}, rejoin log {with_rejoin_log}"
+                );
+                assert_eq!(
+                    scheduler.blocked.external_io_blockers.get(&op_id.tid),
+                    Some(&op_id)
+                );
+                assert_eq!(
+                    scheduler.blocked.replay_log_served.contains(&op_id.tid),
+                    log_served
+                );
+                assert_eq!(scheduler.run_queue.tentative_pop_next(), Some(worker));
+            }
+        }
+    }
+
+    /// The same through the whole of step 2, as `hermit replay` runs it with
+    /// the recording's rejoin log: the pass ends before it commits anything.
+    /// Step 2 checks for an unfinished log-served call twice, before it can
+    /// pop a timed event (`replay_waits_before_maintenance`) and in step 2c,
+    /// so either check alone ends the pass. The same state without the
+    /// log-served call lets the pass go on.
+    #[test]
+    fn replay_step2_commits_no_turn_while_a_log_served_call_is_unfinished() {
+        let op_id = ExternalOpId::new(DetTid::from_raw(25), 4);
+        let worker = DetTid::from_raw(9);
+        let global_time = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+        for log_served in [true, false] {
+            let mut scheduler = rejoin_fixture(op_id, None, false);
+            if log_served {
+                scheduler.blocked.replay_log_served.insert(op_id.tid);
+            }
+            queue_worker(&mut scheduler, worker);
+            replaying(&mut scheduler, &[]);
+            let turn = scheduler.turn;
+            let result = scheduler.step2_process_blocked(&global_time);
+            assert_eq!(result.is_err(), log_served, "log-served {log_served}");
+            assert_eq!(scheduler.turn, turn);
+            assert_eq!(
+                scheduler.blocked.external_io_blockers.get(&op_id.tid),
+                Some(&op_id)
+            );
+            assert_eq!(
+                scheduler.blocked.replay_log_served.contains(&op_id.tid),
+                log_served
+            );
+            assert_eq!(
+                scheduler.rejoin_replay.as_ref().map(|log| log.len()),
+                Some(0)
+            );
+            assert_eq!(scheduler.run_queue.tentative_pop_next(), Some(worker));
+        }
+    }
+
     /// Past `REJOIN_STALL_VALVE` the wait ends in a refusal, not a silent hang.
     #[test]
     fn replay_refuses_a_due_rejoin_once_the_stall_valve_passes() {

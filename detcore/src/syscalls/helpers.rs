@@ -11461,6 +11461,128 @@ mod tests {
     }
 }
 
+/// How record and replay route a blocking accept: in the caller's turn, or in
+/// the background, where replay serves it from the recording.
+#[cfg(test)]
+mod accept_routing_tests {
+    use nix::fcntl::OFlag;
+    use reverie::Pid;
+    use reverie::Tool;
+
+    use super::*;
+    use crate::config::Config;
+    use crate::record_or_replay::NoopTool;
+    use crate::syscall_hot_path_tests::InjectGuest;
+
+    const LISTENER: i32 = 5;
+    const ALIAS: i32 = 6;
+    const NOT_ELIGIBLE: i32 = 7;
+    const UNMODELLED: i32 = 9;
+
+    fn accept_on(fd: i32) -> reverie::syscalls::Accept4 {
+        reverie::syscalls::Accept4::new().with_sockfd(fd)
+    }
+
+    /// A replaying Detcore with its own descriptor table, where accepts may
+    /// run in turn (`Detcore::accept_in_turn_enabled`), and a guest whose
+    /// table holds `LISTENER`, a stream socket marked eligible, as
+    /// `socket(2)` marks one the container creates.
+    fn replay_with_listener() -> (Detcore<NoopTool>, InjectGuest<NoopTool>) {
+        let config = Config {
+            sequentialize_threads: true,
+            ..Config::default()
+        };
+        let mut tool = <Detcore<NoopTool> as Tool>::new(Pid::from_raw(4242), &config);
+        tool.cfg.recordreplay_modes = true;
+        tool.cfg.replaying = true;
+        assert!(tool.accept_in_turn_enabled());
+        let mut guest = InjectGuest::<NoopTool>::new(Ok(0));
+        guest.config = config;
+        guest.config.recordreplay_modes = true;
+        guest.config.replaying = true;
+        let state = guest.thread_state();
+        state
+            .add_fd(LISTENER, OFlag::empty(), FdType::Socket, None)
+            .unwrap();
+        state
+            .with_detfd(LISTENER, |detfd| detfd.set_accept_in_turn_eligible())
+            .unwrap();
+        (tool, guest)
+    }
+
+    /// An accept on a stream listener the container created and never passed
+    /// out runs in the caller's turn, so replay allocates the new descriptor
+    /// where record did. An
+    /// accept on a socket never marked eligible does not.
+    #[test]
+    fn an_accept_on_an_unexported_listener_runs_in_turn() {
+        let (tool, mut guest) = replay_with_listener();
+        assert!(tool.accept_runs_in_turn(&mut guest, accept_on(LISTENER)));
+        guest
+            .thread_state()
+            .add_fd(NOT_ELIGIBLE, OFlag::empty(), FdType::Socket, None)
+            .unwrap();
+        assert!(!tool.accept_runs_in_turn(&mut guest, accept_on(NOT_ELIGIBLE)));
+    }
+
+    /// Once a send names the listener over `SCM_RIGHTS`, a process outside
+    /// Detcore's view may hold it, so the send marks it exported
+    /// (`DetFd::set_exported`), and the descriptor a receiver joins to it
+    /// (`InFlightOpenFile::descriptor`, `ThreadState::install_alias`) shares
+    /// that mark. An accept through either then runs in the background, and
+    /// replay serves it from the recording. This pins the documented path
+    /// (the "scm-rights" mode of tests/c/record_replay_tcp_accept_threads.c);
+    /// none of the mutants measured against it -- replay's log-served waits
+    /// disabled, accepts forced to the background, or log service limited
+    /// to modelled sockets -- is expected to fail it.
+    #[test]
+    fn an_accept_on_a_received_alias_of_an_exported_listener_is_log_served() {
+        let (tool, mut guest) = replay_with_listener();
+        let state = guest.thread_state();
+        state
+            .with_detfd(LISTENER, |detfd| detfd.set_exported())
+            .unwrap();
+        let sent = state
+            .with_detfd(LISTENER, |detfd| detfd.in_flight_open_file(true))
+            .unwrap();
+        state.install_alias(sent.descriptor(ALIAS, false).unwrap());
+        for fd in [LISTENER, ALIAS] {
+            assert!(
+                !tool.accept_runs_in_turn(&mut guest, accept_on(fd)),
+                "descriptor {fd}"
+            );
+            assert!(
+                replay_serves_socket_call_from_log::<_, NoopTool>(
+                    &mut guest,
+                    Syscall::from(accept_on(fd))
+                ),
+                "descriptor {fd}"
+            );
+        }
+    }
+
+    /// Replay serves an accept from the recording whatever descriptor it
+    /// names, one Detcore keeps no model of included, so the scheduler commits
+    /// no other turn while it runs in the background.
+    #[test]
+    fn replay_serves_an_accept_on_an_unmodelled_descriptor_from_the_log() {
+        let (_tool, mut guest) = replay_with_listener();
+        assert!(guest.thread_state().with_detfd(UNMODELLED, |_| ()).is_err());
+        for (label, call) in [
+            (
+                "accept",
+                Syscall::from(reverie::syscalls::Accept::new().with_sockfd(UNMODELLED)),
+            ),
+            ("accept4", Syscall::from(accept_on(UNMODELLED))),
+        ] {
+            assert!(
+                replay_serves_socket_call_from_log::<_, NoopTool>(&mut guest, call),
+                "{label}"
+            );
+        }
+    }
+}
+
 /// `KernelSignalWait` against a scripted guest and a scripted `/proc` read
 /// (`signal_state_read_seam`). No failure of the wait's signal handling may reach
 /// the guest as an errno its wait call cannot return, and the guest must never
