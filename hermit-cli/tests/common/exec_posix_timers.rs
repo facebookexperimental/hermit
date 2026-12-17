@@ -3,6 +3,16 @@
 // Licensed under the BSD-style license in the LICENSE file.
 
 //! Linux deletes POSIX timers at successful exec, but preserves ITIMER_REAL.
+//!
+//! Neither command names a working directory. The guest is named by an
+//! absolute path, re-execs itself through `argv[0]`, tries a deliberately
+//! missing absolute path, and writes its one file under the bind-mounted
+//! `/tmp/exec-timer-control`, so an empty workdir proves nothing here, while
+//! naming `/test` refuses both twins outright on any host whose root lacks
+//! that mount point. Both commands still go through `hermit_command`, so a
+//! runner that stages a canonical workdir builds their arguments through the
+//! same execution-root helper as every other `cli` case; the case itself
+//! doesn't pin one.
 
 use std::fs;
 use std::path::Path;
@@ -87,8 +97,6 @@ pub(super) fn run(backend: &str) {
         "--keep-logs",
         "--verify-log-dir",
         logs.to_str().unwrap(),
-        "--mount=type=tmpfs,target=/test",
-        "--workdir=/test",
         "--env=LC_ALL=C",
         "--env=TZ=UTC",
         "--",
@@ -195,9 +203,7 @@ fn run_failed_exec_expiry(backend: &str, guest: &Path, root: &Path) {
         "--keep-logs",
         "--verify-log-dir",
         logs.to_str().unwrap(),
-        "--mount=type=tmpfs,target=/test",
         &mount,
-        "--workdir=/test",
         "--env=LC_ALL=C",
         "--env=TZ=UTC",
         "--",
