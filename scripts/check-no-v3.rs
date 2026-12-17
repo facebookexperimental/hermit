@@ -20,7 +20,7 @@
 //! The check reads `objdump -d` and classifies every instruction by
 //! its encoded bytes, not by trusting the mnemonic, so an older
 //! objdump printing an unknown form as `.byte` soup cannot hide a VEX
-//! or EVEX instruction. Two classes:
+//! or EVEX instruction. Three classes:
 //!
 //! - **Above v2** (a failure): after any legacy prefixes and a REX
 //!   byte, a first opcode byte of `C5`/`C4` is VEX (AVX, AVX2, FMA,
@@ -44,6 +44,20 @@
 //!   miscompute on a v2 host instead of faulting. LZCNT is above
 //!   v2. `F3 0F B8` (POPCNT) is v2 proper and is not counted
 //!   either.
+//! - **Reported** (counted per symbol, not a failure): legacy
+//!   PCLMULQDQ (`66 0F 3A 44`) and AES-NI (`66 0F 38 DB`-`DF`,
+//!   `66 0F 3A DF`), with a mnemonic backstop that names the six
+//!   AES-NI mnemonics exactly, so Key Locker's `aes*kl` forms aren't
+//!   counted as AES-NI. No psABI level includes them, so a CPU that
+//!   implements exactly
+//!   x86-64-v2 (Nehalem; QEMU's `x86-64-v2` model) can lack them
+//!   and would SIGILL on an unconditional one. The fbsource build
+//!   still enables PCLMULQDQ everywhere (its compat platform passes
+//!   `-mpclmul` and `+pclmulqdq`), so these are printed with
+//!   per-symbol counts and never change the exit status. They become
+//!   failures once the build pins exactly x86-64-v2; at that point a
+//!   runtime-dispatched kernel gets an exact allowlist entry. Their
+//!   VEX and EVEX forms are above v2 already.
 //!
 //! A hit in code that only runs after a runtime feature check — the
 //! AVX2 variants inside `memchr` or `aho-corasick`, reached through
@@ -314,6 +328,7 @@ fn main() -> ExitCode {
                     }
                     continue;
                 }
+                print_reported(binary, &report);
                 if fail_owned {
                     let classes = classify_hits(&report, &allow, &residual, &owned_prefixes);
                     let non_owned = classes.residual.len()
@@ -591,6 +606,59 @@ fn hit_symbol_counts(report: &Report) -> Vec<(usize, String)> {
     counts
 }
 
+/// A legacy-encoded instruction outside x86-64-v2 that the check
+/// reports per symbol but never fails on (see the module docs).
+#[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Clone, Copy)]
+enum Reported {
+    Pclmulqdq,
+    AesNi,
+}
+
+impl Reported {
+    fn name(self) -> &'static str {
+        match self {
+            Reported::Pclmulqdq => "PCLMULQDQ",
+            Reported::AesNi => "AES-NI",
+        }
+    }
+}
+
+/// Print the reported classes: their totals, then one
+/// `reported <class>: <count> <symbol>` line per symbol and class.
+/// The totals line is printed even when both counts are 0, so a
+/// reader can tell "none found" from "not scanned". The reported
+/// classes never change the exit status.
+fn print_reported(binary: &str, report: &Report) {
+    let mut by_symbol: std::collections::BTreeMap<(Reported, &str), usize> = Default::default();
+    for (kind, symbol) in &report.reported {
+        *by_symbol.entry((*kind, symbol.as_str())).or_default() += 1;
+    }
+    let symbols: std::collections::BTreeSet<&str> =
+        by_symbol.keys().map(|(_, symbol)| *symbol).collect();
+    let total = |want: Reported| {
+        report
+            .reported
+            .iter()
+            .filter(|(kind, _)| *kind == want)
+            .count()
+    };
+    println!(
+        "check-no-v3: {binary}: reported, not failing: {} PCLMULQDQ and {} AES-NI \
+         instructions outside x86-64-v2 in {} symbols",
+        total(Reported::Pclmulqdq),
+        total(Reported::AesNi),
+        symbols.len()
+    );
+    for ((kind, symbol), count) in &by_symbol {
+        let symbol = if symbol.is_empty() {
+            "<no symbol>"
+        } else {
+            *symbol
+        };
+        println!("  reported {}: {count} {symbol}", kind.name());
+    }
+}
+
 /// One above-v2 hit: its disassembly line and the symbol it sits in
 /// (empty when objdump shows none, e.g. a stripped binary).
 struct Hit {
@@ -601,6 +669,8 @@ struct Hit {
 struct Report {
     hits: Vec<Hit>,
     alias: usize,
+    /// Reported instructions (class and symbol); never hits.
+    reported: Vec<(Reported, String)>,
     /// Rust v0 symbol names left mangled (see `header_symbol`).
     undecoded: usize,
     /// The distinct names of those headers, printed to stderr.
@@ -722,6 +792,7 @@ fn report_from_disassembly(text: &str) -> Report {
     let mut report = Report {
         hits: Vec::new(),
         alias: 0,
+        reported: Vec::new(),
         undecoded: 0,
         undecoded_names: Default::default(),
     };
@@ -743,6 +814,7 @@ fn report_from_disassembly(text: &str) -> Report {
                 text: format!("{symbol} {}", line.trim()),
             }),
             Class::Alias => report.alias += 1,
+            Class::Reported(kind) => report.reported.push((kind, symbol.clone())),
             Class::Clean => {}
         }
     }
@@ -1432,6 +1504,7 @@ fn symbol_header(line: &str) -> Option<&str> {
 enum Class {
     AboveV2,
     Alias,
+    Reported(Reported),
     Clean,
 }
 
@@ -1447,6 +1520,10 @@ fn classify(line: &str) -> Class {
     }
     if encoding_above_v2(&bytes) || mnemonic_above_v2(text) {
         return Class::AboveV2;
+    }
+    // Checked after above-v2, so a VEX or EVEX form is never reported.
+    if let Some(kind) = reported_encoding(&bytes).or_else(|| reported_mnemonic(text)) {
+        return Class::Reported(kind);
     }
     Class::Clean
 }
@@ -1555,6 +1632,40 @@ fn mnemonic_above_v2(text: &str) -> bool {
     mnemonic.starts_with('v') && !mnemonic.starts_with("verr") && !mnemonic.starts_with("verw")
 }
 
+/// Legacy PCLMULQDQ (`66 0F 3A 44`) and AES-NI (`66 0F 38 DB`-`DF`,
+/// `66 0F 3A DF`): the mandatory `66` prefix, then the opcode. Their
+/// VEX and EVEX forms are above v2 and classified before this.
+fn reported_encoding(bytes: &[u8]) -> Option<Reported> {
+    let (_, _, at) = opcode_start(bytes);
+    if !bytes[..at].contains(&0x66) {
+        return None;
+    }
+    match bytes.get(at..at + 3)? {
+        [0x0f, 0x3a, 0x44] => Some(Reported::Pclmulqdq),
+        [0x0f, 0x38, 0xdb..=0xdf] | [0x0f, 0x3a, 0xdf] => Some(Reported::AesNi),
+        _ => None,
+    }
+}
+
+/// The mnemonic backstop for the reported classes. AES-NI is the six
+/// mnemonics below and no more: a bare `aes` prefix also catches Key
+/// Locker (`aesenc128kl`, `aesencwide128kl` and their kin, `F3 0F 38`
+/// with no `66`), which is a different extension and would skew the
+/// per-symbol report if it landed in this class.
+fn reported_mnemonic(text: &str) -> Option<Reported> {
+    let mnemonic = text.split_whitespace().next()?;
+    if mnemonic.starts_with("pclmul") {
+        Some(Reported::Pclmulqdq)
+    } else if matches!(
+        mnemonic,
+        "aesenc" | "aesenclast" | "aesdec" | "aesdeclast" | "aesimc" | "aeskeygenassist"
+    ) {
+        Some(Reported::AesNi)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1581,6 +1692,132 @@ mod tests {
         for line in ["  40101b:\tf3 0f bc c0          \ttzcnt %eax,%eax"] {
             assert_eq!(classify(line), Class::Alias, "misclassified: {line}");
         }
+    }
+
+    #[test]
+    fn pclmulqdq_and_aes_ni_are_reported_not_failed() {
+        for (line, kind) in [
+            (
+                "  401020:\t66 0f 3a 44 c1 00    \tpclmullqlqdq $0x0,%xmm1,%xmm0",
+                Reported::Pclmulqdq,
+            ),
+            (
+                "  401026:\t66 41 0f 3a 44 c0 11 \tpclmulhqhqdq $0x11,%xmm8,%xmm0",
+                Reported::Pclmulqdq,
+            ),
+            (
+                "  40102d:\t66 0f 38 dc c1       \taesenc %xmm1,%xmm0",
+                Reported::AesNi,
+            ),
+            (
+                "  401032:\t66 0f 38 dd c1       \taesenclast %xmm1,%xmm0",
+                Reported::AesNi,
+            ),
+            (
+                "  401037:\t66 0f 38 de c1       \taesdec %xmm1,%xmm0",
+                Reported::AesNi,
+            ),
+            (
+                "  40103c:\t66 0f 38 df c1       \taesdeclast %xmm1,%xmm0",
+                Reported::AesNi,
+            ),
+            (
+                "  401041:\t66 0f 38 db c1       \taesimc %xmm1,%xmm0",
+                Reported::AesNi,
+            ),
+            (
+                "  401046:\t66 0f 3a df c1 01    \taeskeygenassist $0x1,%xmm1,%xmm0",
+                Reported::AesNi,
+            ),
+            // An objdump too old for the mnemonic: bytes still classify.
+            (
+                "  40104c:\t66 0f 3a 44 c1 00    \t.byte 0x66,0xf,0x3a,0x44,0xc1,0x0",
+                Reported::Pclmulqdq,
+            ),
+        ] {
+            assert_eq!(
+                classify(line),
+                Class::Reported(kind),
+                "misclassified: {line}"
+            );
+        }
+        // Their VEX forms stay above v2, a failure, as before.
+        for line in [
+            "  401052:\tc4 e3 79 44 c1 00    \tvpclmullqlqdq $0x0,%xmm1,%xmm0,%xmm0",
+            "  401058:\tc4 e2 79 dc c1       \tvaesenc %xmm1,%xmm0,%xmm0",
+        ] {
+            assert_eq!(classify(line), Class::AboveV2, "missed: {line}");
+        }
+    }
+
+    #[test]
+    fn vex_and_evex_forms_never_take_the_reported_backstop() {
+        // A pclmul or aes mnemonic on VEX or EVEX bytes (an objdump that
+        // prints the legacy name) is still above v2, never Reported.
+        for line in [
+            "  401060:\tc4 e3 79 44 c1 00    \tpclmullqlqdq $0x0,%xmm1,%xmm0",
+            "  401066:\tc4 e3 7d 44 c1 00    \tpclmulqdq $0x0,%ymm1,%ymm0,%ymm0",
+            "  40106c:\tc4 e2 79 dc c1       \taesenc %xmm1,%xmm0",
+            "  401071:\t62 f2 7d 48 dc c1    \taesenc %zmm1,%zmm0,%zmm0",
+        ] {
+            assert_eq!(classify(line), Class::AboveV2, "missed: {line}");
+        }
+    }
+
+    #[test]
+    fn key_locker_is_never_reported_as_aes_ni() {
+        // F3 0F 38 with no 66: the encoding check returns None, so only
+        // the mnemonic backstop could claim these, and it mustn't. Key
+        // Locker is deliberately unreported here, not a missed AES-NI
+        // hit, and the checker doesn't fail it either.
+        // The tab and parse assertions keep Clean honest. A doubled
+        // backslash before each t would leave no tab at all, so
+        // instruction() would return None and Clean would only mean
+        // "not an instruction line", which is how this test first
+        // passed without testing the backstop.
+        for line in [
+            "  401080:\tf3 0f 38 d8 c1       \taesenc128kl %xmm1,%xmm0",
+            "  401085:\tf3 0f 38 d9 c1       \taesenc256kl %xmm1,%xmm0",
+            "  40108a:\tf3 0f 38 d8 c0       \taesencwide128kl",
+            "  40108f:\tf3 0f 38 da c1       \taesdec128kl %xmm1,%xmm0",
+        ] {
+            assert_eq!(
+                line.bytes().filter(|byte| *byte == b'\t').count(),
+                2,
+                "no real tabs in the test line: {line:?}"
+            );
+            assert!(
+                instruction(line).is_some(),
+                "Key Locker line didn't parse as an instruction: {line}"
+            );
+            assert_eq!(
+                classify(line),
+                Class::Clean,
+                "Key Locker reported as AES-NI: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn reported_classes_are_counted_per_symbol_and_are_never_hits() {
+        let text = "0000000000401000 <crc_kernel>:\n\
+                    \x20 401000:\t66 0f 3a 44 c1 00    \tpclmullqlqdq $0x0,%xmm1,%xmm0\n\
+                    \x20 401006:\t66 0f 3a 44 c1 11    \tpclmulhqhqdq $0x11,%xmm1,%xmm0\n\
+                    \n\
+                    0000000000401010 <aes_kernel>:\n\
+                    \x20 401010:\t66 0f 38 dc c1       \taesenc %xmm1,%xmm0\n";
+        let report = report_from_disassembly(text);
+        assert!(report.hits.is_empty(), "a reported class became a hit");
+        let count = |want: Reported, name: &str| {
+            report
+                .reported
+                .iter()
+                .filter(|(kind, symbol)| *kind == want && symbol == name)
+                .count()
+        };
+        assert_eq!(count(Reported::Pclmulqdq, "crc_kernel"), 2);
+        assert_eq!(count(Reported::AesNi, "aes_kernel"), 1);
+        assert_eq!(report.reported.len(), 3);
     }
 
     #[test]

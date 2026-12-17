@@ -8,11 +8,12 @@ load("@fbcode//hermetic_infra/hermit/fb-only:release.bzl", "HERMIT_REVERIE_PIN",
 # DELETED WITHOUT NOTICE - DO NOT DEPEND ON IT.
 load("@fbcode//hermetic_infra/hermit/fb-only/gated_tests:defs.bzl", "gated_test", "hermit_host_lit_test", "hermit_host_test", "run_gated_only")
 load("@fbcode//hermetic_infra/hermit/hermit-cli:integration_tests.bzl", "hermit_integration_tests")
-# x86-64-v2 baseline; collapse to one real file through the reverie cell once cross-cell loads work.
 load("@fbcode_macros//build_defs:clippy_configuration.bzl", "clippy_configuration")
 load("@fbcode_macros//build_defs:cpp_binary.bzl", "cpp_binary")
 load("@fbcode_macros//build_defs:export_files.bzl", "buck_export_file")
 load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup", "buck_genrule")
+# x86-64-v2 baseline; collapse to one real file through the reverie cell once cross-cell loads work.
+load("@fbcode_macros//build_defs/lib:third_party.bzl", "third_party")
 load("@fbsource//tools/build_defs:rust_binary.bzl", "rust_binary")
 load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
 load("@fbsource//tools/build_defs:rust_unittest.bzl", "rust_unittest")
@@ -23,6 +24,14 @@ HERMIT_X86_64_V2_RUSTC_FLAGS = select({
     "DEFAULT": [],
     "ovr_config//cpu:x86_64": ["-Ctarget-cpu=x86-64-v2"],
 })
+# hermit's platform010-compat modifier (see the hermit rust_binary below). Under
+# fbcode, get_constraint returns the fbcode-platform holdout constraint,
+# "ovr_config//third-party/fbcode-platform/constraints:platform010-compat".
+# This file is exported verbatim to GitHub, where the open-source shim's
+# get_constraint returns None, so the list is empty there and no fbcode-only
+# constraint label reaches the open-source build.
+_HERMIT_COMPAT_CONSTRAINT = third_party.get_constraint("fbcode-platform", "platform010-compat")
+_HERMIT_COMPAT_MODIFIERS = [_HERMIT_COMPAT_CONSTRAINT] if _HERMIT_COMPAT_CONSTRAINT else []
 oncall("hermit")
 
 # Upstream's hermit-cli/clippy.toml, for Buck's Clippy (see PACKAGE beside this file).
@@ -360,6 +369,24 @@ rust_binary(
     crate_root = "src/bin/hermit/main.rs",
     link_group_map = [],
     link_style = "static_pic",
+    # Disable blanket dynamic export of executable definitions. fbcode's dev-mode
+    # --export-dynamic (cpp_common.bzl _get_binary_ldflags, meant for shared links)
+    # exports every global definition, and --gc-sections keeps exported code, so
+    # code nothing calls can stay linked (sha2's SHA-512 AVX2 backend
+    # and portable-atomic's 128-bit VMOVDQA paths). Imported and explicitly
+    # required dynamic symbols remain.
+    linker_flags = ["-Wl,--no-export-dynamic"],
+    # Build for x86-64-v2 hosts. platform010 compiles for Haswell (x86-64-v3),
+    # so v3 instructions reach paths without a CPUID check. platform010-compat
+    # compiles C++ with -march=corei7 and Rust with -Ctarget-cpu=corei7
+    # (x86-64-v2 plus PCLMULQDQ); check-no-v3 checks the result. Buck reads a
+    # target's modifiers only when the target is built directly, so the fbpkg
+    # (fb-only/BUCK) and check-no-v3-buck-hermit (fb-only/contract_checks/BUCK),
+    # which build this binary as a dependency, carry the same modifier. It is
+    # not a PACKAGE modifier: that reached every hermit target, including
+    # dependencies with no platform010-compat build (third-party libsodium).
+    # The list is empty in the open-source build (_HERMIT_COMPAT_MODIFIERS).
+    modifiers = _HERMIT_COMPAT_MODIFIERS,
     rustc_flags = HERMIT_X86_64_V2_RUSTC_FLAGS,
     # hermit/detcore virtualizes the x86 cpuid instruction; x86-64 only.
     target_compatible_with = ["ovr_config//cpu:x86_64"],

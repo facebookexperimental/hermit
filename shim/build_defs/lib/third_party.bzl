@@ -12,6 +12,12 @@
 def _versions(_versions_dict):
     return []
 
+# No fbcode third-party constraint exists in an open-source build, so callers get
+# None and drop it (hermit-cli/BUCK's compat modifier list is then empty).
+def _get_constraint(_project, _version):
+    return None
+
 third_party = struct(
+    get_constraint = _get_constraint,
     versions = _versions,
 )
