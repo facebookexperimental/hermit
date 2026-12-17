@@ -247,19 +247,6 @@ impl TimedEvents {
         }
     }
 
-    /// Set a thread's queued wait aside, keeping a promised deadline, for
-    /// `resume_thread` to queue it again at the same time.
-    pub fn suspend_thread(&mut self, dt: DetTid) -> Option<LogicalTime> {
-        let at = self.thread_deadline(dt)?;
-        self.remove_thread_event(dt);
-        Some(at)
-    }
-
-    /// Queue again a wait that `suspend_thread` set aside at `ns`.
-    pub fn resume_thread(&mut self, ns: LogicalTime, dt: DetTid) {
-        self.insert_thread_event(ns, dt);
-    }
-
     fn insert_thread_event(&mut self, ns: LogicalTime, dt: DetTid) {
         let set = self.map.entry(ns).or_default();
         if !set.insert(TimedEvent::ThreadEvt(dt)) {
@@ -879,13 +866,6 @@ mod test {
             None,
             "removed with its wait"
         );
-
-        ev.insert_spread(at(100), at(1_000), tid(4));
-        assert_eq!(ev.suspend_thread(tid(4)), Some(at(100)));
-        assert!(ev.is_empty());
-        ev.resume_thread(at(100), tid(4));
-        assert_eq!(ev.pop(), Some((at(100), TimedEvent::ThreadEvt(tid(4)))));
-        assert_eq!(ev.take_promise(tid(4), at(100)), Some(at(1_000)));
     }
 
     #[test]

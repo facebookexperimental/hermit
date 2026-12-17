@@ -2557,6 +2557,14 @@ pub struct Scheduler {
     #[cfg(test)]
     test_guest_sends_land: bool,
 
+    /// Unit tests: skip only the physical send's host syscall, as if it
+    /// succeeded, and run every other step of `send_guest_signal` as a traced
+    /// run does: the discard classification, the committed-send record, and
+    /// the wake of the target (`wake_signaled_guest_as`), which
+    /// `test_guest_sends_land` and `test_sent_signals` leave out.
+    #[cfg(test)]
+    test_sends_skip_physical_send: bool,
+
     /// When set, `send_guest_signal` records each send here (target, signal,
     /// siginfo, `thread_of`) and notes it to the discarded-at-send record as
     /// if it landed, instead of signalling a host task.
@@ -5266,6 +5274,29 @@ pub async fn do_a_turn_blocking(
                         };
                         until_backend_failure(&sched, wait).await?;
                     }
+                    // Every wait is followed by a refresh pass. Two kinds of
+                    // wait can begin after the turn's first charge with no
+                    // pass before them that set `refresh`. One is for a
+                    // thread maintenance 0 admitted (a fork or clone the
+                    // asynchronous handlers buffered,
+                    // `drain_pending_run_queue_admissions`) whose first
+                    // request is still unfilled (`are_all_quiesced`), which a
+                    // real run reaches; without this line the sleep that
+                    // thread files during the wait is not registered in the
+                    // turn (`the_controlled_loop_refresh_registers_a_sleep_
+                    // filed_during_maintenance` in parked_tests turns red).
+                    // The other is at a control barrier
+                    // (`control_barrier`). The installers read so far
+                    // (`reserve_exit_boundary`, `record_final_process_transition`)
+                    // raise one inside the granting transaction, so a later
+                    // turn meets it before its first charge, whose bump
+                    // reconciles anyway; but one raised mid-turn is not
+                    // excluded by structure, since every pass of this loop
+                    // takes the lock again, drains the control intents and
+                    // reads the barrier anew. The refresh pass refreshes
+                    // observed time, reconciles the alarms (O3) and registers
+                    // a sleep filed during the wait, none of which
+                    // maintenance 1 does.
                     refresh = true;
                 }
             }
@@ -6664,6 +6695,8 @@ impl Scheduler {
             alarm_exec_deferred: Default::default(),
             #[cfg(test)]
             test_guest_sends_land: false,
+            #[cfg(test)]
+            test_sends_skip_physical_send: false,
             #[cfg(test)]
             test_sent_signals: None,
             #[cfg(test)]
@@ -13372,8 +13405,10 @@ impl Scheduler {
     /// 4. its request still carries the deadline but it is out of the run
     ///    queue: keep, so a later pass restores it once it is back. This is
     ///    defensive: the only suspension of a queued entry,
-    ///    `take_validated_membership` for a parked alarm observation, accepts
-    ///    no request that carries a poll deadline today.
+    ///    `take_validated_membership` for a parked alarm observation (a polled
+    ///    read or a child wait: a parked sleep ends in its own turn instead,
+    ///    `end_parked_sleep_for_signal`), accepts no request that carries a
+    ///    poll deadline today.
     ///
     /// Deterministic: it reads only the deadlines threads computed in their own
     /// turns, `committed_time`, the run queue and the pending requests. It is
@@ -14036,12 +14071,21 @@ impl Scheduler {
             );
             return false;
         };
+        Self::log_alarm_fired(target, sig);
+        self.send_guest_signal(target, sig, None, info, named, fate);
+        true
+    }
+
+    /// The INFO line of an alarm expiry that `target` takes, written by every
+    /// path that delivers one: the physical send (`fire_alarm_at`) and, where
+    /// the backend owns delivery, the parked sleep the expiry ends
+    /// (`end_parked_sleep_for_signal`), so that the two backends log the same
+    /// decision at the same point.
+    pub(super) fn log_alarm_fired(target: DetTid, sig: impl std::fmt::Display) {
         info!(
             "[dtid {}] Alarm fired, delivering signal {} to guest.",
             target, sig
         );
-        self.send_guest_signal(target, sig, None, info, named, fate);
-        true
     }
 
     /// Send an expiration of a `SIGEV_SIGNAL` POSIX timer of `process`
@@ -15673,7 +15717,18 @@ impl Scheduler {
         let info_ptr = info.as_ref().map_or(std::ptr::null(), |bytes| {
             bytes.as_ptr().cast::<libc::siginfo_t>()
         });
-        let result = if let Some((_, _, _, pidfd)) = self.physical_thread_pidfds.get(&dettid) {
+        #[cfg(test)]
+        let skip_physical_send = self.test_sends_skip_physical_send;
+        #[cfg(not(test))]
+        let skip_physical_send = false;
+        // The kernel queues the send the seam skips (`test_queue_skipped_send`).
+        #[cfg(test)]
+        if skip_physical_send {
+            self.test_queue_skipped_send(queue, signal as libc::c_int);
+        }
+        let result = if skip_physical_send {
+            Ok(())
+        } else if let Some((_, _, _, pidfd)) = self.physical_thread_pidfds.get(&dettid) {
             let rc = unsafe {
                 libc::syscall(
                     libc::SYS_pidfd_send_signal,
@@ -15809,6 +15864,46 @@ impl Scheduler {
             return;
         }
         self.wake_signaled_guest_as(dettid, signal, discarded);
+    }
+
+    /// Unit tests (`test_sends_skip_physical_send`): what the kernel does with
+    /// a skipped send that it queues. It queues the signal in the process's
+    /// shared queue for a process-directed send, and in the thread's own queue
+    /// for a thread-directed one (`__send_signal_locked`, kernel/signal.c:1054
+    /// and 1135 at v7.1.3). So every injected signal state that reads that
+    /// queue (`test_kernel_signal_states`) shows it pending, as the thread's
+    /// /proc status would, until the test dequeues it.
+    ///
+    /// Narrower than the kernel, by design of the witnesses that use it: every
+    /// skipped send is queued, before its result is known and without the
+    /// discard classification, so a send Linux would discard (unblocked and
+    /// ignored when sent) or fail (a dead target) is shown pending here too;
+    /// and only threads that already hold an injected state are updated. The
+    /// witnesses send a caught SIGALRM to a live thread, where the two agree.
+    #[cfg(test)]
+    fn test_queue_skipped_send(&mut self, queue: discarded_at_send::QueueId, signo: libc::c_int) {
+        let bit = kernel_signal_bit(signo);
+        match queue {
+            discarded_at_send::QueueId::Process(process) => {
+                let threads: Vec<DetTid> = self
+                    .test_kernel_signal_states
+                    .keys()
+                    .copied()
+                    .filter(|thread| self.sigchld_process(*thread) == process)
+                    .collect();
+                for thread in threads {
+                    let state = self.test_kernel_signal_states.get_mut(&thread).unwrap();
+                    state.shared_pending |= bit;
+                    state.pending |= bit;
+                }
+            }
+            discarded_at_send::QueueId::Thread(thread) => {
+                if let Some(state) = self.test_kernel_signal_states.get_mut(&thread) {
+                    state.thread_pending |= bit;
+                    state.pending |= bit;
+                }
+            }
+        }
     }
 
     /// Whether a scheduler send to `dettid` wakes it. The thread whose own
@@ -17884,6 +17979,23 @@ impl Scheduler {
         // Chaos keeps its draw for a signal-woken futex waiter too, so the same
         // PRNG stream is consumed. A waiter that then resumes after a sibling
         // took its signal parks again with its original deadline.
+        //
+        // A thread can be woken while it is still queued: a sleep it filed
+        // that step 3 has not yet chosen (a `pause` is registered only when
+        // chosen, and so is a `nanosleep` under when-chosen registration),
+        // which the backend-owned selection ends (`end_parked_sleep_for_signal`).
+        // Its entry goes first, after the refusals above, so the thread is
+        // queued once, where this requeue puts it, as ptrace's queued-sleep
+        // wakes take it out before they call this (`signal_guest`,
+        // `drain_sleep_signals`). A thread whose old slot still awaits
+        // `drain_pending_run_queue_removals` changes nothing there: that drain
+        // removes every entry of the thread (`RunQueue::remove_tid`), and the
+        // parked-sleep wake never reaches such a thread, which has no
+        // registration (retired) or has filed nothing yet (an exec
+        // replacement, admitted only after the drain).
+        if self.run_queue.contains_tid(dettid) {
+            self.run_queue.remove_tid(dettid);
+        }
         let to_front = if self.chaos_target_races {
             chaos_pick(&mut self.fuzz_prng, &[true, false]).unwrap_or(false)
         } else {

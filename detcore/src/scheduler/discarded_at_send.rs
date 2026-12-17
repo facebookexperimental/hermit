@@ -1391,6 +1391,7 @@ impl Scheduler {
         }
         for &signal in flushed {
             self.discarded_at_send.flush(queues.iter().copied(), signal);
+            self.parked.flush_timer_publications(process, signal);
         }
     }
 
@@ -1518,6 +1519,7 @@ impl Scheduler {
                 } else {
                     self.discarded_at_send.flush(queues, signal);
                 }
+                self.parked.flush_timer_publications(process, signal);
                 DiscardedSignalAnswer::Recorded
             }
             DiscardedSignalControl::Unignored { signal }

@@ -95,6 +95,8 @@ pub(crate) struct Backend {
     /// Each task's signal sets as `signal_sets` reports them, by exact task
     /// lifetime (#4929 slice 2's tests); asked before `signal_sets`.
     task_signal_sets: Mutex<Vec<(SignalTaskIdentity, reverie::SignalSets)>>,
+    /// Thread IDs whose signal sets cannot be read (`NotProvided`).
+    unreadable_signal_sets: Mutex<Vec<i32>>,
     /// Whether `publish_alarm` reports its copy coalesced with one the
     /// shared queue already held.
     coalesce_alarm: std::sync::atomic::AtomicBool,
@@ -338,6 +340,14 @@ impl ProcessSignalControl for Backend {
         &self,
         task: SignalTaskIdentity,
     ) -> Result<reverie::SignalSets, reverie::FactError> {
+        if self
+            .unreadable_signal_sets
+            .lock()
+            .unwrap()
+            .contains(&task.tid.as_raw())
+        {
+            return Err(reverie::FactError::NotProvided);
+        }
         if let Some(sets) = self
             .task_signal_sets
             .lock()
@@ -348,12 +358,15 @@ impl ProcessSignalControl for Backend {
         {
             return Ok(sets);
         }
-        self.signal_sets
+        // A live task of a controlled backend has signal sets; an
+        // unscripted one reports none pending, blocked, ignored or caught.
+        Ok(self
+            .signal_sets
             .lock()
             .unwrap()
             .get(&task.tid.as_raw())
             .copied()
-            .ok_or(reverie::FactError::NotProvided)
+            .unwrap_or_else(|| reverie::SignalSets::new(0, 0, 0, 0, 0)))
     }
     fn reserve_delivery(&self, permit: SignalDeliveryPermit) -> Result<(), reverie::Errno> {
         if self
@@ -1152,7 +1165,10 @@ fn file_inbound_signal(s: &mut Scheduler, tid: DetTid, mm: MmId) {
 /// thread, with the observed worker on another, as reverie-kvm runs a guest
 /// thread. Parent R (process 100) is queued with an ordinary request; its
 /// child W (process 200) armed a 100 us `ITIMER_REAL` with a 2 ms interval
-/// and parked in `pause`. Turn 1 charges R's turn, pops W's expiry,
+/// and parked in a child wait for a constructed live grandchild (process
+/// 400, `park_on_constructed_grandchild`): a wait the observation serves, as
+/// a parked `pause` no longer is (it ends in its own turn,
+/// `end_parked_sleep_for_signal`). Turn 1 charges R's turn, pops W's expiry,
 /// publishes it and observes W.
 ///
 /// The worker does what reverie-kvm's observation does
@@ -1183,7 +1199,7 @@ fn controlled_restart_witness(worker_first: bool) -> (Vec<RestartTurn>, u64) {
     s.next_turns[&r].req.put(Ok(Resources::new(r)));
     s.runqueue_push_back(r);
     let (w, mm, site) = add_process_child(&mut s, 100, 200);
-    let response = parked_pause(&mut s, w, mm, site);
+    let (response, _) = park_on_constructed_grandchild(&mut s, w, mm, site, 400);
     s.replace_real_timer(w, w, start, at(100_000), at(2_000_000), Signal::SIGALRM)
         .unwrap();
     backend.recipients.lock().unwrap().push(SignalRecipient {
@@ -1415,9 +1431,12 @@ fn take_signal(
 /// one host thread and the observed workers on another.
 ///
 /// Parent R (process 100) is queued with an ordinary request. Two children
-/// are parked in `pause`: X (process 300), for which a SIGALRM that `kill`
-/// sent before this turn is pending, and W (process 200), which armed a
-/// 503 us `ITIMER_REAL` with a 2 ms interval. Turn 1 charges R's 500 us
+/// are parked in child waits, each for its own constructed live grandchild
+/// (processes 500 and 400, `park_on_constructed_grandchild`), waits the
+/// observation serves as a parked `pause` no longer is: X (process 300), for
+/// which a SIGALRM that `kill` sent before this turn is pending, and W
+/// (process 200), which armed a 503 us `ITIMER_REAL` with a 2 ms interval.
+/// Turn 1 charges R's 500 us
 /// turn. Stage 1 finds nothing due, so the turn's one timed pop is still
 /// unused, and observes X, and the loop waits for X's gate. X takes its
 /// SIGALRM (it has no timer of its own), reports 5 us and files its
@@ -1448,7 +1467,7 @@ fn refresh_pass_restart_witness(worker_first: bool) -> (Vec<RestartTurn>, u64) {
     s.next_turns[&r].req.put(Ok(Resources::new(r)));
     s.runqueue_push_back(r);
     let (w, w_mm, w_site) = add_process_child(&mut s, 100, 200);
-    let w_response = parked_pause(&mut s, w, w_mm, w_site);
+    let (w_response, _) = park_on_constructed_grandchild(&mut s, w, w_mm, w_site, 400);
     s.replace_real_timer(w, w, start, at(503_000), at(2_000_000), Signal::SIGALRM)
         .unwrap();
     backend
@@ -1459,7 +1478,7 @@ fn refresh_pass_restart_witness(worker_first: bool) -> (Vec<RestartTurn>, u64) {
             task: task(200, 200),
         });
     let (x, x_mm, x_site) = add_process_child(&mut s, 100, 300);
-    let x_response = parked_pause(&mut s, x, x_mm, x_site);
+    let (x_response, _) = park_on_constructed_grandchild(&mut s, x, x_mm, x_site, 500);
     backend.recipients.lock().unwrap().push(SignalRecipient {
         task: task(300, 300),
     });
@@ -1596,8 +1615,11 @@ fn a_restart_observed_by_a_refresh_pass_does_not_depend_on_which_side_reaches_th
 /// A gate opened by the selection after the empty-queue step (maintenance
 /// stage 4), the third of the four places C sets `refresh`
 /// (https://github.com/rrnewton/hermit/issues/4929, review round 2). W,
-/// alone in process 100, is parked in `pause` with a 3 ms `ITIMER_REAL` and
-/// a 2 ms interval. Turn 1 charges W's previous 500 us turn, and stage 1
+/// alone in process 100, is parked in a child wait for a constructed live
+/// grandchild (process 400, `park_on_constructed_grandchild`), a wait the
+/// observation serves as a parked `pause` no longer is, with a 3 ms
+/// `ITIMER_REAL` and a 2 ms interval. Turn 1 charges W's previous 500 us
+/// turn, and stage 1
 /// finds nothing due. With nothing runnable, the empty-queue step jumps to
 /// 3 ms, pops W's expiry and publishes it, which makes W a recipient, and the
 /// selection after it observes W. Because the empty-queue step returned
@@ -1619,7 +1641,7 @@ fn empty_queue_restart_witness(worker_first: bool) -> (RestartTurn, u64) {
     let global = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
     let start = global.lock().unwrap().as_nanos();
     let (w, mm, site) = add(&mut s, 100, 100);
-    let response = parked_pause(&mut s, w, mm, site);
+    let (response, _) = park_on_constructed_grandchild(&mut s, w, mm, site, 400);
     s.replace_real_timer(w, w, start, at(3_000_000), at(2_000_000), Signal::SIGALRM)
         .unwrap();
     backend
@@ -1741,7 +1763,9 @@ fn a_gate_opened_after_the_empty_queue_step_is_reconciled_by_the_next_turn() {
 
 /// https://github.com/rrnewton/hermit/issues/4929 (review round 1): the
 /// restart of a parked thread's timer is queued before the empty-queue jump
-/// that could pass it. W, alone in process 100, parked in `pause` with a
+/// that could pass it. W, alone in process 100, parked in a child wait for a
+/// constructed live grandchild (process 400, `park_on_constructed_grandchild`),
+/// a wait the observation serves as a parked `pause` no longer is, with a
 /// 100 us, 2 ms `ITIMER_REAL`, takes the copy for a handler. Its delivery's
 /// hook refills the observation's gate, and the refresh pass after it, at
 /// 500 us, restarts the timer at 2.1 ms, the first point of its grid after
@@ -1759,7 +1783,7 @@ fn a_parked_alarm_restart_is_queued_before_the_empty_queue_jump() {
     let global = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
     let start = global.lock().unwrap().as_nanos();
     let (w, mm, site) = add(&mut s, 100, 100);
-    let response = parked_pause(&mut s, w, mm, site);
+    let (response, _) = park_on_constructed_grandchild(&mut s, w, mm, site, 400);
     s.replace_real_timer(w, w, start, at(100_000), at(2_000_000), Signal::SIGALRM)
         .unwrap();
     backend.recipients.lock().unwrap().push(SignalRecipient {
@@ -1860,12 +1884,19 @@ fn a_parked_alarm_restart_is_queued_before_the_empty_queue_jump() {
 /// `a_parked_alarm_restart_does_not_depend_on_which_side_reaches_the_gate_first`,
 /// parent R is queued and its child W takes its timer's copy, whose delivery
 /// hook refills the gate: the refresh pass at 500 us restarts W's timer at
-/// 2.1 ms. That pass also observes X, a third process asleep until 50 ms,
-/// which takes no signal and resumes its sleep after 1.8 ms of its own work,
-/// so a second refresh pass runs at 2.3 ms. The restart stays at 2.1 ms (a
-/// restart there would be 4.1 ms), and the turn's one timed pop is spent, so
-/// R is granted with X's deadline as its slice cap. The next charged pass
-/// pops the timer.
+/// 2.1 ms. That pass also observes X, a third process, which takes no signal
+/// and resumes its wait after 1.8 ms of its own work, so a second refresh
+/// pass runs at 2.3 ms. The restart stays at 2.1 ms (a restart there would be
+/// 4.1 ms), X's child wait is restored as it was, and the turn's one timed
+/// pop is spent, so R is granted with the next sleeper deadline, Y's 50 ms,
+/// as its slice cap. The next charged pass pops the timer.
+///
+/// W and X wait in child waits, each for its own constructed live grandchild
+/// (processes 400 and 500, `park_on_constructed_grandchild`), waits the
+/// observation serves as a parked `pause` or `nanosleep` no longer is. Y
+/// (process 600) is an ordinary sleeper until 50 ms that no signal reaches;
+/// it holds the deadline that X's sleep held before, which gives R's slice
+/// cap.
 #[test]
 fn a_later_refresh_pass_does_not_move_a_parked_alarm_restart() {
     use futures::FutureExt;
@@ -1877,11 +1908,13 @@ fn a_later_refresh_pass_does_not_move_a_parked_alarm_restart() {
     s.next_turns[&r].req.put(Ok(Resources::new(r)));
     s.runqueue_push_back(r);
     let (w, wmm, wsite) = add_process_child(&mut s, 100, 200);
-    let w_response = parked_pause(&mut s, w, wmm, wsite);
+    let (w_response, _) = park_on_constructed_grandchild(&mut s, w, wmm, wsite, 400);
     s.replace_real_timer(w, w, start, at(100_000), at(2_000_000), Signal::SIGALRM)
         .unwrap();
     let (x, xmm, xsite) = add_process_child(&mut s, 100, 300);
-    let x_response = sleep(&mut s, x, xmm, xsite, (start + at(50_000_000)).as_nanos());
+    let (x_response, x_spec) = park_on_constructed_grandchild(&mut s, x, xmm, xsite, 500);
+    let (y, _, _) = add(&mut s, 600, 600);
+    ordinary_sleep(&mut s, y, start + at(50_000_000));
     backend.recipients.lock().unwrap().push(SignalRecipient {
         task: task(200, 200),
     });
@@ -1977,8 +2010,11 @@ fn a_later_refresh_pass_does_not_move_a_parked_alarm_restart() {
         assert_eq!(s.committed_time, start + at(2_300_000));
         assert_eq!(alarm(&s), [start + at(2_100_000)]);
         assert_eq!(backend.publications.lock().unwrap().len(), 1);
+        // X's resumed child wait is restored as it was (the ChildWait restore
+        // arm), and the refresh passes left Y's deadline alone.
+        assert!(child_wait_restored(&s, x, x_spec), "X's child wait");
         assert_eq!(
-            s.blocked.timed_waiters.thread_deadline(x),
+            s.blocked.timed_waiters.thread_deadline(y),
             Some(start + at(50_000_000))
         );
         assert_eq!(
@@ -2002,6 +2038,12 @@ fn a_later_refresh_pass_does_not_move_a_parked_alarm_restart() {
     assert!(!s.backend_failed());
 }
 
+/// A published SIGALRM's receiver is the worker, while the leader blocks it
+/// and another process sleeps too: the worker's parked `nanosleep` ends in
+/// its own turn (`end_parked_sleep_for_signal`), with no observation and no
+/// permit, and the leader's sleep is left alone. A later pass, whatever the
+/// backend then reports, wakes no second thread for the same copy
+/// (`woken_signal_taker`): the worker stays the process's alarm taker.
 #[test]
 fn masked_leader_and_unrelated_process_do_not_prevent_worker_sleep_selection() {
     let (mut s, b) = fixture();
@@ -2016,24 +2058,43 @@ fn masked_leader_and_unrelated_process_do_not_prevent_worker_sleep_selection() {
     s.committed_time = at(10);
     s.select_parked_alarm().unwrap();
     assert!(lr.try_read().is_none());
-    let c = selected(&wr);
-    assert_eq!(c.permit.task, task(100, 101));
+    assert!(
+        wr.try_read().is_none(),
+        "no observation of the worker's sleep"
+    );
+    assert_eq!(s.first_alarm_taker(), Some(worker));
+    assert!(s.blocked.woken_sleeps.contains(&worker));
     assert_eq!(
         s.blocked.timed_waiters.thread_deadline(leader),
         Some(at(100))
     );
     assert_eq!(s.blocked.timed_waiters.thread_deadline(worker), None);
-    assert_eq!(b.permits.lock().unwrap().as_slice(), &[c.permit]);
+    assert!(b.permits.lock().unwrap().is_empty());
     // A repeated maintenance pass cannot select a second recipient for the same pending signal.
     b.recipients.lock().unwrap().push(SignalRecipient {
         task: task(100, 100),
     });
     s.select_parked_alarm().unwrap();
-    assert_eq!(b.permits.lock().unwrap().len(), 1);
+    assert!(lr.try_read().is_none());
+    assert!(!s.blocked.woken_sleeps.contains(&leader));
+    assert_eq!(
+        s.blocked.timed_waiters.thread_deadline(leader),
+        Some(at(100))
+    );
+    assert_eq!(s.first_alarm_taker(), Some(worker));
+    assert!(b.permits.lock().unwrap().is_empty());
 }
 
+/// A parked `nanosleep` that a published SIGALRM's receiver choice picks
+/// ends in its own turn (`end_parked_sleep_for_signal`), as ptrace's
+/// scheduler ends it: its request holds `InboundSignal(SIGALRM)`, and the
+/// scheduler keeps nothing of the sleep. Whether the call then restarts is
+/// decided at its return boundary, by the backend's restart rule (EINTR only
+/// after a handler): a restart files the sleep again as a new request. So a
+/// later timed pass, with committed time past the old deadline, finds no
+/// deadline to pop, and the woken turn still holds the signal.
 #[test]
-fn no_handler_reenrolls_original_sleep_and_late_timeout_wins() {
+fn a_woken_sleep_holds_its_signal_and_the_scheduler_reenrolls_no_deadline() {
     let (mut s, b) = fixture();
     let (tid, mm, site) = add(&mut s, 100, 100);
     let response = sleep(&mut s, tid, mm, site, 100);
@@ -2042,44 +2103,15 @@ fn no_handler_reenrolls_original_sleep_and_late_timeout_wins() {
     });
     s.committed_time = at(10);
     s.select_parked_alarm().unwrap();
-    let c = selected(&response);
-    let ack = Ivar::new();
-    s.post_control(
-        tid,
-        mm,
-        ControlIntent::Finish {
-            wait: c.continuation,
-            lease: c.lease,
-            site,
-            finish: ObservationFinish::ResumeSameWait,
-            ack: ack.clone(),
-        },
-    )
-    .unwrap();
-    s.drain_control_intents();
-    let ticket = match ack.try_read().unwrap().unwrap() {
-        FinishAck::AwaitResume(t) => t,
-        other => panic!("{other:?}"),
-    };
+    assert!(response.try_read().is_none(), "no observation");
+    assert!(s.blocked.woken_sleeps.contains(&tid));
+    assert_eq!(s.blocked.timed_waiters.thread_deadline(tid), None);
     assert!(b.permits.lock().unwrap().is_empty());
     s.committed_time = at(150);
-    let resumed = Ivar::new();
-    s.post_control(
-        tid,
-        mm,
-        ControlIntent::Resume {
-            ticket,
-            site,
-            response: resumed.clone(),
-        },
-    )
-    .unwrap();
-    s.drain_control_intents();
-    assert_eq!(s.blocked.timed_waiters.thread_deadline(tid), Some(at(100)));
     b.recipients.lock().unwrap().clear();
     s.step2b_process_timed(&committed_clock(&s));
     assert_eq!(s.blocked.timed_waiters.thread_deadline(tid), None);
-    assert!(resumed.try_read().is_none());
+    assert!(response.try_read().is_none());
     assert!(s.run_queue.contains_tid(tid));
     assert_eq!(
         s.next_turns[&tid]
@@ -2090,7 +2122,9 @@ fn no_handler_reenrolls_original_sleep_and_late_timeout_wins() {
             .resources
             .keys()
             .next(),
-        Some(&ResourceID::SleepUntil(at(100)))
+        Some(&ResourceID::InboundSignal(SigWrapper::from(
+            Signal::SIGALRM
+        )))
     );
 }
 
@@ -2191,16 +2225,18 @@ fn scheduling_inputs(s: &Scheduler) -> String {
 /// receipt. Run in one of two identical schedulers and skipped in the other,
 /// it publishes nothing and leaves every scheduling input the same. Only the
 /// permit counter and the stored receipt differ, and the next alarm selection
-/// and a sibling's exit reservation decide the same way in both.
+/// and a sibling's exit reservation decide the same way in both. The parked
+/// wait is a polled read, which the observation serves; a parked sleep ends
+/// in its own turn instead (`end_parked_sleep_for_signal`).
 #[test]
 fn an_empty_boundary_round_trip_changes_only_the_nonce_and_the_receipt() {
     let world = || {
         let (mut s, b) = fixture();
         let (holder, _, _) = add(&mut s, 100, 100);
-        let (sleeper, mm, site) = add(&mut s, 100, 101);
+        let (reader, mm, site) = add(&mut s, 100, 101);
         let (exiting, _, _) = add(&mut s, 100, 102);
         add(&mut s, 200, 200);
-        let response = sleep(&mut s, sleeper, mm, site, 100);
+        let response = polled_read(&mut s, reader, mm, site, ResourceID::InternalIOPolling, 3);
         b.recipients.lock().unwrap().push(SignalRecipient {
             task: task(100, 101),
         });
@@ -2279,14 +2315,16 @@ fn an_empty_boundary_round_trip_changes_only_the_nonce_and_the_receipt() {
 /// one of two identical schedulers and skipped in the other, it leaves every
 /// scheduling input the same. The siblings' receipts, the observed thread's
 /// return boundary and another sibling's exit reservation then decide the
-/// same way in both.
+/// same way in both. The observed wait is a polled read, which the
+/// observation serves; a parked sleep ends in its own turn instead
+/// (`end_parked_sleep_for_signal`).
 #[test]
 fn an_empty_boundary_round_trip_beside_sibling_permits_changes_only_the_nonce_and_the_receipt() {
     let world = || {
         let (mut s, b) = fixture();
         let (holder, _, _) = add(&mut s, 100, 100);
         let (sibling, _, _) = add(&mut s, 100, 101);
-        let (sleeper, mm, site) = add(&mut s, 100, 102);
+        let (reader, mm, site) = add(&mut s, 100, 102);
         let (exiting, _, _) = add(&mut s, 100, 103);
         add(&mut s, 200, 200);
         // The sibling's boundary, waiting for its InboundSignal turn.
@@ -2299,8 +2337,8 @@ fn an_empty_boundary_round_trip_beside_sibling_permits_changes_only_the_nonce_an
             .req
             .put(Ok(inbound_request(sibling, libc::SIGUSR1)));
         s.run_queue.push_back(sibling, DEFAULT_PRIORITY);
-        // The sleeper's observed wait, interrupted for a caught alarm.
-        let response = sleep(&mut s, sleeper, mm, site, 100);
+        // The reader's observed wait, interrupted for a caught alarm.
+        let response = polled_read(&mut s, reader, mm, site, ResourceID::InternalIOPolling, 3);
         b.recipients.lock().unwrap().push(SignalRecipient {
             task: task(100, 102),
         });
@@ -2309,7 +2347,7 @@ fn an_empty_boundary_round_trip_beside_sibling_permits_changes_only_the_nonce_an
         let observed = selected(&response);
         let ack = Ivar::new();
         s.post_control(
-            sleeper,
+            reader,
             mm,
             ControlIntent::Finish {
                 wait: observed.continuation,
@@ -2395,13 +2433,15 @@ fn an_empty_boundary_round_trip_beside_sibling_permits_changes_only_the_nonce_an
 /// permit. With a permit held, the backend does not skip the boundary. Once the wait resumes, the grant that answers it settles the
 /// request, so the empty boundary after that grant has no request or owner
 /// left to clean. A leaked request would make `complete_signal_exec` refuse
-/// the thread's next exec.
+/// the thread's next exec. The parked wait is a polled read, which the
+/// observation serves; a parked sleep ends in its own turn instead
+/// (`end_parked_sleep_for_signal`).
 #[test]
 fn a_parked_wait_leaves_nothing_for_an_empty_boundary_to_clean() {
     let observe = || {
         let (mut s, b) = fixture();
         let (tid, mm, site) = add(&mut s, 100, 100);
-        let response = sleep(&mut s, tid, mm, site, 100);
+        let response = polled_read(&mut s, tid, mm, site, ResourceID::InternalIOPolling, 3);
         b.recipients.lock().unwrap().push(SignalRecipient {
             task: task(100, 100),
         });
@@ -2926,13 +2966,15 @@ fn two_threads_of_one_process_hold_delivery_permits_at_once() {
 /// until its return-boundary receipt, across its `InboundSignal` turn, during
 /// which siblings run. A sibling granted then is authorized at its own
 /// boundary, its receipt releases only its own permit, and the observed
-/// thread's return boundary still gets its own permit back.
+/// thread's return boundary still gets its own permit back. The parked wait
+/// is a polled read, which the observation serves; a parked sleep ends in its
+/// own turn instead (`end_parked_sleep_for_signal`).
 #[test]
 fn a_sibling_boundary_is_authorized_beside_an_observed_parked_wait() {
     let (mut s, b) = fixture();
-    let (sleeper, mm, site) = add(&mut s, 100, 100);
+    let (reader, mm, site) = add(&mut s, 100, 100);
     let (sibling, _, _) = add(&mut s, 100, 101);
-    let response = sleep(&mut s, sleeper, mm, site, 100);
+    let response = polled_read(&mut s, reader, mm, site, ResourceID::InternalIOPolling, 3);
     b.recipients.lock().unwrap().push(SignalRecipient {
         task: task(100, 100),
     });
@@ -2942,7 +2984,7 @@ fn a_sibling_boundary_is_authorized_beside_an_observed_parked_wait() {
     assert_eq!(c.permit.site, Some(site));
     let ack = Ivar::new();
     s.post_control(
-        sleeper,
+        reader,
         mm,
         ControlIntent::Finish {
             wait: c.continuation,
@@ -2961,7 +3003,7 @@ fn a_sibling_boundary_is_authorized_beside_an_observed_parked_wait() {
     .unwrap();
     s.drain_control_intents();
     assert_eq!(ack.try_read(), Some(Ok(FinishAck::Interrupted)));
-    assert_eq!(s.parked.permits.get(&sleeper), Some(&c.permit));
+    assert_eq!(s.parked.permits.get(&reader), Some(&c.permit));
 
     s.parked.running = Some(sibling);
     let permit = s
@@ -2980,7 +3022,7 @@ fn a_sibling_boundary_is_authorized_beside_an_observed_parked_wait() {
         vec![c.permit]
     );
     assert!(matches!(
-        s.next_turns[&sleeper].protocol.owner,
+        s.next_turns[&reader].protocol.owner,
         NextTurnOwner::ReturningCaught { .. }
     ));
 
@@ -2995,7 +3037,7 @@ fn a_sibling_boundary_is_authorized_beside_an_observed_parked_wait() {
     .unwrap();
     assert!(s.parked.permits.is_empty());
     assert_eq!(
-        s.next_turns[&sleeper].protocol.owner,
+        s.next_turns[&reader].protocol.owner,
         NextTurnOwner::Ordinary
     );
     assert!(!s.backend_failed());
@@ -3006,7 +3048,9 @@ fn a_sibling_boundary_is_authorized_beside_an_observed_parked_wait() {
 /// observation of a parked recipient: Linux wakes a parked thread for a
 /// process signal while a sibling is still on its way to deliver its own.
 /// A second observation of the process waits for the first one's permit,
-/// whatever else is released meanwhile.
+/// whatever else is released meanwhile. The parked waits are polled reads,
+/// which the observation serves; a parked sleep ends in its own turn instead
+/// (`end_parked_sleep_for_signal`).
 #[test]
 fn an_observation_begins_beside_a_boundary_permit_but_not_beside_another_observation() {
     let (mut s, b) = fixture();
@@ -3021,8 +3065,22 @@ fn an_observation_begins_beside_a_boundary_permit_but_not_beside_another_observa
     s.next_turns[&holder]
         .req
         .put(Ok(inbound_request(holder, libc::SIGUSR2)));
-    let first_response = sleep(&mut s, first, mm, first_site, 100);
-    let second_response = sleep(&mut s, second, mm, second_site, 100);
+    let first_response = polled_read(
+        &mut s,
+        first,
+        mm,
+        first_site,
+        ResourceID::InternalIOPolling,
+        3,
+    );
+    let second_response = polled_read(
+        &mut s,
+        second,
+        mm,
+        second_site,
+        ResourceID::InternalIOPolling,
+        3,
+    );
     b.recipients.lock().unwrap().extend([
         SignalRecipient {
             task: task(100, 101),
@@ -3128,7 +3186,9 @@ fn a_thread_exit_proceeds_while_a_sibling_holds_a_permit() {
 /// as reverie-kvm sends one for every permit before the sibling's worker
 /// ends: `Cancelled`, or the committed group exit itself, which records no
 /// second final transition. Only then does the process retire, with no
-/// permit, fence or reservation left.
+/// permit, fence or reservation left. The observed parked wait is a polled
+/// read, which the observation serves; a parked sleep ends in its own turn
+/// instead (`end_parked_sleep_for_signal`).
 #[test]
 fn a_group_exit_retires_permit_holding_siblings_whose_receipts_settle_them() {
     for fatal in [false, true] {
@@ -3136,7 +3196,7 @@ fn a_group_exit_retires_permit_holding_siblings_whose_receipts_settle_them() {
             let (mut s, b) = fixture();
             let (issuer, mm, _) = add(&mut s, 100, 100);
             let (holder, _, _) = add(&mut s, 100, 101);
-            let (sleeper, _, site) = add(&mut s, 100, 102);
+            let (reader, _, site) = add(&mut s, 100, 102);
 
             // The holder's boundary: permit, then its InboundSignal request.
             s.parked.running = Some(holder);
@@ -3150,18 +3210,19 @@ fn a_group_exit_retires_permit_holding_siblings_whose_receipts_settle_them() {
             let holder_response = s.next_turns[&holder].resp.clone();
             s.run_queue.push_back(holder, DEFAULT_PRIORITY);
 
-            // The sleeper's parked wait, observed and interrupted for a
+            // The reader's parked wait, observed and interrupted for a
             // caught alarm, waiting in its own InboundSignal request.
-            let sleep_response = sleep(&mut s, sleeper, mm, site, 1000);
+            let read_response =
+                polled_read(&mut s, reader, mm, site, ResourceID::InternalIOPolling, 3);
             b.recipients.lock().unwrap().push(SignalRecipient {
                 task: task(100, 102),
             });
             s.committed_time = at(10);
             s.select_parked_alarm().unwrap();
-            let observed = selected(&sleep_response);
+            let observed = selected(&read_response);
             let ack = Ivar::new();
             s.post_control(
-                sleeper,
+                reader,
                 mm,
                 ControlIntent::Finish {
                     wait: observed.continuation,
@@ -3180,10 +3241,10 @@ fn a_group_exit_retires_permit_holding_siblings_whose_receipts_settle_them() {
             .unwrap();
             s.drain_control_intents();
             assert_eq!(ack.try_read(), Some(Ok(FinishAck::Interrupted)));
-            s.next_turns[&sleeper]
+            s.next_turns[&reader]
                 .req
-                .put(Ok(inbound_request(sleeper, libc::SIGALRM)));
-            let sleeper_response = s.next_turns[&sleeper].resp.clone();
+                .put(Ok(inbound_request(reader, libc::SIGALRM)));
+            let reader_response = s.next_turns[&reader].resp.clone();
 
             let (permit, status, wait_status) = if fatal {
                 s.parked.running = Some(issuer);
@@ -3218,10 +3279,10 @@ fn a_group_exit_retires_permit_holding_siblings_whose_receipts_settle_them() {
                 death,
                 fatal.then(|| super::signal_control::SignalDeath {
                     process: DetPid::from_raw(100),
-                    threads: vec![issuer, holder, sleeper],
+                    threads: vec![issuer, holder, reader],
                 })
             );
-            for (sibling, response) in [(holder, &holder_response), (sleeper, &sleeper_response)] {
+            for (sibling, response) in [(holder, &holder_response), (reader, &reader_response)] {
                 assert!(s.thread_is_logically_killed(sibling));
                 assert!(!s.next_turns.contains_key(&sibling));
                 assert!(
@@ -5727,6 +5788,15 @@ fn timed_maintenance_preserves_reference_selection_and_clock() {
     assert_eq!(observe(false), observe(true));
 }
 
+/// The controlled loop's one timed event per turn survives an observation's
+/// refresh and the empty-queue step. The observed waiter is parked in a child
+/// wait for a constructed live grandchild (process 400,
+/// `park_on_constructed_grandchild`), a wait the observation serves as a
+/// parked `nanosleep` no longer is; after `ResumeSameWait` its child wait is
+/// restored as it was. In the empty-queue case, the deadline the observation's
+/// hook crosses belongs to Y (process 600), an ordinary sleeper until
+/// start + 100 that no signal reaches, which held the waiter's own deadline
+/// before.
 #[test]
 fn timed_maintenance_budget_survives_alarm_refresh_and_empty_queue() {
     use futures::FutureExt;
@@ -5739,8 +5809,13 @@ fn timed_maintenance_budget_survives_alarm_refresh_and_empty_queue() {
         let global = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
         let start = global.lock().unwrap().as_nanos();
         let (waiter, mm, site) = add(&mut s, 100, 100);
-        let deadline = start + at(if empty_queue { 100 } else { 1_000 });
-        let response = sleep(&mut s, waiter, mm, site, deadline.as_nanos());
+        let deadline = start + at(100);
+        let (response, waiter_spec) = park_on_constructed_grandchild(&mut s, waiter, mm, site, 400);
+        let y = empty_queue.then(|| {
+            let (y, _, _) = add(&mut s, 600, 600);
+            ordinary_sleep(&mut s, y, deadline);
+            (y, s.next_turns[&y].resp.clone())
+        });
         s.replace_real_timer(waiter, waiter, start, at(1), at(0), Signal::SIGALRM)
             .unwrap();
         global
@@ -5849,32 +5924,44 @@ fn timed_maintenance_budget_survives_alarm_refresh_and_empty_queue() {
                 s.blocked.timed_waiters.thread_deadline(b),
                 Some(start + at(200))
             );
-            assert_eq!(
-                s.blocked.timed_waiters.thread_deadline(waiter),
-                Some(deadline)
-            );
+            assert!(child_wait_restored(&s, waiter, waiter_spec));
             assert!(resumed.try_read().is_none());
         } else {
+            // Y's deadline, which the observed wait's hook crossed after
+            // maintenance spent its one event, is woken by the empty-queue
+            // step without rewinding the clock.
+            let (y, y_response) = y.unwrap();
+            assert!(child_wait_restored(&s, waiter, waiter_spec));
             assert!(result.is_err(), "empty-queue wake retains SkipTurn");
             assert_eq!(s.turn, 0);
-            assert_eq!(s.run_queue.tids().copied().collect::<Vec<_>>(), [waiter]);
+            assert_eq!(s.run_queue.tids().copied().collect::<Vec<_>>(), [y]);
             assert!(s.blocked.timed_waiters.is_empty());
-            assert!(resumed.try_read().is_none(), "wake must not grant early");
+            assert!(y_response.try_read().is_none(), "wake must not grant early");
+            assert!(
+                resumed.try_read().is_none(),
+                "the resumed wait is not granted"
+            );
             drop(s);
             let granted = do_a_turn_blocking(scheduler.clone(), global.clone(), &Err(SkipTurn))
                 .now_or_never()
                 .unwrap()
                 .unwrap();
-            assert_eq!(granted.tid, waiter);
+            assert_eq!(granted.tid, y);
             s = scheduler.lock().unwrap();
             assert_eq!(s.turn, 1);
             assert_eq!(s.committed_time, start + at(300));
             assert_eq!(global.lock().unwrap().as_nanos(), start + at(300));
-            assert!(matches!(resumed.try_read(), Some(SchedResponse::Go(_))));
+            assert!(matches!(y_response.try_read(), Some(SchedResponse::Go(_))));
         }
     }
 }
 
+/// A failed selection names its process, and the thread only where the
+/// failure is the thread's own. The process's failure is the backend's
+/// recipient query; the thread's is the reservation of an observation's
+/// permit, so its parked wait is a polled read, which the observation serves:
+/// a parked sleep ends in its own turn and reserves nothing
+/// (`end_parked_sleep_for_signal`).
 #[test]
 fn parked_selection_failure_preserves_process_and_optional_task_identity() {
     use std::sync::atomic::Ordering;
@@ -5893,7 +5980,11 @@ fn parked_selection_failure_preserves_process_and_optional_task_identity() {
                 s.next_turns[&tid].req.put(Ok(Resources::new(tid)));
                 s.runqueue_push_back(tid);
             }
-            let response = sleep(&mut s, worker, mm, site, (start + at(1_000)).as_nanos());
+            let response = if task_failure {
+                polled_read(&mut s, worker, mm, site, ResourceID::InternalIOPolling, 3)
+            } else {
+                sleep(&mut s, worker, mm, site, (start + at(1_000)).as_nanos())
+            };
             s.replace_real_timer(leader, worker, start, at(500), at(0), Signal::SIGALRM)
                 .unwrap();
             s.replace_real_timer(foreign, foreign, start, at(700), at(0), Signal::SIGALRM)
@@ -6004,6 +6095,43 @@ fn child_wait(
         s.run_queue.push_back(tid, DEFAULT_PRIORITY);
     }
     response
+}
+
+/// Parks `tid` at a controlled site in a blocked child wait for one
+/// constructed live child, process `grandchild`, added under `tid`'s process
+/// and left in no queue and no blocked pool. Real runs do not keep that
+/// state (a live thread is queued or blocked). It changes no decision the
+/// controlled loop reaches: quiescence reads the run queue
+/// (`are_all_quiesced`), and the empty-queue step reads queues and pools. The
+/// child wait is the vehicle that keeps the observation where a parked sleep
+/// no longer does (`end_parked_sleep_for_signal`), and it sits where the
+/// pause sat: off the run queue, with no timed membership. Returns the wait's
+/// response and its spec.
+fn park_on_constructed_grandchild(
+    s: &mut Scheduler,
+    tid: DetTid,
+    mm: MmId,
+    site: reverie::CallbackSignalSite,
+    grandchild: i32,
+) -> (Ivar<SchedResponse>, ChildWaitSpec) {
+    let parent = s.registered_process(tid).unwrap();
+    add_process_child(s, parent.as_raw(), grandchild);
+    let spec = ChildWaitSpec {
+        selector: ChildWaitSelector::Exact(DetPid::from_raw(grandchild)),
+        owner: None,
+        exit_class: ChildWaitExitClass::Sigchld,
+    };
+    (child_wait(s, tid, mm, site, spec, true), spec)
+}
+
+/// Whether `tid`'s child wait `spec` was restored as the ChildWait restore
+/// arm restores it after `ResumeSameWait`: in the child waiters with its
+/// exact process and spec, not in the run queue, with no timed membership.
+fn child_wait_restored(s: &Scheduler, tid: DetTid, spec: ChildWaitSpec) -> bool {
+    let parent = s.registered_process(tid).unwrap();
+    s.blocked.child_waiters.get(&tid) == Some(&(parent, spec))
+        && !s.run_queue.contains_tid(tid)
+        && s.blocked.timed_waiters.thread_deadline(tid).is_none()
 }
 
 fn child_spec() -> ChildWaitSpec {
@@ -6704,9 +6832,12 @@ fn child_wait_cross_signal_rejects_conflicting_ownership_before_rewrite() {
 }
 
 /// A scheduler for `backend` with sequentialized threads set as given.
-/// KVM's capabilities with a synthetic report of the guest's signal state
-/// (production KVM reports none), under which the scheduler registers queued
-/// sleeps at the first pass (`Config::reads_sleeper_signal_state`).
+/// KVM's capabilities, under which the scheduler reads sleepers' signal state
+/// and registers queued sleeps at the first pass
+/// (`Config::reads_sleeper_signal_state`). The assignment below restates
+/// production KVM's own value: `BackendCapabilities::KVM` sets
+/// `kernel_signal_targets_are_predictable` (reverie's capabilities.rs, line
+/// 618 at the time of writing), so this is KVM's configuration as it ships.
 fn kvm_reading_signal_state() -> BackendCapabilities {
     let mut backend = BackendCapabilities::KVM;
     backend.kernel_signal_targets_are_predictable = true;
@@ -6937,14 +7068,16 @@ fn the_controlled_loop_registers_a_queued_sleep() {
 /// maintenance step, before the refresh can pop a timed event: here a thread
 /// the drain admitted with no request yet holds the loop until it files a
 /// sleep, which the refresh makes a timed waiter while the runnable thread
-/// takes the turn. On KVM first-pass registration is asked for: the scheduler
-/// reads no sleeper's signal state there, so it is not the default
-/// (https://github.com/rrnewton/hermit/pull/4682).
+/// takes the turn. KVM registers queued sleeps at the first pass by default:
+/// the scheduler reads sleepers' signal state there
+/// (`Config::reads_sleeper_signal_state`), since `BackendCapabilities::KVM`
+/// sets `kernel_signal_targets_are_predictable`
+/// (https://github.com/rrnewton/hermit/pull/4682 for the registration rule).
 #[test]
 fn the_controlled_loop_refresh_registers_a_sleep_filed_during_maintenance() {
-    // Synthetic: model a backend that reports the guest's signal state
-    // (production KVM does not set this field), so first-pass registration
-    // applies in the controlled loop (`Config::reads_sleeper_signal_state`).
+    // KVM's configuration as it ships (`kvm_reading_signal_state`), under
+    // which first-pass registration applies in the controlled loop
+    // (`Config::reads_sleeper_signal_state`).
     let mut s = scheduler_for(kvm_reading_signal_state(), true);
     s.install_signal_control(
         Some(BackendSignalControl {
@@ -8385,7 +8518,10 @@ fn the_controlled_loop_restores_a_due_poller_in_maintenance() {
 /// The controlled loop also restores a poller whose deadline is crossed while
 /// the turn waits after maintenance stage 1: a real-timer observation parks the
 /// turn, global time advances past the deadline, and only the refresh that
-/// follows the resume sees it.
+/// follows the resume sees it. The observed waiter is parked in a child wait
+/// for a constructed live grandchild (process 400,
+/// `park_on_constructed_grandchild`), a wait the observation serves as a
+/// parked `nanosleep` no longer is.
 #[test]
 fn the_controlled_loop_restores_a_poller_whose_deadline_a_refresh_crosses() {
     use futures::FutureExt;
@@ -8394,7 +8530,7 @@ fn the_controlled_loop_restores_a_poller_whose_deadline_a_refresh_crosses() {
     let global = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
     let start = global.lock().unwrap().as_nanos();
     let (waiter, mm, site) = add(&mut s, 100, 100);
-    let response = sleep(&mut s, waiter, mm, site, (start + at(1_000)).as_nanos());
+    let (response, _) = park_on_constructed_grandchild(&mut s, waiter, mm, site, 400);
     s.replace_real_timer(waiter, waiter, start, at(1), at(0), Signal::SIGALRM)
         .unwrap();
     global
@@ -8763,117 +8899,77 @@ fn a_controlled_group_exit_retires_only_its_own_threads_beside_a_reused_member_i
         }
     ));
 }
-/// The KVM controlled alarm path: a timer's published signal that an observed
-/// `nanosleep`'s own observation removes and catches interrupts the sleep at
-/// the timer's due time, however late the observation's finish. The finish
-/// notes that due time, taken once, so the sleep reports its remaining time
-/// from it: deadline N = 100, due D = 10, with committed time already past N
-/// at the finish, the remaining time is N - D = 90. An outcome that does not
-/// interrupt the sleep with exactly that removal leaves no note: no eligible
-/// signal (the removal was ignored), a caught signal the selection removed
-/// another way, a removal some other thread made, and a fatal one. A
-/// process-directed POSIX timer's publication is noted the same way
-/// (https://github.com/rrnewton/hermit/issues/4931).
+/// The KVM controlled alarm path: a timer's published SIGALRM ends a parked
+/// `nanosleep` the receiver choice picks in its own turn
+/// (`end_parked_sleep_for_signal`), as of the timer's due time, when ptrace's
+/// scheduler sends it (`signal_sent_at`), however late the pass that ends it
+/// and however late the sleep's own turn. The wake notes that due time, taken
+/// once, so the sleep reports its remaining time from it: deadline N = 100,
+/// due D = 10, with committed time already past N when the sleep's turn reads
+/// it, the remaining time is N - D = 90. A sleep whose deadline lies after
+/// the due time but before the pass's committed time still ends, at the due
+/// time; one whose deadline the due time reached is left to complete at its
+/// own pop, with no note. A process-directed POSIX timer's publication is
+/// noted the same way (https://github.com/rrnewton/hermit/issues/4931).
 #[test]
-fn a_caught_timer_interruption_of_an_observed_nanosleep_notes_the_timers_due_time() {
-    for case in [
-        "caught",
-        "caught POSIX timer",
-        "no eligible signal",
-        "caught another removal",
-        "removed by another thread",
-        "fatal",
+fn a_timer_ended_parked_nanosleep_notes_the_timers_due_time() {
+    for (case, deadline, pass_at, ends) in [
+        ("ITIMER_REAL", 100, 10, true),
+        ("POSIX timer", 100, 10, true),
+        (
+            "a deadline after the due time, before the pass",
+            15,
+            20,
+            true,
+        ),
+        ("a deadline the due time reached", 10, 20, false),
     ] {
         let (mut s, b) = fixture();
         let (tid, mm, site) = add(&mut s, 100, 100);
-        let (other, _, _) = add(&mut s, 100, 101);
-        let response = sleep(&mut s, tid, mm, site, 100);
+        let response = sleep(&mut s, tid, mm, site, deadline);
         s.committed_time = at(10);
-        let (process, event) = if case == "caught POSIX timer" {
+        if case == "ITIMER_REAL" {
+            s.replace_real_timer(tid, tid, at(0), at(10), at(0), Signal::SIGALRM)
+                .unwrap();
+            s.step2b_process_timed(&committed_clock(&s));
+        } else {
+            // Dispatched alone, so the sleep's own deadline is not popped.
             s.dispatch_timed_signal(
                 at(10),
                 timed_waiters::SignalTimerId::Posix(DetPid::from_raw(100), 3),
                 timed_waiters::SignalTarget::Process(tid),
-                timed_waiters::TimerSignal::Send(Signal::SIGUSR1),
+                timed_waiters::TimerSignal::Send(Signal::SIGALRM),
                 true,
                 at(10),
             );
-            b.timer_publications.lock().unwrap()[0]
-        } else {
-            s.replace_real_timer(tid, tid, at(0), at(10), at(0), Signal::SIGALRM)
-                .unwrap();
-            s.step2b_process_timed(&committed_clock(&s));
-            b.publications.lock().unwrap()[0]
-        };
+        }
         assert!(!s.backend_failed(), "{case}");
         b.recipients.lock().unwrap().push(SignalRecipient {
             task: task(100, 100),
         });
+        s.committed_time = at(pass_at);
         s.select_parked_alarm().unwrap();
-        let observed = selected(&response);
+        assert!(response.try_read().is_none(), "{case}: no observation");
+        assert_eq!(s.blocked.woken_sleeps.contains(&tid), ends, "{case}");
         // Other work carries committed time past the sleep's deadline before
-        // the observation finishes.
+        // the sleep's own turn reads the note.
         s.committed_time = at(150);
-        let remover = if case == "removed by another thread" {
-            other
-        } else {
-            tid
-        };
-        let removal = reverie::SignalDequeue {
-            process,
-            sequence: 1,
-            consumer: reverie::SignalConsumer::ReturnToUser,
-            domain: reverie::PendingDomain::Process,
-            event,
-        };
-        s.apply_signal_dequeue(DetPid::from_raw(100), remover, removal)
-            .unwrap();
-        let selection = reverie::PreparedSignalToken {
-            site,
-            selection_nonce: 1,
-        };
-        let finish = match case {
-            "no eligible signal" => ObservationFinish::ResumeSameWait,
-            "caught another removal" => ObservationFinish::InterruptForCaught {
-                selection,
-                dequeue: Some(reverie::DequeueId {
-                    process,
-                    sequence: 2,
-                }),
-            },
-            "fatal" => ObservationFinish::Terminate { selection },
-            _ => ObservationFinish::InterruptForCaught {
-                selection,
-                dequeue: Some(removal.id()),
-            },
-        };
-        let ack = Ivar::new();
-        s.post_control(
-            tid,
-            mm,
-            ControlIntent::Finish {
-                wait: observed.continuation,
-                lease: observed.lease,
-                site,
-                finish,
-                ack: ack.clone(),
-            },
-        )
-        .unwrap();
-        s.drain_control_intents();
-        assert!(matches!(ack.try_read(), Some(Ok(_))), "{case}");
-        assert!(s.parked.observed_timer_dequeues.is_empty(), "{case}");
-        if case.starts_with("caught") && case != "caught another removal" {
+        if ends {
             let due = s.take_sleep_interruption(tid);
             assert_eq!(due, Some(at(10)), "{case}");
             assert_eq!(
-                at(100).as_nanos() - due.unwrap().as_nanos(),
-                90,
+                at(deadline).as_nanos() - due.unwrap().as_nanos(),
+                deadline - 10,
                 "the remaining time"
             );
             assert_eq!(s.take_sleep_interruption(tid), None, "taken once");
         } else {
             assert_eq!(s.take_sleep_interruption(tid), None, "{case}");
+            assert_eq!(
+                s.blocked.timed_waiters.thread_deadline(tid),
+                Some(at(deadline)),
+                "{case}"
+            );
         }
     }
 }
@@ -8894,56 +8990,57 @@ fn dispatch_posix_expiry(s: &mut Scheduler, tid: DetTid, due: u64) {
 /// A coalesced timer publication installs nothing: Linux keeps the first
 /// pending event. A recurring process-directed POSIX timer published at 10 and
 /// again, coalesced, at 20 before the signal is dequeued keeps the due time
-/// 10, and a caught interruption of an observed `nanosleep` by that event
-/// reports its remaining time from 10
-/// (https://github.com/rrnewton/hermit/issues/4931).
+/// 10, and a parked `nanosleep` that the pending signal then ends in a pass
+/// at 20 (`end_parked_sleep_for_signal`), queued at the front of its band
+/// holding the signal, reports its remaining time from 10
+/// (https://github.com/rrnewton/hermit/issues/4931). The timer's signal is
+/// SIGALRM, the one the controlled selection serves (`alarm_recipients`).
 #[test]
 fn a_coalesced_timer_publication_keeps_the_pending_events_first_due_time() {
     let (mut s, b) = fixture();
     let (tid, mm, site) = add(&mut s, 100, 100);
+    let (sibling, _, _) = add(&mut s, 100, 101);
     let response = sleep(&mut s, tid, mm, site, 100);
+    file_ordinary(&mut s, sibling);
+    s.runqueue_push_back(sibling);
     s.committed_time = at(20);
-    dispatch_posix_expiry(&mut s, tid, 10);
+    let dispatch = |s: &mut Scheduler, due: u64| {
+        s.dispatch_timed_signal(
+            at(due),
+            timed_waiters::SignalTimerId::Posix(DetPid::from_raw(100), 3),
+            timed_waiters::SignalTarget::Process(tid),
+            timed_waiters::TimerSignal::Send(Signal::SIGALRM),
+            true,
+            at(due),
+        )
+    };
+    dispatch(&mut s, 10);
     b.coalesce.store(true, std::sync::atomic::Ordering::Relaxed);
-    dispatch_posix_expiry(&mut s, tid, 20);
+    dispatch(&mut s, 20);
+    b.signal_sets
+        .lock()
+        .unwrap()
+        .insert(100, reverie::SignalSets::new(0, 0, 0, 0, 0));
     let rows: Vec<_> = s.parked.timer_publications.iter().map(|p| p.due).collect();
     assert_eq!(rows, vec![at(10)]);
-    let (process, event) = b.timer_publications.lock().unwrap()[0];
     b.recipients.lock().unwrap().push(SignalRecipient {
         task: task(100, 100),
     });
     s.select_parked_alarm().unwrap();
-    let observed = selected(&response);
-    let removal = reverie::SignalDequeue {
-        process,
-        sequence: 1,
-        consumer: reverie::SignalConsumer::ReturnToUser,
-        domain: reverie::PendingDomain::Process,
-        event,
-    };
-    s.apply_signal_dequeue(DetPid::from_raw(100), tid, removal)
-        .unwrap();
-    let ack = Ivar::new();
-    s.post_control(
-        tid,
-        mm,
-        ControlIntent::Finish {
-            wait: observed.continuation,
-            lease: observed.lease,
-            site,
-            finish: ObservationFinish::InterruptForCaught {
-                selection: reverie::PreparedSignalToken {
-                    site,
-                    selection_nonce: 1,
-                },
-                dequeue: Some(removal.id()),
-            },
-            ack: ack.clone(),
-        },
-    )
-    .unwrap();
-    s.drain_control_intents();
-    assert_eq!(ack.try_read(), Some(Ok(FinishAck::Interrupted)));
+    assert!(response.try_read().is_none(), "no observation");
+    let request = s.next_turns[&tid].req.try_read().unwrap().unwrap();
+    assert_eq!(
+        request
+            .resources
+            .get(&ResourceID::InboundSignal(SigWrapper::from(
+                Signal::SIGALRM
+            ))),
+        Some(&Permission::W)
+    );
+    assert_eq!(
+        s.run_queue.tids().copied().collect::<Vec<_>>(),
+        [tid, sibling]
+    );
     assert_eq!(s.take_sleep_interruption(tid), Some(at(10)));
 }
 
@@ -8978,6 +9075,99 @@ fn a_fresh_timer_publication_replaces_a_stale_identical_entry() {
     dispatch_posix_expiry(&mut s, tid, 20);
     let rows: Vec<_> = s.parked.timer_publications.iter().map(|p| p.due).collect();
     assert_eq!(rows, vec![at(20)]);
+}
+
+/// A flush of a timer's pending copy drops its entry, so a later caught
+/// copy of the same signal ends a sleep with no old due time.
+#[test]
+fn a_flushed_timer_entry_gives_a_later_copy_no_due_time() {
+    let (mut s, b) = fixture();
+    let (tid, mm, site) = add(&mut s, 100, 100);
+    let _response = sleep(&mut s, tid, mm, site, 100);
+    s.committed_time = at(20);
+    s.dispatch_timed_signal(
+        at(10),
+        timed_waiters::SignalTimerId::Posix(DetPid::from_raw(100), 3),
+        timed_waiters::SignalTarget::Process(tid),
+        timed_waiters::TimerSignal::Send(Signal::SIGALRM),
+        true,
+        at(10),
+    );
+    b.signal_sets
+        .lock()
+        .unwrap()
+        .insert(100, reverie::SignalSets::new(0, 0, 0, 0, 0));
+    assert_eq!(s.parked.timer_publications.len(), 1);
+    s.discarded_signal_control(
+        tid,
+        super::discarded_at_send::DiscardedSignalControl::Flushed {
+            signal: libc::SIGALRM,
+        },
+    );
+    assert!(s.parked.timer_publications.is_empty());
+    b.recipients.lock().unwrap().push(SignalRecipient {
+        task: task(100, 100),
+    });
+    s.select_parked_alarm().unwrap();
+    assert_eq!(s.take_sleep_interruption(tid), None);
+}
+
+/// An unsettled sleep is left parked, never sent to observation.
+#[test]
+fn an_unsettled_sleep_is_left_parked() {
+    let (mut s, _) = fixture();
+    let (tid, mm, site) = add(&mut s, 100, 100);
+    let _response = sleep(&mut s, tid, mm, site, 100);
+    s.pending_run_queue_removals
+        .insert(tid, RemovalDisposition::Retire);
+    assert_eq!(
+        s.end_parked_sleep_for_signal(
+            DetPid::from_raw(100),
+            tid,
+            WokenCopy {
+                signo: libc::SIGALRM,
+                queue: CopyQueue::Process,
+            },
+        ),
+        ParkedSleepEnd::LeftParked
+    );
+}
+
+/// An unreadable settled state fails closed, and a later pass wakes the
+/// sleep once the state is readable and the copy is caught.
+#[test]
+fn an_unreadable_state_ends_no_sleep_until_a_later_pass() {
+    let (mut s, b) = fixture();
+    let (tid, mm, site) = add(&mut s, 100, 100);
+    let _response = sleep(&mut s, tid, mm, site, 1_000_000);
+    b.unreadable_signal_sets.lock().unwrap().push(100);
+    assert_eq!(
+        s.end_parked_sleep_for_signal(
+            DetPid::from_raw(100),
+            tid,
+            WokenCopy {
+                signo: libc::SIGALRM,
+                queue: CopyQueue::Process,
+            },
+        ),
+        ParkedSleepEnd::LeftParked
+    );
+    assert!(!s.blocked.woken_sleeps.contains(&tid));
+    b.unreadable_signal_sets.lock().unwrap().clear();
+    report_signal_sets(
+        &b,
+        100,
+        100,
+        reverie::SignalSets::new(0, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+    );
+    b.recipients.lock().unwrap().push(SignalRecipient {
+        task: task(100, 100),
+    });
+    s.select_parked_alarm().unwrap();
+    assert!(
+        s.blocked.woken_sleeps.contains(&tid),
+        "a later pass wakes the readable caught copy"
+    );
 }
 
 /// A scheduler for a backend that also places orphans where Detcore names
@@ -9351,15 +9541,29 @@ fn a_kvm_parent_death_signal_is_published_at_the_drain_after_its_parent_thread_l
 
 /// A child parked in a wait the selection can interrupt is woken for a
 /// parent-death signal Detcore published, through the recipients the backend
-/// reports for that signal, as a timer's SIGALRM wakes it; one that was never
-/// published wakes nothing.
+/// reports for that signal, as a timer's SIGALRM wakes it: a parked sleep
+/// ends in its own turn holding `InboundSignal(SIGUSR1)`, with no permit
+/// (`end_parked_sleep_for_signal`), and a parked polled read is observed,
+/// holding the observation's permit. One that was never published wakes
+/// nothing.
 #[test]
 fn a_published_parent_death_signal_wakes_a_parked_recipient() {
-    for published in [false, true] {
+    for (published, read) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut s, backend) = placing_fixture();
         let _ = add(&mut s, 100, 100);
         let (child, child_mm, child_site) = add_process_child(&mut s, 100, 200);
-        let response = sleep(&mut s, child, child_mm, child_site, 1_000_000);
+        let response = if read {
+            polled_read(
+                &mut s,
+                child,
+                child_mm,
+                child_site,
+                ResourceID::InternalIOPolling,
+                3,
+            )
+        } else {
+            sleep(&mut s, child, child_mm, child_site, 1_000_000)
+        };
         backend.signal_recipient_list.lock().unwrap().push((
             libc::SIGUSR1,
             SignalRecipient {
@@ -9375,13 +9579,33 @@ fn a_published_parent_death_signal_wakes_a_parked_recipient() {
         }
         s.select_parked_alarm().unwrap();
         assert!(!s.backend_failed());
-        if published {
-            let control = selected(&response);
-            assert_eq!(control.request.dettid, child);
-            assert_eq!(s.parked.permits[&child].task, task(200, 200));
-        } else {
-            assert!(response.try_read().is_none());
-            assert!(!s.parked.permits.contains_key(&child));
+        let case = format!("published {published}, polled read {read}");
+        match (published, read) {
+            (true, false) => {
+                assert!(response.try_read().is_none(), "{case}: no observation");
+                assert!(s.blocked.woken_sleeps.contains(&child), "{case}");
+                let request = s.next_turns[&child].req.try_read().unwrap().unwrap();
+                assert_eq!(
+                    request
+                        .resources
+                        .get(&ResourceID::InboundSignal(SigWrapper::from(
+                            Signal::SIGUSR1
+                        ))),
+                    Some(&Permission::W),
+                    "{case}"
+                );
+                assert!(!s.parked.permits.contains_key(&child), "{case}");
+            }
+            (true, true) => {
+                let control = selected(&response);
+                assert_eq!(control.request.dettid, child, "{case}");
+                assert_eq!(s.parked.permits[&child].task, task(200, 200), "{case}");
+            }
+            (false, _) => {
+                assert!(response.try_read().is_none(), "{case}");
+                assert!(!s.parked.permits.contains_key(&child), "{case}");
+                assert!(!s.blocked.woken_sleeps.contains(&child), "{case}");
+            }
         }
     }
 }
@@ -9486,9 +9710,10 @@ fn kvm_fixture() -> (Scheduler, Arc<Backend>) {
 /// SIGSHARE S3b, fix 2 (`Scheduler::signal_sleep`): where the backend owns
 /// signal delivery (KVM's installed control) and the scheduler models signal
 /// targets, a filed `pause` or `nanosleep` is not a sleep the drain ends: the
-/// backend's observation of the parked call ends it and takes the signal in
-/// the same pass (`select_parked_alarm`,
-/// `observe_parked_thread_woken_by_its_own_signal`). A drain wake as well
+/// selection pass ends it, at the front of its band, for the signal it chose
+/// the thread for (`select_parked_alarm`, `end_parked_sleep_for_signal`),
+/// and the thread takes the signal at the call's return boundary. A drain
+/// wake as well
 /// took the thread out of the park first, and a process signal published in
 /// that pass then went to another thread. Without an installed control, the
 /// drain still ends both sleeps.
@@ -9524,6 +9749,917 @@ fn a_parked_sleep_is_left_to_the_parked_observation_where_the_backend_owns_deliv
                 "{fyi}, control installed: {installed}"
             );
         }
+    }
+}
+
+/// Where the backend owns delivery, the parked `pause` that a published
+/// SIGALRM's receiver choice picks is not observed inside its parked call. Its
+/// pause ends in its own turn, as ptrace's scheduler ends a parked sleep for
+/// its signal (`signal_guest`): it is requeued at the front of its band
+/// holding `InboundSignal(SIGALRM)` with write permission, granted at once,
+/// out of the timed waiters, as the process's alarm taker, ahead of a runnable
+/// sibling of the same band. Its parked-wait capability is retired with the
+/// wake, so a second selection pass still finds it queued, not parked. The
+/// committed time does not move. With and without modelled signal targets.
+#[test]
+fn a_controlled_alarm_ends_a_parked_pause_in_its_own_front_turn() {
+    for models in [false, true] {
+        let (mut s, b) = if models { kvm_fixture() } else { fixture() };
+        let (w, mm, site) = add(&mut s, 100, 100);
+        let (sibling, _, _) = add(&mut s, 100, 101);
+        for raw in [100, 101] {
+            report_signal_sets(
+                &b,
+                100,
+                raw,
+                reverie::SignalSets::new(0, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+            );
+            b.recipients.lock().unwrap().push(SignalRecipient {
+                task: task(100, raw),
+            });
+        }
+        let response = parked_pause(&mut s, w, mm, site);
+        file_ordinary(&mut s, sibling);
+        s.runqueue_push_back(sibling);
+        s.committed_time = at(10);
+        s.select_parked_alarm().unwrap();
+        assert!(
+            response.try_read().is_none(),
+            "no observation of the parked call, models {models}"
+        );
+        assert_eq!(s.first_alarm_taker(), Some(w), "models {models}");
+        assert_eq!(
+            s.run_queue.tids().copied().collect::<Vec<_>>(),
+            [w, sibling],
+            "models {models}"
+        );
+        let request = s.next_turns[&w].req.try_read().unwrap().unwrap();
+        assert_eq!(
+            request
+                .resources
+                .get(&ResourceID::InboundSignal(SigWrapper::from(
+                    Signal::SIGALRM
+                ))),
+            Some(&Permission::W),
+            "models {models}"
+        );
+        assert!(s.blocked.woken_sleeps.contains(&w), "models {models}");
+        assert!(s.blocked.timed_waiters.thread_deadline(w).is_none());
+        assert_eq!(s.committed_time, at(10));
+        s.select_parked_alarm().unwrap();
+        assert!(
+            response.try_read().is_none(),
+            "still queued, models {models}"
+        );
+        assert_eq!(s.first_alarm_taker(), Some(w), "models {models}");
+    }
+}
+
+/// SIGSHARE S3b, fix 2 kept as a property (`a_parked_sleep_is_left_to_the_
+/// parked_observation_where_the_backend_owns_delivery`): with modelled signal
+/// targets and the control installed, a process SIGALRM published in the
+/// pass goes to the pause it wakes, never to a runnable sibling. Step 3
+/// resumes the woken pause first, and the sibling holds no delivery permit.
+#[test]
+fn a_controlled_alarm_woken_pause_keeps_the_copy_ahead_of_a_runnable_sibling() {
+    let (mut s, b) = kvm_fixture();
+    assert!(s.models_signal_targets);
+    let (w, mm, site) = add(&mut s, 100, 100);
+    let (sibling, _, _) = add(&mut s, 100, 101);
+    for raw in [100, 101] {
+        report_signal_sets(
+            &b,
+            100,
+            raw,
+            reverie::SignalSets::new(0, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+        );
+        b.recipients.lock().unwrap().push(SignalRecipient {
+            task: task(100, raw),
+        });
+    }
+    let _response = parked_pause(&mut s, w, mm, site);
+    file_ordinary(&mut s, sibling);
+    s.runqueue_push_back(sibling);
+    s.committed_time = at(10);
+    s.select_parked_alarm().unwrap();
+    assert_eq!(s.first_alarm_taker(), Some(w));
+    let (first, _, _) = s.step3_peek().expect("a runnable thread");
+    assert_eq!(first, w, "the woken pause resumes first");
+    assert!(
+        !b.permits
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|permit| permit.task.tid.as_raw() == 101),
+        "the sibling holds no delivery permit"
+    );
+}
+
+/// A parked wait the observation serves never files a timed membership once
+/// the sleeps leave the observation: a polled read held in the timed waiters
+/// and out of the run queue is refused by name before any permit, request or
+/// queue change.
+#[test]
+fn an_observation_refuses_a_timed_membership_by_name() {
+    let (mut s, b) = fixture();
+    let (tid, mm, site) = add(&mut s, 100, 100);
+    let response = polled_read(&mut s, tid, mm, site, ResourceID::InternalIOPolling, 1);
+    assert!(s.run_queue.remove_tid(tid));
+    s.blocked.timed_waiters.insert(at(50), tid);
+    let request = s.next_turns[&tid].req.clone();
+    b.recipients.lock().unwrap().push(SignalRecipient {
+        task: task(100, 100),
+    });
+    assert_eq!(
+        s.select_parked_alarm(),
+        Err(SelectionFailure {
+            pid: DetPid::from_raw(100),
+            tid: Some(tid),
+            failure: ProtocolFailure::Unsupported,
+        })
+    );
+    assert_eq!(s.next_turns[&tid].req, request);
+    assert!(response.try_read().is_none());
+    assert!(b.permits.lock().unwrap().is_empty());
+    assert_eq!(s.blocked.timed_waiters.thread_deadline(tid), Some(at(50)));
+}
+
+/// Linux's `complete_signal` chooses one thread per generated copy and wakes
+/// only it, and until that thread dequeues the copy, another send of the same
+/// standard signal stops at `legacy_queue` before `complete_signal`
+/// (kernel/signal.c:963-1033, 1035-1038 and 1061 at v7.1.3). So a published
+/// parent-death signal whose first recipient's sleep one pass ended
+/// (`end_parked_sleep_for_signal`) wakes no second recipient's sleep at a
+/// later pass while the first still waits to take it
+/// (`woken_signal_taker`).
+#[test]
+fn a_published_parent_death_signal_wakes_one_parked_recipient_per_copy() {
+    let (mut s, backend) = placing_fixture();
+    let _ = add(&mut s, 100, 100);
+    let (child, child_mm, child_site) = add_process_child(&mut s, 100, 200);
+    let (sibling, _, sibling_site) = add(&mut s, 200, 201);
+    let child_response = sleep(&mut s, child, child_mm, child_site, 1_000_000);
+    let sibling_response = sleep(&mut s, sibling, child_mm, sibling_site, 1_000_000);
+    for raw in [200, 201] {
+        backend.signal_recipient_list.lock().unwrap().push((
+            libc::SIGUSR1,
+            SignalRecipient {
+                task: task(200, raw),
+            },
+        ));
+    }
+    s.publish_parent_death_signal(super::PendingParentDeathSignal {
+        child: DetPid::from_raw(200),
+        signal: nix::sys::signal::Signal::SIGUSR1,
+        sender: DetPid::from_raw(100),
+    });
+    s.select_parked_alarm().unwrap();
+    assert!(s.blocked.woken_sleeps.contains(&child));
+    assert!(!s.blocked.woken_sleeps.contains(&sibling));
+    // A later pass, with the copy still pending for both recipients.
+    s.select_parked_alarm().unwrap();
+    assert!(
+        !s.blocked.woken_sleeps.contains(&sibling),
+        "no second thread is woken for the same copy"
+    );
+    assert_eq!(
+        s.blocked.timed_waiters.thread_deadline(sibling),
+        Some(at(1_000_000))
+    );
+    assert!(child_response.try_read().is_none());
+    assert!(sibling_response.try_read().is_none());
+    assert!(s.parked.permits.is_empty());
+    assert!(!s.backend_failed());
+}
+
+/// A parked sleep is never sent to the observation (`ParkedSleepEnd`): one
+/// whose wake its thread's gate holds back (`force_unblock_thread_at`) stays
+/// parked, its signal pending, and the selection fails nothing. Constructed
+/// directly, with a happens-before hold on a thread parked in `pause`, which
+/// no production path is known to reach. Without the rule, the pause went on
+/// to the observation, which refuses its timed membership by name and so
+/// ended the run.
+#[test]
+fn a_parked_sleep_whose_wake_a_gate_holds_back_is_left_parked_not_observed() {
+    let (mut s, b) = fixture();
+    let (tid, mm, site) = add(&mut s, 100, 100);
+    let response = parked_pause(&mut s, tid, mm, site);
+    let mut hb = hb_hold_reader_spec();
+    hb.parked.insert(tid);
+    s.happens_before = Some(hb);
+    b.recipients.lock().unwrap().push(SignalRecipient {
+        task: task(100, 100),
+    });
+    s.committed_time = at(10);
+    assert_eq!(s.select_parked_alarm(), Ok(()));
+    assert!(response.try_read().is_none(), "no observation");
+    assert!(!s.blocked.woken_sleeps.contains(&tid));
+    assert_eq!(
+        s.blocked.timed_waiters.thread_deadline(tid),
+        Some(LogicalTime::INDEFINITE)
+    );
+    assert!(b.permits.lock().unwrap().is_empty());
+    assert!(!s.backend_failed());
+}
+
+/// What one turn of the sleep witnesses leaves, with times relative to the
+/// run's start: the thread granted (none for a turn that grants nothing),
+/// the committed time, the `ITIMER_REAL` deadlines queued, and the granted
+/// thread's slice cap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SleepTurn {
+    granted: Option<DetTid>,
+    committed: LogicalTime,
+    alarm: Vec<LogicalTime>,
+    slice_cap: Option<Duration>,
+}
+
+impl SleepTurn {
+    fn record(s: &Scheduler, start: LogicalTime, granted: Option<DetTid>) -> Self {
+        let since = |t: LogicalTime| LogicalTime::from_nanos(t.as_nanos() - start.as_nanos());
+        SleepTurn {
+            granted,
+            committed: since(s.committed_time),
+            alarm: s
+                .blocked
+                .timed_waiters
+                .iter()
+                .filter(|(_, event)| {
+                    matches!(
+                        event,
+                        timed_waiters::TimedEvent::SignalEvt(
+                            timed_waiters::SignalTimerId::Alarm(_),
+                            ..
+                        )
+                    )
+                })
+                .map(|(deadline, _)| since(deadline))
+                .collect(),
+            slice_cap: granted.and_then(|tid| s.deadline_hints.get(&tid).copied()),
+        }
+    }
+}
+
+/// Collects a test's log lines.
+#[derive(Clone, Default)]
+struct LogLines(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogLines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogLines {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+
+/// Runs `body` with this thread's log lines up to DEBUG collected, and
+/// returns its result, the number of INFO "Alarm fired" lines for SIGALRM,
+/// and the lines that name thread or process 100, for a failure's record.
+/// The subscriber collects DEBUG lines too, so the count reads each line's
+/// level: only an INFO line ending with the message counts. A zero count
+/// depends on that line format; it stays meaningful only while the tests
+/// that expect positive counts through this same helper (R1, R1b, R2 and the
+/// held-wake witness) run in the same binary, so that a changed format fails
+/// them rather than passing every zero.
+fn counting_alarm_lines<T>(body: impl FnOnce() -> T) -> (T, usize, Vec<String>) {
+    let lines = LogLines::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(lines.clone())
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, body);
+    let log = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    let fired = log
+        .lines()
+        .filter(|line| {
+            line.trim_start().starts_with("INFO ")
+                && line.ends_with("Alarm fired, delivering signal SIGALRM to guest.")
+        })
+        .count();
+    let named = log
+        .lines()
+        .filter(|line| line.contains("dtid 100]") || line.contains("dpid 100]"))
+        .map(str::to_owned)
+        .collect();
+    (result, fired, named)
+}
+
+/// A scheduler on ptrace's own signal path, with no backend control: it
+/// models signal targets and coalesces a periodic `ITIMER_REAL` as the traced
+/// backend does (`coalesces_alarms`). Each send runs as a traced run's does,
+/// with only its host syscall skipped (`test_sends_skip_physical_send`): the
+/// discard classification, the committed-send record and the wake of the
+/// target (scheduler.rs `send_guest_signal`, its wake after a landed send).
+/// `test_guest_sends_land` would return before that wake. Signal state comes
+/// from `test_kernel_signal_states`.
+fn traced_scheduler() -> Scheduler {
+    let mut s = Scheduler::new(
+        &Config {
+            sequentialize_threads: true,
+            ..Config::default()
+        }
+        .with_backend(|backend| {
+            detcore_model::config::set_kernel_signal_facts(backend, true);
+            backend.delivers_preemption_timer_events = false;
+            backend.runs_guest_code_between_injections = false;
+        }),
+    );
+    s.test_sends_skip_physical_send = true;
+    // The seam sits ahead of send_guest_signal's refusal for a backend that
+    // needs thread-directed sends, which this configuration never takes.
+    assert!(!s.backend.requires_thread_directed_process_signals);
+    assert!(s.coalesces_alarms());
+    s
+}
+
+/// Files `tid`'s `pause` (a sleep with no deadline), as the Tool files it on
+/// both backends; with the control installed, at a controlled site
+/// (`file_parked_wait`).
+fn file_pause_on(s: &mut Scheduler, tid: DetTid, mm: MmId, site: reverie::CallbackSignalSite) {
+    if s.signal_control_installed() {
+        file_parked_wait(s, tid, mm, site, ParkedWaitPolicy::PauseNoHandlerRestart);
+    } else {
+        let mut r = Resources::new(tid);
+        r.insert(
+            ResourceID::SleepUntil(LogicalTime::INDEFINITE),
+            Permission::W,
+        );
+        r.fyi(crate::resources::PAUSE_FYI);
+        s.next_turns[&tid].req.put(Ok(r));
+    }
+}
+
+/// One run of a sleep witness on one path: every turn, in order; W's grants;
+/// the answers of the grants that ended W's sleeps; the expiries the path
+/// sent; the controlled loop's waits; and the interruption noted for W.
+#[derive(Debug, Default)]
+struct SleepRun {
+    turns: Vec<SleepTurn>,
+    grants: Vec<SleepTurn>,
+    answers: Vec<Option<SchedResponse>>,
+    expiries: usize,
+    waits: u64,
+    noted: Option<LogicalTime>,
+}
+
+/// Runs turns, at most `budget`, until one grants `w`, recording every turn
+/// in `run.turns` and W's grant in `run.grants`, and feeding each turn's
+/// result to the next. This helper does not pin how many turns a grant takes;
+/// the tests do, per path, through `assert_turns_ordered`, which pins each
+/// path's sequence of granted turns. Returns the grant, if one came.
+fn turns_until_granted(
+    scheduler: &Arc<Mutex<Scheduler>>,
+    global: &Arc<Mutex<GlobalTime>>,
+    start: LogicalTime,
+    w: DetTid,
+    mut last: Result<Resources, SkipTurn>,
+    budget: usize,
+    run: &mut SleepRun,
+) -> Option<Resources> {
+    use futures::FutureExt;
+
+    for _ in 0..budget {
+        let result = do_a_turn_blocking(scheduler.clone(), global.clone(), &last)
+            .now_or_never()
+            .expect("nothing to wait for");
+        let granted = result.as_ref().ok().map(|r| r.tid);
+        {
+            let s = scheduler.lock().unwrap();
+            assert!(!s.backend_failed(), "turns {:?}", run.turns);
+            run.turns.push(SleepTurn::record(&s, start, granted));
+        }
+        match result {
+            Ok(r) if r.tid == w => {
+                run.grants.push(run.turns.last().unwrap().clone());
+                return Some(r);
+            }
+            Ok(r) => last = Ok(r),
+            Err(SkipTurn) => last = Err(SkipTurn),
+        }
+    }
+    None
+}
+
+/// The expiries `backend` (KVM's) or the traced scheduler sent.
+fn expiries_sent(s: &Scheduler, backend: &Option<Arc<Backend>>) -> usize {
+    match backend {
+        Some(b) => b.publications.lock().unwrap().len(),
+        None => usize::try_from(s.host_signal_attempts).unwrap(),
+    }
+}
+
+/// On one path: the run's turns grant exactly `granted`, in order (so the
+/// turn count and where each grant falls are both that loop's own pin), and
+/// every turn's committed time is non-decreasing and never past the next
+/// grant's. Each path's sequence is derived from its own loop's rules and is
+/// never compared with the other path's.
+fn assert_turns_ordered(path: &str, run: &SleepRun, granted: &[Option<DetTid>]) {
+    let seen: Vec<Option<DetTid>> = run.turns.iter().map(|t| t.granted).collect();
+    assert_eq!(seen, granted, "{path}: turns {:?}", run.turns);
+    for (i, turn) in run.turns.iter().enumerate() {
+        if i > 0 {
+            assert!(
+                run.turns[i - 1].committed <= turn.committed,
+                "{path}: committed time decreased at turn {i}: {:?}",
+                run.turns
+            );
+        }
+        if let Some(next_grant) = run.turns[i..].iter().find(|t| t.granted.is_some()) {
+            assert!(
+                turn.committed <= next_grant.committed,
+                "{path}: turn {i} is past the next grant: {:?}",
+                run.turns
+            );
+        }
+    }
+}
+
+/// The kernel's dequeue of `signo` from `process`'s shared queue
+/// (`dequeue_signal`, kernel/signal.c:631-633 at v7.1.3), in the injected
+/// signal states (`test_queue_skipped_send` filled them): the bit leaves the
+/// shared queue of every one of the process's threads, and each `pending` is
+/// recomputed as the union `SigPnd | ShdPnd` it stands for.
+fn dequeue_shared_in_injected_states(s: &mut Scheduler, process: DetPid, signo: libc::c_int) {
+    let bit = kernel_signal_bit(signo);
+    let threads: Vec<DetTid> = s
+        .test_kernel_signal_states
+        .keys()
+        .copied()
+        .filter(|thread| s.sigchld_process(*thread) == process)
+        .collect();
+    for thread in threads {
+        let state = s.test_kernel_signal_states.get_mut(&thread).unwrap();
+        state.shared_pending &= !bit;
+        state.pending = state.thread_pending | state.shared_pending;
+    }
+}
+
+/// The R1 and R1b shapes on one path. W, alone in process 100, is parked in
+/// `pause` and arms a 100 us `ITIMER_REAL` with a 2 ms interval.
+/// - Grant 1: W's previous turn is charged to 500 us, the expiry ends its
+///   pause, and W is granted. Its return boundary takes the copy into its
+///   handler: on KVM under an ordinary permit, as the backend does; on
+///   ptrace the kernel does it (`dequeue_shared_in_injected_states`).
+/// - R1 (`ordinary_turn_between`): W runs on. Grant 2: the turn that
+///   delivered the signal to W is not charged, since W had the turn before it
+///   (`bump_global_time`'s own-signal-delivery rule). The first quiesced
+///   boundary after the copy's dequeue restarts the timer (O3) on its grid,
+///   at 2.1 ms, and W is granted with the slice cap that restart gives. W
+///   then pauses. Grant 3: once the restart is queued, the next expiry ends
+///   that pause and W is granted at 2.1 ms; without a restart nothing would
+///   wake the pause, so the run stops and the caller's comparison fails.
+/// - R1b: the handler returns straight into `pause` (`while (1) pause();`).
+///   The reconcile then runs at the boundary where the pause is chosen and
+///   nothing is granted, and only the restart can wake that pause. Grant 2:
+///   the next expiry ends it, and W is granted at 2.1 ms.
+///
+/// Each phase runs at most 6 turns.
+fn paused_alarm_run(controlled: bool, ordinary_turn_between: bool) -> SleepRun {
+    let (mut s, backend) = if controlled {
+        let (s, b) = fixture();
+        (s, Some(b))
+    } else {
+        (traced_scheduler(), None)
+    };
+    let global = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+    let start = global.lock().unwrap().as_nanos();
+    let (w, mm, site) = add(&mut s, 100, 100);
+    if !controlled {
+        s.test_kernel_signal_states.insert(
+            w,
+            crate::syscalls::KernelSignalState {
+                caught: SIGALRM_BIT,
+                ..Default::default()
+            },
+        );
+    }
+    if let Some(b) = &backend {
+        b.recipients_on_alarm.lock().unwrap().push(SignalRecipient {
+            task: task(100, 100),
+        });
+    }
+    file_pause_on(&mut s, w, mm, site);
+    s.blocked.timed_waiters.insert(LogicalTime::INDEFINITE, w);
+    s.replace_real_timer(w, w, start, at(100_000), at(2_000_000), Signal::SIGALRM)
+        .unwrap();
+    let first = s.next_turns[&w].resp.clone();
+    let scheduler = Arc::new(Mutex::new(s));
+    let mut run = SleepRun::default();
+    let finish = |mut run: SleepRun| {
+        let s = scheduler.lock().unwrap();
+        run.expiries = expiries_sent(&s, &backend);
+        run.waits = s.controlled_turn_waits;
+        run
+    };
+    // Grant 1: W's previous turn is charged, and its expiry ends its pause.
+    let Some(granted) = turns_until_granted(
+        &scheduler,
+        &global,
+        start,
+        w,
+        Ok(Resources::new(w)),
+        6,
+        &mut run,
+    ) else {
+        return finish(run);
+    };
+    run.answers.push(first.try_read());
+    {
+        let mut s = scheduler.lock().unwrap();
+        if let Some(b) = &backend {
+            // W's return boundary: an ordinary permit inside its grant, the
+            // copy dequeued, the handler entered.
+            let permit = s
+                .authorize_signal_boundary(task(100, 100))
+                .unwrap()
+                .expect("W holds its grant");
+            assert_eq!(permit.site, None, "an ordinary permit");
+            assert_eq!(
+                s.apply_signal_dequeue(
+                    w,
+                    w,
+                    alarm_dequeue(1, reverie::SignalConsumer::ReturnToUser)
+                ),
+                Ok(super::real_timer::DequeueAck::Applied { sequence: 1 })
+            );
+            s.consume_signal_boundary(SignalBoundaryReceipt {
+                permit,
+                outcome: SignalBoundaryOutcome::Caught,
+            })
+            .unwrap();
+            b.release_delivery(permit).unwrap();
+            b.recipients.lock().unwrap().clear();
+            b.recipients_on_alarm.lock().unwrap().push(SignalRecipient {
+                task: task(100, 100),
+            });
+        }
+        if backend.is_none() {
+            // On ptrace the kernel takes the copy at W's return to user mode.
+            dequeue_shared_in_injected_states(&mut s, DetPid::from_raw(100), libc::SIGALRM);
+        }
+        if ordinary_turn_between {
+            // R1: the handler returns, and W runs on.
+            s.next_turns[&w].req.put(Ok(Resources::new(w)));
+        } else {
+            // R1b: the handler returns straight into `pause`.
+            file_pause_on(&mut s, w, mm, site);
+        }
+    }
+    let pause_answer = |s: &Arc<Mutex<Scheduler>>| s.lock().unwrap().next_turns[&w].resp.clone();
+    let (granted, second) = if ordinary_turn_between {
+        // Grant 2: the delivery turn is not charged, and O3 restarts the timer.
+        let Some(granted) =
+            turns_until_granted(&scheduler, &global, start, w, Ok(granted), 6, &mut run)
+        else {
+            return finish(run);
+        };
+        if run.grants[1].alarm.is_empty() {
+            return finish(run);
+        }
+        // W pauses again.
+        file_pause_on(&mut scheduler.lock().unwrap(), w, mm, site);
+        (granted, pause_answer(&scheduler))
+    } else {
+        (granted, pause_answer(&scheduler))
+    };
+    // The next expiry ends that pause.
+    if turns_until_granted(&scheduler, &global, start, w, Ok(granted), 6, &mut run).is_some() {
+        run.answers.push(second.try_read());
+    }
+    finish(run)
+}
+
+/// R1 of plan v3d: a parked `pause` that an `ITIMER_REAL` expiry wakes,
+/// through the real controlled turn loop, takes the path ptrace's scheduler
+/// takes, at every grant:
+/// - no observation and no gate wait;
+/// - the woken pause is granted, with the signal as its answer;
+/// - the timer restarts at the first point of its grid after its own
+///   reconcile's committed time, and the slice cap is that restart minus the
+///   committed time: the turn after the signal's delivery to W is not charged
+///   (`bump_global_time`'s own-signal-delivery rule), so the reconcile runs at
+///   0.5 ms, the restart is 2.1 ms and the cap 1.6 ms;
+/// - the timer does not restart while its copy is still pending: it waits for
+///   the copy's dequeue, as Linux re-arms at `dequeue_signal`
+///   (kernel/signal.c:635-636 at v7.1.3);
+/// - one "Alarm fired" line per expiry.
+///
+/// The same shape runs on ptrace's own path (`traced_scheduler`), and both
+/// are pinned to the same values, derived from those rules. Each path's own
+/// turns are pinned too, never compared across the paths: every committed
+/// time is non-decreasing and never past the next grant, nothing but W is
+/// granted, and each loop takes 5 turns. Those are grant 1; grant 2; the turn
+/// that chooses W's pause and grants nothing (a pause has no deadline, so
+/// neither loop registers it before step 3 chooses it,
+/// `step2_register_queued_sleeps`); the turn whose empty-queue step jumps to
+/// the restart and pops it, which grants nothing on either loop; and grant 3.
+/// Only an alarm the receiver choice gives the sleep is asserted: no backend
+/// wakes a sleep for a blocked, ignored or undeliverable signal.
+#[test]
+fn a_parked_pause_takes_ptraces_turns_through_the_controlled_loop() {
+    let w = Some(DetTid::from_raw(100));
+    let expected = vec![
+        SleepTurn {
+            granted: w,
+            committed: at(500_000),
+            alarm: vec![],
+            slice_cap: None,
+        },
+        // Grant 2's turn only delivered the signal to W, which had the turn
+        // before it, so it is not charged (`bump_global_time`, its
+        // own-signal-delivery rule): committed time stays at 0.5 ms, the
+        // restart is the grid's first point after that, and the cap is the
+        // restart minus it.
+        SleepTurn {
+            granted: w,
+            committed: at(500_000),
+            alarm: vec![at(2_100_000)],
+            slice_cap: Some(Duration::from_nanos(1_600_000)),
+        },
+        SleepTurn {
+            granted: w,
+            committed: at(2_100_000),
+            alarm: vec![],
+            slice_cap: None,
+        },
+    ];
+    // Both paths run before any assertion, so one run records both.
+    let runs: Vec<_> = [true, false]
+        .into_iter()
+        .map(|controlled| {
+            let path = if controlled { "KVM" } else { "ptrace" };
+            let (run, fired, named) = counting_alarm_lines(|| paused_alarm_run(controlled, true));
+            println!("{path}: turns {:?}", run.turns);
+            println!("{path}: grants {:?}", run.grants);
+            for line in &named {
+                println!("{path}: log {line}");
+            }
+            (path, run, fired)
+        })
+        .collect();
+    // Each path's whole turn vector, every value of every turn, as commit 10's
+    // R1 pinned its no-grant turn. The turn that chooses W's pause grants
+    // nothing and is charged for W's grant-2 turn (0.5 ms to 1.0 ms), with the
+    // restart queued at 2.1 ms; the next turn's empty-queue step jumps to the
+    // restart and pops it, committing no time of its own; grant 3 follows.
+    let turns = vec![
+        expected[0].clone(),
+        expected[1].clone(),
+        SleepTurn {
+            granted: None,
+            committed: at(1_000_000),
+            alarm: vec![at(2_100_000)],
+            slice_cap: None,
+        },
+        SleepTurn {
+            granted: None,
+            committed: at(1_000_000),
+            alarm: vec![],
+            slice_cap: None,
+        },
+        expected[2].clone(),
+    ];
+    for (path, run, fired) in runs {
+        assert_eq!(run.grants, expected, "{path}: turns {:?}", run.turns);
+        // Grant 1; grant 2; the pause chosen, no grant; the jump, no grant;
+        // grant 3.
+        assert_turns_ordered(path, &run, &[w, w, None, None, w]);
+        assert_eq!(run.turns, turns, "{path}: every turn's values");
+        assert_eq!(run.answers.len(), 2, "{path}: turns {:?}", run.turns);
+        for answer in &run.answers {
+            assert!(
+                matches!(
+                    answer,
+                    Some(SchedResponse::Signaled(Some(signals)))
+                        if signals.as_slice() == [SigWrapper::from(Signal::SIGALRM)]
+                ),
+                "{path}: {answer:?}"
+            );
+        }
+        assert_eq!(run.expiries, 2, "{path}");
+        assert_eq!(fired, 2, "{path}: one line per expiry");
+        assert_eq!(run.waits, 0, "{path}: no gate wait");
+    }
+}
+
+/// R1b: R1's pause whose handler returns straight into `pause` (`while (1)
+/// pause();`), through the controlled turn loop and on ptrace's own path,
+/// pinned to the same grants: (W, 0.5 ms) and (W, 2.1 ms), neither with a
+/// restart queued or a slice cap. Grant 2 at 2.1 ms shows that the restart
+/// landed on the grid, since only the restart can wake that pause. Each
+/// path's own turns: non-decreasing, never past the next grant, only W
+/// granted, and 4 turns on each loop. Those are grant 1; the delivery turn,
+/// not charged by the own-signal-delivery rule, whose reconcile restarts the
+/// timer at 2.1 ms and whose step 3 chooses the pause and grants nothing; the
+/// empty-queue jump's turn, which grants nothing; and grant 2.
+#[test]
+fn a_handler_that_returns_into_pause_takes_ptraces_grants_through_the_controlled_loop() {
+    let w = Some(DetTid::from_raw(100));
+    let expected = vec![
+        SleepTurn {
+            granted: w,
+            committed: at(500_000),
+            alarm: vec![],
+            slice_cap: None,
+        },
+        SleepTurn {
+            granted: w,
+            committed: at(2_100_000),
+            alarm: vec![],
+            slice_cap: None,
+        },
+    ];
+    // Both paths run before any assertion, so one run records both.
+    let runs: Vec<_> = [true, false]
+        .into_iter()
+        .map(|controlled| {
+            let path = if controlled { "KVM" } else { "ptrace" };
+            let (run, fired, named) = counting_alarm_lines(|| paused_alarm_run(controlled, false));
+            println!("{path}: turns {:?}", run.turns);
+            println!("{path}: grants {:?}", run.grants);
+            for line in &named {
+                println!("{path}: log {line}");
+            }
+            (path, run, fired)
+        })
+        .collect();
+    // Each path's whole turn vector, every value of every turn. The delivery
+    // turn is not charged (W had the turn before it), its reconcile queues the
+    // restart at 2.1 ms, and its step 3 chooses the pause and grants nothing;
+    // the next turn's empty-queue step jumps to the restart and pops it,
+    // committing no time of its own; grant 2 follows.
+    let turns = vec![
+        expected[0].clone(),
+        SleepTurn {
+            granted: None,
+            committed: at(500_000),
+            alarm: vec![at(2_100_000)],
+            slice_cap: None,
+        },
+        SleepTurn {
+            granted: None,
+            committed: at(500_000),
+            alarm: vec![],
+            slice_cap: None,
+        },
+        expected[1].clone(),
+    ];
+    for (path, run, fired) in runs {
+        assert_eq!(run.grants, expected, "{path}: turns {:?}", run.turns);
+        // Grant 1; the delivery turn that chooses the pause, no grant; the
+        // jump, no grant; grant 2.
+        assert_turns_ordered(path, &run, &[w, None, None, w]);
+        assert_eq!(run.turns, turns, "{path}: every turn's values");
+        assert_eq!(run.answers.len(), 2, "{path}: turns {:?}", run.turns);
+        for answer in &run.answers {
+            assert!(
+                matches!(
+                    answer,
+                    Some(SchedResponse::Signaled(Some(signals)))
+                        if signals.as_slice() == [SigWrapper::from(Signal::SIGALRM)]
+                ),
+                "{path}: {answer:?}"
+            );
+        }
+        assert_eq!(run.expiries, 2, "{path}");
+        assert_eq!(fired, 2, "{path}: one line per expiry");
+        assert_eq!(run.waits, 0, "{path}: no gate wait");
+    }
+}
+
+/// The R2 shape on one path: W, alone in process 100, parked in a
+/// `nanosleep` until start + 100, and a one-shot `ITIMER_REAL` due at
+/// start + 1. Turns run, at most 6, until W's grant.
+fn nanosleep_alarm_run(controlled: bool) -> SleepRun {
+    let (mut s, backend) = if controlled {
+        let (s, b) = fixture();
+        (s, Some(b))
+    } else {
+        (traced_scheduler(), None)
+    };
+    let global = Arc::new(Mutex::new(GlobalTime::new(&Config::default())));
+    let start = global.lock().unwrap().as_nanos();
+    let (w, mm, site) = add(&mut s, 100, 100);
+    let deadline = start + at(100);
+    if let Some(b) = &backend {
+        b.recipients_on_alarm.lock().unwrap().push(SignalRecipient {
+            task: task(100, 100),
+        });
+        s.install_resource_origin(
+            w,
+            ResourceOrigin {
+                rpc: RpcOrigin::DirectRequestResources,
+                mm,
+                control: ControlCapability::ParkedWait {
+                    policy: ParkedWaitPolicy::NanosleepNoHandlerRestart {
+                        absolute_deadline: deadline,
+                    },
+                    site,
+                },
+            },
+        )
+        .unwrap();
+    } else {
+        s.test_kernel_signal_states.insert(
+            w,
+            crate::syscalls::KernelSignalState {
+                caught: SIGALRM_BIT,
+                ..Default::default()
+            },
+        );
+    }
+    let mut r = Resources::new(w);
+    r.insert(ResourceID::SleepUntil(deadline), Permission::RW);
+    r.fyi(crate::resources::NANOSLEEP_FYI);
+    s.next_turns[&w].req.put(Ok(r));
+    s.blocked.timed_waiters.insert(deadline, w);
+    let response = s.next_turns[&w].resp.clone();
+    s.replace_real_timer(w, w, start, at(1), at(0), Signal::SIGALRM)
+        .unwrap();
+    global
+        .lock()
+        .unwrap()
+        .add_extra_time(std::time::Duration::from_nanos(1));
+    let scheduler = Arc::new(Mutex::new(s));
+    let mut run = SleepRun::default();
+    if turns_until_granted(&scheduler, &global, start, w, Err(SkipTurn), 6, &mut run).is_some() {
+        run.answers.push(response.try_read());
+    }
+    let mut s = scheduler.lock().unwrap();
+    run.noted = s
+        .take_sleep_interruption(w)
+        .map(|t| LogicalTime::from_nanos(t.as_nanos() - start.as_nanos()));
+    run.expiries = expiries_sent(&s, &backend);
+    run.waits = s.controlled_turn_waits;
+    run
+}
+
+/// R2 of plan v3d: a parked `nanosleep` that an expiry due before its
+/// deadline wakes is granted first, in the turn that pops the expiry, at the
+/// expiry's committed time, with no empty-queue wake and no gate wait. The
+/// expiry's due time is noted as its interruption, which its remaining time is
+/// read from, and the signal is its answer. The same shape runs on ptrace's
+/// own path (`traced_scheduler`), pinned to the same values: its timed signal
+/// is sent at its due time (`signal_sent_at`), as the KVM path reads it from
+/// the timer's publication (`end_parked_sleep_for_signal`). Each path's own
+/// turn count is pinned at 1, never compared across the paths.
+#[test]
+fn a_parked_nanosleep_takes_ptraces_turn_through_the_controlled_loop() {
+    // Both paths run before any assertion, so one run records both.
+    let runs: Vec<_> = [true, false]
+        .into_iter()
+        .map(|controlled| {
+            let path = if controlled { "KVM" } else { "ptrace" };
+            let (run, fired, named) = counting_alarm_lines(|| nanosleep_alarm_run(controlled));
+            println!("{path}: turns {:?}", run.turns);
+            println!(
+                "{path}: grants {:?}, answers {:?}, noted {:?}, expiries {}, fired {fired}",
+                run.grants, run.answers, run.noted, run.expiries
+            );
+            for line in &named {
+                println!("{path}: log {line}");
+            }
+            (path, run, fired)
+        })
+        .collect();
+    for (path, run, fired) in runs {
+        assert_eq!(
+            run.grants,
+            [SleepTurn {
+                granted: Some(DetTid::from_raw(100)),
+                committed: at(1),
+                alarm: vec![],
+                slice_cap: None,
+            }],
+            "{path}: turns {:?}",
+            run.turns
+        );
+        assert!(
+            matches!(
+                run.answers.as_slice(),
+                [Some(SchedResponse::Signaled(Some(signals)))]
+                    if signals.as_slice() == [SigWrapper::from(Signal::SIGALRM)]
+            ),
+            "{path}: {:?}",
+            run.answers
+        );
+        // The turn that pops the expiry grants W.
+        assert_turns_ordered(path, &run, &[Some(DetTid::from_raw(100))]);
+        assert_eq!(run.noted, Some(at(1)), "{path}");
+        assert_eq!(run.expiries, 1, "{path}");
+        assert_eq!(fired, 1, "{path}");
+        assert_eq!(run.waits, 0, "{path}: no gate wait");
     }
 }
 
@@ -10434,7 +11570,7 @@ enum AlarmThread {
 type ParkedResponses = Vec<(DetTid, Ivar<SchedResponse>)>;
 
 /// One case of the receiver choice: its name, the threads, `curr_target`, the
-/// thread step 3 resumes first, and the thread observed.
+/// thread step 3 resumes first, and the parked thread whose pause ended.
 type ReceiverCase = (
     &'static str,
     &'static [AlarmThread],
@@ -10582,19 +11718,31 @@ fn choose_alarm_receiver(
 }
 
 /// The thread step 3 resumes first for the pending SIGALRM, and the parked
-/// thread observed for it.
+/// thread whose pause the pass ended (`woken_sleeps`). Every parked thread
+/// is read: a pass that ends more than one fails here, so a case's expected
+/// woken thread, or none, is compared with the exact set. No parked call is
+/// observed: a pause's capability is retired with its wake, and its response
+/// stays empty.
 fn alarm_action(
     s: &Scheduler,
     parked: &[(DetTid, Ivar<SchedResponse>)],
 ) -> (Option<DetTid>, Option<DetTid>) {
-    let observed = parked
+    assert!(
+        parked
+            .iter()
+            .all(|(_, response)| response.try_read().is_none()),
+        "no parked call is observed"
+    );
+    let woken = parked
         .iter()
-        .find(|(_, response)| response.try_read().is_some())
-        .map(|(tid, response)| {
-            selected(response);
-            *tid
-        });
-    (s.first_alarm_taker(), observed)
+        .map(|(tid, _)| *tid)
+        .filter(|tid| s.blocked.woken_sleeps.contains(tid))
+        .collect::<Vec<_>>();
+    assert!(
+        woken.len() <= 1,
+        "at most one parked thread is woken: {woken:?}"
+    );
+    (s.first_alarm_taker(), woken.first().copied())
 }
 
 /// https://github.com/rrnewton/hermit/issues/4929 (G): one choice of the
@@ -10606,8 +11754,10 @@ fn alarm_action(
 /// mask where it has one; the set an `rt_sigtimedwait` waits for is
 /// unblocked, lines 3776-3777), its exit is not filed, and no other signal
 /// it leaves unblocked is pending for it alone. Only that thread is acted
-/// on: queued to run, step 3 resumes it first; parked in a wait the
-/// observation can interrupt, it is observed; polling a call whose probe
+/// on: queued to run, step 3 resumes it first; parked in `pause`, its pause
+/// ends in its own turn at the front of its band, and step 3 resumes it
+/// first, as ptrace's scheduler ends a parked sleep for its signal
+/// (`end_parked_sleep_for_signal`); polling a call whose probe
 /// never takes a pending signal (`poll`, an unmasked `ppoll`, a receive,
 /// `rt_sigtimedwait`), it is woken and resumed first, as Linux's
 /// `signal_wake_up` ends its wait, though a `poll`'s and a `ppoll`'s requests
@@ -10615,8 +11765,9 @@ fn alarm_action(
 /// `pselect6`, whose probe takes the signal under the call's own mask,
 /// nothing is done, and that probe takes the copy. No other
 /// thread is acted on in its place, and a parked thread Linux does not wake
-/// is not observed; where no thread wants the copy, a parked thread the walk
-/// passed over as busy, which Linux woke for its own signal, is. A thread
+/// is not woken; a parked thread the walk passes over as busy, which Linux
+/// woke for its own signal, is woken for that signal, and the copy waits for
+/// a later pass. No permit is reserved in the pass. A thread
 /// waiting where Linux would interrupt the wait
 /// but this backend cannot (a futex wait, a call outside the schedule) is
 /// passed over, so the copy reaches a thread that can take it (the named KVM
@@ -10640,7 +11791,7 @@ fn one_receiver_choice_takes_a_published_alarm_as_complete_signal_chooses() {
             "a parked leader that wants it, beside a runnable sibling",
             &[Pause, Runnable],
             None,
-            None,
+            Some(t(100)),
             Some(t(100)),
         ),
         (
@@ -10654,14 +11805,14 @@ fn one_receiver_choice_takes_a_published_alarm_as_complete_signal_chooses() {
             "the walk from curr_target",
             &[Blocks, Runnable, Pause],
             Some(102),
-            None,
+            Some(t(102)),
             Some(t(102)),
         ),
         (
             "the only parked thread that wants it",
             &[Blocks, Pause],
             None,
-            None,
+            Some(t(101)),
             Some(t(101)),
         ),
         (
@@ -10673,21 +11824,21 @@ fn one_receiver_choice_takes_a_published_alarm_as_complete_signal_chooses() {
         ),
         (
             "a parked leader with its own signal pending, which Linux woke for \
-             that signal, is observed",
+             that signal, is woken",
             &[BusyPause],
             None,
             None,
             Some(t(100)),
         ),
         (
-            "a parked sibling with its own signal pending is observed",
+            "a parked sibling with its own signal pending is woken",
             &[Blocks, BusyPause],
             None,
             None,
             Some(t(101)),
         ),
         (
-            "a parked leader with its own signal pending is observed, not passed \
+            "a parked leader with its own signal pending is woken, not passed \
              over for a parked sibling that wants the copy",
             &[BusyPause, Pause],
             None,
@@ -10695,7 +11846,7 @@ fn one_receiver_choice_takes_a_published_alarm_as_complete_signal_chooses() {
             Some(t(100)),
         ),
         (
-            "a parked leader with its own signal pending is observed, and no \
+            "a parked leader with its own signal pending is woken, and no \
              runnable sibling takes the copy in its place",
             &[BusyPause, Runnable],
             None,
@@ -10703,7 +11854,7 @@ fn one_receiver_choice_takes_a_published_alarm_as_complete_signal_chooses() {
             Some(t(100)),
         ),
         (
-            "a parked sibling with its own signal pending is observed first, \
+            "a parked sibling with its own signal pending is woken first, \
              beside a parked leader that wants the copy",
             &[Pause, BusyPause],
             None,
@@ -10764,7 +11915,7 @@ fn one_receiver_choice_takes_a_published_alarm_as_complete_signal_chooses() {
             "a leader in a futex wait is passed over",
             &[FutexWait, Pause],
             None,
-            None,
+            Some(t(101)),
             Some(t(101)),
         ),
         (
@@ -10834,7 +11985,7 @@ fn one_receiver_choice_takes_a_published_alarm_as_complete_signal_chooses() {
             "a thread outside the schedule is passed over, its rejoin unread",
             &[OutsideWithUnknownRejoin, Pause],
             None,
-            None,
+            Some(t(101)),
             Some(t(101)),
         ),
         (
@@ -10850,7 +12001,7 @@ fn one_receiver_choice_takes_a_published_alarm_as_complete_signal_chooses() {
             "a backend-served sigsuspend whose mask blocks it is passed over",
             &[BackendSuspendBlocks, Pause],
             None,
-            None,
+            Some(t(101)),
             Some(t(101)),
         ),
         (
@@ -10868,29 +12019,31 @@ fn one_receiver_choice_takes_a_published_alarm_as_complete_signal_chooses() {
             None,
         ),
     ];
-    for (case, threads, curr_target, taker, observed) in cases {
+    for (case, threads, curr_target, taker, woken) in cases {
         let (s, b, parked) = choose_alarm_receiver(threads, curr_target);
-        assert_eq!(alarm_action(&s, &parked), (taker, observed), "{case}");
-        assert_eq!(
-            b.permits.lock().unwrap().len(),
-            usize::from(observed.is_some()),
-            "{case}"
-        );
+        assert_eq!(alarm_action(&s, &parked), (taker, woken), "{case}");
+        // The pass reserves no permit: a woken pause takes its signal at the
+        // call's return boundary, under an ordinary permit.
+        assert!(b.permits.lock().unwrap().is_empty(), "{case}");
         assert!(!s.backend_failed(), "{case}");
     }
 }
 
 /// <https://github.com/rrnewton/hermit/issues/4929> (the Claude review of the
 /// slice's rebase onto C2, P2 and P3): a thread parked in `pause` whose own
-/// SIGUSR1 is pending is observed whether or not a SIGALRM is pending, since
+/// SIGUSR1 is pending is woken whether or not a SIGALRM is pending, since
 /// Linux's thread-directed send woke it (kernel/signal.c:946-961 and 1033 at
 /// v6.17), and `pause` returns at once with a signal pending (lines
-/// 4822-4829). A SIGUSR1 it blocks, or one its process ignores, which Linux
-/// drops as it is sent, leaves it asleep.
+/// 4822-4829). Its pause ends in its own turn, as ptrace's scheduler ends a
+/// parked sleep for a signal it sends (`end_parked_sleep_for_signal`): out of
+/// the timed waiters, queued holding `InboundSignal(SIGUSR1)` with write
+/// permission, granted at once, with no observation and no permit. A SIGUSR1
+/// it blocks, or one its process ignores, which Linux drops as it is sent,
+/// leaves it asleep.
 #[test]
-fn a_parked_thread_with_its_own_signal_pending_is_observed_without_a_sigalrm() {
+fn a_parked_thread_with_its_own_signal_pending_is_woken_without_a_sigalrm() {
     let usr1 = 1 << (libc::SIGUSR1 - 1);
-    for (case, blocked, ignored, observed) in [
+    for (case, blocked, ignored, woken) in [
         ("unblocked and handled", 0, 0, true),
         ("blocked", usr1, 0, false),
         ("ignored", 0, usr1, false),
@@ -10906,12 +12059,25 @@ fn a_parked_thread_with_its_own_signal_pending_is_observed_without_a_sigalrm() {
         let response = parked_pause(&mut s, tid, mm, site);
         s.committed_time = at(10);
         s.select_parked_alarm().unwrap();
-        assert_eq!(response.try_read().is_some(), observed, "{case}");
+        assert!(response.try_read().is_none(), "{case}: no observation");
+        assert_eq!(s.blocked.woken_sleeps.contains(&tid), woken, "{case}");
+        let request = s.next_turns[&tid].req.try_read().unwrap().unwrap();
         assert_eq!(
-            b.permits.lock().unwrap().len(),
-            usize::from(observed),
+            request
+                .resources
+                .get(&ResourceID::InboundSignal(SigWrapper::from(
+                    Signal::SIGUSR1
+                ))),
+            woken.then_some(&Permission::W),
             "{case}"
         );
+        assert_eq!(s.run_queue.contains_tid(tid), woken, "{case}");
+        assert_eq!(
+            s.blocked.timed_waiters.thread_deadline(tid).is_none(),
+            woken,
+            "{case}"
+        );
+        assert!(b.permits.lock().unwrap().is_empty(), "{case}");
         assert!(!s.backend_failed(), "{case}");
     }
 }
@@ -13667,4 +14833,632 @@ fn a_held_probe_readmitted_in_the_same_pass_is_not_released() {
     assert_eq!(grant_selected(&mut s), reader, "readmitted, then first");
     assert!(sigalrm_reserved_for(&s, reader), "not released");
     assert!(!s.sigalrm_loss_recorded(pid));
+}
+
+/// A sleep its thread filed and that step 3 has not yet chosen is still in
+/// the run queue: a filed `pause` is registered only when step 3 chooses it,
+/// and under when-chosen registration (race search, record and replay) a
+/// filed `nanosleep` is too. A pass that ends it for a signal (the thread's
+/// own SIGUSR1, a published SIGALRM it is chosen for, a published
+/// parent-death SIGUSR2) leaves it queued once, at the front of its band,
+/// ahead of the sibling queued before it, holding `InboundSignal` for that
+/// signal with write permission, as ptrace's scheduler takes a queued sleep
+/// out of the run queue before it wakes it (`signal_guest`,
+/// `drain_sleep_signals`); a second pass leaves it so. A sleep whose wake
+/// its thread's gate holds back keeps its place and is not woken.
+#[test]
+fn a_queued_sleep_a_signal_ends_is_queued_once_at_the_front_of_its_band() {
+    let usr1: u64 = 1 << (libc::SIGUSR1 - 1);
+    let usr2: u64 = 1 << (libc::SIGUSR2 - 1);
+    for (case, nanosleep, signal, held) in [
+        ("pause, its own SIGUSR1", false, Signal::SIGUSR1, false),
+        ("pause, a published SIGALRM", false, Signal::SIGALRM, false),
+        (
+            "pause, a published parent-death SIGUSR2",
+            false,
+            Signal::SIGUSR2,
+            false,
+        ),
+        ("nanosleep, its own SIGUSR1", true, Signal::SIGUSR1, false),
+        (
+            "nanosleep, a published SIGALRM",
+            true,
+            Signal::SIGALRM,
+            false,
+        ),
+        (
+            "nanosleep, a published parent-death SIGUSR2",
+            true,
+            Signal::SIGUSR2,
+            false,
+        ),
+        (
+            "pause held at a gate, its own SIGUSR1",
+            false,
+            Signal::SIGUSR1,
+            true,
+        ),
+    ] {
+        let (mut s, b) = placing_fixture();
+        s.queued_sleeps_registered_at_first_pass = false;
+        let _ = add(&mut s, 100, 100);
+        let (w, mm, site) = add_process_child(&mut s, 100, 200);
+        let (sibling, _, _) = add(&mut s, 200, 201);
+        file_ordinary(&mut s, sibling);
+        s.runqueue_push_back(sibling);
+        let response = if nanosleep {
+            file_parked_sleep(&mut s, w, mm, site, at(1_000))
+        } else {
+            file_parked_wait(&mut s, w, mm, site, ParkedWaitPolicy::PauseNoHandlerRestart)
+        };
+        s.runqueue_push_back(w);
+        let sets = match signal {
+            Signal::SIGUSR1 => reverie::SignalSets::new(usr1, 0, 0, 0, usr1),
+            Signal::SIGALRM => reverie::SignalSets::new(0, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+            _ => reverie::SignalSets::new(0, usr2, 0, 0, usr2),
+        };
+        report_signal_sets(&b, 200, 200, sets);
+        // The sibling blocks all three signals, so none goes to it.
+        let all = SIGALRM_BIT | usr1 | usr2;
+        report_signal_sets(&b, 200, 201, reverie::SignalSets::new(0, 0, all, 0, all));
+        match signal {
+            Signal::SIGALRM => b.recipients.lock().unwrap().push(SignalRecipient {
+                task: task(200, 200),
+            }),
+            Signal::SIGUSR2 => {
+                b.signal_recipient_list.lock().unwrap().push((
+                    libc::SIGUSR2,
+                    SignalRecipient {
+                        task: task(200, 200),
+                    },
+                ));
+                s.publish_parent_death_signal(super::PendingParentDeathSignal {
+                    child: DetPid::from_raw(200),
+                    signal,
+                    sender: DetPid::from_raw(100),
+                });
+            }
+            _ => {}
+        }
+        if held {
+            let mut hb = hb_hold_reader_spec();
+            hb.parked.insert(w);
+            s.happens_before = Some(hb);
+        }
+        s.committed_time = at(10);
+        for pass in [1, 2] {
+            s.select_parked_alarm().unwrap();
+            assert!(
+                response.try_read().is_none(),
+                "{case}, pass {pass}: no observation"
+            );
+            let queue = s.run_queue.tids().copied().collect::<Vec<_>>();
+            let request = s.next_turns[&w].req.try_read().unwrap().unwrap();
+            let inbound = request
+                .resources
+                .get(&ResourceID::InboundSignal(SigWrapper::from(signal)));
+            if held {
+                assert_eq!(queue, [sibling, w], "{case}, pass {pass}: in its place");
+                assert_eq!(inbound, None, "{case}, pass {pass}");
+                assert!(!s.blocked.woken_sleeps.contains(&w), "{case}, pass {pass}");
+            } else {
+                assert_eq!(
+                    queue,
+                    [w, sibling],
+                    "{case}, pass {pass}: queued once, at the front"
+                );
+                assert_eq!(inbound, Some(&Permission::W), "{case}, pass {pass}");
+                assert!(s.blocked.woken_sleeps.contains(&w), "{case}, pass {pass}");
+            }
+        }
+        assert!(b.permits.lock().unwrap().is_empty(), "{case}");
+        assert!(!s.backend_failed(), "{case}");
+    }
+}
+
+/// ptrace's scheduler writes an alarm expiry's INFO line only where it sends
+/// a timer's expiry (`fire_alarm_at`). So a SIGALRM no timer sent writes none
+/// when it ends a parked `pause`: neither the thread's own SIGALRM nor a
+/// published parent-death SIGALRM.
+#[test]
+fn a_sigalrm_no_timer_sent_logs_no_alarm_expiry_when_it_ends_a_pause() {
+    for case in ["its own SIGALRM", "a published parent-death SIGALRM"] {
+        let (mut s, b) = placing_fixture();
+        let _ = add(&mut s, 50, 50);
+        let (w, mm, site) = add_process_child(&mut s, 50, 100);
+        let response = parked_pause(&mut s, w, mm, site);
+        if case == "its own SIGALRM" {
+            report_signal_sets(
+                &b,
+                100,
+                100,
+                reverie::SignalSets::new(SIGALRM_BIT, 0, 0, 0, SIGALRM_BIT),
+            );
+        } else {
+            report_signal_sets(
+                &b,
+                100,
+                100,
+                reverie::SignalSets::new(0, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+            );
+            b.recipients.lock().unwrap().push(SignalRecipient {
+                task: task(100, 100),
+            });
+            s.publish_parent_death_signal(super::PendingParentDeathSignal {
+                child: DetPid::from_raw(100),
+                signal: Signal::SIGALRM,
+                sender: DetPid::from_raw(50),
+            });
+        }
+        s.committed_time = at(10);
+        let ((), fired, named) = counting_alarm_lines(|| s.select_parked_alarm().unwrap());
+        assert!(
+            s.blocked.woken_sleeps.contains(&w),
+            "{case}: the pause ends"
+        );
+        assert!(response.try_read().is_none(), "{case}: no observation");
+        assert_eq!(fired, 0, "{case}: {named:?}");
+        assert!(!s.backend_failed(), "{case}");
+    }
+}
+
+/// A timer's expiry that ends a parked `pause` writes its alarm expiry's
+/// INFO line once, when the wake succeeds: no pass writes it while the
+/// thread's gate holds the wake back, however many run, and the pass after
+/// the gate opens writes it once.
+#[test]
+fn a_held_timer_wake_logs_its_alarm_expiry_once_when_it_succeeds() {
+    let (mut s, b) = kvm_fixture();
+    let (w, mm, site) = add(&mut s, 100, 100);
+    report_signal_sets(
+        &b,
+        100,
+        100,
+        reverie::SignalSets::new(0, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+    );
+    let response = parked_pause(&mut s, w, mm, site);
+    s.committed_time = at(10);
+    s.replace_real_timer(w, w, at(0), at(10), at(0), Signal::SIGALRM)
+        .unwrap();
+    s.step2b_process_timed(&committed_clock(&s));
+    assert!(!s.backend_failed());
+    b.recipients.lock().unwrap().push(SignalRecipient {
+        task: task(100, 100),
+    });
+    let mut hb = hb_hold_reader_spec();
+    hb.parked.insert(w);
+    s.happens_before = Some(hb);
+    let ((), held, named) = counting_alarm_lines(|| {
+        for _ in 0..3 {
+            s.select_parked_alarm().unwrap();
+        }
+    });
+    assert!(!s.blocked.woken_sleeps.contains(&w), "held");
+    assert_eq!(held, 0, "no line while the gate holds the wake: {named:?}");
+    s.happens_before.as_mut().unwrap().parked.remove(&w);
+    let ((), released, named) = counting_alarm_lines(|| s.select_parked_alarm().unwrap());
+    assert!(s.blocked.woken_sleeps.contains(&w), "released");
+    assert!(response.try_read().is_none(), "no observation");
+    assert_eq!(released, 1, "one line when the wake succeeds: {named:?}");
+    assert!(!s.backend_failed());
+}
+
+/// Linux keeps a thread's own pending signals apart from its process's
+/// shared ones, dequeues its own first (`dequeue_signal`), and passes over a
+/// thread with a signal of its own pending when it chooses a thread for a
+/// process copy (`wants_signal`, `complete_signal`). So a `pause` a pass
+/// ended for the thread's own SIGALRM is no taker of a SIGALRM pending in the
+/// process's shared queue: the next pass chooses the parked sibling for that
+/// copy and ends its pause. In the other order, a `pause` ended for the
+/// process's copy stays its taker when the thread's own SIGALRM arrives
+/// after, and the sibling sleeps on.
+#[test]
+fn a_pause_ended_for_its_own_sigalrm_is_no_taker_of_the_process_copy() {
+    for own_first in [true, false] {
+        let (mut s, b) = kvm_fixture();
+        let (w, mm, w_site) = add(&mut s, 100, 100);
+        let (v, _, v_site) = add(&mut s, 100, 101);
+        let own = if own_first { SIGALRM_BIT } else { 0 };
+        report_signal_sets(
+            &b,
+            100,
+            100,
+            reverie::SignalSets::new(own, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+        );
+        report_signal_sets(
+            &b,
+            100,
+            101,
+            reverie::SignalSets::new(0, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+        );
+        let w_response = parked_pause(&mut s, w, mm, w_site);
+        let v_response = parked_pause(&mut s, v, mm, v_site);
+        for raw in [100, 101] {
+            b.recipients.lock().unwrap().push(SignalRecipient {
+                task: task(100, raw),
+            });
+        }
+        s.committed_time = at(10);
+        s.select_parked_alarm().unwrap();
+        assert!(
+            s.blocked.woken_sleeps.contains(&w),
+            "own first {own_first}: W's pause ends first"
+        );
+        assert!(
+            !s.blocked.woken_sleeps.contains(&v),
+            "own first {own_first}"
+        );
+        if !own_first {
+            // W's own SIGALRM arrives after the process's copy chose it.
+            let mut sets = b.task_signal_sets.lock().unwrap();
+            sets.retain(|(reported, _)| *reported != task(100, 100));
+            sets.push((
+                task(100, 100),
+                reverie::SignalSets::new(SIGALRM_BIT, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+            ));
+        }
+        s.select_parked_alarm().unwrap();
+        assert_eq!(
+            s.blocked.woken_sleeps.contains(&v),
+            own_first,
+            "own first {own_first}: the sibling's pause"
+        );
+        assert_eq!(
+            s.first_alarm_taker(),
+            Some(if own_first { v } else { w }),
+            "own first {own_first}: the process copy's taker"
+        );
+        assert!(w_response.try_read().is_none(), "own first {own_first}");
+        assert!(v_response.try_read().is_none(), "own first {own_first}");
+        assert!(
+            b.permits.lock().unwrap().is_empty(),
+            "own first {own_first}"
+        );
+        assert!(!s.backend_failed(), "own first {own_first}");
+    }
+}
+
+/// The same for a published parent-death signal: a `pause` a pass ended for
+/// the thread's own SIGUSR1 is no taker of the process's SIGUSR1 copy, and
+/// the next pass ends the parked sibling's pause for it.
+#[test]
+fn a_pause_ended_for_its_own_signal_is_no_taker_of_a_parent_death_copy() {
+    let usr1: u64 = 1 << (libc::SIGUSR1 - 1);
+    let (mut s, b) = placing_fixture();
+    let _ = add(&mut s, 50, 50);
+    let (w, mm, w_site) = add_process_child(&mut s, 50, 100);
+    let (v, _, v_site) = add(&mut s, 100, 101);
+    report_signal_sets(
+        &b,
+        100,
+        100,
+        reverie::SignalSets::new(usr1, usr1, 0, 0, usr1),
+    );
+    report_signal_sets(&b, 100, 101, reverie::SignalSets::new(0, usr1, 0, 0, usr1));
+    let w_response = parked_pause(&mut s, w, mm, w_site);
+    let v_response = parked_pause(&mut s, v, mm, v_site);
+    for raw in [100, 101] {
+        b.signal_recipient_list.lock().unwrap().push((
+            libc::SIGUSR1,
+            SignalRecipient {
+                task: task(100, raw),
+            },
+        ));
+    }
+    s.publish_parent_death_signal(super::PendingParentDeathSignal {
+        child: DetPid::from_raw(100),
+        signal: Signal::SIGUSR1,
+        sender: DetPid::from_raw(50),
+    });
+    s.committed_time = at(10);
+    s.select_parked_alarm().unwrap();
+    assert!(s.blocked.woken_sleeps.contains(&w), "W's pause ends first");
+    assert!(!s.blocked.woken_sleeps.contains(&v));
+    s.select_parked_alarm().unwrap();
+    assert!(
+        s.blocked.woken_sleeps.contains(&v),
+        "the parent-death copy ends the sibling's pause"
+    );
+    assert!(w_response.try_read().is_none());
+    assert!(v_response.try_read().is_none());
+    assert!(b.permits.lock().unwrap().is_empty());
+    assert!(!s.backend_failed());
+}
+
+/// A `nanosleep` a pass ends for the thread's own SIGALRM takes no due time
+/// from a process timer's copy pending beside it in the shared queue: that
+/// copy is the other queue's, so the wake notes no interruption and the sleep
+/// reads its remaining time itself; nor is the timer's expiry logged.
+#[test]
+fn a_nanosleep_ended_for_its_own_sigalrm_takes_no_due_time_from_a_process_timer() {
+    let (mut s, b) = fixture();
+    let (w, mm, site) = add(&mut s, 100, 100);
+    let response = sleep(&mut s, w, mm, site, 100);
+    s.committed_time = at(10);
+    s.replace_real_timer(w, w, at(0), at(10), at(0), Signal::SIGALRM)
+        .unwrap();
+    s.step2b_process_timed(&committed_clock(&s));
+    assert!(!s.backend_failed());
+    // Both queues hold a SIGALRM: the timer's in the shared queue, and the
+    // thread's own.
+    report_signal_sets(
+        &b,
+        100,
+        100,
+        reverie::SignalSets::new(SIGALRM_BIT, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+    );
+    s.committed_time = at(20);
+    let ((), fired, named) = counting_alarm_lines(|| s.select_parked_alarm().unwrap());
+    assert!(
+        s.blocked.woken_sleeps.contains(&w),
+        "the sleep ends for its own SIGALRM"
+    );
+    assert!(response.try_read().is_none(), "no observation");
+    assert_eq!(
+        s.take_sleep_interruption(w),
+        None,
+        "no due time from the other queue's copy"
+    );
+    assert_eq!(fired, 0, "{named:?}");
+    assert!(!s.backend_failed());
+}
+
+/// A published signal whose first recipient's sleep stays parked (a
+/// `nanosleep` whose deadline the send reached) has that recipient as its
+/// receiver, as Linux's `complete_signal` chooses a thread that is no longer
+/// asleep: no other recipient is woken for that copy. The pass then asks
+/// about the next published signal, and ends the sibling's `pause` for it.
+#[test]
+fn a_published_signal_whose_receiver_stays_parked_defers_no_later_signal() {
+    let (mut s, b) = placing_fixture();
+    let _ = add(&mut s, 50, 50);
+    let (w, mm, w_site) = add_process_child(&mut s, 50, 100);
+    let (v, _, v_site) = add(&mut s, 100, 101);
+    let w_response = sleep(&mut s, w, mm, w_site, 5);
+    let v_response = parked_pause(&mut s, v, mm, v_site);
+    for (signal, raw) in [
+        (libc::SIGUSR1, 100),
+        (libc::SIGUSR1, 101),
+        (libc::SIGUSR2, 101),
+    ] {
+        b.signal_recipient_list.lock().unwrap().push((
+            signal,
+            SignalRecipient {
+                task: task(100, raw),
+            },
+        ));
+    }
+    for signal in [Signal::SIGUSR1, Signal::SIGUSR2] {
+        s.publish_parent_death_signal(super::PendingParentDeathSignal {
+            child: DetPid::from_raw(100),
+            signal,
+            sender: DetPid::from_raw(50),
+        });
+    }
+    s.committed_time = at(10);
+    s.select_parked_alarm().unwrap();
+    assert!(
+        !s.blocked.woken_sleeps.contains(&w),
+        "W's sleep stays parked"
+    );
+    assert_eq!(s.blocked.timed_waiters.thread_deadline(w), Some(at(5)));
+    assert!(
+        s.blocked.woken_sleeps.contains(&v),
+        "the next signal ends the sibling's pause"
+    );
+    let request = s.next_turns[&v].req.try_read().unwrap().unwrap();
+    assert_eq!(
+        request
+            .resources
+            .get(&ResourceID::InboundSignal(SigWrapper::from(
+                Signal::SIGUSR2
+            ))),
+        Some(&Permission::W)
+    );
+    assert_eq!(
+        request
+            .resources
+            .get(&ResourceID::InboundSignal(SigWrapper::from(
+                Signal::SIGUSR1
+            ))),
+        None,
+        "not woken for the copy W receives"
+    );
+    assert!(w_response.try_read().is_none());
+    assert!(v_response.try_read().is_none());
+    assert!(b.permits.lock().unwrap().is_empty());
+    assert!(!s.backend_failed());
+}
+
+/// Linux restarts a `nanosleep` a stop interrupted, with its remaining time,
+/// and ptrace's drain ends no `nanosleep` for a default job-control stop or
+/// SIGSTOP, though it ends a `pause` for one (`sleep_interrupting_signals`).
+/// So a parked `nanosleep` whose own pending signals are only a stop stays
+/// parked, and one with a caught signal beside the stop ends for that
+/// signal; a caught SIGTSTP is no stop; a parked `pause` ends for the stop.
+#[test]
+fn the_own_signal_path_ends_no_parked_nanosleep_for_a_stop() {
+    let bit = |signal: libc::c_int| 1u64 << (signal - 1);
+    let (tstp, stop, urg) = (bit(libc::SIGTSTP), bit(libc::SIGSTOP), bit(libc::SIGURG));
+    for (case, nanosleep, pending, caught, woken_for) in [
+        ("nanosleep, a default SIGTSTP", true, tstp, 0, None),
+        ("nanosleep, SIGSTOP", true, stop, 0, None),
+        (
+            "nanosleep, a caught SIGTSTP",
+            true,
+            tstp,
+            tstp,
+            Some(Signal::SIGTSTP),
+        ),
+        (
+            "nanosleep, a default SIGTSTP and a caught SIGURG",
+            true,
+            tstp | urg,
+            urg,
+            Some(Signal::SIGURG),
+        ),
+        (
+            "pause, a default SIGTSTP",
+            false,
+            tstp,
+            0,
+            Some(Signal::SIGTSTP),
+        ),
+    ] {
+        let (mut s, b) = fixture();
+        let (w, mm, site) = add(&mut s, 100, 100);
+        report_signal_sets(
+            &b,
+            100,
+            100,
+            reverie::SignalSets::new(pending, 0, 0, 0, caught),
+        );
+        let response = if nanosleep {
+            sleep(&mut s, w, mm, site, 1_000)
+        } else {
+            parked_pause(&mut s, w, mm, site)
+        };
+        s.committed_time = at(10);
+        s.select_parked_alarm().unwrap();
+        assert!(response.try_read().is_none(), "{case}: no observation");
+        assert_eq!(
+            s.blocked.woken_sleeps.contains(&w),
+            woken_for.is_some(),
+            "{case}"
+        );
+        let request = s.next_turns[&w].req.try_read().unwrap().unwrap();
+        let inbound = request
+            .resources
+            .keys()
+            .filter_map(|resource| match resource {
+                ResourceID::InboundSignal(signal) => Some(*signal),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            inbound,
+            woken_for
+                .map(SigWrapper::from)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "{case}"
+        );
+        assert!(b.permits.lock().unwrap().is_empty(), "{case}");
+        assert!(!s.backend_failed(), "{case}");
+    }
+}
+
+/// A woken sleep keeps its alarm priority over repeated passes: `alarm_woken`
+/// and `woken_sleeps` both hold it until step 3 resumes it, so a pass after
+/// the one that woke it, with a runnable sibling requeued ahead of it, still
+/// has step 3 resume the woken sleep first.
+#[test]
+fn a_repeated_pass_keeps_the_woken_sleep_first_ahead_of_a_sibling_queued_before_it() {
+    let (mut s, b) = kvm_fixture();
+    let (w, mm, site) = add(&mut s, 100, 100);
+    let (sibling, _, _) = add(&mut s, 100, 101);
+    for raw in [100, 101] {
+        report_signal_sets(
+            &b,
+            100,
+            raw,
+            reverie::SignalSets::new(0, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+        );
+        b.recipients.lock().unwrap().push(SignalRecipient {
+            task: task(100, raw),
+        });
+    }
+    let response = parked_pause(&mut s, w, mm, site);
+    file_ordinary(&mut s, sibling);
+    s.runqueue_push_back(sibling);
+    s.committed_time = at(10);
+    s.select_parked_alarm().unwrap();
+    assert!(s.parked.alarm_woken.contains(&w));
+    assert!(s.run_queue.remove_tid(sibling));
+    s.runqueue_push_front(sibling);
+    assert_eq!(
+        s.run_queue.tids().copied().collect::<Vec<_>>(),
+        [sibling, w]
+    );
+    s.select_parked_alarm().unwrap();
+    assert_eq!(s.first_alarm_taker(), Some(w));
+    assert!(
+        s.parked.alarm_woken.contains(&w),
+        "the repeated pass keeps the woken sleep's alarm priority"
+    );
+    let (first, _, _) = s.step3_peek().expect("a runnable thread");
+    assert_eq!(first, w, "the woken sleep resumes first");
+    assert!(response.try_read().is_none());
+    assert!(!s.backend_failed());
+}
+
+/// An ignored process copy ends no parked sleep. A SIG_IGN SIGALRM the
+/// leader blocks is queued and its walk chooses a worker, and a published
+/// parent-death signal can be ignored too; Linux discards such a copy as
+/// it dequeues it and no handler runs, so a pause or nanosleep stays
+/// parked instead of returning EINTR with nothing to deliver.
+#[test]
+fn an_ignored_process_copy_ends_no_parked_sleep() {
+    let (mut s, b) = fixture();
+    let (leader, _, _) = add(&mut s, 100, 100);
+    let (worker, mm, site) = add(&mut s, 100, 101);
+    report_signal_sets(
+        &b,
+        100,
+        100,
+        reverie::SignalSets::new(0, SIGALRM_BIT, SIGALRM_BIT, SIGALRM_BIT, 0),
+    );
+    report_signal_sets(
+        &b,
+        100,
+        101,
+        reverie::SignalSets::new(0, SIGALRM_BIT, 0, SIGALRM_BIT, 0),
+    );
+    b.recipients.lock().unwrap().push(SignalRecipient {
+        task: task(100, 101),
+    });
+    file_ordinary(&mut s, leader);
+    let response = parked_pause(&mut s, worker, mm, site);
+    s.committed_time = at(10);
+    s.select_parked_alarm().unwrap();
+    assert!(
+        !s.blocked.woken_sleeps.contains(&worker),
+        "an ignored SIGALRM ends no pause"
+    );
+    assert!(response.try_read().is_none());
+    assert!(!s.backend_failed());
+
+    let (mut s, backend) = placing_fixture();
+    let _ = add(&mut s, 100, 100);
+    let (child, child_mm, child_site) = add_process_child(&mut s, 100, 200);
+    let child_response = sleep(&mut s, child, child_mm, child_site, 1_000_000);
+    let bit = kernel_signal_bit(libc::SIGUSR1);
+    report_signal_sets(
+        &backend,
+        200,
+        200,
+        reverie::SignalSets::new(0, bit, 0, bit, 0),
+    );
+    backend.signal_recipient_list.lock().unwrap().push((
+        libc::SIGUSR1,
+        SignalRecipient {
+            task: task(200, 200),
+        },
+    ));
+    s.publish_parent_death_signal(super::PendingParentDeathSignal {
+        child: DetPid::from_raw(200),
+        signal: nix::sys::signal::Signal::SIGUSR1,
+        sender: DetPid::from_raw(100),
+    });
+    s.select_parked_alarm().unwrap();
+    assert!(
+        !s.blocked.woken_sleeps.contains(&child),
+        "an ignored parent-death signal ends no nanosleep"
+    );
+    assert_eq!(
+        s.blocked.timed_waiters.thread_deadline(child),
+        Some(at(1_000_000))
+    );
+    assert!(child_response.try_read().is_none());
+    assert!(!s.backend_failed());
 }

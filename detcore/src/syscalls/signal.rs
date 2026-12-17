@@ -5618,6 +5618,21 @@ pub(crate) enum SleepSignal {
     Claimed,
 }
 
+/// Whether a copy a controlled sleep was woken for (`woken`) still ends
+/// it in its own turn: pending, unblocked and caught or acted on by
+/// default (`KernelSignalState::pending_interrupting`). A copy a sibling
+/// took, or made ignored, ends nothing.
+fn controlled_wake_verdict(
+    state: &crate::syscalls::KernelSignalState,
+    woken: KernelSigset,
+) -> SleepSignal {
+    if state.pending_interrupting(state.blocked, false) & woken != 0 {
+        SleepSignal::Pending
+    } else {
+        SleepSignal::None
+    }
+}
+
 /// Decides, in this thread's own turn, whether a signal ends an emulated
 /// `pause` or `nanosleep` (<https://github.com/rrnewton/hermit/issues/3982>).
 ///
@@ -5714,6 +5729,22 @@ where
         .backend
         .supports_blocked_wait_signal_interruption
     {
+        // Where the backend owns delivery, a woken sleep is not guaranteed
+        // the next turn: a chaos draw can queue it at the back, and spent
+        // alarm priority or another taker can let a sibling run first and
+        // take the shared copy or make it ignored. Recheck the named copy
+        // in this turn, as ptrace's check does, so a gone copy parks the
+        // sleep again instead of returning EINTR with nothing pending.
+        if guest.config().backend.provides_process_signal_control
+            && guest.config().sequentialize_threads
+            && let SleepCheck::AfterWake(Some(woken)) = &check
+        {
+            let bits = woken
+                .iter()
+                .fold(0, |set, signal| set | kernel_sigset_bit(signal.raw()));
+            let state = crate::syscalls::read_guest_wait_signal_state(guest)?;
+            return Ok(controlled_wake_verdict(&state, bits));
+        }
         return Ok(match check {
             SleepCheck::BeforePark => SleepSignal::None,
             SleepCheck::AfterWake(_) => SleepSignal::Held,
@@ -9416,5 +9447,36 @@ mod not_live_target_tests {
         for errno in [Errno::ESRCH, Errno::EPERM, Errno::EFAULT, Errno::E2BIG] {
             assert_eq!(gone_process_probe_answer(Err(errno), true), Err(errno));
         }
+    }
+
+    /// A sleep woken where the backend owns delivery is not guaranteed the
+    /// next turn: a chaos draw can queue it at the back and spent alarm
+    /// priority can let a sibling run first. Its own turn therefore
+    /// rechecks the copy it was woken for. Still pending and caught, it
+    /// ends the sleep; taken by a sibling, or made ignored, it does not,
+    /// and the Tool loop parks the sleep again instead of returning EINTR
+    /// with nothing pending.
+    #[test]
+    fn a_controlled_wake_ends_a_sleep_only_while_its_copy_is_pending() {
+        let bit = kernel_sigset_bit(libc::SIGALRM);
+        let caught = crate::syscalls::KernelSignalState {
+            pending: bit,
+            shared_pending: bit,
+            caught: bit,
+            ..Default::default()
+        };
+        assert_eq!(controlled_wake_verdict(&caught, bit), SleepSignal::Pending);
+        let taken = crate::syscalls::KernelSignalState {
+            caught: bit,
+            ..Default::default()
+        };
+        assert_eq!(controlled_wake_verdict(&taken, bit), SleepSignal::None);
+        let ignored = crate::syscalls::KernelSignalState {
+            pending: bit,
+            shared_pending: bit,
+            ignored: bit,
+            ..Default::default()
+        };
+        assert_eq!(controlled_wake_verdict(&ignored, bit), SleepSignal::None);
     }
 }

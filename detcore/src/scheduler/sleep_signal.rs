@@ -154,11 +154,12 @@ impl Scheduler {
             return None;
         }
         // Where the backend owns signal delivery (KVM), a parked sleep is
-        // ended by the backend's own observation of the parked call
-        // (`select_parked_alarm`, `observe_parked_thread_woken_by_its_own_signal`),
-        // which takes the signal in the same pass. A drain wake here as well
-        // would take the thread out of the park first, so that observation
-        // never saw it, and a process signal published in the same pass
+        // ended by the selection pass instead (`select_parked_alarm`, through
+        // `end_parked_sleep_for_signal`): requeued at the front of its band,
+        // in its own turn, for the copy the pass chose the thread for, which
+        // the thread takes at the call's return boundary; a sleep is never
+        // observed. A drain wake here as well would take the thread out of
+        // the park first, and a process signal published in the same pass
         // would then be chosen for another thread.
         if self.signal_control_installed() {
             return None;

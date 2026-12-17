@@ -120,8 +120,10 @@ impl ControlCapability {
 /// <https://github.com/rrnewton/hermit/issues/4929>).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AlarmReach {
-    /// Parked in a wait the observation protocol interrupts (a `pause`, a
-    /// `nanosleep`, a polled read, a child wait): it is observed.
+    /// Parked at a controlled site: a `pause` or a `nanosleep` whose deadline
+    /// is ahead ends in its own turn at the front of its band
+    /// (`Scheduler::end_parked_sleep_for_signal`); a polled read or a child
+    /// wait is observed.
     Parked,
     /// Polling a call whose probe never ends for a pending signal (`poll`, an
     /// unmasked `ppoll`, `epoll_wait`, a receive, `rt_sigtimedwait`): it is
@@ -276,7 +278,6 @@ impl From<TimerFailure> for ProtocolFailure {
 }
 #[derive(Clone, Debug)]
 enum SavedMembership {
-    Timed(LogicalTime),
     Queued(SuspendedRunQueueEntry),
     ChildWait { parent: DetPid, spec: ChildWaitSpec },
 }
@@ -391,6 +392,35 @@ pub(super) struct ParkedRequests {
     /// The exits whose orphans a placing backend has been asked to place
     /// (`Scheduler::place_orphans_in_backend`), each once.
     pub placed_exits: BTreeSet<ProcessGeneration>,
+    /// For each thread whose parked sleep a pass ended
+    /// (`Scheduler::end_parked_sleep_for_signal`), the copy it was ended for:
+    /// the copy's signal and the queue that holds it. Read while the thread
+    /// still waits to take it (`BlockedPool::woken_sleeps`), so that only a
+    /// process-queue copy makes it that copy's taker
+    /// (`Scheduler::woken_signal_taker`); `Scheduler::select_parked_alarm`
+    /// drops the entry of a thread that left `woken_sleeps`.
+    pub(super) woken_copies: BTreeMap<DetTid, WokenCopy>,
+}
+
+/// The queue that holds a copy a parked sleep is ended for. Linux keeps a
+/// thread's own pending signals apart from its process's shared ones, and
+/// dequeues its own first (`dequeue_signal`, kernel/signal.c:618-640 at
+/// v6.17).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CopyQueue {
+    /// The process's shared queue: a timer's expiry, a published parent-death
+    /// signal, or any other process-directed SIGALRM.
+    Process,
+    /// The woken thread's own queue.
+    Thread,
+}
+
+/// The copy a parked sleep is ended for
+/// (`Scheduler::end_parked_sleep_for_signal`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct WokenCopy {
+    pub signo: libc::c_int,
+    pub queue: CopyQueue,
 }
 
 /// A timer expiration published through the control and not yet dequeued.
@@ -409,6 +439,31 @@ pub(super) struct ObservedTimerDequeue {
     pub lease: ParkedObservationLease,
     pub dequeue: reverie::DequeueId,
     pub due: LogicalTime,
+}
+
+/// What `Scheduler::end_parked_sleep_for_signal` did with a thread's parked
+/// call for a signal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ParkedSleepEnd {
+    /// The call is not a parked `pause` or `nanosleep` whose request is filed
+    /// and unanswered under its parked-wait capability: the observation
+    /// serves it, if it can. A sleep with an empty request, an answered one
+    /// or no such capability is not observable either
+    /// (`Scheduler::parked_alarm_observable` reads the same three facts), so
+    /// a parked sleep is never observed.
+    NotASleep,
+    /// The sleep ended for the signal, in its own turn.
+    Ended,
+    /// The sleep stays parked, and is never observed: a `nanosleep` whose
+    /// deadline was reached when the signal was sent, which completes at its
+    /// own pop and takes the signal as the call returns; or a sleep whose
+    /// wake `Scheduler::force_unblock_thread_at` refuses (its thread is held
+    /// at a happens-before gate, or its consumed alarm owns its
+    /// continuation), which keeps its place; or one whose wake failed, which
+    /// ends the run by name (`Scheduler::fail_parked`); or a copy the process
+    /// ignores now or Linux discarded as it was sent, an unreadable signal
+    /// state, or a sleep whose exit or exec is in flight.
+    LeftParked,
 }
 
 impl ParkedRequests {
@@ -443,6 +498,15 @@ impl ParkedRequests {
             event,
             due,
         });
+    }
+
+    /// Drops `pid`'s timer entries for `signal` at a flush of its pending
+    /// copies (a disposition Linux ignores, or job control): the copies are
+    /// gone, so a later caught copy of the same signal is not a timer's and
+    /// takes no old due time.
+    pub(super) fn flush_timer_publications(&mut self, pid: DetPid, signal: libc::c_int) {
+        self.timer_publications
+            .retain(|p| !(p.pid == pid && p.event.signal() == signal));
     }
 
     /// Drops a retired process's undequeued publications.
@@ -1548,8 +1612,14 @@ impl Scheduler {
     /// chosen, by Linux's `complete_signal` rule (`alarm_receiver`), and only
     /// it is acted on, by how it can take the copy (`alarm_reach`,
     /// <https://github.com/rrnewton/hermit/issues/4929>):
-    /// - parked in a wait the observation protocol can interrupt, it is
-    ///   observed, as before;
+    /// - parked in a `pause`, or a `nanosleep` whose deadline is ahead, its
+    ///   sleep ends in its own turn at the front of its band, as ptrace's
+    ///   scheduler ends a parked sleep for its signal
+    ///   (`end_parked_sleep_for_signal`), and step 3 resumes it first, so it
+    ///   takes the copy at the call's return boundary; while it waits to, no
+    ///   later call chooses or wakes another thread for the same copy
+    ///   (`woken_signal_taker`);
+    /// - parked in a polled read or a child wait, it is observed, as before;
     /// - queued to run, with a filed ordinary request, step 3 resumes it
     ///   before any other thread (`alarm_takers`), so it is the thread that
     ///   takes the copy at its return to user mode, as the thread Linux wakes
@@ -1569,9 +1639,10 @@ impl Scheduler {
     /// outside the schedule) is never chosen (`alarm_wants`, the named KVM
     /// gap D1).
     ///
-    /// Before any of this, a thread parked in a wait the observation can
-    /// interrupt that has a signal of its own pending, which it neither
-    /// blocks nor ignores, is observed, whether or not a SIGALRM is pending
+    /// Before any of this, a thread parked at a controlled site that has a
+    /// signal of its own pending, which it neither blocks nor ignores, is
+    /// woken for it, whether or not a SIGALRM is pending: a sleep ends in its
+    /// own turn, and any other parked wait is observed
     /// (`observe_parked_thread_woken_by_its_own_signal`): Linux woke it when
     /// that signal was sent, so it is in no wait the receiver walk could pass
     /// over or choose.
@@ -1619,6 +1690,12 @@ impl Scheduler {
         self.parked
             .alarm_woken
             .retain(|thread| run_queue.contains_tid(*thread));
+        // A woken sleep's copy is kept while the sleep still waits to take it
+        // (`woken_sleeps`, which its grant or its exit leaves).
+        let woken_sleeps = &self.blocked.woken_sleeps;
+        self.parked
+            .woken_copies
+            .retain(|thread, _| woken_sleeps.contains(thread));
         for pid in self.real_timers.live_processes() {
             let process_failure = |failure| SelectionFailure {
                 pid,
@@ -1668,11 +1745,37 @@ impl Scheduler {
                     .process
                     .signal_recipients(process, signal)
                     .map_err(|_| process_failure(ProtocolFailure::Identity))?;
+                // A sleep an earlier pass ended for this copy still waits to
+                // take it (`woken_signal_taker`).
+                if self.woken_signal_taker(pid, signal).is_some() {
+                    continue;
+                }
                 for recipient in recipients {
                     let tid = DetTid::from_raw(recipient.task.tid.as_raw());
                     // A child wait that a ready child or ECHILD completes is
                     // admitted so that ordinary completion can win.
                     self.admit_completed_child_wait(pid, tid, recipient.task)?;
+                    // A parked sleep ends in its own turn for the published
+                    // signal, as for a SIGALRM (`end_parked_sleep_for_signal`),
+                    // or stays parked to complete at its own pop.
+                    let copy = WokenCopy {
+                        signo: signal,
+                        queue: CopyQueue::Process,
+                    };
+                    match self.end_parked_sleep_for_signal(pid, tid, copy) {
+                        ParkedSleepEnd::Ended => {
+                            self.refuse_contested_guest_send_claim(pid, tid);
+                            break 'signals;
+                        }
+                        // The copy's receiver is this thread, which is
+                        // runnable as far as Linux is concerned (its deadline
+                        // passed, or only a gate holds it), so
+                        // `complete_signal` chose it and woke no other: no
+                        // other recipient is woken for the copy. The next
+                        // published signal is asked about.
+                        ParkedSleepEnd::LeftParked => continue 'signals,
+                        ParkedSleepEnd::NotASleep => {}
+                    }
                     if self.parked_alarm_observable(pid, tid, recipient.task)? {
                         self.refuse_contested_guest_send_claim(pid, tid);
                         // Other wait families remain pending for their
@@ -1690,6 +1793,170 @@ impl Scheduler {
             }
         }
         Ok(())
+    }
+
+    /// Ends `tid`'s parked `pause`, or `nanosleep` whose deadline is still
+    /// ahead, for `copy`, as ptrace's scheduler ends a parked sleep for its
+    /// signal (`signal_guest`, its parked-sleep and queued-sleep branches): a
+    /// requeue at the front of its band holding `InboundSignal` for the copy's
+    /// signal with write permission (`force_unblock_thread_at`, which retires
+    /// the parked-wait capability with the request it replaces, and first
+    /// takes a sleep step 3 has not yet chosen out of the run queue), granted
+    /// at once (`woken_sleeps`), with the copy recorded (`woken_copies`). The
+    /// signal stays pending in the backend's queue: the sleep's own turn finds
+    /// it pending and returns its restart code, and the delivery follows at
+    /// the call's return boundary. A sleep is never observed: any other parked
+    /// wait is left to the observation (`ParkedSleepEnd::NotASleep`).
+    ///
+    /// The signal was sent when ptrace's scheduler would have sent it
+    /// (`signal_sent_at`): a timer's published copy at the timer's due time
+    /// (`timer_publications`, a coalesced one at the pending event's first),
+    /// any other signal at this commit point. The publication is looked for in
+    /// the copy's own queue only, so a thread's own signal takes no due time
+    /// from a timer's copy pending in its process's queue. A `nanosleep` whose
+    /// deadline was reached by then is left to complete at its own pop
+    /// (`ParkedSleepEnd::LeftParked`), as is a sleep whose wake
+    /// `force_unblock_thread_at` refuses. One a timer's copy ends has that due
+    /// time noted as its interruption, which its remaining time is read from;
+    /// any other send notes none and leaves the remaining time to the sleep's
+    /// own reading (`timed_sleep_interruption`).
+    ///
+    /// Once the wake has succeeded, and only for a timer's copy in the
+    /// process's queue, the expiry's INFO line is written (`log_alarm_fired`),
+    /// as ptrace's scheduler writes it only where it sends a timer's expiry
+    /// (`fire_alarm_at`): a thread's own signal, a published parent-death
+    /// signal and a refused wake write none, and a wake a gate held back
+    /// writes it once, at the pass that ends the sleep.
+    pub(super) fn end_parked_sleep_for_signal(
+        &mut self,
+        pid: DetPid,
+        tid: DetTid,
+        copy: WokenCopy,
+    ) -> ParkedSleepEnd {
+        let Some(policy) = self.parked_sleep(tid) else {
+            return ParkedSleepEnd::NotASleep;
+        };
+        // A sleep whose exit or exec is in flight is still a sleep: never
+        // observed, and ended by nothing until its state settles.
+        if !self.reads_settled_signal_state(tid) {
+            return ParkedSleepEnd::LeftParked;
+        }
+        // A process copy the process ignores now, or that Linux discarded
+        // as it was sent, ends no sleep: a SIG_IGN SIGALRM the leader
+        // blocks is queued and its walk chooses a worker, and a published
+        // parent-death signal can be ignored too. Linux discards such a
+        // copy as it dequeues it and no handler runs. An own-queue copy
+        // already passed this filter (`own_signals_to_take`).
+        if copy.queue == CopyQueue::Process {
+            let bit = kernel_signal_bit(copy.signo);
+            let (_, shared_discarded) = self.discarded_bits(tid);
+            // Fail closed: an unreadable state ends no sleep, as the
+            // own-signal path takes nothing on one.
+            let Ok(state) = self.read_guest_signal_state(tid) else {
+                return ParkedSleepEnd::LeftParked;
+            };
+            let ignored = state.ignored_at_generation();
+            if (ignored | shared_discarded) & bit != 0 {
+                return ParkedSleepEnd::LeftParked;
+            }
+        }
+        let identity = self.real_timers.process_identity(pid).ok();
+        let timer_due = self
+            .parked
+            .timer_publications
+            .iter()
+            .find(|p| {
+                p.pid == pid
+                    && identity == Some(p.process)
+                    && p.event.signal() == copy.signo
+                    && match (copy.queue, p.event.target()) {
+                        (CopyQueue::Process, reverie::SignalTarget::Process { .. }) => true,
+                        (CopyQueue::Thread, reverie::SignalTarget::Thread { tid: target, .. }) => {
+                            target.as_raw() == tid.as_raw()
+                        }
+                        _ => false,
+                    }
+            })
+            .map(|p| p.due);
+        let interruption = match policy {
+            ParkedWaitPolicy::PauseNoHandlerRestart => None,
+            ParkedWaitPolicy::NanosleepNoHandlerRestart { absolute_deadline } => {
+                if absolute_deadline <= timer_due.unwrap_or(self.committed_time) {
+                    return ParkedSleepEnd::LeftParked;
+                }
+                timer_due
+            }
+        };
+        let mut rsrcs = Resources::new(tid);
+        rsrcs.insert(
+            ResourceID::InboundSignal(crate::types::SigWrapper(copy.signo)),
+            Permission::W,
+        );
+        if !self.force_unblock_thread_at(tid, rsrcs, true) {
+            return ParkedSleepEnd::LeftParked;
+        }
+        if copy.queue == CopyQueue::Process && timer_due.is_some() {
+            Self::log_alarm_fired(tid, crate::types::SigWrapper(copy.signo));
+        }
+        self.note_sleep_interruption(tid, interruption);
+        self.blocked.woken_sleeps.insert(tid);
+        self.parked.woken_copies.insert(tid, copy);
+        ParkedSleepEnd::Ended
+    }
+
+    /// The policy of `tid`'s parked `pause` or `nanosleep`, checking
+    /// exactly this: settled signal state (no exit or exec in flight), its
+    /// request filed and unanswered, and its own parked-wait capability
+    /// naming the sleep. Exact task identity and site are the callers'
+    /// recipient facts, not checked here.
+    fn parked_sleep_policy(&self, tid: DetTid) -> Option<ParkedWaitPolicy> {
+        if !self.reads_settled_signal_state(tid) {
+            return None;
+        }
+        self.parked_sleep(tid)
+    }
+
+    /// `parked_sleep_policy` without the settled check, so an unsettled
+    /// sleep is still recognised and never observed.
+    fn parked_sleep(&self, tid: DetTid) -> Option<ParkedWaitPolicy> {
+        let turn = self.next_turns.get(&tid)?;
+        if turn.req.is_empty() || turn.resp.is_full() {
+            return None;
+        }
+        match turn.protocol.origin?.control {
+            ControlCapability::ParkedWait { policy, .. } => Some(policy),
+            _ => None,
+        }
+    }
+
+    /// The thread of `pid` whose parked sleep a pass ended for the process's
+    /// own copy of `signo`, in its shared queue (`end_parked_sleep_for_signal`,
+    /// `woken_copies`), and that still waits in the run queue to take it,
+    /// holding `InboundSignal(signo)` (`woken_sleeps`). Linux's
+    /// `complete_signal` chooses one thread per generated copy, so while that
+    /// thread waits, the copy has its receiver: no later pass wakes another
+    /// thread's sleep for it. A sleep ended for the thread's own copy of the
+    /// same signal is no taker of the process's: Linux keeps the two queues
+    /// apart, and passes over a thread with a signal of its own pending
+    /// (`alarm_wants`).
+    fn woken_signal_taker(&self, pid: DetPid, signo: libc::c_int) -> Option<DetTid> {
+        let inbound = ResourceID::InboundSignal(crate::types::SigWrapper(signo));
+        let copy = WokenCopy {
+            signo,
+            queue: CopyQueue::Process,
+        };
+        self.blocked.woken_sleeps.iter().copied().find(|thread| {
+            self.parked.woken_copies.get(thread) == Some(&copy)
+                && self.registered_process(*thread) == Some(pid)
+                && self.run_queue.contains_tid(*thread)
+                && self
+                    .next_turns
+                    .get(thread)
+                    .and_then(|turn| turn.req.try_read())
+                    .is_some_and(|request| {
+                        request.is_ok_and(|request| request.resources.contains_key(&inbound))
+                    })
+        })
     }
 
     /// The SIGALRM step of `select_parked_alarm` for `pid`, whose exact
@@ -1722,6 +1989,13 @@ impl Scheduler {
             let tid = DetTid::from_raw(recipient.task.tid.as_raw());
             self.admit_completed_child_wait(pid, tid, recipient.task)?;
         }
+        // A thread whose sleep an earlier pass ended for the copy still waits
+        // to take it: it stays the process's alarm taker, and no other thread
+        // is chosen or woken for the same copy (`woken_signal_taker`).
+        if let Some(taker) = self.woken_signal_taker(pid, libc::SIGALRM) {
+            self.parked.alarm_takers.insert(pid, taker);
+            return Ok(false);
+        }
         let Some(tid) = self.alarm_receiver(pid, &recipients) else {
             return Ok(false);
         };
@@ -1736,6 +2010,30 @@ impl Scheduler {
                 else {
                     return Ok(false);
                 };
+                // A parked `pause`, or a `nanosleep` whose deadline is still
+                // ahead, ends in its own turn at the front of its band, as
+                // ptrace's scheduler ends a parked sleep for its signal. It
+                // is then a queued receiver, the process's alarm taker, and
+                // takes the copy at the call's return boundary under an
+                // ordinary permit, as the `Queued` arm below arranges.
+                let copy = WokenCopy {
+                    signo: libc::SIGALRM,
+                    queue: CopyQueue::Process,
+                };
+                match self.end_parked_sleep_for_signal(pid, tid, copy) {
+                    ParkedSleepEnd::Ended => {
+                        self.refuse_contested_guest_send_claim(pid, tid);
+                        // Woken for the copy, as a polling receiver is
+                        // (`wake_polling_alarm_receiver`): its InboundSignal
+                        // turn keeps the alarm priority
+                        // (`takes_alarm_priority`).
+                        self.parked.alarm_woken.insert(tid);
+                        self.parked.alarm_takers.insert(pid, tid);
+                        return Ok(false);
+                    }
+                    ParkedSleepEnd::LeftParked => return Ok(false),
+                    ParkedSleepEnd::NotASleep => {}
+                }
                 if self.parked_alarm_observable(pid, tid, recipient.task)? {
                     self.refuse_contested_guest_send_claim(pid, tid);
                     // Other wait families remain pending for their
@@ -1785,13 +2083,13 @@ impl Scheduler {
         Ok(false)
     }
 
-    /// Observe the first thread of `pid`, in thread-ID order, that is parked
-    /// in a wait the observation protocol can interrupt
-    /// (`parked_alarm_observable`: a `pause`, a `nanosleep` whose deadline is
-    /// ahead, a polled read, a child wait) and has a signal of its own
-    /// pending that it neither blocks nor ignores. Returns whether it began an
-    /// observation, which then admits no other one of the process in this
-    /// pass.
+    /// Wake the first thread of `pid`, in thread-ID order, that is parked at a
+    /// controlled site and has a signal of its own pending that it neither
+    /// blocks nor ignores: a `pause`, or a `nanosleep` whose deadline is
+    /// ahead, ends in its own turn for that signal
+    /// (`end_parked_sleep_for_signal`); a polled read or a child wait is
+    /// observed (`parked_alarm_observable`). Returns whether it woke one,
+    /// which then admits no other action for the process in this pass.
     ///
     /// Linux never leaves such a thread asleep. A thread-directed send names
     /// its target, and `complete_signal` wakes it (`wants_signal`, then
@@ -1822,6 +2120,28 @@ impl Scheduler {
             let Some((_, task)) = self.real_timers.task_identity(pid, tid) else {
                 continue;
             };
+            // A parked sleep ends in its own turn for its own signal, as for a
+            // SIGALRM (`end_parked_sleep_for_signal`), or stays parked to
+            // complete at its own pop. It is never observed, whatever is
+            // pending for it.
+            if self.parked_sleep(tid).is_some() && !self.reads_settled_signal_state(tid) {
+                continue;
+            }
+            if let Some(policy) = self.parked_sleep_policy(tid) {
+                let Some(signo) = self.own_signal_to_end_sleep(tid, policy) else {
+                    continue;
+                };
+                let copy = WokenCopy {
+                    signo,
+                    queue: CopyQueue::Thread,
+                };
+                match self.end_parked_sleep_for_signal(pid, tid, copy) {
+                    ParkedSleepEnd::Ended => return Ok(true),
+                    // `NotASleep` cannot follow the policy just read; either
+                    // way the sleep is not observed.
+                    ParkedSleepEnd::LeftParked | ParkedSleepEnd::NotASleep => continue,
+                }
+            }
             if !self.parked_alarm_observable(pid, tid, task)? || !self.has_own_signal_to_take(tid) {
                 continue;
             }
@@ -1836,21 +2156,51 @@ impl Scheduler {
         Ok(false)
     }
 
+    /// The signals `thread` would take of its own now
+    /// (`own_signals_to_take`), with the signal state they were read from:
+    /// read at the quiesced point from the one signal-state reader, under a
+    /// temporary mask from committed state where one is installed
+    /// (`controlled_temporary_mask`). `None` for a thread whose exit or exec
+    /// is in flight (`reads_settled_signal_state`), or whose state or
+    /// temporary mask cannot be read.
+    fn own_signal_state(&self, thread: DetTid) -> Option<(KernelSignalState, u64)> {
+        if !self.reads_settled_signal_state(thread) {
+            return None;
+        }
+        let temporary = self.controlled_temporary_mask(thread).ok()?;
+        let state = self.read_guest_signal_state(thread).ok()?;
+        let mask = temporary.unwrap_or(state.blocked);
+        let bits = self.own_signals_to_take(thread, &state, mask);
+        Some((state, bits))
+    }
+
+    /// The lowest-numbered signal of `thread`'s own (`own_signal_state`) that
+    /// ends its parked sleep under `policy`. A default job-control stop or
+    /// SIGSTOP ends a `pause` but not a `nanosleep`, which Linux restarts
+    /// after the stop with its remaining time, as ptrace's drain decides
+    /// (`sleep_interrupting_signals`).
+    fn own_signal_to_end_sleep(
+        &self,
+        thread: DetTid,
+        policy: ParkedWaitPolicy,
+    ) -> Option<libc::c_int> {
+        let (state, bits) = self.own_signal_state(thread)?;
+        let bits = match policy {
+            ParkedWaitPolicy::PauseNoHandlerRestart => bits,
+            ParkedWaitPolicy::NanosleepNoHandlerRestart { .. } => {
+                bits & !(state.default_job_control_stops() | kernel_signal_bit(libc::SIGSTOP))
+            }
+        };
+        (bits != 0).then(|| bits.trailing_zeros() as libc::c_int + 1)
+    }
+
     /// Whether `thread` has a signal pending for it alone that it neither
     /// blocks nor ignores (Linux's `task_sigpending` after `prepare_signal`
     /// dropped the ignored ones), read as `alarm_wants` reads a busy thread
-    /// (`own_signals_to_take`).
+    /// (`own_signal_state`).
     pub(super) fn has_own_signal_to_take(&self, thread: DetTid) -> bool {
-        if !self.reads_settled_signal_state(thread) {
-            return false;
-        }
-        let Ok(temporary) = self.controlled_temporary_mask(thread) else {
-            return false;
-        };
-        self.read_guest_signal_state(thread).is_ok_and(|state| {
-            let mask = temporary.unwrap_or(state.blocked);
-            self.own_signals_to_take(thread, &state, mask) != 0
-        })
+        self.own_signal_state(thread)
+            .is_some_and(|(_, bits)| bits != 0)
     }
 
     /// The signals pending for `thread` alone (`state`, the reader's) that it
@@ -2516,10 +2866,12 @@ impl Scheduler {
                 Err(ProtocolFailure::Phase)
             };
         }
+        // The observation serves no wait with a timed membership: the sleeps
+        // that filed one end in their own turn (`end_parked_sleep_for_signal`).
         match (timed, queued) {
-            (true, false) | (false, true) => Ok(()),
+            (false, true) => Ok(()),
             (true, true) => Err(ProtocolFailure::Phase),
-            (false, false) => Err(ProtocolFailure::Unsupported),
+            (true, false) | (false, false) => Err(ProtocolFailure::Unsupported),
         }
     }
 
@@ -2528,9 +2880,6 @@ impl Scheduler {
     fn take_validated_membership(&mut self, tid: DetTid) -> SavedMembership {
         if let Some((parent, spec)) = self.blocked.child_waiters.remove(&tid) {
             return SavedMembership::ChildWait { parent, spec };
-        }
-        if let Some(deadline) = self.blocked.timed_waiters.suspend_thread(tid) {
-            return SavedMembership::Timed(deadline);
         }
         let priority = self.get_priority(tid);
         self.run_queue
@@ -2903,10 +3252,6 @@ impl Scheduler {
             let owner = NextTurnOwner::Ordinary;
             let membership = owned.membership.take().ok_or(ProtocolFailure::Phase)?;
             match membership {
-                SavedMembership::Timed(deadline) => {
-                    self.run_queue.remove_tid(tid);
-                    self.blocked.timed_waiters.resume_thread(deadline, tid);
-                }
                 SavedMembership::Queued(entry) => {
                     let priority = self.get_priority(tid);
                     self.run_queue.suspend(tid, priority);
