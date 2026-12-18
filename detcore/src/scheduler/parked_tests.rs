@@ -10031,6 +10031,14 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogLines {
 /// held-wake witness) run in the same binary, so that a changed format fails
 /// them rather than passing every zero.
 fn counting_alarm_lines<T>(body: impl FnOnce() -> T) -> (T, usize, Vec<String>) {
+    counting_alarm_lines_of("SIGALRM", body)
+}
+
+/// [`counting_alarm_lines`] for the expiry line of the signal named `signal`
+/// ("Alarm fired, delivering signal SIGUSR1 to guest.", for a POSIX timer of
+/// SIGUSR1), counted the same way: INFO lines ending with the message.
+fn counting_alarm_lines_of<T>(signal: &str, body: impl FnOnce() -> T) -> (T, usize, Vec<String>) {
+    let message = format!("Alarm fired, delivering signal {signal} to guest.");
     let lines = LogLines::default();
     let subscriber = tracing_subscriber::fmt()
         .without_time()
@@ -10042,10 +10050,7 @@ fn counting_alarm_lines<T>(body: impl FnOnce() -> T) -> (T, usize, Vec<String>) 
     let log = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
     let fired = log
         .lines()
-        .filter(|line| {
-            line.trim_start().starts_with("INFO ")
-                && line.ends_with("Alarm fired, delivering signal SIGALRM to guest.")
-        })
+        .filter(|line| line.trim_start().starts_with("INFO ") && line.ends_with(&message))
         .count();
     let named = log
         .lines()
@@ -12859,6 +12864,68 @@ fn a_fatal_alarm_that_d1_leaves_without_a_receiver_is_refused_by_name() {
     );
 }
 
+/// A POSIX timer copy of another signal goes through the generation step a
+/// SIGALRM copy does (`note_signal_generation`): Linux's `complete_signal`
+/// runs for a new copy of any signal (kernel/signal.c 963-997 at v7.1.3).
+/// When the leader blocks SIGUSR1, the copy moves the `curr_target` the
+/// process's signals share to the walk's choice, here the worker the backend
+/// reports. And a copy whose action is the default, which ends the process,
+/// given to a thread that waits where this backend cannot interrupt the wait
+/// is refused by name (`fatal_signal_refusal`), naming its signal; a copy a
+/// handler catches, or one the process ignores, is not.
+#[test]
+fn a_posix_timer_copy_of_another_signal_moves_curr_target_and_a_fatal_one_is_refused() {
+    let usr1: u64 = 1 << (libc::SIGUSR1 - 1);
+    let (mut s, b) = fixture();
+    let (leader, _, _) = add(&mut s, 100, 100);
+    let (worker, _, _) = add(&mut s, 100, 101);
+    report_signal_sets(&b, 100, 100, reverie::SignalSets::new(0, 0, usr1, 0, usr1));
+    report_signal_sets(&b, 100, 101, reverie::SignalSets::new(0, 0, 0, 0, usr1));
+    for tid in [leader, worker] {
+        file_ordinary(&mut s, tid);
+        s.runqueue_push_back(tid);
+    }
+    b.signal_recipient_list.lock().unwrap().push((
+        libc::SIGUSR1,
+        SignalRecipient {
+            task: task(100, 101),
+        },
+    ));
+    s.dispatch_timed_signal(
+        at(100_000),
+        timed_waiters::SignalTimerId::Posix(DetPid::from_raw(100), 3),
+        timed_waiters::SignalTarget::Process(leader),
+        timed_waiters::TimerSignal::Send(Signal::SIGUSR1),
+        true,
+        at(100_000),
+    );
+    assert_eq!(b.timer_publications.lock().unwrap().len(), 1);
+    assert_eq!(
+        s.signal_curr_targets.get(&DetPid::from_raw(100)).copied(),
+        Some(worker),
+        "the copy moves curr_target to the walk's choice"
+    );
+    assert!(!s.backend_failed());
+
+    let t = DetTid::from_raw;
+    let (s, b, _) = choose_alarm_receiver(&[AlarmThread::FutexWait], None);
+    let pid = DetPid::from_raw(100);
+    replace_signal_sets(&b, 100, 100, reverie::SignalSets::new(0, usr1, 0, 0, usr1));
+    assert_eq!(s.fatal_signal_refusal(pid, t(100), libc::SIGUSR1), None);
+    replace_signal_sets(&b, 100, 100, reverie::SignalSets::new(0, usr1, 0, usr1, 0));
+    assert_eq!(s.fatal_signal_refusal(pid, t(100), libc::SIGUSR1), None);
+    replace_signal_sets(&b, 100, 100, reverie::SignalSets::new(0, usr1, 0, 0, 0));
+    let refusal = s
+        .fatal_signal_refusal(pid, t(100), libc::SIGUSR1)
+        .expect("a fatal default SIGUSR1 copy is refused");
+    assert!(
+        refusal.contains("SIGUSR1")
+            && refusal.contains("refusing the run rather than delaying it")
+            && refusal.contains("KVM gap D1 until N8a"),
+        "{refusal}"
+    );
+}
+
 /// The coord7 review of https://github.com/rrnewton/hermit/pull/5221, finding
 /// 5, and the kvm coordinator's addition (10:36 PM ET, 11-06): a masked
 /// `ppoll` files its temporary mask on its request, and that mask must not
@@ -15461,4 +15528,330 @@ fn an_ignored_process_copy_ends_no_parked_sleep() {
     );
     assert!(child_response.try_read().is_none());
     assert!(!s.backend_failed());
+}
+
+/// Linux queues a process-directed POSIX timer's signal, whatever its number,
+/// in the process's shared queue and wakes one thread that wants it
+/// (`posixtimer_queue_sigqueue`, `complete_signal`, kernel/signal.c 1942-1952
+/// and 963 at v7.1.3): a parked `pause` returns EINTR, and a parked
+/// `nanosleep` is not restarted after its handler. ptrace's scheduler sends the
+/// expiry and ends the parked sleep (`fire_process_timer`). Where the backend
+/// owns delivery, the published copy of a timer whose signal is not SIGALRM is
+/// asked about as a published parent-death signal is: the backend's recipient
+/// has its parked sleep ended in its own turn holding the signal, a `nanosleep`
+/// notes the timer's due time for its remaining time, and the expiry's INFO
+/// line is written once, when the wake succeeds, as ptrace's `fire_alarm_at`
+/// writes it for a process timer.
+#[test]
+fn a_posix_timer_expiry_of_another_signal_ends_a_parked_sleep() {
+    let usr1: u64 = 1 << (libc::SIGUSR1 - 1);
+    for nanosleep in [false, true] {
+        let case = if nanosleep { "nanosleep" } else { "pause" };
+        let (mut s, b) = fixture();
+        let (w, mm, site) = add(&mut s, 100, 100);
+        report_signal_sets(&b, 100, 100, reverie::SignalSets::new(0, usr1, 0, 0, usr1));
+        let response = if nanosleep {
+            sleep(&mut s, w, mm, site, 1_000)
+        } else {
+            parked_pause(&mut s, w, mm, site)
+        };
+        s.committed_time = at(10);
+        s.dispatch_timed_signal(
+            at(10),
+            timed_waiters::SignalTimerId::Posix(DetPid::from_raw(100), 3),
+            timed_waiters::SignalTarget::Process(w),
+            timed_waiters::TimerSignal::Send(Signal::SIGUSR1),
+            true,
+            at(10),
+        );
+        assert!(!s.backend_failed(), "{case}");
+        assert_eq!(b.timer_publications.lock().unwrap().len(), 1, "{case}");
+        b.signal_recipient_list.lock().unwrap().push((
+            libc::SIGUSR1,
+            SignalRecipient {
+                task: task(100, 100),
+            },
+        ));
+        let ((), fired, named) =
+            counting_alarm_lines_of("SIGUSR1", || s.select_parked_alarm().unwrap());
+        assert!(
+            s.blocked.woken_sleeps.contains(&w),
+            "{case}: the sleep ends for the timer's copy: {named:?}"
+        );
+        assert!(response.try_read().is_none(), "{case}: no observation");
+        let request = s.next_turns[&w].req.try_read().unwrap().unwrap();
+        assert_eq!(
+            request
+                .resources
+                .get(&ResourceID::InboundSignal(SigWrapper::from(
+                    Signal::SIGUSR1
+                ))),
+            Some(&Permission::W),
+            "{case}"
+        );
+        assert!(s.run_queue.contains_tid(w), "{case}");
+        assert_eq!(s.blocked.timed_waiters.thread_deadline(w), None, "{case}");
+        assert_eq!(fired, 1, "{case}: one expiry line: {named:?}");
+        assert_eq!(
+            s.take_sleep_interruption(w),
+            nanosleep.then_some(at(10)),
+            "{case}: a nanosleep notes the timer's due time"
+        );
+        assert!(b.permits.lock().unwrap().is_empty(), "{case}");
+        assert!(!s.backend_failed(), "{case}");
+    }
+}
+
+/// Guards for the timer wake above, each passing before it and after it: a
+/// POSIX timer of SIGALRM still takes the SIGALRM step alone, with one wake and
+/// one expiry line; a SIGUSR1 timer whose copy the process discards at
+/// generation (the leader ignores SIGUSR1) publishes nothing and wakes nothing,
+/// even with a recipient reported; and one the only thread blocks wakes
+/// nothing. The blocked case reports no recipient because the backend's
+/// `signal_recipients` returns only eligible live recipients
+/// (`ProcessSignalControl::signal_recipients`), and a thread that blocks the
+/// signal is not one: the case rests on that contract, and the KVM guest's
+/// blocked mode shows the backend keeping it.
+#[test]
+fn a_posix_timer_expiry_wakes_only_through_its_own_step_and_recipients() {
+    let usr1: u64 = 1 << (libc::SIGUSR1 - 1);
+    for case in [
+        "SIGALRM timer",
+        "ignored SIGUSR1 timer",
+        "blocked SIGUSR1 timer",
+    ] {
+        let (mut s, b) = fixture();
+        let (w, mm, site) = add(&mut s, 100, 100);
+        let (signal, sets) = match case {
+            "SIGALRM timer" => (
+                Signal::SIGALRM,
+                reverie::SignalSets::new(0, SIGALRM_BIT, 0, 0, SIGALRM_BIT),
+            ),
+            "ignored SIGUSR1 timer" => {
+                (Signal::SIGUSR1, reverie::SignalSets::new(0, 0, 0, usr1, 0))
+            }
+            _ => (
+                Signal::SIGUSR1,
+                reverie::SignalSets::new(0, usr1, usr1, 0, usr1),
+            ),
+        };
+        report_signal_sets(&b, 100, 100, sets);
+        let response = parked_pause(&mut s, w, mm, site);
+        s.committed_time = at(10);
+        s.dispatch_timed_signal(
+            at(10),
+            timed_waiters::SignalTimerId::Posix(DetPid::from_raw(100), 3),
+            timed_waiters::SignalTarget::Process(w),
+            timed_waiters::TimerSignal::Send(signal),
+            true,
+            at(10),
+        );
+        assert!(!s.backend_failed(), "{case}");
+        match case {
+            "SIGALRM timer" => b.recipients.lock().unwrap().push(SignalRecipient {
+                task: task(100, 100),
+            }),
+            "ignored SIGUSR1 timer" => b.signal_recipient_list.lock().unwrap().push((
+                libc::SIGUSR1,
+                SignalRecipient {
+                    task: task(100, 100),
+                },
+            )),
+            _ => {}
+        }
+        let name = if signal == Signal::SIGALRM {
+            "SIGALRM"
+        } else {
+            "SIGUSR1"
+        };
+        let ((), fired, named) = counting_alarm_lines_of(name, || {
+            s.select_parked_alarm().unwrap();
+            s.select_parked_alarm().unwrap();
+        });
+        let woken = case == "SIGALRM timer";
+        assert_eq!(
+            s.blocked.woken_sleeps.contains(&w),
+            woken,
+            "{case}: {named:?}"
+        );
+        assert_eq!(fired, usize::from(woken), "{case}: {named:?}");
+        if woken {
+            assert_eq!(s.first_alarm_taker(), Some(w), "{case}");
+        } else {
+            assert_eq!(
+                s.blocked.timed_waiters.thread_deadline(w),
+                Some(LogicalTime::INDEFINITE),
+                "{case}"
+            );
+        }
+        assert_eq!(
+            b.timer_publications.lock().unwrap().len(),
+            usize::from(case != "ignored SIGUSR1 timer"),
+            "{case}: published"
+        );
+        assert!(response.try_read().is_none(), "{case}: no observation");
+        assert!(b.permits.lock().unwrap().is_empty(), "{case}");
+        assert!(!s.backend_failed(), "{case}");
+    }
+}
+
+/// The receiver of a POSIX timer copy of another signal is the thread Linux's
+/// `complete_signal` chooses, parked or not (kernel/signal.c 963-997 at
+/// v7.1.3): the leader, which the expiry names, when it wants the signal, and
+/// otherwise the first thread that does on the walk from the process's
+/// `curr_target`, as ptrace's scheduler chooses it (`kernel_signal_choice`)
+/// and as the SIGALRM step does (`alarm_receiver`). A sibling parked in
+/// `pause`, or in a `nanosleep` whose deadline is ahead, is not that thread in
+/// these cases, and stays asleep: in "runnable leader" the leader wants
+/// SIGUSR1 and is queued to run; in "runnable sibling on the walk" the leader
+/// blocks SIGUSR1, and the walk from the leader reaches a runnable sibling
+/// before the parked one. The backend reports its eligible recipients in
+/// thread-ID order: the runnable thread and the parked one.
+#[test]
+fn a_posix_timer_expiry_of_another_signal_goes_to_the_thread_linux_chooses() {
+    let usr1: u64 = 1 << (libc::SIGUSR1 - 1);
+    for case in [
+        "runnable leader, pause",
+        "runnable leader, nanosleep",
+        "runnable sibling on the walk, pause",
+    ] {
+        let walk = case.starts_with("runnable sibling");
+        let nanosleep = case.ends_with("nanosleep");
+        let (mut s, b) = fixture();
+        let (leader, mm, _) = add(&mut s, 100, 100);
+        let (runnable, runnable_raw) = if walk {
+            let (v, _, _) = add(&mut s, 100, 101);
+            (v, 101)
+        } else {
+            (leader, 100)
+        };
+        let w_raw = if walk { 102 } else { 101 };
+        let (w, _, w_site) = add(&mut s, 100, w_raw);
+        let leader_blocks = if walk { usr1 } else { 0 };
+        report_signal_sets(
+            &b,
+            100,
+            100,
+            reverie::SignalSets::new(0, usr1, leader_blocks, 0, usr1),
+        );
+        if walk {
+            report_signal_sets(&b, 100, 101, reverie::SignalSets::new(0, usr1, 0, 0, usr1));
+        }
+        report_signal_sets(
+            &b,
+            100,
+            w_raw,
+            reverie::SignalSets::new(0, usr1, 0, 0, usr1),
+        );
+        file_ordinary(&mut s, runnable);
+        s.runqueue_push_back(runnable);
+        let response = if nanosleep {
+            sleep(&mut s, w, mm, w_site, 1_000)
+        } else {
+            parked_pause(&mut s, w, mm, w_site)
+        };
+        s.committed_time = at(10);
+        s.dispatch_timed_signal(
+            at(10),
+            timed_waiters::SignalTimerId::Posix(DetPid::from_raw(100), 3),
+            timed_waiters::SignalTarget::Process(leader),
+            timed_waiters::TimerSignal::Send(Signal::SIGUSR1),
+            true,
+            at(10),
+        );
+        assert!(!s.backend_failed(), "{case}");
+        for raw in [runnable_raw, w_raw] {
+            b.signal_recipient_list.lock().unwrap().push((
+                libc::SIGUSR1,
+                SignalRecipient {
+                    task: task(100, raw),
+                },
+            ));
+        }
+        let ((), fired, named) = counting_alarm_lines_of("SIGUSR1", || {
+            s.select_parked_alarm().unwrap();
+            s.select_parked_alarm().unwrap();
+        });
+        assert!(
+            !s.blocked.woken_sleeps.contains(&w),
+            "{case}: the parked sibling stays asleep: {named:?}"
+        );
+        let deadline = if nanosleep {
+            at(1_000)
+        } else {
+            LogicalTime::INDEFINITE
+        };
+        assert_eq!(
+            s.blocked.timed_waiters.thread_deadline(w),
+            Some(deadline),
+            "{case}"
+        );
+        assert!(response.try_read().is_none(), "{case}: no observation");
+        assert_eq!(fired, 0, "{case}: no expiry line: {named:?}");
+        assert!(b.permits.lock().unwrap().is_empty(), "{case}");
+        assert!(!s.backend_failed(), "{case}");
+    }
+}
+
+/// A POSIX timer copy of another signal that the backend reports coalesced
+/// with a copy already pending, as the timer's own earlier copy still queued
+/// is (Linux counts an overrun and chooses no thread then, kernel/signal.c
+/// 2060-2064 at v7.1.3), chooses no thread: with the backend reporting the
+/// parked thread as a recipient of the pending signal, nothing is woken and no
+/// expiry line is written (the `!receipt.coalesced` guard in
+/// `publish_posix_timer_expiry`).
+#[test]
+fn a_coalesced_posix_timer_copy_of_another_signal_wakes_nothing() {
+    let usr1: u64 = 1 << (libc::SIGUSR1 - 1);
+    for nanosleep in [false, true] {
+        let case = if nanosleep { "nanosleep" } else { "pause" };
+        let (mut s, b) = fixture();
+        let (w, mm, site) = add(&mut s, 100, 100);
+        report_signal_sets(&b, 100, 100, reverie::SignalSets::new(0, usr1, 0, 0, usr1));
+        let response = if nanosleep {
+            sleep(&mut s, w, mm, site, 1_000)
+        } else {
+            parked_pause(&mut s, w, mm, site)
+        };
+        b.coalesce.store(true, std::sync::atomic::Ordering::Relaxed);
+        s.committed_time = at(10);
+        s.dispatch_timed_signal(
+            at(10),
+            timed_waiters::SignalTimerId::Posix(DetPid::from_raw(100), 3),
+            timed_waiters::SignalTarget::Process(w),
+            timed_waiters::TimerSignal::Send(Signal::SIGUSR1),
+            true,
+            at(10),
+        );
+        assert!(!s.backend_failed(), "{case}");
+        assert_eq!(b.timer_publications.lock().unwrap().len(), 1, "{case}");
+        b.signal_recipient_list.lock().unwrap().push((
+            libc::SIGUSR1,
+            SignalRecipient {
+                task: task(100, 100),
+            },
+        ));
+        let ((), fired, named) = counting_alarm_lines_of("SIGUSR1", || {
+            s.select_parked_alarm().unwrap();
+            s.select_parked_alarm().unwrap();
+        });
+        assert!(
+            !s.blocked.woken_sleeps.contains(&w),
+            "{case}: a coalesced copy wakes nothing: {named:?}"
+        );
+        let deadline = if nanosleep {
+            at(1_000)
+        } else {
+            LogicalTime::INDEFINITE
+        };
+        assert_eq!(
+            s.blocked.timed_waiters.thread_deadline(w),
+            Some(deadline),
+            "{case}"
+        );
+        assert!(response.try_read().is_none(), "{case}: no observation");
+        assert_eq!(fired, 0, "{case}: {named:?}");
+        assert!(b.permits.lock().unwrap().is_empty(), "{case}");
+        assert!(!s.backend_failed(), "{case}");
+    }
 }

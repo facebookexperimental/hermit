@@ -8246,6 +8246,7 @@ impl Scheduler {
             self.shared_queue_scheduler_signals.remove(detpid);
             self.signal_curr_targets.remove(detpid);
             self.parked.published_parent_death_signals.remove(detpid);
+            self.parked.published_timer_signals.remove(detpid);
             // The generation stays, so that no publication older than one
             // already taken can bring dispositions back.
             if let Some(published) = self.published_dispositions.get_mut(detpid) {
