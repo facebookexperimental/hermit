@@ -56,7 +56,6 @@ rust_library(
         "//hermetic_infra/hermit/detcore-model:canonical_test_epoch.rs": "detcore-model/src/canonical_test_epoch.rs",
         "//hermetic_infra/hermit/hermit-cli:canonical_verdict.rs": "mapped/hermit-cli/canonical_verdict.rs",
         "//hermetic_infra/hermit/hermit-cli:logdiff_report.rs": "mapped/hermit-cli/logdiff_report.rs",
-        "//hermetic_infra/hermit/hermit-cli:proc_locks_lease.rs": "mapped/hermit-cli/proc_locks_lease.rs",
         "//hermetic_infra/hermit/hermit-cli:verify_run_record.rs": "mapped/hermit-cli/verify_run_record.rs",
         "//hermetic_infra/hermit/scripts:validate_corpus.rs": "mapped/scripts/validate_corpus.rs",
         "//hermetic_infra/hermit/scripts:validate_generator.rs": "mapped/scripts/validate_generator.rs",

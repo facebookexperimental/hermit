@@ -8,24 +8,19 @@
 
 #[path = "common/hermit_binary.rs"]
 mod hermit_test;
-#[path = "common/proc_locks_lease.rs"]
-mod proc_locks_lease;
 
 use std::env;
 use std::ffi::CString;
 use std::ffi::OsStr;
 use std::fs;
 use std::fs::File;
-use std::fs::FileTimes;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs as unix_fs;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
@@ -35,449 +30,6 @@ use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
-use std::time::SystemTime;
-
-use proc_locks_lease::*;
-
-struct ProcLocksSnapshotLease {
-    _file: File,
-}
-
-fn acquire_proc_locks_snapshot_lease() -> ProcLocksSnapshotLease {
-    let expected_uid = effective_uid();
-    let fallback = PathBuf::from(format!("/run/user/{expected_uid}"));
-    let configured = env::var_os("XDG_RUNTIME_DIR");
-    let runtime_directory = validated_runtime_directory(
-        configured.as_deref(),
-        &fallback,
-        &shared_runtime_directory(expected_uid),
-        expected_uid,
-    )
-    .expect("validate proc-locks runtime directory");
-    let host_identity = env::var_os("HERMIT_PROC_LOCKS_LEASE_ID");
-    proc_locks_snapshot_lease_in(&runtime_directory, expected_uid, host_identity.as_deref())
-}
-
-/// The fixture's lease in `runtime_directory`, bound to `host_identity` when
-/// the pinned launcher recorded one, held with a blocking flock.
-fn proc_locks_snapshot_lease_in(
-    runtime_directory: &Path,
-    expected_uid: u32,
-    host_identity: Option<&OsStr>,
-) -> ProcLocksSnapshotLease {
-    let file = open_proc_locks_snapshot_lease_file(runtime_directory, expected_uid)
-        .expect("open proc-locks snapshot lease");
-    validate_proc_locks_host_identity(&file, host_identity)
-        .expect("bind proc-locks snapshot lease to the host inode");
-    loop {
-        // SAFETY: `file` owns this valid descriptor and remains alive in the
-        // returned guard. BSD flock is released by the kernel if the process dies.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            break;
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != ErrorKind::Interrupted {
-            panic!("acquire proc-locks snapshot lease: {error}");
-        }
-    }
-    refresh_lease_times(&file).expect("refresh the proc-locks snapshot lease's times");
-    ProcLocksSnapshotLease { _file: file }
-}
-
-#[test]
-fn proc_locks_snapshot_lease_rejects_unsafe_paths() {
-    let expected_uid = effective_uid();
-    let root = tempfile::Builder::new()
-        .prefix("proc-locks-lease-safety-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .expect("create proc-locks lease safety directory");
-    let safe = root.path().join("safe");
-    fs::create_dir(&safe).expect("create private runtime directory");
-    fs::set_permissions(&safe, fs::Permissions::from_mode(0o700))
-        .expect("make runtime directory private");
-
-    // Never created by these assertions: each finds an existing candidate first.
-    let unused_shared = root.path().join("unused-shared");
-    assert_eq!(
-        validated_runtime_directory(Some(safe.as_os_str()), &safe, &unused_shared, expected_uid)
-            .expect("accept safe runtime directory"),
-        safe
-    );
-    for configured in [None, Some(OsStr::new("")), Some(OsStr::new("relative"))] {
-        assert_eq!(
-            validated_runtime_directory(configured, &safe, &unused_shared, expected_uid)
-                .expect("fall back from an absent or non-absolute runtime directory"),
-            safe
-        );
-    }
-    // A relative fallback refuses before any lookup, whether or not it exists.
-    assert_eq!(
-        validated_runtime_directory(None, Path::new("relative"), &unused_shared, expected_uid)
-            .expect_err("reject a relative fallback runtime directory")
-            .kind(),
-        ErrorKind::InvalidInput
-    );
-
-    let unsafe_directory = root.path().join("unsafe");
-    fs::create_dir(&unsafe_directory).expect("create unsafe runtime directory");
-    fs::set_permissions(&unsafe_directory, fs::Permissions::from_mode(0o755))
-        .expect("make runtime directory unsafe");
-    assert_eq!(
-        validated_runtime_directory(
-            Some(unsafe_directory.as_os_str()),
-            &safe,
-            &unused_shared,
-            expected_uid
-        )
-        .expect_err("reject group/world-accessible runtime directory")
-        .kind(),
-        ErrorKind::PermissionDenied
-    );
-
-    let runtime_symlink = root.path().join("runtime-symlink");
-    unix_fs::symlink(&safe, &runtime_symlink).expect("create runtime-directory symlink fixture");
-    assert_eq!(
-        validated_runtime_directory(
-            Some(runtime_symlink.as_os_str()),
-            &safe,
-            &unused_shared,
-            expected_uid
-        )
-        .expect_err("reject symlink runtime directory")
-        .kind(),
-        ErrorKind::InvalidInput
-    );
-    assert!(
-        !unused_shared.exists(),
-        "an existing candidate came first every time"
-    );
-
-    let safe_file = open_proc_locks_snapshot_lease_file(&safe, expected_uid)
-        .expect("accept private regular lease file");
-    assert_eq!(
-        safe_file.metadata().expect("stat safe lease file").mode() & 0o077,
-        0
-    );
-    let metadata = safe_file.metadata().expect("stat host identity fixture");
-    let identity = format!("{}:{}", metadata.dev(), metadata.ino());
-    validate_proc_locks_host_identity(&safe_file, None)
-        .expect("native lease needs no mount identity");
-    validate_proc_locks_host_identity(&safe_file, Some(OsStr::new(&identity)))
-        .expect("accept exact host inode");
-    let other_file = File::create(safe.join("different-inode")).expect("create distinct inode");
-    assert_eq!(
-        validate_proc_locks_host_identity(&other_file, Some(OsStr::new(&identity)))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidData
-    );
-    for malformed in [
-        "",
-        "1",
-        "1:2:3",
-        "+1:2",
-        "1:",
-        "x:2",
-        "18446744073709551616:2",
-    ] {
-        assert_eq!(
-            validate_proc_locks_host_identity(&safe_file, Some(OsStr::new(malformed)))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::InvalidInput
-        );
-    }
-    drop(safe_file);
-
-    let lease_path = safe.join(PROC_LOCKS_LEASE_NAME);
-    fs::set_permissions(&lease_path, fs::Permissions::from_mode(0o666))
-        .expect("make existing lease file unsafe");
-    assert_eq!(
-        open_proc_locks_snapshot_lease_file(&safe, expected_uid)
-            .expect_err("reject group/world-accessible lease file")
-            .kind(),
-        ErrorKind::PermissionDenied
-    );
-
-    fs::remove_file(&lease_path).expect("remove unsafe lease fixture");
-    let fifo_path = CString::new(lease_path.as_os_str().as_bytes())
-        .expect("lease fixture path must not contain NUL");
-    // SAFETY: `fifo_path` is a valid NUL-terminated path and mode has no
-    // additional preconditions.
-    assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
-    assert_eq!(
-        open_proc_locks_snapshot_lease_file(&safe, expected_uid)
-            .expect_err("reject openable nonregular lease file")
-            .kind(),
-        ErrorKind::InvalidInput
-    );
-    fs::remove_file(&lease_path).expect("remove nonregular lease fixture");
-
-    let symlink_target = safe.join("symlink-target");
-    fs::write(&symlink_target, b"").expect("create lease symlink target");
-    unix_fs::symlink(&symlink_target, &lease_path).expect("create lease symlink fixture");
-    assert!(
-        open_proc_locks_snapshot_lease_file(&safe, expected_uid).is_err(),
-        "symlink lease path must be refused"
-    );
-
-    // The manifest consumer uses this same inode with an absolute deadline;
-    // neither contention nor retry may start a fresh wait budget.
-    fs::remove_file(&lease_path).unwrap();
-    let open = || open_proc_locks_snapshot_lease_file(&safe, expected_uid).unwrap();
-    let first = lock_until(open(), Instant::now() + Duration::from_secs(1)).unwrap();
-    let deadline = Instant::now() + Duration::from_millis(20);
-    assert_eq!(
-        lock_until(open(), deadline).unwrap_err().kind(),
-        ErrorKind::TimedOut
-    );
-    assert!(Instant::now() >= deadline);
-    drop(first);
-    assert_eq!(
-        lock_until(open(), deadline).unwrap_err().kind(),
-        ErrorKind::TimedOut
-    );
-    let released = lock_until(open(), Instant::now() + Duration::from_secs(1)).unwrap();
-    drop(released);
-}
-
-// The fbsource sudo lanes run as root and forward XDG_RUNTIME_DIR=/run/user/0,
-// which root, with no login session, never has: every proc-locks cell there
-// failed "proc-locks snapshot lease: No such file or directory" before its
-// guest ran. A runtime directory that does not exist is unusable; with no
-// /run/user/<uid> either, the lease lives in the one shared per-user directory,
-// created owner-only, and is never skipped.
-#[test]
-fn proc_locks_lease_falls_back_from_missing_runtime_directories() {
-    let expected_uid = effective_uid();
-    let root = tempfile::Builder::new()
-        .prefix("proc-locks-lease-fallback-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .expect("create proc-locks lease fallback directory");
-    let stale = root.path().join("run-user-0");
-    let missing_fallback = root.path().join("no-run-user");
-    let shared = root.path().join("shared");
-
-    // A stale configured directory and no fallback: the shared one, created
-    // owner-only, holds the lease.
-    assert_eq!(
-        validated_runtime_directory(
-            Some(stale.as_os_str()),
-            &missing_fallback,
-            &shared,
-            expected_uid
-        )
-        .expect("fall back from a stale runtime directory to the shared one"),
-        shared
-    );
-    let metadata = fs::symlink_metadata(&shared).expect("stat created shared directory");
-    assert!(metadata.file_type().is_dir());
-    assert_eq!(metadata.uid(), expected_uid);
-    assert_eq!(metadata.mode() & 0o077, 0);
-    assert!(
-        !stale.exists(),
-        "a stale configured directory is never created"
-    );
-
-    // A stale configured directory and an existing fallback: the fallback.
-    let fallback = root.path().join("run-user");
-    fs::create_dir(&fallback).expect("create fallback runtime directory");
-    fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700))
-        .expect("make fallback runtime directory private");
-    assert_eq!(
-        validated_runtime_directory(Some(stale.as_os_str()), &fallback, &shared, expected_uid)
-            .expect("fall back from a stale runtime directory to /run/user/<uid>"),
-        fallback
-    );
-
-    // Only a candidate that does not exist is skipped. Any other lookup error
-    // refuses, as on base: here ENOTDIR, a path through a regular file, which
-    // holds for root too. Nothing falls through to the shared directory.
-    let regular = root.path().join("regular-file");
-    fs::write(&regular, b"").expect("create regular-file fixture");
-    let below_file = regular.join("run-user");
-    let untouched_shared = root.path().join("untouched-shared");
-    assert_eq!(
-        validated_runtime_directory(
-            Some(below_file.as_os_str()),
-            &fallback,
-            &untouched_shared,
-            expected_uid
-        )
-        .expect_err("refuse a configured runtime directory below a regular file")
-        .kind(),
-        ErrorKind::NotADirectory
-    );
-    assert_eq!(
-        validated_runtime_directory(None, &below_file, &untouched_shared, expected_uid)
-            .expect_err("refuse a fallback runtime directory below a regular file")
-            .kind(),
-        ErrorKind::NotADirectory
-    );
-    assert!(
-        !untouched_shared.exists(),
-        "a refused lookup never falls through to the shared directory"
-    );
-
-    // Two acquirers in the shared directory serialize: the second times out
-    // while the first holds the lease, and takes it once the first drops it.
-    let open = || open_proc_locks_snapshot_lease_file(&shared, expected_uid).expect("open lease");
-    let first = lock_until(open(), Instant::now() + Duration::from_secs(5)).expect("first lease");
-    assert_eq!(
-        lock_until(open(), Instant::now() + Duration::from_millis(200))
-            .expect_err("a second acquirer must wait for the first")
-            .kind(),
-        ErrorKind::TimedOut
-    );
-    drop(first);
-    lock_until(open(), Instant::now() + Duration::from_secs(5))
-        .expect("the second acquirer takes the released lease");
-
-    // An existing shared directory that is not owner-only, or is a symlink,
-    // refuses: the fallback is validated exactly like the other candidates.
-    let unsafe_shared = root.path().join("unsafe-shared");
-    fs::create_dir(&unsafe_shared).expect("create unsafe shared directory");
-    fs::set_permissions(&unsafe_shared, fs::Permissions::from_mode(0o755))
-        .expect("make shared directory unsafe");
-    assert_eq!(
-        validated_runtime_directory(None, &missing_fallback, &unsafe_shared, expected_uid)
-            .expect_err("reject group/world-accessible shared directory")
-            .kind(),
-        ErrorKind::PermissionDenied
-    );
-    let shared_symlink = root.path().join("shared-symlink");
-    unix_fs::symlink(&shared, &shared_symlink).expect("create shared-directory symlink fixture");
-    assert_eq!(
-        validated_runtime_directory(None, &missing_fallback, &shared_symlink, expected_uid)
-            .expect_err("reject symlink shared directory")
-            .kind(),
-        ErrorKind::InvalidInput
-    );
-    assert_eq!(
-        validated_runtime_directory(None, &missing_fallback, Path::new("relative"), expected_uid)
-            .expect_err("reject a relative shared directory")
-            .kind(),
-        ErrorKind::InvalidInput
-    );
-    // The production path is one fixed host path per user.
-    assert_eq!(
-        shared_runtime_directory(expected_uid),
-        PathBuf::from(format!("/tmp/hermit-proc-locks-{expected_uid}"))
-    );
-}
-
-// Periodic /tmp cleaners delete files left untouched for days, so taking the
-// lease refreshes the lease file's access and modification times: a lease file
-// in use never looks stale.
-#[test]
-fn proc_locks_lease_refreshes_its_times_on_acquisition() {
-    let expected_uid = effective_uid();
-    let root = tempfile::Builder::new()
-        .prefix("proc-locks-lease-times-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .expect("create proc-locks lease times directory");
-    let stale = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
-    let age_the_lease_file = || {
-        let file =
-            open_proc_locks_snapshot_lease_file(root.path(), expected_uid).expect("open lease");
-        file.set_times(FileTimes::new().set_accessed(stale).set_modified(stale))
-            .expect("age the lease file");
-        file
-    };
-    let assert_refreshed = |who: &str| {
-        let metadata =
-            fs::metadata(root.path().join(PROC_LOCKS_LEASE_NAME)).expect("stat the lease file");
-        for (name, time) in [
-            ("modification", metadata.modified()),
-            ("access", metadata.accessed()),
-        ] {
-            let time = time.expect("read a lease file time");
-            let age = SystemTime::now().duration_since(time).unwrap_or_default();
-            assert!(
-                time > stale && age < Duration::from_secs(60),
-                "{who} taking the lease refreshes its {name} time"
-            );
-        }
-    };
-
-    // The runner's path: lock_until.
-    let held = lock_until(
-        age_the_lease_file(),
-        Instant::now() + Duration::from_secs(5),
-    )
-    .expect("take the lease");
-    assert_refreshed("the runner");
-    drop(held);
-
-    // The integration fixture's path: its own blocking flock.
-    drop(age_the_lease_file());
-    let held = proc_locks_snapshot_lease_in(root.path(), expected_uid, None);
-    assert_refreshed("the fixture");
-    drop(held);
-}
-
-// A refusal names what it refused; the operating system's own errors name no
-// path.
-#[test]
-fn proc_locks_lease_refusals_name_the_refused_path() {
-    let expected_uid = effective_uid();
-    let root = tempfile::Builder::new()
-        .prefix("proc-locks-lease-refusals-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .expect("create proc-locks lease refusals directory");
-    let unused_shared = root.path().join("unused-shared");
-
-    let unsafe_directory = root.path().join("unsafe");
-    fs::create_dir(&unsafe_directory).expect("create unsafe runtime directory");
-    fs::set_permissions(&unsafe_directory, fs::Permissions::from_mode(0o755))
-        .expect("make runtime directory unsafe");
-    let message = validated_runtime_directory(
-        Some(unsafe_directory.as_os_str()),
-        &unused_shared,
-        &unused_shared,
-        expected_uid,
-    )
-    .expect_err("reject group/world-accessible runtime directory")
-    .to_string();
-    assert!(
-        message.contains(&unsafe_directory.display().to_string()) && message.contains("0755"),
-        "the refusal names the directory and its mode: {message}"
-    );
-
-    let regular = root.path().join("regular-file");
-    fs::write(&regular, b"").expect("create regular-file fixture");
-    let below_file = regular.join("run-user");
-    let message = validated_runtime_directory(
-        Some(below_file.as_os_str()),
-        &unused_shared,
-        &unused_shared,
-        expected_uid,
-    )
-    .expect_err("refuse a runtime directory below a regular file")
-    .to_string();
-    assert!(
-        message.contains(&below_file.display().to_string()),
-        "the operating system's refusal names the path: {message}"
-    );
-    assert!(
-        !unused_shared.exists(),
-        "no refusal reached the shared directory"
-    );
-
-    let lease_directory = root.path().join("lease");
-    fs::create_dir(&lease_directory).expect("create lease directory");
-    let target = lease_directory.join("target");
-    fs::write(&target, b"").expect("create symlink target");
-    let lease = lease_directory.join(PROC_LOCKS_LEASE_NAME);
-    unix_fs::symlink(&target, &lease).expect("create lease-file symlink fixture");
-    let message = open_proc_locks_snapshot_lease_file(&lease_directory, expected_uid)
-        .expect_err("refuse a symlinked lease file")
-        .to_string();
-    assert!(
-        message.contains(&lease.display().to_string()),
-        "the refusal names the lease file: {message}"
-    );
-}
 
 fn build_guest(repository: &Path, build_root: &Path, name: &str, api: &str) -> std::path::PathBuf {
     fs::create_dir_all(build_root).expect("failed to create proc-locks build directory");
@@ -567,8 +119,19 @@ fn guest_command(
     command
 }
 
-fn run_guest(guest: &Path, verify_json: Option<&Path>) -> Output {
-    run_guest_on("ptrace", guest, &[], verify_json)
+/// Run `guest`, a build of `tests/c/proc_locks.c`, on the ptrace backend with
+/// `folder` as its `E2E_FIXTURE_DIR`. The guest locks its two files there, so
+/// two runs given different folders never lock the same file, however they
+/// overlap.
+fn run_guest(guest: &Path, folder: &Path, verify_json: Option<&Path>) -> Output {
+    let fixture_dir = format!("E2E_FIXTURE_DIR={}", folder.display());
+    run_guest_on_with(
+        "ptrace",
+        &["--strict", "--env", &fixture_dir],
+        guest,
+        &[],
+        verify_json,
+    )
 }
 
 /// Require the `--verify-strict` report at `report` to show bitwise parity
@@ -602,13 +165,9 @@ fn assert_bitwise_parity(label: &str, report: &Path, output: &Output) {
 #[test]
 fn proc_locks_consumers_are_deterministic_under_strict_verify() {
     // Linux exposes OFD locks from other PID namespaces because those locks
-    // have no owning PID. Detcore now drops every row the guest does not own
+    // have no owning PID. Detcore drops every row the guest does not own
     // (`host_locks_stay_out_of_the_guests_proc_locks_*` below is the control),
-    // so this lease no longer decides the result; it stays until its
-    // validation wiring is retired. The host-side BSD flock is PID-owned, so
-    // it is hidden from the guest snapshot and released if the test process
-    // dies.
-    let _lease = acquire_proc_locks_snapshot_lease();
+    // so this test takes no lease and needs none.
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("hermit-cli should be inside the repository");
@@ -617,7 +176,9 @@ fn proc_locks_consumers_are_deterministic_under_strict_verify() {
 
     for (name, api) in [("fcntl", "1"), ("lockf", "2"), ("ofd-fcntl", "3")] {
         let guest = build_guest(repository, &build_root, name, api);
-        let strict = run_guest(&guest, None);
+        let folder = build_root.join(format!("{name}-folder"));
+        fs::create_dir_all(&folder).expect("failed to create the guest's lock folder");
+        let strict = run_guest(&guest, &folder, None);
         let strict_out = String::from_utf8_lossy(&strict.stdout);
         let strict_err = String::from_utf8_lossy(&strict.stderr);
         assert!(
@@ -630,7 +191,7 @@ fn proc_locks_consumers_are_deterministic_under_strict_verify() {
         );
 
         let report = build_root.join(format!("{name}-verify.json"));
-        let output = run_guest(&guest, Some(&report));
+        let output = run_guest(&guest, &folder, Some(&report));
         assert_bitwise_parity(name, &report, &output);
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -645,8 +206,7 @@ const CONCURRENT_MODE: &str = "HERMIT_PROC_LOCKS_CONCURRENT_MODE";
 const CONCURRENT_ROOT: &str = "HERMIT_PROC_LOCKS_CONCURRENT_ROOT";
 const CONCURRENT_GUEST: &str = "HERMIT_PROC_LOCKS_CONCURRENT_GUEST";
 const VERIFY_MODE: &str = "verify";
-const LOUD_HOLDER_MODE: &str = "loud-holder";
-const WAITER_MODE: &str = "waiter";
+const LOUD_MODE: &str = "loud-worker";
 
 struct ProcLocksWorker {
     index: usize,
@@ -666,7 +226,7 @@ fn spawn_proc_locks_worker(root: &Path, guest: &Path, index: usize, mode: &str) 
             .env(CONCURRENT_GUEST, guest)
             .args([
                 "--exact",
-                "concurrent_proc_locks_consumers_are_serialized_across_processes",
+                "concurrent_proc_locks_consumers_stay_deterministic_without_serialization",
                 "--nocapture",
             ])
             .stdout(Stdio::from(
@@ -737,43 +297,38 @@ fn run_proc_locks_worker() -> bool {
             let guest = PathBuf::from(
                 env::var_os(CONCURRENT_GUEST).expect("concurrent proc-locks worker lacks guest"),
             );
-            let _lease = acquire_proc_locks_snapshot_lease();
+            // Every worker locks the files of a folder of its own: the three
+            // runs overlap, and share the guest binary but not a lock file.
+            let folder = root.join(format!("worker-{}-folder", worker.to_string_lossy()));
+            fs::create_dir_all(&folder).expect("create the worker's lock folder");
             let report = root.join(format!("worker-{}-verify.json", worker.to_string_lossy()));
-            let output = run_guest(&guest, Some(&report));
+            let output = run_guest(&guest, &folder, Some(&report));
             assert_bitwise_parity(
                 &format!("concurrent proc-locks worker {}", worker.to_string_lossy()),
                 &report,
                 &output,
             );
         }
-        LOUD_HOLDER_MODE => {
-            let _lease = acquire_proc_locks_snapshot_lease();
-            fs::write(root.join("holder-ready"), b"ready\n")
-                .expect("publish loud holder readiness");
+        LOUD_MODE => {
             let mut stderr = std::io::stderr().lock();
             stderr
                 .write_all(&vec![b'x'; 128 * 1024])
                 .expect("write loud worker output");
             stderr.flush().expect("flush loud worker output");
-            panic!("intentional loud-holder failure");
-        }
-        WAITER_MODE => {
-            while !root.join("holder-ready").exists() {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for loud proc-locks holder"
-                );
-                thread::sleep(Duration::from_millis(10));
-            }
-            let _lease = acquire_proc_locks_snapshot_lease();
+            panic!("intentional loud-worker failure");
         }
         _ => panic!("unknown concurrent proc-locks worker mode {mode:?}"),
     }
     true
 }
 
+/// Three processes verify the same guest at once, with nothing serializing
+/// them and each locking the files of a folder of its own. A snapshot that
+/// showed another guest's rows, which here are the very rows the other two
+/// workers hold while this one reads, would fail the guest's own checks or
+/// differ between the two runs of the verification.
 #[test]
-fn concurrent_proc_locks_consumers_are_serialized_across_processes() {
+fn concurrent_proc_locks_consumers_stay_deterministic_without_serialization() {
     const WORKERS: usize = 3;
     if run_proc_locks_worker() {
         return;
@@ -805,42 +360,22 @@ fn concurrent_proc_locks_consumers_are_serialized_across_processes() {
 }
 
 #[test]
-fn loud_later_worker_cannot_deadlock_output_collection() {
+fn a_loud_failing_worker_cannot_deadlock_output_collection() {
     let root = tempfile::Builder::new()
         .prefix("proc-locks-loud-worker-")
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .expect("create loud-worker control directory");
     let placeholder_guest = root.path().join("unused-guest");
-    let waiter = spawn_proc_locks_worker(root.path(), &placeholder_guest, 0, WAITER_MODE);
-    let mut loud_holder =
-        spawn_proc_locks_worker(root.path(), &placeholder_guest, 1, LOUD_HOLDER_MODE);
-    wait_for_workers(root.path(), 2);
+    let loud_worker = spawn_proc_locks_worker(root.path(), &placeholder_guest, 0, LOUD_MODE);
+    wait_for_workers(root.path(), 1);
 
-    // Wait for worker 0 first on purpose. If worker 1 wrote to an undrained
-    // pipe while holding the lease, this ordering would deadlock worker 0.
-    let (waiter_success, waiter_stdout, waiter_stderr) = finish_proc_locks_worker(waiter);
-    // Observe the holder without adding a blocking wait to the failed waiter
-    // path. These are current regular-file diagnostics, not an inferred exit.
-    let holder_status = loud_holder
-        .child
-        .try_wait()
-        .expect("observe loud-holder status");
-    let holder_stdout_now = fs::read(&loud_holder.stdout).expect("read current holder stdout");
-    let holder_stderr_now = fs::read(&loud_holder.stderr).expect("read current holder stderr");
+    // The worker writes more than a pipe holds, then fails. Its output goes to
+    // regular files, so collecting it neither blocks nor loses any of it.
+    let (success, _, stderr) = finish_proc_locks_worker(loud_worker);
+    assert!(!success, "the loud worker unexpectedly succeeded");
     assert!(
-        waiter_success,
-        "waiter failed\nstdout:\n{}\nstderr:\n{}\nholder status now: {:?}\nholder stdout now:\n{}\nholder stderr now:\n{}",
-        String::from_utf8_lossy(&waiter_stdout),
-        String::from_utf8_lossy(&waiter_stderr),
-        holder_status,
-        String::from_utf8_lossy(&holder_stdout_now),
-        String::from_utf8_lossy(&holder_stderr_now)
-    );
-    let (holder_success, _, holder_stderr) = finish_proc_locks_worker(loud_holder);
-    assert!(!holder_success, "loud holder unexpectedly succeeded");
-    assert!(
-        holder_stderr.len() > 64 * 1024,
-        "loud holder did not exceed a typical pipe capacity"
+        stderr.len() > 64 * 1024,
+        "the loud worker's stderr did not exceed a typical pipe capacity"
     );
 }
 

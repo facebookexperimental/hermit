@@ -79,12 +79,6 @@ pub mod nextest_cohort;
 pub mod nextest_cpu;
 pub mod parity;
 pub mod parity_outcomes;
-#[cfg_attr(
-    not(buck_build),
-    path = "../../../hermit-cli/tests/common/proc_locks_lease.rs"
-)]
-#[cfg_attr(buck_build, path = "../mapped/hermit-cli/proc_locks_lease.rs")]
-mod proc_locks_lease;
 pub mod retired_ids;
 pub mod runner;
 pub mod self_test_selection;

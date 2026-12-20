@@ -840,7 +840,6 @@ hermit_host_test(
     for name, src in [
         ("canonical_verdict.rs", "src/canonical_verdict.rs"),
         ("logdiff_report.rs", "src/logdiff_report.rs"),
-        ("proc_locks_lease.rs", "tests/common/proc_locks_lease.rs"),
         ("verify_run_record.rs", "src/verify_run_record.rs"),
     ]
 ]

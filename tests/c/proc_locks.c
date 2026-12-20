@@ -110,6 +110,16 @@ static int open_and_read(const char* path, char* snapshot) {
  * provider holds a record lock (F_SETLK, lockf) as an OFD lock, whose
  * /proc/locks rows Hermit refuses by name
  * (https://github.com/rrnewton/reverie/issues/1223).
+ *
+ * The two files it locks are made in the folder E2E_FIXTURE_DIR names. The
+ * cell runner makes that folder for each cell run (the host folder in replay
+ * mode, the one bound at /tmp/e2e/fixtures in verify mode), and a test that
+ * runs this guest makes one for each run it starts, so two runs that overlap
+ * never lock the same file. The path is the cell's own and the same in a
+ * recording and its replay. (The files were /tmp/hermit-proc-locks-N-a and -b,
+ * which every run on a host shared wherever Hermit leaves the guest the host's
+ * /tmp, as `hermit record start` does and `hermit run` does not: the second of
+ * two overlapping runs failed its first lock.)
  */
 int main(int argc, char** argv) {
   int rendered = argc > 1 && strcmp(argv[1], "rendered") == 0;
@@ -117,15 +127,31 @@ int main(int argc, char** argv) {
   if (argc > 3 || (argc >= 2 && !rendered) || (argc == 3 && !ofd)) {
     return 2;
   }
-  char first_path[96];
-  char second_path[96];
-  snprintf(
-      first_path, sizeof(first_path), "/tmp/hermit-proc-locks-%d-a", LOCK_API);
-  snprintf(
-      second_path,
-      sizeof(second_path),
-      "/tmp/hermit-proc-locks-%d-b",
-      LOCK_API);
+  const char* folder = getenv("E2E_FIXTURE_DIR");
+  if (folder == NULL || folder[0] == '\0') {
+    fputs(
+        "proc_locks: E2E_FIXTURE_DIR must name a folder that this run alone "
+        "uses\n",
+        stderr);
+    return 2;
+  }
+  char first_path[4096];
+  char second_path[4096];
+  if (snprintf(
+          first_path,
+          sizeof(first_path),
+          "%s/hermit-proc-locks-%d-a",
+          folder,
+          LOCK_API) >= (int)sizeof(first_path) ||
+      snprintf(
+          second_path,
+          sizeof(second_path),
+          "%s/hermit-proc-locks-%d-b",
+          folder,
+          LOCK_API) >= (int)sizeof(second_path)) {
+    fputs("proc_locks: E2E_FIXTURE_DIR names too long a path\n", stderr);
+    return 2;
+  }
   int first = open(first_path, O_CREAT | O_RDWR | O_TRUNC, 0600);
   int second = open(second_path, O_CREAT | O_RDWR | O_TRUNC, 0600);
   if (first < 0 || second < 0 || take_lock(first, ofd) < 0 ||
