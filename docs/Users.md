@@ -10,22 +10,21 @@ Hermit, by the Hermetic Infra Team, launches programs in a special sandbox to co
 
 Hermit is a middleware (or “sentry”) that sits between the guest process and the OS, accepting guest system call requests on one side, and producing sending system calls to the real Linux kernel on the other side.
 
-Hermit currently supports x86_64 Linux and can be run via:
+Hermit currently supports x86_64 Linux. To get a `hermit` binary, build it from
+this repository as the [README](../README.md#install-from-source) describes; the commands
+below assume `hermit` is on your `PATH` (for example `target/install_pkg/hermit`
+after a release build).
 
+And here's a minimal demo of running inside hermit's deterministic environment,
+from the root of this repository:
 ```
-~/fbsource/fbcode/hermetic_infra/hermit/hermit
-```
-
-And here's a minimal demo of running inside hermit's deterministic environment:
-```
-$ cd ~/fbsource/fbcode/hermetic_infra/hermit/
 $ ./examples/race.sh
 bbbbbbaa (... nondeterministic output...)
-$ ./hermit run --strict --epoch=2026-01-01T00:00:00Z ./examples/race.sh
+$ hermit run --strict --epoch=2026-01-01T00:00:00Z -- ./examples/race.sh
 abababab (... deterministic racing processes...)
 ```
 
-Deterministic execution is the default: `./hermit run ./examples/race.sh`
+Deterministic execution is the default: `hermit run -- ./examples/race.sh`
 runs the same way, taking its virtual-time epoch from the host clock and
 reporting it so the run can be repeated. `--strict` also requires every input
 of the run on the command line, so it needs `--epoch` (or `HERMIT_EPOCH`). See
@@ -51,7 +50,6 @@ for message queues (see [USER_GUIDE.md](USER_GUIDE.md)).
 
 ## Further reading
 
-* Find hermit [CLI examples here](https://fb.workplace.com/notes/hermetic-infra-fyi/hermit-tech-preview-a-linux-reproducibility-tool/244656753248444/)
-* See demos in [this tech talk](https://fb.workplace.com/groups/591973351138875/permalink/1132872253715646/).
-* [This talk](https://fb.workplace.com/groups/591973351138875/posts/1533285603674307) shows concurrency testing with hermit "chaos" mode.
-* [This talk](https://fb.workplace.com/groups/hermit.fyi/post
+* The [introductory blog post](https://developers.facebook.com/blog/post/2022/11/22/hermit-deterministic-linux-testing/) gives an overview of Hermit and what it's for.
+* [USER_GUIDE.md](USER_GUIDE.md) covers the CLI, including record/replay and chaos mode.
+* [ARCHITECTURE.md](ARCHITECTURE.md) explains how Hermit works inside.
