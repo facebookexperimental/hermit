@@ -11,15 +11,15 @@
 # resolved graph (cargo metadata + TOML-parsed lockfiles), so manifest
 # formatting games cannot slip it.
 #
-#   1. today's graph passes with the exact debt its scope still has:
-#      none on the Cargo surfaces, which the pin advance paid, and the
-#      KVM maps extension flagged where the real Buck closure is judged
+#   1. today's graph passes with no debt in any scope, and a judged
+#      Buck closure names a nonzero root and label count, so a silent
+#      Buck leg can't pass as a clean one
 #   2. a planted reverie-linuxemu-ext-* path dependency refuses
 #   3. features on their own line (spread table) refuses [seat bypass a]
 #   4. a multiline renamed key (package = "...") refuses [seat bypass b]
-#   5. an expired allow-until refuses a planted reverie-procfs; past
-#      2026-12-31 the real Buck debt refuses where present, while the
-#      debt-free Cargo graph still passes with none flagged
+#   5. an expired planted allow-until refuses a planted
+#      reverie-procfs, while the real graph passes with none flagged
+#      at a date past every entry it used to carry
 #   6. the same planted extension under a Sapling (sl) scope refuses
 #   7. a directory under no VCS errors closed (rc 2), never guesses
 #   8. an Eden-shaped Sapling checkout nested in an outer git repo is
@@ -32,7 +32,10 @@
 #      select()/macros/.bzl data refuses; a clean closure (incl.
 #      reverie-proc-grammar) passes; the excluded harness root
 #      re-joins loudly once its closure evaluates
-#  11. buck2 missing / failing / empty closure each fail closed (rc 2)
+#  11. buck2 missing / failing / empty closure, a closure missing a
+#      queried root, and one without the exact LinuxEmu core label
+#      (a sibling or subpackage carrying its name included), each
+#      fail closed (rc 2)
 #  12. a default `dep:<name>` activation does not hide a distinct
 #      same-named non-default feature
 # Sapling twins are skipped only when sl is absent; every skip is
@@ -70,69 +73,64 @@ if prepared=$("$RUST_SCRIPT_BIN" --resolve-optional "$CHECKER" 2>/dev/null) \
     CHECKER_CMD=("$prepared")
 fi
 
-# The reporter's exact entry shapes. A flagged or expired line only
-# counts as the known Buck debt when the whole line is the maps
-# extension or one of its sanitizer subtargets, on the Buck closure,
-# with the reporter's own allow-listed or EXPIRED wording. Anything
-# else -- a Cargo lock or manifest at any relative depth, another
-# package, a reshaped line -- isn't the expected debt.
-EXPECTED_BUCK_DEBT='reverie-linuxemu-ext-procfs(-san-conf_san-conf\.c|-san-conf-__generated-lib__)?'
-flagged_entries_are_buck_debt() { # output
-    local line
-    while IFS= read -r line; do
-        [[ $line =~ ^FLAGGED\ \(expiring\ debt\):\ ${EXPECTED_BUCK_DEBT}\ at\ buck2\ deps\ closure\ of\ fbcode//[^\ ]+\ kind-derived\ roots:\ KNOWN\ VIOLATION,\ allow-listed\ until\ 2026-12-31\ \(.*\)$ ]] || return 1
-    done < <(grep "^FLAGGED" <<<"$1" || true)
-}
-expired_entries_are_buck_debt() { # output
-    local line seen=0
-    while IFS= read -r line; do
-        [[ $line =~ ^REFUSE:\ [0-9]+\ denied\ hit ]] && continue
-        seen=1
-        [[ $line =~ ^REFUSE:\ ${EXPECTED_BUCK_DEBT}\ at\ buck2\ deps\ closure\ of\ fbcode//[^\ ]+\ kind-derived\ roots:\ allow-until\ EXPIRED\ 2026-12-31\ \(.*\)$ ]] || return 1
-    done < <(grep "^REFUSE:" <<<"$1" || true)
-    ((seen == 1))
+# A judged Buck closure, by the counts the checker itself reports:
+# at least one kind-derived root and at least one label. The checker
+# itself also requires every queried root and the exact core label
+# in the closure (twins 10 and 11), so what the counts add here is
+# only that the real run's PASS line names a Buck leg it took. No
+# witness proves a buck2 that exits 0 returned every leaf, and
+# these twins don't claim one does.
+buck_closure_is_nonempty() { # output
+    local counts roots labels
+    counts=$(grep -oE 'Buck closure via buck2 uquery: [0-9]+ kind-derived roots, [0-9]+ labels;' <<<"$1" || true)
+    [[ -n $counts ]] || return 1
+    roots=${counts#*uquery: }; roots=${roots%% *}
+    labels=${counts##*roots, }; labels=${labels%% *}
+    ((roots > 0 && labels > 0))
 }
 # The PASS line's debt summary, delimited so 10 can't read as 0, and
 # tied to the flagged lines actually printed.
-debt_summary_matches() { # output expected-count-or-any
+debt_summary_matches() { # output expected-count
     local summary count
     summary=$(grep -oE '; [0-9]+ flagged allow-until debt\)\.$' <<<"$1" || true)
     [[ -n $summary ]] || return 1
     count=${summary#; }; count=${count%% *}
     [[ $count == "$(grep -c '^FLAGGED' <<<"$1" || true)" ]] || return 1
-    [[ $2 == any || $count == "$2" ]]
+    [[ $count == "$2" ]]
 }
 
-echo "twin 1: today's graph passes with no Cargo debt, and the maps extension flagged where Buck is judged"
+echo "twin 1: today's graph passes with no debt, and a judged Buck closure is nonempty"
 OUT=$("${CHECKER_CMD[@]}" --repo-root "$REPO_ROOT" 2>&1); RC=$?
-# Scope comes from the checker's own Buck note, and each scope has one
-# exact expectation rather than a count read back from the output. The
-# pin advance removed the extension from the Cargo legs, so any Cargo
-# debt now is a regression and fails. The KVM composition still
-# registers the maps claim, so a judged Buck closure must flag the
-# extension by name; that positive check is what keeps a silent Buck
-# leg from passing.
+# Scope comes from the checker's own Buck note. No scope may carry
+# allowed debt any more: the pin advance removed the extension from
+# the Cargo legs, and Detcore's KVM maps rendering removed the
+# registration that put it in the Buck closure. Where Buck is judged,
+# the closure must also be nonempty by its own counts.
 if grep -q "; Buck closure via buck2 uquery: " <<<"$OUT"; then REAL_SCOPE=buck
 elif grep -q "; git scope: Buck graph witnessed by Cargo legs; buck2 closure runs under Sapling;" <<<"$OUT"; then REAL_SCOPE=cargo
 elif grep -q "; Sapling scope outside the fbcode cell: no Buck closure to query;" <<<"$OUT"; then REAL_SCOPE=cargo
 else REAL_SCOPE=unrecognized; fi
 if ((RC != 0)); then fail "real graph rc=$RC (want 0): $OUT";
 elif [[ $REAL_SCOPE == unrecognized ]]; then fail "the checker named no recognized scope: $OUT";
-elif ! flagged_entries_are_buck_debt "$OUT"; then
-    fail "a flagged entry isn't the expected Buck maps debt: $OUT";
-elif [[ $REAL_SCOPE == buck ]] && ! debt_summary_matches "$OUT" any; then
-    fail "the Buck debt summary doesn't match its flagged lines: $OUT";
-elif [[ $REAL_SCOPE == buck ]] \
-    && ! grep -qE "^FLAGGED \(expiring debt\): reverie-linuxemu-ext-procfs at buck2 deps closure " <<<"$OUT"; then
-    fail "Buck closure judged without flagging the KVM maps extension: $OUT";
-elif [[ $REAL_SCOPE == cargo ]] && ! debt_summary_matches "$OUT" 0; then
-    fail "the post-advance Cargo graph carries allowed debt again: $OUT";
-else note "ok (rc=0, $REAL_SCOPE scope carries exactly its named debt)"; fi
+elif ! debt_summary_matches "$OUT" 0 || grep -q "^FLAGGED" <<<"$OUT"; then
+    fail "the real graph carries allowed debt again: $OUT";
+elif [[ $REAL_SCOPE == buck ]] && ! buck_closure_is_nonempty "$OUT"; then
+    fail "Buck closure judged without a nonzero root and label count: $OUT";
+else note "ok (rc=0, $REAL_SCOPE scope carries no debt)"; fi
 
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 mkdir -p "$scratch/scripts"
 cp "$SCRIPT_DIR/linuxemu-graph-deny.txt" "$scratch/scripts/"
+# The twins below need expiring debt to judge, and the live list
+# carries none, so the fixture plants its own in its copy. Every
+# fixture run that depends on the date names one outright, which
+# keeps the twins right after 2026-12-31 instead of expiring with
+# the debt they plant.
+cat >> "$scratch/scripts/linuxemu-graph-deny.txt" <<'PLANTED'
+allow-until reverie-procfs 2026-12-31 planted twin debt
+allow-until reverie-linuxemu-ext-procfs 2026-12-31 planted twin debt
+PLANTED
 
 # make_ws <consumer-dep-toml> <stub-name> <stub-extra-toml>
 make_ws() {
@@ -191,19 +189,17 @@ if ((RC == 1)) && grep -q "reverie-procfs" <<<"$OUT" && grep -q "EXPIRED" <<<"$O
 then note "ok (expired allow refuses)";
 else fail "expiry twin: rc=$RC (want 1, naming reverie-procfs EXPIRED): $OUT"; fi
 
-echo "twin 5b: today's real graph past the deadline expires its Buck debt and keeps its clean Cargo legs"
+# No --skip-negative-control here: the checker's own controls are
+# part of what a future date mustn't break, since they once borrowed
+# the live debt and failed closed the day it expired.
+echo "twin 5b: today's real graph, controls included, passes past 2026-12-31"
 OUT=$("${CHECKER_CMD[@]}" --repo-root "$REPO_ROOT" \
-    --today 2027-06-01 --skip-negative-control 2>&1); RC=$?
-if [[ $REAL_SCOPE == buck ]]; then
-    if ((RC != 1)); then fail "real-graph expiry: rc=$RC (want 1): $OUT";
-    elif ! expired_entries_are_buck_debt "$OUT"; then
-        fail "an expired entry isn't the expected Buck maps debt: $OUT";
-    else note "ok (real Buck debt refuses past 2026-12-31)"; fi
-else
-    if ((RC != 0)) || ! debt_summary_matches "$OUT" 0 || grep -q "^FLAGGED" <<<"$OUT"; then
-        fail "debt-free real graph past the deadline: rc=$RC (want 0, none flagged): $OUT";
-    else note "ok (no Cargo debt today, so the deadline has nothing to expire)"; fi
-fi
+    --today 2027-06-01 2>&1); RC=$?
+if ((RC != 0)) || ! debt_summary_matches "$OUT" 0 || grep -q "^FLAGGED" <<<"$OUT"; then
+    fail "debt-free real graph past the old deadline: rc=$RC (want 0, none flagged): $OUT";
+elif [[ $REAL_SCOPE == buck ]] && ! buck_closure_is_nonempty "$OUT"; then
+    fail "Buck closure judged without a nonzero root and label count past the old deadline: $OUT";
+else note "ok (no debt in $REAL_SCOPE scope, so the old deadline has nothing to expire)"; fi
 
 echo "twin 6: planted extension under Sapling scope refuses"
 make_ws 'reverie-linuxemu-ext-demo = { path = "../stub" }' reverie-linuxemu-ext-demo ''
@@ -318,14 +314,17 @@ if command -v sl >/dev/null 2>&1; then
 #   BUCK_FIXTURE_MODE     ok|fail|empty (overall deps behaviour)
 expr="${@: -1}"
 case "$expr" in
-    *validate-test-hermit-integration*)
-        [[ ${BUCK_FIXTURE_EXCLUDED:-fail} == ok ]]             && echo 'fbcode//hermetic_infra/hermit/hermit-cli:validate'             || exit 3 ;;
     deps\(set\(*)
+        # First, because a re-joined excluded root is one of the set's
+        # roots, and matching its name first would answer the whole
+        # closure query with the probe's one label.
         case "${BUCK_FIXTURE_MODE:-ok}" in
             fail) exit 3 ;;
             empty) ;;
             *) cat "$BUCK_FIXTURE_LABELS" ;;
         esac ;;
+    *validate-test-hermit-integration*)
+        [[ ${BUCK_FIXTURE_EXCLUDED:-fail} == ok ]]             && echo 'fbcode//hermetic_infra/hermit/hermit-cli:validate'             || exit 3 ;;
     kind\(*)
         [[ ${BUCK_FIXTURE_MODE:-ok} == fail ]] && exit 3
         cat "$BUCK_FIXTURE_KIND" ;;
@@ -333,12 +332,6 @@ case "$expr" in
 esac
 FAKEBUCK
     chmod +x "$scratch/buckbin/buck2"
-    printf '%s\n' \
-        'fbcode//hermetic_infra/reverie:reverie-linuxemu' \
-        'fbcode//hermetic_infra/reverie:reverie-procfs' \
-        'fbcode//hermetic_infra/reverie:reverie-ptrace' \
-        'fbcode//hermetic_infra/reverie:reverie-proc-grammar' \
-        > "$scratch/labels-clean.txt"
     # Kind-derived roots, including a primary that did not exist when
     # the checker was written (hermit-newtool): derivation must pick
     # it up without a checker edit.
@@ -348,6 +341,17 @@ FAKEBUCK
         'fbcode//hermetic_infra/hermit/hermit-cli:hermit-newtool' \
         'fbcode//hermetic_infra/hermit/hermit-cli:integration-cli' \
         > "$scratch/kind-roots.txt"
+    # A clean closure in the shape deps(set(...)) actually returns:
+    # its own roots, plus what they reach. The fixture used to list
+    # Reverie labels disjoint from the roots, a closure Buck can't
+    # produce, which is why no twin could see a missing root.
+    cat "$scratch/kind-roots.txt" > "$scratch/labels-clean.txt"
+    printf '%s\n' \
+        'fbcode//hermetic_infra/reverie:reverie-linuxemu' \
+        'fbcode//hermetic_infra/reverie:reverie-procfs' \
+        'fbcode//hermetic_infra/reverie:reverie-ptrace' \
+        'fbcode//hermetic_infra/reverie:reverie-proc-grammar' \
+        >> "$scratch/labels-clean.txt"
     run_buck_fixture() { # labels-file excluded-mode buck-mode [checker args...]
         OUT=$(BUCK_FIXTURE_KIND="$scratch/kind-roots.txt" \
             BUCK_FIXTURE_LABELS="$1" BUCK_FIXTURE_EXCLUDED="$2" \
@@ -355,7 +359,7 @@ FAKEBUCK
             env PATH="$scratch/buckbin:$PATH" \
             rust-script "$CHECKER" --repo-root "$buckaudit" \
             --deny-file "$scratch/scripts/linuxemu-graph-deny.txt" \
-            --skip-negative-control "${@:4}" 2>&1); RC=$?
+            --skip-negative-control --today 2026-12-31 "${@:4}" 2>&1); RC=$?
     }
     run_buck_fixture "$scratch/labels-clean.txt" fail ok
     if ((RC == 0)) && grep -q "Buck closure via buck2 uquery" <<<"$OUT" \
@@ -376,7 +380,8 @@ FAKEBUCK
         fi
     done
     # The extension under its current name, independently of the older
-    # procfs closure above: flagged today, refused past the deadline.
+    # procfs closure above: flagged on the planted expiry date,
+    # refused past it.
     sed 's/:reverie-procfs$/:reverie-linuxemu-ext-procfs/' \
         "$scratch/labels-clean.txt" > "$scratch/labels-extension.txt"
     run_buck_fixture "$scratch/labels-extension.txt" fail ok
@@ -391,7 +396,23 @@ FAKEBUCK
     else
         fail "buck expiry: rc=$RC (want 1 naming the extension EXPIRED): $OUT"
     fi
-    run_buck_fixture "$scratch/labels-clean.txt" ok ok
+    # The umbrella by name, so deleting its one deny line turns a
+    # twin red rather than passing unnoticed.
+    cp "$scratch/labels-clean.txt" "$scratch/labels-umbrella.txt"
+    echo 'fbcode//hermetic_infra/reverie:reverie-linuxemu-full' \
+        >> "$scratch/labels-umbrella.txt"
+    run_buck_fixture "$scratch/labels-umbrella.txt" fail ok
+    if ((RC == 1)) && grep -q "reverie-linuxemu-full" <<<"$OUT"; then
+        note "ok (buck closure refuses the umbrella)"
+    else
+        fail "buck umbrella closure: rc=$RC (want 1 naming the umbrella): $OUT"
+    fi
+    # A re-joined harness is a queried root like any other, so its
+    # closure carries it too.
+    cp "$scratch/labels-clean.txt" "$scratch/labels-rejoined.txt"
+    echo 'fbcode//hermetic_infra/hermit/hermit-cli:validate-test-hermit-integration' \
+        >> "$scratch/labels-rejoined.txt"
+    run_buck_fixture "$scratch/labels-rejoined.txt" ok ok
     if ((RC == 0)) && grep -q "RE-JOINED" <<<"$OUT"; then
         note "ok (excluded harness root re-joins loudly once evaluatable)"
     else
@@ -401,7 +422,7 @@ else
     skip "twin 10 buck2 closure judging requires sl, which is absent"
 fi
 
-echo "twin 11: buck2 missing / failing / empty closure fail closed (rc 2)"
+echo "twin 11: buck2 missing / failing / empty / rootless / coreless closure fail closed (rc 2)"
 if command -v sl >/dev/null 2>&1; then
     fakebin="$scratch/fakebin"
     OUT=$(BUCK_FIXTURE_KIND="$scratch/kind-roots.txt" \
@@ -427,6 +448,46 @@ if command -v sl >/dev/null 2>&1; then
     else
         fail "buck2 empty closure: rc=$RC (want 2 CHECKER ERROR): $OUT"
     fi
+    # The core present and a queried root missing: the one-label
+    # closure that used to pass, in its smallest honest form. The
+    # error names the root it didn't get back.
+    grep -v ':hermit-newtool$' "$scratch/labels-clean.txt" \
+        > "$scratch/labels-rootless.txt"
+    run_buck_fixture "$scratch/labels-rootless.txt" fail ok
+    if ((RC == 2)) && grep -q "missing 1 queried root(s): fbcode//hermetic_infra/hermit/hermit-cli:hermit-newtool" <<<"$OUT"; then
+        note "ok (buck2 closure missing a queried root rc=2, by name)"
+    else
+        fail "buck2 rootless closure: rc=$RC (want 2 naming the missing root): $OUT"
+    fi
+    run_buck_fixture "$scratch/labels-clean.txt" ok ok
+    if ((RC == 2)) && grep -q "validate-test-hermit-integration" <<<"$OUT"; then
+        note "ok (re-joined harness missing from its closure rc=2)"
+    else
+        fail "buck2 rejoin without the harness: rc=$RC (want 2 naming it): $OUT"
+    fi
+    grep -v ':reverie-linuxemu$' "$scratch/labels-clean.txt" \
+        > "$scratch/labels-coreless.txt"
+    run_buck_fixture "$scratch/labels-coreless.txt" fail ok
+    if ((RC == 2)) && grep -q "doesn't contain fbcode//hermetic_infra/reverie:reverie-linuxemu" <<<"$OUT"; then
+        note "ok (buck2 closure without the core rc=2)"
+    else
+        fail "buck2 coreless closure: rc=$RC (want 2 naming the missing core): $OUT"
+    fi
+    # The witness is the exact package and target, not the broad
+    # reading the deny judge uses: neither a sibling package nor a
+    # Reverie subpackage carrying the core's name satisfies it.
+    for impostor in \
+        'fbcode//hermetic_infra/reverie-evil:reverie-linuxemu' \
+        'fbcode//hermetic_infra/reverie/some-test:reverie-linuxemu'; do
+        cp "$scratch/labels-coreless.txt" "$scratch/labels-impostor.txt"
+        echo "$impostor" >> "$scratch/labels-impostor.txt"
+        run_buck_fixture "$scratch/labels-impostor.txt" fail ok
+        if ((RC == 2)) && grep -q "doesn't contain fbcode//hermetic_infra/reverie:reverie-linuxemu" <<<"$OUT"; then
+            note "ok (buck2 closure with only $impostor rc=2)"
+        else
+            fail "buck2 impostor core $impostor: rc=$RC (want 2): $OUT"
+        fi
+    done
 else
     skip "twin 11 buck2 fail-closed paths require sl, which is absent"
 fi

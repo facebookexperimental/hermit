@@ -3882,9 +3882,8 @@ async fn run_kvm(
     // `Detcore::render_address_space_file` in detcore's
     // syscalls/files.rs), so Hermit no longer registers the procfs
     // extension's synthetic maps claim. Standalone LinuxEmu
-    // compositions keep registering it themselves. The allow-until
-    // lines in scripts/linuxemu-graph-deny.txt are deleted by S2-H1,
-    // not here.
+    // compositions keep registering it themselves, and the graph
+    // check carries no allow-until debt for it any more.
     // The placeholder directory Detcore serves `/proc` and the descriptor
     // directories on (`DetConfig::directory_placeholder`, a container's
     // empty read-only tmpfs at `/proc/fs/nfsd`): the executor reaches it only

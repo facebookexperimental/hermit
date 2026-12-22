@@ -61,8 +61,9 @@
 //! The deny-list is `scripts/linuxemu-graph-deny.txt`. A denied package
 //! may be carried only as flagged, expiring debt (`allow-until`): the
 //! audit names it on every green run and refuses once the date passes.
-//! Today that is `reverie-procfs` (owner 6463: not ratified as core;
-//! removed by Slice 2, which moves it behind the extension seam).
+//! The list carries no such debt today, since the pin advance and
+//! Detcore's KVM maps rendering paid the procfs entries; the controls
+//! plant their own, so they don't expire with the calendar.
 //!
 //! THREE OUTCOMES (house rule; never collapse the third):
 //!   0 PASS (flagged allow-until debt may still be printed),
@@ -96,6 +97,12 @@ const RC_PASS: i32 = 0;
 const RC_REFUSE: i32 = 1;
 const RC_ERROR: i32 = 2;
 const CORE_CRATE: &str = "reverie-linuxemu";
+/// The core as `buck2 uquery` prints it, package and target exact.
+/// The deny judge reads labels broadly, where a false positive only
+/// refuses more, but a positive witness can't reuse that reading:
+/// `reverie-evil:reverie-linuxemu` and a Reverie subpackage carrying
+/// the core's name would both satisfy it.
+const CORE_LABEL: &str = "fbcode//hermetic_infra/reverie:reverie-linuxemu";
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Date {
@@ -610,6 +617,39 @@ fn audit_buck(
     let labels = buck2_uquery(vcs_root, &expr)?;
     if labels.is_empty() {
         return Err("buck2 uquery returned an empty closure; refusing to trust it".to_string());
+    }
+    // What a judged closure has to contain before its silence about
+    // denied packages means anything. `deps(set(...))` always
+    // contains its own roots, and Hermit builds the LinuxEmu core,
+    // so a closure missing a queried root -- a re-joined harness
+    // included -- or missing the exact core label isn't the closure
+    // that was asked for. That's as far as a witness goes, though.
+    // Nothing here can prove a buck2 that exits 0 didn't drop a
+    // denied leaf while keeping the roots, and a truncated kind()
+    // answer isn't detectable without pinning incidental structure.
+    // Buck's exit status is the authority for completeness; these
+    // checks only refuse the answers that contradict themselves.
+    let label_set: BTreeSet<&str> = labels.iter().map(String::as_str).collect();
+    let missing: Vec<&str> = roots
+        .iter()
+        .map(String::as_str)
+        .filter(|root| !label_set.contains(root))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "buck2 closure of {} kind-derived roots ({} labels) is missing {} queried root(s): {}; refusing to trust a Buck leg that didn't return what was asked for",
+            roots.len(),
+            labels.len(),
+            missing.len(),
+            missing.join(", ")
+        ));
+    }
+    if !label_set.contains(CORE_LABEL) {
+        return Err(format!(
+            "buck2 closure of {} kind-derived roots ({} labels) doesn't contain {CORE_LABEL}; refusing to trust a Buck leg that didn't reach Reverie",
+            roots.len(),
+            labels.len()
+        ));
     }
     audit.buck_roots = roots.len();
     audit.buck_labels = labels.len();
@@ -1136,9 +1176,9 @@ fn negative_controls(deny: &DenyList, today: &Date) -> Result<(), String> {
     // Buck closure judging over recorded label lists: one denied
     // label per expansion form Buck itself resolves (variable,
     // concatenation, select(), macro, .bzl data) must refuse, and a
-    // clean closure carrying only allowed Reverie targets plus the
-    // allow-listed procfs must not. The live query is witnessed in
-    // the twin script and the Eden run, not in /tmp fixtures.
+    // clean closure carrying only allowed Reverie targets must not.
+    // The live query is witnessed in the twin script and the Eden run,
+    // not in /tmp fixtures.
     for form in [
         "variable-resolved",
         "concatenation-resolved",
@@ -1166,12 +1206,34 @@ fn negative_controls(deny: &DenyList, today: &Date) -> Result<(), String> {
         }
     }
     {
+        // The umbrella by name, so deleting its one deny line turns a
+        // control red rather than passing unnoticed.
         let mut control = Audit::default();
         let mut control_seen: BTreeSet<(String, String)> = BTreeSet::new();
         judge_buck_labels(
             &[
                 "fbcode//hermetic_infra/reverie:reverie-linuxemu".to_string(),
-                "fbcode//hermetic_infra/reverie:reverie-procfs".to_string(),
+                "fbcode//hermetic_infra/reverie:reverie-linuxemu-full".to_string(),
+            ],
+            deny,
+            today,
+            &mut control,
+            &mut control_seen,
+            "recorded buck closure",
+        );
+        if report_code(&control) != RC_REFUSE {
+            return Err(
+                "negative control \"buck closure refuses the umbrella\" did not refuse; refusing to trust this checker run"
+                    .to_string(),
+            );
+        }
+    }
+    {
+        let mut control = Audit::default();
+        let mut control_seen: BTreeSet<(String, String)> = BTreeSet::new();
+        judge_buck_labels(
+            &[
+                "fbcode//hermetic_infra/reverie:reverie-linuxemu".to_string(),
                 "fbcode//hermetic_infra/reverie:reverie-ptrace".to_string(),
                 "fbcode//hermetic_infra/reverie:reverie-proc-grammar".to_string(),
             ],
@@ -1181,11 +1243,84 @@ fn negative_controls(deny: &DenyList, today: &Date) -> Result<(), String> {
             &mut control_seen,
             "recorded buck closure",
         );
-        if report_code(&control) != RC_PASS || control.flagged.len() != 1 {
+        if report_code(&control) != RC_PASS || !control.flagged.is_empty() {
             return Err(
-                "negative control \"clean buck closure passes with procfs flagged\" misbehaved; refusing to trust this checker run"
+                "negative control \"clean buck closure passes with nothing flagged\" misbehaved; refusing to trust this checker run"
                     .to_string(),
             );
+        }
+    }
+    // The allow-until mechanism, on a deny-list of the control's own
+    // and at fixed dates. It used to borrow the live procfs entries,
+    // which made the checker itself fail closed the day those entries
+    // expired, on a graph that no longer carried them at all. A
+    // planted entry is flagged on its expiry date and refused the
+    // day after, in the Buck closure and in a lockfile alike, and
+    // that stays true whatever the live list carries.
+    let planted_debt = DenyList {
+        deny: vec![
+            ("reverie-linuxemu-ext-".to_string(), true),
+            ("reverie-procfs".to_string(), false),
+        ],
+        allow_until: BTreeMap::from([
+            (
+                "reverie-linuxemu-ext-procfs".to_string(),
+                (
+                    Date {
+                        y: 2026,
+                        m: 12,
+                        d: 31,
+                    },
+                    "planted control debt".to_string(),
+                ),
+            ),
+            (
+                "reverie-procfs".to_string(),
+                (
+                    Date {
+                        y: 2026,
+                        m: 12,
+                        d: 31,
+                    },
+                    "planted control debt".to_string(),
+                ),
+            ),
+        ]),
+    };
+    for (when, want, flagged) in [
+        (
+            Date {
+                y: 2026,
+                m: 12,
+                d: 31,
+            },
+            RC_PASS,
+            1usize,
+        ),
+        (
+            Date {
+                y: 2027,
+                m: 1,
+                d: 1,
+            },
+            RC_REFUSE,
+            0usize,
+        ),
+    ] {
+        let mut control = Audit::default();
+        let mut control_seen: BTreeSet<(String, String)> = BTreeSet::new();
+        judge_buck_labels(
+            &["fbcode//hermetic_infra/reverie:reverie-linuxemu-ext-procfs".to_string()],
+            &planted_debt,
+            &when,
+            &mut control,
+            &mut control_seen,
+            "recorded buck closure",
+        );
+        if report_code(&control) != want || control.flagged.len() != flagged {
+            return Err(format!(
+                "negative control \"planted allow-until buck debt at {when:?}\" misbehaved; refusing to trust this checker run"
+            ));
         }
     }
     const LOCK_PROCFS: &str = "[[package]]\nname = \"reverie-procfs\"\nversion = \"0.5.7\"\n";
@@ -1219,7 +1354,7 @@ fn negative_controls(deny: &DenyList, today: &Date) -> Result<(), String> {
             RC_REFUSE,
         ),
         (
-            "expired allow-until refused",
+            "denied procfs lockfile refused at any date",
             vec![("Cargo.lock", LOCK_PROCFS.to_string())],
             Date {
                 y: 9999,
@@ -1244,6 +1379,39 @@ fn negative_controls(deny: &DenyList, today: &Date) -> Result<(), String> {
             RC_PASS,
         ),
     ];
+    {
+        let lock_only: Vec<(&str, &str)> = vec![("Cargo.lock", LOCK_PROCFS)];
+        let got = control_audit(
+            &lock_only,
+            &planted_debt,
+            &Date {
+                y: 2027,
+                m: 1,
+                d: 1,
+            },
+            ControlVcs::Git,
+        )?;
+        if got != RC_REFUSE {
+            return Err(format!(
+                "negative control \"expired planted allow-until lockfile\" gave rc={got}, want rc={RC_REFUSE}; refusing to trust this checker run"
+            ));
+        }
+        let got = control_audit(
+            &lock_only,
+            &planted_debt,
+            &Date {
+                y: 2026,
+                m: 12,
+                d: 31,
+            },
+            ControlVcs::Git,
+        )?;
+        if got != RC_PASS {
+            return Err(format!(
+                "negative control \"planted allow-until lockfile on its expiry date\" gave rc={got}, want rc={RC_PASS}; refusing to trust this checker run"
+            ));
+        }
+    }
     let sl_present = sl_available();
     let mut sapling_skips = 0usize;
     for (name, files, when, vcs, want) in &cases {
