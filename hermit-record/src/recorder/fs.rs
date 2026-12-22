@@ -325,6 +325,476 @@ fn required_fallocate_metadata(
     }
 }
 
+/// Why a recorded pathname `truncate` could not be bound to the
+/// object it acted on. Every way the binding can fail is a typed
+/// case here: none of them panics, and none records an identity
+/// a later pathname resolution merely suggested.
+#[derive(Debug)]
+enum TruncateIdentityError {
+    /// The `O_PATH` probe could not open the pathname (a full
+    /// descriptor table, a lookup error, a bad path pointer).
+    ProbeOpen(Errno),
+    /// The guest's table is full and the tracer could not pin the
+    /// same object from the host either.
+    HostProbe(std::io::Error),
+    /// The host has no descriptor facts for the probe descriptor.
+    DescriptorFactsUnavailable,
+    /// Reading the probe descriptor's facts failed.
+    DescriptorFactsFailed(std::io::Error),
+    /// The probe descriptor names a directory, fifo, device or
+    /// other object `truncate` itself refuses.
+    NotRegularFile,
+    /// No guest stack scratch for the descriptor-route path or
+    /// its stat buffer.
+    Scratch(Errno),
+    /// Stating `/proc/thread-self/fd/N` in the guest failed, so
+    /// the route to the held descriptor is not the kernel's (no
+    /// procfs, or something else mounted there).
+    RouteStat(Errno),
+    /// The route's stat could not be read back from guest memory.
+    RouteRead(Errno),
+    /// The route resolves to a different object than the held
+    /// descriptor, so it is not the kernel's magic link.
+    RouteMismatch {
+        descriptor: (u64, u64),
+        route: (u64, u64),
+    },
+    /// The probe descriptor could not be closed, leaving the
+    /// guest's table changed.
+    ProbeClose(Errno),
+}
+
+impl std::fmt::Display for TruncateIdentityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ProbeOpen(error) => write!(f, "the O_PATH probe open failed: {error:?}"),
+            Self::HostProbe(error) => {
+                write!(f, "the full-table host probe failed: {error}")
+            }
+            Self::DescriptorFactsUnavailable => {
+                write!(f, "descriptor facts for the probe are unavailable")
+            }
+            Self::DescriptorFactsFailed(error) => {
+                write!(f, "descriptor facts for the probe failed: {error}")
+            }
+            Self::NotRegularFile => write!(f, "the target is not a regular file"),
+            Self::Scratch(error) => {
+                write!(f, "no guest scratch for the descriptor route: {error:?}")
+            }
+            Self::RouteStat(error) => {
+                write!(f, "the descriptor route could not be stated: {error:?}")
+            }
+            Self::RouteRead(error) => {
+                write!(
+                    f,
+                    "the descriptor route's stat could not be read: {error:?}"
+                )
+            }
+            Self::RouteMismatch { descriptor, route } => write!(
+                f,
+                "the descriptor route names {route:?}, not the held descriptor's \
+                 {descriptor:?}"
+            ),
+            Self::ProbeClose(error) => {
+                write!(f, "the probe descriptor could not be closed: {error:?}")
+            }
+        }
+    }
+}
+
+/// One recorded pathname `truncate`: Linux's own result, the
+/// identity of the object the operation acted on when the
+/// operation was run through its held descriptor, and why the
+/// recording must be refused when an operation ran unbound (or
+/// the probe changed the guest's table).
+struct RecordedTruncate {
+    result: Result<i64, Errno>,
+    file_id: Option<(u64, u64)>,
+    refusal: Option<TruncateIdentityError>,
+}
+
+/// The syscalls [`recorded_truncate`] runs, so the production
+/// path can inject them in the guest while tests run the same
+/// algorithm against a real filesystem and land a replacement
+/// between its steps. The probe steps (`open_path`, the facts,
+/// the route check, `close`) change no file; exactly one of
+/// `truncate_bound` and `truncate_original` runs the guest's
+/// operation, once.
+trait TruncateSyscalls {
+    /// `openat(AT_FDCWD, path, O_PATH | O_CLOEXEC)`: follows a
+    /// final symlink exactly as `truncate` does, opens nothing
+    /// for reading or writing, and queues no inotify event.
+    async fn open_path(&mut self) -> Result<libc::c_int, TruncateIdentityError>;
+    /// The host's stat facts for the probe descriptor.
+    fn descriptor_metadata(
+        &mut self,
+        fd: libc::c_int,
+    ) -> std::io::Result<Option<reverie::DescriptorMetadata>>;
+    /// The identity `/proc/thread-self/fd/<fd>` resolves to in
+    /// the guest, stated without allocating a descriptor.
+    async fn route_identity(
+        &mut self,
+        fd: libc::c_int,
+    ) -> Result<(u64, u64), TruncateIdentityError>;
+    /// `truncate("/proc/thread-self/fd/<fd>", length)`. The
+    /// outer error means the operation did not run (no scratch
+    /// for its path); the inner result is Linux's answer for the
+    /// held inode and is authoritative, error included.
+    async fn truncate_bound(
+        &mut self,
+        fd: libc::c_int,
+        length: libc::off_t,
+    ) -> Result<Result<i64, Errno>, TruncateIdentityError>;
+    /// The guest's original `truncate(path, length)`, unmodified.
+    async fn truncate_original(&mut self) -> Result<i64, Errno>;
+    async fn close(&mut self, fd: libc::c_int) -> Result<i64, Errno>;
+}
+
+/// Runs a recorded pathname `truncate` bound to the object it
+/// acts on, or refuses uncertain attribution.
+///
+/// The recorder used to truncate the pathname and then resolve
+/// the pathname again with `newfstatat`, so a replacement or a
+/// symlink retarget between the two resolutions bound a
+/// different inode -- the one replay would truncate -- and a
+/// failed probe panicked. Here the pathname is resolved once,
+/// into a held `O_PATH` descriptor. Its facts name the object,
+/// the kernel's own `/proc/thread-self/fd/N` link is checked to
+/// name that same object, and the guest's `truncate` runs
+/// through that link, which the kernel resolves to the held
+/// inode however the pathname moves meanwhile, even if the name
+/// is unlinked. The recorded identity is therefore the acted-on
+/// object's by construction, never by a second look at a name.
+/// `O_PATH` plus that `truncate` also queues exactly the
+/// inotify event the direct `truncate` queues (`IN_MODIFY`, no
+/// `IN_OPEN` or `IN_CLOSE_WRITE` a write descriptor would add),
+/// and the probe descriptor is closed before the guest resumes.
+///
+/// When binding is impossible -- no descriptor to spare, no
+/// procfs route, a target `truncate` refuses anyway -- the
+/// guest's original call runs unmodified, so the guest still
+/// gets Linux's exact answer (`EINVAL` for a negative length
+/// before any lookup, `EISDIR`, `EINVAL` for a fifo, and the
+/// rest in the kernel's own order). A success that ran unbound
+/// refuses the recording by its typed reason instead of guessing
+/// which file it changed; a failure needs no identity and is
+/// recorded exactly.
+async fn recorded_truncate<E: TruncateSyscalls>(
+    syscalls: &mut E,
+    length: libc::off_t,
+) -> RecordedTruncate {
+    /// Whether the bound operation ran, and if not, why not.
+    enum Attempt {
+        Ran {
+            result: Result<i64, Errno>,
+            file_id: Option<(u64, u64)>,
+        },
+        NotRun(TruncateIdentityError),
+    }
+
+    let fd = match syscalls.open_path().await {
+        Ok(fd) => fd,
+        Err(error) => return unbound_truncate(syscalls, error, None).await,
+    };
+    let attempted = async {
+        let metadata = match syscalls.descriptor_metadata(fd) {
+            Ok(Some(metadata)) => metadata,
+            Ok(None) => return Attempt::NotRun(TruncateIdentityError::DescriptorFactsUnavailable),
+            Err(error) => {
+                return Attempt::NotRun(TruncateIdentityError::DescriptorFactsFailed(error));
+            }
+        };
+        if !metadata.is_file() {
+            return Attempt::NotRun(TruncateIdentityError::NotRegularFile);
+        }
+        let descriptor = (metadata.device, metadata.inode);
+        let route = match syscalls.route_identity(fd).await {
+            Ok(route) => route,
+            Err(error) => return Attempt::NotRun(error),
+        };
+        if route != descriptor {
+            return Attempt::NotRun(TruncateIdentityError::RouteMismatch { descriptor, route });
+        }
+        match syscalls.truncate_bound(fd, length).await {
+            // A held inode cannot be missing, a non-directory
+            // component or a symlink loop, so these say the route
+            // went away under the operation rather than answering
+            // for the file. Nothing ran, so the original call can.
+            Ok(Err(error @ (Errno::ENOENT | Errno::ENOTDIR | Errno::ELOOP))) => {
+                Attempt::NotRun(TruncateIdentityError::RouteStat(error))
+            }
+            Ok(result) => Attempt::Ran {
+                file_id: result.is_ok().then_some(descriptor),
+                result,
+            },
+            Err(error) => Attempt::NotRun(error),
+        }
+    }
+    .await;
+    // The probe descriptor goes back before anything else runs,
+    // so the original call below sees the guest's own table.
+    let close_error = syscalls.close(fd).await.err();
+    match attempted {
+        Attempt::Ran { result, file_id } => RecordedTruncate {
+            result,
+            file_id,
+            refusal: close_error.map(TruncateIdentityError::ProbeClose),
+        },
+        Attempt::NotRun(error) => unbound_truncate(syscalls, error, close_error).await,
+    }
+}
+
+/// The guest's original `truncate`, run because binding it was
+/// impossible for `error`: a success refuses the recording by
+/// that reason, a failure is Linux's exact answer and needs no
+/// identity. A probe descriptor that would not close changed the
+/// guest's table either way, so it refuses on its own.
+async fn unbound_truncate<E: TruncateSyscalls>(
+    syscalls: &mut E,
+    error: TruncateIdentityError,
+    close_error: Option<Errno>,
+) -> RecordedTruncate {
+    let result = syscalls.truncate_original().await;
+    RecordedTruncate {
+        refusal: close_error
+            .map(TruncateIdentityError::ProbeClose)
+            .or_else(|| result.is_ok().then_some(error)),
+        result,
+        file_id: None,
+    }
+}
+
+/// `/proc/thread-self/fd/<fd>` as a NUL-terminated guest path.
+/// `thread-self`, not `self`: a thread cloned without
+/// `CLONE_FILES` has its own descriptor table, and the probe
+/// descriptor is in the calling thread's.
+fn descriptor_route_path(text: &str) -> [u8; 40] {
+    let mut path = [0u8; 40];
+    debug_assert!(text.len() < path.len());
+    path[..text.len()].copy_from_slice(text.as_bytes());
+    path
+}
+
+/// [`TruncateSyscalls`] injected in the guest, under the guest's
+/// own credentials, namespace and current directory. The probe
+/// steps retry an interrupted injection, as the mkdir probe
+/// does; the `truncate` itself, bound or original, is injected
+/// once and its result -- `EINTR` from a lease break included --
+/// is the guest's.
+struct GuestTruncate<'a, H: RecordHost, G> {
+    init: &'a H::InitStorage,
+    guest: &'a mut G,
+    syscall: Truncate,
+    /// The probe descriptor the tracer holds when the guest's
+    /// table had no slot for one; `None` for a guest probe.
+    host_probe: Option<std::os::fd::OwnedFd>,
+    _host: std::marker::PhantomData<H>,
+}
+
+impl<H: RecordHost, G: Guest<RecorderWithHost<H>>> GuestTruncate<'_, H, G> {
+    /// Stack scratch holding the descriptor-route path, with room
+    /// for a stat buffer beside it.
+    async fn route_scratch(
+        &mut self,
+        fd: libc::c_int,
+    ) -> Result<
+        (
+            reverie::syscalls::PathPtr<'static>,
+            AddrMut<'static, libc::stat>,
+            <G::Stack as Stack>::StackGuard,
+        ),
+        TruncateIdentityError,
+    > {
+        let mut stack = self.guest.stack().await;
+        let route = if self.host_probe.is_some() {
+            format!("/proc/{}/fd/{fd}", std::process::id())
+        } else {
+            format!("/proc/thread-self/fd/{fd}")
+        };
+        let path = stack.push(descriptor_route_path(&route));
+        let statbuf = stack.reserve::<libc::stat>();
+        let guard = stack.commit().map_err(TruncateIdentityError::Scratch)?;
+        let path = reverie::syscalls::PathPtr::from_ptr(path.as_raw() as *const libc::c_char)
+            .ok_or(TruncateIdentityError::Scratch(Errno::EFAULT))?;
+        Ok((path, statbuf, guard))
+    }
+
+    /// The identity the guest itself resolves its pathname to,
+    /// stated without a descriptor. This is the permission and
+    /// spelling check a host-side walk cannot make for the guest:
+    /// directory search, a trailing slash and a dangling link all
+    /// answer here as the kernel answers the guest.
+    async fn guest_path_identity(&mut self) -> Result<(u64, u64), Errno> {
+        let mut stack = self.guest.stack().await;
+        let statbuf = stack.reserve::<libc::stat>();
+        let _guard = stack.commit()?;
+        self.guest
+            .inject_with_retry(
+                reverie::syscalls::Newfstatat::new()
+                    .with_dirfd(libc::AT_FDCWD)
+                    .with_path(self.syscall.path())
+                    .with_stat(Some(reverie::syscalls::StatPtr(statbuf)))
+                    .with_flags(reverie::syscalls::AtFlags::empty()),
+            )
+            .await?;
+        let stat = statbuf
+            .cast::<detcore::guest_abi::GuestStat>()
+            .read(&self.guest.memory())?;
+        Ok((stat.st_dev, stat.st_ino))
+    }
+
+    /// Pins the truncate target from the tracer, for a guest
+    /// whose descriptor table is full -- a case Linux runs fine,
+    /// since `truncate` allocates no descriptor, and one the
+    /// recording must keep. The guest first resolves its own
+    /// pathname, so the host walk that follows can only pin the
+    /// object the guest just named: a different object, a procfs
+    /// magic link the text walk must not follow, or any walk
+    /// failure leaves the call unbound rather than bound to a
+    /// file only the tracer could reach. The guest then truncates
+    /// through the tracer's descriptor link, as a waiting FIFO
+    /// open completes through its tracer handle
+    /// (`detcore::fifo_peer`), under the guest's own credentials.
+    async fn pin_from_host(
+        &mut self,
+        guest_error: Errno,
+    ) -> Result<libc::c_int, TruncateIdentityError> {
+        let expected = self
+            .guest_path_identity()
+            .await
+            .map_err(|_| TruncateIdentityError::ProbeOpen(guest_error))?;
+        let path = self
+            .syscall
+            .path()
+            .and_then(|path| path.read(&self.guest.memory()).ok())
+            .ok_or(TruncateIdentityError::ProbeOpen(guest_error))?;
+        let tid = self.guest.tid();
+        let pin = (|| -> std::io::Result<std::os::fd::OwnedFd> {
+            let root = crate::record_replay_path::open_process_root(tid)?;
+            let start = if path.is_absolute() {
+                crate::record_replay_path::open_process_root(tid)?
+            } else {
+                crate::record_replay_path::open_process_cwd(tid)?
+            };
+            Ok(
+                crate::record_replay_path::resolve_existing_path_without_procfs_symlinks(
+                    &root, &start, &path,
+                )?
+                .object,
+            )
+        })()
+        .map_err(TruncateIdentityError::HostProbe)?;
+        let identity = crate::record_replay_path::file_identity(pin.as_raw_fd())
+            .map_err(TruncateIdentityError::HostProbe)?;
+        if (identity.device, identity.inode) != expected {
+            return Err(TruncateIdentityError::RouteMismatch {
+                descriptor: expected,
+                route: (identity.device, identity.inode),
+            });
+        }
+        let fd = pin.as_raw_fd();
+        self.host_probe = Some(pin);
+        Ok(fd)
+    }
+}
+
+impl<H: RecordHost, G: Guest<RecorderWithHost<H>>> TruncateSyscalls for GuestTruncate<'_, H, G> {
+    async fn open_path(&mut self) -> Result<libc::c_int, TruncateIdentityError> {
+        let path = self
+            .syscall
+            .path()
+            .ok_or(TruncateIdentityError::ProbeOpen(Errno::EFAULT))?;
+        let opened = self
+            .guest
+            .inject_with_retry(
+                reverie::syscalls::Openat::new()
+                    .with_dirfd(libc::AT_FDCWD)
+                    .with_path(Some(path))
+                    .with_flags(
+                        reverie::syscalls::OFlag::O_PATH | reverie::syscalls::OFlag::O_CLOEXEC,
+                    ),
+            )
+            .await;
+        match opened {
+            Ok(fd) => libc::c_int::try_from(fd)
+                .map_err(|_| TruncateIdentityError::ProbeOpen(Errno::EBADF)),
+            Err(error @ (Errno::EMFILE | Errno::ENFILE)) => self.pin_from_host(error).await,
+            Err(error) => Err(TruncateIdentityError::ProbeOpen(error)),
+        }
+    }
+
+    fn descriptor_metadata(
+        &mut self,
+        fd: libc::c_int,
+    ) -> std::io::Result<Option<reverie::DescriptorMetadata>> {
+        if let Some(pin) = &self.host_probe {
+            use std::os::unix::fs::MetadataExt as _;
+            let metadata = std::fs::metadata(format!("/proc/self/fd/{}", pin.as_raw_fd()))?;
+            return Ok(Some(reverie::DescriptorMetadata::from(
+                reverie::DescriptorMetadataFields {
+                    mode: metadata.mode(),
+                    rdev: metadata.rdev(),
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                    len: metadata.len(),
+                },
+            )));
+        }
+        let table = self.guest.tid();
+        H::fd_metadata(
+            &DescriptorAccess::guest_bound(self.init, &mut *self.guest, table),
+            fd,
+        )
+    }
+
+    async fn route_identity(
+        &mut self,
+        fd: libc::c_int,
+    ) -> Result<(u64, u64), TruncateIdentityError> {
+        let (path, statbuf, _guard) = self.route_scratch(fd).await?;
+        self.guest
+            .inject_with_retry(
+                reverie::syscalls::Newfstatat::new()
+                    .with_dirfd(libc::AT_FDCWD)
+                    .with_path(Some(path))
+                    .with_stat(Some(reverie::syscalls::StatPtr(statbuf)))
+                    .with_flags(reverie::syscalls::AtFlags::empty()),
+            )
+            .await
+            .map_err(TruncateIdentityError::RouteStat)?;
+        let stat = statbuf
+            .cast::<detcore::guest_abi::GuestStat>()
+            .read(&self.guest.memory())
+            .map_err(TruncateIdentityError::RouteRead)?;
+        Ok((stat.st_dev, stat.st_ino))
+    }
+
+    async fn truncate_bound(
+        &mut self,
+        fd: libc::c_int,
+        length: libc::off_t,
+    ) -> Result<Result<i64, Errno>, TruncateIdentityError> {
+        let (path, _statbuf, _guard) = self.route_scratch(fd).await?;
+        Ok(self
+            .guest
+            .inject(Truncate::new().with_path(Some(path)).with_length(length))
+            .await)
+    }
+
+    async fn truncate_original(&mut self) -> Result<i64, Errno> {
+        self.guest.inject(self.syscall).await
+    }
+
+    async fn close(&mut self, fd: libc::c_int) -> Result<i64, Errno> {
+        if self.host_probe.take().is_some() {
+            return Ok(0);
+        }
+        self.guest
+            .inject_with_retry(reverie::syscalls::Close::new().with_fd(fd))
+            .await
+    }
+}
+
 fn uses_append_offset(status_flags: libc::c_int, write_flags: libc::c_int) -> bool {
     write_flags & libc::RWF_APPEND != 0
         || (status_flags & libc::O_APPEND != 0 && write_flags & libc::RWF_NOAPPEND == 0)
@@ -1476,85 +1946,45 @@ impl<H: RecordHost> RecorderWithHost<H> {
 
     // AUTONOMOUS-BOT-IMPLEMENTED
     // TODO-HUMAN-REVIEW(6805): recorded pathname truncate.
+    /// Records a pathname `truncate` bound to the object it acted
+    /// on ([`recorded_truncate`]). An operation that could not be
+    /// bound still runs exactly as Linux would run it, and a
+    /// success then marks the recording as one replay refuses,
+    /// with the typed reason, rather than recording an identity a
+    /// second pathname resolution suggested. Nothing here panics
+    /// on a probe failure.
     pub(super) async fn handle_truncate<G: Guest<Self>>(
         &self,
         guest: &mut G,
         syscall: Truncate,
     ) -> Result<i64, Errno> {
-        let result = guest.inject(syscall).await;
-        let file_id = if result.is_ok() {
-            Some(self.truncated_file_identity(guest, syscall).await)
-        } else {
-            None
+        let recorded = {
+            let mut syscalls = GuestTruncate::<H, G> {
+                init: &self.init,
+                guest: &mut *guest,
+                syscall,
+                host_probe: None,
+                _host: std::marker::PhantomData,
+            };
+            recorded_truncate(&mut syscalls, syscall.length()).await
         };
+        if let Some(error) = &recorded.refusal {
+            let reason = format!(
+                "truncate could not be bound to the file it acted on: {error}; \
+                 replay could truncate a different file's backing"
+            );
+            tracing::error!("[record] {reason}");
+            detcore::detlog::record_replay_refusal(&reason);
+        }
         self.record_event(
             guest,
             Ok(SyscallEvent::Truncate(TruncateEvent {
-                result,
-                file_id,
+                result: recorded.result,
+                file_id: recorded.file_id,
                 length: syscall.length(),
             })),
         );
-        result
-    }
-
-    /// The identity of the file `syscall` just truncated, named
-    /// with a guest `newfstatat` (flags 0, so a final symlink is
-    /// followed exactly as `truncate` follows it) whose stat
-    /// buffer lives on a guest stack slot this probe reserves:
-    /// no guest descriptor is allocated, so a full descriptor
-    /// table records exactly as Linux ran. Identity here is
-    /// required, not best-effort: any failure refuses the
-    /// recording by name rather than recording a truncate replay
-    /// cannot route.
-    async fn truncated_file_identity<G: Guest<Self>>(
-        &self,
-        guest: &mut G,
-        syscall: Truncate,
-    ) -> (u64, u64) {
-        use reverie::Stack as _;
-        use reverie::syscalls::Newfstatat;
-
-        let mut stack = guest.stack().await;
-        let statbuf = stack.reserve::<libc::stat>();
-        let _guard = stack.commit().unwrap_or_else(|error| {
-            panic!(
-                "could not name the recorded truncate target without changing \
-                 its meaning: could not reserve a guest stat buffer: {error:?}"
-            )
-        });
-        let result = guest
-            .inject_with_retry(
-                Newfstatat::new()
-                    .with_dirfd(libc::AT_FDCWD)
-                    .with_path(syscall.path())
-                    .with_stat(Some(reverie::syscalls::StatPtr(statbuf)))
-                    .with_flags(reverie::syscalls::AtFlags::empty()),
-            )
-            .await;
-        let stat = match result {
-            Ok(_) => statbuf
-                .cast::<detcore::guest_abi::GuestStat>()
-                .read(&guest.memory())
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "could not name the recorded truncate target without changing \
-                     its meaning: could not read its stat: {error:?}"
-                    )
-                }),
-            Err(error) => panic!(
-                "could not name the recorded truncate target without changing \
-                 its meaning: stat probe failed: {error:?}"
-            ),
-        };
-        drop(_guard);
-        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
-            panic!(
-                "could not name the recorded truncate target without changing \
-                 its meaning: target is not a regular file"
-            );
-        }
-        (stat.st_dev, stat.st_ino)
+        recorded.result
     }
 
     pub(super) async fn handle_stat_family<G: Guest<Self>>(
@@ -2307,5 +2737,428 @@ mod tests {
             original,
             reopened.as_raw_fd()
         ));
+    }
+}
+
+#[cfg(test)]
+mod truncate_identity_tests {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// Polls a future that never actually waits: the real
+    /// filesystem executor below answers every step at once.
+    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        let mut future = Box::pin(future);
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        loop {
+            if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
+                return value;
+            }
+        }
+    }
+
+    fn c_path(path: &Path) -> std::ffi::CString {
+        std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap()
+    }
+
+    fn identity(path: &Path) -> (u64, u64) {
+        let metadata = std::fs::metadata(path).unwrap();
+        (metadata.dev(), metadata.ino())
+    }
+
+    /// A probe step a test plants a failure in.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Planted {
+        None,
+        OpenEmfile,
+        FactsUnavailable,
+        FactsFailed,
+        RouteStat,
+        RouteMismatch,
+        Scratch,
+        Close,
+        RouteVanished,
+    }
+
+    /// [`TruncateSyscalls`] against the real kernel, with an
+    /// optional host mutation that lands right after the probe
+    /// open -- exactly where the old code lost the race, between
+    /// resolving the name and acting on it.
+    struct RealTruncate {
+        path: PathBuf,
+        length: libc::off_t,
+        after_open: Option<Box<dyn FnOnce()>>,
+        planted: Planted,
+        bound_ran: bool,
+        original_ran: bool,
+    }
+
+    impl RealTruncate {
+        fn new(path: PathBuf, length: libc::off_t) -> Self {
+            Self {
+                path,
+                length,
+                after_open: None,
+                planted: Planted::None,
+                bound_ran: false,
+                original_ran: false,
+            }
+        }
+
+        fn run(&mut self) -> RecordedTruncate {
+            let length = self.length;
+            block_on(recorded_truncate(self, length))
+        }
+
+        fn truncate_at(&self, path: &Path) -> Result<i64, Errno> {
+            // SAFETY: a NUL-terminated path.
+            let result = unsafe { libc::truncate(c_path(path).as_ptr(), self.length) };
+            if result == 0 {
+                Ok(0)
+            } else {
+                Err(Errno::last())
+            }
+        }
+    }
+
+    impl TruncateSyscalls for RealTruncate {
+        async fn open_path(&mut self) -> Result<libc::c_int, TruncateIdentityError> {
+            if self.planted == Planted::OpenEmfile {
+                return Err(TruncateIdentityError::ProbeOpen(Errno::EMFILE));
+            }
+            // SAFETY: a NUL-terminated path, no mode argument.
+            let fd = unsafe {
+                libc::openat(
+                    libc::AT_FDCWD,
+                    c_path(&self.path).as_ptr(),
+                    libc::O_PATH | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(TruncateIdentityError::ProbeOpen(Errno::last()));
+            }
+            if let Some(mutate) = self.after_open.take() {
+                mutate();
+            }
+            Ok(fd)
+        }
+
+        fn descriptor_metadata(
+            &mut self,
+            fd: libc::c_int,
+        ) -> std::io::Result<Option<reverie::DescriptorMetadata>> {
+            match self.planted {
+                Planted::FactsUnavailable => return Ok(None),
+                Planted::FactsFailed => {
+                    return Err(std::io::Error::other("planted facts failure"));
+                }
+                _ => {}
+            }
+            let metadata = std::fs::metadata(format!("/proc/self/fd/{fd}"))?;
+            Ok(Some(reverie::DescriptorMetadata::from(
+                reverie::DescriptorMetadataFields {
+                    mode: metadata.mode(),
+                    rdev: metadata.rdev(),
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                    len: metadata.len(),
+                },
+            )))
+        }
+
+        async fn route_identity(
+            &mut self,
+            fd: libc::c_int,
+        ) -> Result<(u64, u64), TruncateIdentityError> {
+            match self.planted {
+                Planted::RouteStat => {
+                    return Err(TruncateIdentityError::RouteStat(Errno::ENOENT));
+                }
+                Planted::RouteMismatch => return Ok((0, 1)),
+                _ => {}
+            }
+            std::fs::metadata(format!("/proc/thread-self/fd/{fd}"))
+                .map(|metadata| (metadata.dev(), metadata.ino()))
+                .map_err(|error| {
+                    TruncateIdentityError::RouteStat(Errno::new(
+                        error.raw_os_error().unwrap_or(libc::EIO),
+                    ))
+                })
+        }
+
+        async fn truncate_bound(
+            &mut self,
+            fd: libc::c_int,
+            _length: libc::off_t,
+        ) -> Result<Result<i64, Errno>, TruncateIdentityError> {
+            if self.planted == Planted::Scratch {
+                return Err(TruncateIdentityError::Scratch(Errno::EFAULT));
+            }
+            if self.planted == Planted::RouteVanished {
+                return Ok(Err(Errno::ENOENT));
+            }
+            self.bound_ran = true;
+            Ok(self.truncate_at(Path::new(&format!("/proc/thread-self/fd/{fd}"))))
+        }
+
+        async fn truncate_original(&mut self) -> Result<i64, Errno> {
+            self.original_ran = true;
+            let path = self.path.clone();
+            self.truncate_at(&path)
+        }
+
+        async fn close(&mut self, fd: libc::c_int) -> Result<i64, Errno> {
+            // SAFETY: the probe descriptor this executor opened.
+            unsafe { libc::close(fd) };
+            if self.planted == Planted::Close {
+                Err(Errno::EBADF)
+            } else {
+                Ok(0)
+            }
+        }
+    }
+
+    fn write(path: &Path, contents: &str) {
+        std::fs::write(path, contents).unwrap();
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// The control the old code failed: the pathname is replaced
+    /// after the probe resolves it, so a second resolution would
+    /// name the replacement. The bound truncate acts on the file
+    /// the guest named first, records that file, and leaves the
+    /// replacement -- whose backing replay would have truncated
+    /// -- untouched.
+    #[test]
+    fn a_replacement_after_the_probe_cannot_steal_the_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("p");
+        let acted = directory.path().join("acted");
+        let replacement = directory.path().join("replacement");
+        write(&path, "AAAAAA");
+        write(&replacement, "BBBBBB");
+        let acted_id = identity(&path);
+        let mut truncate = RealTruncate::new(path.clone(), 2);
+        truncate.after_open = Some(Box::new(move || {
+            std::fs::rename(&path, &acted).unwrap();
+            std::fs::rename(&replacement, &path).unwrap();
+        }));
+        let recorded = truncate.run();
+        assert_eq!(recorded.result, Ok(0));
+        assert_eq!(recorded.file_id, Some(acted_id));
+        assert!(recorded.refusal.is_none(), "{:?}", recorded.refusal);
+        assert_eq!(read(&directory.path().join("acted")), "AA");
+        assert_eq!(read(&directory.path().join("p")), "BBBBBB");
+        assert!(truncate.bound_ran && !truncate.original_ran);
+    }
+
+    /// The same race through a final symlink: the probe follows
+    /// it as `truncate` does, and a retarget afterwards changes
+    /// neither the file truncated nor the identity recorded.
+    #[test]
+    fn a_symlink_retarget_after_the_probe_cannot_steal_the_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let (a, b, link) = (
+            directory.path().join("a"),
+            directory.path().join("b"),
+            directory.path().join("link"),
+        );
+        write(&a, "AAAAAA");
+        write(&b, "BBBBBB");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let acted_id = identity(&a);
+        let mut truncate = RealTruncate::new(link.clone(), 2);
+        let (moved_link, moved_b) = (link.clone(), b.clone());
+        truncate.after_open = Some(Box::new(move || {
+            std::fs::remove_file(&moved_link).unwrap();
+            std::os::unix::fs::symlink(&moved_b, &moved_link).unwrap();
+        }));
+        let recorded = truncate.run();
+        assert_eq!(recorded.result, Ok(0));
+        assert_eq!(recorded.file_id, Some(acted_id));
+        assert!(recorded.refusal.is_none(), "{:?}", recorded.refusal);
+        assert_eq!(read(&a), "AA");
+        assert_eq!(read(&b), "BBBBBB");
+    }
+
+    /// Unlinking the name after the probe is the old panic case:
+    /// its post-truncate stat found nothing. The held descriptor
+    /// still names the inode, so the truncate runs and records it.
+    #[test]
+    fn an_unlink_after_the_probe_still_binds_the_held_inode() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("p");
+        write(&path, "AAAAAA");
+        let acted_id = identity(&path);
+        let mut truncate = RealTruncate::new(path.clone(), 1);
+        truncate.after_open = Some(Box::new(move || std::fs::remove_file(&path).unwrap()));
+        let recorded = truncate.run();
+        assert_eq!(recorded.result, Ok(0));
+        assert_eq!(recorded.file_id, Some(acted_id));
+        assert!(recorded.refusal.is_none(), "{:?}", recorded.refusal);
+    }
+
+    /// Every probe failure, planted one at a time: the guest's
+    /// original call still runs and succeeds as Linux would, no
+    /// identity is guessed, and the recording is refused by the
+    /// typed reason. Nothing panics.
+    #[test]
+    fn a_probe_failure_runs_the_original_call_and_refuses_the_recording() {
+        for (planted, named) in [
+            (Planted::OpenEmfile, "O_PATH probe open failed"),
+            (
+                Planted::FactsUnavailable,
+                "facts for the probe are unavailable",
+            ),
+            (Planted::FactsFailed, "facts for the probe failed"),
+            (Planted::RouteStat, "descriptor route could not be stated"),
+            (Planted::RouteMismatch, "descriptor route names"),
+            (Planted::Scratch, "no guest scratch"),
+            (
+                Planted::RouteVanished,
+                "descriptor route could not be stated",
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("p");
+            write(&path, "AAAAAA");
+            let mut truncate = RealTruncate::new(path.clone(), 2);
+            truncate.planted = planted;
+            let recorded = truncate.run();
+            assert_eq!(recorded.result, Ok(0), "{named}: the guest still succeeds");
+            assert_eq!(read(&path), "AA", "{named}");
+            assert_eq!(recorded.file_id, None, "{named}: no identity guessed");
+            let refusal = recorded.refusal.expect(named);
+            assert!(refusal.to_string().contains(named), "{refusal}");
+            assert!(!truncate.bound_ran && truncate.original_ran, "{named}");
+        }
+    }
+
+    /// A probe descriptor that will not close changed the guest's
+    /// table, so it refuses the recording even though the bound
+    /// truncate itself was exact.
+    #[test]
+    fn a_probe_close_failure_refuses_the_recording() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("p");
+        write(&path, "AAAAAA");
+        let mut truncate = RealTruncate::new(path.clone(), 2);
+        truncate.planted = Planted::Close;
+        let recorded = truncate.run();
+        assert_eq!(recorded.result, Ok(0));
+        assert!(recorded.file_id.is_some());
+        assert!(
+            matches!(recorded.refusal, Some(TruncateIdentityError::ProbeClose(_))),
+            "{:?}",
+            recorded.refusal
+        );
+    }
+
+    /// Linux's own answers keep the kernel's order and need no
+    /// refusal: a negative length is `EINVAL` even for a missing
+    /// name, a directory is `EISDIR`, a fifo and `/dev/null` are
+    /// `EINVAL`, a dangling link is `ENOENT`, and a file the guest
+    /// may not write is `EACCES` from the bound call itself.
+    #[test]
+    fn authentic_errors_are_exact_and_refuse_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("f");
+        write(&file, "AAAA");
+        std::fs::create_dir(directory.path().join("dir")).unwrap();
+        let fifo = directory.path().join("fifo");
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path(&fifo).as_ptr(), 0o644) }, 0);
+        std::os::unix::fs::symlink(
+            directory.path().join("gone"),
+            directory.path().join("dangle"),
+        )
+        .unwrap();
+        let readonly = directory.path().join("ro");
+        write(&readonly, "AAAA");
+        std::fs::set_permissions(
+            &readonly,
+            std::os::unix::fs::PermissionsExt::from_mode(0o444),
+        )
+        .unwrap();
+        for (path, length, expected) in [
+            (directory.path().join("missing"), -1, Errno::EINVAL),
+            (file.clone(), -1, Errno::EINVAL),
+            (directory.path().join("missing"), 0, Errno::ENOENT),
+            (directory.path().join("dir"), 0, Errno::EISDIR),
+            (fifo, 0, Errno::EINVAL),
+            (PathBuf::from("/dev/null"), 0, Errno::EINVAL),
+            (directory.path().join("dangle"), 0, Errno::ENOENT),
+            (readonly, 0, Errno::EACCES),
+        ] {
+            let mut truncate = RealTruncate::new(path.clone(), length);
+            let recorded = truncate.run();
+            assert_eq!(recorded.result, Err(expected), "{}", path.display());
+            assert_eq!(recorded.file_id, None, "{}", path.display());
+            assert!(
+                recorded.refusal.is_none(),
+                "{}: {:?}",
+                path.display(),
+                recorded.refusal
+            );
+        }
+        assert_eq!(read(&file), "AAAA", "no error case changed the file");
+    }
+
+    /// Growing a file, and the ordinary symlink case, record the
+    /// target's identity.
+    #[test]
+    fn ordinary_truncates_record_the_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("f");
+        write(&file, "AA");
+        std::os::unix::fs::symlink(&file, directory.path().join("link")).unwrap();
+        let mut truncate = RealTruncate::new(directory.path().join("link"), 5);
+        let recorded = truncate.run();
+        assert_eq!(recorded.result, Ok(0));
+        assert_eq!(recorded.file_id, Some(identity(&file)));
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), 5);
+    }
+
+    /// The probe is not guest-observable through inotify: a watch
+    /// on the file queues exactly the `IN_MODIFY` the direct
+    /// `truncate` queues, with no `IN_OPEN` or `IN_CLOSE_WRITE` a
+    /// write descriptor would have added.
+    #[test]
+    fn the_probe_queues_no_inotify_event_of_its_own() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("f");
+        write(&path, "AAAAAA");
+        // SAFETY: plain inotify setup on a live path.
+        let (instance, masks) = unsafe {
+            let instance = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+            assert!(instance >= 0);
+            assert!(
+                libc::inotify_add_watch(instance, c_path(&path).as_ptr(), libc::IN_ALL_EVENTS) >= 0
+            );
+            let mut truncate = RealTruncate::new(path.clone(), 2);
+            assert_eq!(truncate.run().result, Ok(0));
+            let mut buffer = [0u8; 4096];
+            let length = libc::read(instance, buffer.as_mut_ptr().cast(), buffer.len());
+            assert!(length > 0);
+            let mut masks = Vec::new();
+            let mut rest = &buffer[..length as usize];
+            while rest.len() >= 16 {
+                masks.push(u32::from_ne_bytes(rest[4..8].try_into().unwrap()));
+                let name = u32::from_ne_bytes(rest[12..16].try_into().unwrap()) as usize;
+                rest = &rest[16 + name..];
+            }
+            (instance, masks)
+        };
+        // SAFETY: the instance this test opened.
+        unsafe { libc::close(instance) };
+        assert_eq!(masks, [libc::IN_MODIFY]);
     }
 }

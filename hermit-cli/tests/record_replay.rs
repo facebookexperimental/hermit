@@ -9712,7 +9712,9 @@ fn record_replay_truncates_a_captured_mapped_file() {
 
 /// Pathname truncate follows its final symlink, reaches the
 /// mapped target's backing, and records with a full guest
-/// descriptor table (its identity probe allocates no fd).
+/// descriptor table (the tracer pins the same object when the
+/// guest has no slot for its probe). The regrow that follows has
+/// one slot spare, so the guest probe runs there too.
 #[test]
 fn record_replay_truncates_through_a_symlink_with_a_full_table() {
     let _guard = hermit_record_lock();

@@ -121,9 +121,9 @@ pub struct Replay {
     // path, including cancellation or a spawn/wait error.
     _materialization_scope: hermit_replay::ReplayMaterializationScope,
 
-    // Tokenless descriptor-table exits before this replay, for
-    // the end-of-run check in an autonomous (exact) replay.
-    tokenless_baseline: usize,
+    // This replay's own exit accounting, for the end-of-run
+    // check in an autonomous (exact) replay.
+    exit_accounting: std::sync::Arc<detcore::ReplayExitAccounting>,
     exact: bool,
 }
 
@@ -265,9 +265,10 @@ impl Replay {
         let gdbserver = gdbserver.map(crate::gdbserver::connection).transpose()?;
         crate::install_fatal_core_register_reader();
         let exact = gdbserver.is_none();
-        let tokenless_baseline = hermit_replay::descriptor_table_tokenless_exits();
-        let tracer =
-            hermit_replay::spawn_tracer(command, config, gdbserver, sequentialize_threads).await?;
+        let hermit_replay::SpawnedReplay {
+            tracer,
+            exit_accounting,
+        } = hermit_replay::spawn_tracer(command, config, gdbserver, sequentialize_threads).await?;
         let proc_readonly = crate::proc_mount::guest_proc_readonly(tracer.guest_pid());
         crate::proc_mount::report_proc_mode(metadata.proc_readonly, proc_readonly);
 
@@ -275,7 +276,7 @@ impl Replay {
             tracer,
             chroot,
             _materialization_scope: materialization_scope,
-            tokenless_baseline,
+            exit_accounting,
             exact,
         })
     }
@@ -289,7 +290,7 @@ impl Replay {
             tracer,
             chroot,
             _materialization_scope,
-            tokenless_baseline,
+            exit_accounting,
             exact,
         } = self;
         let (exit_status, global_state) = crate::ptrace_completion::wait(tracer, control).await?;
@@ -298,12 +299,8 @@ impl Replay {
         finish_replay_chroot(finalized, chroot)?;
         // Tokenless enforcement precedes the terminal outcome: a
         // scheduler-ended conversion must not accept the run.
-        let terminal_present = exact_replay_outcome(
-            exact,
-            tokenless_baseline,
-            hermit_replay::descriptor_table_tokenless_exits(),
-            terminal_outcome.is_some(),
-        )?;
+        let terminal_present =
+            exact_replay_outcome(exact, &exit_accounting, terminal_outcome.is_some())?;
         // A recording of a deadlocked guest replays to the same deadlock.
         if terminal_present {
             let outcome = terminal_outcome.expect("terminal outcome checked above");
@@ -323,7 +320,7 @@ impl Replay {
             tracer,
             chroot,
             _materialization_scope,
-            tokenless_baseline,
+            exit_accounting,
             exact,
         } = self;
         let (output, global_state) =
@@ -333,12 +330,8 @@ impl Replay {
         finish_replay_chroot(finalized, chroot)?;
         // As in wait(): the tokenless gate precedes the terminal
         // outcome, whose conversion must not accept the run.
-        let terminal_present = exact_replay_outcome(
-            exact,
-            tokenless_baseline,
-            hermit_replay::descriptor_table_tokenless_exits(),
-            terminal_outcome.is_some(),
-        )?;
+        let terminal_present =
+            exact_replay_outcome(exact, &exit_accounting, terminal_outcome.is_some())?;
         if terminal_present {
             let outcome = terminal_outcome.expect("terminal outcome checked above");
             return Err(crate::Error::new(crate::SchedulerEndedRun::new(
@@ -358,13 +351,11 @@ impl Replay {
 /// terminal outcome is present for the caller to honour next.
 fn exact_replay_outcome(
     exact: bool,
-    tokenless_baseline: usize,
-    tokenless_now: usize,
+    exit_accounting: &detcore::ReplayExitAccounting,
     terminal_present: bool,
 ) -> Result<bool, Error> {
     if exact {
-        hermit_replay::check_descriptor_table_tokens(tokenless_baseline, tokenless_now)
-            .map_err(Error::msg)?;
+        hermit_replay::check_descriptor_table_tokens(exit_accounting).map_err(Error::msg)?;
     }
     Ok(terminal_present)
 }
@@ -730,15 +721,18 @@ mod tests {
     /// scheduler-ended run); a clean terminal outcome is kept.
     #[test]
     fn tokenless_gate_precedes_a_terminal_outcome() {
-        let failure = exact_replay_outcome(true, 3, 4, true)
+        let planted = detcore::ReplayExitAccounting::default();
+        planted.note_tokenless_exit();
+        let clean = detcore::ReplayExitAccounting::default();
+        let failure = exact_replay_outcome(true, &planted, true)
             .expect_err("a planted tokenless exit must fail before the terminal outcome");
         assert!(
             format!("{failure:#}").contains("replay descriptor-table token missing"),
             "{failure:#}"
         );
-        assert!(exact_replay_outcome(true, 3, 3, true).unwrap());
-        assert!(!exact_replay_outcome(true, 3, 3, false).unwrap());
-        assert!(exact_replay_outcome(false, 3, 4, true).unwrap());
+        assert!(exact_replay_outcome(true, &clean, true).unwrap());
+        assert!(!exact_replay_outcome(true, &clean, false).unwrap());
+        assert!(exact_replay_outcome(false, &planted, true).unwrap());
     }
 
     /// A psABI-era recording renamed to the legacy profile is

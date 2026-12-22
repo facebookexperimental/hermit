@@ -1663,6 +1663,8 @@ fn record_or_replay_config_with_timer_support(
         standard_stream_aliases: None,
         // The path to the directory where syscalls will be recorded.
         replay_data: Some(data.to_path_buf()),
+        // The replay launcher mints this run's account at spawn.
+        replay_exit_accounting: None,
         clock_multiplier: None,
         epoch: default_config.epoch,
         gdbserver: false,

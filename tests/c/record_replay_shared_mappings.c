@@ -664,9 +664,10 @@ static void captured_mapped(const char* mode, int use_fallocate) {
           zero ? "zero" : "stale", endpoint_zero ? "zero" : "stale");
 }
 
-/* Pathname truncate identity follows a final symlink and needs
- * no spare guest descriptor: record it with the table full,
- * then regrow and read the mapped target. */
+/* Pathname truncate identity follows a final symlink and stays
+ * bound to the target even with no spare guest descriptor:
+ * record it with the table full, then regrow with one slot spare
+ * and read the mapped target. */
 static void truncate_symlink_full(void) {
   const char* target = "/tmp/hermit-shared-mappings-truncate-target";
   const char* link = "/tmp/hermit-shared-mappings-truncate-link";

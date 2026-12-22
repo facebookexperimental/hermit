@@ -820,42 +820,32 @@ use crate::host::DescriptorAccess;
 use crate::host::PtraceHost;
 use crate::host::RecordHost;
 
-/// Thread states that exited without a descriptor-table bridge
-/// token in this process. A bridged replay state always carries
-/// one; a missing token means its table membership was never
-/// released by identity, which exact replay must not pass over.
-/// The count is process-wide: two exact replays running at once
-/// in one process conservatively charge either's anomaly to
-/// both (fail closed and loud, never silently exact).
-static TOKENLESS_DESCRIPTOR_TABLE_EXITS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// The number of tokenless descriptor-table exits so far in
-/// this process, for an exact replay's end-of-run check against
-/// the baseline it took at spawn.
-pub fn descriptor_table_tokenless_exits() -> usize {
-    TOKENLESS_DESCRIPTOR_TABLE_EXITS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-fn note_tokenless_descriptor_table_exit(tid: Tid) {
-    let count =
-        TOKENLESS_DESCRIPTOR_TABLE_EXITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+/// Counts `tid`'s tokenless exit in this replay's own account
+/// and logs it. A bridged replay state always carries a token; a
+/// missing token means its table membership was never released
+/// by identity, which exact replay must not pass over.
+fn note_tokenless_descriptor_table_exit(accounting: &detcore::ReplayExitAccounting, tid: Tid) {
+    let count = accounting.note_tokenless_exit();
     tracing::error!(
         "[replayer] thread state for {tid} exited without its descriptor-table \
-         token (occurrence {count}); no membership released by physical tid"
+         token (occurrence {count} in this replay); no membership released by \
+         physical tid"
     );
 }
 
-/// The end-of-replay enforcement for tokenless exits: any that
-/// occurred since `baseline` (of `now`, the count at replay
-/// completion) fail an exact replay by name. Kept outside the
-/// exit callback, which only logs and counts.
-pub fn check_descriptor_table_tokens(baseline: usize, now: usize) -> Result<(), String> {
-    if now > baseline {
+/// The end-of-replay enforcement for tokenless exits: any in
+/// this replay's own account fail an exact replay by name. Kept
+/// outside the exit callback, which only logs and counts. The
+/// account is the run's, so no baseline is needed and no
+/// overlapping replay can charge this one.
+pub fn check_descriptor_table_tokens(
+    accounting: &detcore::ReplayExitAccounting,
+) -> Result<(), String> {
+    let tokenless = accounting.tokenless_exits();
+    if tokenless > 0 {
         return Err(format!(
-            "replay descriptor-table token missing: {} thread state(s) exited \
-             without a descriptor-table token during this replay",
-            now - baseline
+            "replay descriptor-table token missing: {tokenless} thread state(s) \
+             exited without a descriptor-table token during this replay"
         ));
     }
     Ok(())
@@ -1691,6 +1681,11 @@ pub struct ReplayerWithHost<H: RecordHost> {
     /// placeholder replaced per fresh root state for deferred hosts.
     #[serde(skip)]
     outputs: std::sync::Arc<ReplayOutputs>,
+    /// This replay's own exit accounting, minted by the launcher
+    /// for this run (`Config::replay_exit_accounting`) or kept
+    /// private when the tool was built without one.
+    #[serde(skip)]
+    exit_accounting: std::sync::Arc<detcore::ReplayExitAccounting>,
     /// `hermit replay --write-output-files`: re-apply regular-file
     /// writes and materialize recorded opens in the replay root, as
     /// replay did before the rr-like default. Without it, regular-file
@@ -1710,6 +1705,7 @@ impl<H: RecordHost> Default for ReplayerWithHost<H> {
             data: PathBuf::new(),
             init: H::InitStorage::default(),
             outputs: Default::default(),
+            exit_accounting: Default::default(),
             write_output_files: false,
         }
     }
@@ -1738,6 +1734,7 @@ impl<H: RecordHost> Tool for ReplayerWithHost<H> {
             data: cfg.replay_data.as_ref().unwrap().clone(),
             init,
             outputs,
+            exit_accounting: cfg.replay_exit_accounting.clone().unwrap_or_default(),
             write_output_files: cfg.replay_write_output_files,
         }
     }
@@ -1819,7 +1816,7 @@ impl<H: RecordHost> Tool for ReplayerWithHost<H> {
         // count and log the anomaly rather than panicking inside
         // a teardown callback.
         if thread_state.descriptor_thread.is_none() {
-            note_tokenless_descriptor_table_exit(tid);
+            note_tokenless_descriptor_table_exit(&self.exit_accounting, tid);
         }
         if let Some(thread) = thread_state.descriptor_thread {
             mmap::release_table_thread(thread);
@@ -5675,20 +5672,87 @@ mod tokenless_exit_tests {
 
     #[test]
     fn a_planted_tokenless_exit_fails_the_end_of_replay_check() {
-        let baseline = descriptor_table_tokenless_exits();
-        assert!(check_descriptor_table_tokens(baseline, baseline).is_ok());
-        note_tokenless_descriptor_table_exit(Pid::from_raw(990_900));
-        let now = descriptor_table_tokenless_exits();
-        let failure = check_descriptor_table_tokens(baseline, now)
+        let accounting = detcore::ReplayExitAccounting::default();
+        assert!(check_descriptor_table_tokens(&accounting).is_ok());
+        note_tokenless_descriptor_table_exit(&accounting, Pid::from_raw(990_900));
+        let failure = check_descriptor_table_tokens(&accounting)
             .expect_err("a tokenless exit during the replay must fail it");
         assert!(
             failure.contains("replay descriptor-table token missing"),
             "{failure}"
         );
-        assert!(check_descriptor_table_tokens(now, now).is_ok());
+    }
+
+    /// Overlapping replays in one process keep separate accounts:
+    /// one replay's anomaly fails that replay and leaves a replay
+    /// that was live at the same time, and one started after it,
+    /// clean. Against the old process-wide count this was red --
+    /// both baselines saw the same increment.
+    #[test]
+    fn overlapping_replays_do_not_charge_each_other() {
+        let first = detcore::ReplayExitAccounting::default();
+        let overlapping = detcore::ReplayExitAccounting::default();
+        note_tokenless_descriptor_table_exit(&first, Pid::from_raw(990_901));
+        assert!(check_descriptor_table_tokens(&first).is_err());
+        assert!(
+            check_descriptor_table_tokens(&overlapping).is_ok(),
+            "an overlapping replay was charged for another's anomaly"
+        );
+        // The other direction, and a replay minted afterwards.
+        note_tokenless_descriptor_table_exit(&overlapping, Pid::from_raw(990_902));
+        note_tokenless_descriptor_table_exit(&overlapping, Pid::from_raw(990_903));
+        let later = detcore::ReplayExitAccounting::default();
+        assert_eq!(first.tokenless_exits(), 1);
+        assert_eq!(overlapping.tokenless_exits(), 2);
+        assert!(check_descriptor_table_tokens(&later).is_ok());
+    }
+
+    /// The tool counts into the account its configuration carries,
+    /// which is the one `spawn_tracer` minted for that run and
+    /// handed back to the launcher -- not a copy, and not an
+    /// account another tool shares. A tool built with no account
+    /// keeps a private one.
+    #[test]
+    fn a_tool_counts_into_its_own_runs_account() {
+        let tool_for = |accounting: Option<std::sync::Arc<detcore::ReplayExitAccounting>>| {
+            let config = detcore::Config {
+                replay_data: Some(PathBuf::from("/nonexistent-replay-data")),
+                replay_exit_accounting: accounting,
+                ..detcore::Config::default()
+            };
+            <Replayer as Tool>::new(Pid::from_raw(990_920), &config)
+        };
+        let account = std::sync::Arc::new(detcore::ReplayExitAccounting::default());
+        let tool = tool_for(Some(account.clone()));
+        let other = tool_for(None);
+        note_tokenless_descriptor_table_exit(&tool.exit_accounting, Pid::from_raw(990_921));
+        assert_eq!(account.tokenless_exits(), 1, "the launcher's account");
+        assert!(check_descriptor_table_tokens(&other.exit_accounting).is_ok());
+    }
+
+    /// Concurrent notes from many threads all land in the one
+    /// account they name, and in no other.
+    #[test]
+    fn concurrent_notes_stay_in_their_own_account() {
+        let busy = std::sync::Arc::new(detcore::ReplayExitAccounting::default());
+        let quiet = detcore::ReplayExitAccounting::default();
+        let threads: Vec<_> = (0..8)
+            .map(|index| {
+                let busy = busy.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        note_tokenless_descriptor_table_exit(&busy, Pid::from_raw(990_910 + index));
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(busy.tokenless_exits(), 400);
+        assert!(check_descriptor_table_tokens(&quiet).is_ok());
     }
 }
-
 #[cfg(test)]
 mod pidfd_getfd_replay_tests {
     use super::*;

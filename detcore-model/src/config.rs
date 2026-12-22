@@ -15,6 +15,9 @@ use std::num::NonZeroU32;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::SystemTime;
 
@@ -343,6 +346,31 @@ const _: () = assert!(
     DEFAULT_CHAOS_PASSOVER_BOUND == PRE_OPTION_CHAOS_PASSOVER_BOUND,
     "moving the shipped chaos passover default is a deliberate step; moving the record path with it requires a RECORD_VERSION bump"
 );
+
+/// One replay's descriptor-table exit accounting: thread states
+/// that exited without their descriptor-table bridge token. The
+/// account belongs to a single replay run -- the launcher mints
+/// it, the replay tool counts into it, and the launcher checks
+/// that same account at the end -- so an overlapping replay in
+/// the same process is never charged for this run's anomaly,
+/// and this run is never charged for another's.
+#[derive(Debug, Default)]
+pub struct ReplayExitAccounting {
+    tokenless_exits: AtomicUsize,
+}
+
+impl ReplayExitAccounting {
+    /// Counts one tokenless descriptor-table exit in this replay
+    /// and returns this replay's count so far.
+    pub fn note_tokenless_exit(&self) -> usize {
+        self.tokenless_exits.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Tokenless descriptor-table exits in this replay so far.
+    pub fn tokenless_exits(&self) -> usize {
+        self.tokenless_exits.load(Ordering::Relaxed)
+    }
+}
 
 /// Configuration options for detcore.
 #[derive(Debug, Serialize, Deserialize, Clone, Parser)]
@@ -1571,6 +1599,18 @@ pub struct Config {
     /// **Internal:** Path to the replay data folder.
     #[clap(skip)]
     pub replay_data: Option<PathBuf>,
+
+    /// The exit accounting of the one replay this configuration
+    /// launches ([`ReplayExitAccounting`]), minted fresh by the
+    /// replay launcher for every run and read back by that same
+    /// launcher when the run ends. In-process only: an account
+    /// names anomalies of a live run, so it is skipped by serde
+    /// and never reaches a recording or a backend that receives
+    /// this `Config` encoded. A replay tool built without one
+    /// keeps a private account nobody else can charge.
+    #[serde(skip)]
+    #[clap(skip)]
+    pub replay_exit_accounting: Option<Arc<ReplayExitAccounting>>,
 
     /// Kill all remaining tasks iff daemons are the only ones left.
     /// Disabled by default.
